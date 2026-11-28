@@ -497,22 +497,9 @@ impl PlaygroundView {
 
     /// Replace the shown document, e.g. with one prepared by a host or a test.
     pub fn set_document(&mut self, state: crate::DocState, cx: &mut ui::Context<Self>) {
-        let had_composing = self.editor.composing()
-            || self
-                .overlays
-                .active_text_field()
-                .is_some_and(|f| f.composing())
-            || self
-                .table_cell
-                .as_ref()
-                .is_some_and(|c| c.input.composing())
-            || self
-                .edgeless
-                .authoring
-                .label_editor()
-                .is_some_and(|e| e.composing());
         self.finish_inline_targets(crate::overlays::InlineTargetEnd::DiscardPreedit, None, None);
         self.editor = Default::default();
+        self.saved_page_selection = None;
         self.overlays.reset();
         self.reading_anchor = None;
         self.flow = crate::block_flow::BlockFlow::new();
@@ -555,7 +542,6 @@ impl PlaygroundView {
         self.pdf_page_indices.clear();
         self.keyboard_toolbar_dismissed = false;
         self.ime_insets = crate::chrome::ImeInsetsState::default();
-        self.suppress_unselected_root_input = had_composing;
         self.last_opened_embed_doc = None;
         self.nav_history.clear();
         self.page_id = None;
@@ -564,6 +550,43 @@ impl PlaygroundView {
         self.scroll_y = 0.0;
         self.refresh_document();
         cx.notify();
+    }
+
+    pub(crate) fn render_nav_back(
+        &self,
+        palette: &crate::theme::Palette,
+        cx: &mut ui::Context<Self>,
+    ) -> Option<ui::AnyElement> {
+        use ui::{FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+        if self.nav_history.is_empty() {
+            return None;
+        }
+        let hover = palette.hover;
+        Some(
+            div()
+                .id("chrome-nav-back")
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .bg(palette.background)
+                .border_1()
+                .border_color(palette.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .hover(move |style| style.bg(hover))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.navigate_back(Some(window), cx);
+                }))
+                .snapshot("chrome.nav_back", Some("chrome.topbar"))
+                .snapshot_text("Back")
+                .child("‹ Back")
+                .into_any_element(),
+        )
     }
 }
 

@@ -313,6 +313,16 @@ jobs:
           CARGO_PROFILE_DEV_PACKAGE_MERMAN_MODEL_OPT_LEVEL=0 \
           CARGO_PROFILE_DEV_PACKAGE_MERMAN_RENDER_OPT_LEVEL=0 \
           CARGO_PROFILE_DEV_PACKAGE_MERMAN_THEME_CONTRACT_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_TYPST_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_TYPST_EVAL_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_TYPST_HTML_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_TYPST_LAYOUT_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_TYPST_LIBRARY_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_TYPST_REALIZE_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_TYPST_SVG_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_TYPST_SYNTAX_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_TYPST_UTILS_OPT_LEVEL=0 \
+          CARGO_PROFILE_DEV_PACKAGE_COMEMO_OPT_LEVEL=0 \
             cargo build --locked -p affine-ios-host --target aarch64-apple-ios-sim
           test -s target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a
           IOS_LIB_BYTES=$(stat -f '%z' target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a)
@@ -321,21 +331,25 @@ jobs:
 
       - name: Link zero-CocoaPods Swift iOS host and run 6/6 Simulator smoke tests
         run: |
-          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          data = json.load(sys.stdin)["devices"]
-          for runtime, devs in sorted(data.items(), reverse=True):
-              if "iOS" not in runtime:
-                  continue
-              for d in devs:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      print(d["udid"])
-                      sys.exit(0)
-          sys.exit(1)
-          ')
-          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
-          echo "Booting iOS Simulator UDID concurrently with Swift linking: $SIM_UDID"
-          xcrun simctl boot "$SIM_UDID" || true
+          (
+            SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+            import json, sys
+            data = json.load(sys.stdin)["devices"]
+            for runtime, devs in sorted(data.items(), reverse=True):
+                if "iOS" not in runtime:
+                    continue
+                for d in devs:
+                    if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                        print(d["udid"])
+                        sys.exit(0)
+            sys.exit(1)
+            ')
+            echo "$SIM_UDID" > /tmp/sim_udid
+            echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+            xcrun simctl boot "$SIM_UDID" || true
+          ) &
+          PID_SIM=$!
+
           SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
           SMOKE_SOURCES=()
           for f in packages/frontend/hosts/ios/Sources/*.swift; do
@@ -390,9 +404,10 @@ jobs:
 
           wait "$PID_APP"
           wait "$PID_SMOKE"
+          wait "$PID_SIM"
           test -s /tmp/AffineIosHost
           test -s /tmp/IosHostS3SmokeTest
-
+          SIM_UDID=$(cat /tmp/sim_udid)
           echo "Running iOS smoke tests on Simulator UDID: $SIM_UDID"
           xcrun simctl boot "$SIM_UDID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b

@@ -272,6 +272,7 @@ impl PlaygroundView {
     /// (`enable_mobile_database_editing == false`).
     pub fn set_database_mobile_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
         self.database_readonly = readonly;
+        self.overlays.set_database_readonly(readonly);
         if self.flow.database_state.mobile_readonly != readonly {
             self.flow.database_state.mobile_readonly = readonly;
             if !readonly {
@@ -319,7 +320,7 @@ impl PlaygroundView {
         self.flow.database_hits(block_id)
     }
 
-    fn apply_database_commit(
+    pub(crate) fn apply_database_commit(
         &mut self,
         commit: Option<
             y_octo::SessionCommit<blocksuite_playground_doc::session::SelectionSnapshot>,
