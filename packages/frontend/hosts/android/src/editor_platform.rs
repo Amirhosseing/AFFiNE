@@ -93,6 +93,7 @@ pub(crate) struct AndroidWindowState {
     pub(crate) text_input_change_seq: u64,
     pub(crate) last_text_input_change: Option<TextInputStateChange>,
     pub(crate) last_scene_quads: usize,
+    pub(crate) soft_keyboard_requested: bool,
 }
 
 #[derive(Clone)]
@@ -147,6 +148,7 @@ impl AndroidEditorWindow {
                 text_input_change_seq: 0,
                 last_text_input_change: None,
                 last_scene_quads: 0,
+                soft_keyboard_requested: false,
             })),
         }
     }
@@ -474,6 +476,10 @@ impl PlatformWindow for AndroidEditorWindow {
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         self.state.borrow_mut().ime_position = Some(bounds);
+    }
+
+    fn show_soft_keyboard(&self) {
+        self.state.borrow_mut().soft_keyboard_requested = true;
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {

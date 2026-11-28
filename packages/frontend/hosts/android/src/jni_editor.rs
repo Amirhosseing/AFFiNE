@@ -199,6 +199,15 @@ pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeWantsSoftwareKeybo
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeTakeSoftwareKeyboardRequest(
+    _env: JniEnvPtr,
+    _class: JClass,
+    handle: JLong,
+) -> JBoolean {
+    u8::from(with_editor_mut(handle, |ed| ed.take_software_keyboard_request()).unwrap_or(false))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeGetCaretRectDpX(
     _env: JniEnvPtr,
     _class: JClass,

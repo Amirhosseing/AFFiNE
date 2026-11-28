@@ -113,10 +113,10 @@ impl AndroidEditorRuntime {
                     window.set_touch_gestures_enabled(true);
                     let entity = cx.new(|cx| PlaygroundView::with_options(options, cx));
                     entity.update(cx, |view, cx| {
-                        if load_showcase {
-                            view.focus_first_text_block(window, cx);
-                        } else {
+                        if !load_showcase {
                             view.load_empty_page_document(window, cx);
+                        } else if !form_factor.is_touch_form_factor() {
+                            view.focus_first_text_block(window, cx);
                         }
                     });
                     entity
@@ -140,6 +140,7 @@ impl AndroidEditorRuntime {
         };
         let _ = rt.dispatcher.drain_ready();
         rt.window.request_frame_now();
+        rt.window.state.borrow_mut().soft_keyboard_requested = false;
         Some(rt)
     }
 
@@ -263,6 +264,10 @@ impl AndroidEditorRuntime {
         self.read_bool(PlaygroundView::wants_software_keyboard, false)
     }
 
+    pub(crate) fn take_software_keyboard_request(&self) -> bool {
+        std::mem::take(&mut self.window.state.borrow_mut().soft_keyboard_requested)
+    }
+
     pub(crate) fn wants_code_input(&self) -> bool {
         self.read_bool(PlaygroundView::wants_code_input_mode, false)
     }
@@ -304,6 +309,9 @@ impl AndroidEditorRuntime {
 
     pub(crate) fn dispatch_touch(&mut self, pointer_id: u64, phase: u8, x_dp: f32, y_dp: f32) {
         self.preserved_selection_during_composing_region = None;
+        if phase == 0 {
+            self.window.state.borrow_mut().soft_keyboard_requested = false;
+        }
         let touch_phase = match phase {
             0 => TouchPhase::Started,
             1 => TouchPhase::Moved,

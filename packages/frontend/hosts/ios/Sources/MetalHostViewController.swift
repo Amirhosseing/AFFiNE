@@ -1617,16 +1617,16 @@ final class MetalHostView: UIView, UITextInput {
   }
 
   private static let panSlopPt: CGFloat = 10.0
-  private static let topBarHeightPt: CGFloat = 53.0
 
-  func handleForwardedTouchCompletion(endedEditableTap: Bool) {
+  func handleForwardedTouchCompletion(endedEditableTap: Bool = true) {
     guard let handle = hostHandle else { return }
     syncCodeInputTraitsIfNeeded()
     syncKeyboardInputViewIfNeeded()
+    let requestedKb = affine_ios_host_take_software_keyboard_request(handle)
     if affine_ios_host_wants_software_keyboard(handle),
       !affine_ios_host_is_surface_readonly(handle)
     {
-      if endedEditableTap && !isFirstResponder && window != nil {
+      if requestedKb && endedEditableTap && !isFirstResponder && window != nil {
         _ = becomeFirstResponder()
       }
     } else if !affine_ios_host_document_selection_snapshot(handle).has_selection,
@@ -1690,22 +1690,17 @@ final class MetalHostView: UIView, UITextInput {
   override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
     guard let handle = hostHandle else { return }
     lastTouchUpTimestamp = CACurrentMediaTime()
-    var endedEditableTap = false
     for touch in touches {
       let loc = touch.location(in: self)
       let id = touchId(for: touch, remove: true)
-      let start = touchStartPoints.removeValue(forKey: id) ?? loc
+      touchStartPoints.removeValue(forKey: id)
       touchStartTimes.removeValue(forKey: id)
-      let wasPan = touchExceededPanThreshold.remove(id) != nil
-        || hypot(loc.x - start.x, loc.y - start.y) > Self.panSlopPt
+      touchExceededPanThreshold.remove(id)
       if touchForwardedToRust.remove(id) != nil {
         affine_ios_host_touch_event(handle, id, 2, Float(loc.x), Float(loc.y))
-        if !wasPan && start.y >= Self.topBarHeightPt && loc.y >= Self.topBarHeightPt {
-          endedEditableTap = true
-        }
       }
     }
-    handleForwardedTouchCompletion(endedEditableTap: endedEditableTap)
+    handleForwardedTouchCompletion()
     onInteractionWake?()
   }
 

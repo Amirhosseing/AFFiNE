@@ -306,6 +306,25 @@ pub unsafe extern "C" fn affine_ios_host_wants_software_keyboard(
         .unwrap_or(false)
 }
 
+/// Atomically consumes any edge-triggered software-keyboard request emitted during the
+/// latest touch/gesture (`Window::request_virtual_keyboard`).
+///
+/// # Safety
+/// `host` must be null or a live pointer returned by `affine_ios_host_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_take_software_keyboard_request(
+    host: *mut AffineIosHost,
+) -> bool {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return false;
+    };
+    host.editor
+        .borrow()
+        .as_ref()
+        .map(IosEditorRuntime::take_software_keyboard_request)
+        .unwrap_or(false)
+}
+
 /// # Safety
 /// `host` must be null or a live pointer returned by `affine_ios_host_create`.
 #[unsafe(no_mangle)]

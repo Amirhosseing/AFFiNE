@@ -319,6 +319,8 @@ bool affine_ios_host_database_readonly(const AffineIosHost *host);
 
 bool affine_ios_host_wants_software_keyboard(const AffineIosHost *host);
 
+bool affine_ios_host_take_software_keyboard_request(AffineIosHost *host);
+
 void affine_ios_host_set_mode(
     AffineIosHost *host,
     uint8_t mode);

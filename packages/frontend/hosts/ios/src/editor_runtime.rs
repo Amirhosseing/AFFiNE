@@ -120,7 +120,7 @@ impl IosEditorRuntime {
                     entity.update(cx, |view, cx| {
                         if !load_showcase {
                             view.load_empty_page_document(window, cx);
-                        } else {
+                        } else if !form_factor.is_touch_form_factor() {
                             view.focus_first_text_block(window, cx);
                         }
                     });
@@ -150,6 +150,7 @@ impl IosEditorRuntime {
         };
         // Render initial frame so layout and `PlatformInputHandler` are live immediately.
         runtime.window.request_frame_now();
+        runtime.window.state.borrow_mut().soft_keyboard_requested = false;
         Some(runtime)
     }
 
@@ -276,6 +277,10 @@ impl IosEditorRuntime {
             .unwrap_or(false)
     }
 
+    pub(crate) fn take_software_keyboard_request(&self) -> bool {
+        std::mem::take(&mut self.window.state.borrow_mut().soft_keyboard_requested)
+    }
+
     pub(crate) fn wants_code_input(&self) -> bool {
         self.app
             .update(|cx| {
@@ -319,6 +324,9 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn dispatch_touch(&mut self, touch_id: u64, phase: u8, x: f32, y: f32) {
+        if phase == 0 {
+            self.window.state.borrow_mut().soft_keyboard_requested = false;
+        }
         let touch_phase = match phase {
             0 => TouchPhase::Started,
             1 => TouchPhase::Moved,
@@ -789,5 +797,57 @@ mod tests {
             })
             .unwrap_or(true);
         assert!(!has_toast_after, "toast must auto-dismiss after 2500ms");
+    }
+
+    #[test]
+    fn touch_cold_start_showcase_does_not_request_keyboard_on_control_tap_and_supports_tail_undo() {
+        let mut rt =
+            IosEditorRuntime::new(390.0, 844.0, 3.0, FormFactor::Phone, true).expect("runtime");
+        assert!(
+            !rt.wants_software_keyboard() && !rt.take_software_keyboard_request(),
+            "cold-start showcase on Phone must not pre-arm software keyboard"
+        );
+
+        // Scroll down and tap empty non-text gutter / control area: keyboard stays unrequested
+        // and scroll position does not jump back to 0.
+        rt.dispatch_scroll_wheel(195.0, 400.0, 0.0, -320.0);
+        let scroll_before = rt
+            .app
+            .update(|cx| rt.view.read_with(cx, |v, _| v.scroll_y()))
+            .unwrap_or(0.0);
+        assert!(scroll_before > 100.0);
+        rt.dispatch_touch(1, 0, 8.0, 220.0);
+        rt.dispatch_touch(1, 2, 8.0, 220.0);
+        assert!(
+            !rt.take_software_keyboard_request() && !rt.wants_software_keyboard(),
+            "non-editing tap after cold start must not request software keyboard"
+        );
+        let scroll_after = rt
+            .app
+            .update(|cx| rt.view.read_with(cx, |v, _| v.scroll_y()))
+            .unwrap_or(0.0);
+        assert!((scroll_after - scroll_before).abs() < 1.0);
+
+        // Scroll to bottom, tap empty canvas space below last block -> requests keyboard;
+        // Undo + typing writes into a visible editable block (never Surface EdgelessText).
+        rt.dispatch_scroll_wheel(195.0, 400.0, 0.0, -5000.0);
+        rt.dispatch_touch(2, 0, 195.0, 800.0);
+        rt.dispatch_touch(2, 2, 195.0, 800.0);
+        assert!(
+            rt.take_software_keyboard_request() && rt.wants_software_keyboard(),
+            "tapping empty tail below page must edge-request software keyboard"
+        );
+        rt.dispatch_key_down("z", Some("z"), false, true, false, false);
+        assert!(
+            rt.wants_software_keyboard(),
+            "undoing empty-tail appended paragraph must restore editable caret and keep keyboard"
+        );
+        let zy: Vec<u16> = "ZY".encode_utf16().collect();
+        rt.insert_text(&zy);
+        let focused_text = String::from_utf16_lossy(&rt.utf16_text());
+        assert!(
+            focused_text.contains("ZY") && !focused_text.contains("Rotated"),
+            "typing after empty-tail undo must land in visible Page block, got {focused_text:?}"
+        );
     }
 }

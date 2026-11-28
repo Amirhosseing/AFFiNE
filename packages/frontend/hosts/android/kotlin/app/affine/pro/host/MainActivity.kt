@@ -343,6 +343,7 @@ object NativeBridge {
   external fun nativeGetTextInputChangeSeq(handle: Long): Long
   external fun nativeGetFocusedBlockHash(handle: Long): Long
   external fun nativeWantsSoftwareKeyboard(handle: Long): Boolean
+  external fun nativeTakeSoftwareKeyboardRequest(handle: Long): Boolean
   external fun nativeWantsCodeInput(handle: Long): Boolean
   external fun nativeGetCaretRectDpX(handle: Long): Float
   external fun nativeGetCaretRectDpY(handle: Long): Float
@@ -2587,8 +2588,9 @@ internal class AffineSurfaceView(
         if (event.actionMasked == MotionEvent.ACTION_UP) {
           drainPendingOpenUrl(context, handle)
           val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+          val requestedKb = NativeBridge.nativeTakeSoftwareKeyboardRequest(handle)
           if (NativeBridge.nativeWantsSoftwareKeyboard(handle)) {
-            if (!touchMovedBeyondSlop) {
+            if (requestedKb && !touchMovedBeyondSlop) {
               requestFocus()
               imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
             }

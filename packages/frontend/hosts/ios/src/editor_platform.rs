@@ -70,6 +70,7 @@ pub(crate) struct IosEditorWindowState {
     pub(crate) pending_text_input_changes: Vec<TextInputStateChange>,
     pub(crate) text_input_observer: Option<TextInputObserver>,
     pub(crate) frame_wake_observer: Option<Rc<dyn Fn()>>,
+    pub(crate) soft_keyboard_requested: bool,
 }
 
 /// Shared handle to the live GPUI `PlatformWindow` owned by `affine-ios-host`.
@@ -133,6 +134,7 @@ impl IosEditorWindow {
                 pending_text_input_changes: Vec::new(),
                 text_input_observer: None,
                 frame_wake_observer: None,
+                soft_keyboard_requested: false,
             })),
         })
     }
@@ -486,6 +488,10 @@ impl PlatformWindow for IosEditorWindow {
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         self.state.borrow_mut().ime_position = Some(bounds);
+    }
+
+    fn show_soft_keyboard(&self) {
+        self.state.borrow_mut().soft_keyboard_requested = true;
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
