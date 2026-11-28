@@ -432,7 +432,10 @@ impl Modifiers {
     /// On macOS, this is the command key.
     /// On Linux and Windows, this is the control key.
     pub fn secondary(&self, cx: &crate::App) -> bool {
-        if cx.platform_info().is_mac() {
+        if matches!(
+            cx.platform_info().os,
+            OperatingSystem::Mac | OperatingSystem::Ios
+        ) {
             self.platform
         } else {
             self.control

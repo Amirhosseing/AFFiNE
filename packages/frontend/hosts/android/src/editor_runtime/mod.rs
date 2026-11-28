@@ -407,12 +407,13 @@ impl AndroidEditorRuntime {
         self.app
             .update(|cx| {
                 self.view.read_with(cx, |view, _| {
+                    let Some(sel) = view.document_selection() else {
+                        return 0;
+                    };
                     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-                    if let Some(sel) = view.document_selection() {
-                        for b in sel.focus.block_id.as_bytes() {
-                            h ^= u64::from(*b);
-                            h = h.wrapping_mul(0x0100_0000_01b3);
-                        }
+                    for b in sel.focus.block_id.as_bytes() {
+                        h ^= u64::from(*b);
+                        h = h.wrapping_mul(0x0100_0000_01b3);
                     }
                     h
                 })

@@ -761,46 +761,46 @@ mod cases {
 
         // 3. Table row/column insert & delete (1 atomic undo) + same-cell click stop_capturing boundary
         s.app.update(|cx| {
-        s.window
-            .update(cx, |v, win, cx| {
-                v.focus_table_cell("tbl".into(), "row-0".into(), "col-0".into(), None, win, cx);
-                assert!(v.table_insert_row_after(win, cx));
-                let rows_after_add = match &v.page_snapshot().unwrap().block("tbl").unwrap().content {
-                    BlockContent::Table(t) => t.rows.len(),
-                    _ => 0,
-                };
-                assert_eq!(rows_after_add, 3);
-                v.history(false, win, cx).unwrap();
-                let rows_after_undo = match &v.page_snapshot().unwrap().block("tbl").unwrap().content {
-                    BlockContent::Table(t) => t.rows.len(),
-                    _ => 0,
-                };
-                assert_eq!(rows_after_undo, 2);
+      s.window
+        .update(cx, |v, win, cx| {
+          v.focus_table_cell("tbl".into(), "row-0".into(), "col-0".into(), None, win, cx);
+          assert!(v.table_insert_row_after(win, cx));
+          let rows_after_add = match &v.page_snapshot().unwrap().block("tbl").unwrap().content {
+            BlockContent::Table(t) => t.rows.len(),
+            _ => 0,
+          };
+          assert_eq!(rows_after_add, 3);
+          v.history(false, win, cx).unwrap();
+          let rows_after_undo = match &v.page_snapshot().unwrap().block("tbl").unwrap().content {
+            BlockContent::Table(t) => t.rows.len(),
+            _ => 0,
+          };
+          assert_eq!(rows_after_undo, 2);
 
-                assert!(v.table_insert_column_after(win, cx));
-                let cols_after_add = match &v.page_snapshot().unwrap().block("tbl").unwrap().content {
-                    BlockContent::Table(t) => t.columns.len(),
-                    _ => 0,
-                };
-                assert_eq!(cols_after_add, 3);
-                v.history(false, win, cx).unwrap();
+          assert!(v.table_insert_column_after(win, cx));
+          let cols_after_add = match &v.page_snapshot().unwrap().block("tbl").unwrap().content {
+            BlockContent::Table(t) => t.columns.len(),
+            _ => 0,
+          };
+          assert_eq!(cols_after_add, 3);
+          v.history(false, win, cx).unwrap();
 
-                // Same-cell click between two edits within 500ms must split undo steps.
-                v.focus_table_cell("tbl".into(), "row-0".into(), "col-0".into(), None, win, cx);
-                v.replace_text_in_range(None, "A", win, cx);
-                v.focus_table_cell("tbl".into(), "row-0".into(), "col-0".into(), None, win, cx);
-                v.replace_text_in_range(None, "B", win, cx);
-                v.history(false, win, cx).unwrap();
-                let text_after_one_undo = match &v.page_snapshot().unwrap().block("tbl").unwrap().content {
-                    BlockContent::Table(t) => t.cells[&("row-0".into(), "col-0".into())].text.plain.clone(),
-                    _ => String::new(),
-                };
-                assert!(
-                    text_after_one_undo.contains('A') && !text_after_one_undo.contains('B'),
-                    "same-cell cursor jump must call stop_capturing so undo reverts only 'B', got {text_after_one_undo:?}"
-                );
-            })
-            .unwrap();
+          // Same-cell click between two edits within 500ms must split undo steps.
+          v.focus_table_cell("tbl".into(), "row-0".into(), "col-0".into(), None, win, cx);
+          v.replace_text_in_range(None, "A", win, cx);
+          v.focus_table_cell("tbl".into(), "row-0".into(), "col-0".into(), None, win, cx);
+          v.replace_text_in_range(None, "B", win, cx);
+          v.history(false, win, cx).unwrap();
+          let text_after_one_undo = match &v.page_snapshot().unwrap().block("tbl").unwrap().content {
+            BlockContent::Table(t) => t.cells[&("row-0".into(), "col-0".into())].text.plain.clone(),
+            _ => String::new(),
+          };
+          assert!(
+            text_after_one_undo.contains('A') && !text_after_one_undo.contains('B'),
+            "same-cell cursor jump must call stop_capturing so undo reverts only 'B', got {text_after_one_undo:?}"
+          );
+        })
+        .unwrap();
     });
 
         // 4. Edgeless mindmap clipboard paste (remaps IDs & parent links, 1-step atomic undo)
@@ -1240,96 +1240,96 @@ mod cases {
             .unwrap();
 
         let inner_surface_json = serde_json::json!({
-            "elements": {
-                "w-root": {
-                    "id": "w-root",
-                    "type": "shape",
-                    "shapeType": "rect",
-                    "xywh": "[50,50,120,44]",
-                    "seed": 1,
-                    "filled": true,
-                    "text": { "delta": [{ "insert": "Web Root", "attributes": { "bold": true } }] }
-                },
-                "w-child": {
-                    "id": "w-child",
-                    "type": "shape",
-                    "shapeType": "rect",
-                    "xywh": "[240,50,120,44]",
-                    "seed": 2,
-                    "filled": true,
-                    "text": { "delta": [{ "insert": "Web Child" }] }
-                },
-                "w-mm": {
-                    "id": "w-mm",
-                    "type": "mindmap",
-                    "layoutType": 0,
-                    "style": 2,
-                    "children": {
-                        "w-root": { "index": "a0" },
-                        "w-child": { "index": "a1", "parent": "w-root" }
-                    }
-                },
-                "w-grp": {
-                    "id": "w-grp",
-                    "type": "group",
-                    "title": { "delta": [{ "insert": "Pasted Group" }] },
-                    "children": {
-                        "type": "$blocksuite:internal:native$",
-                        "value": { "w-root": true, "w-note": true }
-                    }
-                },
-                "w-conn": {
-                    "id": "w-conn",
-                    "type": "connector",
-                    "source": { "id": "w-root" },
-                    "target": { "id": "w-note" }
+        "elements": {
+            "w-root": {
+                "id": "w-root",
+                "type": "shape",
+                "shapeType": "rect",
+                "xywh": "[50,50,120,44]",
+                "seed": 1,
+                "filled": true,
+                "text": { "delta": [{ "insert": "Web Root", "attributes": { "bold": true } }] }
+            },
+            "w-child": {
+                "id": "w-child",
+                "type": "shape",
+                "shapeType": "rect",
+                "xywh": "[240,50,120,44]",
+                "seed": 2,
+                "filled": true,
+                "text": { "delta": [{ "insert": "Web Child" }] }
+            },
+            "w-mm": {
+                "id": "w-mm",
+                "type": "mindmap",
+                "layoutType": 0,
+                "style": 2,
+                "children": {
+                    "w-root": { "index": "a0" },
+                    "w-child": { "index": "a1", "parent": "w-root" }
                 }
             },
-            "blocks": [
-                {
-                    "id": "w-note",
-                    "flavour": "affine:note",
-                    "props": { "xywh": "[80,220,400,120]" },
-                    "children": [
-                        {
-                            "id": "w-h2",
-                            "flavour": "affine:paragraph",
-                            "props": {
-                                "type": "h2",
-                                "text": { "delta": [{ "insert": "Heading Bold", "attributes": { "bold": true } }] }
-                            }
-                        },
-                        {
-                            "id": "w-todo",
-                            "flavour": "affine:list",
-                            "props": {
-                                "type": "todo",
-                                "checked": true,
-                                "text": { "delta": [{ "insert": "Ship Release" }] }
-                            },
-                            "children": [
-                                {
-                                    "id": "w-nested",
-                                    "flavour": "affine:paragraph",
-                                    "props": { "type": "text", "text": { "delta": [{ "insert": "Nested detail" }] } }
-                                }
-                            ]
-                        },
-                        {
-                            "id": "w-code",
-                            "flavour": "affine:code",
-                            "props": { "language": "rust", "text": { "delta": [{ "insert": "fn main() {}" }] } }
-                        },
-                        {
-                            "id": "w-div",
-                            "flavour": "affine:divider",
-                            "props": {}
-                        }
-                    ]
+            "w-grp": {
+                "id": "w-grp",
+                "type": "group",
+                "title": { "delta": [{ "insert": "Pasted Group" }] },
+                "children": {
+                    "type": "$blocksuite:internal:native$",
+                    "value": { "w-root": true, "w-note": true }
                 }
-            ]
-        })
-        .to_string();
+            },
+            "w-conn": {
+                "id": "w-conn",
+                "type": "connector",
+                "source": { "id": "w-root" },
+                "target": { "id": "w-note" }
+            }
+        },
+        "blocks": [
+            {
+                "id": "w-note",
+                "flavour": "affine:note",
+                "props": { "xywh": "[80,220,400,120]" },
+                "children": [
+                    {
+                        "id": "w-h2",
+                        "flavour": "affine:paragraph",
+                        "props": {
+                            "type": "h2",
+                            "text": { "delta": [{ "insert": "Heading Bold", "attributes": { "bold": true } }] }
+                        }
+                    },
+                    {
+                        "id": "w-todo",
+                        "flavour": "affine:list",
+                        "props": {
+                            "type": "todo",
+                            "checked": true,
+                            "text": { "delta": [{ "insert": "Ship Release" }] }
+                        },
+                        "children": [
+                            {
+                                "id": "w-nested",
+                                "flavour": "affine:paragraph",
+                                "props": { "type": "text", "text": { "delta": [{ "insert": "Nested detail" }] } }
+                            }
+                        ]
+                    },
+                    {
+                        "id": "w-code",
+                        "flavour": "affine:code",
+                        "props": { "language": "rust", "text": { "delta": [{ "insert": "fn main() {}" }] } }
+                    },
+                    {
+                        "id": "w-div",
+                        "flavour": "affine:divider",
+                        "props": {}
+                    }
+                ]
+            }
+        ]
+    })
+    .to_string();
         let outer_mime = serde_json::json!({
             "blocksuite/surface": inner_surface_json
         })
@@ -2033,9 +2033,9 @@ mod cases {
         let mut tall_mmd = String::from("flowchart TD\n");
         for idx in 0..18 {
             tall_mmd.push_str(&format!(
-                "  Step{idx}[\"Pipeline Stage {idx}: Validation & Verification Gate\"] --> Step{}\n",
-                idx + 1
-            ));
+        "  Step{idx}[\"Pipeline Stage {idx}: Validation & Verification Gate\"] --> Step{}\n",
+        idx + 1
+      ));
         }
         let _ = query_code_preview_provider(
             CodePreviewKind::Mermaid,
@@ -2537,24 +2537,24 @@ mod cases {
         // 3. S4-P1-4: Clicking SurfaceRef switches to Edgeless and fits camera on target Frame.
         s.app.update(|cx| {
             s.window
-                .update(cx, |v, win, cx| {
-                    v.dispatch_overlay(
-                        OverlayEvent::JumpToSurfaceRef {
-                            reference: "frame-target".into(),
-                        },
-                        win,
-                        cx,
-                    );
-                    assert_eq!(v.mode, PlaygroundMode::Edgeless);
-                    let vp = win.viewport_size();
-                    let vp_size = ui::size(vp.width, vp.height - ui::px(crate::TOPBAR_HEIGHT));
-                    let (cx_w, cy_w) = v.edgeless.camera.viewport_center_world(vp_size);
-                    assert!(
-                        (cx_w - 1000.0).abs() < 2.0 && (cy_w - 750.0).abs() < 2.0,
-                        "camera must center on frame [800,600,400,300] (center 1000,750), got ({cx_w},{cy_w})"
-                    );
-                })
-                .unwrap();
+        .update(cx, |v, win, cx| {
+          v.dispatch_overlay(
+            OverlayEvent::JumpToSurfaceRef {
+              reference: "frame-target".into(),
+            },
+            win,
+            cx,
+          );
+          assert_eq!(v.mode, PlaygroundMode::Edgeless);
+          let vp = win.viewport_size();
+          let vp_size = ui::size(vp.width, vp.height - ui::px(crate::TOPBAR_HEIGHT));
+          let (cx_w, cy_w) = v.edgeless.camera.viewport_center_world(vp_size);
+          assert!(
+            (cx_w - 1000.0).abs() < 2.0 && (cy_w - 750.0).abs() < 2.0,
+            "camera must center on frame [800,600,400,300] (center 1000,750), got ({cx_w},{cy_w})"
+          );
+        })
+        .unwrap();
         });
 
         // 4. S4-P0-3: Edgeless idle paste wraps Page block slice & plain Markdown into new Notes,
@@ -2693,13 +2693,13 @@ mod cases {
             .get("overlay.table_toolbar")
             .expect("narrow viewport must show table toolbar");
         assert!(
-            (bar.bounds.height - 44.0).abs() < 0.5,
-            "narrow viewport table pill must use 44px touch height, got {}",
+            (bar.bounds.height - 52.0).abs() < 0.5,
+            "narrow viewport table bar must dock into the 52px bottom context slot, got {}",
             bar.bounds.height
         );
         assert!(
-            bar.bounds.x >= 8.0 && bar.bounds.x + bar.bounds.width <= 382.5,
-            "narrow viewport table pill must clamp inside [8, 382], got x={}, w={}",
+            bar.bounds.x >= 0.0 && bar.bounds.x + bar.bounds.width <= 390.5,
+            "narrow viewport table bar must span within [0, 390], got x={}, w={}",
             bar.bounds.x,
             bar.bounds.width
         );

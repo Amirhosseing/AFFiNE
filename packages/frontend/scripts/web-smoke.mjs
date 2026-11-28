@@ -355,8 +355,8 @@ function inputProbe(cdp) {
     const png = Buffer.from(shot.data, 'base64');
     fs.writeFileSync(screenshot, png);
     const toolbar = await evaluate(`({ focus: document.activeElement?.tagName,
-      readOnly: document.querySelector('textarea')?.readOnly, atLink: document.elementFromPoint(387,216)?.tagName })`);
-    toolbar.darkPixels = countDarkInkPixels(decodePngRgba(png), 200, 185, 525, 243);
+      readOnly: document.querySelector('textarea')?.readOnly, atLink: document.elementFromPoint(426,216)?.tagName })`);
+    toolbar.darkPixels = countDarkInkPixels(decodePngRgba(png), 175, 185, 560, 243);
     console.error({ screenshot, mirror: state, toolbar });
     throw new Error(`Expected mirrored text ${JSON.stringify(value)}, got ${JSON.stringify(state)}`);
   };
@@ -427,9 +427,9 @@ async function checkLinkField(cdp) {
   if (!paragraph.value.startsWith('This page')) {
     throw new Error(`Unable to select in the second showcase block: ${JSON.stringify(paragraph)}`);
   }
-  // The toolbar is 297 px wide and centered 46 px above the selected line; its sixth
-  // button opens the link field, which then is what the hidden textarea mirrors.
-  const link = [(from[0] + to[0]) / 2 - 148.5 + 170, 243 - 46 + 19];
+  // The toolbar is 374 px wide and centered 46 px above the selected line; its eighth
+  // button (Link) opens the link field, which then is what the hidden textarea mirrors.
+  const link = [(from[0] + to[0]) / 2 - 187 + 247, 243 - 46 + 19];
   await mouse('mouseMoved',link,0);
   await mouse('mousePressed',link,1);
   await mouse('mouseReleased',link,0);

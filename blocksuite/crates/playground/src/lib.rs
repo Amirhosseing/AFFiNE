@@ -276,7 +276,8 @@ pub struct PlaygroundView {
     pub(crate) context_paste_task: Option<Task<()>>,
     pub(crate) context_menu_target: Option<overlays::ContextTargetSnapshot>,
     pub(crate) last_opened_link_url: Option<String>,
-    pub(crate) last_link_popup_caret: Option<editor_session::DocPoint>,
+    pub(crate) last_link_popup_caret: Option<(editor_session::DocPoint, u64)>,
+    pub(crate) keyboard_toolbar_forced: Option<bool>,
     pub(crate) overlays: Overlays,
     pub(crate) equation_snapshot: Option<blocksuite_playground_doc::session::SelectionSnapshot>,
     pub(crate) calendar_clock: Option<CalendarClockFn>,
@@ -438,6 +439,7 @@ impl PlaygroundView {
             context_menu_target: None,
             last_opened_link_url: None,
             last_link_popup_caret: None,
+            keyboard_toolbar_forced: None,
             overlays: Overlays::new(),
             equation_snapshot: None,
             calendar_clock: None,
@@ -641,6 +643,7 @@ impl PlaygroundView {
         if self.page_readonly != readonly {
             self.page_readonly = readonly;
             if readonly {
+                self.keyboard_toolbar_forced = None;
                 self.overlays.set_keyboard_toolbar_visible(false);
                 self.overlays.close_keyboard_toolbar_panel();
             }
@@ -6206,25 +6209,19 @@ pub(crate) mod tests {
         // `meta.pages` via `edit_document` (triggering another `refresh_document`). Unlinked
         // pending intent must keep the exact same `rec_id`, and zero orphan child pages exist.
         session.view(|view, cx| {
-            view.edit_document(cx, |_| {});
-            assert!(
-                view.document().workspace.page(&rec_id).is_none(),
-                "failed root write must not create an orphan child page"
-            );
-            let preserved = view
-                .query_linked_docs(&directory::DocQueryRequest::new(
-                    "Native BlockSuite Playground",
-                    10,
-                ))
-                .expect("query under corrupted meta.pages");
-            assert!(
-                preserved
-                    .items
-                    .iter()
-                    .any(|item| item.doc.id.as_str() == HOME_PAGE_ID),
-                "refresh_document must preserve existing directory entries when list_pages returns Err"
-            );
-        });
+      view.edit_document(cx, |_| {});
+      assert!(
+        view.document().workspace.page(&rec_id).is_none(),
+        "failed root write must not create an orphan child page"
+      );
+      let preserved = view
+        .query_linked_docs(&directory::DocQueryRequest::new("Native BlockSuite Playground", 10))
+        .expect("query under corrupted meta.pages");
+      assert!(
+        preserved.items.iter().any(|item| item.doc.id.as_str() == HOME_PAGE_ID),
+        "refresh_document must preserve existing directory entries when list_pages returns Err"
+      );
+    });
         let repair_commits = session.view(|view, cx| {
             view.edit_document(cx, |doc| {
                 let root = doc.workspace.root_mut();
@@ -7987,11 +7984,11 @@ pub(crate) mod tests {
             let block = layout.block("p-latex").expect("p-latex laid out");
             let body_text = block.body.text.as_ref().expect("p-latex body text");
             let deco = body_text
-                .layout
-                .decorations()
-                .iter()
-                .find(|d| matches!(&d.kind, crate::rich_text::DecorationKind::LatexChip(l) if l == "x^2"))
-                .expect("inline latex chip decoration");
+        .layout
+        .decorations()
+        .iter()
+        .find(|d| matches!(&d.kind, crate::rich_text::DecorationKind::LatexChip(l) if l == "x^2"))
+        .expect("inline latex chip decoration");
             let geom = page_geometry(1024.0);
             point(
                 px(geom.column_x
@@ -8654,11 +8651,11 @@ pub(crate) mod tests {
             let mut out = b"%PDF-1.4\n".to_vec();
             let mut offsets = vec![0usize];
             let objs: [&[u8]; 4] = [
-                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>\nendobj\n",
-                b"4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n",
-            ];
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n",
+      ];
             for obj in objs {
                 offsets.push(out.len());
                 out.extend_from_slice(obj);

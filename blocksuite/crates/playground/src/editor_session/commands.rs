@@ -277,7 +277,9 @@ impl PlaygroundView {
             let (rich, _) = page.read_editable_text(id)?;
             let (_, tail) = split_delta(&rich.delta, from)?;
             let (part, _) = split_delta(&tail, to - from)?;
-            marked &= part.iter().all(|op|matches!(op,TextDeltaOp::Insert{format:Some(f),..} if f.get(key)==Some(&Any::True)));
+            marked &= part
+        .iter()
+        .all(|op| matches!(op,TextDeltaOp::Insert{format:Some(f),..} if f.get(key)==Some(&Any::True)));
             let prop = if matches!(block.body.kind, block_flow::FlowKind::Title) {
                 "prop:title"
             } else {

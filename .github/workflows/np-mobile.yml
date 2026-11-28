@@ -278,6 +278,18 @@ jobs:
           kotlin -J-Djava.library.path="$PWD/packages/frontend/target/debug" \
             -cp "/tmp/affine-android-kotlin:$ANDROID_JAR" \
             ImeHostParityCheckKt
+          ./packages/frontend/hosts/android/scripts/package-debug-apk.sh /tmp/android-apk
+          rm -rf /tmp/android-apk/work
+          sha256sum /tmp/android-apk/AffineAndroidHost-debug.apk | tee /tmp/android-apk/AffineAndroidHost-debug.apk.sha256
+
+      - name: Upload signed Android debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-debug-apk
+          path: |
+            /tmp/android-apk/AffineAndroidHost-debug.apk
+            /tmp/android-apk/AffineAndroidHost-debug.apk.sha256
+          if-no-files-found: error
 
   ios-host:
     name: iOS Thin Host (Rust staticlib & Swift Simulator Link)

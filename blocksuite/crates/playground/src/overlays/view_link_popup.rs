@@ -9,7 +9,7 @@ use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
 use crate::{
     FormFactor, PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
-    block_flow::{FlowBlock, FlowLayout, FlowRect, FlowTextLayout, page_geometry},
+    block_flow::{FlowBlock, FlowLayout, FlowRect, FlowTextLayout},
     editor_session::{DocPoint, DocumentSelection},
     rich_text::DecorationKind,
 };
@@ -73,6 +73,46 @@ fn link_range_at(
         found = Some((run_start, run_end, url));
     }
     found
+}
+
+/// Collect all live UTF-16 sub-ranges inside `[clamp_start, clamp_end)` whose `link`
+/// attribute equals `expected_url`.
+fn matching_link_subranges(
+    rich: &blocksuite_playground_doc::read::RichText,
+    clamp_start: usize,
+    clamp_end: usize,
+    expected_url: &str,
+) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    for op in &rich.delta {
+        let TextDeltaOp::Insert { insert, format } = op else {
+            continue;
+        };
+        let len = match insert {
+            TextInsert::Text(s) => s.encode_utf16().count(),
+            TextInsert::Embed(_) => 1,
+        };
+        let next = pos + len;
+        let matches_url = format.as_ref().is_some_and(
+            |attrs| matches!(attrs.get("link"), Some(Any::String(u)) if u == expected_url),
+        );
+        if matches_url {
+            let s = pos.max(clamp_start);
+            let e = next.min(clamp_end);
+            if s < e {
+                if let Some(last) = out.last_mut()
+                    && last.1 == s
+                {
+                    last.1 = e;
+                } else {
+                    out.push((s, e));
+                }
+            }
+        }
+        pos = next;
+    }
+    out
 }
 
 /// Find an inline `LinkedPage` reference chip at UTF-16 `offset` (or immediately before caret).
@@ -161,17 +201,33 @@ impl PlaygroundView {
             );
             match &deco.kind {
                 DecorationKind::ReferenceChip(r) if !r.page_id.is_empty() => {
-                    let Some(hit) = block.hit_text(wx, wy) else {
-                        continue;
+                    let mid_wx = block.x
+                        + text.x
+                        + f32::from(deco.bounds.origin.x)
+                        + f32::from(deco.bounds.size.width) * 0.5;
+                    let hit = block
+                        .hit_text(wx, wy)
+                        .or_else(|| block.hit_text(mid_wx, wy))?;
+                    let match_ref = |o: usize| {
+                        reference_at(&doc_text, o)
+                            .filter(|(_, pid)| pid == &r.page_id)
+                            .map(|(pos, _)| pos)
                     };
-                    let off = reference_at(&doc_text, hit.utf16_offset as usize)
+                    let off = match_ref(hit.utf16_offset as usize)
                         .or_else(|| {
                             hit.utf16_offset
                                 .checked_sub(1)
-                                .and_then(|o| reference_at(&doc_text, o as usize))
+                                .and_then(|o| match_ref(o as usize))
                         })
-                        .map(|(o, _)| o)
-                        .unwrap_or(hit.utf16_offset as usize);
+                        .or_else(|| {
+                            block.hit_text(mid_wx, wy).and_then(|m| {
+                                match_ref(m.utf16_offset as usize).or_else(|| {
+                                    m.utf16_offset
+                                        .checked_sub(1)
+                                        .and_then(|o| match_ref(o as usize))
+                                })
+                            })
+                        })?;
                     let title =
                         self.resolve_ref_title(&r.page_id, r.title.as_deref().unwrap_or(""));
                     return Some((
@@ -185,21 +241,30 @@ impl PlaygroundView {
                     ));
                 }
                 DecorationKind::Link(url) if !url.is_empty() => {
-                    let Some(hit) = block.hit_text(wx, wy) else {
-                        continue;
-                    };
-                    let (start, end, resolved_url) =
-                        link_range_at(&doc_text, hit.utf16_offset as usize)
-                            .or_else(|| {
-                                hit.utf16_offset
-                                    .checked_sub(1)
-                                    .and_then(|o| link_range_at(&doc_text, o as usize))
+                    let mid_wx = block.x
+                        + text.x
+                        + f32::from(deco.bounds.origin.x)
+                        + f32::from(deco.bounds.size.width) * 0.5;
+                    let hit = block
+                        .hit_text(wx, wy)
+                        .or_else(|| block.hit_text(mid_wx, wy))?;
+                    let match_link =
+                        |o: usize| link_range_at(&doc_text, o).filter(|(_, _, u)| u == url);
+                    let (start, end, resolved_url) = match_link(hit.utf16_offset as usize)
+                        .or_else(|| {
+                            hit.utf16_offset
+                                .checked_sub(1)
+                                .and_then(|o| match_link(o as usize))
+                        })
+                        .or_else(|| {
+                            block.hit_text(mid_wx, wy).and_then(|m| {
+                                match_link(m.utf16_offset as usize).or_else(|| {
+                                    m.utf16_offset
+                                        .checked_sub(1)
+                                        .and_then(|o| match_link(o as usize))
+                                })
                             })
-                            .unwrap_or((
-                                hit.utf16_offset as usize,
-                                (hit.utf16_offset as usize) + 1,
-                                url.clone(),
-                            ));
+                        })?;
                     return Some((
                         LinkPopupTarget::Link {
                             block_id: block.block_id.clone(),
@@ -216,6 +281,19 @@ impl PlaygroundView {
         None
     }
 
+    fn editable_prop_for_block(&self, block_id: &str) -> &'static str {
+        if self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.root.as_ref())
+            .is_some_and(|r| r.id == block_id)
+        {
+            "prop:title"
+        } else {
+            "prop:text"
+        }
+    }
+
     /// Hit-test an inline link or `@reference` chip at screen `(x, y)` for the lightweight capsule.
     pub(crate) fn hit_link_popup_target_at(
         &self,
@@ -227,7 +305,7 @@ impl PlaygroundView {
             return None;
         }
         let layout = self.flow_layout()?;
-        let geom = page_geometry(f32::from(window.viewport_size().width));
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
         let wx = x - geom.column_x;
         let wy = y - TOPBAR_HEIGHT + self.scroll_y;
         for block in &layout.blocks {
@@ -284,10 +362,45 @@ impl PlaygroundView {
         }
     }
 
-    /// Sync caret-triggered link/reference popup when a collapsed caret lands on a link or chip.
+    /// Sync caret-triggered link/reference popup when a collapsed caret lands on a link or chip,
+    /// and re-validate any open hover/caret popup whenever the document revision advances.
     pub(crate) fn sync_link_popup_for_caret(&mut self, layout: &FlowLayout, now_ms: f64) {
         if self.mode != PlaygroundMode::Page {
             return;
+        }
+        let page_rev = self.page().map_or(0, |p| p.revision());
+        if let Some(existing) = self
+            .overlays
+            .link_popup()
+            .map(|p| (p.target.clone(), p.from_hover))
+            && existing.1
+        {
+            let still_valid = self
+                .page()
+                .and_then(|page| page.read_editable_text(existing.0.block_id()).ok())
+                .is_some_and(|(doc_text, _)| match &existing.0 {
+                    LinkPopupTarget::Link {
+                        start_utf16,
+                        end_utf16,
+                        url,
+                        ..
+                    } => {
+                        let spans =
+                            matching_link_subranges(&doc_text, *start_utf16, *end_utf16, url);
+                        spans.len() == 1 && spans[0] == (*start_utf16, *end_utf16)
+                    }
+                    LinkPopupTarget::Reference {
+                        utf16_offset,
+                        page_id,
+                        ..
+                    } => {
+                        reference_at(&doc_text, *utf16_offset).as_ref()
+                            == Some(&(*utf16_offset, page_id.clone()))
+                    }
+                });
+            if !still_valid {
+                self.overlays.close_link_popup(now_ms);
+            }
         }
         let Some(sel) = self.editor.selection.as_ref().filter(|s| s.empty()) else {
             self.last_link_popup_caret = None;
@@ -296,10 +409,11 @@ impl PlaygroundView {
             }
             return;
         };
-        if self.last_link_popup_caret.as_ref() == Some(&sel.focus) {
+        let caret_key = (sel.focus.clone(), page_rev);
+        if self.last_link_popup_caret.as_ref() == Some(&caret_key) {
             return;
         }
-        self.last_link_popup_caret = Some(sel.focus.clone());
+        self.last_link_popup_caret = Some(caret_key);
         let block_id = &sel.focus.block_id;
         let offset = sel.focus.offset() as usize;
         let Some(page) = self.page() else {
@@ -382,17 +496,42 @@ impl PlaygroundView {
                     block_id,
                     start_utf16,
                     end_utf16,
-                    ..
+                    url,
                 },
             ) => {
                 self.overlays.close_link_popup(now_ms);
                 if self.page_readonly {
                     return true;
                 }
+                let live_spans = self
+                    .page()
+                    .and_then(|p| p.read_editable_text(&block_id).ok())
+                    .map(|(doc_text, _)| {
+                        matching_link_subranges(&doc_text, start_utf16, end_utf16, &url)
+                    })
+                    .unwrap_or_default();
+                let caret_off = self
+                    .editor
+                    .selection
+                    .as_ref()
+                    .filter(|s| s.focus.block_id == block_id)
+                    .map(|s| s.focus.offset() as usize);
+                let Some((live_start, live_end)) = caret_off
+                    .and_then(|off| {
+                        live_spans
+                            .iter()
+                            .copied()
+                            .find(|(s, e)| off >= *s && off <= *e)
+                    })
+                    .or_else(|| live_spans.first().copied())
+                else {
+                    cx.notify();
+                    return true;
+                };
                 self.select_document_range(
                     DocumentSelection {
-                        anchor: DocPoint::new(&block_id, start_utf16 as u64),
-                        focus: DocPoint::new(&block_id, end_utf16 as u64),
+                        anchor: DocPoint::new(&block_id, live_start as u64),
+                        focus: DocPoint::new(&block_id, live_end as u64),
                     },
                     window,
                     cx,
@@ -427,6 +566,17 @@ impl PlaygroundView {
                 if self.page_readonly {
                     return true;
                 }
+                let still_matches = self
+                    .page()
+                    .and_then(|p| p.read_editable_text(&block_id).ok())
+                    .is_some_and(|(doc_text, _)| {
+                        reference_at(&doc_text, utf16_offset).as_ref()
+                            == Some(&(utf16_offset, page_id.clone()))
+                    });
+                if !still_matches {
+                    cx.notify();
+                    return true;
+                }
                 let Some(snapshot) = self.snapshot.clone() else {
                     return true;
                 };
@@ -437,13 +587,14 @@ impl PlaygroundView {
                 else {
                     return true;
                 };
+                let prop_key = self.editable_prop_for_block(&block_id);
                 let parent_id = parent.id.clone();
                 let new_id = self.fresh_block_id();
                 let before = self.selection_snapshot();
                 let now = now_ms as u64;
                 if let Ok(page) = self.page_mut()
                     && let Ok(commit) = page.structural_edit(now, |page| {
-                        page.remove_text(&block_id, "prop:text", utf16_offset as u64, 1, now)?;
+                        page.remove_text(&block_id, prop_key, utf16_offset as u64, 1, now)?;
                         page.add_block(
                             &new_id,
                             BlockSpec::EmbedLinkedDoc {
@@ -473,27 +624,42 @@ impl PlaygroundView {
                     block_id,
                     start_utf16,
                     end_utf16,
-                    ..
+                    url,
                 },
             ) => {
                 self.overlays.close_link_popup(now_ms);
                 if self.page_readonly {
                     return true;
                 }
+                let live_spans = self
+                    .page()
+                    .and_then(|p| p.read_editable_text(&block_id).ok())
+                    .map(|(doc_text, _)| {
+                        matching_link_subranges(&doc_text, start_utf16, end_utf16, &url)
+                    })
+                    .unwrap_or_default();
+                if live_spans.is_empty() {
+                    cx.notify();
+                    return true;
+                }
+                let prop_key = self.editable_prop_for_block(&block_id);
                 let before = self.selection_snapshot();
                 let now = now_ms as u64;
-                let len = end_utf16.saturating_sub(start_utf16) as u64;
-                if len > 0
-                    && let Ok(page) = self.page_mut()
+                if let Ok(page) = self.page_mut()
                     && let Ok(commit) = page.structural_edit(now, |page| {
-                        page.format_text(
-                            &block_id,
-                            "prop:text",
-                            start_utf16 as u64,
-                            len,
-                            TextAttributes::from([("link".to_string(), Any::Null)]),
-                            now,
-                        )?;
+                        for (seg_start, seg_end) in &live_spans {
+                            let seg_len = seg_end.saturating_sub(*seg_start) as u64;
+                            if seg_len > 0 {
+                                page.format_text(
+                                    &block_id,
+                                    prop_key,
+                                    *seg_start as u64,
+                                    seg_len,
+                                    TextAttributes::from([("link".to_string(), Any::Null)]),
+                                    now,
+                                )?;
+                            }
+                        }
                         Ok(())
                     })
                 {
@@ -511,6 +677,7 @@ impl PlaygroundView {
                 LinkPopupTarget::Reference {
                     block_id,
                     utf16_offset,
+                    page_id,
                     ..
                 },
             ) => {
@@ -518,11 +685,23 @@ impl PlaygroundView {
                 if self.page_readonly {
                     return true;
                 }
+                let still_matches = self
+                    .page()
+                    .and_then(|p| p.read_editable_text(&block_id).ok())
+                    .is_some_and(|(doc_text, _)| {
+                        reference_at(&doc_text, utf16_offset).as_ref()
+                            == Some(&(utf16_offset, page_id.clone()))
+                    });
+                if !still_matches {
+                    cx.notify();
+                    return true;
+                }
+                let prop_key = self.editable_prop_for_block(&block_id);
                 let before = self.selection_snapshot();
                 let now = now_ms as u64;
                 if let Ok(page) = self.page_mut()
                     && let Ok(commit) = page.structural_edit(now, |page| {
-                        page.remove_text(&block_id, "prop:text", utf16_offset as u64, 1, now)?;
+                        page.remove_text(&block_id, prop_key, utf16_offset as u64, 1, now)?;
                         Ok(())
                     })
                 {

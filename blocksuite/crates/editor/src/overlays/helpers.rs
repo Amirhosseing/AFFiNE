@@ -177,6 +177,7 @@ impl Overlays {
         self.bookmark = None;
         self.context_menu = None;
         self.context_toast = None;
+        self.keyboard_toolbar.visible = false;
         self.keyboard_toolbar.close_transient();
         self.format_cache = None;
     }

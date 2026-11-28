@@ -182,6 +182,10 @@ impl PlaygroundView {
             || self.overlays.equation_editor().is_some()
             || self.overlays.link_field().is_some()
             || self.overlays.slash_menu().is_some()
+            || self.overlays.link_popup().is_some()
+            || self.overlays.linked_doc_menu().is_some()
+            || self.doc_panel_tab.is_some()
+            || self.overlays.context_menu().is_some()
     }
 
     fn is_motion_suppressing_menu(&self, window: &Window) -> bool {
@@ -912,18 +916,19 @@ mod tests {
         hw.request_frame();
 
         app.update(|cx| {
-            win.update(cx, |v, w, _| {
-                let g = v.document_selection_geometry(w);
-                assert!(g.has_selection && g.is_collapsed);
-                assert_ne!(g.action_mask & SELECTION_ACTION_PASTE, 0);
-                assert!(
-                    g.menu_request_seq > seq_before,
-                    "long-pressing an empty editable paragraph must bump menu_request_seq (before={seq_before}, after={})",
-                    g.menu_request_seq
-                );
-            })
-            .unwrap();
-        });
+      win
+        .update(cx, |v, w, _| {
+          let g = v.document_selection_geometry(w);
+          assert!(g.has_selection && g.is_collapsed);
+          assert_ne!(g.action_mask & SELECTION_ACTION_PASTE, 0);
+          assert!(
+            g.menu_request_seq > seq_before,
+            "long-pressing an empty editable paragraph must bump menu_request_seq (before={seq_before}, after={})",
+            g.menu_request_seq
+          );
+        })
+        .unwrap();
+    });
     }
 
     #[test]

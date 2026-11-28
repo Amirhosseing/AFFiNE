@@ -255,6 +255,10 @@ impl IosEditorRuntime {
             });
         });
         self.window.request_frame_now();
+        ui::PlatformWindow::text_input_state_changed(
+            &self.window,
+            TextInputStateChange::SelectionChanged,
+        );
     }
 
     #[cfg(test)]
@@ -303,6 +307,10 @@ impl IosEditorRuntime {
             });
         });
         self.window.request_frame_now();
+        ui::PlatformWindow::text_input_state_changed(
+            &self.window,
+            TextInputStateChange::SelectionChanged,
+        );
     }
 
     pub(crate) fn reset_empty_document(&mut self) {
@@ -596,6 +604,10 @@ impl IosEditorRuntime {
                 .update(cx, |view, _, cx| view.set_page_readonly(readonly, cx));
         });
         self.window.request_frame_now();
+        ui::PlatformWindow::text_input_state_changed(
+            &self.window,
+            TextInputStateChange::SelectionChanged,
+        );
     }
 
     pub(crate) fn is_surface_readonly(&self) -> bool {
@@ -911,14 +923,7 @@ mod tests {
             rt.take_software_keyboard_request() && rt.wants_software_keyboard(),
             "tapping empty tail below page must edge-request software keyboard"
         );
-        rt.dispatch_key_down(
-            "z",
-            Some("z"),
-            false,
-            cfg!(target_os = "macos"),
-            !cfg!(target_os = "macos"),
-            false,
-        );
+        rt.dispatch_key_down("z", Some("z"), false, true, false, false);
         let _ = rt.render_frame(3.1);
         assert!(
             !rt.wants_software_keyboard(),

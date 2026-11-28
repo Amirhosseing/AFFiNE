@@ -2127,109 +2127,109 @@ mod tests {
         hw.request_frame();
 
         app.update(|cx| {
-            win.update(cx, |view, window, cx| {
-                assert!(view.edgeless_begin_inline_edit("edge-shape", window, cx));
-                let layout_bounds = view.edgeless_label_layout_screen_bounds(window).unwrap();
-                assert!(
-                    (f32::from(layout_bounds.origin.x) - (-100.0)).abs() < 0.01
-                        && (f32::from(layout_bounds.size.width) - 300.0).abs() < 0.01,
-                    "unclamped shape layout bounds must stay at [-100, 200], got {layout_bounds:?}"
-                );
-                let ed = view.edgeless.authoring.label_editor().unwrap();
-                let laid = layout_label_editor_paragraph(ed, 300.0, 1.0, view.theme, window).unwrap();
-                let (ox, oy) =
-                    label_editor_text_origin(ed, 100.0, f32::from(laid.size().height), 1.0);
-                // Centered glyph line midpoint inside [-100, 200] must sit at screen x = 50.0 (not 158.0).
-                let line = &laid.lines()[0];
-                let line_left = -100.0 + ox + f32::from(line.x);
-                let line_center = line_left + f32::from(line.width) * 0.5;
-                assert!(
-                    (line_center - 50.0).abs() < 1.0,
-                    "centered shape label at [-100, 200] must stay centered at x=50, got {line_center}"
-                );
-                // Clicking just left vs right of x=50.0 hits offset 1 ('A'|'B'), not clamped offset 0.
-                let click_y = crate::TOPBAR_HEIGHT + 100.0 + oy + f32::from(laid.size().height) * 0.5;
-                view.on_edgeless_left_down(&mouse_down(50.0, click_y, 1), window, cx);
-                let caret = view.edgeless.authoring.label_editor().unwrap().input.selection.start;
-                assert_eq!(caret, 1, "clicking x=50 center of 'AB' must place caret between A and B");
+            win
+        .update(cx, |view, window, cx| {
+          assert!(view.edgeless_begin_inline_edit("edge-shape", window, cx));
+          let layout_bounds = view.edgeless_label_layout_screen_bounds(window).unwrap();
+          assert!(
+            (f32::from(layout_bounds.origin.x) - (-100.0)).abs() < 0.01
+              && (f32::from(layout_bounds.size.width) - 300.0).abs() < 0.01,
+            "unclamped shape layout bounds must stay at [-100, 200], got {layout_bounds:?}"
+          );
+          let ed = view.edgeless.authoring.label_editor().unwrap();
+          let laid = layout_label_editor_paragraph(ed, 300.0, 1.0, view.theme, window).unwrap();
+          let (ox, oy) = label_editor_text_origin(ed, 100.0, f32::from(laid.size().height), 1.0);
+          // Centered glyph line midpoint inside [-100, 200] must sit at screen x = 50.0 (not 158.0).
+          let line = &laid.lines()[0];
+          let line_left = -100.0 + ox + f32::from(line.x);
+          let line_center = line_left + f32::from(line.width) * 0.5;
+          assert!(
+            (line_center - 50.0).abs() < 1.0,
+            "centered shape label at [-100, 200] must stay centered at x=50, got {line_center}"
+          );
+          // Clicking just left vs right of x=50.0 hits offset 1 ('A'|'B'), not clamped offset 0.
+          let click_y = crate::TOPBAR_HEIGHT + 100.0 + oy + f32::from(laid.size().height) * 0.5;
+          view.on_edgeless_left_down(&mouse_down(50.0, click_y, 1), window, cx);
+          let caret = view.edgeless.authoring.label_editor().unwrap().input.selection.start;
+          assert_eq!(
+            caret, 1,
+            "clicking x=50 center of 'AB' must place caret between A and B"
+          );
 
-                // 2. At 25% zoom, a 16px shape label lays out at 4px (not clamped to 6px).
-                view.edgeless.camera.zoom = 0.25;
-                let ed = view.edgeless.authoring.label_editor().unwrap();
-                let laid_100 =
-                    layout_label_editor_paragraph(ed, 300.0, 1.0, view.theme, window).unwrap();
-                let laid_25 =
-                    layout_label_editor_paragraph(ed, 75.0, 0.25, view.theme, window).unwrap();
-                let ratio =
-                    f32::from(laid_25.size().height) / f32::from(laid_100.size().height).max(1.0);
-                assert!(
-                    (ratio - 0.25).abs() < 0.05,
-                    "25% zoom shape label height must scale by 0.25 (4px vs 16px), got ratio {ratio}"
-                );
-                view.edgeless_commit_inline_edit(window, cx);
+          // 2. At 25% zoom, a 16px shape label lays out at 4px (not clamped to 6px).
+          view.edgeless.camera.zoom = 0.25;
+          let ed = view.edgeless.authoring.label_editor().unwrap();
+          let laid_100 = layout_label_editor_paragraph(ed, 300.0, 1.0, view.theme, window).unwrap();
+          let laid_25 = layout_label_editor_paragraph(ed, 75.0, 0.25, view.theme, window).unwrap();
+          let ratio = f32::from(laid_25.size().height) / f32::from(laid_100.size().height).max(1.0);
+          assert!(
+            (ratio - 0.25).abs() < 0.05,
+            "25% zoom shape label height must scale by 0.25 (4px vs 16px), got ratio {ratio}"
+          );
+          view.edgeless_commit_inline_edit(window, cx);
 
-                // 3. Free-endpoint CreateConnector preview curve control points match committed Curve.
-                let (s, c1, c2, e) = preview_curve_cubic(
-                    None,
-                    None,
-                    (100.0, 120.0),
-                    None,
-                    None,
-                    (400.0, 240.0),
-                    &view.edgeless.authoring.painted_items,
-                );
-                assert_eq!(s, (100.0, 120.0));
-                assert_eq!(e, (400.0, 240.0));
-                // dx = 300 > dy = 120 => horizontal tangents of 2/3 * dx = 200 -> c1=(300,120), c2=(200,240).
-                assert!((c1.0 - 300.0).abs() < 0.01 && (c1.1 - 120.0).abs() < 0.01);
-                assert!((c2.0 - 200.0).abs() < 0.01 && (c2.1 - 240.0).abs() < 0.01);
+          // 3. Free-endpoint CreateConnector preview curve control points match committed Curve.
+          let (s, c1, c2, e) = preview_curve_cubic(
+            None,
+            None,
+            (100.0, 120.0),
+            None,
+            None,
+            (400.0, 240.0),
+            &view.edgeless.authoring.painted_items,
+          );
+          assert_eq!(s, (100.0, 120.0));
+          assert_eq!(e, (400.0, 240.0));
+          // dx = 300 > dy = 120 => horizontal tangents of 2/3 * dx = 200 -> c1=(300,120), c2=(200,240).
+          assert!((c1.0 - 300.0).abs() < 0.01 && (c1.1 - 120.0).abs() < 0.01);
+          assert!((c2.0 - 200.0).abs() < 0.01 && (c2.1 - 240.0).abs() < 0.01);
 
-                // 4. Code block mixed-indent Shift+Tab (" a\n  b" -> " a\nb") + single-step undo.
-                view.set_mode(crate::PlaygroundMode::Page, window, cx);
-                let note_id = view
-                    .snapshot
-                    .as_ref()
-                    .unwrap()
-                    .root
-                    .as_ref()
-                    .unwrap()
-                    .children
-                    .iter()
-                    .find(|c| c.is_page_visible_note())
-                    .unwrap()
-                    .id
-                    .clone();
-                let commit = view
-                    .page_mut()
-                    .unwrap()
-                    .structural_edit(2, |page| {
-                        page.add_block(
-                            "code-mix",
-                            blocksuite_playground_doc::schema::BlockSpec::Code {
-                                text: " a\n  b".into(),
-                                language: None,
-                                caption: String::new(),
-                            },
-                            Some(&note_id),
-                            Some(0),
-                            2,
-                        )?;
-                        Ok(())
-                    })
-                    .unwrap()
-                    .unwrap();
-                view.did_edit(Some(commit), None, window, cx);
-                let sel = blocksuite_editor::editor_session::DocumentSelection {
-                    anchor: blocksuite_editor::editor_session::DocPoint::new("code-mix", 0),
-                    focus: blocksuite_editor::editor_session::DocPoint::new("code-mix", 6),
-                };
-                view.indent_code_block(sel, true, window, cx).unwrap();
-                assert_eq!(view.block_text("code-mix"), Some(" a\nb"));
-                let undo = view.page_mut().unwrap().undo().unwrap().unwrap();
-                view.did_edit(Some(undo), None, window, cx);
-                assert_eq!(view.block_text("code-mix"), Some(" a\n  b"));
+          // 4. Code block mixed-indent Shift+Tab (" a\n  b" -> " a\nb") + single-step undo.
+          view.set_mode(crate::PlaygroundMode::Page, window, cx);
+          let note_id = view
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .root
+            .as_ref()
+            .unwrap()
+            .children
+            .iter()
+            .find(|c| c.is_page_visible_note())
+            .unwrap()
+            .id
+            .clone();
+          let commit = view
+            .page_mut()
+            .unwrap()
+            .structural_edit(2, |page| {
+              page.add_block(
+                "code-mix",
+                blocksuite_playground_doc::schema::BlockSpec::Code {
+                  text: " a\n  b".into(),
+                  language: None,
+                  caption: String::new(),
+                },
+                Some(&note_id),
+                Some(0),
+                2,
+              )?;
+              Ok(())
             })
+            .unwrap()
             .unwrap();
+          view.did_edit(Some(commit), None, window, cx);
+          let sel = blocksuite_editor::editor_session::DocumentSelection {
+            anchor: blocksuite_editor::editor_session::DocPoint::new("code-mix", 0),
+            focus: blocksuite_editor::editor_session::DocPoint::new("code-mix", 6),
+          };
+          view.indent_code_block(sel, true, window, cx).unwrap();
+          assert_eq!(view.block_text("code-mix"), Some(" a\nb"));
+          let undo = view.page_mut().unwrap().undo().unwrap().unwrap();
+          view.did_edit(Some(undo), None, window, cx);
+          assert_eq!(view.block_text("code-mix"), Some(" a\n  b"));
+        })
+        .unwrap();
         });
     }
 
@@ -2446,53 +2446,33 @@ mod tests {
 
         // Click off-center near 'A' `(420, top + 160)`, center `(420, top + 180)`, and off-center near 'D' `(420, top + 200)`!
         app.update(|cx| {
-            win.update(cx, |view, window, cx| {
-                view.on_edgeless_left_down(&mouse_down(420.0, top + 160.0, 1), window, cx);
-                let sel_head = view
-                    .edgeless
-                    .authoring
-                    .label_editor()
-                    .unwrap()
-                    .input
-                    .selection
-                    .clone();
-                assert!(
-                    sel_head.start == sel_head.end && sel_head.start <= 1,
-                    "off-center upper click (420, 160) on 90° 'ABCD' must map before B (<= 1), got {sel_head:?}"
-                );
+      win
+        .update(cx, |view, window, cx| {
+          view.on_edgeless_left_down(&mouse_down(420.0, top + 160.0, 1), window, cx);
+          let sel_head = view.edgeless.authoring.label_editor().unwrap().input.selection.clone();
+          assert!(
+            sel_head.start == sel_head.end && sel_head.start <= 1,
+            "off-center upper click (420, 160) on 90° 'ABCD' must map before B (<= 1), got {sel_head:?}"
+          );
 
-                view.on_edgeless_left_down(&mouse_down(420.0, top + 180.0, 1), window, cx);
-                let sel_mid = view
-                    .edgeless
-                    .authoring
-                    .label_editor()
-                    .unwrap()
-                    .input
-                    .selection
-                    .clone();
-                assert_eq!(
-                    sel_mid,
-                    2..2,
-                    "clicking between rotated B and C at center (420, 180) must place caret at UTF-16 offset 2"
-                );
+          view.on_edgeless_left_down(&mouse_down(420.0, top + 180.0, 1), window, cx);
+          let sel_mid = view.edgeless.authoring.label_editor().unwrap().input.selection.clone();
+          assert_eq!(
+            sel_mid,
+            2..2,
+            "clicking between rotated B and C at center (420, 180) must place caret at UTF-16 offset 2"
+          );
 
-                view.on_edgeless_left_down(&mouse_down(420.0, top + 200.0, 1), window, cx);
-                let sel_tail = view
-                    .edgeless
-                    .authoring
-                    .label_editor()
-                    .unwrap()
-                    .input
-                    .selection
-                    .clone();
-                assert!(
-                    sel_tail.start == sel_tail.end && sel_tail.start >= 3,
-                    "off-center lower click (420, 200) on 90° 'ABCD' must map after C (>= 3), got {sel_tail:?}"
-                );
-                view.edgeless_commit_inline_edit(window, cx);
-            })
-            .unwrap();
-        });
+          view.on_edgeless_left_down(&mouse_down(420.0, top + 200.0, 1), window, cx);
+          let sel_tail = view.edgeless.authoring.label_editor().unwrap().input.selection.clone();
+          assert!(
+            sel_tail.start == sel_tail.end && sel_tail.start >= 3,
+            "off-center lower click (420, 200) on 90° 'ABCD' must map after C (>= 3), got {sel_tail:?}"
+          );
+          view.edgeless_commit_inline_edit(window, cx);
+        })
+        .unwrap();
+    });
         hw.request_frame();
 
         // 1b. Double-click 90°-rotated `SurfaceText` `rot-txt` (`[440,220,200,40]`, center `(540, 240)`).
@@ -2530,107 +2510,84 @@ mod tests {
         // Click two distinct inter-character positions along the SAME vertical column `x = 550.0`
         // (`y = 212` vs `y = 268` in world coords) and assert their exact UTF-16 offsets!
         app.update(|cx| {
-            win.update(cx, |view, window, cx| {
-                let (exp_1, exp_2) = {
-                    let ed = view.edgeless.authoring.label_editor().unwrap();
-                    let laid_out = blocksuite_editor::edgeless::layout_label_editor_paragraph(
-                        ed,
-                        200.0,
-                        1.0,
-                        view.theme,
-                        window,
-                    )
-                    .unwrap();
-                    // Inverse-rotating `(550, 212)` and `(550, 268)` around `(540, 240)` by `-90°`
-                    // yields `(512, 230)` -> local `(72, 10)` and `(568, 230)` -> local `(128, 10)`.
-                    let o1 =
-                        laid_out.hit_test(ui::point(ui::px(72.0), ui::px(10.0))).utf16_offset
-                            as usize;
-                    let o2 =
-                        laid_out.hit_test(ui::point(ui::px(128.0), ui::px(10.0))).utf16_offset
-                            as usize;
-                    (o1, o2)
-                };
-                assert!(
-                    exp_1 >= 1 && exp_1 <= 3 && exp_2 >= 5 && exp_2 <= 7 && exp_2 >= exp_1 + 3,
-                    "expected distinct UTF-16 offsets along 'ABCDEFGH', got ({exp_1}, {exp_2})"
-                );
+      win
+        .update(cx, |view, window, cx| {
+          let (exp_1, exp_2) = {
+            let ed = view.edgeless.authoring.label_editor().unwrap();
+            let laid_out =
+              blocksuite_editor::edgeless::layout_label_editor_paragraph(ed, 200.0, 1.0, view.theme, window).unwrap();
+            // Inverse-rotating `(550, 212)` and `(550, 268)` around `(540, 240)` by `-90°`
+            // yields `(512, 230)` -> local `(72, 10)` and `(568, 230)` -> local `(128, 10)`.
+            let o1 = laid_out.hit_test(ui::point(ui::px(72.0), ui::px(10.0))).utf16_offset as usize;
+            let o2 = laid_out.hit_test(ui::point(ui::px(128.0), ui::px(10.0))).utf16_offset as usize;
+            (o1, o2)
+          };
+          assert!(
+            exp_1 >= 1 && exp_1 <= 3 && exp_2 >= 5 && exp_2 <= 7 && exp_2 >= exp_1 + 3,
+            "expected distinct UTF-16 offsets along 'ABCDEFGH', got ({exp_1}, {exp_2})"
+          );
 
-                view.on_edgeless_left_down(&mouse_down(550.0, top + 212.0, 1), window, cx);
-                let sel_1 = view
-                    .edgeless
-                    .authoring
-                    .label_editor()
-                    .unwrap()
-                    .input
-                    .selection
-                    .clone();
-                assert_eq!(
-                    sel_1,
-                    exp_1..exp_1,
-                    "first click at (550, 212) on 90° SurfaceText must hit UTF-16 offset {exp_1}"
-                );
+          view.on_edgeless_left_down(&mouse_down(550.0, top + 212.0, 1), window, cx);
+          let sel_1 = view.edgeless.authoring.label_editor().unwrap().input.selection.clone();
+          assert_eq!(
+            sel_1,
+            exp_1..exp_1,
+            "first click at (550, 212) on 90° SurfaceText must hit UTF-16 offset {exp_1}"
+          );
 
-                view.on_edgeless_left_down(&mouse_down(550.0, top + 268.0, 1), window, cx);
-                let sel_2 = view
-                    .edgeless
-                    .authoring
-                    .label_editor()
-                    .unwrap()
-                    .input
-                    .selection
-                    .clone();
-                assert_eq!(
-                    sel_2,
-                    exp_2..exp_2,
-                    "second click at (550, 268) on 90° SurfaceText must hit distinct UTF-16 offset {exp_2}"
-                );
-                view.edgeless_commit_inline_edit(window, cx);
+          view.on_edgeless_left_down(&mouse_down(550.0, top + 268.0, 1), window, cx);
+          let sel_2 = view.edgeless.authoring.label_editor().unwrap().input.selection.clone();
+          assert_eq!(
+            sel_2,
+            exp_2..exp_2,
+            "second click at (550, 268) on 90° SurfaceText must hit distinct UTF-16 offset {exp_2}"
+          );
+          view.edgeless_commit_inline_edit(window, cx);
 
-                // 2. Drag a Connector from `(40, 220)` to port `[1, 0.5]` of 90°-rotated `[100,100,200,40]`
-                //    (world port = `(200, 220)`, NOT `(200, 140)`!) and verify preview == committed route.
-                view.edgeless_select_tool(EdgelessTool::Connector, window, cx);
-                view.on_edgeless_left_down(&mouse_down(40.0, top + 220.0, 1), window, cx);
-                view.on_edgeless_pointer_move(&mouse_move(201.0, top + 221.0, true), window, cx);
-                let (ps, pc1, pc2, pe) = match view.edgeless.authoring.gesture.as_ref().unwrap() {
-                    EdgelessGesture::CreateConnector {
-                        source_id,
-                        source_port,
-                        source_world,
-                        current_world,
-                        target_id,
-                        target_port,
-                        target_world,
-                        ..
-                    } => {
-                        assert_eq!(target_id.as_deref(), Some("rot-rect"));
-                        assert_eq!(*target_port, Some([1.0, 0.5]));
-                        let tw = target_world.unwrap();
-                        assert!(
-                            (tw.0 - 200.0).abs() < 0.05 && (tw.1 - 220.0).abs() < 0.05,
-                            "snapped port [1,0.5] on 90° [100,100,200,40] must be (200, 220), got {tw:?}"
-                        );
-                        preview_curve_cubic(
-                            source_id.as_deref(),
-                            *source_port,
-                            *source_world,
-                            target_id.as_deref(),
-                            *target_port,
-                            target_world.unwrap_or(*current_world),
-                            &view.edgeless.authoring.painted_items,
-                        )
-                    }
-                    other => panic!("expected CreateConnector gesture, got {other:?}"),
-                };
-                assert!(
-                    (pe.0 - 200.0).abs() < 0.05 && (pe.1 - 220.0).abs() < 0.05,
-                    "live preview endpoint must be (200, 220), got {pe:?}"
-                );
-                view.on_edgeless_left_up(&mouse_up(201.0, top + 221.0), window, cx);
-                (ps, pc1, pc2, pe)
-            })
-            .unwrap()
-        });
+          // 2. Drag a Connector from `(40, 220)` to port `[1, 0.5]` of 90°-rotated `[100,100,200,40]`
+          //    (world port = `(200, 220)`, NOT `(200, 140)`!) and verify preview == committed route.
+          view.edgeless_select_tool(EdgelessTool::Connector, window, cx);
+          view.on_edgeless_left_down(&mouse_down(40.0, top + 220.0, 1), window, cx);
+          view.on_edgeless_pointer_move(&mouse_move(201.0, top + 221.0, true), window, cx);
+          let (ps, pc1, pc2, pe) = match view.edgeless.authoring.gesture.as_ref().unwrap() {
+            EdgelessGesture::CreateConnector {
+              source_id,
+              source_port,
+              source_world,
+              current_world,
+              target_id,
+              target_port,
+              target_world,
+              ..
+            } => {
+              assert_eq!(target_id.as_deref(), Some("rot-rect"));
+              assert_eq!(*target_port, Some([1.0, 0.5]));
+              let tw = target_world.unwrap();
+              assert!(
+                (tw.0 - 200.0).abs() < 0.05 && (tw.1 - 220.0).abs() < 0.05,
+                "snapped port [1,0.5] on 90° [100,100,200,40] must be (200, 220), got {tw:?}"
+              );
+              preview_curve_cubic(
+                source_id.as_deref(),
+                *source_port,
+                *source_world,
+                target_id.as_deref(),
+                *target_port,
+                target_world.unwrap_or(*current_world),
+                &view.edgeless.authoring.painted_items,
+              )
+            }
+            other => panic!("expected CreateConnector gesture, got {other:?}"),
+          };
+          assert!(
+            (pe.0 - 200.0).abs() < 0.05 && (pe.1 - 220.0).abs() < 0.05,
+            "live preview endpoint must be (200, 220), got {pe:?}"
+          );
+          view.on_edgeless_left_up(&mouse_up(201.0, top + 221.0), window, cx);
+          (ps, pc1, pc2, pe)
+        })
+        .unwrap()
+    });
         hw.request_frame();
 
         app.update(|cx| {

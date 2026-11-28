@@ -28,39 +28,73 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     }
   }
 
+  if (typeof globalThis.window?.__playgroundPreviewDispose === 'function') {
+    globalThis.window.__playgroundPreviewDispose();
+  }
+
+  const onWindowPointerDown = event => {
+    if (embedsShielded) {
+      deactivateInteractiveEmbed();
+      return;
+    }
+    let hitId = null;
+    for (const [id, entry] of mountedHtmlEmbeds.entries()) {
+      if (entry.iframe.style.display === 'none') continue;
+      const r =
+        typeof entry.iframe.getBoundingClientRect === 'function'
+          ? entry.iframe.getBoundingClientRect()
+          : {
+              left: parseFloat(entry.iframe.style.left) || 0,
+              top: parseFloat(entry.iframe.style.top) || 0,
+              right:
+                (parseFloat(entry.iframe.style.left) || 0) +
+                (parseFloat(entry.iframe.style.width) || 0),
+              bottom:
+                (parseFloat(entry.iframe.style.top) || 0) +
+                (parseFloat(entry.iframe.style.height) || 0),
+            };
+      if (
+        event.clientX >= r.left &&
+        event.clientX <= r.right &&
+        event.clientY >= r.top &&
+        event.clientY <= r.bottom
+      ) {
+        hitId = id;
+        break;
+      }
+    }
+    if (interactiveEmbedId !== hitId) {
+      interactiveEmbedId = hitId;
+      applyEmbedPointerEvents();
+    }
+  };
+  const onWindowWheel = () => deactivateInteractiveEmbed();
+
   if (typeof globalThis.window?.addEventListener === 'function') {
-    globalThis.window.addEventListener(
-      'pointerdown',
-      event => {
-        if (embedsShielded) {
-          deactivateInteractiveEmbed();
-          return;
-        }
-        let hitId = null;
-        for (const [id, entry] of mountedHtmlEmbeds.entries()) {
-          if (entry.iframe.style.display === 'none') continue;
-          const r = entry.iframe.getBoundingClientRect();
-          if (
-            event.clientX >= r.left &&
-            event.clientX <= r.right &&
-            event.clientY >= r.top &&
-            event.clientY <= r.bottom
-          ) {
-            hitId = id;
-            break;
-          }
-        }
-        if (interactiveEmbedId !== hitId) {
-          interactiveEmbedId = hitId;
-          applyEmbedPointerEvents();
-        }
-      },
-      { capture: true }
-    );
-    globalThis.window.addEventListener('wheel', deactivateInteractiveEmbed, {
+    globalThis.window.addEventListener('pointerdown', onWindowPointerDown, {
+      capture: true,
+    });
+    globalThis.window.addEventListener('wheel', onWindowWheel, {
       capture: true,
       passive: true,
     });
+  }
+  if (globalThis.window) {
+    globalThis.window.__playgroundPreviewDispose = () => {
+      if (typeof globalThis.window?.removeEventListener === 'function') {
+        globalThis.window.removeEventListener('pointerdown', onWindowPointerDown, {
+          capture: true,
+        });
+        globalThis.window.removeEventListener('wheel', onWindowWheel, {
+          capture: true,
+        });
+      }
+      for (const entry of mountedHtmlEmbeds.values()) {
+        entry.iframe.remove?.();
+        URL.revokeObjectURL(entry.blobUrl);
+      }
+      mountedHtmlEmbeds.clear();
+    };
   }
 
   function rememberPdfBytes(pdfKey, bytes) {
@@ -441,11 +475,13 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         iframe.style.position = 'absolute';
         iframe.style.border = '0';
         iframe.style.pointerEvents = 'none';
-        iframe.addEventListener('pointerleave', () => {
-          if (interactiveEmbedId === id) {
-            deactivateInteractiveEmbed();
-          }
-        });
+        if (typeof iframe.addEventListener === 'function') {
+          iframe.addEventListener('pointerleave', () => {
+            if (interactiveEmbedId === id) {
+              deactivateInteractiveEmbed();
+            }
+          });
+        }
         iframe.src = blobUrl;
         layer.append(iframe);
         entry = { iframe, blobUrl, html: htmlStr };

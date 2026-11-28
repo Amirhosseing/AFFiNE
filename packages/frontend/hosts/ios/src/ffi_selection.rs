@@ -88,6 +88,8 @@ pub unsafe extern "C" fn affine_ios_host_set_page_readonly(
     if let Some(editor) = host.editor.borrow_mut().as_mut() {
         editor.set_page_readonly(readonly);
     }
+    flush_text_input_changes(host);
+    host.state.request_frame();
 }
 
 /// Returns `true` when the active editor surface is read-only (Page readonly or Edgeless readonly).

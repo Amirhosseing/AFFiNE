@@ -510,10 +510,9 @@ impl PlaygroundView {
             return Ok(None);
         };
         let drop_empty = remove_empty_line
-            && parent.children.get(slot).is_some_and(|n| {
-                n.children.is_empty()
-                    && matches!(&n.content, BlockContent::Paragraph { text, .. } if text.plain.is_empty())
-            });
+      && parent.children.get(slot).is_some_and(|n| {
+        n.children.is_empty() && matches!(&n.content, BlockContent::Paragraph { text, .. } if text.plain.is_empty())
+      });
         let parent_id = parent.id.clone();
         let fresh = self.fresh_block_id();
         let child_id = child_paragraph.then(|| self.fresh_block_id());

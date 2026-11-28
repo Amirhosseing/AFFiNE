@@ -447,7 +447,7 @@ final class MetalHostView: UIView, UITextInput {
   private(set) var editorInputNotificationCount: Int = 0
 
   private let emptyInputView = UIView(frame: .zero)
-  private var lastWantsSoftwareKeyboard = true
+  private var lastPresentedSystemKeyboard = false
   private var lastWantsCodeInput = false
   private(set) var isInsideImeMutation = false
   private(set) var isApplyingSystemSelection = false
@@ -745,19 +745,29 @@ final class MetalHostView: UIView, UITextInput {
   override func becomeFirstResponder() -> Bool {
     if let handle = hostHandle, !affine_ios_host_is_surface_readonly(handle) {
       affine_ios_host_restore_software_keyboard(handle)
-      lastWantsSoftwareKeyboard = true
     }
-    return super.becomeFirstResponder()
+    let ok = super.becomeFirstResponder()
+    syncKeyboardInputViewIfNeeded()
+    return ok
+  }
+
+  override func resignFirstResponder() -> Bool {
+    let ok = super.resignFirstResponder()
+    if ok {
+      lastPresentedSystemKeyboard = false
+    }
+    return ok
   }
 
   override var inputView: UIView? {
     guard let handle = hostHandle else {
+      lastPresentedSystemKeyboard = true
       return nil
     }
-    if affine_ios_host_is_surface_readonly(handle) {
-      return emptyInputView
-    }
-    return affine_ios_host_wants_software_keyboard(handle) ? nil : emptyInputView
+    let showSystemKeyboard = !affine_ios_host_is_surface_readonly(handle)
+      && affine_ios_host_wants_software_keyboard(handle)
+    lastPresentedSystemKeyboard = showSystemKeyboard
+    return showSystemKeyboard ? nil : emptyInputView
   }
 
   func syncKeyboardInputViewIfNeeded() {
@@ -766,11 +776,8 @@ final class MetalHostView: UIView, UITextInput {
     }
     let wants = !affine_ios_host_is_surface_readonly(handle)
       && affine_ios_host_wants_software_keyboard(handle)
-    if wants != lastWantsSoftwareKeyboard {
-      lastWantsSoftwareKeyboard = wants
-      if isFirstResponder {
-        reloadInputViews()
-      }
+    if isFirstResponder && wants != lastPresentedSystemKeyboard {
+      reloadInputViews()
     }
   }
 
@@ -873,6 +880,7 @@ final class MetalHostView: UIView, UITextInput {
     if !wasApplying {
       onSystemSelectionApplied?()
       syncCodeInputTraitsIfNeeded()
+      syncKeyboardInputViewIfNeeded()
     }
     isApplyingSystemSelection = wasApplying
     isInsideImeMutation = wasInside
@@ -1690,15 +1698,25 @@ final class MetalHostView: UIView, UITextInput {
   override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
     guard let handle = hostHandle else { return }
     lastTouchUpTimestamp = CACurrentMediaTime()
+    var hadUnforwardedEditableTap = false
     for touch in touches {
       let loc = touch.location(in: self)
       let id = touchId(for: touch, remove: true)
       touchStartPoints.removeValue(forKey: id)
       touchStartTimes.removeValue(forKey: id)
-      touchExceededPanThreshold.remove(id)
+      let exceededPan = touchExceededPanThreshold.remove(id) != nil
       if touchForwardedToRust.remove(id) != nil {
         affine_ios_host_touch_event(handle, id, 2, Float(loc.x), Float(loc.y))
+      } else if !exceededPan {
+        hadUnforwardedEditableTap = true
       }
+    }
+    if hadUnforwardedEditableTap,
+      isFirstResponder,
+      !affine_ios_host_is_surface_readonly(handle),
+      !affine_ios_host_wants_software_keyboard(handle)
+    {
+      affine_ios_host_restore_software_keyboard(handle)
     }
     handleForwardedTouchCompletion()
     onInteractionWake?()
@@ -1801,6 +1819,7 @@ final class MetalHostViewController:
   private var editorMetalLayer: CAMetalLayer?
   private var textInteraction: UITextInteraction?
   private var textInteractionIsReadonly = false
+  var isTextInteractionReadonlyForTesting: Bool { textInteractionIsReadonly }
   private var editMenuInteraction: UIEditMenuInteraction?
   private var systemGestureStartPoint: [ObjectIdentifier: CGPoint] = [:]
   private var observedSystemGestures: Set<ObjectIdentifier> = []
@@ -2105,7 +2124,6 @@ final class MetalHostViewController:
     guard let handle = hostHandle else {
       return false
     }
-    syncTextInteractionModeIfNeeded(handle: handle)
     let snap = affine_ios_host_document_selection_snapshot(handle)
     if snap.has_selection && !snap.is_collapsed {
       if snap.start_visible {

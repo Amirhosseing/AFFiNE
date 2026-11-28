@@ -430,7 +430,10 @@ mod tests {
 
         pub(super) fn text(&self, block_id: &str) -> RichText {
             self.node(block_id)
-                .and_then(|node| block_text(&node).cloned())
+                .and_then(|node| match &node.content {
+                    BlockContent::Page { title } => Some(title.clone()),
+                    _ => block_text(&node).cloned(),
+                })
                 .unwrap_or_else(|| panic!("{block_id} has no text"))
         }
 
@@ -2806,30 +2809,32 @@ mod tests {
     fn mobile_keyboard_toolbar_long_press_bidi_and_embed_doc_click_work_end_to_end() {
         let session = open(390, 844, PlaygroundTheme::Light);
         session.edit(|page| {
-            page.add_block(
-                "bidi-p",
-                BlockSpec::Paragraph {
-                    paragraph_type: ParagraphType::Text,
-                    text: "Hello \u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{0645}\u{0631}\u{062D}\u{0628}\u{0627} world".into(),
-                },
-                Some("showcase-note"),
-                Some(0),
-                4_000_000,
-            )
-            .expect("add bidi paragraph");
-            page.add_block(
-                "embed-card",
-                BlockSpec::EmbedLinkedDoc {
-                    page_id: "doc:linked-target".into(),
-                    style: "horizontal".into(),
-                    caption: String::new(),
-                },
-                Some("showcase-note"),
-                Some(1),
-                4_000_001,
-            )
-            .expect("add embed card");
-        });
+      page
+        .add_block(
+          "bidi-p",
+          BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: "Hello \u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{0645}\u{0631}\u{062D}\u{0628}\u{0627} world".into(),
+          },
+          Some("showcase-note"),
+          Some(0),
+          4_000_000,
+        )
+        .expect("add bidi paragraph");
+      page
+        .add_block(
+          "embed-card",
+          BlockSpec::EmbedLinkedDoc {
+            page_id: "doc:linked-target".into(),
+            style: "horizontal".into(),
+            caption: String::new(),
+          },
+          Some("showcase-note"),
+          Some(1),
+          4_000_001,
+        )
+        .expect("add embed card");
+    });
 
         session.overlay(OverlayEvent::SetKeyboardToolbarVisible(true));
         let frame = session.frame();

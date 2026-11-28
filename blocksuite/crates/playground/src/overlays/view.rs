@@ -42,12 +42,16 @@ impl PlaygroundView {
         screen_transform: Option<OverlayScreenTransform>,
     ) -> OverlayScene<'a> {
         let focused_code_block = self.focused_code_block_id(layout);
+        let avail_win_h =
+            (self.window_size.1 - self.ime_insets.last_bottom).max(crate::TOPBAR_HEIGHT);
+        let bottom_toolbar_inset = self.overlays.keyboard_toolbar_reserved_height(avail_win_h);
         OverlayScene {
             snapshot,
             layout,
             geometry: self.current_page_geometry(self.window_size.0),
             window: self.window_size,
             bottom_inset: self.ime_insets.last_bottom,
+            bottom_toolbar_inset,
             scroll_y: self.scroll_y,
             direction,
             form_factor: self.form_factor,
@@ -404,12 +408,28 @@ impl PlaygroundView {
             } else {
                 None
             };
-        self.editor_mouse_down(event, window, cx);
+        let suppress_kb_for_popup =
+            clicked_popup.is_some() && self.is_touch_host() && self.keyboard_toolbar_dismissed;
+        let was_dismissed = self.keyboard_toolbar_dismissed;
+        self.editor_mouse_down_with_keyboard(
+            event,
+            window,
+            !self.page_readonly && !suppress_kb_for_popup,
+            cx,
+        );
+        if suppress_kb_for_popup && was_dismissed {
+            self.keyboard_toolbar_dismissed = true;
+        }
         if let Some((target, anchor_world)) = clicked_popup {
             let now_ms = self.now_ms(cx);
             self.overlays
                 .open_link_popup(target, anchor_world, false, now_ms);
-            self.last_link_popup_caret = self.editor.selection.as_ref().map(|s| s.focus.clone());
+            let rev = self.page().map_or(0, |p| p.revision());
+            self.last_link_popup_caret = self
+                .editor
+                .selection
+                .as_ref()
+                .map(|s| (s.focus.clone(), rev));
         }
         cx.notify();
     }

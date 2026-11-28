@@ -210,13 +210,21 @@ impl PlaygroundView {
                     } else if let Some((target, anchor_world)) =
                         self.hit_link_popup_target_at(x, y, window)
                     {
+                        let was_dismissed = self.keyboard_toolbar_dismissed;
                         if let Some(pt) = self.input_point(position, window) {
                             self.change_selection(DocumentSelection::caret(pt), window, cx);
                         }
+                        if was_dismissed {
+                            self.keyboard_toolbar_dismissed = true;
+                        }
                         self.overlays
                             .open_link_popup(target, anchor_world, false, now_ms);
-                        self.last_link_popup_caret =
-                            self.editor.selection.as_ref().map(|s| s.focus.clone());
+                        let rev = self.page().map_or(0, |p| p.revision());
+                        self.last_link_popup_caret = self
+                            .editor
+                            .selection
+                            .as_ref()
+                            .map(|s| (s.focus.clone(), rev));
                         cx.notify();
                     } else if self.point_hits_active_selection(x, y, window) {
                         self.bump_selection_menu_request_seq();

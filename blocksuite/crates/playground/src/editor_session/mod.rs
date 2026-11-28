@@ -77,17 +77,20 @@ impl PlaygroundView {
         Some(DocPoint { block_id, caret })
     }
 
-    pub(crate) fn editor_mouse_down(
+    pub(crate) fn editor_mouse_down_with_keyboard(
         &mut self,
         e: &MouseDownEvent,
         w: &mut Window,
+        request_keyboard: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(p) = self.input_point(e.position, w) else {
             return;
         };
         self.editor_focus.focus(w, cx);
-        w.request_virtual_keyboard();
+        if request_keyboard {
+            w.request_virtual_keyboard();
+        }
         self.editor.dragging = true;
         self.editor.drag_moved = false;
         let mut sel = DocumentSelection::caret(p.clone());

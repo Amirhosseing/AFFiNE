@@ -204,9 +204,7 @@ impl Overlays {
 
         // Reserve fixed slots: Back (when in Aa sub-toolbar) + right divider (9px) + Dismiss (44px).
         // Remaining items sit in a horizontally scrollable `.item-container` (`0.27.5` `keyboard-toolbar.ts`).
-        let fixed_right = btn + gap + 9.0;
-        let fixed_left = if in_sub { btn + gap } else { 0.0 };
-        let avail_w = (rect.w - pad_x * 2.0 - fixed_right - fixed_left).max(btn);
+        let avail_w = self.keyboard_toolbar_strip_avail_w(rect.w);
         let content_w = if visible_items.is_empty() {
             0.0
         } else {
@@ -248,6 +246,32 @@ impl Overlays {
                 cx,
             );
             scroll_strip = scroll_strip.child(btn_el.absolute().left(px(item_x)).top(px(0.0)));
+        }
+        if scroll_x > 0.5 {
+            for (step_x, alpha) in [(0.0, 0.92), (4.0, 0.65), (8.0, 0.35), (12.0, 0.12)] {
+                scroll_strip = scroll_strip.child(
+                    div()
+                        .absolute()
+                        .left(px(step_x))
+                        .top(px(0.0))
+                        .w(px(4.0))
+                        .h(px(btn))
+                        .bg(palette.panel.opacity(alpha)),
+                );
+            }
+        }
+        if scroll_x + avail_w < content_w - 0.5 {
+            for (offset_r, alpha) in [(4.0, 0.92), (8.0, 0.65), (12.0, 0.35), (16.0, 0.12)] {
+                scroll_strip = scroll_strip.child(
+                    div()
+                        .absolute()
+                        .left(px((avail_w - offset_r).max(0.0)))
+                        .top(px(0.0))
+                        .w(px(4.0))
+                        .h(px(btn))
+                        .bg(palette.panel.opacity(alpha)),
+                );
+            }
         }
 
         let divider = div()

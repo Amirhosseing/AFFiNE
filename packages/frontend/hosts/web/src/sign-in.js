@@ -278,7 +278,12 @@ export function resolveSafeAuthRedirect(redirectUri, currentOrigin) {
   try {
     const originUrl = new URL(currentOrigin);
     const resolved = new URL(trimmed, originUrl.origin);
-    if (resolved.origin !== originUrl.origin) {
+    if (
+      resolved.origin !== originUrl.origin ||
+      !resolved.pathname.startsWith('/') ||
+      resolved.pathname.startsWith('//') ||
+      resolved.pathname.includes('\\')
+    ) {
       return '/';
     }
     return `${resolved.pathname}${resolved.search}${resolved.hash}`;

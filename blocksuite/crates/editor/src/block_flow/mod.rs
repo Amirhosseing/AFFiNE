@@ -81,7 +81,7 @@ pub const NARROW_VIEWPORT: f32 = 640.0;
 /// Vertical padding above and below the page title.
 pub const TITLE_PADDING_Y: f32 = 38.0;
 /// Padding below the last block of the page.
-pub const BOTTOM_PADDING: f32 = 32.0;
+pub const BOTTOM_PADDING: f32 = 96.0;
 /// Left indent of a block's children.
 pub const CHILD_INDENT: f32 = 24.0;
 /// Width reserved for a list prefix; the list text starts here.

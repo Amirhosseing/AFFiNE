@@ -253,50 +253,44 @@ fn edgeless_copy_cut_paste_note_shape_frame_edgeless_text_and_atomic_delete_sole
     hw.request_frame();
 
     let shape_id = app.update(|cx| {
-        win.update(cx, |view, window, cx| {
-            let shape_id = view
-                .edgeless
-                .authoring
-                .painted_items
-                .iter()
-                .find(|i| i.kind == crate::edgeless::SpatialItemKind::Shape)
-                .unwrap()
-                .id
-                .clone();
-            view.edgeless.authoring.selection = [
-                "showcase-note".to_string(),
-                shape_id.clone(),
-                "showcase-frame".to_string(),
-                "showcase-edgeless-text".to_string(),
-            ]
-            .into_iter()
-            .collect();
-            assert!(view.edgeless_copy_selection(false, cx));
-            let clip = cx.read_from_clipboard().expect("clipboard item");
-            let plain = clip.text().unwrap_or_default();
-            assert!(
-                !plain.trim_start().starts_with('{'),
-                "clipboard text/plain must be human-readable summary, not raw JSON"
-            );
-            let count_before = view
-                .page_snapshot()
-                .unwrap()
-                .root
-                .as_ref()
-                .unwrap()
-                .walk()
-                .count();
-            assert!(view.paste_edgeless_clipboard_item(&clip, window, cx));
-            let snap_after = view.page_snapshot().unwrap();
-            let count_after = snap_after.root.as_ref().unwrap().walk().count();
-            assert!(
-                count_after > count_before + 2,
-                "pasting Note+Shape+Frame+EdgelessText must materialize spatial blocks as well as surface elements"
-            );
-            shape_id
-        })
-        .unwrap()
-    });
+    win
+      .update(cx, |view, window, cx| {
+        let shape_id = view
+          .edgeless
+          .authoring
+          .painted_items
+          .iter()
+          .find(|i| i.kind == crate::edgeless::SpatialItemKind::Shape)
+          .unwrap()
+          .id
+          .clone();
+        view.edgeless.authoring.selection = [
+          "showcase-note".to_string(),
+          shape_id.clone(),
+          "showcase-frame".to_string(),
+          "showcase-edgeless-text".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(view.edgeless_copy_selection(false, cx));
+        let clip = cx.read_from_clipboard().expect("clipboard item");
+        let plain = clip.text().unwrap_or_default();
+        assert!(
+          !plain.trim_start().starts_with('{'),
+          "clipboard text/plain must be human-readable summary, not raw JSON"
+        );
+        let count_before = view.page_snapshot().unwrap().root.as_ref().unwrap().walk().count();
+        assert!(view.paste_edgeless_clipboard_item(&clip, window, cx));
+        let snap_after = view.page_snapshot().unwrap();
+        let count_after = snap_after.root.as_ref().unwrap().walk().count();
+        assert!(
+          count_after > count_before + 2,
+          "pasting Note+Shape+Frame+EdgelessText must materialize spatial blocks as well as surface elements"
+        );
+        shape_id
+      })
+      .unwrap()
+  });
     hw.request_frame();
 
     app.update(|cx| {

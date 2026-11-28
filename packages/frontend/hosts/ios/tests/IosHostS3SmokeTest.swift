@@ -955,6 +955,84 @@ struct IosHostS3SmokeTest {
     let renderedColor = affine_ios_host_render_frame(handle, 1.0)
     requireS3(renderedColor != 0, "GPU editor frame render must succeed on showcase doc")
 
+    // Wave 3 cold-start regression guards:
+    // (a) Single-tap on prose at cold start (`wants_software_keyboard == false`): UIKit calls
+    //     `becomeFirstResponder()` (which initially queries `inputView` -> `emptyInputView`),
+    //     immediately followed by `setSelectedTextRange:` placing a collapsed caret on prose ->
+    //     `reloadInputViews()` must promote `inputView` to `nil` (real system keyboard!).
+    let coldEditWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    let vcColdEdit = MetalHostViewController()
+    coldEditWindow.rootViewController = vcColdEdit
+    coldEditWindow.makeKeyAndVisible()
+    coldEditWindow.layoutIfNeeded()
+    vcColdEdit.view.layoutIfNeeded()
+    if let coldEditPtr = vcColdEdit.hostPointer {
+      _ = affine_ios_host_render_frame(coldEditPtr, 1.0)
+      requireS3(
+        !affine_ios_host_wants_software_keyboard(coldEditPtr) && !vcColdEdit.textHostView.isFirstResponder,
+        "cold-start showcase must start with wants_software_keyboard == false and isFirstResponder == false"
+      )
+      requireS3(vcColdEdit.textHostView.becomeFirstResponder(), "cold-start hostView must becomeFirstResponder on tap")
+      let prosePt = CGPoint(x: 120.0, y: 210.0)
+      if let hitCaretPos = vcColdEdit.textHostView.closestPosition(to: prosePt),
+        let collapsedTapRange = vcColdEdit.textHostView.textRange(from: hitCaretPos, to: hitCaretPos)
+      {
+        vcColdEdit.textHostView.selectedTextRange = collapsedTapRange
+      } else {
+        requireS3(false, "closestPosition must hit showcase prose at \(prosePt)")
+      }
+      requireS3(
+        vcColdEdit.textHostView.isFirstResponder
+          && affine_ios_host_wants_software_keyboard(coldEditPtr)
+          && vcColdEdit.textHostView.inputView == nil,
+        "cold-start single-tap on prose must reload inputView to nil so system keyboard appears"
+      )
+      _ = vcColdEdit.textHostView.resignFirstResponder()
+    }
+
+    // (b) Cold-start `affine_ios_host_set_page_readonly(true)` with zero display-link ticks:
+    //     `textInteraction` must switch to `.nonEditable` synchronously BEFORE the first touch
+    //     (never tearing down `.editable` mid-gesture on the first double-tap!), and selecting
+    //     the word at `(x, y)` via `UITextInputTokenizer` + `selectedTextRange` must succeed.
+    let coldRoWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    let vcColdRo = MetalHostViewController()
+    coldRoWindow.rootViewController = vcColdRo
+    coldRoWindow.makeKeyAndVisible()
+    coldRoWindow.layoutIfNeeded()
+    vcColdRo.view.layoutIfNeeded()
+    if let coldRoPtr = vcColdRo.hostPointer {
+      _ = affine_ios_host_render_frame(coldRoPtr, 1.0)
+      requireS3(
+        !affine_ios_host_document_selection_snapshot(coldRoPtr).has_selection,
+        "cold-start readonly test must start with has_selection == false"
+      )
+      affine_ios_host_set_page_readonly(coldRoPtr, true)
+      requireS3(
+        vcColdRo.isTextInteractionReadonlyForTesting,
+        "affine_ios_host_set_page_readonly(true) must synchronously switch UITextInteraction to .nonEditable before any touch"
+      )
+      let roWordPt = CGPoint(x: 120.0, y: 210.0)
+      _ = vcColdRo.textHostView.becomeFirstResponder()
+      if let roPos = vcColdRo.textHostView.closestPosition(to: roWordPt),
+        let wordRange = vcColdRo.textHostView.tokenizer.rangeEnclosingPosition(
+          roPos,
+          with: .word,
+          inDirection: UITextDirection(rawValue: UITextStorageDirection.forward.rawValue)
+        )
+      {
+        vcColdRo.textHostView.selectedTextRange = wordRange
+        let roSnap = affine_ios_host_document_selection_snapshot(coldRoPtr)
+        let roSelectedText = vcColdRo.textHostView.selectedTextRange.flatMap { vcColdRo.textHostView.text(in: $0) } ?? ""
+        requireS3(
+          roSnap.has_selection && !roSnap.is_collapsed && !roSelectedText.isEmpty && vcColdRo.textHostView.inputView != nil,
+          "cold-start readonly first double-tap word selection must select non-empty word with suppressed keyboard (got '\(roSelectedText)')"
+        )
+      } else {
+        requireS3(false, "cold-start readonly tokenizer must resolve word range at \(roWordPt)")
+      }
+      _ = vcColdRo.textHostView.resignFirstResponder()
+    }
+
     print("PASS [6/6]: S6 iOS native GPU editor mount, safe-area alignment, H-S1/H-S2 IME, block split/merge, UITextInteraction selection, empty-tail tap keyboard raise, and T1 readonly passed")
   }
 }

@@ -2596,6 +2596,9 @@ internal class AffineSurfaceView(
             }
           } else {
             imm?.hideSoftInputFromWindow(windowToken, 0)
+            if (NativeBridge.nativeGetFocusedBlockHash(handle) == 0L && autofillProvider()?.focusedFieldId() == null) {
+              clearFocus()
+            }
           }
         }
       }
@@ -3243,6 +3246,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     super.onDestroy()
   }
 
+  override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+    if (nativeHandle != 0L && ::surfaceView.isInitialized && !surfaceView.hasFocus()) {
+      if (event.isCtrlPressed || event.isMetaPressed) {
+        return surfaceView.onKeyDown(keyCode, event)
+      }
+    }
+    return super.onKeyDown(keyCode, event)
+  }
+
   override fun doFrame(frameTimeNanos: Long) {
     frameCallbackPosted = false
     if (!frameLoopActive || !surfaceReady || nativeHandle == 0L) return
@@ -3414,6 +3426,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
     if (!wantsKeyboard) {
       imm.hideSoftInputFromWindow(surfaceView.windowToken, 0)
+      if (nextBlockHash == 0L && !documentBufferController.isAutofillFocused()) {
+        surfaceView.clearFocus()
+      }
     }
     if (blockChanged || keyboardActivated || codeModeChanged) {
       imm.restartInput(surfaceView)

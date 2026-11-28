@@ -445,8 +445,18 @@ impl Overlays {
         self.keyboard_toolbar.strip_scroll
     }
 
-    pub(super) fn keyboard_toolbar_max_strip_scroll(&self, bar_width: f32) -> f32 {
+    pub(super) fn keyboard_toolbar_strip_avail_w(&self, bar_width: f32) -> f32 {
         let pad_x = 4.0;
+        let gap = 2.0;
+        let btn = KEYBOARD_TOOLBAR_BUTTON;
+        let in_sub = !self.keyboard_toolbar.marks_disabled
+            && self.keyboard_toolbar.level == KeyboardToolbarLevel::TextStyle;
+        let fixed_right = btn + gap + 9.0;
+        let fixed_left = if in_sub { btn + gap } else { 0.0 };
+        (bar_width - pad_x * 2.0 - 2.0 - fixed_right - fixed_left).max(btn)
+    }
+
+    pub(super) fn keyboard_toolbar_max_strip_scroll(&self, bar_width: f32) -> f32 {
         let gap = 2.0;
         let btn = KEYBOARD_TOOLBAR_BUTTON;
         let in_sub = !self.keyboard_toolbar.marks_disabled
@@ -463,9 +473,7 @@ impl Overlays {
                 .filter(|item| item.is_visible_for(can_pick_images))
                 .count()
         };
-        let fixed_right = btn + gap + 9.0;
-        let fixed_left = if in_sub { btn + gap } else { 0.0 };
-        let avail_w = (bar_width - pad_x * 2.0 - fixed_right - fixed_left).max(btn);
+        let avail_w = self.keyboard_toolbar_strip_avail_w(bar_width);
         let content_w = if item_count == 0 {
             0.0
         } else {

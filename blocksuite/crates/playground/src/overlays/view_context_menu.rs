@@ -8,7 +8,7 @@ use ui::{ClipboardItem, ClipboardReadError, Context, MouseDownEvent, Task, Windo
 
 use crate::{
     PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
-    block_flow::{FlowBlock, FlowKind, FlowLayout, FlowRect, FlowTextLayout, page_geometry},
+    block_flow::{FlowBlock, FlowKind, FlowLayout, FlowRect, FlowTextLayout},
     edgeless::LabelTarget,
     editor_session::{DocPoint, DocumentSelection},
     rich_text::DecorationKind,
@@ -157,7 +157,7 @@ impl PlaygroundView {
 
         match self.mode {
             PlaygroundMode::Page => {
-                let geom = page_geometry(f32::from(window.viewport_size().width));
+                let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
                 let wx = x - geom.column_x;
                 let wy = y - TOPBAR_HEIGHT + self.scroll_y;
                 let link_url = self.hit_link_url_at(x, y, window);
@@ -441,7 +441,7 @@ impl PlaygroundView {
         let snapshot = self.page_snapshot()?;
         if self.mode == PlaygroundMode::Page {
             let layout = self.flow_layout()?;
-            let geom = page_geometry(f32::from(window.viewport_size().width));
+            let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
             let wx = x - geom.column_x;
             let wy = y - TOPBAR_HEIGHT + self.scroll_y;
             return self.hit_link_in_layout(&layout, wx, wy, &snapshot);
@@ -2028,6 +2028,7 @@ mod tests {
                     "set_mode must cancel context_paste_task"
                 );
                 v.set_mode(PlaygroundMode::Page, w, cx);
+                v.focus_first_text_block(w, cx);
 
                 let expected2 = v.capture_context_target().unwrap();
                 let delayed2 = cx.background_executor().spawn({
@@ -3584,87 +3585,80 @@ mod tests {
             let mut f_peer =
                 blocksuite_playground_doc::session::PageDocSession::new("peer-fold", 911).unwrap();
             f_app.update(|cx| {
-                f_win
-                    .update(cx, |v, _, cx| {
-                        v.edit_document(cx, |doc| {
-                            let page = doc.workspace.page_mut(crate::HOME_PAGE_ID).unwrap();
-                            page.add_block(
-                                "fold-a",
-                                blocksuite_playground_doc::schema::BlockSpec::Paragraph {
-                                    paragraph_type:
-                                        blocksuite_playground_doc::schema::ParagraphType::H1,
-                                    text: "A".into(),
-                                },
-                                Some("showcase-note"),
-                                Some(0),
-                                3000,
-                            )
-                            .unwrap();
-                            page.add_block(
-                                "fold-b",
-                                blocksuite_playground_doc::schema::BlockSpec::Paragraph {
-                                    paragraph_type:
-                                        blocksuite_playground_doc::schema::ParagraphType::Text,
-                                    text: "B".into(),
-                                },
-                                Some("fold-a"),
-                                Some(0),
-                                3001,
-                            )
-                            .unwrap();
-                        });
-                        f_peer
-                            .apply_remote_update_v1(&v.page().unwrap().encode_update_v1().unwrap())
-                            .unwrap();
-                        let (_tx, rx) = async_channel::unbounded();
-                        let room_name = v.document().workspace.room().to_string();
-                        v.room = Some(crate::view_room::RoomRuntime {
-                            config: crate::room_client::RoomConfig::new(
-                                &room_name,
-                                Some("ws://127.0.0.1:1"),
-                            ),
-                            link: crate::room_client::RoomLink::from_parts(rx, move |cmd| {
-                                if let crate::room_client::RoomCommand::Send(
-                                    crate::room_client::RoomFrame::Binary(bytes),
-                                ) = cmd
-                                    && let Ok(
-                                        blocksuite_playground_doc::wire::RoomBinaryFrame::Doc {
-                                            message:
-                                                blocksuite_playground_doc::wire::DocMessage::Update(u),
-                                            ..
-                                        },
-                                    ) = blocksuite_playground_doc::wire::decode_binary_frame(&bytes)
-                                {
-                                    f_sink.borrow_mut().push(u);
-                                }
-                            }),
-                            protocol: crate::room_client::RoomProtocol::new(&room_name),
-                            error: None,
-                        });
-                        v.editor.selection = None;
-                        v.editor.block_selection = vec!["fold-a".into(), "fold-b".into()];
-                        if collapsed_by_peer {
-                            let fold_delta = f_peer
-                                .set_block_prop(
-                                    "fold-a",
-                                    "prop:collapsed",
-                                    y_octo::SessionValue::Any(y_octo::Any::True),
-                                    3002,
-                                )
-                                .unwrap()
-                                .unwrap()
-                                .update;
-                            v.edit_document(cx, |doc| {
-                                doc.workspace
-                                    .page_mut(crate::HOME_PAGE_ID)
-                                    .unwrap()
-                                    .apply_remote_update_v1(&fold_delta)
-                                    .unwrap();
-                            });
-                        }
-                    })
-                    .unwrap();
+        f_win
+          .update(cx, |v, _, cx| {
+            v.edit_document(cx, |doc| {
+              let page = doc.workspace.page_mut(crate::HOME_PAGE_ID).unwrap();
+              page
+                .add_block(
+                  "fold-a",
+                  blocksuite_playground_doc::schema::BlockSpec::Paragraph {
+                    paragraph_type: blocksuite_playground_doc::schema::ParagraphType::H1,
+                    text: "A".into(),
+                  },
+                  Some("showcase-note"),
+                  Some(0),
+                  3000,
+                )
+                .unwrap();
+              page
+                .add_block(
+                  "fold-b",
+                  blocksuite_playground_doc::schema::BlockSpec::Paragraph {
+                    paragraph_type: blocksuite_playground_doc::schema::ParagraphType::Text,
+                    text: "B".into(),
+                  },
+                  Some("fold-a"),
+                  Some(0),
+                  3001,
+                )
+                .unwrap();
             });
+            f_peer
+              .apply_remote_update_v1(&v.page().unwrap().encode_update_v1().unwrap())
+              .unwrap();
+            let (_tx, rx) = async_channel::unbounded();
+            let room_name = v.document().workspace.room().to_string();
+            v.room = Some(crate::view_room::RoomRuntime {
+              config: crate::room_client::RoomConfig::new(&room_name, Some("ws://127.0.0.1:1")),
+              link: crate::room_client::RoomLink::from_parts(rx, move |cmd| {
+                if let crate::room_client::RoomCommand::Send(crate::room_client::RoomFrame::Binary(bytes)) = cmd
+                  && let Ok(blocksuite_playground_doc::wire::RoomBinaryFrame::Doc {
+                    message: blocksuite_playground_doc::wire::DocMessage::Update(u),
+                    ..
+                  }) = blocksuite_playground_doc::wire::decode_binary_frame(&bytes)
+                {
+                  f_sink.borrow_mut().push(u);
+                }
+              }),
+              protocol: crate::room_client::RoomProtocol::new(&room_name),
+              error: None,
+            });
+            v.editor.selection = None;
+            v.editor.block_selection = vec!["fold-a".into(), "fold-b".into()];
+            if collapsed_by_peer {
+              let fold_delta = f_peer
+                .set_block_prop(
+                  "fold-a",
+                  "prop:collapsed",
+                  y_octo::SessionValue::Any(y_octo::Any::True),
+                  3002,
+                )
+                .unwrap()
+                .unwrap()
+                .update;
+              v.edit_document(cx, |doc| {
+                doc
+                  .workspace
+                  .page_mut(crate::HOME_PAGE_ID)
+                  .unwrap()
+                  .apply_remote_update_v1(&fold_delta)
+                  .unwrap();
+              });
+            }
+          })
+          .unwrap();
+      });
             f_hw.request_frame();
             f_outbox.borrow_mut().clear();
             f_app.update(|cx| {
@@ -3738,112 +3732,100 @@ mod tests {
             let mut d_peer =
                 blocksuite_playground_doc::session::PageDocSession::new("peer-db", 912).unwrap();
             d_app.update(|cx| {
-                d_win
-                    .update(cx, |v, _, cx| {
-                        v.edit_document(cx, |doc| {
-                            let page = doc.workspace.page_mut(crate::HOME_PAGE_ID).unwrap();
-                            let existing_ids: Vec<String> = page
-                                .read_page_snapshot()
-                                .unwrap()
-                                .block("showcase-note")
-                                .unwrap()
-                                .children
-                                .iter()
-                                .map(|n| n.id.clone())
-                                .filter(|id| id != "showcase-database")
-                                .collect();
-                            for id in existing_ids {
-                                page.delete_block_subtree("showcase-note", &id, 3100)
-                                    .unwrap();
-                            }
-                            page.add_block(
-                                "db-row",
-                                blocksuite_playground_doc::schema::BlockSpec::Paragraph {
-                                    paragraph_type:
-                                        blocksuite_playground_doc::schema::ParagraphType::Text,
-                                    text: "DATABASE ROW".into(),
-                                },
-                                Some("showcase-database"),
-                                Some(0),
-                                3101,
-                            )
-                            .unwrap();
-                            page.add_block(
-                                "db-a",
-                                blocksuite_playground_doc::schema::BlockSpec::Paragraph {
-                                    paragraph_type:
-                                        blocksuite_playground_doc::schema::ParagraphType::Text,
-                                    text: "A".into(),
-                                },
-                                Some("showcase-note"),
-                                None,
-                                3102,
-                            )
-                            .unwrap();
-                            page.add_block(
-                                "db-b",
-                                blocksuite_playground_doc::schema::BlockSpec::Paragraph {
-                                    paragraph_type:
-                                        blocksuite_playground_doc::schema::ParagraphType::Text,
-                                    text: "B".into(),
-                                },
-                                Some("showcase-note"),
-                                None,
-                                3103,
-                            )
-                            .unwrap();
-                            page.add_block(
-                                "db-keep",
-                                blocksuite_playground_doc::schema::BlockSpec::Paragraph {
-                                    paragraph_type:
-                                        blocksuite_playground_doc::schema::ParagraphType::Text,
-                                    text: "KEEP".into(),
-                                },
-                                Some("showcase-note"),
-                                None,
-                                3104,
-                            )
-                            .unwrap();
-                            page.reorder_child("showcase-note", "showcase-database", db_slot, 3105)
-                                .unwrap();
-                        });
-                        d_peer
-                            .apply_remote_update_v1(&v.page().unwrap().encode_update_v1().unwrap())
-                            .unwrap();
-                        let (_tx, rx) = async_channel::unbounded();
-                        let room_name = v.document().workspace.room().to_string();
-                        v.room = Some(crate::view_room::RoomRuntime {
-                            config: crate::room_client::RoomConfig::new(
-                                &room_name,
-                                Some("ws://127.0.0.1:1"),
-                            ),
-                            link: crate::room_client::RoomLink::from_parts(rx, move |cmd| {
-                                if let crate::room_client::RoomCommand::Send(
-                                    crate::room_client::RoomFrame::Binary(bytes),
-                                ) = cmd
-                                    && let Ok(
-                                        blocksuite_playground_doc::wire::RoomBinaryFrame::Doc {
-                                            message:
-                                                blocksuite_playground_doc::wire::DocMessage::Update(u),
-                                            ..
-                                        },
-                                    ) = blocksuite_playground_doc::wire::decode_binary_frame(&bytes)
-                                {
-                                    d_sink.borrow_mut().push(u);
-                                }
-                            }),
-                            protocol: crate::room_client::RoomProtocol::new(&room_name),
-                            error: None,
-                        });
-                        v.editor.selection = None;
-                        v.editor.block_selection = vec![
-                            "showcase-database".into(),
-                            "db-a".into(),
-                            "db-b".into(),
-                        ];
-                    })
-                    .unwrap();
+        d_win
+          .update(cx, |v, _, cx| {
+            v.edit_document(cx, |doc| {
+              let page = doc.workspace.page_mut(crate::HOME_PAGE_ID).unwrap();
+              let existing_ids: Vec<String> = page
+                .read_page_snapshot()
+                .unwrap()
+                .block("showcase-note")
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id.clone())
+                .filter(|id| id != "showcase-database")
+                .collect();
+              for id in existing_ids {
+                page.delete_block_subtree("showcase-note", &id, 3100).unwrap();
+              }
+              page
+                .add_block(
+                  "db-row",
+                  blocksuite_playground_doc::schema::BlockSpec::Paragraph {
+                    paragraph_type: blocksuite_playground_doc::schema::ParagraphType::Text,
+                    text: "DATABASE ROW".into(),
+                  },
+                  Some("showcase-database"),
+                  Some(0),
+                  3101,
+                )
+                .unwrap();
+              page
+                .add_block(
+                  "db-a",
+                  blocksuite_playground_doc::schema::BlockSpec::Paragraph {
+                    paragraph_type: blocksuite_playground_doc::schema::ParagraphType::Text,
+                    text: "A".into(),
+                  },
+                  Some("showcase-note"),
+                  None,
+                  3102,
+                )
+                .unwrap();
+              page
+                .add_block(
+                  "db-b",
+                  blocksuite_playground_doc::schema::BlockSpec::Paragraph {
+                    paragraph_type: blocksuite_playground_doc::schema::ParagraphType::Text,
+                    text: "B".into(),
+                  },
+                  Some("showcase-note"),
+                  None,
+                  3103,
+                )
+                .unwrap();
+              page
+                .add_block(
+                  "db-keep",
+                  blocksuite_playground_doc::schema::BlockSpec::Paragraph {
+                    paragraph_type: blocksuite_playground_doc::schema::ParagraphType::Text,
+                    text: "KEEP".into(),
+                  },
+                  Some("showcase-note"),
+                  None,
+                  3104,
+                )
+                .unwrap();
+              page
+                .reorder_child("showcase-note", "showcase-database", db_slot, 3105)
+                .unwrap();
             });
+            d_peer
+              .apply_remote_update_v1(&v.page().unwrap().encode_update_v1().unwrap())
+              .unwrap();
+            let (_tx, rx) = async_channel::unbounded();
+            let room_name = v.document().workspace.room().to_string();
+            v.room = Some(crate::view_room::RoomRuntime {
+              config: crate::room_client::RoomConfig::new(&room_name, Some("ws://127.0.0.1:1")),
+              link: crate::room_client::RoomLink::from_parts(rx, move |cmd| {
+                if let crate::room_client::RoomCommand::Send(crate::room_client::RoomFrame::Binary(bytes)) = cmd
+                  && let Ok(blocksuite_playground_doc::wire::RoomBinaryFrame::Doc {
+                    message: blocksuite_playground_doc::wire::DocMessage::Update(u),
+                    ..
+                  }) = blocksuite_playground_doc::wire::decode_binary_frame(&bytes)
+                {
+                  d_sink.borrow_mut().push(u);
+                }
+              }),
+              protocol: crate::room_client::RoomProtocol::new(&room_name),
+              error: None,
+            });
+            v.editor.selection = None;
+            v.editor.block_selection = vec!["showcase-database".into(), "db-a".into(), "db-b".into()];
+          })
+          .unwrap();
+      });
             d_hw.request_frame();
             d_outbox.borrow_mut().clear();
             d_app.update(|cx| {

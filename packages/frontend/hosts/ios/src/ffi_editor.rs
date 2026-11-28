@@ -166,6 +166,8 @@ pub unsafe extern "C" fn affine_ios_host_set_form_factor(
     if let Some(editor) = host.editor.borrow_mut().as_mut() {
         editor.set_form_factor(ff);
     }
+    flush_text_input_changes(host);
+    host.state.request_frame();
 }
 
 /// Returns `true` when Edgeless authoring is gated read-only (`T1` Stage 1 on touch hosts).
@@ -217,6 +219,8 @@ pub unsafe extern "C" fn affine_ios_host_set_mode(host: *mut AffineIosHost, mode
     if let Some(editor) = host.editor.borrow_mut().as_mut() {
         editor.set_mode(next);
     }
+    flush_text_input_changes(host);
+    host.state.request_frame();
 }
 
 /// Registers an observer invoked when the editor changes text or selection (`H-S2`).

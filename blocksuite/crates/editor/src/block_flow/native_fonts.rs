@@ -29,6 +29,7 @@ struct CodePreviewFontState {
 fn code_preview_font_state() -> &'static Mutex<CodePreviewFontState> {
     static STATE: OnceLock<Mutex<CodePreviewFontState>> = OnceLock::new();
     STATE.get_or_init(|| {
+        #[cfg_attr(not(feature = "preview-typst"), allow(unused_mut))]
         let mut pool = shared_font_pool().clone();
         #[cfg(feature = "preview-typst")]
         if pool.register_font_bytes(NEW_CM_MATH_OTF.to_vec()).is_ok() {

@@ -554,6 +554,8 @@ pub struct OverlayScene<'a> {
     pub window: (f32, f32),
     /// Bottom window inset (effective soft-keyboard / safe-area occlusion in logical px).
     pub bottom_inset: f32,
+    /// Additional bottom height reserved by the docked mobile toolbar / context bar.
+    pub bottom_toolbar_inset: f32,
     pub scroll_y: f32,
     /// Explicit layout direction supplied by the host shell.
     pub direction: ui::Direction,
@@ -581,11 +583,12 @@ impl OverlayScene<'_> {
 
     /// Screen-space area popovers may cover: the window below the top bar and above any bottom inset.
     pub fn popover_viewport(&self) -> FlowRect {
+        let bottom = self.bottom_inset.max(0.0) + self.bottom_toolbar_inset.max(0.0);
         FlowRect::new(
             0.0,
             TOPBAR_HEIGHT,
             self.window.0,
-            (self.window.1 - TOPBAR_HEIGHT - self.bottom_inset.max(0.0)).max(0.0),
+            (self.window.1 - TOPBAR_HEIGHT - bottom).max(0.0),
         )
     }
 

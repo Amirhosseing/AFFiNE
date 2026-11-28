@@ -364,17 +364,15 @@ mod tests {
     #[test]
     fn http_response_bodies_follow_length_chunked_and_close_framing() {
         assert_eq!(
-            parse_http_response(
-                b"HTTP/1.1 200 OK\r\ncontent-type: image/png\r\nContent-Length: 3\r\n\r\nabcTRAILING"
-            ),
-            Some(b"abc".to_vec())
-        );
+      parse_http_response(b"HTTP/1.1 200 OK\r\ncontent-type: image/png\r\nContent-Length: 3\r\n\r\nabcTRAILING"),
+      Some(b"abc".to_vec())
+    );
         assert_eq!(
-            parse_http_response(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;x=1\r\npedia\r\n0\r\n\r\n"
-            ),
-            Some(b"Wikipedia".to_vec())
-        );
+      parse_http_response(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;x=1\r\npedia\r\n0\r\n\r\n"
+      ),
+      Some(b"Wikipedia".to_vec())
+    );
         assert_eq!(
             parse_http_response(b"HTTP/1.1 204 No Content\r\n\r\n"),
             Some(Vec::new())
@@ -408,11 +406,11 @@ mod tests {
             None
         );
         assert_eq!(
-            parse_http_response(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nWiki\r\n0\r\n\r\n"
-            ),
-            None
-        );
+      parse_http_response(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nWiki\r\n0\r\n\r\n"
+      ),
+      None
+    );
     }
 
     #[test]

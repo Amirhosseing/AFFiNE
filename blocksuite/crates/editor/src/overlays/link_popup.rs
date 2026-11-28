@@ -185,6 +185,9 @@ impl Overlays {
             progress
         };
         if !scene.anchor_visible(&popup.anchor_world) {
+            if popup.from_hover {
+                self.link_popup = None;
+            }
             return None;
         }
         let anchor = scene.world_to_screen(&popup.anchor_world);
@@ -194,7 +197,7 @@ impl Overlays {
         let pad = TOOLBAR_PADDING;
         let is_ref = matches!(popup.target, LinkPopupTarget::Reference { .. });
         let label_text = popup.target.display_label().to_string();
-        let est_label_w = (label_text.chars().count() as f32 * 6.8 + 12.0).clamp(56.0, 156.0);
+        let est_label_w = (label_text.chars().count() as f32 * 7.6 + 20.0).clamp(64.0, 172.0);
         let actions_w = if is_ref {
             // Open + Copy + Card + Remove
             54.0 + 44.0 + 44.0 + 54.0 + 12.0

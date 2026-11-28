@@ -47,8 +47,29 @@ function createFakeDom() {
     }
   }
 
+  const windowListeners = new Map();
   globalThis.window = {
     location: { href: 'https://app.affine.test/playground/' },
+    addEventListener(type, fn) {
+      const list = windowListeners.get(type) || [];
+      list.push(fn);
+      windowListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type) || [];
+      windowListeners.set(
+        type,
+        list.filter(item => item !== fn)
+      );
+    },
+    emit(type, event) {
+      for (const fn of windowListeners.get(type) || []) {
+        fn(event);
+      }
+    },
+    listenerCount(type) {
+      return (windowListeners.get(type) || []).length;
+    },
   };
   globalThis.document = {
     getElementById(id) {
@@ -56,6 +77,7 @@ function createFakeDom() {
     },
     createElement(tag) {
       const attrs = new Map();
+      const listeners = new Map();
       const el = {
         tagName: tag.toUpperCase(),
         style: {},
@@ -65,6 +87,30 @@ function createFakeDom() {
         },
         getAttribute(k) {
           return attrs.get(k) ?? null;
+        },
+        addEventListener(type, fn) {
+          const list = listeners.get(type) || [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        emit(type, event) {
+          for (const fn of listeners.get(type) || []) {
+            fn(event);
+          }
+        },
+        getBoundingClientRect() {
+          const left = parseFloat(el.style.left) || 0;
+          const top = parseFloat(el.style.top) || 0;
+          const width = parseFloat(el.style.width) || 0;
+          const height = parseFloat(el.style.height) || 0;
+          return {
+            left,
+            top,
+            width,
+            height,
+            right: left + width,
+            bottom: top + height,
+          };
         },
         remove() {
           const idx = children.indexOf(el);
@@ -144,14 +190,47 @@ void test('reconcileHtmlEmbeds mounts, updates html blob URLs, shields, and unmo
     );
     assert.equal(iframe.style.top, '64px');
 
-    // Shield hides layer and disables iframe pointer events.
-    bridge.shieldEmbeds(true);
+    // Re-installing the bridge cleans up previous global listeners (zero listener leak).
+    assert.equal(globalThis.window.listenerCount('pointerdown'), 1);
+    assert.equal(globalThis.window.listenerCount('wheel'), 1);
+    installPlaygroundPreviewBridge({});
+    assert.equal(globalThis.window.listenerCount('pointerdown'), 1);
+    assert.equal(globalThis.window.listenerCount('wheel'), 1);
+    const activeBridge = globalThis.window.__playgroundPreview;
+    activeBridge.reconcileHtmlEmbeds([
+      {
+        id: 'ext-1',
+        html: '<p>v2</p>',
+        x: 20,
+        y: 64,
+        w: 300,
+        h: 120,
+        visible: true,
+      },
+    ]);
+    const liveIframe = env.children[0];
+    assert.equal(liveIframe.style.pointerEvents, 'none');
+
+    // Click inside iframe activates pointerEvents; wheel or pointerleave deactivates for smooth scrolling.
+    globalThis.window.emit('pointerdown', { clientX: 50, clientY: 100 });
+    assert.equal(liveIframe.style.pointerEvents, 'auto');
+    globalThis.window.emit('wheel', {});
+    assert.equal(liveIframe.style.pointerEvents, 'none');
+    globalThis.window.emit('pointerdown', { clientX: 50, clientY: 100 });
+    assert.equal(liveIframe.style.pointerEvents, 'auto');
+    liveIframe.emit('pointerleave', {});
+    assert.equal(liveIframe.style.pointerEvents, 'none');
+
+    // Shield hides layer and disables iframe pointer events even after activation.
+    globalThis.window.emit('pointerdown', { clientX: 50, clientY: 100 });
+    assert.equal(liveIframe.style.pointerEvents, 'auto');
+    activeBridge.shieldEmbeds(true);
     assert.equal(env.embedLayer.style.visibility, 'hidden');
-    assert.equal(iframe.style.pointerEvents, 'none');
+    assert.equal(liveIframe.style.pointerEvents, 'none');
 
     // Switching mode / deleting block reconciles to [] and unmounts + revokes blob URL.
-    const secondUrl = iframe.src;
-    bridge.reconcileHtmlEmbeds([]);
+    const secondUrl = liveIframe.src;
+    activeBridge.reconcileHtmlEmbeds([]);
     assert.equal(env.children.length, 0);
     assert.ok(
       env.revoked.includes(secondUrl),

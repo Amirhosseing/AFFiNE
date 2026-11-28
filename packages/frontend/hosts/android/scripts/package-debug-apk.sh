@@ -33,7 +33,11 @@ export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android24-clang"
 export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
 
 echo "==> Building Android NDK libaffine_android_host.so (arm64-v8a)"
-rustup run 1.98.1 cargo build --locked --manifest-path "$MANIFEST" -p affine-android-host --target aarch64-linux-android
+if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^1\.98\.1'; then
+  rustup run 1.98.1 cargo build --locked --manifest-path "$MANIFEST" -p affine-android-host --target aarch64-linux-android
+else
+  cargo build --locked --manifest-path "$MANIFEST" -p affine-android-host --target aarch64-linux-android
+fi
 
 ARM64_SO="$REPO_ROOT/packages/frontend/target/aarch64-linux-android/debug/libaffine_android_host.so"
 test -s "$ARM64_SO"

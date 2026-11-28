@@ -249,10 +249,12 @@ fn picked_image_uploads_sha256_blob_to_relay_and_renders_on_second_peer() {
                                     source_id,
                                     caption,
                                     ..
-                                } if caption == "Synced photo" => matches!(
-                                    v.images.get(source_id),
-                                    Some(crate::block_flow::ImageSlot::Ready(_))
-                                ),
+                                } if caption == "Synced photo" => {
+                                    matches!(
+                                        v.images.get(source_id),
+                                        Some(crate::block_flow::ImageSlot::Ready(_))
+                                    )
+                                }
                                 _ => false,
                             })
                         })
@@ -294,63 +296,60 @@ fn transient_503_blob_upload_retries_and_delivers_original_bytes_to_peer() {
     let put_attempts_proxy = put_attempts.clone();
     let (put_tx, put_rx) = std::sync::mpsc::channel::<usize>();
     let proxy_addr = runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+      while let Ok((mut client, _)) = listener.accept().await {
+        let attempts = put_attempts_proxy.clone();
+        let tx = put_tx.clone();
         tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
-                let attempts = put_attempts_proxy.clone();
-                let tx = put_tx.clone();
-                tokio::spawn(async move {
-                    let mut prefix = Vec::with_capacity(1024);
-                    let mut tmp = [0_u8; 1024];
-                    loop {
-                        let Ok(n) = client.read(&mut tmp).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            return;
-                        }
-                        prefix.extend_from_slice(&tmp[..n]);
-                        if prefix.windows(4).any(|w| w == b"\r\n\r\n") || prefix.len() >= 4096 {
-                            break;
-                        }
-                    }
-                    let is_put = prefix.starts_with(b"PUT ");
-                    if is_put {
-                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                        if n == 1 {
-                            let _ = client
-                                .write_all(
-                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                )
-                                .await;
-                            let _ = client.shutdown().await;
-                            let _ = tx.send(n);
-                            return;
-                        }
-                        let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await
-                        else {
-                            return;
-                        };
-                        if upstream.write_all(&prefix).await.is_err() {
-                            return;
-                        }
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                        let _ = tx.send(n);
-                        return;
-                    }
-                    let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
-                        return;
-                    };
-                    if upstream.write_all(&prefix).await.is_err() {
-                        return;
-                    }
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                });
+          let mut prefix = Vec::with_capacity(1024);
+          let mut tmp = [0_u8; 1024];
+          loop {
+            let Ok(n) = client.read(&mut tmp).await else {
+              return;
+            };
+            if n == 0 {
+              return;
             }
+            prefix.extend_from_slice(&tmp[..n]);
+            if prefix.windows(4).any(|w| w == b"\r\n\r\n") || prefix.len() >= 4096 {
+              break;
+            }
+          }
+          let is_put = prefix.starts_with(b"PUT ");
+          if is_put {
+            let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+              let _ = client
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+              let _ = client.shutdown().await;
+              let _ = tx.send(n);
+              return;
+            }
+            let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+              return;
+            };
+            if upstream.write_all(&prefix).await.is_err() {
+              return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            let _ = tx.send(n);
+            return;
+          }
+          let Ok(mut upstream) = tokio::net::TcpStream::connect(hub_addr).await else {
+            return;
+          };
+          if upstream.write_all(&prefix).await.is_err() {
+            return;
+          }
+          let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
         });
-        addr
+      }
     });
+    addr
+  });
 
     let open_peer = |relay_url: String| {
         let platform = HeadlessPlatform::new(390, 844, 1.0);

@@ -496,10 +496,10 @@ fn rtl_mobile_database_view_tabs_swipe_exposes_and_activates_last_view() {
 
     let v9_hit = h.view(|v, _, _| {
         v.database_hits("db-rtl")
-            .iter()
-            .find(|hit| matches!(&hit.kind, DatabaseHitKind::SwitchView { view_id } if view_id == "v-9"))
-            .cloned()
-            .expect("v-9 tab must be visible and hittable after RTL swipe")
+      .iter()
+      .find(|hit| matches!(&hit.kind, DatabaseHitKind::SwitchView { view_id } if view_id == "v-9"))
+      .cloned()
+      .expect("v-9 tab must be visible and hittable after RTL swipe")
     });
     let geom = crate::page_geometry(390.0);
     let click_pt = point(
