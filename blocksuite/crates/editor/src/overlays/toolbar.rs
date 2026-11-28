@@ -352,6 +352,11 @@ pub(super) struct FormatToolbar {
     /// What the selection last reported; kept while the toolbar fades out.
     pub(super) selection: SelectionFormat,
     pub(super) link: Option<LinkBar>,
+    /// Original URL when `link` was opened on text carrying a uniform link, so `apply_link`
+    /// preserves concurrent collaborator link edits outside sub-ranges still matching it.
+    pub(super) link_expected_prev_url: Option<String>,
+    /// Block ID when `link` was opened explicitly on a non-toolbar block (e.g. `prop:title`).
+    pub(super) standalone_link_block_id: Option<String>,
     pub(super) submenu: Option<ToolbarSubmenu>,
     pub(super) presence: Presence,
     /// Screen-space box of the toolbar as last laid out.
@@ -428,14 +433,38 @@ impl Overlays {
     pub fn close_link_field(&mut self) {
         if let Some(toolbar) = self.toolbar.as_mut() {
             toolbar.link = None;
+            toolbar.link_expected_prev_url = None;
+            toolbar.standalone_link_block_id = None;
             toolbar.submenu = None;
             toolbar.submenu_rect = None;
+        }
+    }
+
+    /// Block ID of a standalone `LinkBar` opened on a non-toolbar block (such as `prop:title`).
+    pub fn standalone_link_block_id(&self) -> Option<&str> {
+        let toolbar = self.open_toolbar()?;
+        toolbar.link.as_ref()?;
+        toolbar.standalone_link_block_id.as_deref()
+    }
+
+    /// Open the inline link field, optionally bound to a standalone block (e.g. `prop:title`).
+    pub fn open_link_field_for_block(
+        &mut self,
+        selection: &SelectionFormat,
+        standalone_block_id: Option<String>,
+        now_ms: f64,
+    ) {
+        self.open_link_field(selection, now_ms);
+        if let Some(toolbar) = self.toolbar.as_mut() {
+            toolbar.standalone_link_block_id = standalone_block_id;
         }
     }
 
     /// Open the formatting toolbar (if needed) and focus its inline link field.
     pub fn open_link_field(&mut self, selection: &SelectionFormat, now_ms: f64) {
         self.close_slash(now_ms);
+        let init_url = selection.marks.link.clone().unwrap_or_default();
+        let expected_prev = (!init_url.is_empty()).then(|| init_url.clone());
         match self.toolbar.as_mut() {
             Some(toolbar) => {
                 toolbar.selection = selection.clone();
@@ -443,17 +472,17 @@ impl Overlays {
                 toolbar.submenu = None;
                 toolbar.submenu_rect = None;
                 if toolbar.link.is_none() {
-                    toolbar.link = Some(LinkBar::new(
-                        toolbar.selection.marks.link.clone().unwrap_or_default(),
-                    ));
+                    toolbar.link = Some(LinkBar::new(init_url));
+                    toolbar.link_expected_prev_url = expected_prev;
+                    toolbar.standalone_link_block_id = None;
                 }
             }
             None => {
                 self.toolbar = Some(FormatToolbar {
                     selection: selection.clone(),
-                    link: Some(LinkBar::new(
-                        selection.marks.link.clone().unwrap_or_default(),
-                    )),
+                    link: Some(LinkBar::new(init_url)),
+                    link_expected_prev_url: expected_prev,
+                    standalone_link_block_id: None,
                     submenu: None,
                     presence: Presence::opening(now_ms),
                     rect: None,
@@ -490,6 +519,8 @@ impl Overlays {
                 self.toolbar = Some(FormatToolbar {
                     selection: selection.clone(),
                     link: None,
+                    link_expected_prev_url: None,
+                    standalone_link_block_id: None,
                     submenu: None,
                     presence: Presence::opening(now_ms),
                     rect: None,
@@ -498,6 +529,8 @@ impl Overlays {
             }
             (None, Some(toolbar)) => {
                 toolbar.link = None;
+                toolbar.link_expected_prev_url = None;
+                toolbar.standalone_link_block_id = None;
                 toolbar.submenu = None;
                 toolbar.submenu_rect = None;
                 toolbar.presence.close(now_ms);
@@ -514,6 +547,8 @@ impl Overlays {
         match action {
             FormatAction::TurnInto => {
                 toolbar.link = None;
+                toolbar.link_expected_prev_url = None;
+                toolbar.standalone_link_block_id = None;
                 toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::TurnInto) {
                     None
                 } else {
@@ -522,6 +557,8 @@ impl Overlays {
             }
             FormatAction::Highlight => {
                 toolbar.link = None;
+                toolbar.link_expected_prev_url = None;
+                toolbar.standalone_link_block_id = None;
                 toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::Highlight) {
                     None
                 } else {
@@ -531,12 +568,19 @@ impl Overlays {
             FormatAction::Link => {
                 toolbar.submenu = None;
                 toolbar.submenu_rect = None;
-                toolbar.link = match toolbar.link {
-                    Some(_) => None,
-                    None => Some(LinkBar::new(
-                        toolbar.selection.marks.link.clone().unwrap_or_default(),
-                    )),
-                };
+                toolbar.standalone_link_block_id = None;
+                match toolbar.link {
+                    Some(_) => {
+                        toolbar.link = None;
+                        toolbar.link_expected_prev_url = None;
+                    }
+                    None => {
+                        let init_url = toolbar.selection.marks.link.clone().unwrap_or_default();
+                        toolbar.link_expected_prev_url =
+                            (!init_url.is_empty()).then(|| init_url.clone());
+                        toolbar.link = Some(LinkBar::new(init_url));
+                    }
+                }
             }
             _ => {
                 toolbar.submenu = None;
@@ -559,12 +603,23 @@ impl Overlays {
         let Some(link) = toolbar.link.take() else {
             return;
         };
+        let expected_prev_url = toolbar.link_expected_prev_url.take();
+        let standalone = toolbar.standalone_link_block_id.take().is_some();
         effects.redraw = true;
         let url = normalize_url(&link.into_committed_text());
+        if standalone {
+            self.toolbar = None;
+        }
         if remove {
-            effects.edits.push(DocEdit::Link(None));
+            effects.edits.push(DocEdit::Link {
+                url: None,
+                expected_prev_url,
+            });
         } else if !url.is_empty() {
-            effects.edits.push(DocEdit::Link(Some(url)));
+            effects.edits.push(DocEdit::Link {
+                url: Some(url),
+                expected_prev_url,
+            });
         }
     }
 }

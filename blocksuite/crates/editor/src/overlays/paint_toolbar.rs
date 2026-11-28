@@ -25,8 +25,13 @@ impl Overlays {
         cx: &mut Context<V>,
     ) -> Vec<AnyElement> {
         let mut out = Vec::new();
-        let suppress_buttons =
-            self.keyboard_toolbar.visible || scene.suppress_floating_format_buttons;
+        let standalone_link = self
+            .toolbar
+            .as_ref()
+            .is_some_and(|t| t.link.is_some() && t.standalone_link_block_id.is_some());
+        let suppress_buttons = self.keyboard_toolbar.visible
+            || scene.suppress_floating_format_buttons
+            || standalone_link;
         let Some(toolbar) = self.toolbar.as_mut() else {
             return out;
         };

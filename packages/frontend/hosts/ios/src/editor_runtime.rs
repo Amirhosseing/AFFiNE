@@ -244,7 +244,18 @@ impl IosEditorRuntime {
         if timestamp_sec.is_finite() {
             self.last_frame_timestamp_sec = timestamp_sec;
         }
-        IosHostState::DEFAULT_CLEAR_COLOR_RGBA
+        let is_dark = self
+            .app
+            .update(|cx| {
+                self.view
+                    .read_with(cx, |v, _| v.theme() == playground::PlaygroundTheme::Dark)
+            })
+            .unwrap_or(false);
+        if is_dark {
+            0x1414_14FF
+        } else {
+            IosHostState::DEFAULT_CLEAR_COLOR_RGBA
+        }
     }
 
     pub(crate) fn set_form_factor(&mut self, form_factor: FormFactor) {

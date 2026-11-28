@@ -11,7 +11,7 @@ final class TextRenderingBridge {
   static let defaultClearColorRgba: UInt32 = 0xFAFA_FCFF
 
   let font = UIFont.systemFont(ofSize: 17, weight: .regular)
-  private var isDarkCanvas = false
+  private(set) var isDarkCanvas = false
   private var canvasBackgroundColor = UIColor(
     red: 250.0 / 255.0,
     green: 250.0 / 255.0,

@@ -10,6 +10,19 @@ use crate::{
 use super::OverlayEvent;
 
 impl PlaygroundView {
+    /// Scroll a code block sideways so the caret at world x `caret_x` stays in view.
+    pub(crate) fn reveal_code_caret(&mut self, block_id: &str, caret_x: f32) {
+        let Some(layout) = self.flow_layout() else {
+            return;
+        };
+        if let Some(block) = layout.block(block_id)
+            && let Some(code) = block.body.code_scroll
+        {
+            self.overlays
+                .reveal_code_x(block_id, caret_x - block.x - code.area.x, code);
+        }
+    }
+
     pub(crate) fn sync_embeds_shielded(&mut self) {
         let embeds_shielded = self.doc_panel_tab.is_some()
             || self.overlays.slash_menu().is_some()

@@ -231,8 +231,8 @@ pub(super) fn apply_overlay_state(session: &HeadlessSession, state: OverlayState
             session.overlay(OverlayEvent::Format(FormatAction::Link))?;
         }
         OverlayState::MobileKeyboardSelection => {
+            session.update(|v, w, cx| v.set_form_factor(playground::FormFactor::Tablet, w, cx))?;
             session.select_text(INTRO, "bold")?;
-            session.overlay(OverlayEvent::SetKeyboardToolbarVisible(true))?;
         }
         OverlayState::DragHandleHover | OverlayState::DragDropIndicator => {
             let snapshot = session.scroll_block_to(QUOTE, 40.0)?;

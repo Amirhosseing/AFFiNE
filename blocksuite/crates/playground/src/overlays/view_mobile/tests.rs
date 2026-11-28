@@ -240,7 +240,6 @@ fn keyboard_toolbar_0275_highlights_marks_and_link_single_step_undo() {
         start_utf16: 6,
         end_utf16: 15,
     })));
-    session.overlay(OverlayEvent::SetKeyboardToolbarVisible(true));
     let frame = session.frame();
     assert!(audit_frame_snapshot(&frame).is_empty());
     assert_eq!(
@@ -360,7 +359,6 @@ fn keyboard_toolbar_0275_local_dates_image_picker_bookmark_prompt_and_table_gate
     session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
         "ops-p2", 12,
     ))));
-    session.overlay(OverlayEvent::SetKeyboardToolbarVisible(true));
     let base_count = session.block_count("showcase-note");
 
     // Duplicate & Delete each undo in 1 step.

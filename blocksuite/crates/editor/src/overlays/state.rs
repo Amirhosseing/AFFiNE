@@ -497,7 +497,6 @@ impl Overlays {
             | OverlayEvent::CloseLinkedDocMenu
             | OverlayEvent::CreateLinkedDoc { .. }
             | OverlayEvent::LinkPopupAction(_)
-            | OverlayEvent::SetKeyboardToolbarVisible(_)
             | OverlayEvent::KeyboardToolbar(_)
             | OverlayEvent::InsertImageBytes { .. }
             | OverlayEvent::FocusTableCell { .. }

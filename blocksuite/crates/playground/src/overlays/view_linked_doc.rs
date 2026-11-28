@@ -1,11 +1,54 @@
 use blocksuite_playground_doc::session::SelectionSnapshot;
-use ui::{Context, Window};
+use ui::{Context, KeyDownEvent, Window};
 
 use crate::PlaygroundView;
 
 use super::*;
 
 impl PlaygroundView {
+    pub(super) fn handle_linked_doc_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.overlays.linked_doc_menu() else {
+            return false;
+        };
+        let row_count = menu.results.items.len() + 1;
+        let selected = menu.selected;
+        match event.keystroke.key.as_str() {
+            "down" => {
+                let next = (selected + 1) % row_count;
+                self.dispatch_overlay(OverlayEvent::LinkedDocHover(next), window, cx);
+                true
+            }
+            "up" => {
+                let next = (selected + row_count - 1) % row_count;
+                self.dispatch_overlay(OverlayEvent::LinkedDocHover(next), window, cx);
+                true
+            }
+            "tab" => {
+                let next = if event.keystroke.modifiers.shift {
+                    (selected + row_count - 1) % row_count
+                } else {
+                    (selected + 1) % row_count
+                };
+                self.dispatch_overlay(OverlayEvent::LinkedDocHover(next), window, cx);
+                true
+            }
+            "enter" => {
+                self.dispatch_overlay(OverlayEvent::LinkedDocSelect(selected), window, cx);
+                true
+            }
+            "escape" => {
+                self.dispatch_overlay(OverlayEvent::CloseLinkedDocMenu, window, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Handles `@` linked-document overlay events. Returns `true` when consumed.
     pub(super) fn handle_linked_doc_event(
         &mut self,

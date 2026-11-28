@@ -8,8 +8,8 @@ use blocksuite_playground_doc::schema::{
     BlockSpec, MindmapNodeSpec, ParagraphType, SurfaceElementSpec,
 };
 use playground::{
-    HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundTheme, overlays::OverlayEvent,
-    room_client::DocState, seed_showcase_doc,
+    HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundTheme, room_client::DocState,
+    seed_showcase_doc,
 };
 
 use super::{s3_evidence_fixtures::save_session_png, start_headless_session};
@@ -31,7 +31,6 @@ pub(super) fn render_edgeless_evidence(out_dir: &Path) -> Result<()> {
         session.view(|v, cx| v.set_document(state, cx))?;
         session.frame()?;
         session.select_text("showcase-intro", "collaborator's")?;
-        session.overlay(OverlayEvent::SetKeyboardToolbarVisible(true))?;
         session.settle(200);
         save_session_png(
             &session,

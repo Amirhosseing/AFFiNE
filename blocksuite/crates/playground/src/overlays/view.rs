@@ -521,39 +521,8 @@ impl PlaygroundView {
             cx.notify();
             return true;
         }
-        if let Some(menu) = self.overlays.linked_doc_menu() {
-            let row_count = menu.results.items.len() + 1;
-            let selected = menu.selected;
-            match event.keystroke.key.as_str() {
-                "down" => {
-                    let next = (selected + 1) % row_count;
-                    self.dispatch_overlay(OverlayEvent::LinkedDocHover(next), window, cx);
-                    return true;
-                }
-                "up" => {
-                    let next = (selected + row_count - 1) % row_count;
-                    self.dispatch_overlay(OverlayEvent::LinkedDocHover(next), window, cx);
-                    return true;
-                }
-                "tab" => {
-                    let next = if event.keystroke.modifiers.shift {
-                        (selected + row_count - 1) % row_count
-                    } else {
-                        (selected + 1) % row_count
-                    };
-                    self.dispatch_overlay(OverlayEvent::LinkedDocHover(next), window, cx);
-                    return true;
-                }
-                "enter" => {
-                    self.dispatch_overlay(OverlayEvent::LinkedDocSelect(selected), window, cx);
-                    return true;
-                }
-                "escape" => {
-                    self.dispatch_overlay(OverlayEvent::CloseLinkedDocMenu, window, cx);
-                    return true;
-                }
-                _ => {}
-            }
+        if self.handle_linked_doc_key_down(event, window, cx) {
+            return true;
         }
         let now_ms = self.now_ms(cx);
         let secondary = event.keystroke.modifiers.secondary(cx);
@@ -578,19 +547,6 @@ impl PlaygroundView {
         let result = call(self.overlays.active_text_field_mut()?);
         self.sync_link_input(input, window, cx);
         Some(result)
-    }
-
-    /// Scroll a code block sideways so the caret at world x `caret_x` stays in view.
-    pub(crate) fn reveal_code_caret(&mut self, block_id: &str, caret_x: f32) {
-        let Some(layout) = self.flow_layout() else {
-            return;
-        };
-        if let Some(block) = layout.block(block_id)
-            && let Some(code) = block.body.code_scroll
-        {
-            self.overlays
-                .reveal_code_x(block_id, caret_x - block.x - code.area.x, code);
-        }
     }
 
     /// What the formatting toolbar shows for the editor's selection: `None` unless the
@@ -698,7 +654,10 @@ impl PlaygroundView {
             && (self.editor.drag_mode == crate::editor_session::DragSelectionMode::Character
                 || self.editor.drag_moved);
         let selection = (!self.page_readonly && !drag_hides_toolbar)
-            .then(|| self.selection_format(layout))
+            .then(|| {
+                self.selection_format(layout)
+                    .or_else(|| self.standalone_link_selection_format(layout))
+            })
             .flatten();
         if !self.page_readonly {
             self.sync_link_popup_for_caret(layout, now_ms);

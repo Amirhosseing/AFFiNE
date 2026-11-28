@@ -78,17 +78,12 @@ impl PlaygroundView {
             && self.database_record_sheet.is_none()
             && self.table_cell.is_some()
             && !self.table_is_readonly();
-        let auto_kb_visible = !self.database_record_sheet.is_some()
+        let next_kb_visible = !self.database_record_sheet.is_some()
             && !table_bar_owns_slot
             && !self.page_readonly
             && (is_mobile_slot || live_kb_inset > 0.0)
             && self.editor.selection.is_some()
             && !self.keyboard_toolbar_dismissed;
-        let next_kb_visible = if self.database_record_sheet.is_some() || table_bar_owns_slot {
-            false
-        } else {
-            self.keyboard_toolbar_forced.unwrap_or(auto_kb_visible)
-        };
         self.overlays.set_keyboard_toolbar_visible(next_kb_visible);
         if !was_toolbar_visible && self.overlays.keyboard_toolbar_visible() {
             self.editor.reveal = true;
@@ -393,7 +388,6 @@ impl ui::Render for PlaygroundView {
             .max(0.0);
         if self.ime_insets.last_keyboard > 0.0 && kb_inset == 0.0 {
             self.keyboard_toolbar_dismissed = true;
-            self.keyboard_toolbar_forced = None;
             self.overlays.set_keyboard_toolbar_visible(false);
         } else if kb_inset > 0.0 && self.ime_insets.last_keyboard == 0.0 {
             self.keyboard_toolbar_dismissed = false;

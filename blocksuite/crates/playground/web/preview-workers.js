@@ -11,8 +11,18 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
   const pendingCode = new Map();
   const cachedPdfBytes = new Map();
   const mountedHtmlEmbeds = new Map();
+  const registeredFonts = [];
+  let typstFontsSent = 0;
   let embedsShielded = false;
   let interactiveEmbedId = null;
+
+  function syncTypstFonts(worker) {
+    while (typstFontsSent < registeredFonts.length) {
+      const fontBytes = registeredFonts[typstFontsSent];
+      typstFontsSent += 1;
+      worker.postMessage({ id: nextId++, op: 'register_font', fontBytes });
+    }
+  }
 
   function applyEmbedPointerEvents() {
     for (const [id, entry] of mountedHtmlEmbeds.entries()) {
@@ -68,7 +78,47 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       applyEmbedPointerEvents();
     }
   };
+  const EMBED_WHEEL_BRIDGE =
+    "<script>addEventListener('wheel',e=>{parent.postMessage({type:'__affine_embed_wheel',dx:e.deltaX,dy:e.deltaY,dm:e.deltaMode,cx:e.clientX,cy:e.clientY},'*')},{passive:true})</script>";
+  const wrapEmbedBlobHtml = html => {
+    const m = /^\s*<!doctype[^>]*>/i.exec(html);
+    return m
+      ? `${html.slice(0, m[0].length)}${EMBED_WHEEL_BRIDGE}${html.slice(m[0].length)}`
+      : `${EMBED_WHEEL_BRIDGE}${html}`;
+  };
+
   const onWindowWheel = () => deactivateInteractiveEmbed();
+  const onWindowMessage = event => {
+    const data = event?.data;
+    if (!data || data.type !== '__affine_embed_wheel') return;
+    let matchedIframe = null;
+    for (const entry of mountedHtmlEmbeds.values()) {
+      if (entry.iframe.contentWindow && entry.iframe.contentWindow === event.source) {
+        matchedIframe = entry.iframe;
+        break;
+      }
+    }
+    if (!matchedIframe) return;
+    deactivateInteractiveEmbed();
+    const canvas = globalThis.document?.querySelector?.('canvas');
+    if (canvas && typeof globalThis.WheelEvent === 'function') {
+      const r =
+        typeof matchedIframe.getBoundingClientRect === 'function'
+          ? matchedIframe.getBoundingClientRect()
+          : { left: 0, top: 0 };
+      canvas.dispatchEvent(
+        new globalThis.WheelEvent('wheel', {
+          deltaX: Number(data.dx) || 0,
+          deltaY: Number(data.dy) || 0,
+          deltaMode: Number(data.dm) || 0,
+          clientX: (Number(r.left) || 0) + (Number(data.cx) || 0),
+          clientY: (Number(r.top) || 0) + (Number(data.cy) || 0),
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    }
+  };
 
   if (typeof globalThis.window?.addEventListener === 'function') {
     globalThis.window.addEventListener('pointerdown', onWindowPointerDown, {
@@ -78,6 +128,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       capture: true,
       passive: true,
     });
+    globalThis.window.addEventListener('message', onWindowMessage);
   }
   if (globalThis.window) {
     globalThis.window.__playgroundPreviewDispose = () => {
@@ -88,6 +139,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         globalThis.window.removeEventListener('wheel', onWindowWheel, {
           capture: true,
         });
+        globalThis.window.removeEventListener('message', onWindowMessage);
       }
       for (const entry of mountedHtmlEmbeds.values()) {
         entry.iframe.remove?.();
@@ -312,6 +364,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     } else if (kind === 'typst' && typstWorker) {
       typstWorker.terminate?.();
       typstWorker = null;
+      typstFontsSent = 0;
     }
     for (const [id, req] of pendingCode.entries()) {
       if (kind && req.kind !== kind) continue;
@@ -351,11 +404,21 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       typstWorker.addEventListener('messageerror', () =>
         failAllPendingCode('typst', 'typst worker messageerror')
       );
+      typstFontsSent = 0;
     }
+    syncTypstFonts(typstWorker);
     return typstWorker;
   }
 
   window.__playgroundPreview = {
+    registerFont(bytes) {
+      const copy = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+      if (copy.byteLength === 0) return;
+      registeredFonts.push(copy);
+      if (typstWorker) {
+        syncTypstFonts(typstWorker);
+      }
+    },
     requestMath(latex, display, fontSizePt, colorCss, dpr) {
       const id = nextId++;
       pendingMath.set(id, { latex, display, fontSizePt, colorCss, dpr });
@@ -466,7 +529,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       let entry = mountedHtmlEmbeds.get(id);
       if (!entry) {
         const blobUrl = URL.createObjectURL(
-          new Blob([htmlStr], { type: 'text/html;charset=utf-8' })
+          new Blob([wrapEmbedBlobHtml(htmlStr)], { type: 'text/html;charset=utf-8' })
         );
         const iframe = document.createElement('iframe');
         // Never include allow-same-origin for user-authored HTML embeds or ```html previews.
@@ -489,7 +552,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       } else if (entry.html !== htmlStr) {
         URL.revokeObjectURL(entry.blobUrl);
         const blobUrl = URL.createObjectURL(
-          new Blob([htmlStr], { type: 'text/html;charset=utf-8' })
+          new Blob([wrapEmbedBlobHtml(htmlStr)], { type: 'text/html;charset=utf-8' })
         );
         entry.blobUrl = blobUrl;
         entry.html = htmlStr;

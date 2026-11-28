@@ -1988,11 +1988,14 @@ internal class DocumentSelectionHandleView(
     handlePath.reset()
     handlePath.moveTo(tipX, tipY)
     if (leanLeft) {
-      handlePath.quadTo(tipX, centerY - radius * 0.4f, centerX + radius, centerY)
+      handlePath.lineTo(centerX, tipY)
+      handlePath.lineTo(tipX, centerY)
     } else {
-      handlePath.quadTo(tipX, centerY - radius * 0.4f, centerX - radius, centerY)
+      handlePath.lineTo(tipX, centerY)
+      handlePath.lineTo(centerX, tipY)
     }
-    handlePath.addCircle(centerX, centerY, radius, Path.Direction.CW)
+    handlePath.close()
+    handlePath.addCircle(centerX, centerY, radius, Path.Direction.CCW)
     canvas.drawPath(handlePath, handlePaint)
   }
 }
@@ -2522,7 +2525,11 @@ internal class AffineSurfaceView(
   private var touchDownY = 0f
   private var touchMovedBeyondSlop = false
 
-  override fun onCheckIsTextEditor(): Boolean = true
+  override fun onCheckIsTextEditor(): Boolean {
+    if (autofillProvider()?.focusedFieldId() != null) return true
+    val handle = handleProvider()
+    return handle != 0L && NativeBridge.nativeWantsSoftwareKeyboard(handle)
+  }
 
   override fun onTouchEvent(event: MotionEvent): Boolean {
     val handle = handleProvider()
@@ -2592,13 +2599,12 @@ internal class AffineSurfaceView(
           if (NativeBridge.nativeWantsSoftwareKeyboard(handle)) {
             if (requestedKb && !touchMovedBeyondSlop) {
               requestFocus()
+              imm?.restartInput(this)
               imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
             }
           } else {
             imm?.hideSoftInputFromWindow(windowToken, 0)
-            if (NativeBridge.nativeGetFocusedBlockHash(handle) == 0L && autofillProvider()?.focusedFieldId() == null) {
-              clearFocus()
-            }
+            imm?.restartInput(this)
           }
         }
       }
@@ -2664,7 +2670,7 @@ internal class AffineSurfaceView(
     return super.onGenericMotionEvent(event)
   }
 
-  override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+  override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
     val af = autofillProvider()
     if (af != null && af.focusedFieldId() != null) {
       outAttrs.inputType = if (af.isFocusedFieldMasked()) {
@@ -2677,6 +2683,12 @@ internal class AffineSurfaceView(
       outAttrs.initialSelStart = current.length
       outAttrs.initialSelEnd = current.length
       return AutofillVirtualInputConnection(af, onMutated)
+    }
+    val handle = handleProvider()
+    if (handle == 0L || !NativeBridge.nativeWantsSoftwareKeyboard(handle)) {
+      outAttrs.inputType = InputType.TYPE_NULL
+      outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+      return null
     }
     val boundGen = af?.currentFocusGeneration() ?: 0L
     return createInputConnection(
@@ -2889,6 +2901,7 @@ class AutofillVirtualInputConnection(
 
 class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCallback {
   private var nativeHandle: Long = 0L
+  private lateinit var rootContainer: FrameLayout
   private lateinit var surfaceView: AffineSurfaceView
   private lateinit var documentHandleView: DocumentSelectionHandleView
   private lateinit var bootstrapCoordinator: AndroidBootstrapCoordinator
@@ -3155,7 +3168,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         }
       },
     )
-    val rootContainer = FrameLayout(this).apply {
+    rootContainer = FrameLayout(this).apply {
       setBackgroundColor(clearColorArgb)
       addView(
         surfaceView,
@@ -3244,15 +3257,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
       nativeHandle = 0L
     }
     super.onDestroy()
-  }
-
-  override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-    if (nativeHandle != 0L && ::surfaceView.isInitialized && !surfaceView.hasFocus()) {
-      if (event.isCtrlPressed || event.isMetaPressed) {
-        return surfaceView.onKeyDown(keyCode, event)
-      }
-    }
-    return super.onKeyDown(keyCode, event)
   }
 
   override fun doFrame(frameTimeNanos: Long) {
@@ -3413,9 +3417,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     val nextBlockHash = NativeBridge.nativeGetFocusedBlockHash(nativeHandle)
     val wantsKeyboard = NativeBridge.nativeWantsSoftwareKeyboard(nativeHandle)
     val wantsCodeInput = NativeBridge.nativeWantsCodeInput(nativeHandle)
-    val keyboardActivated = !lastWantsKeyboard && wantsKeyboard
+    val wantsKeyboardChanged = wantsKeyboard != lastWantsKeyboard
     val codeModeChanged = wantsCodeInput != lastWantsCodeInput
-    if (nextSeq == lastImeChangeSeq && nextBlockHash == lastFocusedBlockHash && !keyboardActivated && wantsKeyboard == lastWantsKeyboard && !codeModeChanged) {
+    if (nextSeq == lastImeChangeSeq && nextBlockHash == lastFocusedBlockHash && !wantsKeyboardChanged && !codeModeChanged) {
       return
     }
     val blockChanged = nextBlockHash != lastFocusedBlockHash
@@ -3426,13 +3430,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
     if (!wantsKeyboard) {
       imm.hideSoftInputFromWindow(surfaceView.windowToken, 0)
-      if (nextBlockHash == 0L && !documentBufferController.isAutofillFocused()) {
-        surfaceView.clearFocus()
-      }
     }
-    if (blockChanged || keyboardActivated || codeModeChanged) {
+    if (blockChanged || wantsKeyboardChanged || codeModeChanged) {
       imm.restartInput(surfaceView)
-    } else {
+    } else if (wantsKeyboard) {
       imm.updateSelection(
         surfaceView,
         imeController.selectionStart(),
@@ -3441,7 +3442,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         imeController.composingEnd(),
       )
     }
-    pushCursorAnchorInfo(imm)
+    if (wantsKeyboard) {
+      pushCursorAnchorInfo(imm)
+    }
   }
 
   private fun pushCursorAnchorInfo(existingImm: InputMethodManager? = null) {
@@ -3508,18 +3511,38 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     if (lastDarkTheme == isDark) return
     lastDarkTheme = isDark
     val isLight = !isDark
+    val bg = if (isDark) 0xFF141414.toInt() else 0xFFFFFFFF.toInt()
+    clearColorArgb = bg
+    if (::rootContainer.isInitialized) {
+      rootContainer.setBackgroundColor(bg)
+    }
+    window.decorView.setBackgroundColor(bg)
+    window.statusBarColor = Color.TRANSPARENT
+    window.navigationBarColor = Color.TRANSPARENT
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      window.isNavigationBarContrastEnforced = false
+    }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+      val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
       val appearance = if (isLight) mask else 0
       window.insetsController?.setSystemBarsAppearance(appearance, mask)
     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
       val decor = window.decorView
-      val flags = decor.systemUiVisibility
-      decor.systemUiVisibility = if (isLight) {
+      var flags = decor.systemUiVisibility
+      flags = if (isLight) {
         flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
       } else {
         flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
       }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        flags = if (isLight) {
+          flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        } else {
+          flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+        }
+      }
+      decor.systemUiVisibility = flags
     }
   }
 
@@ -3541,7 +3564,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
   }
 
   private fun installInsetsBridge(root: View) {
-    root.setBackgroundColor(0xFFFFFFFF.toInt())
     root.setOnApplyWindowInsetsListener { v, insets ->
       forwardInsets(v, insets)
       insets

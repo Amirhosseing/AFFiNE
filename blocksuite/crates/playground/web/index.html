@@ -76,6 +76,7 @@
           fonts.forEach((bytes, index) => {
             try {
               playgroundWasm.register_web_font(bytes);
+              window.__playgroundPreview?.registerFont?.(bytes);
             } catch (err) {
               throw new Error(`font ${fontUrls[index]}: ${err.message || err}`);
             }

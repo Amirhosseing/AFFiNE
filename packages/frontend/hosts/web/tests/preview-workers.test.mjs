@@ -221,6 +221,23 @@ void test('reconcileHtmlEmbeds mounts, updates html blob URLs, shields, and unmo
     liveIframe.emit('pointerleave', {});
     assert.equal(liveIframe.style.pointerEvents, 'none');
 
+    // Cross-origin blob iframe wheel postMessage deactivates iframe capture immediately.
+    liveIframe.contentWindow = {};
+    globalThis.window.emit('pointerdown', { clientX: 50, clientY: 100 });
+    assert.equal(liveIframe.style.pointerEvents, 'auto');
+    globalThis.window.emit('message', {
+      source: liveIframe.contentWindow,
+      data: {
+        type: '__affine_embed_wheel',
+        dx: 0,
+        dy: 120,
+        dm: 0,
+        cx: 10,
+        cy: 10,
+      },
+    });
+    assert.equal(liveIframe.style.pointerEvents, 'none');
+
     // Shield hides layer and disables iframe pointer events even after activation.
     globalThis.window.emit('pointerdown', { clientX: 50, clientY: 100 });
     assert.equal(liveIframe.style.pointerEvents, 'auto');
@@ -273,8 +290,15 @@ void test('mermaid and typst worker errors fail pending requests instead of stal
     assert.equal(env.workers[1].terminated, false);
     assert.equal(env.workers[1].posted.length, 1);
 
+    bridge.registerFont(new Uint8Array([0, 1, 0, 0]));
     bridge.requestCodePreview('typst', '= Hello', true, 2);
     assert.equal(env.workers.length, 3);
+    assert.equal(
+      env.workers[2].posted[0].op,
+      'register_font',
+      'typst worker must receive registered web fonts before its first compile'
+    );
+    assert.equal(env.workers[2].posted[1].source, '= Hello');
     env.workers[2].emit('messageerror', {});
     assert.equal(
       env.workers[2].terminated,
@@ -290,7 +314,9 @@ void test('mermaid and typst worker errors fail pending requests instead of stal
       4,
       'must spawn a fresh typst worker after messageerror'
     );
-    assert.equal(env.workers[3].posted.length, 1);
+    assert.equal(env.workers[3].posted.length, 2);
+    assert.equal(env.workers[3].posted[0].op, 'register_font');
+    assert.equal(env.workers[3].posted[1].source, '= Retry');
   } finally {
     env.restore();
   }

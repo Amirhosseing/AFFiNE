@@ -277,7 +277,6 @@ pub struct PlaygroundView {
     pub(crate) context_menu_target: Option<overlays::ContextTargetSnapshot>,
     pub(crate) last_opened_link_url: Option<String>,
     pub(crate) last_link_popup_caret: Option<(editor_session::DocPoint, u64)>,
-    pub(crate) keyboard_toolbar_forced: Option<bool>,
     pub(crate) overlays: Overlays,
     pub(crate) equation_snapshot: Option<blocksuite_playground_doc::session::SelectionSnapshot>,
     pub(crate) calendar_clock: Option<CalendarClockFn>,
@@ -439,7 +438,6 @@ impl PlaygroundView {
             context_menu_target: None,
             last_opened_link_url: None,
             last_link_popup_caret: None,
-            keyboard_toolbar_forced: None,
             overlays: Overlays::new(),
             equation_snapshot: None,
             calendar_clock: None,
@@ -643,7 +641,6 @@ impl PlaygroundView {
         if self.page_readonly != readonly {
             self.page_readonly = readonly;
             if readonly {
-                self.keyboard_toolbar_forced = None;
                 self.overlays.set_keyboard_toolbar_visible(false);
                 self.overlays.close_keyboard_toolbar_panel();
             }

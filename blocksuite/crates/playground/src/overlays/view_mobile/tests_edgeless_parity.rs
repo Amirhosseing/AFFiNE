@@ -37,7 +37,6 @@ fn mobile_selection_suppresses_floating_toolbar_except_link_input_bar() {
         start_utf16: 0,
         end_utf16: 9,
     })));
-    s.overlay(OverlayEvent::SetKeyboardToolbarVisible(true));
     let snap = s.frame();
     assert!(
         s.view(|v| v.document_selection().is_some_and(|sel| !sel.empty())),

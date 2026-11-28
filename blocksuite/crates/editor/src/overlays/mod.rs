@@ -321,7 +321,12 @@ pub enum DocEdit {
     /// Align the selected blocks.
     Align(BlockAlign),
     /// Link the text selection to a URL, or clear its link.
-    Link(Option<String>),
+    Link {
+        url: Option<String>,
+        /// When editing an existing uniform link, preserves peer edits outside sub-ranges still
+        /// matching `expected_prev_url`.
+        expected_prev_url: Option<String>,
+    },
     /// Commit a LaTeX equation string to a block or inline target.
     Equation {
         target: EquationTarget,
@@ -449,8 +454,6 @@ pub enum OverlayEvent {
         bytes: Vec<u8>,
         caption: String,
     },
-    /// Show or hide the mobile bottom keyboard toolbar.
-    SetKeyboardToolbarVisible(bool),
     /// Scroll the horizontal mobile keyboard toolbar strip by `delta_x` px.
     KeyboardToolbarScroll(f32),
     /// Scroll the active mobile keyboard tool panel (`+`, `Turn into`, or `Highlight`) by `delta_y` px.

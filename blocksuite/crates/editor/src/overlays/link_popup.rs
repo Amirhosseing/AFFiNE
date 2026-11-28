@@ -130,15 +130,36 @@ impl Overlays {
         }
     }
 
-    /// True if `(x, y)` is inside the open link popup rect or the small hover bridge
-    /// connecting it to its anchor rect.
-    pub fn link_popup_contains_hover(&self, scene: &OverlayScene<'_>, x: f32, y: f32) -> bool {
-        let Some(popup) = self.link_popup() else {
-            return false;
+    fn compute_link_popup_rect(popup: &LinkPopupState, scene: &OverlayScene<'_>) -> FlowRect {
+        let anchor = scene.world_to_screen(&popup.anchor_world);
+        let viewport = scene.popover_viewport();
+        let touch = scene.form_factor != crate::block_flow::FormFactor::Desktop;
+        let btn_h = if touch { 32.0 } else { 26.0 };
+        let pad = TOOLBAR_PADDING;
+        let is_ref = matches!(popup.target, LinkPopupTarget::Reference { .. });
+        let label_text = popup.target.display_label();
+        let est_label_w = (label_text.chars().count() as f32 * 7.6 + 20.0).clamp(64.0, 172.0);
+        let actions_w = if is_ref {
+            54.0 + 44.0 + 44.0 + 54.0 + 12.0
+        } else {
+            54.0 + 42.0 + 44.0 + 48.0 + 12.0
         };
-        let Some(rect) = popup.rect else {
-            return false;
-        };
+        let raw_w = 2.0 * (pad + POPOVER_BORDER) + est_label_w + 13.0 + actions_w;
+        let max_w = (viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(180.0);
+        let width = raw_w.min(max_w).round();
+        let height = (btn_h + 2.0 * (pad + POPOVER_BORDER)).round();
+        place_popover(
+            anchor,
+            (width, height),
+            viewport,
+            Placement::BelowStart,
+            POPOVER_GAP,
+            POPOVER_EDGE_MARGIN,
+        )
+        .rect
+    }
+
+    fn rect_or_bridge_contains(rect: FlowRect, anchor: FlowRect, x: f32, y: f32) -> bool {
         let pad = 10.0;
         let expanded = FlowRect::new(
             rect.x - pad,
@@ -149,12 +170,54 @@ impl Overlays {
         if expanded.contains(x, y) {
             return true;
         }
-        let anchor = scene.world_to_screen(&popup.anchor_world);
         let bridge_top = anchor.y.min(rect.y) - 4.0;
         let bridge_bottom = anchor.bottom().max(rect.bottom()) + 4.0;
         let bridge_left = anchor.x.min(rect.x) - 4.0;
         let bridge_right = anchor.right().max(rect.right()) + 4.0;
         x >= bridge_left && x <= bridge_right && y >= bridge_top && y <= bridge_bottom
+    }
+
+    /// True if `(x, y)` is inside the open link popup rect or the small hover bridge
+    /// connecting it to its anchor rect (computing placement on the fly if `rect` has not yet
+    /// painted its first frame). If the popup just started fading from hover and the pointer
+    /// re-enters it while still visible, promotes it back to open so clicks never fall through.
+    pub fn retain_or_reopen_link_popup_on_hover(
+        &mut self,
+        scene: &OverlayScene<'_>,
+        x: f32,
+        y: f32,
+        now_ms: f64,
+    ) -> bool {
+        let Some(popup) = self.link_popup.as_mut() else {
+            return false;
+        };
+        if popup.presence.gone(now_ms) {
+            return false;
+        }
+        let rect = popup
+            .rect
+            .unwrap_or_else(|| Self::compute_link_popup_rect(popup, scene));
+        let anchor = scene.world_to_screen(&popup.anchor_world);
+        if !Self::rect_or_bridge_contains(rect, anchor, x, y) {
+            return false;
+        }
+        if popup.presence.closing {
+            popup.presence = popup.presence.reopened(now_ms);
+        }
+        true
+    }
+
+    /// True if `(x, y)` is inside the open link popup rect or the small hover bridge
+    /// connecting it to its anchor rect.
+    pub fn link_popup_contains_hover(&self, scene: &OverlayScene<'_>, x: f32, y: f32) -> bool {
+        let Some(popup) = self.link_popup() else {
+            return false;
+        };
+        let rect = popup
+            .rect
+            .unwrap_or_else(|| Self::compute_link_popup_rect(popup, scene));
+        let anchor = scene.world_to_screen(&popup.anchor_world);
+        Self::rect_or_bridge_contains(rect, anchor, x, y)
     }
 
     pub(super) fn render_link_popup<V: OverlayHost>(
@@ -190,35 +253,19 @@ impl Overlays {
             }
             return None;
         }
-        let anchor = scene.world_to_screen(&popup.anchor_world);
-        let viewport = scene.popover_viewport();
         let touch = scene.form_factor != crate::block_flow::FormFactor::Desktop;
         let btn_h = if touch { 32.0 } else { 26.0 };
         let pad = TOOLBAR_PADDING;
         let is_ref = matches!(popup.target, LinkPopupTarget::Reference { .. });
         let label_text = popup.target.display_label().to_string();
-        let est_label_w = (label_text.chars().count() as f32 * 7.6 + 20.0).clamp(64.0, 172.0);
         let actions_w = if is_ref {
-            // Open + Copy + Card + Remove
             54.0 + 44.0 + 44.0 + 54.0 + 12.0
         } else {
-            // Open + Edit + Copy + Unlink
             54.0 + 42.0 + 44.0 + 48.0 + 12.0
         };
-        let raw_w = 2.0 * (pad + POPOVER_BORDER) + est_label_w + 13.0 + actions_w;
-        let max_w = (viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(180.0);
-        let width = raw_w.min(max_w).round();
-        let label_w = (width - 2.0 * (pad + POPOVER_BORDER) - 13.0 - actions_w).max(36.0);
-        let height = (btn_h + 2.0 * (pad + POPOVER_BORDER)).round();
-        let placed = place_popover(
-            anchor,
-            (width, height),
-            viewport,
-            Placement::BelowStart,
-            POPOVER_GAP,
-            POPOVER_EDGE_MARGIN,
-        );
-        popup.rect = Some(placed.rect);
+        let placed_rect = Self::compute_link_popup_rect(popup, scene);
+        let label_w = (placed_rect.w - 2.0 * (pad + POPOVER_BORDER) - 13.0 - actions_w).max(36.0);
+        popup.rect = Some(placed_rect);
 
         let hover = palette.hover;
         let radius = TOOLBAR_RADIUS - TOOLBAR_PADDING;
@@ -262,7 +309,7 @@ impl Overlays {
             el
         };
 
-        let mut root = place(placed.rect)
+        let mut root = place(placed_rect)
             .id("link-popup")
             .flex()
             .items_center()

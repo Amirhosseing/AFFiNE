@@ -101,7 +101,18 @@ impl PlaygroundView {
                 }))
                 .snapshot("overlay.table_toolbar.more", Some("overlay.table_toolbar"))
                 .snapshot_text("More")
-                .child("\u{22EF}");
+                .child({
+                    let ink = palette.text_secondary;
+                    ui::canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            crate::theme::IconPaint::named("MoreHorizontalIcon")
+                                .paint(bounds, ink, window, cx);
+                        },
+                    )
+                    .w(px(16.0))
+                    .h(px(16.0))
+                });
             return Some(
                 div()
                     .id("table-toolbar")

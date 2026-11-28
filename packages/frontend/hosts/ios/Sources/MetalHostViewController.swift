@@ -2105,13 +2105,26 @@ final class MetalHostViewController:
     }
   }
 
+  override var preferredStatusBarStyle: UIStatusBarStyle {
+    textRenderingBridge.isDarkCanvas ? .lightContent : .darkContent
+  }
+
   private func applyClearColor(_ rgba: UInt32) {
+    let wasDark = textRenderingBridge.isDarkCanvas
     let bg = textRenderingBridge.applyClearColorRgba(rgba)
     if view.backgroundColor != bg {
       view.backgroundColor = bg
     }
     if hostView.backgroundColor != bg {
       hostView.backgroundColor = bg
+    }
+    if view.window?.backgroundColor != bg {
+      view.window?.backgroundColor = bg
+    }
+    let expectedStyle: UIUserInterfaceStyle = textRenderingBridge.isDarkCanvas ? .dark : .light
+    if overrideUserInterfaceStyle != expectedStyle || textRenderingBridge.isDarkCanvas != wasDark {
+      overrideUserInterfaceStyle = expectedStyle
+      setNeedsStatusBarAppearanceUpdate()
     }
   }
 

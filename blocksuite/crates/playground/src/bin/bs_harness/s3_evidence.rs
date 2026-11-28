@@ -345,7 +345,6 @@ pub(super) fn render_s3_evidence(out_dir: &Path) -> Result<()> {
             start_utf16: 4,
             end_utf16: 4,
         })))?;
-        session.overlay(OverlayEvent::SetKeyboardToolbarVisible(true))?;
         for ch in "@plan".chars() {
             session.update(|v, w, cx| {
                 v.replace_text_in_range(None, &ch.to_string(), w, cx);
@@ -607,7 +606,6 @@ pub(super) fn render_s3_evidence(out_dir: &Path) -> Result<()> {
             column_id: "col-0".into(),
             screen_pos: None,
         })?;
-        session.overlay(OverlayEvent::SetKeyboardToolbarVisible(true))?;
         session.settle(200);
         save_session_png(
             &session,

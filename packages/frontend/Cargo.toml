@@ -272,6 +272,34 @@ opt-level = "s"
 opt-level = "s"
 [profile.dev.package.comemo]
 opt-level = "s"
+[profile.dev.package.wgpu-core]
+opt-level = "s"
+[profile.dev.package.wgpu-hal]
+opt-level = "s"
+[profile.dev.package.naga]
+opt-level = "s"
+[profile.dev.package.hayro]
+opt-level = "s"
+[profile.dev.package.hayro-interpret]
+opt-level = "s"
+[profile.dev.package.hayro-syntax]
+opt-level = "s"
+[profile.dev.package.hayro-font]
+opt-level = "s"
+[profile.dev.package.hayro-svg]
+opt-level = "s"
+[profile.dev.package.resvg]
+opt-level = "s"
+[profile.dev.package.usvg]
+opt-level = "s"
+[profile.dev.package.tiny-skia]
+opt-level = "s"
+[profile.dev.package.cosmic-text]
+opt-level = "s"
+[profile.dev.package.swash]
+opt-level = "s"
+[profile.dev.package.skrifa]
+opt-level = "s"
 
 [profile.test]
 debug = 0

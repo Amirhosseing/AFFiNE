@@ -72,15 +72,6 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) -> bool {
         match event {
-            OverlayEvent::SetKeyboardToolbarVisible(visible) => {
-                self.keyboard_toolbar_forced = Some(*visible);
-                self.overlays.set_keyboard_toolbar_visible(*visible);
-                if *visible {
-                    self.sync_keyboard_toolbar_state();
-                }
-                cx.notify();
-                true
-            }
             OverlayEvent::KeyboardToolbar(action) => {
                 self.run_keyboard_toolbar_action(*action, window, cx);
                 true
@@ -267,7 +258,6 @@ impl PlaygroundView {
             | KeyboardToolbarAction::DatabaseKanbanView => {}
             KeyboardToolbarAction::Dismiss => {
                 self.keyboard_toolbar_dismissed = true;
-                self.keyboard_toolbar_forced = None;
                 self.overlays.set_keyboard_toolbar_visible(false);
                 window.notify_text_selection_changed(&self.editor_focus);
                 cx.notify();
@@ -422,7 +412,6 @@ impl PlaygroundView {
 
     /// Notify the view when the host software keyboard is explicitly shown or hidden.
     pub fn set_software_keyboard_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.keyboard_toolbar_forced = None;
         if !visible {
             self.keyboard_toolbar_dismissed = true;
             self.ime_insets.last_keyboard = 0.0;
@@ -759,7 +748,6 @@ impl PlaygroundView {
             Some(cx),
         );
         self.editor = Default::default();
-        self.keyboard_toolbar_forced = None;
         self.last_link_popup_caret = None;
         self.overlays.reset();
         self.reading_anchor = None;

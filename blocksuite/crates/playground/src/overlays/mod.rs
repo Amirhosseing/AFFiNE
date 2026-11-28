@@ -2836,7 +2836,9 @@ mod tests {
         .expect("add embed card");
     });
 
-        session.overlay(OverlayEvent::SetKeyboardToolbarVisible(true));
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "bidi-p", 0,
+        ))));
         let frame = session.frame();
         assert_no_violations(&frame, "mobile keyboard toolbar");
         let bar = element(&frame, "overlay.keyboard_toolbar");
@@ -2923,7 +2925,6 @@ mod tests {
         session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
             "mob-p", 0,
         ))));
-        session.overlay(OverlayEvent::SetKeyboardToolbarVisible(true));
 
         let visible_top: Vec<&str> = DEFAULT_KEYBOARD_TOOLBAR_ITEMS
             .iter()

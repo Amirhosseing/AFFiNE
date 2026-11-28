@@ -554,7 +554,6 @@ impl PlaygroundView {
         self.context_menu_target = None;
         self.last_opened_link_url = None;
         self.last_link_popup_caret = None;
-        self.keyboard_toolbar_forced = None;
         self.database_readonly_toast_shown = false;
         self.database_record_sheet = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);

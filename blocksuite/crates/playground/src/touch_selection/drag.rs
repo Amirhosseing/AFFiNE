@@ -39,6 +39,7 @@ impl PlaygroundView {
     pub fn should_forward_ios_touch_immediately(&self, x: f32, y: f32, window: &Window) -> bool {
         if self.mode == PlaygroundMode::Edgeless
             || self.is_selection_suppressed_by_overlay()
+            || self.overlays.link_popup().is_some()
             || self.table_cell.is_some()
         {
             return true;

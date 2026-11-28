@@ -77,7 +77,7 @@ fn link_range_at(
 
 /// Collect all live UTF-16 sub-ranges inside `[clamp_start, clamp_end)` whose `link`
 /// attribute equals `expected_url`.
-fn matching_link_subranges(
+pub(super) fn matching_link_subranges(
     rich: &blocksuite_playground_doc::read::RichText,
     clamp_start: usize,
     clamp_end: usize,
@@ -201,33 +201,16 @@ impl PlaygroundView {
             );
             match &deco.kind {
                 DecorationKind::ReferenceChip(r) if !r.page_id.is_empty() => {
-                    let mid_wx = block.x
-                        + text.x
-                        + f32::from(deco.bounds.origin.x)
-                        + f32::from(deco.bounds.size.width) * 0.5;
-                    let hit = block
-                        .hit_text(wx, wy)
-                        .or_else(|| block.hit_text(mid_wx, wy))?;
                     let match_ref = |o: usize| {
                         reference_at(&doc_text, o)
                             .filter(|(_, pid)| pid == &r.page_id)
                             .map(|(pos, _)| pos)
                     };
-                    let off = match_ref(hit.utf16_offset as usize)
-                        .or_else(|| {
-                            hit.utf16_offset
-                                .checked_sub(1)
-                                .and_then(|o| match_ref(o as usize))
-                        })
-                        .or_else(|| {
-                            block.hit_text(mid_wx, wy).and_then(|m| {
-                                match_ref(m.utf16_offset as usize).or_else(|| {
-                                    m.utf16_offset
-                                        .checked_sub(1)
-                                        .and_then(|o| match_ref(o as usize))
-                                })
-                            })
-                        })?;
+                    let off = match_ref(deco.source_utf16.start as usize).or_else(|| {
+                        let hit = block.hit_text(wx, wy)?;
+                        let o = hit.utf16_offset as usize;
+                        match_ref(o).or_else(|| o.checked_sub(1).and_then(match_ref))
+                    })?;
                     let title =
                         self.resolve_ref_title(&r.page_id, r.title.as_deref().unwrap_or(""));
                     return Some((
@@ -241,30 +224,14 @@ impl PlaygroundView {
                     ));
                 }
                 DecorationKind::Link(url) if !url.is_empty() => {
-                    let mid_wx = block.x
-                        + text.x
-                        + f32::from(deco.bounds.origin.x)
-                        + f32::from(deco.bounds.size.width) * 0.5;
-                    let hit = block
-                        .hit_text(wx, wy)
-                        .or_else(|| block.hit_text(mid_wx, wy))?;
                     let match_link =
                         |o: usize| link_range_at(&doc_text, o).filter(|(_, _, u)| u == url);
-                    let (start, end, resolved_url) = match_link(hit.utf16_offset as usize)
+                    let (start, end, resolved_url) = match_link(deco.source_utf16.start as usize)
                         .or_else(|| {
-                            hit.utf16_offset
-                                .checked_sub(1)
-                                .and_then(|o| match_link(o as usize))
-                        })
-                        .or_else(|| {
-                            block.hit_text(mid_wx, wy).and_then(|m| {
-                                match_link(m.utf16_offset as usize).or_else(|| {
-                                    m.utf16_offset
-                                        .checked_sub(1)
-                                        .and_then(|o| match_link(o as usize))
-                                })
-                            })
-                        })?;
+                        let hit = block.hit_text(wx, wy)?;
+                        let o = hit.utf16_offset as usize;
+                        match_link(o).or_else(|| o.checked_sub(1).and_then(match_link))
+                    })?;
                     return Some((
                         LinkPopupTarget::Link {
                             block_id: block.block_id.clone(),
@@ -281,7 +248,7 @@ impl PlaygroundView {
         None
     }
 
-    fn editable_prop_for_block(&self, block_id: &str) -> &'static str {
+    pub(super) fn editable_prop_for_block(&self, block_id: &str) -> &'static str {
         if self
             .snapshot
             .as_ref()
@@ -292,6 +259,34 @@ impl PlaygroundView {
         } else {
             "prop:text"
         }
+    }
+
+    pub(super) fn standalone_link_selection_format(
+        &self,
+        layout: &FlowLayout,
+    ) -> Option<super::SelectionFormat> {
+        let block_id = self.overlays.standalone_link_block_id()?;
+        let selection = self.editor.selection.as_ref()?;
+        if selection.empty()
+            || self.editor.composing()
+            || selection.anchor.block_id != block_id
+            || selection.focus.block_id != block_id
+        {
+            return None;
+        }
+        let anchor_world = super::bounding_rect(&self.selection_rects(layout))?;
+        let from = selection.anchor.offset().min(selection.focus.offset()) as usize;
+        let to = selection.anchor.offset().max(selection.focus.offset()) as usize;
+        let marks = self
+            .page()
+            .and_then(|p| p.read_editable_text(block_id).ok())
+            .map(|(text, _)| super::marks_in_range(&text, from, to))
+            .unwrap_or_default();
+        Some(super::SelectionFormat {
+            anchor_world,
+            marks,
+            align: None,
+        })
     }
 
     /// Hit-test an inline link or `@reference` chip at screen `(x, y)` for the lightweight capsule.
@@ -348,7 +343,11 @@ impl PlaygroundView {
                 None,
                 transform,
             );
-            if self.overlays.link_popup_contains_hover(&scene, x, y) {
+            if self
+                .overlays
+                .retain_or_reopen_link_popup_on_hover(&scene, x, y, now_ms)
+            {
+                cx.notify();
                 return;
             }
         }
@@ -429,35 +428,65 @@ impl PlaygroundView {
             return;
         };
 
+        let deco_world = |range: std::ops::Range<usize>| -> FlowRect {
+            block
+                .body
+                .text
+                .as_ref()
+                .and_then(|t| match &t.layout {
+                    FlowTextLayout::Rich(r) => r
+                        .inline_decorations()
+                        .iter()
+                        .find(|d| {
+                            (d.source_utf16.start as usize) < range.end
+                                && range.start < (d.source_utf16.end as usize)
+                        })
+                        .map(|d| {
+                            FlowRect::new(
+                                block.x + t.x + f32::from(d.bounds.origin.x),
+                                block.y + t.y + f32::from(d.bounds.origin.y),
+                                f32::from(d.bounds.size.width),
+                                f32::from(d.bounds.size.height),
+                            )
+                        }),
+                    _ => None,
+                })
+                .unwrap_or(anchor_world)
+        };
+        let auto_open = !self.is_touch_host();
         if let Some((ref_off, page_id)) = reference_at(&doc_text, offset).or_else(|| {
             offset
                 .checked_sub(1)
                 .and_then(|o| reference_at(&doc_text, o))
         }) {
-            let title = self.resolve_ref_title(&page_id, "");
-            self.overlays.open_link_popup(
-                LinkPopupTarget::Reference {
-                    block_id: block_id.clone(),
-                    utf16_offset: ref_off,
-                    page_id,
-                    title,
-                },
-                anchor_world,
-                false,
-                now_ms,
-            );
+            if auto_open {
+                let title = self.resolve_ref_title(&page_id, "");
+                self.overlays.open_link_popup(
+                    LinkPopupTarget::Reference {
+                        block_id: block_id.clone(),
+                        utf16_offset: ref_off,
+                        page_id,
+                        title,
+                    },
+                    deco_world(ref_off..ref_off + 1),
+                    false,
+                    now_ms,
+                );
+            }
         } else if let Some((start, end, url)) = link_range_at(&doc_text, offset) {
-            self.overlays.open_link_popup(
-                LinkPopupTarget::Link {
-                    block_id: block_id.clone(),
-                    start_utf16: start,
-                    end_utf16: end,
-                    url,
-                },
-                anchor_world,
-                false,
-                now_ms,
-            );
+            if auto_open {
+                self.overlays.open_link_popup(
+                    LinkPopupTarget::Link {
+                        block_id: block_id.clone(),
+                        start_utf16: start,
+                        end_utf16: end,
+                        url,
+                    },
+                    deco_world(start..end),
+                    false,
+                    now_ms,
+                );
+            }
         } else if self.overlays.link_popup().is_some_and(|p| !p.from_hover) {
             self.overlays.close_link_popup(now_ms);
         }
@@ -536,10 +565,24 @@ impl PlaygroundView {
                     window,
                     cx,
                 );
-                if let Some(layout) = self.flow_layout()
-                    && let Some(fmt) = self.selection_format(&layout)
-                {
-                    self.overlays.open_link_field(&fmt, now_ms);
+                if let Some(layout) = self.flow_layout() {
+                    if let Some(mut fmt) = self.selection_format(&layout) {
+                        fmt.marks.link = Some(url);
+                        self.overlays.open_link_field(&fmt, now_ms);
+                    } else if let Some(anchor_world) =
+                        super::bounding_rect(&self.selection_rects(&layout))
+                    {
+                        let fmt = super::SelectionFormat {
+                            anchor_world,
+                            marks: super::MarkState {
+                                link: Some(url),
+                                ..Default::default()
+                            },
+                            align: None,
+                        };
+                        self.overlays
+                            .open_link_field_for_block(&fmt, Some(block_id), now_ms);
+                    }
                 }
                 cx.notify();
             }

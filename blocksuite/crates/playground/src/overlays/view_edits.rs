@@ -147,7 +147,10 @@ impl PlaygroundView {
             }
             DocEdit::ColorMark { key, value } => self.format_color_mark(key, value, window, cx),
             DocEdit::Align(align) => self.format_selection(Some(align), None, window, cx),
-            DocEdit::Link(url) => self.format_selection(None, Some(url), window, cx),
+            DocEdit::Link {
+                url,
+                expected_prev_url,
+            } => self.format_selection(None, Some((url, expected_prev_url)), window, cx),
             DocEdit::Equation { target, latex } => {
                 self.equation_snapshot = None;
                 match &target {
@@ -273,7 +276,7 @@ impl PlaygroundView {
     pub(super) fn format_selection(
         &mut self,
         align: Option<BlockAlign>,
-        link: Option<Option<String>>,
+        link: Option<(Option<String>, Option<String>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
@@ -287,15 +290,19 @@ impl PlaygroundView {
             return Ok(());
         };
         // Alignment goes on every paragraph and list block the selection touches, empty
-        // ones included; a link only where there is text to carry it.
-        let mut blocks: Vec<&str> = Vec::new();
-        let mut ranges: Vec<(&str, u64, u64)> = Vec::new();
+        // ones included; a link only where there is text to carry it (including `prop:title`
+        // when opened from a title link's `Edit` capsule).
+        let allow_title = link.is_some() && align.is_none();
+        let mut blocks: Vec<String> = Vec::new();
+        let mut ranges: Vec<(String, &'static str, u64, u64)> = Vec::new();
         for block in &layout.blocks[a..=b] {
-            if !matches!(block.body.kind, FlowKind::Paragraph(_) | FlowKind::List(_)) {
+            let valid = matches!(block.body.kind, FlowKind::Paragraph(_) | FlowKind::List(_))
+                || (allow_title && matches!(block.body.kind, FlowKind::Title));
+            if !valid {
                 continue;
             }
-            let id = block.block_id.as_str();
-            blocks.push(id);
+            let id = block.block_id.clone();
+            let prop_key = self.editable_prop_for_block(&id);
             let from = if id == start.block_id {
                 start.offset()
             } else {
@@ -306,9 +313,33 @@ impl PlaygroundView {
             } else {
                 block.body.plain.encode_utf16().count() as u64
             };
-            if to > from {
-                ranges.push((id, from, to - from));
+            if align.is_some() {
+                blocks.push(id.clone());
             }
+            if to > from {
+                if let Some((_, Some(prev_url))) = &link {
+                    let sub = self
+                        .page()
+                        .and_then(|p| p.read_editable_text(&id).ok())
+                        .map(|(doc_text, _)| {
+                            super::view_link_popup::matching_link_subranges(
+                                &doc_text,
+                                from as usize,
+                                to as usize,
+                                prev_url,
+                            )
+                        })
+                        .unwrap_or_default();
+                    for (s, e) in sub {
+                        ranges.push((id.clone(), prop_key, s as u64, (e - s) as u64));
+                    }
+                } else {
+                    ranges.push((id, prop_key, from, to - from));
+                }
+            }
+        }
+        if align.is_none() && ranges.is_empty() {
+            return Ok(());
         }
         let now = self.now_ms(cx) as u64;
         let page = self.page_mut()?;
@@ -324,12 +355,12 @@ impl PlaygroundView {
                     )?;
                 }
             }
-            if let Some(url) = &link {
-                for (id, from, len) in &ranges {
+            if let Some((url, _)) = &link {
+                for (id, prop_key, from, len) in &ranges {
                     let value = url.clone().map_or(Any::Null, Any::String);
                     page.format_text(
                         id,
-                        "prop:text",
+                        prop_key,
                         *from,
                         *len,
                         TextAttributes::from([("link".to_string(), value)]),

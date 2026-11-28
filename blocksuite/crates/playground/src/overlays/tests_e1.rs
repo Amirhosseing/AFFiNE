@@ -777,7 +777,180 @@ mod tests {
             "remaining 2..9 span matching https://a.example must be unlinked"
         );
 
-        // 2. R10B-P0-1 + P1-6: Narrow `<600px` opens auto `KeyboardToolbar` (deducted in `popover_viewport`);
+        // 1b. Body & Title LinkPopup `Edit` + `LinkApply` preserve concurrent peer link edits
+        //     made while the inline `LinkBar` field is open (and `prop:title` opens `link_only`).
+        let sv_p1 = peer.encode_state_vector_v1().unwrap();
+        peer.format_text(
+            "p1",
+            "prop:text",
+            0,
+            9,
+            TextAttributes::from([("link".to_string(), Any::String("https://a.example".into()))]),
+            21,
+        )
+        .unwrap();
+        peer.format_text(
+            "r",
+            "prop:title",
+            2,
+            7,
+            TextAttributes::from([("link".to_string(), Any::String("https://t.example".into()))]),
+            22,
+        )
+        .unwrap();
+        let diff_p1 = peer.encode_diff_v1(&sv_p1).unwrap();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, _, cx| {
+                    v.page_mut()
+                        .unwrap()
+                        .apply_remote_update_v1(&diff_p1)
+                        .unwrap();
+                    v.refresh_document();
+                    cx.notify();
+                })
+                .unwrap();
+        });
+        let _ = session.frame();
+
+        // Open `Edit` on body `p1` (`0..9` = `https://a.example`), then peer changes `0..2` to `b.example`.
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "p1", 4,
+        ))));
+        let _ = session.settle();
+        session.overlay(OverlayEvent::LinkPopupAction(LinkPopupAction::Edit));
+        let body_edit_frame = session.settle();
+        assert!(
+            body_edit_frame
+                .elements
+                .contains_key("overlay.format_toolbar.link_input")
+        );
+        let sv_p1_mid = peer.encode_state_vector_v1().unwrap();
+        peer.format_text(
+            "p1",
+            "prop:text",
+            0,
+            2,
+            TextAttributes::from([("link".to_string(), Any::String("https://b.example".into()))]),
+            23,
+        )
+        .unwrap();
+        let diff_p1_mid = peer.encode_diff_v1(&sv_p1_mid).unwrap();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, _, cx| {
+                    v.page_mut()
+                        .unwrap()
+                        .apply_remote_update_v1(&diff_p1_mid)
+                        .unwrap();
+                    v.refresh_document();
+                    cx.notify();
+                })
+                .unwrap();
+        });
+        let _ = session.frame();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, w, cx| {
+                    v.link_input(w, cx, |bar| {
+                        let len = bar.text().encode_utf16().count();
+                        bar.replace(Some(0..len), "https://c.example");
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+        });
+        session.overlay(OverlayEvent::LinkApply);
+        assert_eq!(
+            marks_in_range(&session.text("p1"), 0, 2).link.as_deref(),
+            Some("https://b.example"),
+            "peer edit on 0..2 while LinkBar was open must survive LinkApply"
+        );
+        assert_eq!(
+            marks_in_range(&session.text("p1"), 2, 9).link.as_deref(),
+            Some("https://c.example"),
+            "remaining 2..9 matching original URL must update to https://c.example"
+        );
+
+        // Open `Edit` on title `r` (`2..9` = `https://t.example`) -> opens standalone `link_only` field!
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "r", 4,
+        ))));
+        let _ = session.settle();
+        session.overlay(OverlayEvent::LinkPopupAction(LinkPopupAction::Edit));
+        let title_edit_frame = session.settle();
+        assert!(
+            title_edit_frame
+                .elements
+                .contains_key("overlay.format_toolbar.link_input"),
+            "title LinkPopup Edit must open inline LinkBar"
+        );
+        assert!(
+            !title_edit_frame
+                .elements
+                .contains_key("overlay.format_toolbar.bold"),
+            "title LinkBar must render link_only without paragraph mark buttons"
+        );
+        let sv_r_mid = peer.encode_state_vector_v1().unwrap();
+        peer.format_text(
+            "r",
+            "prop:title",
+            2,
+            2,
+            TextAttributes::from([("link".to_string(), Any::String("https://d.example".into()))]),
+            24,
+        )
+        .unwrap();
+        let diff_r_mid = peer.encode_diff_v1(&sv_r_mid).unwrap();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, _, cx| {
+                    v.page_mut()
+                        .unwrap()
+                        .apply_remote_update_v1(&diff_r_mid)
+                        .unwrap();
+                    v.refresh_document();
+                    cx.notify();
+                })
+                .unwrap();
+        });
+        let _ = session.frame();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, w, cx| {
+                    v.link_input(w, cx, |bar| {
+                        let len = bar.text().encode_utf16().count();
+                        bar.replace(Some(0..len), "https://e.example");
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+        });
+        session.overlay(OverlayEvent::LinkApply);
+        let after_title_apply = session.settle();
+        assert!(
+            !after_title_apply
+                .elements
+                .contains_key("overlay.format_toolbar"),
+            "standalone title LinkBar must close after LinkApply"
+        );
+        assert_eq!(
+            marks_in_range(&session.text("r"), 2, 4).link.as_deref(),
+            Some("https://d.example"),
+            "peer title link edit on 2..4 must survive LinkApply"
+        );
+        assert_eq!(
+            marks_in_range(&session.text("r"), 4, 9).link.as_deref(),
+            Some("https://e.example"),
+            "remaining title link span 4..9 must update to https://e.example"
+        );
+
+        // 2. Narrow `<600px` opens auto `KeyboardToolbar` (deducted in `popover_viewport`);
         //    widening to `1280px` or clearing selection immediately clears `KeyboardToolbar` and restores
         //    desktop `FormatToolbar`; `Overlays::reset()` also clears `visible`.
         let narrow = open(480, 800, PlaygroundTheme::Light);
@@ -837,7 +1010,7 @@ mod tests {
             "widening viewport >= 600px must restore desktop FormatToolbar"
         );
 
-        // 3. R10B-P0-2: iOS `should_forward_ios_touch_immediately` must return true on prose whenever
+        // 3. iOS `should_forward_ios_touch_immediately` must return true on prose whenever
         //    `link_popup`, `linked_doc_menu`, `doc_panel_tab`, or `context_menu` is open.
         narrow.app.update(|cx| {
             narrow
@@ -874,6 +1047,32 @@ mod tests {
                         102.0,
                     );
                     assert!(v.should_forward_ios_touch_immediately(200.0, prose_y, w));
+                    v.select_document_range(
+                        crate::editor_session::DocumentSelection::caret(
+                            crate::editor_session::DocPoint::new("showcase-intro", 1),
+                        ),
+                        w,
+                        cx,
+                    );
+                    assert!(
+                        v.document_selection_geometry(w).has_selection,
+                        "document_selection_geometry must stay populated while link_popup is open"
+                    );
+                    v.overlays.close_link_popup(103.0);
+                    v.set_form_factor(crate::FormFactor::Phone, w, cx);
+                    v.select_document_range(
+                        crate::editor_session::DocumentSelection::caret(
+                            crate::editor_session::DocPoint::new("showcase-intro", 0),
+                        ),
+                        w,
+                        cx,
+                    );
+                    let layout = v.flow_layout().unwrap();
+                    v.sync_link_popup_for_caret(&layout, 104.0);
+                    assert!(
+                        v.overlays.link_popup().is_none(),
+                        "touch hosts must not auto-open link_popup from caret movement"
+                    );
                     v.overlays.reset();
                     assert!(!v.overlays.keyboard_toolbar_visible());
                 })

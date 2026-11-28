@@ -642,7 +642,6 @@ fn render_mobile_keyboard_toolbar_evidence() {
             s.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
                 "p-body", 0,
             ))));
-            s.overlay(OverlayEvent::SetKeyboardToolbarVisible(true));
             s.save_png(
                 &out_dir.join(format!("after-{tag}-01-default-{tname}.png")),
                 &format!("after-{tag}-01-default-{tname}"),
@@ -684,7 +683,6 @@ fn render_mobile_keyboard_toolbar_evidence() {
                     column_id: "col-0".into(),
                     screen_pos: None,
                 });
-                s.overlay(OverlayEvent::SetKeyboardToolbarVisible(true));
                 s.save_png(
                     &out_dir.join(format!("after-{tag}-05-table-disabled.png")),
                     &format!("after-{tag}-05-table-disabled"),
