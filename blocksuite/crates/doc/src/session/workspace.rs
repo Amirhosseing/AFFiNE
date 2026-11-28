@@ -238,7 +238,17 @@ impl WorkspaceSession {
         }
         Ok(None)
     }
+    /// List active (non-trashed) pages in `meta.pages`.
     pub fn list_pages(&self) -> DocResult<Vec<PageMeta>> {
+        self.list_pages_filtered(false)
+    }
+
+    /// List all pages in `meta.pages`, including trashed (`trash: true`) entries.
+    pub fn list_all_pages(&self) -> DocResult<Vec<PageMeta>> {
+        self.list_pages_filtered(true)
+    }
+
+    fn list_pages_filtered(&self, include_trash: bool) -> DocResult<Vec<PageMeta>> {
         let Some(meta_id) = self.root.resolve_path(&TypePath::root("meta")) else {
             return Ok(Vec::new());
         };
@@ -269,6 +279,7 @@ impl WorkspaceSession {
                 let mut create_date = 0i64;
                 let mut updated_date = None;
                 let mut tags = Vec::new();
+                let mut trash = false;
                 for (k, v) in entries {
                     match k.as_str() {
                         "id" => {
@@ -304,10 +315,15 @@ impl WorkspaceSession {
                                 }
                             }
                         }
+                        "trash" => {
+                            if matches!(v, SessionReadValue::Any(Any::True)) {
+                                trash = true;
+                            }
+                        }
                         _ => {}
                     }
                 }
-                if !id.is_empty() {
+                if !id.is_empty() && (include_trash || !trash) {
                     result.push(PageMeta {
                         id,
                         title,
@@ -319,6 +335,43 @@ impl WorkspaceSession {
             }
         }
         Ok(result)
+    }
+
+    /// Return the set of page ids configured with `pageWidth = "fullWidth"` in `db$docProperties`
+    /// when that subdoc is present in this workspace session (`None` when the subdoc is absent).
+    pub fn full_width_pages(&self) -> Option<std::collections::BTreeSet<String>> {
+        let props_doc = self.pages.get("db$docProperties")?;
+        let mut out = std::collections::BTreeSet::new();
+        let session = props_doc.session();
+        let Some(table_id) = session.resolve_path(&TypePath::root("docProperties")) else {
+            return Some(out);
+        };
+        let Ok(rows) = session.read_map(&TypeTarget::Identity(table_id)) else {
+            return Some(out);
+        };
+        for (row_id, val) in rows {
+            let SessionReadValue::Map(row_map_id) = val else {
+                continue;
+            };
+            let Ok(fields) = session.read_map(&TypeTarget::Identity(row_map_id)) else {
+                continue;
+            };
+            let mut deleted = false;
+            let mut is_full_width = false;
+            for (k, v) in fields {
+                if k == "$$DELETED" && matches!(v, SessionReadValue::Any(Any::True)) {
+                    deleted = true;
+                } else if k == "pageWidth"
+                    && matches!(v, SessionReadValue::Any(Any::String(s)) if s == "fullWidth")
+                {
+                    is_full_width = true;
+                }
+            }
+            if !deleted && is_full_width {
+                out.insert(row_id);
+            }
+        }
+        Some(out)
     }
 
     /// Encode state vector for either the root workspace doc (`doc_id == room`) or a page subdoc.
@@ -368,5 +421,73 @@ mod tests {
             ws.list_pages().is_err(),
             "corrupted meta.pages = 42 must return Err, not Ok(vec![])"
         );
+    }
+
+    #[test]
+    fn list_pages_filters_trashed_and_reads_full_width_doc_properties() {
+        let mut ws = WorkspaceSession::new("ws-trash-and-width", 102).expect("ws");
+        ws.initialize_meta().expect("init meta");
+        ws.create_page("doc:active", "Active Doc", 1000)
+            .expect("active");
+        ws.create_page("doc:trashed", "Trashed Doc", 2000)
+            .expect("trashed");
+
+        // Mark `doc:trashed` with `trash: true` in `meta.pages`.
+        let pages_target = TypeTarget::Path(TypePath::root("meta").key("pages"));
+        for item in ws.root().read_array(&pages_target).expect("read pages") {
+            if let SessionReadValue::Map(map_id) = item {
+                let target = TypeTarget::Identity(map_id);
+                if matches!(
+                    ws.root().get_map_value(&target, "id").expect("id"),
+                    Some(SessionReadValue::Any(Any::String(s))) if s == "doc:trashed"
+                ) {
+                    ws.root_mut()
+                        .map_set(&target, "trash".into(), SessionValue::Any(Any::True))
+                        .expect("set trash");
+                }
+            }
+        }
+        let active = ws.list_pages().expect("list active");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "doc:active");
+        let all = ws.list_all_pages().expect("list all");
+        assert_eq!(all.len(), 2);
+
+        assert!(ws.full_width_pages().is_none());
+        // Load a synthetic `db$docProperties` subdoc with `pageWidth = "fullWidth"`.
+        let props_doc = ws.ensure_page("db$docProperties").expect("docProps");
+        let table_id = props_doc
+            .session
+            .ensure_root("docProperties", YTypeKind::Map)
+            .expect("table");
+        props_doc
+            .session
+            .map_set(
+                &TypeTarget::Identity(table_id.clone()),
+                "doc:active".into(),
+                SessionValue::Map(vec![(
+                    "pageWidth".into(),
+                    SessionValue::Any(Any::String("fullWidth".into())),
+                )]),
+            )
+            .expect("set fullWidth");
+        let full_width = ws.full_width_pages().expect("present");
+        assert!(full_width.contains("doc:active"));
+        assert!(!full_width.contains("doc:trashed"));
+
+        // Switching back to standard must yield Some(empty set) rather than None.
+        ws.ensure_page("db$docProperties")
+            .unwrap()
+            .session
+            .map_set(
+                &TypeTarget::Identity(table_id),
+                "doc:active".into(),
+                SessionValue::Map(vec![(
+                    "pageWidth".into(),
+                    SessionValue::Any(Any::String("standard".into())),
+                )]),
+            )
+            .expect("set standard");
+        assert!(ws.full_width_pages().expect("present").is_empty());
     }
 }

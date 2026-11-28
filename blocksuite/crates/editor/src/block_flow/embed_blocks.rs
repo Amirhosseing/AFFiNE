@@ -66,7 +66,7 @@ fn extract_snapshot_snippet(snapshot: &PageSnapshot) -> String {
             _ => "",
         };
         if !text.is_empty() {
-            parts.push(text);
+            parts.push(text.replace("\r\n", " ").replace(['\r', '\n'], " "));
             if parts.len() >= 2 {
                 break;
             }
@@ -690,5 +690,90 @@ mod tests {
             format_updated_local_datetime(1_795_703_400_000, -300).as_deref(),
             Some("Updated 2026-11-26 09:30")
         );
+    }
+
+    #[test]
+    fn embed_linked_doc_with_multiline_title_and_snippet_lays_out_without_panic() {
+        let mut dir = crate::directory::InMemoryDocDirectory::with_namespace("test");
+        let target_id = EditorDocId::from("doc:multiline");
+        dir.upsert_preview(
+            target_id,
+            crate::directory::EditorDocPreview {
+                title: "Service Contract\nLine Two".into(),
+                snippet: "First line\r\nSecond line\nThird line".into(),
+                updated_at_ms: 1_795_703_400_000,
+                revision: 1,
+            },
+        );
+        let embed = BlockNode {
+            id: "embed-1".into(),
+            flavour: "affine:embed-linked-doc".into(),
+            version: Some(1),
+            props: std::collections::BTreeMap::new(),
+            content: BlockContent::EmbedLinkedDoc {
+                page_id: "doc:multiline".into(),
+                style: "horizontal".into(),
+                caption: String::new(),
+            },
+            children: Vec::new(),
+        };
+        let note = BlockNode {
+            id: "note-1".into(),
+            flavour: "affine:note".into(),
+            version: Some(1),
+            props: std::collections::BTreeMap::new(),
+            content: BlockContent::Note {
+                display_mode: blocksuite_playground_doc::read::NoteDisplayMode::Both,
+                xywh: "[0,0,800,100]".into(),
+                background: serde_json::Value::Null,
+                hidden: false,
+            },
+            children: vec![embed],
+        };
+        let snap = PageSnapshot {
+            doc_id: "doc:host".into(),
+            root: Some(BlockNode {
+                id: "page-1".into(),
+                flavour: "affine:page".into(),
+                version: Some(2),
+                props: std::collections::BTreeMap::new(),
+                content: BlockContent::Page {
+                    title: blocksuite_playground_doc::read::RichText::default(),
+                },
+                children: vec![note],
+            }),
+            detached: Vec::new(),
+        };
+        let platform = ui::HeadlessPlatform::new(800, 400, 1.0);
+        let _ = ui::Application::with_platform(platform).run_embedded(move |cx| {
+            use ui::AppContext as _;
+            crate::register_bundled_fonts(cx).unwrap();
+            let window = cx
+                .open_window(ui::WindowOptions::default(), |_, cx| cx.new(|_| ui::Empty))
+                .unwrap();
+            let _ = window.update(cx, |_, window, _| {
+                let mut flow = super::super::BlockFlow::new();
+                let titles = std::collections::BTreeMap::new();
+                let images = std::collections::HashMap::new();
+                let input = super::super::FlowInput {
+                    snapshot: &snap,
+                    width: 600.0,
+                    theme: crate::theme::PlaygroundTheme::Light,
+                    page_titles: &titles,
+                    images: &images,
+                    pdf_previews: None,
+                    doc_directory: Some(&dir),
+                    equation_draft: None,
+                    env_rev: 1,
+                    direction: ui::Direction::Ltr,
+                    form_factor: crate::capabilities::FormFactor::Desktop,
+                    utc_offset_minutes: 0,
+                    utc_offset_at: None,
+                };
+                let layout = flow.layout(&input, window);
+                let blk = layout.block("embed-1").expect("embed block");
+                assert!(blk.body.height >= 52.0);
+            });
+        });
     }
 }

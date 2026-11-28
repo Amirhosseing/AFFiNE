@@ -93,12 +93,28 @@ pub struct EdgelessCanvasState {
     pub(super) surfaces: Option<CachedSurfaces>,
     pub(super) note_flows: HashMap<String, CachedNoteFlow>,
     pub(super) text_flows: HashMap<String, CachedNoteFlow>,
+    pub(super) surface_block_flows: HashMap<String, CachedNoteFlow>,
     /// Number of block bodies laid out during the most recent Edgeless frame.
     pub last_frame_relayouts: u64,
 }
 
-/// Collect spatial blocks (`Frame`, Edgeless-visible `Note`, `EdgelessText`) from `root.children`
-/// and any `BlockContent::Surface`'s children in document order.
+pub(super) fn is_spatial_surface_block(node: &BlockNode) -> bool {
+    matches!(
+        &node.content,
+        BlockContent::Image { .. }
+            | BlockContent::EmbedLinkedDoc { .. }
+            | BlockContent::EmbedSyncedDoc { .. }
+            | BlockContent::ExternalEmbed { .. }
+    ) && node
+        .props
+        .get("prop:xywh")
+        .and_then(JsonValue::as_str)
+        .and_then(parse_xywh)
+        .is_some()
+}
+
+/// Collect spatial blocks (`Frame`, Edgeless-visible `Note`, `EdgelessText`, and positioned
+/// surface embed/image blocks) from `root.children` and any `BlockContent::Surface`'s children.
 pub fn spatial_blocks(root: &BlockNode) -> Vec<&BlockNode> {
     let mut out = Vec::new();
     for child in &root.children {
@@ -125,7 +141,7 @@ fn is_spatial_block(node: &BlockNode) -> bool {
             hidden: false,
             ..
         } => *display_mode != NoteDisplayMode::DocOnly,
-        _ => false,
+        _ => is_spatial_surface_block(node),
     }
 }
 
@@ -327,6 +343,18 @@ impl EdgelessCanvasState {
                         union = union.union(rotated_bounds(rect, rot));
                     }
                 }
+                _ if is_spatial_surface_block(child) => {
+                    if let Some(rect) = child
+                        .props
+                        .get("prop:xywh")
+                        .and_then(JsonValue::as_str)
+                        .and_then(parse_xywh)
+                    {
+                        let rot = prop_f32(child, "prop:rotate", 0.0);
+                        external.insert(child.id.clone(), world_bounds(rect, rot));
+                        union = union.union(rotated_bounds(rect, rot));
+                    }
+                }
                 _ => {}
             }
         }
@@ -393,6 +421,120 @@ pub(super) struct PaintEdgelessText {
     pub(super) layout: Rc<FlowLayout>,
 }
 
+/// Resolved surface-parented block (`image`, `embed-linked-doc`, `embed-synced-doc`,
+/// `ExternalEmbed`) with its cached `FlowLayout` and rotation/scale.
+pub(super) struct PaintSurfaceBlock {
+    pub(super) world_aabb: WorldRect,
+    pub(super) id: String,
+    pub(super) index: String,
+    pub(super) rect: WorldRect,
+    pub(super) scale: f32,
+    pub(super) rotate_deg: f32,
+    pub(super) layout: Rc<FlowLayout>,
+}
+
+pub(super) fn prepare_surface_block(
+    state: &mut EdgelessCanvasState,
+    child: &BlockNode,
+    input: &EdgelessRenderInput<'_>,
+    live_override: Option<(WorldRect, Option<f32>)>,
+    window: &ui::Window,
+) -> Option<PaintSurfaceBlock> {
+    let xywh = child.props.get("prop:xywh").and_then(JsonValue::as_str)?;
+    let mut rect = parse_xywh(xywh)?;
+    let scale = prop_f32(child, "prop:scale", 1.0).clamp(0.1, 10.0);
+    let mut rotate_deg = prop_f32(child, "prop:rotate", 0.0);
+    if let Some((ov_rect, ov_rot)) = live_override {
+        rect = ov_rect;
+        if let Some(r) = ov_rot {
+            rotate_deg = r;
+        }
+    }
+    let inner_width = (rect.w / scale).max(60.0);
+    let is_rtl = input.direction.is_rtl();
+    let key = (
+        input.doc_rev,
+        inner_width.to_bits(),
+        scale.to_bits(),
+        input.theme,
+        input.env_rev,
+        input.preview_rev,
+        input.preedit_nonce,
+        is_rtl,
+        input.form_factor,
+        input.utc_offset_minutes,
+    );
+    let layout = match state.surface_block_flows.get_mut(&child.id) {
+        Some(cached) if cached.key == key => cached.layout.clone(),
+        _ => {
+            let flow_input = crate::block_flow::FlowInput {
+                snapshot: input.snapshot,
+                width: inner_width,
+                theme: input.theme,
+                page_titles: input.page_titles,
+                images: input.images,
+                pdf_previews: input.pdf_previews,
+                doc_directory: input.doc_directory,
+                equation_draft: None,
+                env_rev: input.env_rev,
+                direction: input.direction,
+                form_factor: input.form_factor,
+                utc_offset_minutes: input.utc_offset_minutes,
+                utc_offset_at: input.utc_offset_at,
+            };
+            let entry = state
+                .surface_block_flows
+                .entry(child.id.clone())
+                .or_insert_with(|| CachedNoteFlow {
+                    flow: BlockFlow::new(),
+                    key: (
+                        u64::MAX,
+                        0,
+                        0,
+                        input.theme,
+                        0,
+                        0,
+                        0,
+                        !is_rtl,
+                        input.form_factor,
+                        0,
+                    ),
+                    layout: Rc::new(FlowLayout {
+                        blocks: Vec::new(),
+                        width: inner_width,
+                        height: 0.0,
+                        direction: input.direction,
+                        stats: Default::default(),
+                    }),
+                });
+            let laid_out =
+                entry
+                    .flow
+                    .layout_nodes(std::slice::from_ref(child), &flow_input, window);
+            state.last_frame_relayouts += laid_out.stats.laid_out as u64;
+            let rc = Rc::new(laid_out);
+            entry.key = key;
+            entry.layout = rc.clone();
+            rc
+        }
+    };
+    let index = child
+        .props
+        .get("prop:index")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("a0")
+        .to_string();
+    Some(PaintSurfaceBlock {
+        world_aabb: rotated_bounds(rect, rotate_deg),
+        id: child.id.clone(),
+        index,
+        rect,
+        scale,
+        rotate_deg,
+        layout,
+    })
+}
+
 /// Resolve a BlockSuite `{ light, dark }` color map or string color token against `theme`.
 pub fn resolve_edgeless_color(value: &JsonValue, theme: PlaygroundTheme) -> Option<Hsla> {
     let raw = match value {
@@ -450,4 +592,85 @@ pub struct EdgelessRenderInput<'a> {
     pub utc_offset_minutes: i32,
     pub utc_offset_at: Option<&'a dyn Fn(i64) -> i32>,
     pub editing_selection: Option<(String, bool, DocumentSelection, DocPoint)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blocksuite_playground_doc::read::{BlockNode, PageSnapshot};
+
+    #[test]
+    fn surface_child_embed_and_image_blocks_are_spatial_and_bounded() {
+        let mut embed_props = BTreeMap::new();
+        embed_props.insert(
+            "prop:xywh".into(),
+            JsonValue::String("[120,240,360,200]".into()),
+        );
+        embed_props.insert("prop:index".into(), JsonValue::String("a1".into()));
+        let embed_synced = BlockNode {
+            id: "synced-1".into(),
+            flavour: "affine:embed-synced-doc".into(),
+            version: Some(1),
+            props: embed_props,
+            content: BlockContent::EmbedSyncedDoc {
+                page_id: "doc:child".into(),
+                caption: String::new(),
+            },
+            children: Vec::new(),
+        };
+        let mut img_props = BTreeMap::new();
+        img_props.insert(
+            "prop:xywh".into(),
+            JsonValue::String("[520,100,240,160]".into()),
+        );
+        let img_block = BlockNode {
+            id: "img-1".into(),
+            flavour: "affine:image".into(),
+            version: Some(1),
+            props: img_props,
+            content: BlockContent::Image {
+                source_id: "synthetic-blob".into(),
+                width: Some(240.0),
+                height: Some(160.0),
+                caption: String::new(),
+            },
+            children: Vec::new(),
+        };
+        let surface = BlockNode {
+            id: "surface-1".into(),
+            flavour: "affine:surface".into(),
+            version: Some(5),
+            props: BTreeMap::new(),
+            content: BlockContent::Surface {
+                element_count: 0,
+                elements: Vec::new(),
+            },
+            children: vec![embed_synced, img_block],
+        };
+        let root = BlockNode {
+            id: "page-1".into(),
+            flavour: "affine:page".into(),
+            version: Some(2),
+            props: BTreeMap::new(),
+            content: BlockContent::Page {
+                title: blocksuite_playground_doc::read::RichText::default(),
+            },
+            children: vec![surface],
+        };
+        let found = spatial_blocks(&root);
+        let ids: Vec<&str> = found.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["synced-1", "img-1"]);
+
+        let snap = PageSnapshot {
+            doc_id: "doc:board".into(),
+            root: Some(root),
+            detached: Vec::new(),
+        };
+        let state = EdgelessCanvasState::new();
+        let bounds = state.scene_world_bounds(&snap);
+        assert_eq!(bounds.x, 120.0);
+        assert_eq!(bounds.y, 100.0);
+        assert_eq!(bounds.right(), 760.0);
+        assert_eq!(bounds.bottom(), 440.0);
+    }
 }

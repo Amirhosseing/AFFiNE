@@ -16,8 +16,9 @@ use crate::{
 use super::{
     CachedNoteFlow, CachedSurfaces, EdgelessCanvasState, EdgelessRenderInput, FRAME_TITLE_GAP,
     FRAME_TITLE_HEIGHT, Layers, NOTE_CARD_PADDING, PaintEdgelessText, PaintFrame, PaintItem,
-    PaintNote, SpatialItemInfo, SpatialItemKind, WorldRect, note_border_radius, note_border_style,
-    note_collapse, note_scale, note_shadow_type, parse_xywh, prop_bool, prop_f32,
+    PaintNote, PaintSurfaceBlock, SpatialItemInfo, SpatialItemKind, WorldRect,
+    is_spatial_surface_block, note_border_radius, note_border_style, note_collapse, note_scale,
+    note_shadow_type, parse_xywh, prepare_surface_block, prop_bool, prop_f32,
     resolve_edgeless_color, rotated_bounds, spatial_blocks, world_bounds, world_rect,
 };
 
@@ -39,6 +40,7 @@ pub struct PreparedEdgelessScene {
     pub(super) frames: Vec<PaintFrame>,
     pub(super) notes: Vec<PaintNote>,
     pub(super) texts: Vec<PaintEdgelessText>,
+    pub(super) surface_blocks: Vec<PaintSurfaceBlock>,
     pub(super) surfaces: Rc<[SurfaceLayout]>,
     pub(super) order: Rc<[PaintItem]>,
 }
@@ -54,13 +56,15 @@ pub fn prepare_edgeless_scene(
     let mut frames = Vec::new();
     let mut notes = Vec::new();
     let mut texts = Vec::new();
-    // Preserve exact `sys:children` order across Frames, Notes, and EdgelessTexts when merging
-    // equal-index items into `Layers::merge`.
+    let mut surface_blocks = Vec::new();
+    // Preserve exact `sys:children` order across Frames, Notes, EdgelessTexts, and surface blocks
+    // when merging equal-index items into `Layers::merge`.
     let mut spatial_order: Vec<(String, PaintItem)> = Vec::new();
 
     if let Some(root) = &input.snapshot.root {
         let mut active_notes = Vec::new();
         let mut active_texts = Vec::new();
+        let mut active_surface_blocks = Vec::new();
 
         for child in spatial_blocks(root) {
             match &child.content {
@@ -380,6 +384,17 @@ pub fn prepare_edgeless_scene(
                         spatial_order.push((child.id.clone(), PaintItem::Text(idx)));
                     }
                 }
+                _ if is_spatial_surface_block(child) => {
+                    let ov = live_overrides
+                        .get(&child.id)
+                        .map(|o| (o.rect, o.rotate_deg));
+                    if let Some(sb) = prepare_surface_block(state, child, input, ov, window) {
+                        active_surface_blocks.push(child.id.clone());
+                        let idx = surface_blocks.len();
+                        surface_blocks.push(sb);
+                        spatial_order.push((child.id.clone(), PaintItem::SurfaceBlock(idx)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -389,6 +404,11 @@ pub fn prepare_edgeless_scene(
         }
         if state.text_flows.len() > active_texts.len() {
             state.text_flows.retain(|id, _| active_texts.contains(id));
+        }
+        if state.surface_block_flows.len() > active_surface_blocks.len() {
+            state
+                .surface_block_flows
+                .retain(|id, _| active_surface_blocks.contains(id));
         }
     }
 
@@ -413,6 +433,11 @@ pub fn prepare_edgeless_scene(
                     texts
                         .iter()
                         .map(|t| (t.id.clone(), world_bounds(t.rect, t.rotate_deg))),
+                )
+                .chain(
+                    surface_blocks
+                        .iter()
+                        .map(|b| (b.id.clone(), world_bounds(b.rect, b.rotate_deg))),
                 )
                 .collect();
             let layouts: Rc<[SurfaceLayout]> = input
@@ -600,6 +625,25 @@ pub fn prepare_edgeless_scene(
                             title_pill_rect: None,
                         });
                     }
+                    PaintItem::SurfaceBlock(i) => {
+                        let b = &surface_blocks[i];
+                        built_items.push(SpatialItemInfo {
+                            id: b.id.clone(),
+                            kind: SpatialItemKind::SurfaceBlock,
+                            shape_type: None,
+                            surface_id: None,
+                            rect: b.rect,
+                            rotate_deg: b.rotate_deg,
+                            index: b.index.clone(),
+                            scale: b.scale,
+                            stroke_width: 1.0,
+                            polyline: Vec::new(),
+                            frame_children: Vec::new(),
+                            group_children: Vec::new(),
+                            parent_group_id: resolve_outermost_group(&b.id),
+                            title_pill_rect: None,
+                        });
+                    }
                     PaintItem::Surface(l, i) => {
                         let Some(id) = surfaces_item_id(&layouts, l, i) else {
                             continue;
@@ -741,6 +785,7 @@ pub fn prepare_edgeless_scene(
         frames,
         notes,
         texts,
+        surface_blocks,
         surfaces,
         order,
     }

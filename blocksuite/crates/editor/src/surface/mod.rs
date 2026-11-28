@@ -348,6 +348,26 @@ impl Contour {
     }
 }
 
+pub(super) fn parse_css_font_stack(raw: &str) -> (String, Vec<String>) {
+    let stripped = raw.trim().trim_start_matches("blocksuite:surface:");
+    let mut families: Vec<String> = stripped
+        .split(',')
+        .map(|s| s.trim().trim_matches(['\'', '"']).trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "sans-serif" | "cursive" | "system-ui" => crate::theme::FONT_SANS.to_string(),
+            "monospace" => crate::theme::FONT_CODE.to_string(),
+            _ => s.to_string(),
+        })
+        .collect();
+    let primary = if families.is_empty() {
+        crate::theme::FONT_SANS.to_string()
+    } else {
+        families.remove(0)
+    };
+    (primary, families)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

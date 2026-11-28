@@ -237,6 +237,10 @@ impl PageDocSession {
         })
     }
 
+    pub(super) fn session(&self) -> &DocSession<SelectionSnapshot> {
+        &self.session
+    }
+
     /// Monotonically increasing revision bumped on every applied local or remote mutation,
     /// including delete-only updates that leave the Yjs state vector unchanged.
     pub fn revision(&self) -> u64 {

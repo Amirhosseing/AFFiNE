@@ -529,9 +529,24 @@ impl<'a> FlowPass<'a> {
         align: BlockAlign,
     ) -> FlowTextLayout {
         let width = width.max(1.0);
-        let paragraph = RichParagraph::from_delta_with_resolver(text.delta.clone(), |page_id| {
-            self.input.page_titles.get(page_id).cloned()
-        });
+        let has_workspace_index =
+            !self.input.page_titles.is_empty() || self.input.doc_directory.is_some();
+        let paragraph =
+            RichParagraph::from_delta_with_reference_resolver(text.delta.clone(), |page_id| {
+                if let Some(title) = self.input.page_titles.get(page_id) {
+                    crate::rich_text::ReferenceResolution::Found(title.clone())
+                } else if let Some(preview) = self
+                    .input
+                    .doc_directory
+                    .and_then(|dir| dir.doc_preview(&crate::directory::EditorDocId::from(page_id)))
+                {
+                    crate::rich_text::ReferenceResolution::Found(preview.title)
+                } else if has_workspace_index {
+                    crate::rich_text::ReferenceResolution::Deleted
+                } else {
+                    crate::rich_text::ReferenceResolution::Unknown
+                }
+            });
         match paragraph {
             Ok(paragraph) => {
                 let mut style = RichParagraphStyle::from_theme(self.input.theme.mode());

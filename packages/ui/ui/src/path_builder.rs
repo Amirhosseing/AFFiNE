@@ -32,10 +32,7 @@ pub struct PathBuilder {
 
 impl From<lyon::path::Builder> for PathBuilder {
     fn from(builder: lyon::path::Builder) -> Self {
-        Self {
-            raw: builder.with_svg(),
-            ..Default::default()
-        }
+        Self::from(builder.with_svg())
     }
 }
 
@@ -106,16 +103,10 @@ impl PathBuilder {
     ///
     /// [MDN](https://developer.mozilla.org/en-US/docs/Web/SVG/Reference/Attribute/stroke-dasharray)
     pub fn dash_array(mut self, dash_array: &[Pixels]) -> Self {
-        // If an odd number of values is provided, then the list of values is repeated to yield an even number of values.
-        // Thus, 5,3,2 is equivalent to 5,3,2,5,3,2.
-        let array = if dash_array.len() % 2 == 1 {
-            let mut new_dash_array = dash_array.to_vec();
-            new_dash_array.extend_from_slice(dash_array);
-            new_dash_array
-        } else {
-            dash_array.to_vec()
-        };
-
+        let mut array = dash_array.to_vec();
+        if array.len() % 2 == 1 {
+            array.extend_from_slice(dash_array);
+        }
         self.dash_array = Some(array);
         self
     }
@@ -209,21 +200,14 @@ impl PathBuilder {
     /// Applies a translation to the path.
     #[inline]
     pub fn translate(&mut self, to: Point<Pixels>) {
-        if let Some(transform) = self.transform {
-            self.transform = Some(transform.then_translate(Vector2D::new(to.x.0, to.y.0)));
-        } else {
-            self.transform = Some(Transform::translation(to.x.0, to.y.0))
-        }
+        let t = self.transform.unwrap_or_default();
+        self.transform = Some(t.then_translate(Vector2D::new(to.x.0, to.y.0)));
     }
 
     /// Applies a scale to the path.
     #[inline]
     pub fn scale(&mut self, scale: f32) {
-        if let Some(transform) = self.transform {
-            self.transform = Some(transform.then_scale(scale, scale));
-        } else {
-            self.transform = Some(Transform::scale(scale, scale));
-        }
+        self.transform = Some(self.transform.unwrap_or_default().then_scale(scale, scale));
     }
 
     /// Applies a rotation to the path.
@@ -231,12 +215,8 @@ impl PathBuilder {
     /// The `angle` is in degrees value in the range 0.0 to 360.0.
     #[inline]
     pub fn rotate(&mut self, angle: f32) {
-        let radians = angle.to_radians();
-        if let Some(transform) = self.transform {
-            self.transform = Some(transform.then_rotate(Angle::radians(radians)));
-        } else {
-            self.transform = Some(Transform::rotation(Angle::radians(radians)));
-        }
+        let t = self.transform.unwrap_or_default();
+        self.transform = Some(t.then_rotate(Angle::radians(angle.to_radians())));
     }
 
     /// Builds into a [`Path`].
@@ -249,17 +229,12 @@ impl PathBuilder {
         path: &lyon::path::Path,
         options: &FillOptions,
     ) -> Result<Path<Pixels>, Error> {
-        // Will contain the result of the tessellation.
         let mut buf: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
-        let mut tessellator = FillTessellator::new();
-
-        // Compute the tessellation.
-        tessellator.tessellate_path(
+        FillTessellator::new().tessellate_path(
             path,
             options,
-            &mut BuffersBuilder::new(&mut buf, |vertex: FillVertex| vertex.position()),
+            &mut BuffersBuilder::new(&mut buf, |v: FillVertex| v.position()),
         )?;
-
         Ok(Self::build_path(buf))
     }
 
@@ -268,71 +243,75 @@ impl PathBuilder {
         path: &lyon::path::Path,
         options: &StrokeOptions,
     ) -> Result<Path<Pixels>, Error> {
-        let path = if let Some(dash_array) = dash_array {
-            let measurements = lyon::algorithms::measure::PathMeasurements::from_path(path, 0.01);
-            let mut sampler = measurements
-                .create_sampler(path, lyon::algorithms::measure::SampleType::Normalized);
-            let mut builder = lyon::path::Path::builder();
-
-            let total_length = sampler.length();
-            let dash_array_len = dash_array.len();
-            let mut pos = 0.;
-            let mut dash_index = 0;
-            while pos < total_length {
-                let dash_length = dash_array[dash_index % dash_array_len].0;
-                let next_pos = (pos + dash_length).min(total_length);
-                if dash_index % 2 == 0 {
-                    let start = pos / total_length;
-                    let end = next_pos / total_length;
-                    sampler.split_range(start..end, &mut builder);
+        if let Some(da) = dash_array.filter(|da| da.iter().any(|d| d.0 > 0.0)) {
+            use lyon::algorithms::measure::{PathMeasurements, SampleType};
+            use lyon::path::Event;
+            let (mut out, mut sub, mut has_seg) = (
+                lyon::path::Path::builder(),
+                lyon::path::Path::builder(),
+                false,
+            );
+            for event in path.iter() {
+                match event {
+                    Event::Begin { at } => {
+                        sub = lyon::path::Path::builder();
+                        sub.begin(at);
+                        has_seg = false;
+                    }
+                    Event::Line { to, .. } => {
+                        sub.line_to(to);
+                        has_seg = true;
+                    }
+                    Event::Quadratic { ctrl, to, .. } => {
+                        sub.quadratic_bezier_to(ctrl, to);
+                        has_seg = true;
+                    }
+                    Event::Cubic {
+                        ctrl1, ctrl2, to, ..
+                    } => {
+                        sub.cubic_bezier_to(ctrl1, ctrl2, to);
+                        has_seg = true;
+                    }
+                    Event::End { close, .. } => {
+                        sub.end(close);
+                        if !has_seg {
+                            continue;
+                        }
+                        let sp = std::mem::replace(&mut sub, lyon::path::Path::builder()).build();
+                        let m = PathMeasurements::from_path(&sp, 0.01);
+                        let mut s = m.create_sampler(&sp, SampleType::Normalized);
+                        let (total, mut pos, mut i) = (s.length(), 0.0, 0);
+                        while total > 0.0 && pos < total {
+                            let next = (pos + da[i % da.len()].0.max(0.0)).min(total);
+                            if i % 2 == 0 && next > pos {
+                                s.split_range((pos / total)..(next / total), &mut out);
+                            }
+                            (pos, i) = (next, i + 1);
+                        }
+                    }
                 }
-                pos = next_pos;
-                dash_index += 1;
             }
-
-            &builder.build()
-        } else {
-            path
-        };
-
-        // Will contain the result of the tessellation.
+            return Self::tessellate_stroke(None, &out.build(), options);
+        }
         let mut buf: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
-        let mut tessellator = StrokeTessellator::new();
-
-        // Compute the tessellation.
-        tessellator.tessellate_path(
+        StrokeTessellator::new().tessellate_path(
             path,
             options,
-            &mut BuffersBuilder::new(&mut buf, |vertex: StrokeVertex| vertex.position()),
+            &mut BuffersBuilder::new(&mut buf, |v: StrokeVertex| v.position()),
         )?;
-
         Ok(Self::build_path(buf))
     }
 
     /// Builds a [`Path`] from a [`lyon::tessellation::VertexBuffers`].
     pub fn build_path(buf: VertexBuffers<lyon::math::Point, u16>) -> Path<Pixels> {
-        if buf.vertices.is_empty() {
+        let Some(&first_point) = buf.vertices.first() else {
             return Path::new(Point::default());
-        }
-
-        let first_point = buf.vertices[0];
-
+        };
         let mut path = Path::new(first_point.into());
-        for i in 0..buf.indices.len() / 3 {
-            let i0 = buf.indices[i * 3] as usize;
-            let i1 = buf.indices[i * 3 + 1] as usize;
-            let i2 = buf.indices[i * 3 + 2] as usize;
-
-            let v0 = buf.vertices[i0];
-            let v1 = buf.vertices[i1];
-            let v2 = buf.vertices[i2];
-
-            path.push_triangle(
-                (v0.into(), v1.into(), v2.into()),
-                (point(0., 1.), point(0., 1.), point(0., 1.)),
-            );
+        for tri in buf.indices.chunks_exact(3) {
+            let [v0, v1, v2] = [0, 1, 2].map(|i| buf.vertices[tri[i] as usize].into());
+            path.push_triangle((v0, v1, v2), (point(0., 1.), point(0., 1.), point(0., 1.)));
         }
-
         path
     }
 }

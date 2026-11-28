@@ -373,17 +373,14 @@ impl TextSystem {
     // Consider removing this?
     /// Returns the shaped layout width of for the given character, in the given font and size.
     pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {
-        let mut buffer = [0; 4];
-        let buffer = ch.encode_utf8(&mut buffer);
+        let mut buf = [0; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let runs = [FontRun {
+            len: s.len(),
+            font_id,
+        }];
         self.platform_text_system
-            .layout_line(
-                buffer,
-                font_size,
-                &[FontRun {
-                    len: buffer.len(),
-                    font_id,
-                }],
-            )
+            .layout_line(s, font_size, &runs)
             .width
     }
 
@@ -441,39 +438,38 @@ impl TextSystem {
         font_size: Pixels,
         line_height: Pixels,
     ) -> Pixels {
-        let ascent = self.ascent(font_id, font_size);
-        let descent = self.descent(font_id, font_size);
-        let padding_top = (line_height - ascent - descent) / 2.;
-        padding_top + ascent
+        let (a, d) = (
+            self.ascent(font_id, font_size),
+            self.descent(font_id, font_size),
+        );
+        (line_height - a - d) / 2. + a
     }
 
     fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
         let lock = self.font_metrics.upgradable_read();
-
         if let Some(metrics) = lock.get(&font_id) {
-            read(metrics)
-        } else {
-            let mut lock = RwLockUpgradableReadGuard::upgrade(lock);
-            let metrics = lock
-                .entry(font_id)
-                .or_insert_with(|| self.platform_text_system.font_metrics(font_id));
-            read(metrics)
+            return read(metrics);
         }
+        let mut lock = RwLockUpgradableReadGuard::upgrade(lock);
+        read(
+            lock.entry(font_id)
+                .or_insert_with(|| self.platform_text_system.font_metrics(font_id)),
+        )
     }
 
     /// Returns a handle to a line wrapper, for the given font and font size.
     pub fn line_wrapper(self: &Arc<Self>, font: Font, font_size: Pixels) -> LineWrapperHandle {
-        let lock = &mut self.wrapper_pool.lock();
         let font_id = self.resolve_font(&font);
-        let char_widths = lock
-            .entry(FontIdWithSize { font_id, font_size })
+        let key = FontIdWithSize { font_id, font_size };
+        let widths = self
+            .wrapper_pool
+            .lock()
+            .entry(key)
             .or_default()
             .pop()
             .unwrap_or_default();
-        let wrapper = LineWrapper::new(font_id, font_size, self.clone(), char_widths);
-
         LineWrapperHandle {
-            wrapper: Some(wrapper),
+            wrapper: Some(LineWrapper::new(font_id, font_size, self.clone(), widths)),
             text_system: self.clone(),
         }
     }
@@ -481,14 +477,12 @@ impl TextSystem {
     /// Get the rasterized size and location of a specific, rendered glyph.
     pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let raster_bounds = self.raster_bounds.upgradable_read();
-        if let Some(bounds) = raster_bounds.get(params) {
-            Ok(*bounds)
-        } else {
-            let mut raster_bounds = RwLockUpgradableReadGuard::upgrade(raster_bounds);
-            let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
-            raster_bounds.insert(params.clone(), bounds);
-            Ok(bounds)
+        if let Some(&bounds) = raster_bounds.get(params) {
+            return Ok(bounds);
         }
+        let bounds = self.platform_text_system.glyph_raster_bounds(params)?;
+        RwLockUpgradableReadGuard::upgrade(raster_bounds).insert(params.clone(), bounds);
+        Ok(bounds)
     }
 
     pub(crate) fn rasterize_glyph(
@@ -554,10 +548,29 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                let candidate = |family: &str| Font {
+                    family: SharedString::from(family.to_owned()),
+                    fallbacks: None,
+                    ..font.clone()
+                };
+                let font_id = font
+                    .fallbacks
+                    .as_ref()
+                    .and_then(|fb| {
+                        fb.fallback_list()
+                            .iter()
+                            .find_map(|f| lookup_font(&candidate(f)))
+                    })
+                    .or_else(|| self.fallback_font_stack.iter().find_map(&mut lookup_font))
+                    .or_else(|| {
+                        self.platform_text_system
+                            .all_font_names()
+                            .into_iter()
+                            .find_map(|f| lookup_font(&candidate(&f)))
+                    });
                 if let Some(font_id) = font_id {
-                    font_ids.with_upgraded(|font_ids| {
-                        font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
+                    font_ids.with_upgraded(|m| {
+                        m.insert(font.clone(), CachedFont::Fallback(font_id));
                     });
                 }
                 font_id
@@ -567,13 +580,14 @@ impl TextSystem {
             log::warn!("failed to load font {font:?}: {error:#}");
         }
         font_id.unwrap_or_else(|| {
+            let stack = self
+                .fallback_font_stack
+                .iter()
+                .map(|f| &f.family)
+                .join(", ");
             panic!(
-                "failed to resolve font '{}' or any of the fallbacks: {}",
-                font.family,
-                self.fallback_font_stack
-                    .iter()
-                    .map(|fallback| &fallback.family)
-                    .join(", ")
+                "failed to resolve font '{}' or any of the fallbacks: {stack}",
+                font.family
             );
         })
     }
@@ -669,32 +683,36 @@ impl WindowTextSystem {
         layout
     }
 
-    fn paintable_line(text: SharedString, layout: Arc<LineLayout>, runs: &[TextRun]) -> ShapedLine {
-        debug_assert!(
-            text.find('\n').is_none(),
-            "text argument should not contain newlines"
-        );
+    fn push_decoration_run(
+        last: Option<&mut DecorationRun>,
+        run: &TextRun,
+        len: u32,
+    ) -> Option<DecorationRun> {
+        if let Some(last) = last
+            && last.color == run.color
+            && last.underline == run.underline
+            && last.strikethrough == run.strikethrough
+            && last.background_color == run.background_color
+        {
+            last.len += len;
+            return None;
+        }
+        Some(DecorationRun {
+            len,
+            color: run.color,
+            background_color: run.background_color,
+            underline: run.underline,
+            strikethrough: run.strikethrough,
+        })
+    }
 
+    fn paintable_line(text: SharedString, layout: Arc<LineLayout>, runs: &[TextRun]) -> ShapedLine {
+        debug_assert!(!text.contains('\n'), "text argument cannot have newlines");
         let mut decoration_runs = SmallVec::<[DecorationRun; 32]>::new();
         for run in runs {
-            if let Some(last_run) = decoration_runs.last_mut()
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-                && last_run.background_color == run.background_color
-            {
-                last_run.len += run.len as u32;
-                continue;
-            }
-            decoration_runs.push(DecorationRun {
-                len: run.len as u32,
-                color: run.color,
-                background_color: run.background_color,
-                underline: run.underline,
-                strikethrough: run.strikethrough,
-            });
+            let next = Self::push_decoration_run(decoration_runs.last_mut(), run, run.len as u32);
+            decoration_runs.extend(next);
         }
-
         ShapedLine {
             layout,
             text,
@@ -710,20 +728,18 @@ impl WindowTextSystem {
         runs: &[TextRun],
         letter_spacing_px: f32,
     ) -> ShapedLine {
-        // Preserve shaping across paint-only boundaries; the separate decoration
-        // runs still associate each glyph with its source color.
         let mut fonts = self.font_runs_buffer.take();
         fonts.clear();
         for run in runs {
-            let id = self.resolve_font(&run.font);
+            let font_id = self.resolve_font(&run.font);
             if let Some(last) = fonts.last_mut()
-                && last.font_id == id
+                && last.font_id == font_id
             {
                 last.len += run.len;
             } else {
                 fonts.push(FontRun {
                     len: run.len,
-                    font_id: id,
+                    font_id,
                 });
             }
         }
@@ -788,25 +804,13 @@ impl WindowTextSystem {
                 };
 
                 let run_len_within_line = cmp::min(line_end - run_start, run.len);
-
-                let decoration_changed = if let Some(last_run) = decoration_runs.last_mut()
-                    && last_run.color == run.color
-                    && last_run.underline == run.underline
-                    && last_run.strikethrough == run.strikethrough
-                    && last_run.background_color == run.background_color
-                {
-                    last_run.len += run_len_within_line as u32;
-                    false
-                } else {
-                    decoration_runs.push(DecorationRun {
-                        len: run_len_within_line as u32,
-                        color: run.color,
-                        background_color: run.background_color,
-                        underline: run.underline,
-                        strikethrough: run.strikethrough,
-                    });
-                    true
-                };
+                let next = Self::push_decoration_run(
+                    decoration_runs.last_mut(),
+                    run,
+                    run_len_within_line as u32,
+                );
+                let decoration_changed = next.is_some();
+                decoration_runs.extend(next);
 
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
@@ -864,25 +868,15 @@ impl WindowTextSystem {
         if let Some(first_line) = split_lines.next()
             && let Some(second_line) = split_lines.next()
         {
+            let mut emit =
+                |s: &str, start| process_line(SharedString::new(s), start, start + s.len());
             let mut line_start = 0;
-            process_line(
-                SharedString::new(first_line),
-                line_start,
-                line_start + first_line.len(),
-            );
+            emit(first_line, line_start);
             line_start += first_line.len() + '\n'.len_utf8();
-            process_line(
-                SharedString::new(second_line),
-                line_start,
-                line_start + second_line.len(),
-            );
+            emit(second_line, line_start);
             for line_text in split_lines {
                 line_start += line_text.len() + '\n'.len_utf8();
-                process_line(
-                    SharedString::new(line_text),
-                    line_start,
-                    line_start + line_text.len(),
-                );
+                emit(line_text, line_start);
             }
         } else {
             let end = text.len();
@@ -925,27 +919,21 @@ impl WindowTextSystem {
         let mut last_run = None::<&TextRun>;
         let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
-
-        for run in runs.iter() {
-            let decoration_changed = if let Some(last_run) = last_run
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-            // we do not consider differing background color relevant, as it does not affect glyphs
-            // && last_run.background_color == run.background_color
-            {
-                false
-            } else {
+        for run in runs {
+            let same = last_run.is_some_and(|l| {
+                l.color == run.color
+                    && l.underline == run.underline
+                    && l.strikethrough == run.strikethrough
+            });
+            if !same {
                 last_run = Some(run);
-                true
-            };
-
+            }
             let font_id = self.resolve_font(&run.font);
-            if let Some(font_run) = font_runs.last_mut()
-                && font_id == font_run.font_id
-                && !decoration_changed
+            if let Some(fr) = font_runs.last_mut()
+                && font_id == fr.font_id
+                && same
             {
-                font_run.len += run.len;
+                fr.len += run.len;
             } else {
                 font_runs.push(FontRun {
                     len: run.len,
@@ -953,24 +941,19 @@ impl WindowTextSystem {
                 });
             }
         }
-
         font_runs
     }
 
     /// Returns the shaped layout width of for the given character, in the given font and size.
     pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {
-        let mut buffer = [0; 4];
-        let buffer: &_ = ch.encode_utf8(&mut buffer);
+        let mut buf = [0; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let runs = [FontRun {
+            len: s.len(),
+            font_id,
+        }];
         self.line_layout_cache
-            .layout_line(
-                buffer,
-                font_size,
-                &[FontRun {
-                    len: buffer.len(),
-                    font_id,
-                }],
-                None,
-            )
+            .layout_line(s, font_size, &runs, None)
             .width
     }
 }
@@ -989,15 +972,17 @@ pub struct LineWrapperHandle {
 
 impl Drop for LineWrapperHandle {
     fn drop(&mut self) {
-        let mut state = self.text_system.wrapper_pool.lock();
-        let wrapper = self.wrapper.take().unwrap();
-        state
-            .get_mut(&FontIdWithSize {
-                font_id: wrapper.font_id,
-                font_size: wrapper.font_size,
-            })
+        let w = self.wrapper.take().unwrap();
+        let key = FontIdWithSize {
+            font_id: w.font_id,
+            font_size: w.font_size,
+        };
+        self.text_system
+            .wrapper_pool
+            .lock()
+            .get_mut(&key)
             .unwrap()
-            .push(wrapper.into_char_widths());
+            .push(w.into_char_widths());
     }
 }
 

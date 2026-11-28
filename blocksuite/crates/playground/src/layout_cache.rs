@@ -62,6 +62,12 @@ impl PlaygroundView {
         {
             self.page_id = None;
         }
+        if let Some(full_width) = self.state.workspace.full_width_pages()
+            && full_width != self.full_width_pages
+        {
+            self.full_width_pages = full_width;
+            self.env_rev += 1;
+        }
         self.snapshot = self
             .page_id
             .as_deref()
@@ -142,7 +148,8 @@ impl PlaygroundView {
                                     _ => "",
                                 };
                                 if !text.is_empty() {
-                                    parts.push(text.to_string());
+                                    parts
+                                        .push(text.replace("\r\n", " ").replace(['\r', '\n'], " "));
                                     if parts.len() >= 2 {
                                         break;
                                     }
@@ -250,6 +257,11 @@ impl PlaygroundView {
                     },
                 );
                 room.link.send(RoomCommand::FetchBlob(source_id));
+            } else if self.room.is_none()
+                && !matches!(self.images.get(&source_id), Some(ImageSlot::Unavailable))
+            {
+                self.images.insert(source_id, ImageSlot::Unavailable);
+                self.env_rev += 1;
             }
         }
     }
@@ -291,27 +303,52 @@ impl PlaygroundView {
     }
 
     /// Drop any body caret/range or block selection whose target block was removed or is
-    /// unaddressable in the current mode so subsequent typing never targets a hidden/deleted block.
+    /// unaddressable in the current mode, and clamp surviving endpoints to each block's
+    /// current UTF-16 length so subsequent edits never hit out-of-bounds CRDT indices.
     pub(crate) fn prune_dangling_selection(
         &mut self,
         w: Option<&mut Window>,
         cx: &mut ui::Context<Self>,
     ) {
-        let selection_alive = self.editor.selection.as_ref().is_none_or(|sel| {
-            self.snapshot.as_ref().is_some_and(|snap| {
-                self.is_block_addressable_in_current_mode(snap, &sel.anchor.block_id)
-                    && self.is_block_addressable_in_current_mode(snap, &sel.focus.block_id)
-            })
+        let endpoint_bounds = self.editor.selection.as_ref().and_then(|sel| {
+            let snap = self.snapshot.as_ref()?;
+            if !self.is_block_addressable_in_current_mode(snap, &sel.anchor.block_id)
+                || !self.is_block_addressable_in_current_mode(snap, &sel.focus.block_id)
+            {
+                return None;
+            }
+            let a_max = self
+                .block_text(&sel.anchor.block_id)?
+                .encode_utf16()
+                .count() as u64;
+            let f_max = self.block_text(&sel.focus.block_id)?.encode_utf16().count() as u64;
+            Some((a_max, f_max))
         });
         let mut pruned = false;
-        if !selection_alive {
-            self.editor.selection = None;
-            self.editor.preedit = None;
-            self.editor.last_typing = None;
-            self.editor.pending_marks.clear();
-            self.editor.slash_trigger = None;
-            self.overlays.set_keyboard_toolbar_visible(false);
-            pruned = true;
+        if self.editor.selection.is_some() {
+            match endpoint_bounds {
+                None => {
+                    self.editor.selection = None;
+                    self.editor.preedit = None;
+                    self.editor.last_typing = None;
+                    self.editor.pending_marks.clear();
+                    self.editor.slash_trigger = None;
+                    self.overlays.set_keyboard_toolbar_visible(false);
+                    pruned = true;
+                }
+                Some((a_max, f_max)) => {
+                    if let Some(sel) = self.editor.selection.as_mut()
+                        && (sel.anchor.caret.utf16_offset > a_max
+                            || sel.focus.caret.utf16_offset > f_max)
+                    {
+                        sel.anchor.caret.utf16_offset = sel.anchor.caret.utf16_offset.min(a_max);
+                        sel.focus.caret.utf16_offset = sel.focus.caret.utf16_offset.min(f_max);
+                        self.editor.preedit = None;
+                        self.editor.last_typing = None;
+                        pruned = true;
+                    }
+                }
+            }
         }
         if !self.editor.block_selection.is_empty() {
             let valid_ids: std::collections::HashSet<String> = self
@@ -369,14 +406,10 @@ impl PlaygroundView {
         }
         let now_ms = self.now_ms(cx);
         let current_x = self.indicator_x(now_ms);
-        let prev_mode = self.mode;
         // Commit any pending inline edit (table cell or Edgeless label) cleanly before switching modes.
         self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
         if self.edgeless.authoring.editing_spatial_block().is_some() {
             self.edgeless_commit_inline_edit(window, cx);
-        }
-        if prev_mode == PlaygroundMode::Page && target == PlaygroundMode::Edgeless {
-            self.saved_page_selection = self.editor.selection.take();
         }
         self.edgeless.authoring.reset_transient();
         self.page_scroll_fling = None;
@@ -390,9 +423,6 @@ impl PlaygroundView {
         self.context_paste_task = None;
         self.context_menu_target = None;
         self.overlays.reset();
-        if target == PlaygroundMode::Page && self.editor.selection.is_none() {
-            self.editor.selection = self.saved_page_selection.take();
-        }
         self.prune_dangling_selection(Some(window), cx);
         self.pill_motion = Some(Motion::new(
             current_x,
@@ -541,7 +571,7 @@ impl PlaygroundView {
             && self.form_factor.is_touch_form_factor()
             && let Some(layout) = self.flow_layout()
         {
-            let geom = crate::block_flow::page_geometry(self.window_size.0);
+            let geom = self.current_page_geometry(self.window_size.0);
             let wx = f32::from(event.position.x) - geom.column_x;
             let wy = f32::from(event.position.y) - crate::TOPBAR_HEIGHT + self.scroll_y;
             if let Some(block) = layout.blocks.iter().find(|b| {
@@ -714,60 +744,5 @@ impl PlaygroundView {
         self.dirty_text = Some(BTreeSet::new());
         self.layout = Some((key, layout.clone()));
         Some(layout)
-    }
-}
-
-impl crate::PlaygroundOptions {
-    /// Parse command-line flags: `--theme light|dark`, `--mode page|edgeless`,
-    /// `--edgeless-readonly`, `--room <room>` and `--relay <ws_url>` (a relay without a room is an error).
-    pub fn from_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Self> {
-        let mut options = Self::default();
-        let mut room = None;
-        let mut relay = None;
-        let mut args = args.into_iter();
-        while let Some(flag) = args.next() {
-            let mut value = || {
-                args.next()
-                    .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
-            };
-            match flag.as_str() {
-                "--theme" => {
-                    let value = value()?;
-                    options.theme = crate::PlaygroundTheme::parse(&value)
-                        .ok_or_else(|| anyhow::anyhow!("unknown theme {value:?} (light|dark)"))?;
-                }
-                "--mode" => {
-                    let value = value()?;
-                    options.mode = PlaygroundMode::parse(&value)
-                        .ok_or_else(|| anyhow::anyhow!("unknown mode {value:?} (page|edgeless)"))?;
-                }
-                "--edgeless-readonly" => options.edgeless_readonly = true,
-                "--page-readonly" => options.page_readonly = true,
-                "--database-readonly" => options.database_readonly = true,
-                "--form-factor" => {
-                    let value = value()?;
-                    options.form_factor = match value.as_str() {
-                        "desktop" => crate::FormFactor::Desktop,
-                        "tablet" => crate::FormFactor::Tablet,
-                        "phone" => crate::FormFactor::Phone,
-                        _ => anyhow::bail!("unknown form factor {value:?} (desktop|tablet|phone)"),
-                    };
-                }
-                "--room" => room = Some(value()?),
-                "--relay" => relay = Some(value()?),
-                other => anyhow::bail!("unknown flag: {other}"),
-            }
-        }
-        match (room, relay) {
-            (Some(room), relay) => {
-                let config = crate::room_client::RoomConfig::new(&room, relay.as_deref());
-                #[cfg(not(target_family = "wasm"))]
-                config.validate_native()?;
-                options.room = Some(config);
-            }
-            (None, Some(_)) => anyhow::bail!("--relay requires --room <room>"),
-            (None, None) => {}
-        }
-        Ok(options)
     }
 }

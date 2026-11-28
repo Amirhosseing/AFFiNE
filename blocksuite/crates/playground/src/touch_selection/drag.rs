@@ -6,7 +6,7 @@ use ui::{Bounds, Context, Window, point, px};
 use super::{SelectionRectGeometry, endpoint_is_rtl};
 use crate::{
     PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
-    block_flow::{FlowKind, FlowLayout, FlowRect, page_geometry},
+    block_flow::{FlowKind, FlowLayout, FlowRect},
     edgeless::{NOTE_CARD_PADDING, rotate_point_around},
     editor_session::{DocPoint, DocumentSelection, word_range},
 };
@@ -55,7 +55,7 @@ impl PlaygroundView {
         let Some(layout) = self.flow_layout() else {
             return false;
         };
-        let geom = page_geometry(f32::from(window.viewport_size().width));
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
         let wx = x - geom.column_x;
         let wy = y - TOPBAR_HEIGHT + self.scroll_y;
         if let Some(last) = layout.blocks.last()

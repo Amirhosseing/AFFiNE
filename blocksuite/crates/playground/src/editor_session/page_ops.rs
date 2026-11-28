@@ -394,7 +394,9 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         let layout = if self.mode == crate::PlaygroundMode::Page {
-            let width = page_geometry(f32::from(w.viewport_size().width)).column_width;
+            let width = self
+                .current_page_geometry(f32::from(w.viewport_size().width))
+                .column_width;
             self.ensure_layout(width, w)
         } else {
             self.flow_layout()

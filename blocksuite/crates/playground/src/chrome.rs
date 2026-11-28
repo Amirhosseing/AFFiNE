@@ -4,7 +4,7 @@ use ui::{
 };
 
 use crate::{
-    block_flow::{PAGE_SURFACE_ID, PageViewport, RemotePresence, page_elements, page_geometry},
+    block_flow::{PAGE_SURFACE_ID, PageViewport, RemotePresence, page_elements},
     room_client::RoomStatus,
     theme::{FONT_SANS, Palette},
 };
@@ -336,7 +336,7 @@ impl PlaygroundView {
         if window.focused(cx).is_none() {
             self.editor_focus.focus(window, cx);
         }
-        let geometry = page_geometry(viewport_width);
+        let geometry = self.current_page_geometry(viewport_width);
         let surface = div()
             .id("page-viewport")
             .relative()

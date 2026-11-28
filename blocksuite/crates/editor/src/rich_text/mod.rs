@@ -33,6 +33,7 @@ pub enum DecorationKind {
     ReferenceChip(InlineReference),
     ReferenceDivider,
     PageGlyph,
+    EdgelessGlyph,
     Underline,
     Strikethrough,
     Link(String),
@@ -48,11 +49,36 @@ pub struct InlineDecoration {
     pub color: Hsla,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InlineReferenceParams {
+    pub mode: Option<String>,
+    pub block_ids: Vec<String>,
+    pub element_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineReference {
     pub kind: String,
     pub page_id: String,
     pub title: Option<String>,
+    pub params: Option<InlineReferenceParams>,
+}
+
+impl InlineReference {
+    pub fn is_edgeless(&self) -> bool {
+        self.params
+            .as_ref()
+            .and_then(|p| p.mode.as_deref())
+            .is_some_and(|m| m.eq_ignore_ascii_case("edgeless"))
+    }
+}
+
+/// Resolution outcome for an inline `@reference` target page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReferenceResolution {
+    Found(String),
+    Deleted,
+    Unknown,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78,16 +104,40 @@ fn string_attr(value: Option<&Any>) -> Option<String> {
     }
 }
 
+fn string_list_attr(value: Option<&Any>) -> Vec<String> {
+    match value {
+        Some(Any::Array(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                Any::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl InlineMarkSet {
     fn from_attrs(attrs: &TextAttributes) -> Self {
         let enabled = |key| attrs.get(key) == Some(&Any::True);
         let reference = match attrs.get("reference") {
             Some(Any::Object(obj)) => string_attr(obj.get("type"))
                 .zip(string_attr(obj.get("pageId")))
-                .map(|(kind, page_id)| InlineReference {
-                    kind,
-                    page_id,
-                    title: string_attr(obj.get("title")),
+                .map(|(kind, page_id)| {
+                    let params = match obj.get("params") {
+                        Some(Any::Object(p)) => Some(InlineReferenceParams {
+                            mode: string_attr(p.get("mode")),
+                            block_ids: string_list_attr(p.get("blockIds")),
+                            element_ids: string_list_attr(p.get("elementIds")),
+                        }),
+                        _ => None,
+                    };
+                    InlineReference {
+                        kind,
+                        page_id,
+                        title: string_attr(obj.get("title")),
+                        params,
+                    }
                 }),
             _ => None,
         };
@@ -113,6 +163,7 @@ pub struct RichSpan {
     pub marks: InlineMarkSet,
     pub(super) source_bytes: Range<usize>,
     pub(super) chip: bool,
+    pub(super) deleted_reference: bool,
 }
 
 /// Owns the original snapshot, including opaque attributes and embedded values.
@@ -126,12 +177,21 @@ pub struct RichParagraph {
 
 impl RichParagraph {
     pub fn from_delta(delta: Vec<TextDeltaOp>) -> anyhow::Result<Self> {
-        Self::from_delta_with_resolver(delta, |_| None)
+        Self::from_delta_with_reference_resolver(delta, |_| ReferenceResolution::Unknown)
     }
 
     pub fn from_delta_with_resolver(
         delta: Vec<TextDeltaOp>,
         resolve_doc_title: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        Self::from_delta_with_reference_resolver(delta, |id| {
+            resolve_doc_title(id).map_or(ReferenceResolution::Unknown, ReferenceResolution::Found)
+        })
+    }
+
+    pub fn from_delta_with_reference_resolver(
+        delta: Vec<TextDeltaOp>,
+        resolve_reference: impl Fn(&str) -> ReferenceResolution,
     ) -> anyhow::Result<Self> {
         let mut source = String::new();
         let mut display = String::new();
@@ -147,7 +207,7 @@ impl RichParagraph {
                 .as_ref()
                 .map(InlineMarkSet::from_attrs)
                 .unwrap_or_default();
-            let mut append = |text: &str, label: &str, chip: bool| {
+            let mut append = |text: &str, label: &str, chip: bool, deleted_reference: bool| {
                 if text.is_empty() {
                     return;
                 }
@@ -162,6 +222,7 @@ impl RichParagraph {
                     display_bytes: display_start..display.len(),
                     marks: marks.clone(),
                     chip,
+                    deleted_reference,
                 });
                 utf16 = end;
             };
@@ -170,16 +231,23 @@ impl RichParagraph {
                     if marks.reference.is_some() && s.bytes().all(|b| b == b' ') =>
                 {
                     let reference = marks.reference.as_ref().unwrap();
-                    let resolved = resolve_doc_title(&reference.page_id);
-                    let title = resolved
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| reference.title.as_deref().filter(|s| !s.is_empty()))
-                        .unwrap_or("Untitled");
+                    let (title, deleted) = match resolve_reference(&reference.page_id) {
+                        ReferenceResolution::Found(t) if !t.is_empty() => (t, false),
+                        ReferenceResolution::Found(_) | ReferenceResolution::Unknown => (
+                            reference
+                                .title
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Untitled")
+                                .to_string(),
+                            false,
+                        ),
+                        ReferenceResolution::Deleted => ("Deleted page".to_string(), true),
+                    };
                     let label = format!("{PAGE_PREFIX}{}", title.replace(['\r', '\n'], " "));
                     // Y.Text may coalesce consecutive identically formatted placeholders.
                     for _ in s.bytes() {
-                        append(" ", &label, true);
+                        append(" ", &label, true, deleted);
                     }
                 }
                 TextInsert::Text(s) if marks.latex.is_some() && s.bytes().all(|b| b == b' ') => {
@@ -190,13 +258,13 @@ impl RichParagraph {
                         tex.replace(['\r', '\n'], " ")
                     };
                     for _ in s.bytes() {
-                        append(" ", &label, true);
+                        append(" ", &label, true, false);
                     }
                 }
-                TextInsert::Text(s) => append(s, s, false),
+                TextInsert::Text(s) => append(s, s, false, false),
                 TextInsert::Embed(values) => {
                     let objects = "\u{fffc}".repeat(values.len());
-                    append(&objects, &objects, false);
+                    append(&objects, &objects, false, false);
                 }
             }
         }
@@ -254,6 +322,30 @@ impl RichParagraph {
 // The display index includes the page symbol. Its outline is drawn with the
 // paragraph so a platform's font fallback cannot substitute a color emoji.
 const PAGE_PREFIX: &str = "▤ ";
+
+/// Ink of a span: reference and link colors win, then code, then a custom `color` mark.
+pub(super) fn span_color(style: &RichParagraphStyle, span: &RichSpan) -> Hsla {
+    if span.chip {
+        if span.deleted_reference {
+            style
+                .theme
+                .css_var("--affine-text-disable-color")
+                .unwrap_or(style.icon_color)
+        } else {
+            style.chip_fg
+        }
+    } else if span.marks.link.is_some() {
+        style.link_color
+    } else if span.marks.code {
+        style.code_fg
+    } else {
+        span.marks
+            .color
+            .as_deref()
+            .and_then(|color| style.theme.css_color(color))
+            .unwrap_or(style.text_color)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct RichParagraphStyle {
@@ -569,5 +661,71 @@ mod tests {
             assert_eq!(p.spans()[0].source_utf16, 0..1);
             assert_eq!(p.delta(), delta);
         }
+    }
+
+    #[test]
+    fn reference_params_edgeless_icon_and_deleted_page_strikethrough() {
+        let edgeless_ref = Any::Object(Box::new(
+            [
+                ("type".into(), Any::String("LinkedPage".into())),
+                ("pageId".into(), Any::String("doc:board".into())),
+                (
+                    "params".into(),
+                    Any::Object(Box::new(
+                        [("mode".into(), Any::String("edgeless".into()))]
+                            .into_iter()
+                            .collect(),
+                    )),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let deleted_ref = Any::Object(Box::new(
+            [
+                ("type".into(), Any::String("LinkedPage".into())),
+                ("pageId".into(), Any::String("doc:gone".into())),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let delta = vec![
+            TextDeltaOp::Insert {
+                insert: TextInsert::Text(" ".into()),
+                format: Some([("reference".into(), edgeless_ref)].into()),
+            },
+            TextDeltaOp::Insert {
+                insert: TextInsert::Text(" ".into()),
+                format: Some([("reference".into(), deleted_ref)].into()),
+            },
+        ];
+        let p = RichParagraph::from_delta_with_reference_resolver(delta, |id| match id {
+            "doc:board" => ReferenceResolution::Found("Architecture Board".into()),
+            _ => ReferenceResolution::Deleted,
+        })
+        .unwrap();
+        assert!(p.spans()[0].marks.reference.as_ref().unwrap().is_edgeless());
+        assert!(!p.spans()[0].deleted_reference);
+        assert!(p.spans()[1].deleted_reference);
+        assert!(p.display_text().contains("Architecture Board"));
+        assert!(p.display_text().contains("Deleted page"));
+
+        let platform = ui::HeadlessPlatform::new(400, 80, 1.0);
+        let _ = ui::Application::with_platform(platform).run_embedded(move |cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+            let ts = ui::WindowTextSystem::new(cx.text_system().clone());
+            let layout = p.layout(&ts, &RichParagraphStyle::default(), 400.0);
+            let decos = layout.inline_decorations();
+            assert!(
+                decos
+                    .iter()
+                    .any(|d| d.kind == DecorationKind::EdgelessGlyph)
+            );
+            assert!(
+                decos
+                    .iter()
+                    .any(|d| d.kind == DecorationKind::Strikethrough)
+            );
+        });
     }
 }

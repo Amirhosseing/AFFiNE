@@ -54,7 +54,7 @@ impl PlaygroundView {
         ContentScope::Page
     }
     pub(super) fn input_point(&self, pos: Point<Pixels>, window: &Window) -> Option<DocPoint> {
-        let geometry = page_geometry(f32::from(window.viewport_size().width));
+        let geometry = self.current_page_geometry(f32::from(window.viewport_size().width));
         let layout = self.flow_layout()?;
         let (x, y) = (
             f32::from(pos.x) - geometry.column_x,
@@ -232,6 +232,7 @@ impl PlaygroundView {
             return;
         }
         self.commit_active_preedit(w, cx);
+        self.keyboard_toolbar_dismissed = false;
         self.editor.selection = Some(sel);
         self.editor.block_selection.clear();
         self.editor.block_selection_anchor = None;

@@ -198,6 +198,7 @@ pub struct PlaygroundView {
     pub(crate) page_id: Option<String>,
     pub(crate) snapshot: Option<Rc<PageSnapshot>>,
     pub(crate) page_titles: BTreeMap<String, String>,
+    pub(crate) full_width_pages: BTreeSet<String>,
     pub(crate) default_doc_directory: directory::InMemoryDocDirectory,
     pub(crate) cached_page_revisions: HashMap<String, u64>,
     pub(crate) custom_doc_directory: Option<Box<dyn directory::WorkspaceDocDirectory>>,
@@ -256,7 +257,6 @@ pub struct PlaygroundView {
     pub(crate) last_touch_scroll_ms: Option<f64>,
     pub(crate) keep_keyboard_on_block_selection: bool,
     pub(crate) block_selection_return_caret: Option<String>,
-    pub(crate) saved_page_selection: Option<editor_session::DocumentSelection>,
     pub(crate) touch_long_press_anchor:
         Option<(editor_session::DocPoint, editor_session::DocPoint)>,
     pub(crate) touch_selection_menu_open: bool,
@@ -369,6 +369,7 @@ impl PlaygroundView {
             page_id: None,
             snapshot: None,
             page_titles: BTreeMap::new(),
+            full_width_pages: BTreeSet::new(),
             default_doc_directory,
             cached_page_revisions: HashMap::new(),
             custom_doc_directory: None,
@@ -425,7 +426,6 @@ impl PlaygroundView {
             native_selection_drag_anchor: None,
             native_selection_drag_cell_anchor: None,
             native_selection_drag_active: false,
-            saved_page_selection: None,
             edgeless_readonly_selection_target: None,
             caret_active_since_ms: 0.0,
             caret_blink_task: None,
@@ -1890,14 +1890,10 @@ pub(crate) mod tests {
             assert_eq!(broken.layout.line_count(), 2, "{context}");
             assert_eq!(block("e-marks").body.height, 23.0, "{context}");
 
-            // Images without usable bytes keep their frame and say why.
-            assert_eq!(text_of("e-image-missing"), "Loading image");
-            assert_eq!(text_of("e-image-broken"), "Image unavailable");
-            let frame_width = 300.0_f32.min(long.body.width);
-            assert_eq!(
-                block("e-image-missing").body.height,
-                (120.0 * frame_width / 300.0).round()
-            );
+            // Offline missing and broken images both render the compact 78px error card.
+            assert_eq!(text_of("e-image-missing"), "Image loading failed.");
+            assert_eq!(text_of("e-image-broken"), "Image loading failed.");
+            assert_eq!(block("e-image-missing").body.height, 78.0);
             // A bookmark without metadata falls back to its host name.
             assert_eq!(text_of("e-bookmark"), "example.org");
             // An empty code block still has one line, plus its caption.
@@ -2617,12 +2613,12 @@ pub(crate) mod tests {
             &|view| fetch(view).is_some_and(|fetch| !fetch.in_flight && fetch.misses >= 3),
             "the third miss",
         );
-        assert_eq!(image_text().as_deref(), Some("Image unavailable"));
+        assert_eq!(image_text().as_deref(), Some("Image loading failed."));
         step(
             &|view| fetch(view).is_some_and(|fetch| !fetch.in_flight && fetch.misses >= 6),
             "retries past the backoff cap",
         );
-        assert_eq!(image_text().as_deref(), Some("Image unavailable"));
+        assert_eq!(image_text().as_deref(), Some("Image loading failed."));
         assert_eq!(
             [1, 2, 3, 4, 5, 6, 60].map(blob_retry_backoff_ms),
             [500, 1_000, 2_000, 4_000, 4_000, 4_000, 4_000]
@@ -2644,7 +2640,7 @@ pub(crate) mod tests {
         assert!(
             !matches!(
                 image.text.as_deref(),
-                Some("Loading image" | "Image unavailable")
+                Some("Loading image" | "Image loading failed.")
             ),
             "{:?}",
             image.text

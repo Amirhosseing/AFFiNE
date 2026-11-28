@@ -86,7 +86,7 @@ fn extract_snapshot_snippet(snapshot: &PageSnapshot) -> String {
             _ => "",
         };
         if !text.is_empty() {
-            parts.push(text.to_string());
+            parts.push(text.replace("\r\n", " ").replace(['\r', '\n'], " "));
             if parts.len() >= 2 {
                 break;
             }

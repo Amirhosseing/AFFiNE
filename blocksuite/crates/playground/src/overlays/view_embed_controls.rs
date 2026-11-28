@@ -138,7 +138,7 @@ impl PlaygroundView {
 
         use crate::{
             PlaygroundMode, TOPBAR_HEIGHT,
-            block_flow::{CODE_PADDING, CodePreviewKind, page_geometry},
+            block_flow::{CODE_PADDING, CodePreviewKind},
             wasm_preview::{HtmlEmbedMount, reconcile_html_embeds},
         };
 
@@ -151,7 +151,7 @@ impl PlaygroundView {
             return;
         };
 
-        let geom = page_geometry(viewport_width);
+        let geom = self.current_page_geometry(viewport_width);
         let vp_top = TOPBAR_HEIGHT;
         let vp_bottom = TOPBAR_HEIGHT + viewport_height;
         let mut mounts = Vec::new();

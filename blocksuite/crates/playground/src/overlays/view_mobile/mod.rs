@@ -434,7 +434,7 @@ impl PlaygroundView {
     /// or selects the word inside a tapped table cell / selects a non-editable block (`L3`).
     pub fn long_press_word(&mut self, x: f32, y: f32, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(layout) = self.flow_layout() {
-            let geom = crate::block_flow::page_geometry(f32::from(window.viewport_size().width));
+            let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
             let wx = x - geom.column_x;
             let wy = y - crate::TOPBAR_HEIGHT + self.scroll_y;
             if let Some(block) = layout
@@ -645,11 +645,16 @@ impl PlaygroundView {
         self.focus_first_text_block(window, cx);
     }
 
-    /// Reload the built-in showcase document and focus its first text block.
+    /// Reload the built-in showcase document (focusing the first text block on desktop only;
+    /// touch form factors leave body selection empty until an explicit editing tap).
     pub fn load_showcase_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(state) = crate::seed_showcase_doc() {
             self.set_document(state, cx);
-            self.focus_first_text_block(window, cx);
+            if self.form_factor.is_touch_form_factor() {
+                self.editor_focus.focus(window, cx);
+            } else {
+                self.focus_first_text_block(window, cx);
+            }
         }
     }
 
@@ -766,7 +771,6 @@ impl PlaygroundView {
             Some(cx),
         );
         self.editor = Default::default();
-        self.saved_page_selection = None;
         self.overlays.reset();
         self.reading_anchor = None;
         self.flow = crate::block_flow::BlockFlow::new();

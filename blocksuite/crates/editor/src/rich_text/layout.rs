@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use ui::{
-    Bounds, FontStyle, FontWeight, Hsla, Pixels, Point, ShapedLine, Size, TextAlign, TextRun,
+    Bounds, FontStyle, FontWeight, Pixels, Point, ShapedLine, Size, TextAlign, TextRun,
     WindowTextSystem, point, px, size,
 };
 use unicode_bidi::BidiInfo;
@@ -9,7 +9,7 @@ use unicode_linebreak::linebreaks;
 
 use super::{
     CaretPosition, DecorationKind, InlineDecoration, PAGE_PREFIX, RichParagraph,
-    RichParagraphStyle, RichSpan, TextBiIndex, WrapAffinity,
+    RichParagraphStyle, RichSpan, TextBiIndex, WrapAffinity, span_color,
 };
 
 #[derive(Debug)]
@@ -211,23 +211,6 @@ impl StyledFragment<'_> {
             }
         }
         cells
-    }
-}
-
-/// Ink of a span: reference and link colors win, then code, then a custom `color` mark.
-fn span_color(style: &RichParagraphStyle, span: &RichSpan) -> Hsla {
-    if span.chip {
-        style.chip_fg
-    } else if span.marks.link.is_some() {
-        style.link_color
-    } else if span.marks.code {
-        style.code_fg
-    } else {
-        span.marks
-            .color
-            .as_deref()
-            .and_then(|color| style.theme.css_color(color))
-            .unwrap_or(style.text_color)
     }
 }
 
@@ -506,8 +489,18 @@ impl ParagraphLayout<'_> {
                             style.chip_bg,
                         );
                         let icon_size = px(style.font_size).min(width);
+                        let glyph_kind = if reference.is_edgeless() {
+                            DecorationKind::EdgelessGlyph
+                        } else {
+                            DecorationKind::PageGlyph
+                        };
+                        let glyph_color = if span.deleted_reference {
+                            color
+                        } else {
+                            style.icon_color
+                        };
                         decorate(
-                            DecorationKind::PageGlyph,
+                            glyph_kind,
                             Bounds::new(
                                 point(
                                     visual.start,
@@ -515,7 +508,7 @@ impl ParagraphLayout<'_> {
                                 ),
                                 size(icon_size, icon_size),
                             ),
-                            style.icon_color,
+                            glyph_color,
                         );
                         decorate(
                             DecorationKind::ReferenceDivider,
@@ -568,7 +561,7 @@ impl ParagraphLayout<'_> {
                             color,
                         );
                     }
-                    if span.marks.strike {
+                    if span.marks.strike || span.deleted_reference {
                         decorate(
                             DecorationKind::Strikethrough,
                             stroke(baseline_y - fragment.shaped.ascent * 0.32),
@@ -905,7 +898,7 @@ mod tests {
                 ),
             ])
             .unwrap();
-            let css_color = |c: Hsla| {
+            let css_color = |c: ui::Hsla| {
                 let c: ui::Rgba = c.into();
                 format!(
                     "rgb({}, {}, {})",

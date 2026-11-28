@@ -10,7 +10,6 @@ use crate::{
     PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
     block_flow::{
         FlowKind, FlowLayout, FlowRect, FlowTextLayout, heading_marker_rect_for_direction,
-        page_geometry,
     },
     edgeless::{NOTE_CARD_PADDING, SpatialItemKind, point_in_rotated_rect, rotate_point_around},
     editor_session::{DocPoint, DocumentSelection, word_range},
@@ -416,7 +415,7 @@ impl PlaygroundView {
                         let Some(block) = layout.block(&block_id) else {
                             return false;
                         };
-                        let geom = page_geometry(self.window_size.0);
+                        let geom = self.current_page_geometry(self.window_size.0);
                         let sx = geom.column_x + block.x + block.body.width * 0.5;
                         let sy = TOPBAR_HEIGHT + block.y + block.body.height * 0.5 - self.scroll_y;
                         let scene =
@@ -452,7 +451,7 @@ impl PlaygroundView {
         window: &Window,
     ) -> Option<String> {
         let layout = self.flow_layout()?;
-        let geom = page_geometry(f32::from(window.viewport_size().width));
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
         let wx = f32::from(pos.x) - geom.column_x;
         let wy = f32::from(pos.y) - TOPBAR_HEIGHT + self.scroll_y;
         layout.blocks.iter().find_map(|b| {
@@ -472,7 +471,7 @@ impl PlaygroundView {
         let Some(layout) = self.flow_layout() else {
             return false;
         };
-        let geom = page_geometry(f32::from(window.viewport_size().width));
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
         let wx = x - geom.column_x;
         let wy = y - TOPBAR_HEIGHT + self.scroll_y;
         let dir = window.layout_direction();
@@ -599,7 +598,7 @@ impl PlaygroundView {
         window: &Window,
     ) -> Option<String> {
         let layout = self.flow_layout()?;
-        let geom = page_geometry(f32::from(window.viewport_size().width));
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
         let wx = x - geom.column_x;
         let wy = y - TOPBAR_HEIGHT + self.scroll_y;
         Self::hit_inline_reference_in_layout(&layout, wx, wy)

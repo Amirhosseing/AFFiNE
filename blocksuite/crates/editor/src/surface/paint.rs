@@ -1,4 +1,4 @@
-use super::{Contour, P, WorldBounds, connector, rough, shapes, strokes};
+use super::{Contour, P, WorldBounds, connector, parse_css_font_stack, rough, shapes, strokes};
 use crate::{
     PlaygroundTheme,
     rich_text::{LaidOutRichParagraph, RichParagraph, RichParagraphStyle},
@@ -171,12 +171,30 @@ impl TextStyle<'_> {
                 }
             }
         }
+        let (primary, extra_fallbacks) = parse_css_font_stack(self.font);
+        let resolved_family =
+            if primary == crate::theme::FONT_SANS || primary == crate::theme::FONT_CODE {
+                primary
+            } else {
+                let available = ts.all_font_names();
+                std::iter::once(primary.as_str())
+                    .chain(extra_fallbacks.iter().map(String::as_str))
+                    .find(|fam| available.iter().any(|a| a.eq_ignore_ascii_case(fam)))
+                    .unwrap_or(crate::theme::FONT_SANS)
+                    .to_string()
+            };
+        let mut fallbacks = extra_fallbacks;
+        if !fallbacks.iter().any(|f| f == crate::theme::FONT_SANS) {
+            fallbacks.push(crate::theme::FONT_SANS.to_string());
+        }
+        fallbacks.extend(
+            crate::default_font_fallbacks()
+                .fallback_list()
+                .iter()
+                .cloned(),
+        );
         let mut style = RichParagraphStyle {
-            font_family: self
-                .font
-                .trim_start_matches("blocksuite:surface:")
-                .to_string()
-                .into(),
+            font_family: resolved_family.into(),
             font_size: self.size as f32,
             base_weight: ui::FontWeight(self.weight.parse().unwrap_or(if self.weight == "bold" {
                 700.
@@ -194,7 +212,7 @@ impl TextStyle<'_> {
         };
         let mut face = ui::font(style.font_family.clone());
         face.weight = style.base_weight;
-        face.fallbacks = Some(crate::default_font_fallbacks());
+        face.fallbacks = Some(ui::FontFallbacks(std::sync::Arc::new(fallbacks)));
         let id = ts.resolve_font(&face);
         let size = px(style.font_size);
         let ascent = f32::from(ts.ascent(id, size));
@@ -453,7 +471,9 @@ fn layout_shape(
                 builder = builder.dash_array(&[px(12.), px(12.)]);
             }
             for contour in contours {
-                contour.mapped(world).emit(&mut builder);
+                if !contour.edges.is_empty() {
+                    contour.mapped(world).emit(&mut builder);
+                }
             }
             item.finish_path(builder, resolve(theme, color));
         }
@@ -1095,5 +1115,89 @@ mod tests {
                 ui::point(px(0.), px(0.)),
             )
         }
+    }
+
+    #[test]
+    fn scribbled_dashed_shape_and_rough_dashed_connector_tessellate_without_panic() {
+        let platform = ui::HeadlessPlatform::new(320, 240, 1.);
+        let _ = ui::Application::with_platform(platform).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+            let elements = vec![
+                SurfaceElement::from_properties(
+                    "scribbled-dash-rect".into(),
+                    serde_json::json!({
+                        "type": "shape",
+                        "shapeType": "rect",
+                        "shapeStyle": "Scribbled",
+                        "strokeStyle": "dash",
+                        "strokeWidth": 2.0,
+                        "roughness": 1.4,
+                        "filled": true,
+                        "xywh": "[10,10,140,80]",
+                        "index": "a0"
+                    }),
+                    RichText::default(),
+                ),
+                SurfaceElement::from_properties(
+                    "rough-dash-conn".into(),
+                    serde_json::json!({
+                        "type": "connector",
+                        "mode": 2,
+                        "rough": true,
+                        "roughness": 1.4,
+                        "strokeStyle": "dash",
+                        "strokeWidth": 2.0,
+                        "source": { "position": [20.0, 120.0] },
+                        "target": { "position": [240.0, 180.0] },
+                        "index": "a1"
+                    }),
+                    RichText::default(),
+                ),
+            ];
+            let window = cx
+                .open_window(ui::WindowOptions::default(), |_, cx| {
+                    cx.new(|_| SurfaceOrderView { elements })
+                })
+                .unwrap();
+            let _ = window.update(cx, |_, window, cx| {
+                window.refresh();
+                let _ = cx;
+            });
+        });
+    }
+
+    #[test]
+    fn canvas_css_font_stacks_resolve_without_panic() {
+        let platform = ui::HeadlessPlatform::new(320, 200, 1.);
+        let _ = ui::Application::with_platform(platform).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+            let ts = ui::WindowTextSystem::new(cx.text_system().clone());
+            let text = RichText {
+                plain: "Synthetic Mindmap Node".into(),
+                delta: vec![TextDeltaOp::Insert {
+                    insert: y_octo::TextInsert::Text("Synthetic Mindmap Node".into()),
+                    format: None,
+                }],
+            };
+            for font_stack in [
+                "blocksuite:surface:Poppins",
+                "'Kalam', cursive",
+                "blocksuite:surface:BebasNeue",
+                "\"UnknownCanvasFont\", sans-serif",
+            ] {
+                let style = TextStyle {
+                    color: &ColorValue::Single("#111111".into()),
+                    font: font_stack,
+                    size: 16.0,
+                    weight: "500",
+                    slant: "normal",
+                    align: TextAlign::Left,
+                };
+                let (layout, _) = style
+                    .layout(&text, 240.0, PlaygroundTheme::Light, &ts)
+                    .unwrap_or_else(|| panic!("expected layout for {font_stack}"));
+                assert!(!layout.lines().is_empty(), "empty lines for {font_stack}");
+            }
+        });
     }
 }

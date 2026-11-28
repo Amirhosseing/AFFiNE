@@ -3,7 +3,7 @@
 use ui::{Context, MouseButton, MouseMoveEvent, Window};
 
 use super::TableCellDragMode;
-use crate::{PlaygroundView, TOPBAR_HEIGHT, block_flow::page_geometry};
+use crate::{PlaygroundView, TOPBAR_HEIGHT};
 
 impl PlaygroundView {
     /// Mark the active table cell to be revealed vertically on the next frame and immediately
@@ -77,7 +77,7 @@ impl PlaygroundView {
         else {
             return;
         };
-        let geom = page_geometry(f32::from(window.viewport_size().width));
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
         let local_x = f32::from(event.position.x) - geom.column_x - bx
             + self.overlays.code_scroll_x(&block_id);
         let local_y = f32::from(event.position.y) - TOPBAR_HEIGHT + self.scroll_y - by;

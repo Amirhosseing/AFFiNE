@@ -45,7 +45,7 @@ impl PlaygroundView {
         OverlayScene {
             snapshot,
             layout,
-            geometry: crate::block_flow::page_geometry(self.window_size.0),
+            geometry: self.current_page_geometry(self.window_size.0),
             window: self.window_size,
             bottom_inset: self.ime_insets.last_bottom,
             scroll_y: self.scroll_y,
@@ -96,6 +96,10 @@ impl PlaygroundView {
             if after.is_some() {
                 self.context_paste_task = None;
                 self.context_menu_target = None;
+                if before.is_none() {
+                    self.keyboard_toolbar_dismissed = false;
+                    window.request_virtual_keyboard();
+                }
             }
             if before.is_some() && after.is_none() {
                 self.reset_caret_blink(cx);
@@ -287,12 +291,11 @@ impl PlaygroundView {
             self.equation_snapshot = None;
         }
         self.sync_link_input(input, window, cx);
-        self.keyboard_toolbar_dismissed = false;
         self.editor.slash_trigger = None;
         self.editor.linked_doc_trigger = None;
         self.editor.block_selection.clear();
         if let Some(layout) = self.flow_layout() {
-            let geometry = crate::page_geometry(f32::from(window.viewport_size().width));
+            let geometry = self.current_page_geometry(f32::from(window.viewport_size().width));
             let world_x = f32::from(event.position.x) - geometry.column_x;
             let world_y = f32::from(event.position.y) - crate::TOPBAR_HEIGHT + self.scroll_y;
             if let Some((block_id, local_x, local_y)) = layout.blocks.iter().find_map(|block| {

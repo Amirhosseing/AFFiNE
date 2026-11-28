@@ -71,6 +71,8 @@ use crate::theme::TYPOGRAPHY;
 pub const EDITOR_WIDTH: f32 = TYPOGRAPHY.editor_width_px;
 /// Side padding of the page container on regular viewports.
 pub const SIDE_PADDING: f32 = 96.0;
+/// Side padding of the page container when `pageWidth = "fullWidth"` (matching Web `72px`).
+pub const FULL_WIDTH_SIDE_PADDING: f32 = 72.0;
 /// Side padding of the page container on viewports up to [`NARROW_VIEWPORT`] wide.
 pub const SIDE_PADDING_NARROW: f32 = 24.0;
 /// Viewport width at or below which the narrow side padding applies.
@@ -264,15 +266,24 @@ pub struct PageGeometry {
     pub column_width: f32,
 }
 
-/// Resolve the page container for a viewport width: at most [`EDITOR_WIDTH`] wide,
-/// centered, with side padding that narrows on small viewports.
-pub fn page_geometry(viewport_width: f32) -> PageGeometry {
+/// Resolve the page container for a viewport width: at most [`EDITOR_WIDTH`] wide when
+/// `full_width` is `false`, or full viewport width with [`FULL_WIDTH_SIDE_PADDING`] when `true`.
+pub fn page_geometry_with_full_width(viewport_width: f32, full_width: bool) -> PageGeometry {
     let viewport_width = viewport_width.max(0.0).floor();
-    let container_width = viewport_width.min(EDITOR_WIDTH);
-    let side_padding = if viewport_width <= NARROW_VIEWPORT {
-        SIDE_PADDING_NARROW
+    let (container_width, side_padding) = if full_width {
+        let pad = if viewport_width <= NARROW_VIEWPORT {
+            SIDE_PADDING_NARROW
+        } else {
+            FULL_WIDTH_SIDE_PADDING
+        };
+        (viewport_width, pad)
     } else {
-        SIDE_PADDING
+        let pad = if viewport_width <= NARROW_VIEWPORT {
+            SIDE_PADDING_NARROW
+        } else {
+            SIDE_PADDING
+        };
+        (viewport_width.min(EDITOR_WIDTH), pad)
     };
     let column_width = (container_width - 2.0 * side_padding).max(0.0);
     let container_x = ((viewport_width - container_width) / 2.0).floor();
@@ -282,6 +293,12 @@ pub fn page_geometry(viewport_width: f32) -> PageGeometry {
         column_x: container_x + side_padding,
         column_width,
     }
+}
+
+/// Resolve the page container for a viewport width: at most [`EDITOR_WIDTH`] wide,
+/// centered, with side padding that narrows on small viewports.
+pub fn page_geometry(viewport_width: f32) -> PageGeometry {
+    page_geometry_with_full_width(viewport_width, false)
 }
 
 /// Axis-aligned rectangle in flow units (logical pixels).
@@ -691,5 +708,22 @@ mod tests {
             assert!(b_ltr.body.text.as_ref().unwrap().x >= LIST_PREFIX_WIDTH);
             assert_eq!(b_rtl.body.text.as_ref().unwrap().x, 0.0);
         }
+    }
+
+    #[test]
+    fn full_width_page_geometry_and_multiline_embed_card_sanitize_newlines() {
+        let normal = page_geometry_with_full_width(1280.0, false);
+        assert_eq!(normal.column_width, 752.0);
+        let full = page_geometry_with_full_width(1280.0, true);
+        assert_eq!(full.side_padding, FULL_WIDTH_SIDE_PADDING);
+        assert_eq!(full.column_width, 1136.0);
+        assert_eq!(full.column_x, 72.0);
+        let narrow_full = page_geometry_with_full_width(390.0, true);
+        assert_eq!(narrow_full.side_padding, SIDE_PADDING_NARROW);
+        assert_eq!(narrow_full.column_width, 342.0);
+
+        let sanitized = inline::sanitize_single_line("Line 1\r\nLine 2\nLine 3\rLine 4");
+        assert_eq!(sanitized.as_ref(), "Line 1 Line 2 Line 3 Line 4");
+        assert!(!sanitized.contains(['\r', '\n']));
     }
 }

@@ -67,6 +67,7 @@ pub enum SpatialItemKind {
     Note,
     Frame,
     EdgelessText,
+    SurfaceBlock,
     Shape,
     Connector,
     Brush,
@@ -77,15 +78,21 @@ pub enum SpatialItemKind {
 
 impl SpatialItemKind {
     pub fn is_block(self) -> bool {
-        matches!(self, Self::Note | Self::Frame | Self::EdgelessText)
+        matches!(
+            self,
+            Self::Note | Self::Frame | Self::EdgelessText | Self::SurfaceBlock
+        )
     }
 
     pub fn is_rotatable(self) -> bool {
-        matches!(self, Self::Shape | Self::EdgelessText)
+        matches!(self, Self::Shape | Self::EdgelessText | Self::SurfaceBlock)
     }
 
     pub fn has_gfx_drag_handle(self) -> bool {
-        matches!(self, Self::Note | Self::Frame | Self::EdgelessText)
+        matches!(
+            self,
+            Self::Note | Self::Frame | Self::EdgelessText | Self::SurfaceBlock
+        )
     }
 }
 
@@ -554,7 +561,8 @@ impl EdgelessAuthoringState {
             match item.kind {
                 SpatialItemKind::Shape
                 | SpatialItemKind::SurfaceText
-                | SpatialItemKind::EdgelessText => {
+                | SpatialItemKind::EdgelessText
+                | SpatialItemKind::SurfaceBlock => {
                     if point_in_rotated_rect(world_x, world_y, item.rect, item.rotate_deg) {
                         return Some(item);
                     }

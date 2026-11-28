@@ -21,6 +21,7 @@ impl LaidOutRichParagraph {
         cx: &mut App,
     ) {
         static PAGE_ICON: std::sync::OnceLock<IconPaint> = std::sync::OnceLock::new();
+        static EDGELESS_ICON: std::sync::OnceLock<IconPaint> = std::sync::OnceLock::new();
         let translated = |b: Bounds<Pixels>| Bounds::new(origin + b.origin, b.size);
         let style = &self.style;
         for d in &self.decorations {
@@ -38,6 +39,9 @@ impl LaidOutRichParagraph {
                 DecorationKind::LatexChip(_) => {}
                 DecorationKind::PageGlyph => PAGE_ICON
                     .get_or_init(|| IconPaint::named("LinkedPageIcon"))
+                    .paint(bounds, d.color, window, cx),
+                DecorationKind::EdgelessGlyph => EDGELESS_ICON
+                    .get_or_init(|| IconPaint::named("EdgelessIcon"))
                     .paint(bounds, d.color, window, cx),
                 _ => {}
             }

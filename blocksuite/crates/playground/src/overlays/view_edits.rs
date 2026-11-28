@@ -84,7 +84,14 @@ impl PlaygroundView {
         let Some(note_id) = note_id else {
             return;
         };
-        let before = self.selection_snapshot();
+        let before = self.selection_snapshot().or_else(|| {
+            let page = self.page()?;
+            let (bid, off) = self.flow_layout()?.blocks.iter().rev().find_map(|b| {
+                b.editable()
+                    .then(|| (b.block_id.clone(), b.body.plain.encode_utf16().count() as u64))
+            })?;
+            page.capture_selection_snapshot(&bid, off, &bid, off).ok()
+        });
         let new_id = self.fresh_block_id();
         let now_ms = self.now_ms(cx) as u64;
         let commit = self.page_mut().ok().and_then(|page| {

@@ -7,6 +7,7 @@ pub enum PaintItem {
     Frame(usize),
     Note(usize),
     Text(usize),
+    SurfaceBlock(usize),
     Surface(usize, usize),
 }
 

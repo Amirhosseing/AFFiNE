@@ -453,38 +453,90 @@ impl FlowPass<'_> {
             }
             _ => None,
         };
-        // Explicit block dimensions win; otherwise the image's own size, then a 16:9 frame.
-        let (mut w, mut h) = match (image_width, image_height, natural) {
-            (Some(w), Some(h), _) => (w as f32, h as f32),
-            (Some(w), None, Some((nw, nh))) if nw > 0.0 => (w as f32, w as f32 * nh / nw),
-            (_, _, Some(natural)) => natural,
-            _ => (480.0, 270.0),
-        };
-        if w > width && w > 0.0 {
-            h *= width / w;
-            w = width;
-        }
-        let (w, h) = (w.round().max(1.0), h.round().max(1.0));
-        let x = ((width - w) / 2.0).floor().max(0.0);
-
         let mut prims = Vec::new();
         let plain;
+        let (w, h);
         match slot {
             Some(ImageSlot::Ready(image)) => {
+                let (mut rw, mut rh) = match (image_width, image_height, natural) {
+                    (Some(w), Some(h), _) => (w as f32, h as f32),
+                    (Some(w), None, Some((nw, nh))) if nw > 0.0 => (w as f32, w as f32 * nh / nw),
+                    (_, _, Some(natural)) => natural,
+                    _ => (480.0, 270.0),
+                };
+                if rw > width && rw > 0.0 {
+                    rh *= width / rw;
+                    rw = width;
+                }
+                w = rw.round().max(1.0);
+                h = rh.round().max(1.0);
+                let x = ((width - w) / 2.0).floor().max(0.0);
                 plain = caption.to_string();
                 prims.push(Prim::Image {
                     rect: FlowRect::new(x, 0.0, w, h),
                     image: image.clone(),
                 });
             }
-            other => {
-                // Media frame shown until the blob arrives (or when it cannot be shown).
-                // Longest wording first; a small frame falls back to a shorter one.
-                let wordings: &[&str] = if matches!(other, Some(ImageSlot::Unavailable)) {
-                    &["Image unavailable", "Unavailable", "No image"]
-                } else {
-                    &["Loading image", "Loading"]
+            Some(ImageSlot::Unavailable) => {
+                // Match Web `image-block-fallback.ts`: full-width compact error card (78px tall),
+                // no raw `sourceId` hash exposed.
+                w = width;
+                h = 78.0;
+                let msg = "Image loading failed.";
+                plain = msg.to_string();
+                prims.push(Prim::Quad {
+                    rect: FlowRect::new(0.0, 0.0, w, h),
+                    fill: Some(self.palette.background_secondary),
+                    border: Some(self.palette.border),
+                    radius: 8.0,
+                    dashed: false,
+                });
+                let icon_color = self
+                    .input
+                    .theme
+                    .css_var("--affine-error-color")
+                    .unwrap_or(self.palette.text_secondary);
+                let pad_x = 16.0;
+                let icon_size = 16.0;
+                let icon_y = ((h - icon_size) / 2.0).floor();
+                prims.push(Prim::Icon {
+                    rect: FlowRect::new(pad_x, icon_y, icon_size, icon_size),
+                    icon: IconPaint::named("WarningIcon"),
+                    color: icon_color,
+                });
+                let text_x = pad_x + icon_size + 8.0;
+                let inner = (w - text_x - pad_x).max(1.0);
+                let style = InlineStyle::new(
+                    FONT_SANS,
+                    TYPOGRAPHY.font_sm_px,
+                    500.0,
+                    self.palette.text_secondary,
+                );
+                let line_h = 22.0;
+                let shaped = truncate_to_width(self.window, msg, &style, inner);
+                let layout =
+                    self.plain_inline(&shaped.text, style, inner, line_h, InlineAlign::Left);
+                prims.push(Prim::Text {
+                    x: text_x,
+                    y: ((h - line_h) / 2.0).floor(),
+                    layout,
+                    clip: None,
+                });
+            }
+            None | Some(ImageSlot::Loading) => {
+                // Pending remote fetch: keep explicit dimensions or 16:9 placeholder until blob arrives.
+                let (mut rw, mut rh) = match (image_width, image_height) {
+                    (Some(w), Some(h)) => (w as f32, h as f32),
+                    _ => (480.0, 270.0),
                 };
+                if rw > width && rw > 0.0 {
+                    rh *= width / rw;
+                    rw = width;
+                }
+                w = rw.round().max(1.0);
+                h = rh.round().max(1.0);
+                let x = ((width - w) / 2.0).floor().max(0.0);
+                let wordings: &[&str] = &["Loading image", "Loading"];
                 let status = wordings[0];
                 plain = status.to_string();
                 prims.push(Prim::Quad {
@@ -507,49 +559,25 @@ impl FlowPass<'_> {
                         f32::from(shape(self.window, wording, &status_style).width()) <= inner
                     })
                     .unwrap_or(&status);
-                let lines = [
-                    (fitting.to_string(), status_style, 22.0),
-                    (
-                        format!("{} \u{00d7} {}", w as i64, h as i64),
-                        InlineStyle::new(
-                            FONT_SANS,
-                            TYPOGRAPHY.font_xs_px,
-                            400.0,
-                            self.palette.text_secondary,
-                        ),
-                        20.0,
-                    ),
-                    (
-                        source_id.to_string(),
-                        InlineStyle::new(
-                            FONT_CODE,
-                            TYPOGRAPHY.font_xs_px,
-                            400.0,
-                            self.palette.text_secondary,
-                        ),
-                        20.0,
-                    ),
-                ];
-                let total: f32 = lines.iter().map(|(_, _, line_height)| line_height).sum();
-                let mut y = ((h - total) / 2.0).floor().max(0.0);
-                for (text, style, line_height) in lines {
-                    if y + line_height > h {
-                        break;
-                    }
-                    let shaped = truncate_to_width(self.window, &text, &style, inner);
-                    let text = shaped.text.to_string();
-                    let layout =
-                        self.plain_inline(&text, style, inner, line_height, InlineAlign::Center);
-                    prims.push(Prim::Text {
-                        x: x + 12.0,
-                        y,
-                        layout,
-                        clip: None,
-                    });
-                    y += line_height;
-                }
+                let line_h = 22.0;
+                let y = ((h - line_h) / 2.0).floor().max(0.0);
+                let shaped = truncate_to_width(self.window, fitting, &status_style, inner);
+                let layout = self.plain_inline(
+                    &shaped.text,
+                    status_style,
+                    inner,
+                    line_h,
+                    InlineAlign::Center,
+                );
+                prims.push(Prim::Text {
+                    x: x + 12.0,
+                    y,
+                    layout,
+                    clip: None,
+                });
             }
         }
+        let _ = (w, source_id);
 
         let mut body = BlockBody {
             kind: FlowKind::Image,
@@ -681,80 +709,6 @@ impl FlowPass<'_> {
         body
     }
 
-    pub(super) fn database_body(
-        &mut self,
-        block_id: &str,
-        data: &blocksuite_playground_doc::read::DatabaseData,
-        width: f32,
-    ) -> BlockBody {
-        let ui_state = self.database_state.state_for(block_id);
-        let offset_at = |ms: i64| self.input.utc_offset_for(ms);
-        let output = crate::database::layout_database_block(
-            data,
-            &ui_state,
-            width,
-            self.input.theme,
-            self.direction,
-            self.input.form_factor,
-            self.database_state.mobile_readonly,
-            self.database_state.clock_ms,
-            &offset_at,
-            self.window,
-        );
-        self.database_hits.insert(block_id.to_string(), output.hits);
-        self.database_view_tabs_max_scroll.insert(
-            block_id.to_string(),
-            (output.view_tabs_scroll_px, output.view_tabs_max_scroll_px),
-        );
-        let prims = output
-            .prims
-            .into_iter()
-            .map(|p| match p {
-                crate::database::DatabasePrim::Quad {
-                    rect,
-                    fill,
-                    border,
-                    radius,
-                    dashed,
-                } => Prim::Quad {
-                    rect,
-                    fill,
-                    border,
-                    radius,
-                    dashed,
-                },
-                crate::database::DatabasePrim::Text { x, y, layout, clip } => {
-                    Prim::Text { x, y, layout, clip }
-                }
-                crate::database::DatabasePrim::Icon { rect, icon, color } => {
-                    Prim::Icon { rect, icon, color }
-                }
-                crate::database::DatabasePrim::Chevron {
-                    rect,
-                    collapsed,
-                    color,
-                } => Prim::Chevron {
-                    rect,
-                    collapsed,
-                    color,
-                },
-            })
-            .collect();
-        BlockBody {
-            kind: FlowKind::Database,
-            width,
-            height: output.height,
-            margin_top: CARD_BLOCK_MARGIN,
-            margin_bottom: CARD_BLOCK_MARGIN,
-            plain: output.plain,
-            prims,
-            text: None,
-            prefix: None,
-            code_scroll: output.code_scroll,
-            pdf_controls: None,
-            table_cells: Vec::new(),
-        }
-    }
 }
 
 /// Host of a URL without scheme, credentials, port or path; the input itself if it has none.

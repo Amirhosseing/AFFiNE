@@ -93,14 +93,17 @@ fn endpoints(
 ) -> Option<(Port, Port)> {
     let pinned = |e: &ConnectorEndpoint, t: Option<Target>| {
         let [x, y] = e.position?;
-        Some(t.map_or(
-            Port {
+        if let Some(t) = t {
+            Some(t.port(P(x, y), false))
+        } else if e.id.is_none() {
+            Some(Port {
                 p: P(x, y),
                 normal: P::default(),
                 bound: None,
-            },
-            |t| t.port(P(x, y), false),
-        ))
+            })
+        } else {
+            None
+        }
     };
     match (pinned(&c.source, start), pinned(&c.target, end)) {
         (Some(a), Some(b)) => Some((a, b)),
@@ -452,5 +455,34 @@ mod tests {
             let route = route(&c, &BTreeMap::new(), &BTreeMap::new()).unwrap();
             assert_eq!(route.point_at_distance(c.mode, 0.25), expected);
         }
+    }
+
+    #[test]
+    fn dangling_bound_endpoint_is_skipped_instead_of_routing_to_origin() {
+        let mut bounds = BTreeMap::new();
+        bounds.insert(
+            "frame-1".into(),
+            WorldBounds {
+                xywh: [400., 200., 200., 160.],
+                rotate: 0.,
+            },
+        );
+        let e = SurfaceElement::from_properties(
+            "conn-dangling".into(),
+            json!({
+                "type": "connector",
+                "mode": 2,
+                "source": { "id": "missing-embed", "position": [1.0, 0.5] },
+                "target": { "id": "frame-1", "position": [0.0, 0.5] }
+            }),
+            RichText::default(),
+        );
+        let SurfaceElementKind::Connector(c) = e.kind else {
+            unreachable!()
+        };
+        assert!(
+            route(&c, &bounds, &BTreeMap::new()).is_none(),
+            "missing bound target must not interpret normalized [1.0, 0.5] as world pixels"
+        );
     }
 }

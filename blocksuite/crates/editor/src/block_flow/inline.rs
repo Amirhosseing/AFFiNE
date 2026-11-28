@@ -369,6 +369,30 @@ pub(super) fn inline_segments(text: &str) -> Vec<Option<&str>> {
     segments
 }
 
+/// Collapse hard line breaks (`\r\n`, `\n`, `\r`) into spaces for single-line text shaping.
+pub(super) fn sanitize_single_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\n', '\r']) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '\r' {
+            out.push(' ');
+            prev_cr = true;
+        } else if ch == '\n' {
+            if !prev_cr {
+                out.push(' ');
+            }
+            prev_cr = false;
+        } else {
+            out.push(ch);
+            prev_cr = false;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Shorten `text` with a trailing ellipsis until it fits `max_width`.
 pub(super) fn truncate_to_width(
     window: &Window,
@@ -376,7 +400,8 @@ pub(super) fn truncate_to_width(
     style: &InlineStyle,
     max_width: f32,
 ) -> ShapedLine {
-    let shaped = shape(window, text, style);
+    let text = sanitize_single_line(text);
+    let shaped = shape(window, &text, style);
     if f32::from(shaped.width()) <= max_width {
         return shaped;
     }

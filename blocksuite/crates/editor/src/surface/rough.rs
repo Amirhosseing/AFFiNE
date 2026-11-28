@@ -74,7 +74,9 @@ pub(super) fn emit(contour: &Contour, b: &mut PathBuilder, seed: i32, roughness:
         matches!(contour.edges.first(), Some(Edge::Cubic(..))),
     );
     for path in out {
-        path.emit(b);
+        if !path.edges.is_empty() {
+            path.emit(b);
+        }
     }
 }
 fn trace(contour: &Contour, b: &mut Vec<Contour>, rng: &mut Random, roughness: f64, svg: bool) {

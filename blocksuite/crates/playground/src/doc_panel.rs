@@ -499,7 +499,7 @@ impl PlaygroundView {
     pub fn set_document(&mut self, state: crate::DocState, cx: &mut ui::Context<Self>) {
         self.finish_inline_targets(crate::overlays::InlineTargetEnd::DiscardPreedit, None, None);
         self.editor = Default::default();
-        self.saved_page_selection = None;
+        self.full_width_pages.clear();
         self.overlays.reset();
         self.reading_anchor = None;
         self.flow = crate::block_flow::BlockFlow::new();
@@ -588,6 +588,34 @@ impl PlaygroundView {
                 .into_any_element(),
         )
     }
+
+    pub fn set_page_full_width(&mut self, page_id: impl Into<String>, full_width: bool) {
+        let id = page_id.into();
+        let changed = if full_width {
+            self.full_width_pages.insert(id)
+        } else {
+            self.full_width_pages.remove(&id)
+        };
+        if changed {
+            self.env_rev += 1;
+        }
+    }
+
+    pub fn is_current_page_full_width(&self) -> bool {
+        self.page_id
+            .as_deref()
+            .is_some_and(|id| self.full_width_pages.contains(id))
+    }
+
+    pub(crate) fn current_page_geometry(
+        &self,
+        viewport_width: f32,
+    ) -> crate::block_flow::PageGeometry {
+        crate::block_flow::page_geometry_with_full_width(
+            viewport_width,
+            self.is_current_page_full_width(),
+        )
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -608,4 +636,59 @@ pub(crate) fn install_native_preview_wakeup(
             }
         }
     }));
+}
+
+impl crate::PlaygroundOptions {
+    /// Parse command-line flags: `--theme light|dark`, `--mode page|edgeless`,
+    /// `--edgeless-readonly`, `--room <room>` and `--relay <ws_url>` (a relay without a room is an error).
+    pub fn from_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Self> {
+        let mut options = Self::default();
+        let mut room = None;
+        let mut relay = None;
+        let mut args = args.into_iter();
+        while let Some(flag) = args.next() {
+            let mut value = || {
+                args.next()
+                    .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))
+            };
+            match flag.as_str() {
+                "--theme" => {
+                    let value = value()?;
+                    options.theme = crate::PlaygroundTheme::parse(&value)
+                        .ok_or_else(|| anyhow::anyhow!("unknown theme {value:?} (light|dark)"))?;
+                }
+                "--mode" => {
+                    let value = value()?;
+                    options.mode = crate::PlaygroundMode::parse(&value)
+                        .ok_or_else(|| anyhow::anyhow!("unknown mode {value:?} (page|edgeless)"))?;
+                }
+                "--edgeless-readonly" => options.edgeless_readonly = true,
+                "--page-readonly" => options.page_readonly = true,
+                "--database-readonly" => options.database_readonly = true,
+                "--form-factor" => {
+                    let value = value()?;
+                    options.form_factor = match value.as_str() {
+                        "desktop" => crate::FormFactor::Desktop,
+                        "tablet" => crate::FormFactor::Tablet,
+                        "phone" => crate::FormFactor::Phone,
+                        _ => anyhow::bail!("unknown form factor {value:?} (desktop|tablet|phone)"),
+                    };
+                }
+                "--room" => room = Some(value()?),
+                "--relay" => relay = Some(value()?),
+                other => anyhow::bail!("unknown flag: {other}"),
+            }
+        }
+        match (room, relay) {
+            (Some(room), relay) => {
+                let config = crate::room_client::RoomConfig::new(&room, relay.as_deref());
+                #[cfg(not(target_family = "wasm"))]
+                config.validate_native()?;
+                options.room = Some(config);
+            }
+            (None, Some(_)) => anyhow::bail!("--relay requires --room <room>"),
+            (None, None) => {}
+        }
+        Ok(options)
+    }
 }

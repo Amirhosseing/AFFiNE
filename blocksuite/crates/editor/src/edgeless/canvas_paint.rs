@@ -27,6 +27,7 @@ pub fn build_edgeless_layer(
         frames,
         notes,
         texts,
+        surface_blocks,
         surfaces,
         order,
     } = prepare_edgeless_scene(state, input, window);
@@ -110,6 +111,14 @@ pub fn build_edgeless_layer(
             &mut snapshot_markers,
             format!("edgeless.text.{}", et.id),
             et.world_aabb,
+            None,
+        );
+    }
+    for sb in &surface_blocks {
+        push_marker(
+            &mut snapshot_markers,
+            format!("edgeless.block.{}", sb.id),
+            sb.world_aabb,
             None,
         );
     }
@@ -422,6 +431,57 @@ pub fn build_edgeless_layer(
                                             window.paint_quad(ui::fill(cb, palette.brand));
                                         }
                                     }
+                                });
+                            }
+
+                            PaintItem::SurfaceBlock(i) => {
+                                let sb = &surface_blocks[i];
+                                if !sb.world_aabb.intersects(cull_world) {
+                                    continue;
+                                }
+                                let (cx_w, cy_w) = sb.rect.center();
+                                let scale_from_tl = TransformationMatrix::unit()
+                                    .translate(point(
+                                        ScaledPixels(sb.rect.x),
+                                        ScaledPixels(sb.rect.y),
+                                    ))
+                                    .scale(size(sb.scale, sb.scale))
+                                    .translate(point(
+                                        ScaledPixels(-sb.rect.x),
+                                        ScaledPixels(-sb.rect.y),
+                                    ));
+                                let rotate_around_center = TransformationMatrix::unit()
+                                    .translate(point(ScaledPixels(cx_w), ScaledPixels(cy_w)))
+                                    .rotate(ui::radians(sb.rotate_deg.to_radians()))
+                                    .translate(point(ScaledPixels(-cx_w), ScaledPixels(-cy_w)));
+                                let local_transform = rotate_around_center.compose(scale_from_tl);
+                                let clip_bounds = Bounds::new(
+                                    point(px(sb.rect.x), px(sb.rect.y)),
+                                    size(
+                                        px((sb.rect.w / sb.scale).max(1.0)),
+                                        px((sb.rect.h / sb.scale).max(1.0)),
+                                    ),
+                                );
+                                window.with_paint_transformation(local_transform, |window| {
+                                    window.with_local_paint_mask(
+                                        ContentMask {
+                                            bounds: clip_bounds,
+                                        },
+                                        |window| {
+                                            for block in &sb.layout.blocks {
+                                                let origin = point(
+                                                    px(sb.rect.x + block.x),
+                                                    px(sb.rect.y + block.y),
+                                                );
+                                                block.body.paint(
+                                                    origin,
+                                                    BlockPaint::default(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    );
                                 });
                             }
                         }

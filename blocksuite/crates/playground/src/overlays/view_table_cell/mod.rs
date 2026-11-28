@@ -11,7 +11,7 @@ use ui::{Context, KeyDownEvent, Window};
 
 use crate::{
     PlaygroundView, TOPBAR_HEIGHT,
-    block_flow::{FlowLayout, page_geometry},
+    block_flow::FlowLayout,
     edgeless::EdgelessInlineEdit,
     overlays::{InlineTableCell, TableCellDragMode},
 };
@@ -164,7 +164,7 @@ impl PlaygroundView {
                 let _ = page.stop_capturing();
             }
             if let Some((sx, sy)) = screen_pos {
-                let geom = page_geometry(f32::from(window.viewport_size().width));
+                let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
                 if let Some(layout) = self.ensure_layout(geom.column_width, window)
                     && let Some((bx, by, hit)) =
                         Self::find_table_cell_hit(&layout, &block_id, &row_id, &column_id)
@@ -220,7 +220,7 @@ impl PlaygroundView {
                     &cell.column_id,
                 )
             {
-                let geom = page_geometry(f32::from(window.viewport_size().width));
+                let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
                 let local_x = sx - geom.column_x - bx + self.overlays.code_scroll_x(&cell.block_id);
                 let local_y = sy - TOPBAR_HEIGHT + self.scroll_y - by;
                 let off = hit.hit_text(local_x, local_y, &initial).utf16_offset as usize;
