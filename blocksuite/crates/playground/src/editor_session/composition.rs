@@ -60,6 +60,9 @@ impl PlaygroundView {
         if let Some(cell) = self.table_cell.as_ref() {
             return cell.input.selection.is_empty();
         }
+        if let Some(db) = self.database_input.as_ref() {
+            return db.anchored.input.selection.is_empty();
+        }
         self.editor.selection.as_ref().is_some_and(|s| s.empty())
     }
 
@@ -140,15 +143,10 @@ impl PlaygroundView {
             .map(str::to_owned)
     }
     pub(crate) fn preedit_snapshot(&self) -> Option<PageSnapshot> {
-        if self
-            .table_cell
-            .as_ref()
-            .is_some_and(|c| c.input.composing())
+        if let Some(mut snap) = self.page_snapshot().cloned()
+            && self.apply_inline_preedit_to_snapshot(&mut snap)
         {
-            let mut snapshot = self.page_snapshot()?.clone();
-            if self.apply_table_cell_preedit_to_snapshot(&mut snapshot) {
-                return Some(snapshot);
-            }
+            return Some(snap);
         }
         let pre = self.editor.preedit.as_ref()?;
         let (start, end) = self.composition_endpoints()?;

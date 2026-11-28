@@ -385,7 +385,16 @@ impl PlaygroundView {
                 }
             }
             BlockMenuAction::TurnInto(command) => {
-                let _ = self.convert_blocks_by_ids(&ids, command, false, window, cx)?;
+                // Convert only the explicitly selected blocks (or the clicked block alone), never
+                // hidden body blocks under a collapsed heading expanded by `resolve_multi_drag_ids`.
+                let turn_into_ids = if self.editor.block_selection.len() > 1
+                    && self.editor.block_selection.iter().any(|id| id == block_id)
+                {
+                    self.editor.block_selection.clone()
+                } else {
+                    vec![block_id.to_string()]
+                };
+                let _ = self.convert_blocks_by_ids(&turn_into_ids, command, false, window, cx)?;
             }
         }
         Ok(())

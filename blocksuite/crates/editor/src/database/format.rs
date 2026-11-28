@@ -200,3 +200,73 @@ pub fn column_icon_name(col_type: &str) -> &'static str {
         _ => "SquareIcon",
     }
 }
+
+/// Resolve a `RichText` value to display text, expanding `@reference` (`LinkedPage`) embeds
+/// against `page_titles` (`@<Title>`, or `@Untitled` when the referenced page has no title).
+pub fn resolve_rich_text_plain(
+    rt: &blocksuite_playground_doc::read::RichText,
+    page_titles: &std::collections::BTreeMap<String, String>,
+) -> String {
+    if rt.delta.is_empty() {
+        return rt.plain.clone();
+    }
+    let mut out = String::new();
+    for op in &rt.delta {
+        if let y_octo::TextDeltaOp::Insert { insert, format } = op {
+            let ref_page_id =
+                format
+                    .as_ref()
+                    .and_then(|f| f.get("reference"))
+                    .and_then(|r| match r {
+                        y_octo::Any::Object(m) => match m.get("pageId") {
+                            Some(y_octo::Any::String(s)) => Some(s.as_str()),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+            if let Some(pid) = ref_page_id {
+                let title = page_titles
+                    .get(pid)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Untitled");
+                out.push('@');
+                out.push_str(title);
+            } else if let y_octo::TextInsert::Text(s) = insert {
+                out.push_str(s);
+            }
+        }
+    }
+    if out.is_empty() {
+        rt.plain.clone()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blocksuite_playground_doc::read::RichText;
+    use std::collections::BTreeMap;
+    use y_octo::{AHashMap, Any, TextDeltaOp, TextInsert};
+
+    #[test]
+    fn resolve_rich_text_plain_expands_linked_page_references() {
+        let mut ref_obj = AHashMap::default();
+        ref_obj.insert("type".to_string(), Any::String("LinkedPage".to_string()));
+        ref_obj.insert("pageId".to_string(), Any::String("doc-arch".to_string()));
+        let mut fmt = BTreeMap::new();
+        fmt.insert("reference".to_string(), Any::Object(Box::new(ref_obj)));
+        let rt = RichText {
+            plain: " ".into(),
+            delta: vec![TextDeltaOp::Insert {
+                insert: TextInsert::Text(" ".into()),
+                format: Some(fmt),
+            }],
+        };
+        let titles = BTreeMap::from([("doc-arch".to_string(), "Architecture Spec".to_string())]);
+        assert_eq!(resolve_rich_text_plain(&rt, &titles), "@Architecture Spec");
+        assert_eq!(resolve_rich_text_plain(&rt, &BTreeMap::new()), "@Untitled");
+    }
+}

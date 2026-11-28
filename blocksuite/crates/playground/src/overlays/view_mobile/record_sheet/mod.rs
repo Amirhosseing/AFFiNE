@@ -20,7 +20,7 @@ use crate::{
     block_flow::{InlineAlign, InlineBaseline, InlineLayout, InlineStyle, layout_inline},
     database::{
         format_database_created_time, format_database_date, format_database_number,
-        format_database_progress, resolve_tag_color,
+        format_database_progress, resolve_rich_text_plain, resolve_tag_color,
     },
     theme::{FONT_SANS, Palette, TYPOGRAPHY},
 };
@@ -61,6 +61,7 @@ fn format_field_entry(
     data: &DatabaseData,
     theme: crate::PlaygroundTheme,
     offset_at: &dyn Fn(i64) -> i32,
+    page_titles: &std::collections::BTreeMap<String, String>,
 ) -> FieldEntry {
     let val = data.cells.get(&(row.row_id.clone(), col.id.clone()));
     let mut pills = Vec::new();
@@ -134,11 +135,12 @@ fn format_field_entry(
             DatabaseCellValue::Integer(n) => n.to_string(),
             DatabaseCellValue::Number(n) => format!("{n}"),
             DatabaseCellValue::RichText(rt) => {
-                if rt.plain.trim().is_empty() {
+                let resolved = resolve_rich_text_plain(rt, page_titles);
+                if resolved.trim().is_empty() {
                     "-".to_string()
                 } else {
-                    url = validate_http_url(&rt.plain);
-                    rt.plain.clone()
+                    url = validate_http_url(&resolved);
+                    resolved
                 }
             }
             DatabaseCellValue::Text(s) => {
@@ -242,6 +244,7 @@ struct PreparedRecordSheet {
     sheet_top: f32,
     sheet_w: f32,
     sheet_h: f32,
+    body_viewport_h: f32,
     max_scroll: f32,
     safe_bottom: f32,
     title_raw: String,
@@ -351,11 +354,11 @@ impl PlaygroundView {
         let offset_at = self.utc_offset_resolver();
         let visible_fields: Vec<FieldEntry> = visible_cols
             .iter()
-            .map(|c| format_field_entry(c, row, db, self.theme, &offset_at))
+            .map(|c| format_field_entry(c, row, db, self.theme, &offset_at, &self.page_titles))
             .collect();
         let hidden_fields: Vec<FieldEntry> = hidden_cols
             .iter()
-            .map(|c| format_field_entry(c, row, db, self.theme, &offset_at))
+            .map(|c| format_field_entry(c, row, db, self.theme, &offset_at, &self.page_titles))
             .collect();
 
         let (win_w, win_h) = self.window_size;
@@ -373,10 +376,21 @@ impl PlaygroundView {
         let border_top_h = 1.0_f32;
         let grabber_h = 15.0_f32;
         let header_h = close_sz + 8.0;
-        let title_raw = if row.title.plain.trim().is_empty() {
-            "Untitled".to_string()
+        let resolved_title = resolve_rich_text_plain(&row.title, &self.page_titles);
+        let title_raw = if !resolved_title.trim().is_empty() {
+            resolved_title
         } else {
-            row.title.plain.clone()
+            visible_fields
+                .iter()
+                .find_map(|f| {
+                    let v = f.value.trim();
+                    if !v.is_empty() && v != "-" {
+                        Some(v.to_string())
+                    } else {
+                        f.pills.first().map(|(lbl, _, _)| lbl.clone())
+                    }
+                })
+                .unwrap_or_else(|| "Untitled".to_string())
         };
         let title_inner_w = (sheet_w - 32.0 - 28.0).max(40.0);
         let title_style = InlineStyle::new(FONT_SANS, 16.0, 600.0, palette.text_primary);
@@ -483,7 +497,8 @@ impl PlaygroundView {
                     InlineAlign::Left,
                     window,
                 ));
-                let h = layout.height().max(20.0).ceil();
+                let min_h = if field.url.is_some() { 24.0 } else { 20.0 };
+                let h = layout.height().max(min_h).ceil();
                 (
                     PreparedFieldValue::Text {
                         layout,
@@ -532,6 +547,7 @@ impl PlaygroundView {
             sheet_top,
             sheet_w,
             sheet_h,
+            body_viewport_h,
             max_scroll,
             safe_bottom,
             title_raw,

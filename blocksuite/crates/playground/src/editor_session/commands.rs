@@ -662,6 +662,11 @@ impl PlaygroundView {
         if self.table_cell.is_some() {
             return;
         }
+        if self.database_authoring_key_down(e, w, cx) {
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         // Active whole-block selection intercepts navigation/edit/clipboard keys first.
         match self.handle_block_selection_key(e, w, cx) {
             Ok(true) => {
@@ -706,14 +711,7 @@ impl PlaygroundView {
                         .is_some_and(|b| !matches!(b.body.kind, block_flow::FlowKind::Title))
                 {
                     let block_id = sel.focus.block_id.clone();
-                    self.editor.selection = None;
-                    self.editor.block_selection = vec![block_id.clone()];
-                    self.editor.block_selection_anchor = Some(block_id.clone());
-                    self.editor.block_selection_focus = Some(block_id);
-                    self.editor.pending_marks.clear();
-                    self.announce_selection(cx);
-                    w.notify_text_selection_changed(&self.editor_focus);
-                    cx.notify();
+                    self.set_block_selection(vec![block_id], false, w, cx);
                 }
                 Ok(())
             }

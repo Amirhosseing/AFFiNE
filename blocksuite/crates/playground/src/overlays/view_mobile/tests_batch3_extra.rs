@@ -421,14 +421,21 @@ fn database_click_clears_title_selection_and_readonly_selects_block() {
                 w,
                 cx,
             );
-            let sel = v
-                .document_selection()
-                .expect("clicking database + New record focuses the new row");
-            assert_ne!(
-                sel.focus.block_id, "root",
+            assert_eq!(
+                v.document_selection(),
+                None,
                 "clicking database + New record must move selection off page title"
             );
-            let new_row_id = sel.focus.block_id.clone();
+            let new_row_id = v
+                .flow
+                .database_state
+                .state_for("db1")
+                .authoring
+                .active_cell
+                .as_ref()
+                .expect("clicking database + New record focuses the new row")
+                .row_id
+                .clone();
             v.replace_text_in_range(None, "New Record Title", w, cx);
             assert_eq!(
                 v.block_text("root"),

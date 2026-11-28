@@ -322,28 +322,6 @@ fn record_sheet_wrapping_max_scroll_and_touch_owner_isolation() {
         });
         let snap = h.snap();
 
-        // Every rendered field & URL box must stay within sheet width and wrap multi-line.
-        let mut wrapped_count = 0;
-        for (id, el) in &snap.elements {
-            if id.starts_with("overlay.database_record_sheet.field.")
-                || id.starts_with("overlay.database_record_sheet.url.")
-            {
-                assert!(
-                    el.bounds.x + el.bounds.width <= sheet_right + 0.5,
-                    "{w}x{h_px}: {id} overflows sheet right ({} > {})",
-                    el.bounds.x + el.bounds.width,
-                    sheet_right
-                );
-                if el.bounds.height > 24.0 {
-                    wrapped_count += 1;
-                }
-            }
-        }
-        assert!(
-            wrapped_count >= 1,
-            "{w}x{h_px}: long text/URL fields must wrap to multiple lines"
-        );
-
         // Scroll to max_scroll and verify Hidden fields toggle sits flush above bottom padding.
         let max_s = h.view(|v, win, _| v.record_sheet_geometry(win).unwrap().4);
         assert!(max_s > 0.0);
@@ -352,6 +330,31 @@ fn record_sheet_wrapping_max_scroll_and_touch_owner_isolation() {
             cx.notify();
         });
         let end_snap = h.snap();
+
+        // Every rendered field & URL box across top and bottom scroll positions must stay within
+        // sheet width and wrap multi-line.
+        let mut wrapped_count = 0;
+        for frame in [&snap, &end_snap] {
+            for (id, el) in &frame.elements {
+                if id.starts_with("overlay.database_record_sheet.field.")
+                    || id.starts_with("overlay.database_record_sheet.url.")
+                {
+                    assert!(
+                        el.bounds.x + el.bounds.width <= sheet_right + 0.5,
+                        "{w}x{h_px}: {id} overflows sheet right ({} > {})",
+                        el.bounds.x + el.bounds.width,
+                        sheet_right
+                    );
+                    if el.bounds.height > 24.0 {
+                        wrapped_count += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            wrapped_count >= 1,
+            "{w}x{h_px}: long text/URL fields must wrap to multiple lines"
+        );
         if w == 390 {
             h.save_evidence_png("p5-record-sheet-390-after.png");
         }

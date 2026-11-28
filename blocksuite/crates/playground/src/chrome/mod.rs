@@ -127,7 +127,14 @@ impl PlaygroundView {
             scroll_y: self.scroll_y,
         };
         let caret_alpha = self.caret_blink_alpha(self.now_ms(cx));
-        let local = self.local_selection_elements(&layout, viewport, palette, caret_alpha);
+        let mut local = self.local_selection_elements(&layout, viewport, palette, caret_alpha);
+        local.extend(self.database_inline_selection_elements(
+            &layout,
+            viewport,
+            palette,
+            caret_alpha,
+            window,
+        ));
         let focus = self.editor_focus.clone();
         let entity = cx.entity();
         let marks = layout.presence_marks(presences, palette, window);
@@ -445,6 +452,11 @@ impl ui::Render for PlaygroundView {
         #[cfg(target_arch = "wasm32")]
         self.reconcile_wasm_html_embeds(viewport_width, viewport_height);
         let mut popovers = self.overlay_popovers(&palette, window, cx);
+        if self.mode == PlaygroundMode::Page
+            && let Some(layout) = self.flow_layout()
+        {
+            popovers.extend(self.database_popover_elements(&layout, window, cx));
+        }
         popovers.extend(self.render_touch_selection_menu(&palette, window, cx));
         popovers.extend(self.render_database_record_sheet(&palette, window, cx));
         popovers.extend(self.render_doc_panel(&palette, viewport_width, viewport_height, cx));

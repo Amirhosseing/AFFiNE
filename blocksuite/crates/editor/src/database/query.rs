@@ -66,10 +66,46 @@ fn eval_single_filter(
         .map(DatabaseCellValue::as_string_list)
         .unwrap_or_default();
 
+    let col = data.columns.iter().find(|c| c.id == col_id);
+    let col_opts = col
+        .filter(|c| matches!(c.column_type.as_str(), "select" | "multi-select"))
+        .map(|c| c.select_options())
+        .unwrap_or_default();
+    let matches_select_token = |token: &str| -> bool {
+        let target_id = col_opts
+            .iter()
+            .find(|o| o.id == token || o.value.eq_ignore_ascii_case(token))
+            .map_or(token, |o| o.id.as_str());
+        let target_label = col_opts
+            .iter()
+            .find(|o| o.id == token || o.value.eq_ignore_ascii_case(token))
+            .map(|o| o.value.as_str());
+        let eq_one = |candidate: &str| {
+            candidate == token
+                || candidate == target_id
+                || target_label.is_some_and(|lbl| candidate.eq_ignore_ascii_case(lbl))
+        };
+        eq_one(&cell_text) || cell_list.iter().any(|item| eq_one(item))
+    };
+
     fn arg_str_list(arg: Option<&JsonValue>) -> Vec<&str> {
         arg.and_then(JsonValue::as_array)
             .map(|arr| arr.iter().filter_map(JsonValue::as_str).collect())
             .unwrap_or_default()
+    }
+
+    fn arg_as_f64_or_date(arg: Option<&JsonValue>) -> Option<f64> {
+        let v = arg?;
+        if let Some(n) = v.as_f64() {
+            return Some(n);
+        }
+        let s = v.as_str()?.trim();
+        if let Ok(n) = s.parse::<f64>()
+            && n.is_finite()
+        {
+            return Some(n);
+        }
+        super::cell_editor::parse_date_input_ms(s, &|_| 0).map(|ms| ms as f64)
     }
 
     match func {
@@ -78,8 +114,12 @@ fn eval_single_filter(
         "is" | "equal" => {
             let Some(arg) = arg0 else { return true };
             if let Some(s) = arg.as_str() {
-                cell_text.to_lowercase() == s.to_lowercase()
-                    || cell_list.iter().any(|item| item == s)
+                if !col_opts.is_empty() {
+                    matches_select_token(s)
+                } else {
+                    cell_text.to_lowercase() == s.to_lowercase()
+                        || cell_list.iter().any(|item| item == s)
+                }
             } else if let Some(n) = arg.as_f64() {
                 cell_num.is_some_and(|v| v == n)
             } else if let Some(b) = arg.as_bool() {
@@ -91,8 +131,12 @@ fn eval_single_filter(
         "isNot" | "notEqual" => {
             let Some(arg) = arg0 else { return true };
             if let Some(s) = arg.as_str() {
-                cell_text.to_lowercase() != s.to_lowercase()
-                    && !cell_list.iter().any(|item| item == s)
+                if !col_opts.is_empty() {
+                    !matches_select_token(s)
+                } else {
+                    cell_text.to_lowercase() != s.to_lowercase()
+                        && !cell_list.iter().any(|item| item == s)
+                }
             } else if let Some(n) = arg.as_f64() {
                 cell_num.is_some_and(|v| v != n)
             } else if let Some(b) = arg.as_bool() {
@@ -113,18 +157,18 @@ fn eval_single_filter(
         "endsWith" => arg0
             .and_then(JsonValue::as_str)
             .is_none_or(|suffix| cell_text.to_lowercase().ends_with(&suffix.to_lowercase())),
-        "greatThan" | "greaterThan" | "after" => arg0
-            .and_then(JsonValue::as_f64)
-            .is_none_or(|rhs| cell_num.is_some_and(|lhs| lhs > rhs)),
-        "lessThan" | "before" => arg0
-            .and_then(JsonValue::as_f64)
-            .is_none_or(|rhs| cell_num.is_some_and(|lhs| lhs < rhs)),
-        "greatThanOrEqual" | "greaterThanOrEqual" => arg0
-            .and_then(JsonValue::as_f64)
-            .is_none_or(|rhs| cell_num.is_some_and(|lhs| lhs >= rhs)),
-        "lessThanOrEqual" => arg0
-            .and_then(JsonValue::as_f64)
-            .is_none_or(|rhs| cell_num.is_some_and(|lhs| lhs <= rhs)),
+        "greatThan" | "greaterThan" | "after" => {
+            arg_as_f64_or_date(arg0).is_none_or(|rhs| cell_num.is_some_and(|lhs| lhs > rhs))
+        }
+        "lessThan" | "before" => {
+            arg_as_f64_or_date(arg0).is_none_or(|rhs| cell_num.is_some_and(|lhs| lhs < rhs))
+        }
+        "greatThanOrEqual" | "greaterThanOrEqual" => {
+            arg_as_f64_or_date(arg0).is_none_or(|rhs| cell_num.is_some_and(|lhs| lhs >= rhs))
+        }
+        "lessThanOrEqual" => {
+            arg_as_f64_or_date(arg0).is_none_or(|rhs| cell_num.is_some_and(|lhs| lhs <= rhs))
+        }
         "isOneOf" => {
             let targets = arg_str_list(arg0);
             if targets.is_empty() {
@@ -132,9 +176,7 @@ fn eval_single_filter(
             } else if cell_text.is_empty() && cell_list.is_empty() {
                 false
             } else {
-                targets
-                    .iter()
-                    .any(|t| cell_text == *t || cell_list.iter().any(|item| item == t))
+                targets.iter().any(|t| matches_select_token(t))
             }
         }
         "isNotOneOf" => {
@@ -144,9 +186,7 @@ fn eval_single_filter(
             } else if cell_text.is_empty() && cell_list.is_empty() {
                 true
             } else {
-                !targets
-                    .iter()
-                    .any(|t| cell_text == *t || cell_list.iter().any(|item| item == t))
+                !targets.iter().any(|t| matches_select_token(t))
             }
         }
         "containsOneOf" => {
@@ -154,9 +194,7 @@ fn eval_single_filter(
             if targets.is_empty() {
                 true
             } else {
-                targets
-                    .iter()
-                    .any(|t| cell_list.iter().any(|item| item == t) || cell_text == *t)
+                targets.iter().any(|t| matches_select_token(t))
             }
         }
         "doesNotContainOneOf" => {
@@ -164,9 +202,7 @@ fn eval_single_filter(
             if targets.is_empty() {
                 true
             } else {
-                !targets
-                    .iter()
-                    .any(|t| cell_list.iter().any(|item| item == t) || cell_text == *t)
+                !targets.iter().any(|t| matches_select_token(t))
             }
         }
         "containsAll" => {
@@ -174,9 +210,7 @@ fn eval_single_filter(
             if targets.is_empty() {
                 true
             } else {
-                targets
-                    .iter()
-                    .all(|t| cell_list.iter().any(|item| item == t) || cell_text == *t)
+                targets.iter().all(|t| matches_select_token(t))
             }
         }
         "doesNotContainAll" => {
@@ -184,13 +218,11 @@ fn eval_single_filter(
             if targets.is_empty() {
                 true
             } else {
-                !targets
-                    .iter()
-                    .all(|t| cell_list.iter().any(|item| item == t) || cell_text == *t)
+                !targets.iter().all(|t| matches_select_token(t))
             }
         }
         "isChecked" | "true" => cell_bool,
-        "isUnchecked" | "false" => !cell_bool,
+        "isNotChecked" | "isUnchecked" | "false" => !cell_bool,
         _ => true,
     }
 }

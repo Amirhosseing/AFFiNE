@@ -766,8 +766,10 @@ fn click_below_last_block_appends_paragraph_and_code_mode_toggles_cleanly() {
             .expect("AddRow hit target")
             .rect;
         assert!(v.click_database_point("db-1", add_hit.x + 4.0, add_hit.y + 4.0, Some(w), cx));
-        assert!(v.document_selection().is_some());
+        assert!(v.database_input.is_some());
+        assert!(v.wants_software_keyboard());
         v.history(false, w, cx).unwrap();
+        assert!(v.database_input.is_none());
         assert_eq!(v.document_selection(), None);
         assert!(!v.wants_software_keyboard());
     });

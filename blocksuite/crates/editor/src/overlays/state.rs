@@ -672,40 +672,6 @@ impl Overlays {
         effects
     }
 
-    /// Scroll the unwrapped code block under a screen-space point sideways. Returns whether
-    /// the scroll belonged to a code block or docked keyboard toolbar (and must not scroll the page).
-    pub fn scroll_code(
-        &mut self,
-        scene: &OverlayScene<'_>,
-        x: f32,
-        y: f32,
-        delta_x: f32,
-        delta_y: f32,
-    ) -> bool {
-        if self.scroll_keyboard_toolbar_at(scene, x, y, delta_x, delta_y)
-            || self.scroll_keyboard_tool_panel(scene, x, y, delta_y)
-        {
-            return true;
-        }
-        if delta_x == 0.0 || delta_x.abs() < delta_y.abs() {
-            return false;
-        }
-        let (world_x, world_y) = scene.screen_to_world(x, y);
-        for block in &scene.layout.blocks {
-            let Some(code) = block.body.code_scroll else {
-                continue;
-            };
-            if !block.rect().contains(world_x, world_y) {
-                continue;
-            }
-            let current = self.code_scroll_x_for(&block.block_id, code);
-            let next = (current - delta_x).clamp(0.0, code.max_x).round();
-            self.code_scroll.insert(block.block_id.clone(), next);
-            return true;
-        }
-        false
-    }
-
     /// Drop state that no longer matches the page, and finished transitions.
     pub(super) fn reconcile(&mut self, scene: &OverlayScene<'_>, now_ms: f64) {
         let layout = scene.layout;

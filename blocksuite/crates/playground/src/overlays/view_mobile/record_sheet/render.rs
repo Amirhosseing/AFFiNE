@@ -24,50 +24,49 @@ impl PlaygroundView {
         let (win_w, win_h) = self.window_size;
         let value_w = p.value_w;
 
-        let render_field_row = |idx: usize, row: &PreparedFieldRow, cx: &mut Context<Self>| {
-            let mut row_el = div()
-                .w_full()
-                .h(px(row.row_h))
-                .py(px(8.0))
-                .px(px(4.0))
-                .border_b_1()
-                .border_color(palette.border)
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(96.0))
-                        .h(px(row.label_h))
-                        .overflow_hidden()
-                        .child(inline_canvas(row.label_layout.clone(), 96.0, row.label_h)),
-                );
-            match &row.value {
-                PreparedFieldValue::Checkbox { checked } => {
-                    let icon = crate::theme::IconPaint::named(if *checked {
-                        "CheckBoxCheckSolidIcon"
-                    } else {
-                        "CheckBoxUnIcon"
-                    });
-                    let color = if *checked {
-                        palette.brand
-                    } else {
-                        palette.icon
-                    };
-                    row_el = row_el.child(
+        let in_body_viewport = |top_in_body: f32, h: f32| -> bool {
+            let y = top_in_body - p.scroll_y;
+            y >= -0.5 && (y + h) <= p.body_viewport_h + 0.5
+        };
+
+        let render_field_row =
+            |idx: usize, row: &PreparedFieldRow, visible_in_snap: bool, cx: &mut Context<Self>| {
+                let mut row_el = div()
+                    .w_full()
+                    .h(px(row.row_h))
+                    .py(px(8.0))
+                    .px(px(4.0))
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
                         div()
+                            .flex_none()
+                            .w(px(96.0))
+                            .h(px(row.label_h))
+                            .overflow_hidden()
+                            .child(inline_canvas(row.label_layout.clone(), 96.0, row.label_h)),
+                    );
+                match &row.value {
+                    PreparedFieldValue::Checkbox { checked } => {
+                        let icon = crate::theme::IconPaint::named(if *checked {
+                            "CheckBoxCheckSolidIcon"
+                        } else {
+                            "CheckBoxUnIcon"
+                        });
+                        let color = if *checked {
+                            palette.brand
+                        } else {
+                            palette.icon
+                        };
+                        let mut el = div()
                             .w(px(value_w))
                             .min_w(px(0.0))
                             .h(px(20.0))
                             .flex()
                             .items_center()
-                            .snapshot(
-                                SharedString::from(format!(
-                                    "overlay.database_record_sheet.checkbox.{idx}"
-                                )),
-                                Some("overlay.database_record_sheet"),
-                            )
                             .child(
                                 ui::canvas(
                                     |_, _, _| {},
@@ -78,48 +77,48 @@ impl PlaygroundView {
                                 .w(px(18.0))
                                 .h(px(18.0))
                                 .flex_none(),
-                            ),
-                    );
-                }
-                PreparedFieldValue::Progress { ratio, label } => {
-                    let bar_w = (value_w - 46.0).max(32.0);
-                    let fill_w = if *ratio > 0.0 {
-                        (bar_w * *ratio).max(4.0)
-                    } else {
-                        0.0
-                    };
-                    let mut track = div()
-                        .w(px(bar_w))
-                        .h(px(8.0))
-                        .rounded(px(4.0))
-                        .bg(palette.background_secondary)
-                        .border_1()
-                        .border_color(palette.border)
-                        .overflow_hidden();
-                    if fill_w > 0.0 {
-                        track = track.child(
-                            div()
-                                .w(px(fill_w))
-                                .h(px(8.0))
-                                .rounded(px(4.0))
-                                .bg(palette.brand),
-                        );
+                            );
+                        if visible_in_snap {
+                            el = el.snapshot(
+                                SharedString::from(format!(
+                                    "overlay.database_record_sheet.checkbox.{idx}"
+                                )),
+                                Some("overlay.database_record_sheet"),
+                            );
+                        }
+                        row_el = row_el.child(el);
                     }
-                    row_el = row_el.child(
-                        div()
+                    PreparedFieldValue::Progress { ratio, label } => {
+                        let bar_w = (value_w - 46.0).max(32.0);
+                        let fill_w = if *ratio > 0.0 {
+                            (bar_w * *ratio).max(4.0)
+                        } else {
+                            0.0
+                        };
+                        let mut track = div()
+                            .w(px(bar_w))
+                            .h(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(palette.background_secondary)
+                            .border_1()
+                            .border_color(palette.border)
+                            .overflow_hidden();
+                        if fill_w > 0.0 {
+                            track = track.child(
+                                div()
+                                    .w(px(fill_w))
+                                    .h(px(8.0))
+                                    .rounded(px(4.0))
+                                    .bg(palette.brand),
+                            );
+                        }
+                        let mut el = div()
                             .w(px(value_w))
                             .min_w(px(0.0))
                             .h(px(20.0))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .snapshot(
-                                SharedString::from(format!(
-                                    "overlay.database_record_sheet.progress.{idx}"
-                                )),
-                                Some("overlay.database_record_sheet"),
-                            )
-                            .snapshot_text(label.clone())
                             .child(track)
                             .child(
                                 div()
@@ -129,55 +128,66 @@ impl PlaygroundView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_secondary)
                                     .child(label.clone()),
-                            ),
-                    );
-                }
-                PreparedFieldValue::Pills { rows, height } => {
-                    let mut col = div()
-                        .w(px(value_w))
-                        .min_w(px(0.0))
-                        .h(px(*height))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0));
-                    for pill_row in rows {
-                        let mut line = div().h(px(22.0)).flex().items_center().gap(px(6.0));
-                        for (lbl, pw, bg, ink) in pill_row {
-                            line = line.child(
-                                div()
-                                    .w(px(*pw))
-                                    .h(px(22.0))
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(*bg)
-                                    .flex()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .text_size(px(TYPOGRAPHY.font_xs_px))
-                                    .line_height(px(16.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(*ink)
-                                    .child(lbl.clone()),
                             );
+                        if visible_in_snap {
+                            el = el
+                                .snapshot(
+                                    SharedString::from(format!(
+                                        "overlay.database_record_sheet.progress.{idx}"
+                                    )),
+                                    Some("overlay.database_record_sheet"),
+                                )
+                                .snapshot_text(label.clone());
                         }
-                        col = col.child(line);
+                        row_el = row_el.child(el);
                     }
-                    row_el = row_el.child(col);
-                }
-                PreparedFieldValue::Text {
-                    layout,
-                    raw,
-                    url: Some(valid_url),
-                    height,
-                } => {
-                    let open_url = valid_url.clone();
-                    row_el = row_el.child(
-                        div()
+                    PreparedFieldValue::Pills { rows, height } => {
+                        let mut col = div()
+                            .w(px(value_w))
+                            .min_w(px(0.0))
+                            .h(px(*height))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0));
+                        for pill_row in rows {
+                            let mut line = div().h(px(22.0)).flex().items_center().gap(px(6.0));
+                            for (lbl, pw, bg, ink) in pill_row {
+                                line = line.child(
+                                    div()
+                                        .w(px(*pw))
+                                        .h(px(22.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(*bg)
+                                        .flex()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .text_size(px(TYPOGRAPHY.font_xs_px))
+                                        .line_height(px(16.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(*ink)
+                                        .child(lbl.clone()),
+                                );
+                            }
+                            col = col.child(line);
+                        }
+                        row_el = row_el.child(col);
+                    }
+                    PreparedFieldValue::Text {
+                        layout,
+                        raw,
+                        url: Some(valid_url),
+                        height,
+                    } => {
+                        let open_url = valid_url.clone();
+                        let mut el = div()
                             .id(SharedString::from(format!("db-record-url-{idx}")))
                             .w(px(value_w))
                             .min_w(px(0.0))
                             .h(px(*height))
+                            .flex()
+                            .items_center()
                             .overflow_hidden()
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -186,41 +196,69 @@ impl PlaygroundView {
                                 cx.open_url(&open_url);
                                 cx.notify();
                             }))
-                            .snapshot(
-                                SharedString::from(format!(
-                                    "overlay.database_record_sheet.url.{idx}"
-                                )),
-                                Some("overlay.database_record_sheet"),
-                            )
-                            .snapshot_text(raw.clone())
-                            .child(inline_canvas(layout.clone(), value_w, *height)),
-                    );
-                }
-                PreparedFieldValue::Text {
-                    layout,
-                    raw,
-                    url: None,
-                    height,
-                } => {
-                    row_el = row_el.child(
-                        div()
+                            .child(inline_canvas(layout.clone(), value_w, *height));
+                        if visible_in_snap {
+                            el = el
+                                .snapshot(
+                                    SharedString::from(format!(
+                                        "overlay.database_record_sheet.url.{idx}"
+                                    )),
+                                    Some("overlay.database_record_sheet"),
+                                )
+                                .snapshot_text(raw.clone());
+                        }
+                        row_el = row_el.child(el);
+                    }
+                    PreparedFieldValue::Text {
+                        layout,
+                        raw,
+                        url: None,
+                        height,
+                    } => {
+                        let mut el = div()
                             .w(px(value_w))
                             .min_w(px(0.0))
                             .h(px(*height))
                             .overflow_hidden()
-                            .snapshot(
-                                SharedString::from(format!(
-                                    "overlay.database_record_sheet.field.{idx}"
-                                )),
-                                Some("overlay.database_record_sheet"),
-                            )
-                            .snapshot_text(raw.clone())
-                            .child(inline_canvas(layout.clone(), value_w, *height)),
-                    );
+                            .child(inline_canvas(layout.clone(), value_w, *height));
+                        if visible_in_snap {
+                            el = el
+                                .snapshot(
+                                    SharedString::from(format!(
+                                        "overlay.database_record_sheet.field.{idx}"
+                                    )),
+                                    Some("overlay.database_record_sheet"),
+                                )
+                                .snapshot_text(raw.clone());
+                        }
+                        row_el = row_el.child(el);
+                    }
                 }
-            }
-            row_el
-        };
+                row_el
+            };
+
+        let mut cursor_y = 0.0_f32;
+        let mut title_card = div()
+            .w_full()
+            .h(px(p.title_card_h))
+            .p(px(14.0))
+            .rounded(px(22.0))
+            .bg(palette.background_secondary)
+            .overflow_hidden()
+            .child(inline_canvas(
+                p.title_layout.clone(),
+                p.title_inner_w,
+                p.title_h,
+            ));
+        if in_body_viewport(cursor_y, p.title_card_h) {
+            title_card = title_card
+                .snapshot(
+                    "overlay.database_record_sheet.title",
+                    Some("overlay.database_record_sheet"),
+                )
+                .snapshot_text(p.title_raw.clone());
+        }
+        cursor_y += p.title_card_h + 10.0;
 
         let mut body_content = div()
             .w_full()
@@ -230,34 +268,20 @@ impl PlaygroundView {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            // Top concentric highlight card (`22pt` radius = `38pt - 16pt` padding) for full wrapped title.
-            .child(
-                div()
-                    .w_full()
-                    .h(px(p.title_card_h))
-                    .p(px(14.0))
-                    .rounded(px(22.0))
-                    .bg(palette.background_secondary)
-                    .overflow_hidden()
-                    .snapshot(
-                        "overlay.database_record_sheet.title",
-                        Some("overlay.database_record_sheet"),
-                    )
-                    .snapshot_text(p.title_raw.clone())
-                    .child(inline_canvas(
-                        p.title_layout.clone(),
-                        p.title_inner_w,
-                        p.title_h,
-                    )),
-            );
+            .child(title_card);
 
         let mut fields_box = div().w_full().flex().flex_col();
         for (idx, row) in p.visible_rows.iter().enumerate() {
-            fields_box = fields_box.child(render_field_row(idx, row, cx));
+            let vis = in_body_viewport(cursor_y, row.row_h);
+            fields_box = fields_box.child(render_field_row(idx, row, vis, cx));
+            cursor_y += row.row_h;
         }
         body_content = body_content.child(fields_box);
 
         if !p.hidden_rows.is_empty() {
+            cursor_y += 10.0;
+            let toggle_h = if p.is_phone { 44.0 } else { 36.0 };
+            let toggle_vis = in_body_viewport(cursor_y, toggle_h);
             let toggle_label = format!("Hidden fields ({})", p.hidden_rows.len());
             let chevron_icon = crate::theme::IconPaint::named(if p.hidden_expanded {
                 "ToggleDownIcon"
@@ -274,40 +298,46 @@ impl PlaygroundView {
             .w(px(14.0))
             .h(px(14.0))
             .flex_none();
-            body_content = body_content.child(
-                div()
-                    .id("db-record-hidden-toggle")
-                    .w_full()
-                    .h(px(if p.is_phone { 44.0 } else { 36.0 }))
-                    .px(px(10.0))
-                    .rounded(px(14.0))
-                    .bg(palette.background_secondary)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(TYPOGRAPHY.font_xs_px + 1.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_secondary)
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Some(s) = this.database_record_sheet.as_mut() {
-                            s.hidden_expanded = !s.hidden_expanded;
-                            cx.notify();
-                        }
-                    }))
+            let mut toggle_el = div()
+                .id("db-record-hidden-toggle")
+                .w_full()
+                .h(px(toggle_h))
+                .px(px(10.0))
+                .rounded(px(14.0))
+                .bg(palette.background_secondary)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(TYPOGRAPHY.font_xs_px + 1.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_secondary)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(s) = this.database_record_sheet.as_mut() {
+                        s.hidden_expanded = !s.hidden_expanded;
+                        cx.notify();
+                    }
+                }))
+                .child(chevron_el)
+                .child(toggle_label.clone());
+            if toggle_vis {
+                toggle_el = toggle_el
                     .snapshot(
                         "overlay.database_record_sheet.hidden_toggle",
                         Some("overlay.database_record_sheet"),
                     )
-                    .snapshot_text(toggle_label.clone())
-                    .child(chevron_el)
-                    .child(toggle_label),
-            );
+                    .snapshot_text(toggle_label);
+            }
+            body_content = body_content.child(toggle_el);
+            cursor_y += toggle_h;
             if p.hidden_expanded {
+                cursor_y += 10.0;
                 let mut hidden_box = div().w_full().flex().flex_col();
                 for (idx, row) in p.hidden_rows.iter().enumerate() {
-                    hidden_box = hidden_box.child(render_field_row(100 + idx, row, cx));
+                    let vis = in_body_viewport(cursor_y, row.row_h);
+                    hidden_box = hidden_box.child(render_field_row(100 + idx, row, vis, cx));
+                    cursor_y += row.row_h;
                 }
                 body_content = body_content.child(hidden_box);
             }

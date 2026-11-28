@@ -911,6 +911,109 @@ mod block_menu_and_edgeless_toolbar_tests {
             !ro_snap.elements.contains_key("overlay.drag_handle"),
             "page_readonly must suppress drag handle element"
         );
+
+        // Collapsed heading `Turn into` converts ONLY the heading itself, keeping hidden section
+        // body paragraphs as `ParagraphType::Text` instead of expanding `resolve_multi_drag_ids`.
+        let mut collapsed_state = DocState::new("turn-into-collapsed-h1", 10).unwrap();
+        collapsed_state
+            .workspace
+            .create_page(HOME_PAGE_ID, "CollapsedTurnInto", 1)
+            .unwrap();
+        {
+            let page = collapsed_state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "CollapsedTurnInto".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block(
+                "n1",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                Some(0),
+                1,
+            )
+            .unwrap();
+            page.add_block(
+                "sec_h1",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::H1,
+                    text: "Collapsed Section".into(),
+                },
+                Some("n1"),
+                Some(0),
+                2,
+            )
+            .unwrap();
+            page.set_block_prop(
+                "sec_h1",
+                "prop:collapsed",
+                y_octo::SessionValue::Any(y_octo::Any::True),
+                2,
+            )
+            .unwrap();
+            page.add_block(
+                "sec_body",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "Hidden body paragraph".into(),
+                },
+                Some("n1"),
+                Some(1),
+                3,
+            )
+            .unwrap();
+            page.add_block(
+                "next_h1",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::H1,
+                    text: "Next Section".into(),
+                },
+                Some("n1"),
+                Some(2),
+                4,
+            )
+            .unwrap();
+        }
+        let (_p2, app2, win2, hw2) = open_view(collapsed_state, PlaygroundMode::Page);
+        hw2.request_frame();
+        app2.update(|cx| {
+            win2.update(cx, |v, w, cx| {
+                v.set_block_selection(vec!["sec_h1".into()], false, w, cx);
+                v.dispatch_overlay(
+                    OverlayEvent::BlockMenuAction {
+                        block_id: "sec_h1".into(),
+                        action: BlockMenuAction::TurnInto(
+                            crate::overlays::SlashCommand::Paragraph(ParagraphType::H2),
+                        ),
+                    },
+                    w,
+                    cx,
+                );
+                let snap = v.page_snapshot().unwrap();
+                let kinds: Vec<ParagraphType> = snap
+                    .block("n1")
+                    .unwrap()
+                    .children
+                    .iter()
+                    .map(|c| match &c.content {
+                        BlockContent::Paragraph { kind, .. } => *kind,
+                        other => panic!("expected Paragraph, got {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    kinds,
+                    vec![ParagraphType::H2, ParagraphType::Text, ParagraphType::H1],
+                    "Turn into on collapsed H1 must not convert hidden body paragraphs"
+                );
+            })
+        })
+        .unwrap();
     }
 
     #[test]

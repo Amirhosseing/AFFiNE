@@ -8,10 +8,12 @@ use crate::{
 };
 
 use super::{
-    DatabaseHitKind, DatabaseHitTarget, InlineAxis, format_database_date, format_database_number,
-    format_database_progress, group_database_rows,
+    DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitKind, DatabaseHitTarget,
+    DatabasePopoverAnchor, InlineAxis,
+    cell_editor::is_editable_column_type,
+    format_database_date, format_database_number, format_database_progress, group_database_rows,
     render::{DatabasePrim, DbRenderCtx},
-    resolve_tag_color,
+    resolve_rich_text_plain, resolve_tag_color,
 };
 
 const LANE_WIDTH: f32 = 240.0;
@@ -21,12 +23,24 @@ const CARD_GAP: f32 = 8.0;
 const CARD_PAD: f32 = 10.0;
 const PAD_X: f32 = 8.0;
 
+#[allow(clippy::type_complexity)]
 pub(super) fn render_kanban_view(
     ctx: &DbRenderCtx<'_>,
     top_y: f32,
-) -> (f32, f32, Vec<DatabasePrim>, Vec<DatabaseHitTarget>) {
+) -> (
+    f32,
+    f32,
+    Vec<DatabasePrim>,
+    Vec<DatabaseHitTarget>,
+    Vec<DatabaseAuthoringHit>,
+    Option<DatabasePopoverAnchor>,
+    Option<(FlowRect, bool)>,
+) {
     let mut prims = Vec::new();
     let mut hits = Vec::new();
+    let mut authoring_hits = Vec::new();
+    let mut popover_anchor = None;
+    let mut active_cell_rect = None;
 
     // Resolve groupBy column (fallback to first `select` / `multi-select` / `checkbox` column).
     let fallback_group = ctx
@@ -69,7 +83,15 @@ pub(super) fn render_kanban_view(
             64.0,
             InlineAlign::Center,
         ));
-        return (64.0, 0.0, prims, hits);
+        return (
+            64.0,
+            0.0,
+            prims,
+            hits,
+            authoring_hits,
+            popover_anchor,
+            active_cell_rect,
+        );
     };
 
     let buckets = group_database_rows(
@@ -183,29 +205,50 @@ pub(super) fn render_kanban_view(
         let card_w = LANE_WIDTH - 2.0 * LANE_PAD;
         for row in &bucket.rows {
             enum KanbanProp {
-                Text(String),
+                Text {
+                    col_id: String,
+                    col_type: String,
+                    text: String,
+                },
                 Pill {
+                    col_id: String,
+                    col_type: String,
                     label: String,
                     bg: ui::Hsla,
                     ink: ui::Hsla,
                 },
                 Checkbox {
+                    col_id: String,
                     label: String,
                     checked: bool,
                 },
                 Progress {
+                    col_id: String,
                     ratio: f32,
                     label: String,
                 },
             }
             let mut prop_lines: Vec<KanbanProp> = Vec::new();
             for col in &visible_prop_ids {
-                let Some(val) = ctx.data.cells.get(&(row.row_id.clone(), col.id.clone())) else {
-                    continue;
-                };
-                if val.is_empty() {
+                let val = ctx.data.cells.get(&(row.row_id.clone(), col.id.clone()));
+                let is_empty = val.is_none_or(|v| v.is_empty());
+                if is_empty {
+                    // On writable desktop, expose empty editable properties (up to a compact
+                    // set) so users can set missing Status/Tags/Text fields directly on cards.
+                    if !ctx.mobile_readonly
+                        && is_editable_column_type(&col.column_type)
+                        && col.column_type != "checkbox"
+                        && col.column_type != "progress"
+                    {
+                        prop_lines.push(KanbanProp::Text {
+                            col_id: col.id.clone(),
+                            col_type: col.column_type.clone(),
+                            text: format!("+ {}", col.name),
+                        });
+                    }
                     continue;
                 }
+                let val = val.expect("checked non-empty");
                 match col.column_type.as_str() {
                     "select" | "multi-select" => {
                         let opts = col.select_options();
@@ -218,6 +261,8 @@ pub(super) fn render_kanban_view(
                                 });
                             let (bg, ink) = resolve_tag_color(clr, ctx.theme);
                             prop_lines.push(KanbanProp::Pill {
+                                col_id: col.id.clone(),
+                                col_type: col.column_type.clone(),
                                 label: lbl,
                                 bg,
                                 ink,
@@ -227,7 +272,11 @@ pub(super) fn render_kanban_view(
                     "progress" => {
                         if let Some(p) = val.as_i64() {
                             let (ratio, lbl) = format_database_progress(p);
-                            prop_lines.push(KanbanProp::Progress { ratio, label: lbl });
+                            prop_lines.push(KanbanProp::Progress {
+                                col_id: col.id.clone(),
+                                ratio,
+                                label: lbl,
+                            });
                         }
                     }
                     "number" => {
@@ -242,29 +291,45 @@ pub(super) fn render_kanban_view(
                                 .get("decimal")
                                 .and_then(serde_json::Value::as_u64)
                                 .map(|d| d as usize);
-                            prop_lines.push(KanbanProp::Text(format_database_number(n, fmt, dec)));
+                            prop_lines.push(KanbanProp::Text {
+                                col_id: col.id.clone(),
+                                col_type: col.column_type.clone(),
+                                text: format_database_number(n, fmt, dec),
+                            });
                         }
                     }
                     "date" => {
                         if let Some(ts) = val.as_i64() {
-                            prop_lines.push(KanbanProp::Text(format_database_date(
-                                ts,
-                                (ctx.offset_at_ms)(ts),
-                            )));
+                            prop_lines.push(KanbanProp::Text {
+                                col_id: col.id.clone(),
+                                col_type: col.column_type.clone(),
+                                text: format_database_date(ts, (ctx.offset_at_ms)(ts)),
+                            });
                         }
                     }
                     "checkbox" => {
                         let checked = val.as_bool().unwrap_or(false);
                         prop_lines.push(KanbanProp::Checkbox {
+                            col_id: col.id.clone(),
                             label: col.name.clone(),
                             checked,
                         });
                     }
                     _ => {
-                        if let Some(s) = val.as_str()
-                            && !s.is_empty()
+                        let resolved = match val {
+                            blocksuite_playground_doc::read::DatabaseCellValue::RichText(rt) => {
+                                Some(resolve_rich_text_plain(rt, ctx.page_titles))
+                            }
+                            _ => val.as_str().map(str::to_string),
+                        };
+                        if let Some(s) = resolved
+                            && !s.trim().is_empty()
                         {
-                            prop_lines.push(KanbanProp::Text(s.to_string()));
+                            prop_lines.push(KanbanProp::Text {
+                                col_id: col.id.clone(),
+                                col_type: col.column_type.clone(),
+                                text: s,
+                            });
                         }
                     }
                 }
@@ -279,32 +344,86 @@ pub(super) fn render_kanban_view(
                 radius: 6.0,
                 dashed: false,
             });
-            let card_title = if row.title.plain.is_empty() {
+            let title_col_id = ctx
+                .data
+                .columns
+                .iter()
+                .find(|c| c.column_type == "title")
+                .map_or("title", |c| c.id.as_str());
+            let title_rect = FlowRect::new(
+                card_rect.x + CARD_PAD - 2.0,
+                card_rect.y + 5.0,
+                (card_w - 2.0 * CARD_PAD + 4.0).max(1.0),
+                24.0,
+            );
+            let title_editing = ctx
+                .ui_state
+                .authoring
+                .active_cell
+                .as_ref()
+                .is_some_and(|e| e.row_id == row.row_id && e.column_id == title_col_id);
+            if title_editing {
+                active_cell_rect = Some((title_rect, true));
+                prims.push(DatabasePrim::Quad {
+                    rect: title_rect,
+                    fill: Some(ctx.palette.background),
+                    border: Some(ctx.palette.brand),
+                    radius: 4.0,
+                    dashed: false,
+                });
+            }
+            let resolved_card_title = resolve_rich_text_plain(&row.title, ctx.page_titles);
+            let title_is_empty = resolved_card_title.trim().is_empty();
+            let card_title = if title_is_empty {
                 "Untitled"
             } else {
-                row.title.plain.as_str()
+                resolved_card_title.as_str()
             };
-            prims.push(ctx.single_line_clipped(
-                card_title,
-                InlineStyle::new(
-                    FONT_SANS,
-                    TYPOGRAPHY.font_sm_px,
-                    500.0,
-                    ctx.palette.text_primary,
-                ),
-                card_rect.x + CARD_PAD,
-                card_rect.y + 6.0,
-                (card_w - 2.0 * CARD_PAD).max(1.0),
-                22.0,
-                align,
-            ));
+            if !title_editing || !title_is_empty {
+                prims.push(ctx.single_line_clipped(
+                    card_title,
+                    InlineStyle::new(
+                        FONT_SANS,
+                        TYPOGRAPHY.font_sm_px,
+                        500.0,
+                        if title_is_empty {
+                            ctx.palette.placeholder
+                        } else {
+                            ctx.palette.text_primary
+                        },
+                    ),
+                    card_rect.x + CARD_PAD,
+                    card_rect.y + 6.0,
+                    (card_w - 2.0 * CARD_PAD).max(1.0),
+                    22.0,
+                    align,
+                ));
+            }
+            if !ctx.mobile_readonly {
+                authoring_hits.push(DatabaseAuthoringHit {
+                    rect: title_rect,
+                    kind: DatabaseAuthoringHitKind::EditCell {
+                        row_id: row.row_id.clone(),
+                        column_id: title_col_id.to_string(),
+                        col_type: "title".to_string(),
+                    },
+                    scrolls_x: true,
+                });
+            }
 
             let mut py = card_rect.y + 30.0;
             let inner_x = card_rect.x + CARD_PAD;
             let inner_w = (card_w - 2.0 * CARD_PAD).max(1.0);
             for prop in prop_lines {
+                let prop_rect = FlowRect::new(inner_x, py, inner_w, 20.0);
                 match prop {
-                    KanbanProp::Pill { label, bg, ink } => {
+                    KanbanProp::Pill {
+                        col_id,
+                        col_type,
+                        label,
+                        bg,
+                        ink,
+                    } => {
                         let style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ink);
                         let (_, layout) =
                             ctx.truncate_text(&label, style, (inner_w - 10.0).max(1.0), 18.0);
@@ -314,10 +433,22 @@ pub(super) fn render_kanban_view(
                         } else {
                             inner_x
                         };
+                        let is_editing = ctx
+                            .ui_state
+                            .authoring
+                            .active_cell
+                            .as_ref()
+                            .is_some_and(|e| e.row_id == row.row_id && e.column_id == col_id);
+                        if is_editing {
+                            popover_anchor = Some(DatabasePopoverAnchor {
+                                rect: FlowRect::new(px_pos, py, pw, 18.0),
+                                scrolls_x: true,
+                            });
+                        }
                         prims.push(DatabasePrim::Quad {
                             rect: FlowRect::new(px_pos, py, pw, 18.0),
                             fill: Some(bg),
-                            border: None,
+                            border: is_editing.then_some(ctx.palette.brand),
                             radius: 4.0,
                             dashed: false,
                         });
@@ -327,8 +458,23 @@ pub(super) fn render_kanban_view(
                             layout,
                             clip: Some(FlowRect::new(px_pos + 3.0, py, (pw - 6.0).max(1.0), 18.0)),
                         });
+                        if !ctx.mobile_readonly {
+                            authoring_hits.push(DatabaseAuthoringHit {
+                                rect: prop_rect,
+                                kind: DatabaseAuthoringHitKind::EditCell {
+                                    row_id: row.row_id.clone(),
+                                    column_id: col_id,
+                                    col_type,
+                                },
+                                scrolls_x: true,
+                            });
+                        }
                     }
-                    KanbanProp::Checkbox { label, checked } => {
+                    KanbanProp::Checkbox {
+                        col_id,
+                        label,
+                        checked,
+                    } => {
                         let icon_name = if checked {
                             "CheckBoxCheckSolidIcon"
                         } else {
@@ -367,8 +513,30 @@ pub(super) fn render_kanban_view(
                             18.0,
                             align,
                         ));
+                        if !ctx.mobile_readonly {
+                            hits.push(DatabaseHitTarget {
+                                rect: prop_rect,
+                                kind: DatabaseHitKind::ToggleCheckbox {
+                                    row_id: row.row_id.clone(),
+                                    column_id: col_id,
+                                    current: checked,
+                                },
+                                scrolls_x: true,
+                            });
+                        }
                     }
-                    KanbanProp::Progress { ratio, label } => {
+                    KanbanProp::Progress {
+                        col_id,
+                        ratio,
+                        label,
+                    } => {
+                        let (ratio, label) = ctx
+                            .ui_state
+                            .authoring
+                            .progress_preview
+                            .as_ref()
+                            .filter(|p| p.row_id == row.row_id && p.column_id == col_id)
+                            .map_or((ratio, label), |p| format_database_progress(p.value));
                         let bar_w = (inner_w - 40.0).max(24.0);
                         let bar_y = py + 5.0;
                         prims.push(DatabasePrim::Quad {
@@ -401,22 +569,96 @@ pub(super) fn render_kanban_view(
                             18.0,
                             InlineAlign::Right,
                         ));
+                        if !ctx.mobile_readonly {
+                            authoring_hits.push(DatabaseAuthoringHit {
+                                rect: FlowRect::new(inner_x, py, bar_w, 18.0),
+                                kind: DatabaseAuthoringHitKind::SetProgress {
+                                    row_id: row.row_id.clone(),
+                                    column_id: col_id,
+                                },
+                                scrolls_x: true,
+                            });
+                        }
                     }
-                    KanbanProp::Text(text) => {
-                        prims.push(ctx.single_line_clipped(
-                            &text,
-                            InlineStyle::new(
-                                FONT_SANS,
-                                TYPOGRAPHY.font_xs_px,
-                                400.0,
-                                ctx.palette.text_secondary,
-                            ),
-                            inner_x,
-                            py,
-                            inner_w,
-                            18.0,
-                            align,
-                        ));
+                    KanbanProp::Text {
+                        col_id,
+                        col_type,
+                        text,
+                    } => {
+                        let active_ed = ctx
+                            .ui_state
+                            .authoring
+                            .active_cell
+                            .as_ref()
+                            .filter(|e| e.row_id == row.row_id && e.column_id == col_id);
+                        if let Some(ed) = active_ed {
+                            if matches!(col_type.as_str(), "select" | "multi-select") {
+                                popover_anchor = Some(DatabasePopoverAnchor {
+                                    rect: prop_rect,
+                                    scrolls_x: true,
+                                });
+                            } else {
+                                active_cell_rect = Some((prop_rect, true));
+                                prims.push(DatabasePrim::Quad {
+                                    rect: prop_rect,
+                                    fill: Some(ctx.palette.background),
+                                    border: Some(ctx.palette.brand),
+                                    radius: 3.0,
+                                    dashed: false,
+                                });
+                                if let Some(err) = &ed.error {
+                                    prims.push(
+                                        ctx.single_line_clipped(
+                                            err.as_str(),
+                                            InlineStyle::new(
+                                                FONT_SANS,
+                                                TYPOGRAPHY.font_xs_px,
+                                                400.0,
+                                                ctx.theme
+                                                    .css_var("--affine-v2-status-error")
+                                                    .unwrap_or(ctx.palette.brand),
+                                            ),
+                                            inner_x + 2.0,
+                                            py,
+                                            (inner_w - 4.0).max(1.0),
+                                            18.0,
+                                            align,
+                                        ),
+                                    );
+                                }
+                            }
+                        } else {
+                            let is_placeholder = text.starts_with("+ ");
+                            prims.push(ctx.single_line_clipped(
+                                &text,
+                                InlineStyle::new(
+                                    FONT_SANS,
+                                    TYPOGRAPHY.font_xs_px,
+                                    400.0,
+                                    if is_placeholder {
+                                        ctx.palette.placeholder
+                                    } else {
+                                        ctx.palette.text_secondary
+                                    },
+                                ),
+                                inner_x,
+                                py,
+                                inner_w,
+                                18.0,
+                                align,
+                            ));
+                        }
+                        if !ctx.mobile_readonly && is_editable_column_type(&col_type) {
+                            authoring_hits.push(DatabaseAuthoringHit {
+                                rect: prop_rect,
+                                kind: DatabaseAuthoringHitKind::EditCell {
+                                    row_id: row.row_id.clone(),
+                                    column_id: col_id,
+                                    col_type,
+                                },
+                                scrolls_x: true,
+                            });
+                        }
                     }
                 }
                 py += 22.0;
@@ -434,6 +676,42 @@ pub(super) fn render_kanban_view(
             cy += card_h + CARD_GAP;
         }
 
+        // Desktop "+ New record" footer button inside each Kanban lane.
+        if !ctx.mobile_readonly {
+            let add_rect = FlowRect::new(lane_x + LANE_PAD, cy, card_w, 26.0);
+            prims.push(DatabasePrim::Quad {
+                rect: add_rect,
+                fill: Some(ctx.palette.background.opacity(0.6)),
+                border: Some(ctx.palette.border),
+                radius: 5.0,
+                dashed: false,
+            });
+            prims.push(ctx.single_line_clipped(
+                "+ New record",
+                InlineStyle::new(
+                    FONT_SANS,
+                    TYPOGRAPHY.font_xs_px,
+                    500.0,
+                    ctx.palette.text_secondary,
+                ),
+                add_rect.x + 8.0,
+                add_rect.y,
+                (add_rect.w - 16.0).max(1.0),
+                26.0,
+                align,
+            ));
+            let opt_val = (bucket.key != super::group::UNGROUPS_KEY).then(|| bucket.key.clone());
+            authoring_hits.push(DatabaseAuthoringHit {
+                rect: add_rect,
+                kind: DatabaseAuthoringHitKind::KanbanAddRowInGroup {
+                    column_id: group_by.column_id.clone(),
+                    option_value: opt_val,
+                },
+                scrolls_x: true,
+            });
+            cy += 26.0 + CARD_GAP;
+        }
+
         let lane_h = (cy - top_y + LANE_PAD - CARD_GAP).max(110.0);
         if let Some(DatabasePrim::Quad { rect, .. }) = prims.get_mut(lane_start_idx) {
             rect.h = lane_h;
@@ -443,7 +721,15 @@ pub(super) fn render_kanban_view(
     }
 
     let max_scroll_x = (total_kanban_w + 2.0 * PAD_X - ctx.width).max(0.0).ceil();
-    (max_lane_h, max_scroll_x, prims, hits)
+    (
+        max_lane_h,
+        max_scroll_x,
+        prims,
+        hits,
+        authoring_hits,
+        popover_anchor,
+        active_cell_rect,
+    )
 }
 
 pub(crate) fn kanban_visible_columns<'a>(

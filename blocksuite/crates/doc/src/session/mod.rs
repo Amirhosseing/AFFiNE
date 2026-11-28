@@ -592,7 +592,7 @@ impl PageDocSession {
     /// `text_apply_delta` without calling `structural_edit`, preserving the 500 ms undo
     /// merge window and applying [`insertion_marks_at`] so typing never leaks into adjacent
     /// `"code"`, `"link"`, `"reference"`, or `"latex"` runs.
-    pub(super) fn splice_live_text(
+    pub(crate) fn splice_live_text(
         &mut self,
         target: &TypeTarget,
         utf16_start: u64,

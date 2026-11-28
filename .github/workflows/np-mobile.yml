@@ -316,47 +316,26 @@ jobs:
       - name: Build affine-ios-host staticlib and check device targets
         working-directory: packages/frontend
         env:
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_ANALYSIS_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_ASCII_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_CORE_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_EDITOR_CORE_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_ELK_LAYERED_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_LAYOUT_ELK_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_MARKUP_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_MODEL_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_RENDER_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_MERMAN_THEME_CONTRACT_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TYPST_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TYPST_EVAL_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TYPST_HTML_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TYPST_LAYOUT_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TYPST_LIBRARY_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TYPST_REALIZE_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TYPST_SVG_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TYPST_SYNTAX_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TYPST_UTILS_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_COMEMO_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_WGPU_CORE_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_WGPU_HAL_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_NAGA_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_HAYRO_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_HAYRO_INTERPRET_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_HAYRO_SYNTAX_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_HAYRO_FONT_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_HAYRO_SVG_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_RESVG_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_USVG_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_TINY_SKIA_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_COSMIC_TEXT_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_SWASH_OPT_LEVEL: '0'
-          CARGO_PROFILE_DEV_PACKAGE_SKRIFA_OPT_LEVEL: '0'
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_INCREMENTAL: '0'
         run: |
+          IOS_OPT0_PKGS=(
+            merman merman-analysis merman-ascii merman-core merman-editor-core
+            merman-elk-layered merman-layout-elk merman-markup merman-model
+            merman-render merman-theme-contract
+            typst typst-eval typst-html typst-layout typst-library
+            typst-realize typst-svg typst-syntax typst-utils comemo
+            wgpu-core wgpu-hal naga
+            hayro hayro-interpret hayro-syntax hayro-font hayro-svg
+            resvg usvg tiny-skia cosmic-text swash skrifa
+          )
+          IOS_DEV_CFG=()
+          for pkg in "${IOS_OPT0_PKGS[@]}"; do
+            IOS_DEV_CFG+=(--config "profile.dev.package.${pkg}.opt-level=0")
+          done
           cargo test --locked -p affine-ios-host --lib
-          cargo check --locked -p ui -p affine-ios-host --target aarch64-apple-ios
-          cargo build --locked -p affine-ios-host --target aarch64-apple-ios-sim
+          cargo check --locked "${IOS_DEV_CFG[@]}" -p ui -p affine-ios-host --target aarch64-apple-ios
+          cargo build --locked "${IOS_DEV_CFG[@]}" -p affine-ios-host --target aarch64-apple-ios-sim
           test -s target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a
           IOS_LIB_BYTES=$(stat -f '%z' target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a)
           echo "iOS staticlib libaffine_ios_host.a bytes: ${IOS_LIB_BYTES}"

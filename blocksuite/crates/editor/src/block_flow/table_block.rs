@@ -217,9 +217,24 @@ impl FlowPass<'_> {
             self.database_state.mobile_readonly,
             self.database_state.clock_ms,
             &offset_at,
+            &self.input.page_titles,
             self.window,
         );
         self.database_hits.insert(block_id.to_string(), output.hits);
+        self.database_authoring_hits
+            .insert(block_id.to_string(), output.authoring_hits);
+        if let Some(anchor) = output.popover_anchor {
+            self.database_popover_anchors
+                .insert(block_id.to_string(), anchor);
+        } else {
+            self.database_popover_anchors.remove(block_id);
+        }
+        if let Some(rect) = output.active_cell_rect {
+            self.database_active_cell_rects
+                .insert(block_id.to_string(), rect);
+        } else {
+            self.database_active_cell_rects.remove(block_id);
+        }
         self.database_view_tabs_max_scroll.insert(
             block_id.to_string(),
             (output.view_tabs_scroll_px, output.view_tabs_max_scroll_px),
@@ -243,6 +258,9 @@ impl FlowPass<'_> {
                 },
                 crate::database::DatabasePrim::Text { x, y, layout, clip } => {
                     Prim::Text { x, y, layout, clip }
+                }
+                crate::database::DatabasePrim::Rich { x, y, layout, clip } => {
+                    Prim::Rich { x, y, layout, clip }
                 }
                 crate::database::DatabasePrim::Icon { rect, icon, color } => {
                     Prim::Icon { rect, icon, color }

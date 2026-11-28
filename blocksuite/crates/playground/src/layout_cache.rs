@@ -193,6 +193,7 @@ impl PlaygroundView {
         }
         self.edgeless_refresh_label_editor_from_snapshot();
         self.sync_table_cell_from_snapshot();
+        self.sync_database_authoring_from_snapshot();
         self.sync_database_record_sheet_from_snapshot();
 
         let mut referenced = BTreeSet::new();

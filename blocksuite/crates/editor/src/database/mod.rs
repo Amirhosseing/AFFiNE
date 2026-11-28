@@ -2,30 +2,66 @@
 //! `BidiIsolation::LtrIsolate`, query/filter/sort/group evaluation, DST-aware
 //! calendar month layout, and Page-mode Table / Kanban / Calendar renderers.
 
+mod authoring;
+mod authoring_dispatch;
 mod calendar;
+mod calendar_edit;
+mod cell_editor;
+mod column_ops;
+mod filter_sort_bar;
 mod format;
 mod group;
+mod popover_overlay;
 mod query;
 mod render;
 mod render_calendar;
 mod render_kanban;
 mod render_table;
+mod render_types;
 
 use std::collections::{BTreeSet, HashMap};
 
 use crate::block_flow::FlowRect;
 
+pub use authoring::{
+    ActiveCellEditor, ActiveToolbarPanel, AuthoringActionResult, CalendarDragState,
+    ColumnMenuState, ColumnResizePreview, DatabaseAuthoringHit, DatabaseAuthoringHitKind,
+    DatabaseAuthoringKey, DatabaseAuthoringState, DatabasePopoverAnchor, FilterDraftState,
+    ProgressScrubPreview, commit_column_resize, handle_authoring_key,
+};
+pub use authoring_dispatch::handle_authoring_hit;
 pub use calendar::{
     CalendarDayLayout, CalendarEntry, CalendarMonthLayout, CalendarRangeSegment,
     CalendarVisibleRange, create_calendar_month_layout, days_from_civil,
     get_calendar_visible_month_range, local_day_index, weekday_from_days,
 };
+pub use calendar_edit::{
+    create_calendar_row_on_day, day_index_to_local_midnight_ms, reschedule_calendar_row_to_day,
+    resolve_calendar_date_columns,
+};
+pub use cell_editor::{
+    ParsedCellInput, initial_cell_draft, is_editable_column_type, next_editable_cell,
+    next_tag_color, normalize_url_input, parse_cell_draft, parse_date_input_ms,
+    progress_from_bar_x,
+};
+pub use column_ops::{
+    COLUMN_TYPES, TAG_COLOR_PALETTE, column_type_label, insert_column_relative,
+    make_new_column_spec,
+};
+pub use filter_sort_bar::{
+    FilterRuleItem, SortRuleItem, append_filter_rule_json, build_filter_json,
+    build_group_by_for_column, build_sort_json, default_operator_for_column_type, filter_op_label,
+    filter_op_takes_no_arg, normalize_operator_for_column_type, operators_for_column_type,
+    parse_filter_rules, parse_sort_rules, remove_filter_condition_json, remove_sort_rule_json,
+    rule_to_condition_json, toggle_sort_rule_dir_json, upsert_sort_rule_json,
+};
 pub use format::{
     BidiIsolation, column_icon_name, format_database_created_time, format_database_date,
     format_database_number, format_database_progress, isolate_bidi, isolate_ltr,
-    resolve_tag_accent, resolve_tag_color,
+    resolve_rich_text_plain, resolve_tag_accent, resolve_tag_color,
 };
 pub use group::{DatabaseGroupBucket, group_database_rows};
+pub use popover_overlay::{DatabasePopoverOverlay, layout_database_popover_overlay};
 pub use query::{eval_database_filter, sort_database_rows};
 pub use render::{DatabaseLayoutOutput, DatabasePrim, layout_database_block};
 pub use render_calendar::resolve_calendar_display_month;
@@ -115,6 +151,9 @@ pub struct DatabaseUiState {
     pub mobile_readonly_notice: bool,
     /// Group keys collapsed in Table view.
     pub collapsed_groups: BTreeSet<String>,
+    /// Transient desktop/writable authoring state (column menu, in-place cell editor, toolbar
+    /// panels, resize/reorder/calendar drag previews). Zero CRDT writeback until committed.
+    pub authoring: DatabaseAuthoringState,
 }
 
 /// Host-injected view-layer state for all `affine:database` blocks inside a [`crate::block_flow::BlockFlow`].
@@ -227,6 +266,15 @@ impl DatabaseFlowState {
             entry.collapsed_groups.insert(group_key.to_string());
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn authoring_mut(&mut self, block_id: &str) -> &mut DatabaseAuthoringState {
+        self.revision = self.revision.wrapping_add(1);
+        &mut self
+            .ui_states
+            .entry(block_id.to_string())
+            .or_default()
+            .authoring
     }
 }
 

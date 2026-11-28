@@ -1,195 +1,24 @@
 //! Shared database block header (title, view tabs, mobile read-only notice) and view dispatcher.
 
-use std::rc::Rc;
+use std::{collections::BTreeMap, rc::Rc};
 
 use blocksuite_playground_doc::read::{DatabaseData, DatabaseRow, DatabaseView, DatabaseViewMode};
-use ui::{Hsla, Window};
+use ui::Window;
 
 use crate::{
     block_flow::{
         CodeScroll, FlowRect, InlineAlign, InlineBaseline, InlineLayout, InlineStyle, layout_inline,
     },
-    theme::{FONT_SANS, IconPaint, Palette, PlaygroundTheme, TYPOGRAPHY},
+    theme::{FONT_SANS, IconPaint, PlaygroundTheme, TYPOGRAPHY},
 };
 
+pub(super) use super::render_types::DbRenderCtx;
+pub use super::render_types::{DatabaseLayoutOutput, DatabasePrim};
 use super::{
-    DatabaseHitKind, DatabaseHitTarget, DatabaseUiState, InlineAxis,
-    MOBILE_DATABASE_READONLY_NOTICE, eval_database_filter, render_calendar, render_kanban,
-    render_table, sort_database_rows,
+    DatabaseHitKind, DatabaseHitTarget, DatabasePopoverAnchor, DatabaseUiState, InlineAxis,
+    MOBILE_DATABASE_READONLY_NOTICE, eval_database_filter, filter_sort_bar, render_calendar,
+    render_kanban, render_table, sort_database_rows,
 };
-
-/// Paint primitives emitted by the database renderer and converted into `block_flow::Prim`.
-#[derive(Clone)]
-pub enum DatabasePrim {
-    Quad {
-        rect: FlowRect,
-        fill: Option<Hsla>,
-        border: Option<Hsla>,
-        radius: f32,
-        dashed: bool,
-    },
-    Text {
-        x: f32,
-        y: f32,
-        layout: Rc<InlineLayout>,
-        clip: Option<FlowRect>,
-    },
-    Icon {
-        rect: FlowRect,
-        icon: IconPaint,
-        color: Hsla,
-    },
-    Chevron {
-        rect: FlowRect,
-        collapsed: bool,
-        color: Hsla,
-    },
-}
-
-/// Complete laid-out database block ready to wrap in `BlockBody`.
-pub struct DatabaseLayoutOutput {
-    pub height: f32,
-    pub plain: String,
-    pub prims: Vec<DatabasePrim>,
-    pub code_scroll: Option<CodeScroll>,
-    pub hits: Vec<DatabaseHitTarget>,
-    pub view_tabs_scroll_px: i32,
-    pub view_tabs_max_scroll_px: i32,
-}
-
-/// Shared rendering context passed into Table / Kanban / Calendar view painters.
-pub(super) struct DbRenderCtx<'a> {
-    pub data: &'a DatabaseData,
-    pub view: &'a DatabaseView,
-    pub rows: &'a [DatabaseRow],
-    pub ui_state: &'a DatabaseUiState,
-    pub theme: PlaygroundTheme,
-    pub palette: Palette,
-    pub direction: ui::Direction,
-    pub form_factor: crate::block_flow::FormFactor,
-    pub width: f32,
-    pub mobile_readonly: bool,
-    pub now_ms: i64,
-    pub offset_at_ms: &'a dyn Fn(i64) -> i32,
-    pub window: &'a Window,
-}
-
-impl DbRenderCtx<'_> {
-    pub(super) fn inline(
-        &self,
-        text: &str,
-        style: InlineStyle,
-        max_width: f32,
-        line_height: f32,
-        align: InlineAlign,
-    ) -> Rc<InlineLayout> {
-        Rc::new(layout_inline(
-            text,
-            &style,
-            max_width.max(1.0),
-            line_height,
-            InlineBaseline::Of(&style),
-            align,
-            self.window,
-        ))
-    }
-
-    /// Truncate `text` to fit within `max_width`, appending `…` (trimming trailing whitespace
-    /// before `…`) while preserving any outer `\u{2066}...\u{2069}` `BidiIsolation::LtrIsolate`
-    /// wrapper.
-    pub(super) fn truncate_text(
-        &self,
-        text: &str,
-        style: InlineStyle,
-        max_width: f32,
-        line_height: f32,
-    ) -> (String, Rc<InlineLayout>) {
-        let max_width = max_width.max(1.0);
-        let full = self.inline(
-            text,
-            style.clone(),
-            f32::MAX,
-            line_height,
-            InlineAlign::Left,
-        );
-        if full.content_width() <= max_width + 0.25 {
-            return (text.to_string(), full);
-        }
-        let (is_isolated, inner) = match text
-            .strip_prefix('\u{2066}')
-            .and_then(|s| s.strip_suffix('\u{2069}'))
-        {
-            Some(stripped) => (true, stripped),
-            None => (false, text),
-        };
-        let wrap = |candidate: &str| {
-            if is_isolated {
-                format!("\u{2066}{candidate}\u{2069}")
-            } else {
-                candidate.to_string()
-            }
-        };
-        let boundaries: Vec<usize> = inner.char_indices().map(|(i, _)| i).collect();
-        let (mut lo, mut hi) = (0usize, boundaries.len());
-        let mut best_text = wrap("\u{2026}");
-        let mut best_layout = self.inline(
-            &best_text,
-            style.clone(),
-            f32::MAX,
-            line_height,
-            InlineAlign::Left,
-        );
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            let cut = if mid == boundaries.len() {
-                inner.len()
-            } else {
-                boundaries[mid]
-            };
-            let prefix = inner[..cut].trim_end();
-            let candidate = wrap(&format!("{prefix}\u{2026}"));
-            let layout = self.inline(
-                &candidate,
-                style.clone(),
-                f32::MAX,
-                line_height,
-                InlineAlign::Left,
-            );
-            if layout.content_width() <= max_width + 0.25 {
-                best_text = candidate;
-                best_layout = layout;
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        (best_text, best_layout)
-    }
-
-    pub(super) fn single_line_clipped(
-        &self,
-        text: &str,
-        style: InlineStyle,
-        x: f32,
-        y: f32,
-        max_width: f32,
-        line_height: f32,
-        align: InlineAlign,
-    ) -> DatabasePrim {
-        let (_, layout) = self.truncate_text(text, style, max_width, line_height);
-        let draw_x = match align {
-            InlineAlign::Left => x,
-            InlineAlign::Center => x + ((max_width - layout.content_width()).max(0.0) * 0.5),
-            InlineAlign::Right => x + (max_width - layout.content_width()).max(0.0),
-        };
-        DatabasePrim::Text {
-            x: draw_x,
-            y,
-            layout,
-            clip: Some(FlowRect::new(x, y, max_width.max(1.0), line_height)),
-        }
-    }
-}
 
 /// Lay out an `affine:database` block with its header, view-switcher tabs, optional mobile
 /// read-only banner, and active view (`Table`, `Kanban`, or `Calendar`).
@@ -204,6 +33,7 @@ pub fn layout_database_block(
     mobile_readonly: bool,
     now_ms: i64,
     offset_at_ms: &dyn Fn(i64) -> i32,
+    page_titles: &BTreeMap<String, String>,
     window: &Window,
 ) -> DatabaseLayoutOutput {
     let palette = theme.palette();
@@ -353,6 +183,7 @@ pub fn layout_database_block(
                 mobile_readonly,
                 now_ms,
                 offset_at_ms,
+                page_titles,
                 window,
             };
             dummy_ctx.truncate_text(label, tab_style, text_w, tab_h).1
@@ -691,16 +522,67 @@ pub fn layout_database_block(
         mobile_readonly,
         now_ms,
         offset_at_ms,
+        page_titles,
         window,
     };
 
+    // 4b. Desktop/writable view control bar (Filter / Sort / Group by + active chips).
+    // Open dropdown panels render in screen-space `Overlays` so opening a panel never changes
+    // the `affine:database` block height.
+    let mut authoring_hits = Vec::new();
+    let (y, toolbar_anchor) =
+        filter_sort_bar::render_view_toolbar(&ctx, active_view, y, &mut prims, &mut authoring_hits);
+
     // 5. Render active view content starting at `y`.
     let content_top = y;
-    let (content_h, content_max_x, view_prims, view_hits) = match active_view.mode {
+    let (
+        content_h,
+        content_max_x,
+        view_prims,
+        view_hits,
+        view_auth_hits,
+        view_popover_anchor,
+        active_cell_rect,
+    ) = match active_view.mode {
         DatabaseViewMode::Table => render_table::render_table_view(&ctx, content_top),
         DatabaseViewMode::Kanban => render_kanban::render_kanban_view(&ctx, content_top),
-        DatabaseViewMode::Calendar => render_calendar::render_calendar_view(&ctx, content_top),
+        DatabaseViewMode::Calendar => {
+            let (h, mx, vp, vh, vah, pa) = render_calendar::render_calendar_view(&ctx, content_top);
+            (
+                h,
+                mx,
+                vp,
+                vh,
+                vah,
+                pa.map(|(x, y)| DatabasePopoverAnchor {
+                    rect: FlowRect::new(x, y, 120.0, 28.0),
+                    scrolls_x: false,
+                }),
+                None,
+            )
+        }
         DatabaseViewMode::Unknown(_) => render_table::render_table_view(&ctx, content_top),
+    };
+
+    prims.extend(view_prims);
+    hits.extend(view_hits);
+    authoring_hits.extend(view_auth_hits);
+
+    let popover_anchor = if ui_state.authoring.column_menu.is_some()
+        || ui_state
+            .authoring
+            .active_cell
+            .as_ref()
+            .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select"))
+    {
+        view_popover_anchor
+    } else if ui_state.authoring.toolbar_panel.is_some() {
+        toolbar_anchor.map(|rect| DatabasePopoverAnchor {
+            rect,
+            scrolls_x: false,
+        })
+    } else {
+        None
     };
 
     let total_height = (content_top + content_h + 10.0).ceil();
@@ -715,8 +597,6 @@ pub fn layout_database_block(
             dashed: false,
         },
     );
-    prims.extend(view_prims);
-    hits.extend(view_hits);
 
     let initial_x = if direction.is_rtl() && active_view.mode != DatabaseViewMode::Calendar {
         content_max_x
@@ -750,8 +630,9 @@ pub fn layout_database_block(
         plain_parts.push(MOBILE_DATABASE_READONLY_NOTICE.to_string());
     }
     for row in &ordered_rows {
-        if !row.title.plain.is_empty() {
-            plain_parts.push(row.title.plain.clone());
+        let resolved_title = super::resolve_rich_text_plain(&row.title, page_titles);
+        if !resolved_title.trim().is_empty() {
+            plain_parts.push(resolved_title);
         }
     }
 
@@ -761,6 +642,9 @@ pub fn layout_database_block(
         prims,
         code_scroll,
         hits,
+        authoring_hits,
+        popover_anchor,
+        active_cell_rect,
         view_tabs_scroll_px,
         view_tabs_max_scroll_px,
     }

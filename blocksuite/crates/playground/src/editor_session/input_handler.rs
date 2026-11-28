@@ -29,6 +29,12 @@ impl EntityInputHandler for PlaygroundView {
             }
             return;
         }
+        if self.database_input.is_some() {
+            if let Some(text) = item.text() {
+                let _ = self.database_authoring_input_edit(w, cx, |a| a.input.replace(None, &text));
+            }
+            return;
+        }
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
             return;
         }
@@ -68,6 +74,11 @@ impl EntityInputHandler for PlaygroundView {
             *adjusted = Some(covered);
             return Some(text);
         }
+        if let Some(db_in) = self.database_input.as_ref() {
+            let (text, covered) = db_in.anchored.input.text_for_range(range);
+            *adjusted = Some(covered);
+            return Some(text);
+        }
         if self.mode == crate::PlaygroundMode::Edgeless
             && self.edgeless.authoring.editing_spatial_block().is_none()
         {
@@ -96,6 +107,10 @@ impl EntityInputHandler for PlaygroundView {
         }
         if let Some(ed) = self.edgeless.authoring.label_editor() {
             let (range, reversed) = ed.shown_selection();
+            return Some(UTF16Selection { range, reversed });
+        }
+        if let Some(db_in) = self.database_input.as_ref() {
+            let (range, reversed) = db_in.anchored.input.shown_selection();
             return Some(UTF16Selection { range, reversed });
         }
         if self.mode == crate::PlaygroundMode::Edgeless
@@ -133,6 +148,9 @@ impl EntityInputHandler for PlaygroundView {
         if let Some(ed) = self.edgeless.authoring.label_editor() {
             return Some(ed.display_text().encode_utf16().count());
         }
+        if let Some(db_in) = self.database_input.as_ref() {
+            return Some(db_in.anchored.input.display_text().encode_utf16().count());
+        }
         if self.mode == crate::PlaygroundMode::Edgeless
             && self.edgeless.authoring.editing_spatial_block().is_none()
         {
@@ -157,6 +175,12 @@ impl EntityInputHandler for PlaygroundView {
             .edgeless_label_input(w, cx, |ed| ed.select(r.clone()))
             .is_some()
         {
+            return;
+        }
+        if self.database_authoring_input_edit(w, cx, |a| {
+            a.input.select(r.clone());
+            None
+        }) {
             return;
         }
         if self.mode == crate::PlaygroundMode::Edgeless
@@ -185,6 +209,9 @@ impl EntityInputHandler for PlaygroundView {
         if let Some(ed) = self.edgeless.authoring.label_editor() {
             return ed.marked_range();
         }
+        if let Some(db_in) = self.database_input.as_ref() {
+            return db_in.anchored.input.marked_range();
+        }
         if self.mode == crate::PlaygroundMode::Edgeless
             && self.edgeless.authoring.editing_spatial_block().is_none()
         {
@@ -209,6 +236,9 @@ impl EntityInputHandler for PlaygroundView {
             .edgeless_label_edit(w, cx, crate::edgeless::EdgelessLabelEditor::unmark)
             .is_some()
         {
+            return;
+        }
+        if self.database_authoring_input_edit(w, cx, |a| a.input.unmark()) {
             return;
         }
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
@@ -248,6 +278,9 @@ impl EntityInputHandler for PlaygroundView {
             .edgeless_label_edit(w, cx, |ed| ed.replace(r.clone(), text))
             .is_some()
         {
+            return;
+        }
+        if self.database_authoring_input_edit(w, cx, |a| a.input.replace(r.clone(), text)) {
             return;
         }
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
@@ -306,6 +339,12 @@ impl EntityInputHandler for PlaygroundView {
             .edgeless_label_input(w, cx, |ed| ed.mark(r.clone(), text, selected.clone()))
             .is_some()
         {
+            return;
+        }
+        if self.database_authoring_input_edit(w, cx, |a| {
+            a.input.mark(r.clone(), text, selected.clone());
+            None
+        }) {
             return;
         }
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
@@ -399,6 +438,9 @@ impl EntityInputHandler for PlaygroundView {
             }
             return vec![];
         }
+        if let Some(bounds) = self.database_authoring_input_bounds(r.clone(), w) {
+            return vec![bounds];
+        }
         if self.mode == crate::PlaygroundMode::Edgeless {
             if let Some(bounds) = self.edgeless_label_screen_bounds(w) {
                 return vec![bounds];
@@ -483,6 +525,9 @@ impl EntityInputHandler for PlaygroundView {
         }
         if self.table_cell.is_some() {
             return self.table_cell_character_index_for_point(p, w);
+        }
+        if self.database_input.is_some() {
+            return self.database_inline_character_index_for_point(p, w);
         }
         let p = self.input_point(p, w)?;
         (self.editor.selection.as_ref()?.focus.block_id == p.block_id)

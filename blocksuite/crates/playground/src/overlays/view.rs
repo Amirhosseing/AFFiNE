@@ -1,10 +1,7 @@
 use std::{ops::Range, time::Duration};
 
 use blocksuite_playground_doc::read::{PageSnapshot, TextAlign as BlockAlign};
-use ui::{
-    AnyElement, ClipboardItem, Context, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Window,
-};
+use ui::{AnyElement, ClipboardItem, Context, KeyDownEvent, MouseDownEvent, Window};
 
 use crate::{
     PlaygroundMode, PlaygroundView,
@@ -343,6 +340,38 @@ impl PlaygroundView {
         if self.overlays.equation_editor().is_some() {
             self.dispatch_overlay_event(OverlayEvent::EquationApply, window, cx);
         }
+        if self.try_click_database_popover(
+            f32::from(event.position.x),
+            f32::from(event.position.y),
+            window,
+            cx,
+        ) {
+            return;
+        }
+        if self
+            .database_input
+            .as_ref()
+            .is_some_and(|s| !s.target.is_popover_field())
+            && let Some(off) =
+                self.database_inline_character_index_for_point(event.position, window)
+        {
+            if self
+                .database_input
+                .as_ref()
+                .is_some_and(|s| s.anchored.input.composing())
+            {
+                let _ = self.database_authoring_input_edit(window, cx, |a| a.input.unmark());
+            }
+            if let Ok(page) = self.page_mut() {
+                let _ = page.stop_capturing();
+            }
+            let _ = self.database_authoring_input_edit(window, cx, |a| {
+                a.input.select(off..off);
+                None
+            });
+            self.editor_focus.focus(window, cx);
+            return;
+        }
         self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
         self.overlays.pointer_pressed(now_ms);
         if self.overlays.equation_editor().is_none() {
@@ -374,25 +403,24 @@ impl PlaygroundView {
                         (block.block_id.clone(), world_x - r.x, world_y - r.y)
                     })
             }) {
-                let prev_sel = self.editor.selection.clone();
+                self.dismiss_all_database_authoring(Some(&block_id), cx);
                 let consumed =
                     self.click_database_point(&block_id, local_x, local_y, Some(window), cx);
                 self.show_database_readonly_toast_once(cx);
-                let focused_new_row = consumed
-                    && self.editor.selection != prev_sel
-                    && self.editor.selection.is_some();
-                if !focused_new_row {
+                if self.database_input.is_none() {
                     self.clear_body_selection(window, cx);
+                    self.editor_focus.focus(window, cx);
                     if !consumed && self.database_readonly {
                         self.set_block_selection(vec![block_id], false, window, cx);
-                    } else if !consumed {
-                        self.editor_focus.focus(window, cx);
                     }
+                } else {
+                    self.editor_focus.focus(window, cx);
                 }
                 self.editor.dragging = false;
                 cx.notify();
                 return;
             }
+            self.dismiss_all_database_authoring(None, cx);
             // Clicking a non-editable block (Bookmark, Image, Divider, Database body, Table frame)
             // or its horizontal row band selects that whole block into `block_selection` instead
             // of snapping the caret to a distant editable block.
@@ -463,77 +491,6 @@ impl PlaygroundView {
                 .map(|s| (s.focus.clone(), rev));
         }
         cx.notify();
-    }
-
-    pub(crate) fn root_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.mode == PlaygroundMode::Page {
-            if event.pressed_button != Some(MouseButton::Left) {
-                if self.scrollbar_drag.take().is_some() {
-                    cx.notify();
-                }
-            } else if self.update_scrollbar_drag(f32::from(event.position.y), window, cx) {
-                return;
-            }
-        }
-        let (mx, my, pressed) = (
-            f32::from(event.position.x),
-            f32::from(event.position.y),
-            event.pressed_button == Some(MouseButton::Left),
-        );
-        self.dispatch_overlay(
-            OverlayEvent::PointerMoved {
-                x: mx,
-                y: my,
-                pressed,
-            },
-            window,
-            cx,
-        );
-        self.sync_link_popup_for_hover(mx, my, pressed, window, cx);
-        if self.mode == PlaygroundMode::Edgeless {
-            self.on_edgeless_pointer_move(event, window, cx);
-            return;
-        }
-        if self.mode == PlaygroundMode::Page && self.overlays.dragged_block().is_none() {
-            if self.table_cell.as_ref().is_some_and(|c| c.dragging) {
-                self.table_cell_mouse_move(event, window, cx);
-                return;
-            }
-            let selecting = self.editor.dragging;
-            self.editor_mouse_move(event, window, cx);
-            if selecting && !self.editor.dragging {
-                cx.notify();
-            }
-        }
-    }
-
-    pub(crate) fn root_mouse_up(
-        &mut self,
-        event: &MouseUpEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.scrollbar_drag.take().is_some() {
-            cx.notify();
-        }
-        if let Some(cell) = self.table_cell.as_mut() {
-            cell.dragging = false;
-        }
-        if self.mode == PlaygroundMode::Edgeless {
-            self.on_edgeless_left_up(event, window, cx);
-        }
-        self.editor.drag_moved = false;
-        self.editor.drag_mode = crate::editor_session::DragSelectionMode::Character;
-        // The selection is finished: the formatting toolbar may open over it.
-        if std::mem::take(&mut self.editor.dragging) {
-            cx.notify();
-        }
-        self.dispatch_overlay(OverlayEvent::PointerUp, window, cx);
     }
 
     /// Offer a key to the open record sheet, link field, linked-doc menu, or slash menu before the document gets it.

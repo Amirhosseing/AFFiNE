@@ -1,12 +1,87 @@
-//! PlaygroundView glue for desktop Page-mode thin scrollbar thumb dragging and track clicks.
+//! PlaygroundView glue for desktop Page-mode thin scrollbar thumb dragging, track clicks,
+//! and window-root pointer move/up dispatch.
 
-use ui::{Context, MouseDownEvent, Window};
+use ui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window};
 
-use crate::{PlaygroundView, TOPBAR_HEIGHT};
+use crate::{PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT};
 
-use super::{ScrollbarDrag, ScrollbarMetrics};
+use super::{OverlayEvent, ScrollbarDrag, ScrollbarMetrics};
 
 impl PlaygroundView {
+    pub(crate) fn root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode == PlaygroundMode::Page {
+            if self.database_authoring_mouse_move(event, window, cx) {
+                return;
+            }
+            if event.pressed_button != Some(MouseButton::Left) {
+                if self.scrollbar_drag.take().is_some() {
+                    cx.notify();
+                }
+            } else if self.update_scrollbar_drag(f32::from(event.position.y), window, cx) {
+                return;
+            }
+        }
+        let (mx, my, pressed) = (
+            f32::from(event.position.x),
+            f32::from(event.position.y),
+            event.pressed_button == Some(MouseButton::Left),
+        );
+        self.dispatch_overlay(
+            OverlayEvent::PointerMoved {
+                x: mx,
+                y: my,
+                pressed,
+            },
+            window,
+            cx,
+        );
+        self.sync_link_popup_for_hover(mx, my, pressed, window, cx);
+        if self.mode == PlaygroundMode::Edgeless {
+            self.on_edgeless_pointer_move(event, window, cx);
+            return;
+        }
+        if self.mode == PlaygroundMode::Page && self.overlays.dragged_block().is_none() {
+            if self.table_cell.as_ref().is_some_and(|c| c.dragging) {
+                self.table_cell_mouse_move(event, window, cx);
+                return;
+            }
+            let selecting = self.editor.dragging;
+            self.editor_mouse_move(event, window, cx);
+            if selecting && !self.editor.dragging {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn root_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+        }
+        let _ = self.database_authoring_mouse_up(window, cx);
+        if let Some(cell) = self.table_cell.as_mut() {
+            cell.dragging = false;
+        }
+        if self.mode == PlaygroundMode::Edgeless {
+            self.on_edgeless_left_up(event, window, cx);
+        }
+        self.editor.drag_moved = false;
+        self.editor.drag_mode = crate::editor_session::DragSelectionMode::Character;
+        // The selection is finished: the formatting toolbar may open over it.
+        if std::mem::take(&mut self.editor.dragging) {
+            cx.notify();
+        }
+        self.dispatch_overlay(OverlayEvent::PointerUp, window, cx);
+    }
     /// Handle left mouse-down on the desktop Page scrollbar (thumb drag or track page-jump).
     pub(crate) fn on_scrollbar_mouse_down(
         &mut self,

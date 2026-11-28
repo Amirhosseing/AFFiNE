@@ -68,6 +68,10 @@ impl PlaygroundView {
             closed = true;
         }
 
+        if self.finish_database_inline_session(end, cx.as_deref_mut()) {
+            closed = true;
+        }
+
         if matches!(
             self.edgeless.authoring.inline_edit,
             Some(EdgelessInlineEdit::Label(_))
