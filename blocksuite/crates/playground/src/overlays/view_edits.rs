@@ -84,14 +84,7 @@ impl PlaygroundView {
         let Some(note_id) = note_id else {
             return;
         };
-        let before = self.selection_snapshot().or_else(|| {
-            let page = self.page()?;
-            let (bid, off) = self.flow_layout()?.blocks.iter().rev().find_map(|b| {
-                b.editable()
-                    .then(|| (b.block_id.clone(), b.body.plain.encode_utf16().count() as u64))
-            })?;
-            page.capture_selection_snapshot(&bid, off, &bid, off).ok()
-        });
+        let before = self.selection_snapshot();
         let new_id = self.fresh_block_id();
         let now_ms = self.now_ms(cx) as u64;
         let commit = self.page_mut().ok().and_then(|page| {
@@ -141,6 +134,18 @@ impl PlaygroundView {
         let now = self.now_ms(cx) as u64;
         match edit {
             DocEdit::Mark(key) => self.format_mark(key, window, cx),
+            DocEdit::TurnInto(command) => {
+                let Some(block_id) = self
+                    .editor
+                    .selection
+                    .as_ref()
+                    .map(|sel| sel.focus.block_id.clone())
+                else {
+                    return Ok(());
+                };
+                self.run_slash_command(&block_id, command, false, window, cx)
+            }
+            DocEdit::ColorMark { key, value } => self.format_color_mark(key, value, window, cx),
             DocEdit::Align(align) => self.format_selection(Some(align), None, window, cx),
             DocEdit::Link(url) => self.format_selection(None, Some(url), window, cx),
             DocEdit::Equation { target, latex } => {

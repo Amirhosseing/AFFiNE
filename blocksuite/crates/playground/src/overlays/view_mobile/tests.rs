@@ -683,11 +683,18 @@ fn keyboard_toolbar_0275_local_dates_image_picker_bookmark_prompt_and_table_gate
         session.view(|v| v.overlays().keyboard_toolbar_active_panel()),
         None
     );
+    // Single exclusive mobile bottom context slot: table 4-key bar + [More ⋯] takes the
+    // 52pt bottom slot and suppresses KeyboardToolbar so the two never stack.
+    assert!(
+        !gated.elements.contains_key("overlay.keyboard_toolbar"),
+        "focused table cell must suppress KeyboardToolbar in the single bottom slot"
+    );
     assert_eq!(
         gated
             .elements
-            .get("overlay.keyboard_toolbar")
+            .get("overlay.table_toolbar")
             .map(|e| e.bounds.height),
         Some(KEYBOARD_TOOLBAR_HEIGHT)
     );
+    assert!(gated.elements.contains_key("overlay.table_toolbar.more"));
 }

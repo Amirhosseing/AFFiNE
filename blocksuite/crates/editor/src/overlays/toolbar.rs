@@ -10,11 +10,13 @@ use super::*;
 /// An action of the formatting toolbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FormatAction {
+    TurnInto,
     Bold,
     Italic,
     Underline,
     Strike,
     Code,
+    Highlight,
     Link,
     AlignLeft,
     AlignCenter,
@@ -22,13 +24,15 @@ pub enum FormatAction {
 }
 
 impl FormatAction {
-    /// Toolbar buttons in order; a separator sits before the alignment group.
-    pub const ALL: [Self; 9] = [
+    /// Toolbar buttons in order; separators sit after `TurnInto` and before the alignment group.
+    pub const ALL: [Self; 11] = [
+        Self::TurnInto,
         Self::Bold,
         Self::Italic,
         Self::Underline,
         Self::Strike,
         Self::Code,
+        Self::Highlight,
         Self::Link,
         Self::AlignLeft,
         Self::AlignCenter,
@@ -38,11 +42,13 @@ impl FormatAction {
     /// Last segment of the button's snapshot id.
     pub fn id(self) -> &'static str {
         match self {
+            Self::TurnInto => "turn_into",
             Self::Bold => "bold",
             Self::Italic => "italic",
             Self::Underline => "underline",
             Self::Strike => "strike",
             Self::Code => "code",
+            Self::Highlight => "highlight",
             Self::Link => "link",
             Self::AlignLeft => "align_left",
             Self::AlignCenter => "align_center",
@@ -52,11 +58,13 @@ impl FormatAction {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::TurnInto => "Turn into",
             Self::Bold => "Bold",
             Self::Italic => "Italic",
             Self::Underline => "Underline",
             Self::Strike => "Strikethrough",
             Self::Code => "Inline Code",
+            Self::Highlight => "Highlight",
             Self::Link => "Link",
             Self::AlignLeft => "Align Left",
             Self::AlignCenter => "Align Center",
@@ -66,11 +74,13 @@ impl FormatAction {
 
     pub(super) fn icon(self) -> Option<&'static str> {
         match self {
+            Self::TurnInto => Some("TextIcon"),
             Self::Bold => Some("BoldIcon"),
             Self::Italic => Some("ItalicIcon"),
             Self::Underline => Some("UnderLineIcon"),
             Self::Strike => Some("StrikeThroughIcon"),
             Self::Code => Some("CodeIcon"),
+            Self::Highlight => None,
             Self::Link => Some("LinkIcon"),
             Self::AlignLeft | Self::AlignCenter | Self::AlignRight => None,
         }
@@ -98,6 +108,13 @@ impl FormatAction {
     }
 }
 
+/// Active dropdown submenu attached to the desktop formatting toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarSubmenu {
+    TurnInto,
+    Highlight,
+}
+
 /// Marks carried by every unit of a text range.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MarkState {
@@ -108,6 +125,10 @@ pub struct MarkState {
     pub code: bool,
     /// The link shared by the whole range.
     pub link: Option<String>,
+    /// Foreground text highlight CSS variable shared by the whole range.
+    pub color: Option<String>,
+    /// Background highlight CSS variable shared by the whole range.
+    pub background: Option<String>,
 }
 
 impl MarkState {
@@ -129,9 +150,16 @@ pub fn marks_in_range(text: &RichText, start: usize, end: usize) -> MarkState {
     let mut state = MarkState::default();
     let mut covered = false;
     let mut link: Option<Option<String>> = None;
+    let mut color: Option<Option<String>> = None;
+    let mut background: Option<Option<String>> = None;
     let mut offset = 0_usize;
     let mut all = [true; 5];
     const KEYS: [&str; 5] = ["bold", "italic", "underline", "strike", "code"];
+    let merge_opt = |acc: Option<Option<String>>, cur: Option<String>| match acc {
+        None => Some(cur),
+        Some(shared) if shared == cur => Some(shared),
+        Some(_) => Some(None),
+    };
     for op in &text.delta {
         let TextDeltaOp::Insert { insert, format } = op else {
             continue;
@@ -152,15 +180,15 @@ pub fn marks_in_range(text: &RichText, start: usize, end: usize) -> MarkState {
                 .is_some_and(|attrs| attrs.get(*key) == Some(&Any::True));
             all[index] &= on;
         }
-        let op_link = format.as_ref().and_then(|attrs| match attrs.get("link") {
-            Some(Any::String(url)) => Some(url.clone()),
-            _ => None,
-        });
-        link = match link {
-            None => Some(op_link),
-            Some(shared) if shared == op_link => Some(shared),
-            Some(_) => Some(None),
+        let str_attr = |key: &str| {
+            format.as_ref().and_then(|attrs| match attrs.get(key) {
+                Some(Any::String(v)) if !v.is_empty() => Some(v.clone()),
+                _ => None,
+            })
         };
+        link = merge_opt(link, str_attr("link"));
+        color = merge_opt(color, str_attr("color"));
+        background = merge_opt(background, str_attr("background"));
     }
     if covered {
         state.bold = all[0];
@@ -169,6 +197,8 @@ pub fn marks_in_range(text: &RichText, start: usize, end: usize) -> MarkState {
         state.strike = all[3];
         state.code = all[4];
         state.link = link.flatten();
+        state.color = color.flatten();
+        state.background = background.flatten();
     }
     state
 }
@@ -322,9 +352,12 @@ pub(super) struct FormatToolbar {
     /// What the selection last reported; kept while the toolbar fades out.
     pub(super) selection: SelectionFormat,
     pub(super) link: Option<LinkBar>,
+    pub(super) submenu: Option<ToolbarSubmenu>,
     pub(super) presence: Presence,
     /// Screen-space box of the toolbar as last laid out.
     pub(super) rect: Option<FlowRect>,
+    /// Screen-space box of the active dropdown submenu as last laid out.
+    pub(super) submenu_rect: Option<FlowRect>,
 }
 
 /// Normalize a typed URL (prepending `https://` when it names no scheme) and
@@ -375,10 +408,28 @@ impl Overlays {
             .filter(|toolbar| !toolbar.presence.closing)
     }
 
+    /// Close any open toolbar dropdown submenu (`Turn into` or `Highlight`).
+    pub fn close_toolbar_submenu(&mut self) -> bool {
+        if let Some(toolbar) = self.toolbar.as_mut()
+            && toolbar.submenu.take().is_some()
+        {
+            toolbar.submenu_rect = None;
+            return true;
+        }
+        false
+    }
+
+    /// Active dropdown submenu of the formatting toolbar, if any.
+    pub fn toolbar_submenu(&self) -> Option<ToolbarSubmenu> {
+        self.open_toolbar()?.submenu
+    }
+
     /// Close the toolbar's link field without applying it.
     pub fn close_link_field(&mut self) {
         if let Some(toolbar) = self.toolbar.as_mut() {
             toolbar.link = None;
+            toolbar.submenu = None;
+            toolbar.submenu_rect = None;
         }
     }
 
@@ -389,6 +440,8 @@ impl Overlays {
             Some(toolbar) => {
                 toolbar.selection = selection.clone();
                 toolbar.presence = toolbar.presence.reopened(now_ms);
+                toolbar.submenu = None;
+                toolbar.submenu_rect = None;
                 if toolbar.link.is_none() {
                     toolbar.link = Some(LinkBar::new(
                         toolbar.selection.marks.link.clone().unwrap_or_default(),
@@ -401,8 +454,10 @@ impl Overlays {
                     link: Some(LinkBar::new(
                         selection.marks.link.clone().unwrap_or_default(),
                     )),
+                    submenu: None,
                     presence: Presence::opening(now_ms),
                     rect: None,
+                    submenu_rect: None,
                 });
             }
         }
@@ -435,12 +490,16 @@ impl Overlays {
                 self.toolbar = Some(FormatToolbar {
                     selection: selection.clone(),
                     link: None,
+                    submenu: None,
                     presence: Presence::opening(now_ms),
                     rect: None,
+                    submenu_rect: None,
                 });
             }
             (None, Some(toolbar)) => {
                 toolbar.link = None;
+                toolbar.submenu = None;
+                toolbar.submenu_rect = None;
                 toolbar.presence.close(now_ms);
             }
             (None, None) => {}
@@ -452,17 +511,42 @@ impl Overlays {
             return;
         };
         effects.redraw = true;
-        if action == FormatAction::Link {
-            toolbar.link = match toolbar.link {
-                Some(_) => None,
-                None => Some(LinkBar::new(
-                    toolbar.selection.marks.link.clone().unwrap_or_default(),
-                )),
-            };
-        } else if let Some(align) = action.align() {
-            effects.edits.push(DocEdit::Align(align));
-        } else if let Some(key) = action.mark_key() {
-            effects.edits.push(DocEdit::Mark(key));
+        match action {
+            FormatAction::TurnInto => {
+                toolbar.link = None;
+                toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::TurnInto) {
+                    None
+                } else {
+                    Some(ToolbarSubmenu::TurnInto)
+                };
+            }
+            FormatAction::Highlight => {
+                toolbar.link = None;
+                toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::Highlight) {
+                    None
+                } else {
+                    Some(ToolbarSubmenu::Highlight)
+                };
+            }
+            FormatAction::Link => {
+                toolbar.submenu = None;
+                toolbar.submenu_rect = None;
+                toolbar.link = match toolbar.link {
+                    Some(_) => None,
+                    None => Some(LinkBar::new(
+                        toolbar.selection.marks.link.clone().unwrap_or_default(),
+                    )),
+                };
+            }
+            _ => {
+                toolbar.submenu = None;
+                toolbar.submenu_rect = None;
+                if let Some(align) = action.align() {
+                    effects.edits.push(DocEdit::Align(align));
+                } else if let Some(key) = action.mark_key() {
+                    effects.edits.push(DocEdit::Mark(key));
+                }
+            }
         }
     }
 

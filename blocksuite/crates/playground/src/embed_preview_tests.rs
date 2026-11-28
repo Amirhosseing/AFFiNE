@@ -2247,7 +2247,9 @@ mod cases {
                 .unwrap()
         });
 
-        // 2. Focusing row-0 expands focused bottom slot by +52px AND docks toolbar without overlapping p-above.
+        // 2. Focusing row-0 on Phone keeps 0pt table layout height jump and docks the 4-key
+        //    bar + [More ⋯] into the single exclusive viewport bottom context slot without
+        //    overlapping p-above or stacking with KeyboardToolbar.
         s.overlay(OverlayEvent::FocusTableCell {
             block_id: "tbl-tall".into(),
             row_id: "row-0".into(),
@@ -2268,14 +2270,26 @@ mod cases {
                 .unwrap()
         });
         assert!(
-            (focused_h - unfocused_h - 52.0).abs() < 0.5,
-            "only focused wide table should reserve 52px slot (unfocused={unfocused_h}, focused={focused_h})"
+            (focused_h - unfocused_h).abs() < 0.5,
+            "focusing a table cell on Phone must not jump table layout height by 52pt (unfocused={unfocused_h}, focused={focused_h})"
         );
         let above = focused_snap.elements.get("page.block.p-above").unwrap();
         let bar = focused_snap
             .elements
             .get("overlay.table_toolbar")
             .expect("focused tall table must show toolbar");
+        assert!(
+            focused_snap
+                .elements
+                .contains_key("overlay.table_toolbar.more"),
+            "mobile table bar must expose [More ⋯] button"
+        );
+        assert!(
+            !focused_snap
+                .elements
+                .contains_key("overlay.keyboard_toolbar"),
+            "mobile table bar must be mutually exclusive with KeyboardToolbar"
+        );
         assert!(
             bar.bounds.y >= above.bounds.y + above.bounds.height,
             "tall table toolbar top ({}) must never overlap preceding paragraph bottom ({})",

@@ -52,8 +52,10 @@ use blocksuite_playground_doc::{
 };
 use ui::{Motion, ScrollEvent, Task, Window, point, prelude::*, px, size};
 
+#[cfg(test)]
+pub(crate) use crate::block_flow::page_geometry;
 use crate::{
-    block_flow::{BlockFlow, FlowLayout, ImageSlot, page_geometry},
+    block_flow::{BlockFlow, FlowLayout, ImageSlot},
     overlays::Overlays,
     room_client::{DocState, RoomConfig, RoomProtocol},
 };
@@ -274,6 +276,7 @@ pub struct PlaygroundView {
     pub(crate) context_paste_task: Option<Task<()>>,
     pub(crate) context_menu_target: Option<overlays::ContextTargetSnapshot>,
     pub(crate) last_opened_link_url: Option<String>,
+    pub(crate) last_link_popup_caret: Option<editor_session::DocPoint>,
     pub(crate) overlays: Overlays,
     pub(crate) equation_snapshot: Option<blocksuite_playground_doc::session::SelectionSnapshot>,
     pub(crate) calendar_clock: Option<CalendarClockFn>,
@@ -434,6 +437,7 @@ impl PlaygroundView {
             context_paste_task: None,
             context_menu_target: None,
             last_opened_link_url: None,
+            last_link_popup_caret: None,
             overlays: Overlays::new(),
             equation_snapshot: None,
             calendar_clock: None,

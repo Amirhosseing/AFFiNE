@@ -189,6 +189,7 @@ impl PlaygroundView {
             _ if self.handle_embed_and_code_event(&event, window, cx) => return,
             _ if self.handle_context_menu_event(&event, window, cx) => return,
             _ if self.handle_linked_doc_event(&event, window, cx) => return,
+            _ if self.handle_link_popup_event(&event, window, cx) => return,
             _ if self.handle_mobile_and_rich_event(&event, window, cx) => return,
             _ => {}
         }
@@ -231,6 +232,7 @@ impl PlaygroundView {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
         if let Some(generation) = effects.copied_timer {
+            self.show_timed_context_toast("Copied to clipboard", cx);
             self.copied_timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(COPIED_MS))
@@ -298,6 +300,17 @@ impl PlaygroundView {
         self.editor.slash_trigger = None;
         self.editor.linked_doc_trigger = None;
         self.editor.block_selection.clear();
+        if self.is_touch_host()
+            && self
+                .hit_expanded_control_halo(
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                )
+                .is_some()
+        {
+            return;
+        }
         if let Some(layout) = self.flow_layout() {
             let geometry = self.current_page_geometry(f32::from(window.viewport_size().width));
             let world_x = f32::from(event.position.x) - geometry.column_x;
@@ -371,6 +384,7 @@ impl PlaygroundView {
         }
         if event.click_count == 1
             && !event.modifiers.shift
+            && (self.page_readonly || event.modifiers.secondary(cx))
             && let Some(page_id) = self.hit_inline_reference_at(
                 f32::from(event.position.x),
                 f32::from(event.position.y),
@@ -380,7 +394,23 @@ impl PlaygroundView {
             self.open_linked_doc(&page_id, Some(window), cx);
             return;
         }
+        let clicked_popup =
+            if event.click_count == 1 && !event.modifiers.shift && !self.page_readonly {
+                self.hit_link_popup_target_at(
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                )
+            } else {
+                None
+            };
         self.editor_mouse_down(event, window, cx);
+        if let Some((target, anchor_world)) = clicked_popup {
+            let now_ms = self.now_ms(cx);
+            self.overlays
+                .open_link_popup(target, anchor_world, false, now_ms);
+            self.last_link_popup_caret = self.editor.selection.as_ref().map(|s| s.focus.clone());
+        }
         cx.notify();
     }
 
@@ -399,15 +429,21 @@ impl PlaygroundView {
                 return;
             }
         }
+        let (mx, my, pressed) = (
+            f32::from(event.position.x),
+            f32::from(event.position.y),
+            event.pressed_button == Some(MouseButton::Left),
+        );
         self.dispatch_overlay(
             OverlayEvent::PointerMoved {
-                x: f32::from(event.position.x),
-                y: f32::from(event.position.y),
-                pressed: event.pressed_button == Some(MouseButton::Left),
+                x: mx,
+                y: my,
+                pressed,
             },
             window,
             cx,
         );
+        self.sync_link_popup_for_hover(mx, my, pressed, window, cx);
         if self.mode == PlaygroundMode::Edgeless {
             self.on_edgeless_pointer_move(event, window, cx);
             return;
@@ -466,7 +502,7 @@ impl PlaygroundView {
             return true;
         }
         if let Some(menu) = self.overlays.linked_doc_menu() {
-            let row_count = menu.results.items.len().min(6) + 1;
+            let row_count = menu.results.items.len() + 1;
             let selected = menu.selected;
             match event.keystroke.key.as_str() {
                 "down" => {
@@ -605,6 +641,10 @@ impl PlaygroundView {
                     strike: all.strike && slice.strike,
                     code: all.code && slice.code,
                     link: all.link.filter(|link| Some(link) == slice.link.as_ref()),
+                    color: all.color.filter(|c| Some(c) == slice.color.as_ref()),
+                    background: all
+                        .background
+                        .filter(|bg| Some(bg) == slice.background.as_ref()),
                 },
             });
         }
@@ -640,6 +680,9 @@ impl PlaygroundView {
         let selection = (!self.page_readonly && !drag_hides_toolbar)
             .then(|| self.selection_format(layout))
             .flatten();
+        if !self.page_readonly {
+            self.sync_link_popup_for_caret(layout, now_ms);
+        }
         self.overlays.set_database_readonly(self.database_readonly);
         let scene = self.overlay_scene(
             &snapshot,

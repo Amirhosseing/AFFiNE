@@ -59,7 +59,8 @@ impl SlashCommand {
     }
 }
 
-/// One entry of the slash menu.
+/// One entry of the single authoritative editor block command registry
+/// (shared by desktop Slash menu, desktop `FormatToolbar` `Turn into`, and mobile `KeyboardToolbar`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlashItem {
     /// Stable id, the last segment of the row's snapshot id.
@@ -72,6 +73,10 @@ pub struct SlashItem {
     /// Lowercase search words matched by prefix, besides the title.
     pub keywords: &'static [&'static str],
     pub command: SlashCommand,
+    /// Required BlockSuite flavour for schema gating.
+    pub required_flavour: &'static str,
+    /// Optional desktop Slash submenu id when unfiltered (e.g. `"other_headings"` for H4–H6).
+    pub submenu: Option<&'static str>,
 }
 
 const fn slash_item(
@@ -82,6 +87,8 @@ const fn slash_item(
     icon: &'static str,
     keywords: &'static [&'static str],
     command: SlashCommand,
+    required_flavour: &'static str,
+    submenu: Option<&'static str>,
 ) -> SlashItem {
     SlashItem {
         id,
@@ -91,12 +98,17 @@ const fn slash_item(
         icon,
         keywords,
         command,
+        required_flavour,
+        submenu,
     }
 }
 
-/// Every slash menu item, in menu order; items of one group are adjacent. The order is
-/// BlockSuite's (text, headings, code, quote, divider, then lists, then content/database),
-/// with all six headings in the list itself so each is one filter away.
+/// Submenu id grouping `Heading 4..6` inside the unfiltered desktop Slash menu.
+pub const OTHER_HEADINGS_SUBMENU_ID: &str = "other_headings";
+
+/// Every block command in the single authoritative registry, in menu order; items of one group
+/// are adjacent (`Basic`, `List`, `Page`, `Content & Media`). When unfiltered on desktop,
+/// `H4–H6` collapse into `Other Headings ▸`; when filtering, every heading matches flatly.
 pub const SLASH_ITEMS: [SlashItem; 19] = [
     slash_item(
         "text",
@@ -106,6 +118,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "TextIcon",
         &["plain"],
         SlashCommand::Paragraph(ParagraphType::Text),
+        "affine:paragraph",
+        None,
     ),
     slash_item(
         "h1",
@@ -115,6 +129,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "Heading1Icon",
         &["h1", "heading1", "title"],
         SlashCommand::Paragraph(ParagraphType::H1),
+        "affine:paragraph",
+        None,
     ),
     slash_item(
         "h2",
@@ -124,6 +140,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "Heading2Icon",
         &["h2", "heading2"],
         SlashCommand::Paragraph(ParagraphType::H2),
+        "affine:paragraph",
+        None,
     ),
     slash_item(
         "h3",
@@ -133,6 +151,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "Heading3Icon",
         &["h3", "heading3"],
         SlashCommand::Paragraph(ParagraphType::H3),
+        "affine:paragraph",
+        None,
     ),
     slash_item(
         "h4",
@@ -142,6 +162,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "Heading4Icon",
         &["h4", "heading4"],
         SlashCommand::Paragraph(ParagraphType::H4),
+        "affine:paragraph",
+        Some(OTHER_HEADINGS_SUBMENU_ID),
     ),
     slash_item(
         "h5",
@@ -151,6 +173,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "Heading5Icon",
         &["h5", "heading5"],
         SlashCommand::Paragraph(ParagraphType::H5),
+        "affine:paragraph",
+        Some(OTHER_HEADINGS_SUBMENU_ID),
     ),
     slash_item(
         "h6",
@@ -160,6 +184,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "Heading6Icon",
         &["h6", "heading6"],
         SlashCommand::Paragraph(ParagraphType::H6),
+        "affine:paragraph",
+        Some(OTHER_HEADINGS_SUBMENU_ID),
     ),
     slash_item(
         "code",
@@ -169,6 +195,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "CodeBlockIcon",
         &["snippet", "pre"],
         SlashCommand::Code,
+        "affine:code",
+        None,
     ),
     slash_item(
         "quote",
@@ -178,6 +206,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "QuoteIcon",
         &["blockquote"],
         SlashCommand::Paragraph(ParagraphType::Quote),
+        "affine:paragraph",
+        None,
     ),
     slash_item(
         "divider",
@@ -187,24 +217,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "DividerIcon",
         &["hr", "line", "separator"],
         SlashCommand::Divider,
-    ),
-    slash_item(
-        "new_doc",
-        "New Doc",
-        "Start a new document.",
-        "Basic",
-        "PlusIcon",
-        &["subpage", "newdoc", "page"],
-        SlashCommand::NewDoc,
-    ),
-    slash_item(
-        "linked_doc",
-        "Linked Doc",
-        "Link to another document.",
-        "Basic",
-        "LinkedPageIcon",
-        &["linkedpage", "at", "mention", "doc", "duallink"],
-        SlashCommand::LinkedDoc,
+        "affine:divider",
+        None,
     ),
     slash_item(
         "bulleted",
@@ -214,6 +228,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "BulletedListIcon",
         &["ul", "unordered"],
         SlashCommand::List(ListType::Bulleted),
+        "affine:list",
+        None,
     ),
     slash_item(
         "numbered",
@@ -223,6 +239,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "NumberedListIcon",
         &["ol", "ordered"],
         SlashCommand::List(ListType::Numbered),
+        "affine:list",
+        None,
     ),
     slash_item(
         "todo",
@@ -232,6 +250,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "CheckBoxCheckLinearIcon",
         &["todo", "task", "checkbox"],
         SlashCommand::List(ListType::Todo),
+        "affine:list",
+        None,
     ),
     slash_item(
         "toggle",
@@ -241,6 +261,30 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "ToggleRightIcon",
         &["collapse", "fold"],
         SlashCommand::List(ListType::Toggle),
+        "affine:list",
+        None,
+    ),
+    slash_item(
+        "new_doc",
+        "New Doc",
+        "Start a new document.",
+        "Page",
+        "PageIcon",
+        &["subpage", "newdoc", "page"],
+        SlashCommand::NewDoc,
+        "affine:embed-linked-doc",
+        None,
+    ),
+    slash_item(
+        "linked_doc",
+        "Linked Doc",
+        "Link to another document.",
+        "Page",
+        "LinkedPageIcon",
+        &["linkedpage", "at", "mention", "doc", "duallink"],
+        SlashCommand::LinkedDoc,
+        "affine:embed-linked-doc",
+        None,
     ),
     slash_item(
         "table",
@@ -250,6 +294,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "SquareIcon",
         &["grid", "rows", "columns"],
         SlashCommand::Table,
+        "affine:table",
+        None,
     ),
     slash_item(
         "equation",
@@ -259,6 +305,8 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "TeXIcon",
         &["math", "latex", "formula", "tex"],
         SlashCommand::Equation,
+        "affine:latex",
+        None,
     ),
     slash_item(
         "database",
@@ -268,12 +316,137 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         "SquareIcon",
         &["table view", "db", "kanban", "board"],
         SlashCommand::Database,
+        "affine:database",
+        None,
     ),
+];
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Const lookup of a built-in command in [`SLASH_ITEMS`] by its stable `id`.
+/// Used by mobile `KeyboardToolbar` and desktop `FormatToolbar` to reuse the single registry.
+pub const fn slash_item_const(id: &str) -> SlashItem {
+    let mut i = 0;
+    while i < SLASH_ITEMS.len() {
+        if str_eq(SLASH_ITEMS[i].id, id) {
+            return SLASH_ITEMS[i];
+        }
+        i += 1;
+    }
+    panic!("unknown slash_item_const id")
+}
+
+/// Block conversion commands offered by desktop `FormatToolbar`'s `Turn into ▾` dropdown,
+/// derived from the single authoritative [`SLASH_ITEMS`] registry.
+pub const FORMAT_TURN_INTO_IDS: [&str; 13] = [
+    "text", "h1", "h2", "h3", "h4", "h5", "h6", "bulleted", "numbered", "todo", "toggle", "code",
+    "quote",
 ];
 
 /// Look up a built-in slash item by its stable `id` (shared by `KeyboardToolbar`).
 pub fn slash_item_by_id(id: &str) -> Option<&'static SlashItem> {
     SLASH_ITEMS.iter().find(|item| item.id == id)
+}
+
+/// One top-level entry in the desktop Slash menu (either an executable item or a submenu trigger).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlashEntry {
+    Item(&'static SlashItem),
+    Submenu {
+        id: &'static str,
+        title: &'static str,
+        description: &'static str,
+        group: &'static str,
+        icon: &'static str,
+    },
+}
+
+impl SlashEntry {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Item(item) => item.id,
+            Self::Submenu { id, .. } => id,
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Item(item) => item.title,
+            Self::Submenu { title, .. } => title,
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Item(item) => item.description,
+            Self::Submenu { description, .. } => description,
+        }
+    }
+
+    pub const fn group(self) -> &'static str {
+        match self {
+            Self::Item(item) => item.group,
+            Self::Submenu { group, .. } => group,
+        }
+    }
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Item(item) => item.icon,
+            Self::Submenu { icon, .. } => icon,
+        }
+    }
+}
+
+/// Items belonging to a collapsed desktop Slash submenu (e.g. `H4–H6` for `"other_headings"`).
+pub fn slash_submenu_items(submenu_id: &str) -> Vec<&'static SlashItem> {
+    SLASH_ITEMS
+        .iter()
+        .filter(|item| item.submenu == Some(submenu_id))
+        .collect()
+}
+
+/// Visible top-level entries for the desktop Slash menu.
+/// When `query` is empty, `H4–H6` collapse into a single `Other Headings ▸` submenu row;
+/// when filtering (`!query.trim().is_empty()`), all matching items (including `H4–H6`) are
+/// returned flatly so every heading is one filter away.
+pub fn slash_entries_for(query: &str, allow_database: bool) -> Vec<SlashEntry> {
+    let items = filter_slash_items_for(query, allow_database);
+    if !query.trim().is_empty() {
+        return items.into_iter().map(SlashEntry::Item).collect();
+    }
+    let mut entries = Vec::with_capacity(items.len());
+    let mut emitted_other_headings = false;
+    for item in items {
+        if item.submenu == Some(OTHER_HEADINGS_SUBMENU_ID) {
+            if !emitted_other_headings {
+                emitted_other_headings = true;
+                entries.push(SlashEntry::Submenu {
+                    id: OTHER_HEADINGS_SUBMENU_ID,
+                    title: "Other Headings",
+                    description: "Heading 4, 5, 6.",
+                    group: item.group,
+                    icon: "Heading4Icon",
+                });
+            }
+        } else {
+            entries.push(SlashEntry::Item(item));
+        }
+    }
+    entries
 }
 
 fn is_fuzzy_match(haystack: &str, needle: &str) -> bool {
@@ -417,6 +590,41 @@ pub fn slash_rows_for_query(
     (rows, y)
 }
 
+/// Rows of the slash menu list for top-level `entries`: hides group headers while filtering.
+pub fn slash_rows_for_entries(
+    entries: &[SlashEntry],
+    query: &str,
+) -> (Vec<(SlashRow, f32, f32)>, f32) {
+    if entries.is_empty() {
+        return (Vec::new(), 0.0);
+    }
+    if !query.trim().is_empty() {
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut y = 0.0;
+        for index in 0..entries.len() {
+            rows.push((SlashRow::Item(index), y, SLASH_ITEM_HEIGHT));
+            y += SLASH_ITEM_HEIGHT;
+        }
+        return (rows, y);
+    }
+    let mut rows = Vec::new();
+    let mut y = 0.0;
+    let mut group = "";
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.group() != group {
+            group = entry.group();
+            if index > 0 {
+                y += SLASH_GROUP_GAP;
+            }
+            rows.push((SlashRow::Header(group), y, SLASH_HEADER_HEIGHT));
+            y += SLASH_HEADER_HEIGHT;
+        }
+        rows.push((SlashRow::Item(index), y, SLASH_ITEM_HEIGHT));
+        y += SLASH_ITEM_HEIGHT;
+    }
+    (rows, y)
+}
+
 /// The open slash menu.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlashMenu {
@@ -426,8 +634,12 @@ pub struct SlashMenu {
     pub utf16_offset: usize,
     /// Live filter.
     pub query: String,
-    /// Index of the active row among the filtered items.
+    /// Index of the active row among the visible entries.
     pub selected: usize,
+    /// Whether the `Other Headings ▸` submenu is expanded (unfiltered desktop menu only).
+    pub submenu_open: bool,
+    /// Index of the active row inside the open submenu.
+    pub submenu_selected: usize,
     /// Whether an editor typed the query into the document itself; the menu then shows no
     /// query row of its own.
     pub query_in_document: bool,
@@ -438,4 +650,6 @@ pub struct SlashMenu {
     pub(super) presence: Presence,
     /// Screen-space box of the menu as last laid out.
     pub(super) rect: Option<FlowRect>,
+    /// Screen-space box of the floating submenu as last laid out.
+    pub(super) submenu_rect: Option<FlowRect>,
 }

@@ -220,7 +220,7 @@ impl PlaygroundView {
     }
 
     /// Apply or clear a `color` or `background` rich-text highlight mark in one undo step.
-    pub(super) fn format_color_mark(
+    pub(crate) fn format_color_mark(
         &mut self,
         key: &str,
         value: Option<&str>,

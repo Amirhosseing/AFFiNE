@@ -9,9 +9,12 @@ mod context_menu;
 mod equation;
 mod helpers;
 mod keyboard_toolbar;
+mod link_popup;
 mod paint_linked_doc;
 mod paint_page;
 mod paint_popovers;
+mod paint_slash;
+mod paint_toolbar;
 mod scrollbar;
 mod slash;
 mod state;
@@ -33,6 +36,7 @@ pub use keyboard_toolbar::{
     TURN_INTO_PANEL_ITEMS, ToolPanelGroupSpec, ToolbarActionSpec, ToolbarItemSpec,
     is_flavour_supported,
 };
+pub use link_popup::{LinkPopupAction, LinkPopupState, LinkPopupTarget};
 pub use paint_page::{block_text, bounding_rect, find_parent, shared_alignment};
 pub use paint_popovers::{PlacedPopover, Placement, PopoverSide, place_popover};
 pub use scrollbar::{
@@ -40,13 +44,16 @@ pub use scrollbar::{
     SCROLLBAR_WIDTH, ScrollbarDrag, ScrollbarMetrics, build_page_scrollbar,
 };
 pub use slash::{
-    SLASH_ITEMS, SlashCommand, SlashItem, SlashMenu, SlashRow, filter_slash_items,
-    filter_slash_items_for, slash_item_by_id, slash_rows, slash_rows_for_query,
+    FORMAT_TURN_INTO_IDS, OTHER_HEADINGS_SUBMENU_ID, SLASH_ITEMS, SlashCommand, SlashEntry,
+    SlashItem, SlashMenu, SlashRow, filter_slash_items, filter_slash_items_for, slash_entries_for,
+    slash_item_by_id, slash_item_const, slash_rows, slash_rows_for_entries, slash_rows_for_query,
+    slash_submenu_items,
 };
 pub use table_cell::{InlineTableCell, TableCellDragMode};
 pub use toolbar::LinkBar;
 pub use toolbar::{
-    ActiveSelection, FormatAction, MarkState, SelectionFormat, marks_in_range, normalize_url,
+    ActiveSelection, FormatAction, MarkState, SelectionFormat, ToolbarSubmenu, marks_in_range,
+    normalize_url,
 };
 pub use transform::OverlayScreenTransform;
 
@@ -92,9 +99,10 @@ pub const POPOVER_EDGE_MARGIN: f32 = 8.0;
 
 /// Width of the slash menu on viewports that have room for it.
 pub const SLASH_MENU_WIDTH: f32 = 280.0;
-/// Tallest the slash menu's list grows before it scrolls. The fold then cuts through a
-/// row, which together with the scroll thumb says there is more.
-pub const SLASH_LIST_MAX_HEIGHT: f32 = 332.0;
+/// Maximum outer height of the slash menu container before internal scrolling kicks in.
+pub const SLASH_MENU_MAX_HEIGHT: f32 = 390.0;
+/// Tallest the slash menu's list grows before it scrolls (390 px container minus 8 px padding).
+pub const SLASH_LIST_MAX_HEIGHT: f32 = 382.0;
 /// Corner radius of the slash menu, as in BlockSuite. The menu has no border; its shadow
 /// lifts it off the page.
 pub const SLASH_MENU_RADIUS: f32 = 8.0;
@@ -143,7 +151,6 @@ pub const DROP_INDICATOR_THICKNESS: f32 = 2.0;
 pub const CONTROL_HIT_SIZE: f32 = 24.0;
 pub(super) const COPY_BUTTON_SIZE: f32 = 28.0;
 pub(super) const COPY_BUTTON_INSET: f32 = 4.0;
-pub(super) const COPIED_LABEL_WIDTH: f32 = 64.0;
 /// A pointer this close to a block's row still counts as hovering it.
 pub(super) const HOVER_SLACK: f32 = 9.0;
 
@@ -304,6 +311,13 @@ pub enum DocEdit {
     },
     /// Toggle an inline mark over the text selection.
     Mark(&'static str),
+    /// Convert the selected block(s) via desktop `FormatToolbar`'s `Turn into ▾` dropdown.
+    TurnInto(SlashCommand),
+    /// Set or clear a rich-text `color` or `background` highlight mark over the selection.
+    ColorMark {
+        key: &'static str,
+        value: Option<&'static str>,
+    },
     /// Align the selected blocks.
     Align(BlockAlign),
     /// Link the text selection to a URL, or clear its link.
@@ -345,10 +359,18 @@ pub enum OverlayEvent {
     CloseSlashMenu,
     SlashHover(usize),
     SlashExecute(usize),
+    SlashSubmenuHover(usize),
+    SlashSubmenuExecute(usize),
     SlashScroll(f32),
     /// Set or clear the editor's text selection.
     SetSelection(Option<ActiveSelection>),
     Format(FormatAction),
+    /// Execute a block conversion from desktop `FormatToolbar`'s `Turn into ▾` dropdown.
+    FormatTurnInto(SlashCommand),
+    /// Apply or clear a foreground text color from desktop `FormatToolbar`'s `Highlight` palette.
+    FormatTextColor(HighlightColor),
+    /// Apply or clear a background highlight color from desktop `FormatToolbar`'s `Highlight` palette.
+    FormatBgColor(HighlightColor),
     LinkApply,
     LinkRemove,
     /// Text pasted into the link field.
@@ -383,8 +405,14 @@ pub enum OverlayEvent {
     /// Select a row in the open `@` linked-document picker (`0..items.len()` inserts existing doc chip;
     /// `items.len()` creates a new linked doc and inserts its chip).
     LinkedDocSelect(usize),
+    /// Scroll the `@` linked-document picker list vertically by `delta` px.
+    LinkedDocScroll(f32),
     /// Dismiss the `@` linked-document picker.
     CloseLinkedDocMenu,
+    /// Dismiss the lightweight link / `@reference` capsule.
+    CloseLinkPopup,
+    /// Execute an action from the lightweight link / `@reference` capsule.
+    LinkPopupAction(LinkPopupAction),
     /// Create a linked document (or convert a line to a linked doc) through the host directory
     /// and insert its `LinkedPage` inline reference chip into `block_id` as one undo step.
     CreateLinkedDoc {
@@ -483,6 +511,8 @@ pub struct LinkedDocMenuState {
     pub query: String,
     pub query_in_document: bool,
     pub selected: usize,
+    pub scroll: f32,
+    pub reveal_selected: bool,
     pub results: crate::directory::DocQueryPage,
     pub presence: Presence,
     pub rect: Option<FlowRect>,
@@ -615,6 +645,7 @@ pub struct Overlays {
     pub(super) copied: Option<(String, u64)>,
     pub(super) copied_generation: u64,
     pub(super) linked_doc: Option<LinkedDocMenuState>,
+    pub(super) link_popup: Option<LinkPopupState>,
     pub(super) equation: Option<EquationEditor>,
     pub(super) bookmark: Option<BookmarkPrompt>,
     pub(super) keyboard_toolbar: KeyboardToolbarState,

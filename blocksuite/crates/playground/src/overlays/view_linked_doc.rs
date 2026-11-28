@@ -16,7 +16,7 @@ impl PlaygroundView {
         match event {
             OverlayEvent::OpenLinkedDocMenu { block_id, query } => {
                 let now_ms = self.now_ms(cx);
-                let req = crate::directory::DocQueryRequest::new(query.clone(), 20);
+                let req = crate::directory::DocQueryRequest::new(query.clone(), 50);
                 let offset = self
                     .editor
                     .selection
@@ -30,6 +30,8 @@ impl PlaygroundView {
                         query: query.clone(),
                         query_in_document: false,
                         selected: 0,
+                        scroll: 0.0,
+                        reveal_selected: true,
                         results,
                         presence: Presence::opening(now_ms),
                         rect: None,
@@ -49,7 +51,7 @@ impl PlaygroundView {
                         )
                     })
                 {
-                    let req = crate::directory::DocQueryRequest::new(query.clone(), 20);
+                    let req = crate::directory::DocQueryRequest::new(query.clone(), 50);
                     if let Ok(results) = self.doc_directory().query_linked_docs(&req) {
                         self.overlays.set_linked_doc_menu(Some(LinkedDocMenuState {
                             block_id,
@@ -57,6 +59,8 @@ impl PlaygroundView {
                             query: query.clone(),
                             query_in_document,
                             selected: 0,
+                            scroll: 0.0,
+                            reveal_selected: true,
                             results,
                             presence,
                             rect: None,
@@ -68,10 +72,11 @@ impl PlaygroundView {
             }
             OverlayEvent::LinkedDocHover(idx) => {
                 if let Some(menu) = self.overlays.linked_doc_menu_mut() {
-                    let max_idx = menu.results.items.len().min(6);
+                    let max_idx = menu.results.items.len();
                     let next = (*idx).min(max_idx);
                     if menu.selected != next {
                         menu.selected = next;
+                        menu.reveal_selected = true;
                         cx.notify();
                     }
                 }
@@ -82,7 +87,7 @@ impl PlaygroundView {
                     return true;
                 };
                 let now_ms = self.now_ms(cx);
-                let visible_items = menu.results.items.len().min(6);
+                let visible_items = menu.results.items.len();
                 let trigger = self.editor.linked_doc_trigger.take();
                 let strip = if menu.query_in_document {
                     let found = trigger
@@ -244,7 +249,7 @@ impl PlaygroundView {
             }
         };
         self.editor.linked_doc_trigger = Some((block_id.clone(), position, intent_id));
-        let req = crate::directory::DocQueryRequest::new("", 20);
+        let req = crate::directory::DocQueryRequest::new("", 50);
         let results = self
             .doc_directory()
             .query_linked_docs(&req)
@@ -255,6 +260,8 @@ impl PlaygroundView {
             query: String::new(),
             query_in_document: true,
             selected: 0,
+            scroll: 0.0,
+            reveal_selected: true,
             results,
             presence: Presence::opening(now_ms),
             rect: None,
@@ -320,7 +327,7 @@ impl PlaygroundView {
             .and_then(|(block_id, position, _)| self.typed_linked_doc(block_id, position));
         match typed {
             Some((at, _, query)) => {
-                let req = crate::directory::DocQueryRequest::new(query.clone(), 20);
+                let req = crate::directory::DocQueryRequest::new(query.clone(), 50);
                 if let Ok(results) = self.doc_directory().query_linked_docs(&req) {
                     self.overlays.set_linked_doc_menu(Some(LinkedDocMenuState {
                         block_id: menu_block,
@@ -328,6 +335,8 @@ impl PlaygroundView {
                         query,
                         query_in_document: true,
                         selected: 0,
+                        scroll: 0.0,
+                        reveal_selected: true,
                         results,
                         presence,
                         rect: None,

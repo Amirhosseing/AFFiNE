@@ -1,0 +1,546 @@
+//! PlaygroundView glue for the non-focus-stealing `link-popup` / `reference-popup` capsule:
+//! desktop hover + caret tracking, mobile edit-mode single-tap capsule (no accidental jumps),
+//! and `Open` / `Edit` / `Copy` / `Card` / `Unlink` actions.
+
+use blocksuite_editor::clipboard::sanitize::sanitize_url;
+use blocksuite_playground_doc::schema::BlockSpec;
+use ui::{ClipboardItem, Context, Window, point, px};
+use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
+
+use crate::{
+    FormFactor, PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
+    block_flow::{FlowBlock, FlowLayout, FlowRect, FlowTextLayout, page_geometry},
+    editor_session::{DocPoint, DocumentSelection},
+    rich_text::DecorationKind,
+};
+
+use super::{CONTEXT_TOAST_MS, LinkPopupAction, LinkPopupTarget, OverlayEvent, find_parent};
+
+fn sanitize_external_url(raw: &str) -> Option<String> {
+    let clean = sanitize_url(raw)?;
+    if clean.starts_with('#') {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Find the contiguous UTF-16 range `[start, end)` and URL of an inline `link` mark at `offset`.
+fn link_range_at(
+    rich: &blocksuite_playground_doc::read::RichText,
+    offset: usize,
+) -> Option<(usize, usize, String)> {
+    let mut pos = 0usize;
+    let mut active_url: Option<String> = None;
+    let mut run_start = 0usize;
+    let mut run_end = 0usize;
+    let mut found: Option<(usize, usize, String)> = None;
+
+    for op in &rich.delta {
+        let TextDeltaOp::Insert { insert, format } = op else {
+            continue;
+        };
+        let len = match insert {
+            TextInsert::Text(s) => s.encode_utf16().count(),
+            TextInsert::Embed(_) => 1,
+        };
+        let op_url = format.as_ref().and_then(|attrs| match attrs.get("link") {
+            Some(Any::String(u)) if !u.is_empty() => Some(u.clone()),
+            _ => None,
+        });
+        if op_url == active_url && active_url.is_some() {
+            run_end = pos + len;
+        } else {
+            if let Some(url) = active_url.take()
+                && offset >= run_start
+                && offset < run_end
+            {
+                found = Some((run_start, run_end, url));
+                break;
+            }
+            if let Some(url) = op_url {
+                active_url = Some(url);
+                run_start = pos;
+                run_end = pos + len;
+            }
+        }
+        pos += len;
+    }
+    if found.is_none()
+        && let Some(url) = active_url
+        && offset >= run_start
+        && offset < run_end
+    {
+        found = Some((run_start, run_end, url));
+    }
+    found
+}
+
+/// Find an inline `LinkedPage` reference chip at UTF-16 `offset` (or immediately before caret).
+fn reference_at(
+    rich: &blocksuite_playground_doc::read::RichText,
+    offset: usize,
+) -> Option<(usize, String)> {
+    let mut pos = 0usize;
+    for op in &rich.delta {
+        let TextDeltaOp::Insert { insert, format } = op else {
+            continue;
+        };
+        let len = match insert {
+            TextInsert::Text(s) => s.encode_utf16().count(),
+            TextInsert::Embed(_) => 1,
+        };
+        if let Some(Any::Object(obj)) = format.as_ref().and_then(|a| a.get("reference"))
+            && matches!(obj.get("type"), Some(Any::String(t)) if t == "LinkedPage")
+            && let Some(Any::String(pid)) = obj.get("pageId")
+            && !pid.is_empty()
+            && offset >= pos
+            && offset < pos + len
+        {
+            return Some((pos, pid.clone()));
+        }
+        pos += len;
+    }
+    None
+}
+
+impl PlaygroundView {
+    /// Show a scheduler-timed transient context toast (2.2s), reusing the single `context_toast`.
+    pub(crate) fn show_timed_context_toast(&mut self, message: &str, cx: &mut Context<Self>) {
+        let generation = self.overlays.show_context_toast(message);
+        self.context_toast_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(CONTEXT_TOAST_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.overlays.context_toast_expired(generation) {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn resolve_ref_title(&self, page_id: &str, fallback: &str) -> String {
+        self.page_titles
+            .get(page_id)
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                if fallback.is_empty() {
+                    "Untitled".to_string()
+                } else {
+                    fallback.to_string()
+                }
+            })
+    }
+
+    fn link_or_ref_in_block(
+        &self,
+        block: &FlowBlock,
+        wx: f32,
+        wy: f32,
+    ) -> Option<(LinkPopupTarget, FlowRect)> {
+        let text = block.body.text.as_ref()?;
+        let FlowTextLayout::Rich(rich) = &text.layout else {
+            return None;
+        };
+        let page = self.page()?;
+        let (doc_text, _) = page.read_editable_text(&block.block_id).ok()?;
+        let lx = wx - block.x - text.x;
+        let ly = wy - block.y - text.y;
+        let pt = point(px(lx), px(ly));
+
+        for deco in rich.inline_decorations() {
+            if !deco.bounds.contains(&pt) {
+                continue;
+            }
+            let world_rect = FlowRect::new(
+                block.x + text.x + f32::from(deco.bounds.origin.x),
+                block.y + text.y + f32::from(deco.bounds.origin.y),
+                f32::from(deco.bounds.size.width),
+                f32::from(deco.bounds.size.height),
+            );
+            match &deco.kind {
+                DecorationKind::ReferenceChip(r) if !r.page_id.is_empty() => {
+                    let Some(hit) = block.hit_text(wx, wy) else {
+                        continue;
+                    };
+                    let off = reference_at(&doc_text, hit.utf16_offset as usize)
+                        .or_else(|| {
+                            hit.utf16_offset
+                                .checked_sub(1)
+                                .and_then(|o| reference_at(&doc_text, o as usize))
+                        })
+                        .map(|(o, _)| o)
+                        .unwrap_or(hit.utf16_offset as usize);
+                    let title =
+                        self.resolve_ref_title(&r.page_id, r.title.as_deref().unwrap_or(""));
+                    return Some((
+                        LinkPopupTarget::Reference {
+                            block_id: block.block_id.clone(),
+                            utf16_offset: off,
+                            page_id: r.page_id.clone(),
+                            title,
+                        },
+                        world_rect,
+                    ));
+                }
+                DecorationKind::Link(url) if !url.is_empty() => {
+                    let Some(hit) = block.hit_text(wx, wy) else {
+                        continue;
+                    };
+                    let (start, end, resolved_url) =
+                        link_range_at(&doc_text, hit.utf16_offset as usize)
+                            .or_else(|| {
+                                hit.utf16_offset
+                                    .checked_sub(1)
+                                    .and_then(|o| link_range_at(&doc_text, o as usize))
+                            })
+                            .unwrap_or((
+                                hit.utf16_offset as usize,
+                                (hit.utf16_offset as usize) + 1,
+                                url.clone(),
+                            ));
+                    return Some((
+                        LinkPopupTarget::Link {
+                            block_id: block.block_id.clone(),
+                            start_utf16: start,
+                            end_utf16: end,
+                            url: resolved_url,
+                        },
+                        world_rect,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Hit-test an inline link or `@reference` chip at screen `(x, y)` for the lightweight capsule.
+    pub(crate) fn hit_link_popup_target_at(
+        &self,
+        x: f32,
+        y: f32,
+        window: &Window,
+    ) -> Option<(LinkPopupTarget, FlowRect)> {
+        if self.mode != PlaygroundMode::Page {
+            return None;
+        }
+        let layout = self.flow_layout()?;
+        let geom = page_geometry(f32::from(window.viewport_size().width));
+        let wx = x - geom.column_x;
+        let wy = y - TOPBAR_HEIGHT + self.scroll_y;
+        for block in &layout.blocks {
+            if !block.rect().contains(wx, wy) {
+                continue;
+            }
+            if let Some(hit) = self.link_or_ref_in_block(block, wx, wy) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Sync desktop hover-triggered link/reference popup on pointer move (non-focus-stealing).
+    pub(crate) fn sync_link_popup_for_hover(
+        &mut self,
+        x: f32,
+        y: f32,
+        pressed: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode != PlaygroundMode::Page || self.form_factor != FormFactor::Desktop || pressed {
+            return;
+        }
+        if self.overlays.slash_menu().is_some()
+            || self.overlays.linked_doc_menu().is_some()
+            || self.overlays.format_toolbar_open()
+            || self.overlays.context_menu().is_some()
+            || self.overlays.active_text_field().is_some()
+        {
+            return;
+        }
+        let now_ms = self.now_ms(cx);
+        if let Some((snapshot, layout, transform)) = self.active_overlay_target() {
+            let scene = self.overlay_scene_with_transform(
+                &snapshot,
+                &layout,
+                window.layout_direction(),
+                None,
+                transform,
+            );
+            if self.overlays.link_popup_contains_hover(&scene, x, y) {
+                return;
+            }
+        }
+        if let Some((target, anchor_world)) = self.hit_link_popup_target_at(x, y, window) {
+            self.overlays
+                .open_link_popup(target, anchor_world, true, now_ms);
+            cx.notify();
+        } else if self.overlays.link_popup().is_some_and(|p| p.from_hover) {
+            self.overlays.close_link_popup(now_ms);
+            cx.notify();
+        }
+    }
+
+    /// Sync caret-triggered link/reference popup when a collapsed caret lands on a link or chip.
+    pub(crate) fn sync_link_popup_for_caret(&mut self, layout: &FlowLayout, now_ms: f64) {
+        if self.mode != PlaygroundMode::Page {
+            return;
+        }
+        let Some(sel) = self.editor.selection.as_ref().filter(|s| s.empty()) else {
+            self.last_link_popup_caret = None;
+            if self.overlays.link_popup().is_some_and(|p| !p.from_hover) {
+                self.overlays.close_link_popup(now_ms);
+            }
+            return;
+        };
+        if self.last_link_popup_caret.as_ref() == Some(&sel.focus) {
+            return;
+        }
+        self.last_link_popup_caret = Some(sel.focus.clone());
+        let block_id = &sel.focus.block_id;
+        let offset = sel.focus.offset() as usize;
+        let Some(page) = self.page() else {
+            return;
+        };
+        let Ok((doc_text, _)) = page.read_editable_text(block_id) else {
+            return;
+        };
+        let Some(block) = layout.block(block_id) else {
+            return;
+        };
+        let Some(anchor_world) = block.caret_rect(sel.focus.caret) else {
+            return;
+        };
+
+        if let Some((ref_off, page_id)) = reference_at(&doc_text, offset).or_else(|| {
+            offset
+                .checked_sub(1)
+                .and_then(|o| reference_at(&doc_text, o))
+        }) {
+            let title = self.resolve_ref_title(&page_id, "");
+            self.overlays.open_link_popup(
+                LinkPopupTarget::Reference {
+                    block_id: block_id.clone(),
+                    utf16_offset: ref_off,
+                    page_id,
+                    title,
+                },
+                anchor_world,
+                false,
+                now_ms,
+            );
+        } else if let Some((start, end, url)) = link_range_at(&doc_text, offset) {
+            self.overlays.open_link_popup(
+                LinkPopupTarget::Link {
+                    block_id: block_id.clone(),
+                    start_utf16: start,
+                    end_utf16: end,
+                    url,
+                },
+                anchor_world,
+                false,
+                now_ms,
+            );
+        } else if self.overlays.link_popup().is_some_and(|p| !p.from_hover) {
+            self.overlays.close_link_popup(now_ms);
+        }
+    }
+
+    /// Handle actions emitted by the lightweight link / `@reference` capsule.
+    pub(super) fn handle_link_popup_event(
+        &mut self,
+        event: &OverlayEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let OverlayEvent::LinkPopupAction(action) = event else {
+            return false;
+        };
+        let Some(target) = self.overlays.link_popup().map(|p| p.target.clone()) else {
+            return true;
+        };
+        let now_ms = self.now_ms(cx);
+        match (action, target) {
+            (LinkPopupAction::Open, LinkPopupTarget::Link { url, .. }) => {
+                self.overlays.close_link_popup(now_ms);
+                if let Some(clean) = sanitize_external_url(&url) {
+                    self.last_opened_link_url = Some(clean.clone());
+                    cx.open_url(&clean);
+                }
+                cx.notify();
+            }
+            (LinkPopupAction::Open, LinkPopupTarget::Reference { page_id, .. }) => {
+                self.overlays.close_link_popup(now_ms);
+                self.open_linked_doc(&page_id, Some(window), cx);
+            }
+            (
+                LinkPopupAction::Edit,
+                LinkPopupTarget::Link {
+                    block_id,
+                    start_utf16,
+                    end_utf16,
+                    ..
+                },
+            ) => {
+                self.overlays.close_link_popup(now_ms);
+                if self.page_readonly {
+                    return true;
+                }
+                self.select_document_range(
+                    DocumentSelection {
+                        anchor: DocPoint::new(&block_id, start_utf16 as u64),
+                        focus: DocPoint::new(&block_id, end_utf16 as u64),
+                    },
+                    window,
+                    cx,
+                );
+                if let Some(layout) = self.flow_layout()
+                    && let Some(fmt) = self.selection_format(&layout)
+                {
+                    self.overlays.open_link_field(&fmt, now_ms);
+                }
+                cx.notify();
+            }
+            (LinkPopupAction::Copy, LinkPopupTarget::Link { url, .. }) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(url));
+                self.show_timed_context_toast("Link copied", cx);
+                cx.notify();
+            }
+            (LinkPopupAction::Copy, LinkPopupTarget::Reference { page_id, .. }) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(format!("affine://doc/{page_id}")));
+                self.show_timed_context_toast("Link copied", cx);
+                cx.notify();
+            }
+            (
+                LinkPopupAction::ConvertToCard,
+                LinkPopupTarget::Reference {
+                    block_id,
+                    utf16_offset,
+                    page_id,
+                    ..
+                },
+            ) => {
+                self.overlays.close_link_popup(now_ms);
+                if self.page_readonly {
+                    return true;
+                }
+                let Some(snapshot) = self.snapshot.clone() else {
+                    return true;
+                };
+                let Some((parent, slot)) = snapshot
+                    .root
+                    .as_ref()
+                    .and_then(|root| find_parent(root, &block_id))
+                else {
+                    return true;
+                };
+                let parent_id = parent.id.clone();
+                let new_id = self.fresh_block_id();
+                let before = self.selection_snapshot();
+                let now = now_ms as u64;
+                if let Ok(page) = self.page_mut()
+                    && let Ok(commit) = page.structural_edit(now, |page| {
+                        page.remove_text(&block_id, "prop:text", utf16_offset as u64, 1, now)?;
+                        page.add_block(
+                            &new_id,
+                            BlockSpec::EmbedLinkedDoc {
+                                page_id,
+                                style: "horizontal".to_string(),
+                                caption: String::new(),
+                            },
+                            Some(&parent_id),
+                            Some(slot as u64 + 1),
+                            now,
+                        )?;
+                        Ok(())
+                    })
+                {
+                    if commit.is_some()
+                        && let Some(before) = before
+                    {
+                        let _ = page.set_undo_selection_snapshot(before);
+                    }
+                    self.editor.last_typing = None;
+                    self.did_edit(commit, None, window, cx);
+                }
+            }
+            (
+                LinkPopupAction::Unlink,
+                LinkPopupTarget::Link {
+                    block_id,
+                    start_utf16,
+                    end_utf16,
+                    ..
+                },
+            ) => {
+                self.overlays.close_link_popup(now_ms);
+                if self.page_readonly {
+                    return true;
+                }
+                let before = self.selection_snapshot();
+                let now = now_ms as u64;
+                let len = end_utf16.saturating_sub(start_utf16) as u64;
+                if len > 0
+                    && let Ok(page) = self.page_mut()
+                    && let Ok(commit) = page.structural_edit(now, |page| {
+                        page.format_text(
+                            &block_id,
+                            "prop:text",
+                            start_utf16 as u64,
+                            len,
+                            TextAttributes::from([("link".to_string(), Any::Null)]),
+                            now,
+                        )?;
+                        Ok(())
+                    })
+                {
+                    if commit.is_some()
+                        && let Some(before) = before
+                    {
+                        let _ = page.set_undo_selection_snapshot(before);
+                    }
+                    self.editor.last_typing = None;
+                    self.did_edit(commit, Some(&block_id), window, cx);
+                }
+            }
+            (
+                LinkPopupAction::Unlink,
+                LinkPopupTarget::Reference {
+                    block_id,
+                    utf16_offset,
+                    ..
+                },
+            ) => {
+                self.overlays.close_link_popup(now_ms);
+                if self.page_readonly {
+                    return true;
+                }
+                let before = self.selection_snapshot();
+                let now = now_ms as u64;
+                if let Ok(page) = self.page_mut()
+                    && let Ok(commit) = page.structural_edit(now, |page| {
+                        page.remove_text(&block_id, "prop:text", utf16_offset as u64, 1, now)?;
+                        Ok(())
+                    })
+                {
+                    if commit.is_some()
+                        && let Some(before) = before
+                    {
+                        let _ = page.set_undo_selection_snapshot(before);
+                    }
+                    self.editor.selection = Some(DocumentSelection::caret(DocPoint::new(
+                        &block_id,
+                        utf16_offset as u64,
+                    )));
+                    self.editor.last_typing = None;
+                    self.did_edit(commit, Some(&block_id), window, cx);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}

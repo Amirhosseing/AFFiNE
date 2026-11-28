@@ -631,7 +631,7 @@ fn resolve_visible_columns<'a>(
     data: &'a DatabaseData,
 ) -> Vec<ResolvedTableCol<'a>> {
     let mut result = Vec::new();
-    let title_col_id = view
+    let explicit_title_col_id = view
         .header
         .as_ref()
         .and_then(|h| h.title_column.as_deref())
@@ -641,25 +641,33 @@ fn resolve_visible_columns<'a>(
                 .find(|c| c.column_type == "title")
                 .map(|c| c.id.as_str())
         })
-        .unwrap_or("title");
-
-    // Always place the title column first if not explicitly hidden.
-    let title_view_col = view.columns.iter().find(|c| c.id == title_col_id);
-    if !title_view_col.is_some_and(|c| c.hide == Some(true)) {
-        let title_schema = data.columns.iter().find(|c| c.id == title_col_id);
-        let title_w = title_view_col
-            .and_then(|c| c.width)
-            .map_or(TITLE_DEFAULT_WIDTH, |w| (w as f32).max(MIN_COLUMN_WIDTH));
-        result.push(ResolvedTableCol {
-            id: title_col_id.to_string(),
-            name: title_schema
-                .map(|c| c.name.clone())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "Title".to_string()),
-            col_type: "title".to_string(),
-            width: title_w.round(),
-            schema: title_schema,
+        .or(if data.columns.is_empty() {
+            Some("title")
+        } else {
+            None
         });
+
+    // Place the resolved title column first if present (or synthesize a fallback on empty schemas)
+    // and not explicitly hidden.
+    if let Some(title_col_id) = explicit_title_col_id {
+        let title_view_col = view.columns.iter().find(|c| c.id == title_col_id);
+        if !title_view_col.is_some_and(|c| c.hide == Some(true)) {
+            let title_schema = data.columns.iter().find(|c| c.id == title_col_id);
+            let title_w = title_view_col
+                .and_then(|c| c.width)
+                .map_or(TITLE_DEFAULT_WIDTH, |w| (w as f32).max(MIN_COLUMN_WIDTH));
+            result.push(ResolvedTableCol {
+                id: title_col_id.to_string(),
+                name: title_schema
+                    .map(|c| c.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "Title".to_string()),
+                col_type: title_schema
+                    .map_or_else(|| "title".to_string(), |c| c.column_type.clone()),
+                width: title_w.round(),
+                schema: title_schema,
+            });
+        }
     }
 
     // Add ordered view columns, then any remaining schema columns.
@@ -791,5 +799,60 @@ mod tests {
             !ids.iter().any(|id| id == "col-hidden"),
             "hidden view column must not reappear via schema fallback"
         );
+    }
+
+    #[test]
+    fn table_resolve_visible_columns_omits_fake_title_and_preserves_header_column_type() {
+        let data = DatabaseData {
+            title: RichText {
+                plain: "Legacy".into(),
+                delta: vec![],
+            },
+            columns: vec![
+                DatabaseColumn {
+                    id: "col-notes".into(),
+                    column_type: "rich-text".into(),
+                    name: "Notes".into(),
+                    data: json!({}),
+                },
+                DatabaseColumn {
+                    id: "col-amount".into(),
+                    column_type: "number".into(),
+                    name: "Amount".into(),
+                    data: json!({}),
+                },
+            ],
+            views: vec![],
+            cells: BTreeMap::new(),
+            rows: vec![],
+        };
+        let mut view = DatabaseView {
+            id: "v-legacy".into(),
+            name: "Table".into(),
+            mode: DatabaseViewMode::Table,
+            columns: vec![],
+            filter: None,
+            sort: None,
+            group_by: None,
+            group_properties: vec![],
+            header: None,
+            date: None,
+            card: None,
+            ui: None,
+            extra: BTreeMap::new(),
+        };
+        let cols = resolve_visible_columns(&view, &data);
+        let ids: Vec<String> = cols.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(ids, vec!["col-notes", "col-amount"]);
+
+        view.header = Some(blocksuite_playground_doc::read::DatabaseViewHeader {
+            title_column: Some("col-notes".into()),
+            icon_column: None,
+            cover_column: None,
+            image_column: None,
+        });
+        let cols_with_header = resolve_visible_columns(&view, &data);
+        assert_eq!(cols_with_header[0].id, "col-notes");
+        assert_eq!(cols_with_header[0].col_type, "rich-text");
     }
 }

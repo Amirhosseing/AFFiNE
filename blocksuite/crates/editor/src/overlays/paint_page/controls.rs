@@ -10,13 +10,35 @@ use crate::{
     block_flow::{
         CODE_RADIUS, CodePreviewKind, FlowBlock, FlowRect, PAGE_SURFACE_ID, PageViewport,
     },
-    theme::{Palette, TYPOGRAPHY},
+    theme::Palette,
 };
 
 use super::{
-    COPIED_LABEL_WIDTH, COPY_BUTTON_INSET, COPY_BUTTON_SIZE, OverlayEvent, OverlayHost,
-    OverlayScene, Overlays, emit, icon, place,
+    COPY_BUTTON_INSET, COPY_BUTTON_SIZE, OverlayEvent, OverlayHost, OverlayScene, Overlays, emit,
+    icon, place,
 };
+
+fn check_icon_glyph(color: Hsla) -> AnyElement {
+    ui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let x = f32::from(bounds.origin.x);
+            let y = f32::from(bounds.origin.y);
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            let mut path = ui::PathBuilder::stroke(px(1.75));
+            path.move_to(ui::point(px(x + w * 0.20), px(y + h * 0.52)));
+            path.line_to(ui::point(px(x + w * 0.42), px(y + h * 0.74)));
+            path.line_to(ui::point(px(x + w * 0.82), px(y + h * 0.28)));
+            if let Ok(built) = path.build() {
+                window.paint_path(built, color);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+    .into_any_element()
+}
 
 impl Overlays {
     #[allow(clippy::too_many_arguments)]
@@ -49,11 +71,9 @@ impl Overlays {
             return;
         }
         let subtle = touch_browse && !hovered && !focused && !copied;
-        let width = if copied {
-            COPIED_LABEL_WIDTH
-        } else {
-            COPY_BUTTON_SIZE
-        };
+        // Fixed 28x28 button geometry: swaps CopyIcon -> CheckIcon in place so adjacent
+        // Wrap / Preview buttons never shift horizontally when copied.
+        let width = COPY_BUTTON_SIZE;
         let target = FlowRect::new(
             rect.right() - COPY_BUTTON_INSET - width,
             rect.y + COPY_BUTTON_INSET,
@@ -64,13 +84,17 @@ impl Overlays {
         let mut element = place(viewport.to_local(&target))
             .id(SharedString::from(format!("copy-{}", block.block_id)))
             .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
-            .bg(if subtle {
+            .bg(if copied {
+                palette.brand.opacity(0.14)
+            } else if subtle {
                 palette.background.opacity(0.6)
             } else {
                 palette.background
             })
             .border_1()
-            .border_color(if subtle {
+            .border_color(if copied {
+                palette.brand
+            } else if subtle {
                 palette.border.opacity(0.6)
             } else {
                 palette.border
@@ -92,11 +116,7 @@ impl Overlays {
                 .snapshot_text(if copied { "Copied" } else { "Copy" });
         }
         let element = if copied {
-            element
-                .text_size(px(TYPOGRAPHY.font_xs_px))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_secondary)
-                .child("Copied")
+            element.child(check_icon_glyph(palette.brand))
         } else {
             element.child(icon(
                 "CopyIcon",

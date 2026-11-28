@@ -4,9 +4,9 @@
 //! top-level items, `moreToolPanel` 8-group layout, `textSubToolbarConfig`,
 //! `textToolPanel` (`Turn into`), and `showWhen` schema gating.
 
-use blocksuite_playground_doc::schema::{ListType, ParagraphType};
-
-use super::{KeyboardToolbarAction, KeyboardToolbarDateKind, KeyboardToolbarPanel, SlashCommand};
+use super::{
+    KeyboardToolbarAction, KeyboardToolbarDateKind, KeyboardToolbarPanel, slash_item_const,
+};
 
 /// Whether the current native Page editor registers and supports creating `flavour`.
 /// Mirrors `std.store.schema.flavourSchemaMap.has(flavour)` in `0.27.5` `config.ts`.
@@ -167,85 +167,48 @@ const fn hidden_act(
     }
 }
 
-/// `textToolActionItems` (`config.ts:190-330`), reusing `SlashCommand` for block conversions.
+const fn from_slash(
+    slash_id: &str,
+    mobile_id: &'static str,
+    mobile_name: Option<&'static str>,
+    action_override: Option<KeyboardToolbarAction>,
+) -> ToolbarActionSpec {
+    let item = slash_item_const(slash_id);
+    ToolbarActionSpec {
+        id: mobile_id,
+        name: match mobile_name {
+            Some(name) => name,
+            None => item.title,
+        },
+        icon: item.icon,
+        action: match action_override {
+            Some(action) => action,
+            None => KeyboardToolbarAction::Slash(item.command),
+        },
+        required_flavour: Some(item.required_flavour),
+        always_hidden: false,
+    }
+}
+
+/// `textToolActionItems` (`config.ts:190-330`), derived directly from the single authoritative
+/// `SLASH_ITEMS` registry (flat on mobile, no nested hover submenu).
 pub const TURN_INTO_PANEL_ITEMS: [ToolbarActionSpec; 14] = [
-    act(
-        "text",
-        "Text",
-        "TextIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::Paragraph(ParagraphType::Text)),
-        Some("affine:paragraph"),
-    ),
-    act(
-        "h1",
-        "Heading 1",
-        "Heading1Icon",
-        KeyboardToolbarAction::Slash(SlashCommand::Paragraph(ParagraphType::H1)),
-        Some("affine:paragraph"),
-    ),
-    act(
-        "h2",
-        "Heading 2",
-        "Heading2Icon",
-        KeyboardToolbarAction::Slash(SlashCommand::Paragraph(ParagraphType::H2)),
-        Some("affine:paragraph"),
-    ),
-    act(
-        "h3",
-        "Heading 3",
-        "Heading3Icon",
-        KeyboardToolbarAction::Slash(SlashCommand::Paragraph(ParagraphType::H3)),
-        Some("affine:paragraph"),
-    ),
-    act(
-        "h4",
-        "Heading 4",
-        "Heading4Icon",
-        KeyboardToolbarAction::Slash(SlashCommand::Paragraph(ParagraphType::H4)),
-        Some("affine:paragraph"),
-    ),
-    act(
-        "h5",
-        "Heading 5",
-        "Heading5Icon",
-        KeyboardToolbarAction::Slash(SlashCommand::Paragraph(ParagraphType::H5)),
-        Some("affine:paragraph"),
-    ),
-    act(
-        "h6",
-        "Heading 6",
-        "Heading6Icon",
-        KeyboardToolbarAction::Slash(SlashCommand::Paragraph(ParagraphType::H6)),
-        Some("affine:paragraph"),
-    ),
-    act(
-        "code_block",
-        "Code Block",
-        "CodeBlockIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::Code),
-        Some("affine:code"),
-    ),
-    act(
+    from_slash("text", "text", None, None),
+    from_slash("h1", "h1", None, None),
+    from_slash("h2", "h2", None, None),
+    from_slash("h3", "h3", None, None),
+    from_slash("h4", "h4", None, None),
+    from_slash("h5", "h5", None, None),
+    from_slash("h6", "h6", None, None),
+    from_slash("code", "code_block", None, None),
+    from_slash(
+        "equation",
         "equation_block",
-        "Equation",
-        "TeXIcon",
-        KeyboardToolbarAction::EquationBlock,
-        Some("affine:latex"),
+        None,
+        Some(KeyboardToolbarAction::EquationBlock),
     ),
-    act(
-        "quote",
-        "Quote",
-        "QuoteIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::Paragraph(ParagraphType::Quote)),
-        Some("affine:paragraph"),
-    ),
-    act(
-        "divider",
-        "Divider",
-        "DividerIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::Divider),
-        Some("affine:divider"),
-    ),
+    from_slash("quote", "quote", None, None),
+    from_slash("divider", "divider", None, None),
     act(
         "inline_math",
         "Inline Eq",
@@ -253,13 +216,7 @@ pub const TURN_INTO_PANEL_ITEMS: [ToolbarActionSpec; 14] = [
         KeyboardToolbarAction::InlineMath,
         Some("affine:paragraph"),
     ),
-    act(
-        "table",
-        "Table",
-        "SquareIcon",
-        KeyboardToolbarAction::Table,
-        Some("affine:table"),
-    ),
+    from_slash("table", "table", None, Some(KeyboardToolbarAction::Table)),
     act(
         "callout",
         "Callout",
@@ -269,53 +226,17 @@ pub const TURN_INTO_PANEL_ITEMS: [ToolbarActionSpec; 14] = [
     ),
 ];
 
-/// `listToolActionItems` (`config.ts:332-372`, extended with `Toggle List` from `SLASH_ITEMS`).
+/// `listToolActionItems` (`config.ts:332-372`), derived directly from `SLASH_ITEMS`.
 pub const LIST_TOOL_ACTION_ITEMS: [ToolbarActionSpec; 4] = [
-    act(
-        "bullet",
-        "Bulleted",
-        "BulletedListIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::List(ListType::Bulleted)),
-        Some("affine:list"),
-    ),
-    act(
-        "numbered",
-        "Numbered",
-        "NumberedListIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::List(ListType::Numbered)),
-        Some("affine:list"),
-    ),
-    act(
-        "todo",
-        "To-do",
-        "CheckBoxCheckLinearIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::List(ListType::Todo)),
-        Some("affine:list"),
-    ),
-    act(
-        "toggle",
-        "Toggle",
-        "ToggleRightIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::List(ListType::Toggle)),
-        Some("affine:list"),
-    ),
+    from_slash("bulleted", "bullet", Some("Bulleted"), None),
+    from_slash("numbered", "numbered", Some("Numbered"), None),
+    from_slash("todo", "todo", Some("To-do"), None),
+    from_slash("toggle", "toggle", Some("Toggle"), None),
 ];
 
 const PAGE_TOOL_ITEMS: [ToolbarActionSpec; 2] = [
-    act(
-        "new_page",
-        "New Page",
-        "PageIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::NewDoc),
-        Some("affine:embed-linked-doc"),
-    ),
-    act(
-        "linked_page",
-        "Linked Page",
-        "LinkedPageIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::LinkedDoc),
-        Some("affine:embed-linked-doc"),
-    ),
+    from_slash("new_doc", "new_page", Some("New Page"), None),
+    from_slash("linked_doc", "linked_page", Some("Linked Page"), None),
 ];
 
 const CONTENT_MEDIA_ITEMS: [ToolbarActionSpec; 4] = [
@@ -340,12 +261,11 @@ const CONTENT_MEDIA_ITEMS: [ToolbarActionSpec; 4] = [
         KeyboardToolbarAction::Attachment,
         Some("affine:attachment"),
     ),
-    act(
+    from_slash(
+        "equation",
         "equation_block",
-        "Equation",
-        "TeXIcon",
-        KeyboardToolbarAction::EquationBlock,
-        Some("affine:latex"),
+        None,
+        Some(KeyboardToolbarAction::EquationBlock),
     ),
 ];
 
@@ -609,13 +529,7 @@ pub const DEFAULT_KEYBOARD_TOOLBAR_ITEMS: [ToolbarItemSpec; 16] = [
     ToolbarItemSpec::Action(LIST_TOOL_ACTION_ITEMS[1]),
     ToolbarItemSpec::Action(LIST_TOOL_ACTION_ITEMS[2]),
     ToolbarItemSpec::Action(LIST_TOOL_ACTION_ITEMS[3]),
-    ToolbarItemSpec::Action(act(
-        "divider",
-        "Divider",
-        "DividerIcon",
-        KeyboardToolbarAction::Slash(SlashCommand::Divider),
-        Some("affine:divider"),
-    )),
+    ToolbarItemSpec::Action(from_slash("divider", "divider", None, None)),
     ToolbarItemSpec::Action(act(
         "outdent",
         "Outdent",

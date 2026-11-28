@@ -162,11 +162,14 @@ impl FlowPass<'_> {
             y += empty_h;
         }
 
-        // Reserve a bottom toolbar slot ONLY while this editable table block is actively focused
-        // and too wide for a side toolbar (`0px` extra gap on unfocused or read-only tables).
+        // On desktop, reserve a bottom toolbar slot ONLY while this editable table block is
+        // actively focused and too wide for a side toolbar. On touch/mobile form factors, the
+        // table 4-key bar lives in the single exclusive viewport bottom context slot, so focusing
+        // a table cell never jumps document layout height by 52pt.
         const TABLE_TOOLBAR_RESERVE_H: f32 = 52.0;
+        let is_touch = self.input.form_factor != super::FormFactor::Desktop;
         let fits_side_toolbar = TABLE_PAD_LEFT + table_content_w + 10.0 + 236.0 <= width + 24.0;
-        let bottom_pad = if !is_focused || fits_side_toolbar {
+        let bottom_pad = if is_touch || !is_focused || fits_side_toolbar {
             TABLE_PAD_BOTTOM
         } else {
             TABLE_PAD_BOTTOM + TABLE_TOOLBAR_RESERVE_H

@@ -684,21 +684,18 @@ impl PlaygroundView {
             cx.notify();
             return true;
         }
+        if self.overlays.close_toolbar_submenu() || self.overlays.close_link_popup(now_ms) {
+            cx.notify();
+            return true;
+        }
         if self.overlays.keyboard_toolbar_active_panel().is_some() {
             self.overlays.close_keyboard_toolbar_panel();
             cx.notify();
             return true;
         }
-        let mut closed = false;
-        if self.overlays.slash_menu().is_some() {
-            closed |= self.overlays.close_slash(now_ms);
-        }
-        if self.overlays.close_linked_doc(now_ms) {
-            closed = true;
-        }
-        if self.overlays.context_menu().is_some() {
-            closed |= self.overlays.close_context_menu(now_ms);
-        }
+        let mut closed = self.overlays.close_slash(now_ms)
+            | self.overlays.close_linked_doc(now_ms)
+            | self.overlays.close_context_menu(now_ms);
         if self.touch_selection_menu_open {
             self.touch_selection_menu_open = false;
             closed = true;

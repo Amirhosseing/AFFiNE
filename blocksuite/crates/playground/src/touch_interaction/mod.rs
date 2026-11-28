@@ -193,11 +193,30 @@ impl PlaygroundView {
                     if self.try_touch_expanded_control_hit(x, y, window, cx) {
                         continue;
                     }
-                    if let Some(page_id) = self.hit_inline_reference_at(x, y, window) {
-                        self.open_linked_doc(&page_id, Some(window), cx);
-                    } else if let Some(url) = self.hit_link_url_at(x, y, window) {
-                        self.last_opened_link_url = Some(url.clone());
-                        cx.open_url(&url);
+                    if self.page_readonly {
+                        if let Some(page_id) = self.hit_inline_reference_at(x, y, window) {
+                            self.open_linked_doc(&page_id, Some(window), cx);
+                        } else if let Some(url) = self.hit_link_url_at(x, y, window) {
+                            self.last_opened_link_url = Some(url.clone());
+                            cx.open_url(&url);
+                            cx.notify();
+                        } else if self.point_hits_active_selection(x, y, window) {
+                            self.bump_selection_menu_request_seq();
+                            if !self.native_selection_ui {
+                                self.touch_selection_menu_open = true;
+                            }
+                            cx.notify();
+                        }
+                    } else if let Some((target, anchor_world)) =
+                        self.hit_link_popup_target_at(x, y, window)
+                    {
+                        if let Some(pt) = self.input_point(position, window) {
+                            self.change_selection(DocumentSelection::caret(pt), window, cx);
+                        }
+                        self.overlays
+                            .open_link_popup(target, anchor_world, false, now_ms);
+                        self.last_link_popup_caret =
+                            self.editor.selection.as_ref().map(|s| s.focus.clone());
                         cx.notify();
                     } else if self.point_hits_active_selection(x, y, window) {
                         self.bump_selection_menu_request_seq();
@@ -460,17 +479,14 @@ impl PlaygroundView {
     }
 
     /// Expanded 44x44px touch hit target halo around checkbox, toggle, and heading collapse
-    /// controls (`T2`). Only fires outside the inner 24x24px element box already handled by click.
-    fn try_touch_expanded_control_hit(
-        &mut self,
+    /// controls (`T2`). Only matches outside the inner 24x24px element box already handled by click.
+    pub(crate) fn hit_expanded_control_halo(
+        &self,
         x: f32,
         y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(layout) = self.flow_layout() else {
-            return false;
-        };
+        window: &Window,
+    ) -> Option<OverlayEvent> {
+        let layout = self.flow_layout()?;
         let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
         let wx = x - geom.column_x;
         let wy = y - TOPBAR_HEIGHT + self.scroll_y;
@@ -489,7 +505,6 @@ impl PlaygroundView {
             };
             FlowRect::new(hx, inner.y - pad_y, hw, inner.h + 2.0 * pad_y)
         };
-        let mut hit_event = None;
         for block in &layout.blocks {
             let rect = block.rect();
             if block.has_gutter_chevron {
@@ -514,8 +529,7 @@ impl PlaygroundView {
                     ui::Direction::Rtl => rect.right(),
                 };
                 if expand_outer(inner, edge).contains(wx, wy) && !inner.contains(wx, wy) {
-                    hit_event = Some(OverlayEvent::ToggleCollapsed(block.block_id.clone()));
-                    break;
+                    return Some(OverlayEvent::ToggleCollapsed(block.block_id.clone()));
                 }
             }
             if let FlowKind::List(kind @ (ListType::Todo | ListType::Toggle)) = block.body.kind
@@ -544,16 +558,25 @@ impl PlaygroundView {
                         }),
                 };
                 if expand_outer(inner, edge).contains(wx, wy) && !inner.contains(wx, wy) {
-                    hit_event = Some(if kind == ListType::Todo {
+                    return Some(if kind == ListType::Todo {
                         OverlayEvent::ToggleChecked(block.block_id.clone())
                     } else {
                         OverlayEvent::ToggleCollapsed(block.block_id.clone())
                     });
-                    break;
                 }
             }
         }
-        if let Some(ev) = hit_event {
+        None
+    }
+
+    fn try_touch_expanded_control_hit(
+        &mut self,
+        x: f32,
+        y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(ev) = self.hit_expanded_control_halo(x, y, window) {
             self.dispatch_overlay(ev, window, cx);
             true
         } else {

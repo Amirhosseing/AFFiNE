@@ -16,7 +16,7 @@ pub use config::{
     is_flavour_supported,
 };
 
-use super::{Overlays, SlashCommand};
+use super::{Overlays, SlashCommand, slash_item_const};
 
 /// Minimum touch target dimension for every mobile keyboard toolbar button (44x44 pt).
 pub const KEYBOARD_TOOLBAR_BUTTON: f32 = 44.0;

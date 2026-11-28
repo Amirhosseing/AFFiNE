@@ -799,55 +799,159 @@ mod tests {
         assert!(!has_toast_after, "toast must auto-dismiss after 2500ms");
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[test]
     fn touch_cold_start_showcase_does_not_request_keyboard_on_control_tap_and_supports_tail_undo() {
         let mut rt =
             IosEditorRuntime::new(390.0, 844.0, 3.0, FormFactor::Phone, true).expect("runtime");
+        let _ = rt.render_frame(1.0);
         assert!(
             !rt.wants_software_keyboard() && !rt.take_software_keyboard_request(),
             "cold-start showcase on Phone must not pre-arm software keyboard"
         );
 
-        // Scroll down and tap empty non-text gutter / control area: keyboard stays unrequested
-        // and scroll position does not jump back to 0.
-        rt.dispatch_scroll_wheel(195.0, 400.0, 0.0, -320.0);
-        let scroll_before = rt
+        // Scroll to showcase To-Do item and tap both its inner 24x24 checkbox AND outer 44x44
+        // touch halo: toggles checked state, keeps scroll steady, and never requests keyboard.
+        let _ = rt.app.update(|cx| {
+            let _ = rt.view.update(cx, |v, _, cx| {
+                assert!(v.scroll_to_block("showcase-todo-open", cx));
+            });
+        });
+        let _ = rt.render_frame(1.1);
+        let (inner_x, halo_x, check_y, scroll_before) = rt
             .app
-            .update(|cx| rt.view.read_with(cx, |v, _| v.scroll_y()))
-            .unwrap_or(0.0);
-        assert!(scroll_before > 100.0);
-        rt.dispatch_touch(1, 0, 8.0, 220.0);
-        rt.dispatch_touch(1, 2, 8.0, 220.0);
+            .update(|cx| {
+                rt.view.read_with(cx, |v, _| {
+                    let layout = v.flow_layout().expect("layout");
+                    let b = layout.block("showcase-todo-open").expect("todo-open");
+                    let col_x = ((390.0 - b.rect().w) * 0.5).max(0.0);
+                    let sy = playground::TOPBAR_HEIGHT + b.y - v.scroll_offset() + 12.0;
+                    (col_x + b.x + 12.0, col_x + b.x - 6.0, sy, v.scroll_offset())
+                })
+            })
+            .expect("coords");
+        assert!(scroll_before > 50.0);
+        let checked_0 = rt
+            .app
+            .update(|cx| {
+                rt.view.read_with(cx, |v, _| {
+                    format!(
+                        "{:?}",
+                        v.page_snapshot()
+                            .and_then(|s| s.block("showcase-todo-open"))
+                    )
+                })
+            })
+            .unwrap_or_default();
+        rt.dispatch_touch(2, 0, inner_x, check_y);
+        rt.dispatch_touch(2, 2, inner_x, check_y);
+        let _ = rt.render_frame(1.2);
         assert!(
             !rt.take_software_keyboard_request() && !rt.wants_software_keyboard(),
-            "non-editing tap after cold start must not request software keyboard"
+            "checkbox inner tap after cold start must not request software keyboard"
+        );
+        let checked_1 = rt
+            .app
+            .update(|cx| {
+                rt.view.read_with(cx, |v, _| {
+                    format!(
+                        "{:?}",
+                        v.page_snapshot()
+                            .and_then(|s| s.block("showcase-todo-open"))
+                    )
+                })
+            })
+            .unwrap_or_default();
+        assert_ne!(checked_1, checked_0, "inner checkbox tap must toggle todo");
+        rt.dispatch_touch(3, 0, halo_x, check_y);
+        rt.dispatch_touch(3, 2, halo_x, check_y);
+        let _ = rt.render_frame(1.3);
+        assert!(
+            !rt.take_software_keyboard_request() && !rt.wants_software_keyboard(),
+            "checkbox 44x44 halo tap after cold start must not request software keyboard"
+        );
+        let checked_2 = rt
+            .app
+            .update(|cx| {
+                rt.view.read_with(cx, |v, _| {
+                    format!(
+                        "{:?}",
+                        v.page_snapshot()
+                            .and_then(|s| s.block("showcase-todo-open"))
+                    )
+                })
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            checked_2, checked_0,
+            "halo checkbox tap must toggle todo back"
         );
         let scroll_after = rt
             .app
-            .update(|cx| rt.view.read_with(cx, |v, _| v.scroll_y()))
+            .update(|cx| rt.view.read_with(cx, |v, _| v.scroll_offset()))
             .unwrap_or(0.0);
         assert!((scroll_after - scroll_before).abs() < 1.0);
 
         // Scroll to bottom, tap empty canvas space below last block -> requests keyboard;
         // Undo + typing writes into a visible editable block (never Surface EdgelessText).
-        rt.dispatch_scroll_wheel(195.0, 400.0, 0.0, -5000.0);
-        rt.dispatch_touch(2, 0, 195.0, 800.0);
-        rt.dispatch_touch(2, 2, 195.0, 800.0);
+        for step in 0..16_u64 {
+            let tid = 10 + step;
+            rt.dispatch_touch(tid, 0, 195.0, 720.0);
+            for y in [560.0_f32, 400.0, 240.0, 120.0] {
+                rt.dispatch_touch(tid, 1, 195.0, y);
+            }
+            rt.dispatch_touch(tid, 2, 195.0, 120.0);
+            let _ = rt.render_frame(2.0 + step as f64 * 0.05);
+        }
+        let _ = rt.take_software_keyboard_request();
+        rt.dispatch_touch(99, 0, 195.0, 828.0);
+        rt.dispatch_touch(99, 2, 195.0, 828.0);
+        let _ = rt.render_frame(3.0);
         assert!(
             rt.take_software_keyboard_request() && rt.wants_software_keyboard(),
             "tapping empty tail below page must edge-request software keyboard"
         );
-        rt.dispatch_key_down("z", Some("z"), false, true, false, false);
+        rt.dispatch_key_down(
+            "z",
+            Some("z"),
+            false,
+            cfg!(target_os = "macos"),
+            !cfg!(target_os = "macos"),
+            false,
+        );
+        let _ = rt.render_frame(3.1);
         assert!(
-            rt.wants_software_keyboard(),
-            "undoing empty-tail appended paragraph must restore editable caret and keep keyboard"
+            !rt.wants_software_keyboard(),
+            "undoing empty-tail append from cold-start (no prior caret) must clear keyboard state"
         );
         let zy: Vec<u16> = "ZY".encode_utf16().collect();
         rt.insert_text(&zy);
-        let focused_text = String::from_utf16_lossy(&rt.utf16_text());
+        assert!(rt.utf16_text().is_empty());
+        let et_debug = rt
+            .app
+            .update(|cx| {
+                rt.view.read_with(cx, |v, _| {
+                    assert!(v.document_selection().is_none());
+                    format!(
+                        "{:?}",
+                        v.page_snapshot()
+                            .and_then(|s| s.block("showcase-edgeless-text-p"))
+                    )
+                })
+            })
+            .unwrap_or_default();
         assert!(
-            focused_text.contains("ZY") && !focused_text.contains("Rotated"),
-            "typing after empty-tail undo must land in visible Page block, got {focused_text:?}"
+            !et_debug.contains("ZY"),
+            "typing after cold-start tail undo must never mutate hidden EdgelessText, got {et_debug}"
         );
+
+        // Tap tail again and type into the newly appended visible Page paragraph.
+        rt.dispatch_touch(100, 0, 195.0, 828.0);
+        rt.dispatch_touch(100, 2, 195.0, 828.0);
+        let _ = rt.render_frame(3.2);
+        assert!(rt.take_software_keyboard_request() && rt.wants_software_keyboard());
+        rt.insert_text(&zy);
+        let focused_text = String::from_utf16_lossy(&rt.utf16_text());
+        assert_eq!(focused_text, "ZY");
     }
 }

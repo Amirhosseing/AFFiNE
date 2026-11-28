@@ -52,6 +52,7 @@ impl Overlays {
     pub fn pointer_pressed(&mut self, now_ms: f64) {
         self.close_slash(now_ms);
         self.close_linked_doc(now_ms);
+        self.close_link_popup(now_ms);
         self.close_context_menu(now_ms);
         self.close_link_field();
         self.close_equation_editor_at(now_ms);
@@ -155,12 +156,15 @@ impl Overlays {
             utf16_offset,
             query: String::new(),
             selected: 0,
+            submenu_open: false,
+            submenu_selected: 0,
             query_in_document: in_document,
             anchor_world,
             scroll: 0.0,
             reveal_selected: true,
             presence,
             rect: None,
+            submenu_rect: None,
         });
     }
 
@@ -187,6 +191,8 @@ impl Overlays {
                     menu.query = query;
                     menu.query_in_document = in_document;
                     menu.selected = 0;
+                    menu.submenu_open = false;
+                    menu.submenu_selected = 0;
                     menu.reveal_selected = true;
                 }
                 true
@@ -224,8 +230,11 @@ impl Overlays {
                     // A pointer on an open popover does not reach the blocks under it.
                     let shielded = [
                         self.slash_menu().and_then(|menu| menu.rect),
+                        self.slash_menu().and_then(|menu| menu.submenu_rect),
                         self.linked_doc_menu().and_then(|menu| menu.rect),
+                        self.link_popup().and_then(|popup| popup.rect),
                         self.open_toolbar().and_then(|toolbar| toolbar.rect),
+                        self.open_toolbar().and_then(|toolbar| toolbar.submenu_rect),
                         self.equation_editor().and_then(|editor| editor.rect),
                         self.bookmark_prompt().and_then(|prompt| prompt.rect),
                         self.context_menu().and_then(|menu| menu.rect),
@@ -305,16 +314,15 @@ impl Overlays {
             OverlayEvent::CloseSlashMenu => {
                 effects.redraw = self.close_slash(now_ms);
             }
-            OverlayEvent::SlashHover(index) => {
-                if let Some(menu) = self.open_slash_mut()
-                    && menu.selected != index
-                {
-                    menu.selected = index;
-                    effects.redraw = true;
-                }
-            }
+            OverlayEvent::SlashHover(index) => self.slash_hover(index, &mut effects),
             OverlayEvent::SlashExecute(index) => {
                 self.execute_slash(Some(index), now_ms, &mut effects);
+            }
+            OverlayEvent::SlashSubmenuHover(index) => {
+                self.slash_submenu_hover(index, &mut effects);
+            }
+            OverlayEvent::SlashSubmenuExecute(index) => {
+                self.execute_slash_submenu(Some(index), now_ms, &mut effects);
             }
             OverlayEvent::SlashScroll(delta) => {
                 if let Some(menu) = self.open_slash_mut() {
@@ -326,6 +334,27 @@ impl Overlays {
             // The selection is the editor's; the view sets it there.
             OverlayEvent::SetSelection(_) => {}
             OverlayEvent::Format(action) => self.format(action, &mut effects),
+            OverlayEvent::FormatTurnInto(command) => {
+                self.close_toolbar_submenu();
+                effects.edits.push(DocEdit::TurnInto(command));
+                effects.redraw = true;
+            }
+            OverlayEvent::FormatTextColor(color) => {
+                self.close_toolbar_submenu();
+                effects.edits.push(DocEdit::ColorMark {
+                    key: "color",
+                    value: color.fg_css_var(),
+                });
+                effects.redraw = true;
+            }
+            OverlayEvent::FormatBgColor(color) => {
+                self.close_toolbar_submenu();
+                effects.edits.push(DocEdit::ColorMark {
+                    key: "background",
+                    value: color.bg_css_var(),
+                });
+                effects.redraw = true;
+            }
             OverlayEvent::LinkApply => self.apply_link(false, &mut effects),
             OverlayEvent::LinkRemove => self.apply_link(true, &mut effects),
             OverlayEvent::Paste(text) => effects.redraw = self.link_insert(&text),
@@ -449,6 +478,15 @@ impl Overlays {
                     effects.redraw = true;
                 }
             }
+            OverlayEvent::LinkedDocScroll(delta) => {
+                if let Some(menu) = self.linked_doc_menu_mut() {
+                    menu.scroll = (menu.scroll - delta).max(0.0);
+                    effects.redraw = true;
+                }
+            }
+            OverlayEvent::CloseLinkPopup => {
+                effects.redraw = self.close_link_popup(now_ms);
+            }
             OverlayEvent::CloseContextMenu => {
                 effects.redraw = self.close_context_menu(now_ms);
             }
@@ -458,6 +496,7 @@ impl Overlays {
             | OverlayEvent::LinkedDocSelect(_)
             | OverlayEvent::CloseLinkedDocMenu
             | OverlayEvent::CreateLinkedDoc { .. }
+            | OverlayEvent::LinkPopupAction(_)
             | OverlayEvent::SetKeyboardToolbarVisible(_)
             | OverlayEvent::KeyboardToolbar(_)
             | OverlayEvent::InsertImageBytes { .. }
@@ -589,76 +628,20 @@ impl Overlays {
             return effects;
         }
 
-        let allow_database = !self.database_readonly;
-        let Some(menu) = self.open_slash_mut() else {
+        if key == "escape" && self.close_toolbar_submenu() {
+            effects.handled = true;
+            effects.redraw = true;
             return effects;
-        };
-        let count = filter_slash_items_for(&menu.query, allow_database).len();
-        effects.handled = true;
-        effects.redraw = true;
-        match key {
-            // `Tab` and `Shift+Tab` step through the items like the arrows, and never
-            // reach the block.
-            "down" | "up" | "tab" if count > 0 => {
-                let back = key == "up" || (key == "tab" && shift);
-                menu.selected = (menu.selected + if back { count - 1 } else { 1 }) % count;
-                menu.reveal_selected = true;
-            }
-            // When triggered in-document with no matching items (popover hidden), `Enter`,
-            // `Up`, and `Down` close the menu and pass through to the editor.
-            "enter" | "up" | "down" if count == 0 && menu.query_in_document => {
-                self.close_slash(now_ms);
-                effects.handled = false;
-            }
-            "tab" => {}
-            "enter" if count > 0 => self.execute_slash(None, now_ms, &mut effects),
-            "enter" | "escape" => {
-                self.close_slash(now_ms);
-            }
-            // Text typed after the `/` in the document is the editor's to edit.
-            _ if menu.query_in_document => {
-                effects.handled = false;
-                effects.redraw = false;
-            }
-            "down" | "up" => {}
-            "backspace" => {
-                if menu.query.pop().is_none() {
-                    self.close_slash(now_ms);
-                } else {
-                    menu.selected = 0;
-                    menu.reveal_selected = true;
-                }
-            }
-            _ => match typed_text(keystroke, secondary) {
-                Some(text) => {
-                    menu.query.push_str(&text);
-                    menu.selected = 0;
-                    menu.reveal_selected = true;
-                }
-                None => {
-                    effects.handled = false;
-                    effects.redraw = false;
-                }
-            },
         }
-        effects
-    }
 
-    fn execute_slash(&mut self, index: Option<usize>, now_ms: f64, effects: &mut OverlayEffects) {
-        let Some(menu) = self.slash_menu() else {
-            return;
-        };
-        let items = filter_slash_items_for(&menu.query, !self.database_readonly);
-        let Some(item) = items.get(index.unwrap_or(menu.selected)) else {
-            return;
-        };
-        effects.edits.push(DocEdit::Slash {
-            block_id: menu.block_id.clone(),
-            command: item.command,
-            typed: menu.query_in_document,
-        });
-        self.close_slash(now_ms);
-        effects.redraw = true;
+        if key == "escape" && self.close_link_popup(now_ms) {
+            effects.handled = true;
+            effects.redraw = true;
+            return effects;
+        }
+
+        self.slash_key_down(keystroke, secondary, now_ms, &mut effects);
+        effects
     }
 
     /// Scroll the unwrapped code block under a screen-space point sideways. Returns whether
@@ -746,6 +729,11 @@ impl Overlays {
             menu.presence.gone(now_ms) || layout.block(&menu.block_id).is_none()
         }) {
             self.linked_doc = None;
+        }
+        if self.link_popup.as_ref().is_some_and(|popup| {
+            popup.presence.gone(now_ms) || layout.block(popup.target.block_id()).is_none()
+        }) {
+            self.link_popup = None;
         }
         self.sync_toolbar(scene.selection, now_ms);
         if self

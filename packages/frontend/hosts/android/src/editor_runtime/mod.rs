@@ -543,6 +543,11 @@ mod tests {
             "request_animation_frame() called inside render_frame() must preserve is_dirty() == true"
         );
         rt.set_mode(PlaygroundMode::Page);
+        let _ = rt.app.update(|cx| {
+            let _ = rt
+                .view
+                .update(cx, |v, w, cx| v.focus_first_text_block(w, cx));
+        });
         let _ = rt.render_frame();
 
         // 3. Block-start deleteSurroundingText(1, 0) bridges to structural Backspace (merges blocks).
@@ -556,5 +561,50 @@ mod tests {
             "Alpha",
             "deleteSurroundingText(1, 0) at block start must bridge to structural Backspace"
         );
+    }
+
+    #[test]
+    fn android_touch_cold_start_showcase_checkbox_and_halo_do_not_request_keyboard() {
+        let mut rt =
+            AndroidEditorRuntime::new(412.0, 915.0, 2.625, FormFactor::Phone, true).expect("rt");
+        let _ = rt.render_frame();
+        assert!(
+            !rt.wants_software_keyboard() && !rt.take_software_keyboard_request(),
+            "cold-start showcase on Android Phone must not pre-arm software keyboard"
+        );
+
+        let _ = rt.app.update(|cx| {
+            let _ = rt.view.update(cx, |v, _, cx| {
+                assert!(v.scroll_to_block("showcase-todo-open", cx));
+            });
+        });
+        rt.window.request_frame_now();
+        let (inner_x, halo_x, check_y, scroll_before) = rt
+            .app
+            .update(|cx| {
+                rt.view.read_with(cx, |v, _| {
+                    let layout = v.flow_layout().expect("layout");
+                    let b = layout.block("showcase-todo-open").expect("todo-open");
+                    let col_x = ((412.0 - b.rect().w) * 0.5).max(0.0);
+                    let sy = playground::TOPBAR_HEIGHT + b.y - v.scroll_offset() + 12.0;
+                    (col_x + b.x + 12.0, col_x + b.x - 6.0, sy, v.scroll_offset())
+                })
+            })
+            .expect("coords");
+        assert!(scroll_before > 50.0);
+
+        rt.dispatch_touch(1, 0, inner_x, check_y);
+        rt.dispatch_touch(1, 2, inner_x, check_y);
+        assert!(!rt.take_software_keyboard_request() && !rt.wants_software_keyboard());
+
+        rt.dispatch_touch(2, 0, halo_x, check_y);
+        rt.dispatch_touch(2, 2, halo_x, check_y);
+        assert!(!rt.take_software_keyboard_request() && !rt.wants_software_keyboard());
+
+        let scroll_after = rt
+            .app
+            .update(|cx| rt.view.read_with(cx, |v, _| v.scroll_offset()))
+            .unwrap_or(0.0);
+        assert!((scroll_after - scroll_before).abs() < 1.0);
     }
 }

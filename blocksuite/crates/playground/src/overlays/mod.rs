@@ -4,6 +4,7 @@ mod view;
 mod view_context_menu;
 mod view_edits;
 mod view_embed_controls;
+mod view_link_popup;
 mod view_linked_doc;
 mod view_mobile;
 pub use view_mobile::DatabaseRecordSheetState;
@@ -11,6 +12,8 @@ pub use view_mobile::DatabaseRecordSheetState;
 mod tests_b6;
 #[cfg(test)]
 mod tests_b6_r2;
+#[cfg(test)]
+mod tests_e1;
 mod view_scrollbar;
 mod view_slash_blocks;
 mod view_table_cell;
@@ -62,24 +65,36 @@ mod tests {
         SnapshotRect, TouchPhase, WindowBounds, WindowHandle, WindowOptions, audit_frame_snapshot,
     };
 
-    struct Session {
-        platform: Rc<HeadlessPlatform>,
-        app: ApplicationHandle,
-        window: WindowHandle<PlaygroundView>,
-        headless: HeadlessWindow,
+    pub(super) struct Session {
+        pub(super) platform: Rc<HeadlessPlatform>,
+        pub(super) app: ApplicationHandle,
+        pub(super) window: WindowHandle<PlaygroundView>,
+        pub(super) headless: HeadlessWindow,
     }
 
-    fn open(width: u32, height: u32, theme: PlaygroundTheme) -> Session {
+    pub(super) fn open(width: u32, height: u32, theme: PlaygroundTheme) -> Session {
+        open_with_options(
+            width,
+            height,
+            PlaygroundOptions {
+                theme,
+                ..PlaygroundOptions::default()
+            },
+        )
+    }
+
+    pub(super) fn open_with_options(
+        width: u32,
+        height: u32,
+        options: PlaygroundOptions,
+    ) -> Session {
         let platform = HeadlessPlatform::new(width, height, 1.0);
         let handle_cell: Rc<RefCell<Option<WindowHandle<PlaygroundView>>>> =
             Rc::new(RefCell::new(None));
         let handle_out = handle_cell.clone();
+        let touch = options.form_factor.is_touch_form_factor();
         let app = Application::with_platform(platform.clone()).run_embedded(move |cx| {
             register_bundled_fonts(cx).expect("register bundled fonts");
-            let options = PlaygroundOptions {
-                theme,
-                ..PlaygroundOptions::default()
-            };
             let window = cx
                 .open_window(
                     WindowOptions {
@@ -89,7 +104,12 @@ mod tests {
                         ))),
                         ..WindowOptions::default()
                     },
-                    |_, cx| cx.new(|cx| PlaygroundView::with_options(options, cx)),
+                    |window, cx| {
+                        if touch {
+                            window.set_touch_gestures_enabled(true);
+                        }
+                        cx.new(|cx| PlaygroundView::with_options(options, cx))
+                    },
                 )
                 .expect("open headless window");
             *handle_out.borrow_mut() = Some(window);
@@ -113,7 +133,7 @@ mod tests {
     }
 
     impl Session {
-        fn frame(&self) -> FrameSnapshot {
+        pub(super) fn frame(&self) -> FrameSnapshot {
             self.headless.request_frame();
             self.app.update(|cx| {
                 self.window
@@ -141,7 +161,7 @@ mod tests {
                 .update(|cx| self.window.update(cx, f).expect("update view"))
         }
 
-        fn overlay(&self, event: OverlayEvent) {
+        pub(super) fn overlay(&self, event: OverlayEvent) {
             self.update(|view, window, cx| view.dispatch_overlay(event, window, cx));
         }
 
@@ -156,7 +176,7 @@ mod tests {
         }
 
         /// The platform's undo shortcut.
-        fn undo(&self) {
+        pub(super) fn undo(&self) {
             self.keystroke(Keystroke {
                 modifiers: Modifiers {
                     platform: true,
@@ -190,7 +210,7 @@ mod tests {
         }
 
         /// Let every overlay transition finish, and return the frame after it.
-        fn settle(&self) -> FrameSnapshot {
+        pub(super) fn settle(&self) -> FrameSnapshot {
             self.frame();
             self.platform.run_until_parked();
             self.platform.advance_clock(Duration::from_millis(200));
@@ -198,7 +218,7 @@ mod tests {
             self.frame()
         }
 
-        fn click(&self, snapshot: &FrameSnapshot, id: &str) {
+        pub(super) fn click(&self, snapshot: &FrameSnapshot, id: &str) {
             let bounds = element(snapshot, id).bounds;
             self.headless.simulate_click(point(
                 px(bounds.x + bounds.width * 0.5),
@@ -220,7 +240,7 @@ mod tests {
         }
 
         /// Press a named key (`enter`, `up`) or type a single character.
-        fn key(&self, key: &str) {
+        pub(super) fn key(&self, key: &str) {
             self.keystroke(Keystroke {
                 modifiers: Modifiers::default(),
                 key: key.to_string(),
@@ -347,7 +367,7 @@ mod tests {
             });
         }
 
-        fn pointer(&self, x: f32, y: f32, pressed: bool) {
+        pub(super) fn pointer(&self, x: f32, y: f32, pressed: bool) {
             self.headless
                 .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
                     position: point(px(x), px(y)),
@@ -394,7 +414,7 @@ mod tests {
             self.platform.run_until_parked();
         }
 
-        fn node(&self, block_id: &str) -> Option<BlockNode> {
+        pub(super) fn node(&self, block_id: &str) -> Option<BlockNode> {
             self.view(|view, _| {
                 view.page_snapshot()
                     .and_then(|snapshot| snapshot.block(block_id))
@@ -408,7 +428,7 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        fn text(&self, block_id: &str) -> RichText {
+        pub(super) fn text(&self, block_id: &str) -> RichText {
             self.node(block_id)
                 .and_then(|node| block_text(&node).cloned())
                 .unwrap_or_else(|| panic!("{block_id} has no text"))
@@ -456,7 +476,10 @@ mod tests {
         }
     }
 
-    fn element<'a>(snapshot: &'a FrameSnapshot, id: &str) -> &'a ui::DebugElementSnapshot {
+    pub(super) fn element<'a>(
+        snapshot: &'a FrameSnapshot,
+        id: &str,
+    ) -> &'a ui::DebugElementSnapshot {
         snapshot
             .elements
             .get(id)
@@ -664,9 +687,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(headers, ["Basic", "List", "Content & Media"]);
-        // BlockSuite's order: text, the headings, code, quote, divider, new doc, linked doc,
-        // lists, then content & database items.
+        assert_eq!(headers, ["Basic", "List", "Page", "Content & Media"]);
+        // BlockSuite's order: Basic (text, headings, code, quote, divider), List, Page (new doc,
+        // linked doc), then Content & Media (table, equation, database).
         assert_eq!(
             ids(""),
             [
@@ -680,12 +703,12 @@ mod tests {
                 "code",
                 "quote",
                 "divider",
-                "new_doc",
-                "linked_doc",
                 "bulleted",
                 "numbered",
                 "todo",
                 "toggle",
+                "new_doc",
+                "linked_doc",
                 "table",
                 "equation",
                 "database"
@@ -816,8 +839,8 @@ mod tests {
         assert_eq!(menu.bounds.x, block.x);
         assert_eq!(menu.bounds.y, block.bottom() + POPOVER_GAP);
         assert_eq!(menu.bounds.width, SLASH_MENU_WIDTH);
-        // The query row, the capped list, and the padding around them; no border.
-        assert_eq!(menu.bounds.height, 28.0 + SLASH_LIST_MAX_HEIGHT + 8.0);
+        // Capped at SLASH_MENU_MAX_HEIGHT (390 px) with internal list scrolling; no border.
+        assert_eq!(menu.bounds.height, SLASH_MENU_MAX_HEIGHT);
         let first_item = element(&opened, "overlay.slash_menu.item.text");
         assert!(first_item.focused && first_item.interactive);
         // Rows sit flush inside the padding and round concentrically with the menu.
@@ -2343,7 +2366,7 @@ mod tests {
         assert_eq!(selected(), Some(1));
         session.shift("tab");
         session.shift("tab");
-        assert_eq!(selected(), Some(SLASH_ITEMS.len() - 1));
+        assert_eq!(selected(), Some(slash_entries_for("", true).len() - 1));
         assert_eq!(session.written(), written);
         assert_eq!(parent(&session), place);
 

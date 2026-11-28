@@ -708,7 +708,6 @@ impl FlowPass<'_> {
         self.push_caption(&mut body, caption);
         body
     }
-
 }
 
 /// Host of a URL without scheme, credentials, port or path; the input itself if it has none.

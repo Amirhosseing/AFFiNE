@@ -17,7 +17,7 @@ use ui::{
 use crate::{
     FormFactor, HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundView,
     editor_session::{DocPoint, DocumentSelection},
-    overlays::OverlayEvent,
+    overlays::{LinkPopupAction, OverlayEvent},
     room_client::DocState,
 };
 
@@ -431,6 +431,16 @@ fn linked_doc_reference_chip_and_embed_card_switch_active_document() {
             w,
             cx,
         );
+    });
+    h.pump();
+    // Edit-mode single click opens reference-popup without accidental jump; Open navigates.
+    assert_eq!(
+        h.view(|v, _, _| v.active_doc_id().map(str::to_string)),
+        Some(HOME_PAGE_ID.into())
+    );
+    assert!(h.view(|v, _, _| v.overlays().link_popup().is_some()));
+    h.view(|v, w, cx| {
+        v.dispatch_overlay(OverlayEvent::LinkPopupAction(LinkPopupAction::Open), w, cx);
     });
     h.pump();
     h.view(|v, w, cx| {

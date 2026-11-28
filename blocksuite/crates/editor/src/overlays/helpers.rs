@@ -172,6 +172,7 @@ impl Overlays {
         self.chevrons.clear();
         self.todo_pulses.clear();
         self.linked_doc = None;
+        self.link_popup = None;
         self.equation = None;
         self.bookmark = None;
         self.context_menu = None;
@@ -191,6 +192,10 @@ impl Overlays {
                 .linked_doc
                 .as_ref()
                 .is_some_and(|menu| menu.presence.in_flight(now_ms) || menu.presence.closing)
+            || self
+                .link_popup
+                .as_ref()
+                .is_some_and(|popup| popup.presence.in_flight(now_ms) || popup.presence.closing)
             || self.toolbar.as_ref().is_some_and(|toolbar| {
                 toolbar.presence.in_flight(now_ms) || toolbar.presence.closing
             })
