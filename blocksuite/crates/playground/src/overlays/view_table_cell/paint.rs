@@ -444,6 +444,7 @@ impl PlaygroundView {
         &self,
         layout: &FlowLayout,
         v: PageViewport,
+        viewport_width: f32,
         palette: &Palette,
         cx: &mut ui::Context<Self>,
     ) -> Option<ui::AnyElement> {
@@ -459,7 +460,7 @@ impl PlaygroundView {
         if cell_bottom < v.scroll_y || cell_top > v.scroll_y + v.height {
             return None;
         }
-        let touch = self.form_factor != crate::FormFactor::Desktop;
+        let touch = self.form_factor != crate::FormFactor::Desktop || viewport_width < 600.0;
         let btn_h = if touch { 36.0 } else { 24.0 };
         let btn_min_w = if touch { 44.0 } else { 0.0 };
         let bar_h = if touch { 44.0 } else { 32.0 };
@@ -472,7 +473,7 @@ impl PlaygroundView {
                 (max_r.max(c.rect.right()), max_b.max(c.rect.bottom()))
             });
         let side_x = v.column_x + block.x + table_right + 10.0;
-        let (bar_x, raw_y) =
+        let (raw_bar_x, raw_y) =
             if table_right > 0.0 && side_x + bar_w <= v.column_x + block.body.width + 24.0 {
                 (side_x, block.y)
             } else {
@@ -498,6 +499,8 @@ impl PlaygroundView {
                     (bar_x, docked)
                 }
             };
+        let max_x = (viewport_width - bar_w - 8.0).max(8.0);
+        let bar_x = raw_bar_x.clamp(8.0, max_x);
         // Keep the toolbar pinned at `8px` below the topbar when a tall table's top scrolls
         // out of view while its focused cell remains visible.
         let max_y = (v.height - bar_h - 8.0).max(8.0);

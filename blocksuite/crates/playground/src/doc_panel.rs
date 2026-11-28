@@ -45,27 +45,29 @@ pub fn extract_toc_headings(snapshot: &PageSnapshot) -> Vec<TocHeading> {
     let Some(root) = &snapshot.root else {
         return out;
     };
-    for node in root.walk() {
-        if let BlockContent::Paragraph { kind, text, .. } = &node.content {
-            let level = match kind {
-                ParagraphType::H1 => 1,
-                ParagraphType::H2 => 2,
-                ParagraphType::H3 => 3,
-                ParagraphType::H4 => 4,
-                ParagraphType::H5 => 5,
-                ParagraphType::H6 => 6,
-                _ => continue,
-            };
-            let title = text.plain.trim();
-            out.push(TocHeading {
-                block_id: node.id.clone(),
-                level,
-                text: if title.is_empty() {
-                    format!("Heading {level}")
-                } else {
-                    title.to_string()
-                },
-            });
+    for note in root.children.iter().filter(|n| n.is_page_visible_note()) {
+        for node in note.walk() {
+            if let BlockContent::Paragraph { kind, text, .. } = &node.content {
+                let level = match kind {
+                    ParagraphType::H1 => 1,
+                    ParagraphType::H2 => 2,
+                    ParagraphType::H3 => 3,
+                    ParagraphType::H4 => 4,
+                    ParagraphType::H5 => 5,
+                    ParagraphType::H6 => 6,
+                    _ => continue,
+                };
+                let title = text.plain.trim();
+                out.push(TocHeading {
+                    block_id: node.id.clone(),
+                    level,
+                    text: if title.is_empty() {
+                        format!("Heading {level}")
+                    } else {
+                        title.to_string()
+                    },
+                });
+            }
         }
     }
     out
@@ -85,9 +87,13 @@ pub fn compute_doc_stats(
         stats.chars += s.chars().count();
         stats.words += s.split_whitespace().count();
     };
-    for node in root.walk() {
-        stats.blocks += 1;
-        collect_node_stats(node, &mut stats.headings, &mut count_text, &mut ref_ids);
+    stats.blocks += 1;
+    collect_node_stats(root, &mut stats.headings, &mut count_text, &mut ref_ids);
+    for note in root.children.iter().filter(|n| n.is_page_visible_note()) {
+        for node in note.walk() {
+            stats.blocks += 1;
+            collect_node_stats(node, &mut stats.headings, &mut count_text, &mut ref_ids);
+        }
     }
     stats.linked_docs = ref_ids
         .into_iter()
@@ -488,7 +494,31 @@ impl PlaygroundView {
                         .items_center()
                         .gap(px(4.0))
                         .child(tab_btn("outline", "Outline", DocPanelTab::Outline))
-                        .child(tab_btn("info", "Doc Info", DocPanelTab::Info)),
+                        .child(tab_btn("info", "Doc Info", DocPanelTab::Info))
+                        .child(
+                            div()
+                                .id("doc-panel-close")
+                                .flex_none()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_secondary)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.doc_panel_tab = None;
+                                    cx.notify();
+                                }))
+                                .snapshot("overlay.doc_panel.close", Some("overlay.doc_panel"))
+                                .snapshot_text("Close")
+                                .child("×"),
+                        ),
                 )
                 .child(body)
                 .into_any_element(),

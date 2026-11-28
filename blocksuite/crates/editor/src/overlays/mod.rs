@@ -454,6 +454,11 @@ pub enum OverlayEvent {
     OpenEmbedDoc {
         page_id: String,
     },
+    /// Switch to Edgeless mode and fit the camera to the `Frame` / `Group` referenced by an
+    /// `affine:surface-ref` card.
+    JumpToSurfaceRef {
+        reference: String,
+    },
     /// Touch long-press at window coordinates `(x, y)` to select the ICU word under the finger.
     LongPressWord {
         x: f32,

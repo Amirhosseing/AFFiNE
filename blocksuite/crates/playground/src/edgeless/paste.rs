@@ -25,16 +25,47 @@ impl PlaygroundView {
     pub(crate) fn paste_edgeless_clipboard_item(
         &mut self,
         item: &ui::ClipboardItem,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(payload) = extract_edgeless_payload_from_item(item) else {
-            return false;
-        };
         let mut surface_elems = Vec::new();
         let mut note_blocks: Vec<Map<String, Value>> = Vec::new();
-        if !collect_edgeless_items(&payload, &mut surface_elems, &mut note_blocks) {
+        let mut loose_blocks: Vec<Map<String, Value>> = Vec::new();
+        if let Some(payload) = extract_edgeless_payload_from_item(item) {
+            if !collect_edgeless_items(
+                &payload,
+                &mut surface_elems,
+                &mut note_blocks,
+                &mut loose_blocks,
+            ) {
+                return false;
+            }
+        } else if let Some(fallback) = extract_edgeless_fallback_blocks(item) {
+            loose_blocks = fallback;
+        } else {
             return false;
+        }
+        if !loose_blocks.is_empty() {
+            if !loose_blocks
+                .iter()
+                .all(|block| validate_note_block_tree(block, false, 0))
+            {
+                return false;
+            }
+            let vp = window.viewport_size();
+            let vp_size = ui::size(
+                vp.width.max(ui::px(1.0)),
+                (vp.height - ui::px(crate::TOPBAR_HEIGHT)).max(ui::px(1.0)),
+            );
+            let (cx_w, cy_w) = self.edgeless.camera.viewport_center_world(vp_size);
+            let note_w = 448.0_f64;
+            let note_h = 120.0_f64;
+            let nx = f64::from(cx_w) - note_w * 0.5 - PASTE_OFFSET;
+            let ny = f64::from(cy_w) - note_h * 0.5 - PASTE_OFFSET;
+            note_blocks.push(wrap_blocks_in_note(
+                loose_blocks,
+                format!("[{nx:.1},{ny:.1},{note_w:.0},{note_h:.0}]"),
+            ));
         }
         if surface_elems.is_empty() && note_blocks.is_empty() {
             return false;
@@ -294,15 +325,59 @@ fn parse_json_or_lz_value(v: &Value) -> Option<Value> {
     }
 }
 
+fn extract_edgeless_fallback_blocks(item: &ui::ClipboardItem) -> Option<Vec<Map<String, Value>>> {
+    if item.metadata().is_none()
+        && let Some(raw) = item.text()
+    {
+        let trimmed = raw.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && serde_json::from_str::<Value>(trimmed).is_ok()
+        {
+            return None;
+        }
+    }
+    let (mut slice, rich) = crate::clipboard::read_slice(item)?;
+    if !rich
+        && let Some(raw) = item.text()
+        && let Some((md_slice, _)) = crate::editor_session::plain_text_paste_slice(&raw)
+    {
+        slice = md_slice;
+    }
+    let blocks: Vec<Map<String, Value>> = slice
+        .content
+        .iter()
+        .filter_map(|b| serde_json::to_value(b).ok()?.as_object().cloned())
+        .collect();
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+fn wrap_blocks_in_note(children: Vec<Map<String, Value>>, xywh: String) -> Map<String, Value> {
+    let mut props = Map::new();
+    props.insert("xywh".to_string(), Value::String(xywh));
+    props.insert("displayMode".to_string(), Value::String("both".to_string()));
+    let mut note = Map::new();
+    note.insert(
+        "flavour".to_string(),
+        Value::String("affine:note".to_string()),
+    );
+    note.insert("props".to_string(), Value::Object(props));
+    note.insert(
+        "children".to_string(),
+        Value::Array(children.into_iter().map(Value::Object).collect()),
+    );
+    note
+}
+
 fn collect_edgeless_items(
     root: &Value,
     surface_out: &mut Vec<Map<String, Value>>,
     notes_out: &mut Vec<Map<String, Value>>,
+    loose_out: &mut Vec<Map<String, Value>>,
 ) -> bool {
     match root {
         Value::Array(items) => {
             for item in items {
-                if !collect_edgeless_items(item, surface_out, notes_out) {
+                if !collect_edgeless_items(item, surface_out, notes_out, loose_out) {
                     return false;
                 }
             }
@@ -315,14 +390,14 @@ fn collect_edgeless_items(
                     && let Some(parsed) = parse_json_or_lz_value(inner)
                 {
                     unwrapped_wrapper = true;
-                    if !collect_edgeless_items(&parsed, surface_out, notes_out) {
+                    if !collect_edgeless_items(&parsed, surface_out, notes_out, loose_out) {
                         return false;
                     }
                 }
             }
             if let Some(inner) = obj.get("blocksuite/surface")
                 && let Some(parsed) = parse_json_or_lz_value(inner)
-                && !collect_edgeless_items(&parsed, surface_out, notes_out)
+                && !collect_edgeless_items(&parsed, surface_out, notes_out, loose_out)
             {
                 return false;
             }
@@ -342,7 +417,13 @@ fn collect_edgeless_items(
                 return true;
             }
 
-            if obj.get("flavour").is_none() && obj.get("type").and_then(Value::as_str).is_some() {
+            if obj.get("flavour").is_none()
+                && !has_sibling_lists
+                && obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t != "slice")
+            {
                 surface_out.push(obj.clone());
                 return true;
             }
@@ -365,6 +446,10 @@ fn collect_edgeless_items(
                     notes_out.push(obj.clone());
                     return true;
                 }
+                if is_allowed_note_child_flavour(flavour) {
+                    loose_out.push(obj.clone());
+                    return true;
+                }
                 return false;
             }
 
@@ -376,7 +461,7 @@ fn collect_edgeless_items(
             for list_key in ["blocks", "content", "children"] {
                 if let Some(arr) = obj.get(list_key).and_then(Value::as_array) {
                     for item in arr {
-                        if !collect_edgeless_items(item, surface_out, notes_out) {
+                        if !collect_edgeless_items(item, surface_out, notes_out, loose_out) {
                             return false;
                         }
                     }

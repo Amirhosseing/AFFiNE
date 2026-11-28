@@ -2308,4 +2308,386 @@ mod cases {
             "readonly wide table must have 0px toolbar reserve (ro={ro_h}, unfocused={unfocused_h})"
         );
     }
+
+    #[test]
+    fn s4_live_retest_fixes_end_to_end() {
+        use serde_json::json;
+        use ui::EntityInputHandler;
+
+        let mut state = DocState::new("s4-live-retest", 91).unwrap();
+        state.workspace.initialize_meta().unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "S4 Retest", 1)
+            .unwrap();
+        {
+            let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "S4 Retest".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block("surf", BlockSpec::Surface, Some("root"), None, 2)
+                .unwrap();
+            page.add_block(
+                "frame-target",
+                BlockSpec::Frame {
+                    title: "Target Frame".into(),
+                    xywh: Some("[800,600,400,300]".into()),
+                    presentation_index: Some("a0".into()),
+                },
+                Some("surf"),
+                None,
+                3,
+            )
+            .unwrap();
+            page.add_block(
+                "et-hidden",
+                BlockSpec::EdgelessText {
+                    xywh: Some("[10,10,200,40]".into()),
+                },
+                Some("surf"),
+                None,
+                4,
+            )
+            .unwrap();
+            page.add_block(
+                "et-h1",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::H1,
+                    text: "Hidden EdgelessText Heading".into(),
+                },
+                Some("et-hidden"),
+                None,
+                5,
+            )
+            .unwrap();
+            page.add_block(
+                "edgeless-only-note",
+                BlockSpec::Note {
+                    xywh: Some("[20,20,300,120]".into()),
+                },
+                Some("root"),
+                None,
+                6,
+            )
+            .unwrap();
+            page.set_block_prop(
+                "edgeless-only-note",
+                "prop:displayMode",
+                y_octo::SessionValue::Any(y_octo::Any::String("edgeless".into())),
+                7,
+            )
+            .unwrap();
+            page.add_block(
+                "edgeless-only-h2",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::H2,
+                    text: "Hidden Spatial Note Heading".into(),
+                },
+                Some("edgeless-only-note"),
+                None,
+                8,
+            )
+            .unwrap();
+            page.add_block(
+                "page-note",
+                BlockSpec::Note {
+                    xywh: Some("[0,0,760,400]".into()),
+                },
+                Some("root"),
+                None,
+                9,
+            )
+            .unwrap();
+            page.add_block(
+                "vis-h1",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::H1,
+                    text: "Visible Page Heading".into(),
+                },
+                Some("page-note"),
+                None,
+                10,
+            )
+            .unwrap();
+            page.add_block(
+                "sref-1",
+                BlockSpec::SurfaceRef {
+                    reference: "frame-target".into(),
+                    ref_flavour: "affine:frame".into(),
+                    caption: "Jump to Target Frame".into(),
+                },
+                Some("page-note"),
+                None,
+                11,
+            )
+            .unwrap();
+            page.add_block(
+                "tbl-1",
+                BlockSpec::Table {
+                    rows: vec![vec!["A".into(), "B".into(), "C".into()]],
+                },
+                Some("page-note"),
+                None,
+                12,
+            )
+            .unwrap();
+        }
+
+        let s = TestSession::open(1280, 800, PlaygroundTheme::Light);
+        s.set_doc(state);
+        let _ = s.frame();
+
+        // 1. S4-P1-3: DocPanel excludes affine:surface & edgeless-only notes, renders close `×`,
+        //    and closes on Escape and outside click.
+        s.app.update(|cx| {
+            s.window
+                .update(cx, |v, _, cx| {
+                    let snap = v.page_snapshot().unwrap();
+                    let headings = extract_toc_headings(&snap);
+                    assert_eq!(headings.len(), 1);
+                    assert_eq!(headings[0].text, "Visible Page Heading");
+                    let stats = compute_doc_stats(&snap, &v.page_titles);
+                    assert_eq!(stats.headings, 1);
+                    v.set_doc_panel_tab(Some(DocPanelTab::Outline), cx);
+                })
+                .unwrap();
+        });
+        let panel_snap = s.frame();
+        assert!(panel_snap.elements.contains_key("overlay.doc_panel.close"));
+        s.app.update(|cx| {
+            s.window
+                .update(cx, |v, win, cx| {
+                    v.editor_key_down(
+                        &ui::KeyDownEvent {
+                            keystroke: ui::Keystroke::parse("escape").unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        },
+                        win,
+                        cx,
+                    );
+                })
+                .unwrap();
+        });
+        let after_esc = s.frame();
+        assert!(!after_esc.elements.contains_key("overlay.doc_panel"));
+
+        s.app.update(|cx| {
+            s.window
+                .update(cx, |v, _, cx| {
+                    v.set_doc_panel_tab(Some(DocPanelTab::Info), cx);
+                })
+                .unwrap();
+        });
+        let _ = s.frame();
+        s.app.update(|cx| {
+            s.window
+                .update(cx, |v, win, cx| {
+                    v.page_mouse_down(
+                        &ui::MouseDownEvent {
+                            button: ui::MouseButton::Left,
+                            position: ui::point(ui::px(200.0), ui::px(200.0)),
+                            modifiers: ui::Modifiers::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        },
+                        win,
+                        cx,
+                    );
+                    assert_eq!(v.doc_panel_tab(), None);
+                })
+                .unwrap();
+        });
+
+        // 2. S4-P1-2: sync_embeds_shielded activates during scrollbar/text drags.
+        s.app.update(|cx| {
+            s.window
+                .update(cx, |v, _, _| {
+                    v.editor.dragging = true;
+                    v.sync_embeds_shielded();
+                    assert!(v.flow.embeds_shielded);
+                    v.editor.dragging = false;
+                    v.sync_embeds_shielded();
+                    assert!(!v.flow.embeds_shielded);
+                })
+                .unwrap();
+        });
+
+        // 3. S4-P1-4: Clicking SurfaceRef switches to Edgeless and fits camera on target Frame.
+        s.app.update(|cx| {
+            s.window
+                .update(cx, |v, win, cx| {
+                    v.dispatch_overlay(
+                        OverlayEvent::JumpToSurfaceRef {
+                            reference: "frame-target".into(),
+                        },
+                        win,
+                        cx,
+                    );
+                    assert_eq!(v.mode, PlaygroundMode::Edgeless);
+                    let vp = win.viewport_size();
+                    let vp_size = ui::size(vp.width, vp.height - ui::px(crate::TOPBAR_HEIGHT));
+                    let (cx_w, cy_w) = v.edgeless.camera.viewport_center_world(vp_size);
+                    assert!(
+                        (cx_w - 1000.0).abs() < 2.0 && (cy_w - 750.0).abs() < 2.0,
+                        "camera must center on frame [800,600,400,300] (center 1000,750), got ({cx_w},{cy_w})"
+                    );
+                })
+                .unwrap();
+        });
+
+        // 4. S4-P0-3: Edgeless idle paste wraps Page block slice & plain Markdown into new Notes,
+        //    and EntityInputHandler text queries remain safe no-ops in idle Edgeless.
+        let _ = s.frame();
+        s.app.update(|cx| {
+            s.window
+                .update(cx, |v, win, cx| {
+                    assert!(v.selected_text_range(false, win, cx).is_none());
+                    v.replace_text_in_range(None, "ignored-idle-text", win, cx);
+
+                    let before_notes = v
+                        .page_snapshot()
+                        .unwrap()
+                        .root
+                        .as_ref()
+                        .unwrap()
+                        .children
+                        .iter()
+                        .filter(|c| matches!(c.content, BlockContent::Note { .. }))
+                        .count();
+
+                    // Paste Page paragraph slice (top-level non-note blocks) via EntityInputHandler::paste.
+                    let page_slice = json!({
+                        "type": "slice",
+                        "content": [{
+                            "type": "block",
+                            "id": "src-p1",
+                            "flavour": "affine:paragraph",
+                            "props": { "type": "text", "text": "Copied from Page" },
+                            "children": []
+                        }]
+                    });
+                    let clip_slice = ui::ClipboardItem::new_string_with_json_metadata(
+                        "Copied from Page".into(),
+                        json!({ crate::clipboard::SNAPSHOT_MIME: page_slice }),
+                    );
+                    v.paste(clip_slice, win, cx);
+
+                    // Paste plain Markdown via EntityInputHandler::paste.
+                    let clip_md = ui::ClipboardItem::new_string("# Pasted MD\n- bullet".into());
+                    v.paste(clip_md, win, cx);
+
+                    let snap = v.page_snapshot().unwrap();
+                    let notes: Vec<_> = snap
+                        .root
+                        .as_ref()
+                        .unwrap()
+                        .children
+                        .iter()
+                        .filter(|c| matches!(c.content, BlockContent::Note { .. }))
+                        .collect();
+                    assert_eq!(
+                        notes.len(),
+                        before_notes + 2,
+                        "idle Edgeless paste must wrap both Page slice and Markdown into new Notes"
+                    );
+                    let all_text: String = notes
+                        .iter()
+                        .flat_map(|n| n.walk())
+                        .filter_map(|b| match &b.content {
+                            BlockContent::Paragraph { text, .. }
+                            | BlockContent::List { text, .. } => Some(text.plain.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    assert!(all_text.contains("Copied from Page"), "got {all_text}");
+                    assert!(all_text.contains("Pasted MD"), "got {all_text}");
+                    assert!(all_text.contains("bullet"), "got {all_text}");
+                })
+                .unwrap();
+        });
+
+        // 5. S4-P2-1: Narrow 390x844 desktop viewport uses 44px touch height and clamps horizontally.
+        let narrow = TestSession::open(390, 844, PlaygroundTheme::Light);
+        let mut narrow_state = DocState::new("s4-narrow-table", 92).unwrap();
+        narrow_state.workspace.initialize_meta().unwrap();
+        narrow_state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Narrow Table", 1)
+            .unwrap();
+        {
+            let page = narrow_state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Narrow Table".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block("n1", BlockSpec::Note { xywh: None }, Some("root"), None, 2)
+                .unwrap();
+            page.add_block(
+                "t1",
+                BlockSpec::Table {
+                    rows: vec![vec!["Col1".into(), "Col2".into(), "Col3".into()]],
+                },
+                Some("n1"),
+                None,
+                3,
+            )
+            .unwrap();
+        }
+        narrow.set_doc(narrow_state);
+        let _ = narrow.frame();
+        narrow.app.update(|cx| {
+            narrow
+                .window
+                .update(cx, |v, win, cx| {
+                    let snap = v.page_snapshot().unwrap();
+                    let BlockContent::Table(t) = &snap.block("t1").unwrap().content else {
+                        panic!("expected table");
+                    };
+                    let row_id = t.rows[0].row_id.clone();
+                    let col_id = t.columns[0].column_id.clone();
+                    v.dispatch_overlay(
+                        OverlayEvent::FocusTableCell {
+                            block_id: "t1".into(),
+                            row_id,
+                            column_id: col_id,
+                            screen_pos: None,
+                        },
+                        win,
+                        cx,
+                    );
+                })
+                .unwrap();
+        });
+        let narrow_snap = narrow.frame();
+        let bar = narrow_snap
+            .elements
+            .get("overlay.table_toolbar")
+            .expect("narrow viewport must show table toolbar");
+        assert!(
+            (bar.bounds.height - 44.0).abs() < 0.5,
+            "narrow viewport table pill must use 44px touch height, got {}",
+            bar.bounds.height
+        );
+        assert!(
+            bar.bounds.x >= 8.0 && bar.bounds.x + bar.bounds.width <= 382.5,
+            "narrow viewport table pill must clamp inside [8, 382], got x={}, w={}",
+            bar.bounds.x,
+            bar.bounds.width
+        );
+    }
 }

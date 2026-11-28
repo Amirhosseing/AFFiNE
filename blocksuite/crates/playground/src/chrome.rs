@@ -421,7 +421,8 @@ impl PlaygroundView {
         let entity = cx.entity();
         let marks = layout.presence_marks(presences, palette, window);
         let (paint, controls) = self.overlay_page_layer(&layout, palette, window, cx);
-        let table_toolbar = self.render_table_toolbar(&layout, viewport, palette, cx);
+        let table_toolbar =
+            self.render_table_toolbar(&layout, viewport, viewport_width, palette, cx);
         let scrollbar = overlays::ScrollbarMetrics::compute(
             viewport_width,
             viewport_height,
@@ -533,6 +534,9 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if window.focused(cx).is_none() {
+            self.editor_focus.focus(window, cx);
+        }
         let Some(snapshot) = self.snapshot.clone() else {
             return div()
                 .flex_1()
@@ -613,7 +617,8 @@ impl PlaygroundView {
             toolbar,
         );
         let needs_text_input = self.edgeless.authoring.inline_edit.is_some()
-            || self.overlays.active_text_field().is_some();
+            || self.overlays.active_text_field().is_some()
+            || !self.edgeless_readonly;
         let input_overlay = needs_text_input.then(|| {
             let focus = self.editor_focus.clone();
             let entity = cx.entity();

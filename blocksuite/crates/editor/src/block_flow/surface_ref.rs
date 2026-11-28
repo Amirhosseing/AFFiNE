@@ -27,6 +27,23 @@ fn find_frame_node<'a>(root: &'a BlockNode, reference: &str) -> Option<&'a Block
         .find(|node| node.id == reference && matches!(node.content, BlockContent::Frame { .. }))
 }
 
+/// Resolve the world-space `(x, y, w, h)` bounding box of the `affine:frame` or
+/// `affine:surface` element (`Group`, `Mindmap`, `Shape`, ...) targeted by an
+/// `affine:surface-ref` block.
+pub fn surface_ref_target_bounds(
+    snapshot: &PageSnapshot,
+    reference: &str,
+) -> Option<(f32, f32, f32, f32)> {
+    let root = snapshot.root.as_ref()?;
+    if let Some(frame) = find_frame_node(root, reference)
+        && let BlockContent::Frame { xywh, .. } = &frame.content
+    {
+        return parse_xywh_rect(xywh);
+    }
+    let (external_bounds, _) = collect_spatial_bounds(root, (0.0, 0.0, 0.0, 0.0), "");
+    find_surface_target_bounds(root, reference, &external_bounds).map(|(_, rect, _)| rect)
+}
+
 /// Fallback lookup for `affine:surface-ref` pointing to a surface `Group` or individual
 /// whiteboard element (shape, text, brush, mindmap) rather than an `affine:frame` block.
 fn find_surface_target_bounds(

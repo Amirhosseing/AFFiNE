@@ -18,6 +18,9 @@ impl PlaygroundView {
             || self.overlays.bookmark_prompt().is_some()
             || self.overlays.context_menu().is_some()
             || self.overlays.active_text_field().is_some()
+            || self.overlays.dragged_block().is_some()
+            || self.scrollbar_drag.is_some()
+            || self.editor.dragging
             || self.touch_selection_menu_open;
         if self.flow.embeds_shielded != embeds_shielded {
             self.flow.embeds_shielded = embeds_shielded;
@@ -122,6 +125,29 @@ impl PlaygroundView {
                     }
                 }
                 cx.notify();
+                true
+            }
+            OverlayEvent::JumpToSurfaceRef { reference } => {
+                let target_bounds = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(|snap| crate::block_flow::surface_ref_target_bounds(snap, reference));
+                self.set_mode(crate::PlaygroundMode::Edgeless, window, cx);
+                if let Some((x, y, w, h)) = target_bounds {
+                    let vp = window.viewport_size();
+                    let vp_size = ui::size(
+                        vp.width.max(ui::px(1.0)),
+                        (vp.height - ui::px(crate::TOPBAR_HEIGHT)).max(ui::px(1.0)),
+                    );
+                    self.edgeless.camera_initialized = true;
+                    self.edgeless_camera_transition = None;
+                    self.edgeless.camera.fit_to_bounds(
+                        crate::edgeless::WorldRect { x, y, w, h },
+                        vp_size,
+                        64.0,
+                    );
+                    cx.notify();
+                }
                 true
             }
             _ => false,

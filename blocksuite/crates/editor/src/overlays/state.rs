@@ -465,6 +465,7 @@ impl Overlays {
             | OverlayEvent::TableCellMouseDown { .. }
             | OverlayEvent::AttachmentPdfPage { .. }
             | OverlayEvent::OpenEmbedDoc { .. }
+            | OverlayEvent::JumpToSurfaceRef { .. }
             | OverlayEvent::LongPressWord { .. }
             | OverlayEvent::OpenContextMenu { .. }
             | OverlayEvent::ContextMenuAction(_) => {}

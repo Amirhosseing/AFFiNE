@@ -190,6 +190,11 @@ impl PlaygroundView {
             cx.notify();
             return true;
         }
+        if key == "escape" && self.doc_panel_tab.is_some() {
+            self.doc_panel_tab = None;
+            cx.notify();
+            return true;
+        }
 
         // 1. Active inline label editor (Shape / Connector / SurfaceText / Frame title).
         if let Some(ed) = self.edgeless.authoring.label_editor_mut() {
@@ -1149,21 +1154,48 @@ mod tests {
 
                 let before_json = view.page().unwrap().export_doc_json().unwrap();
                 let before_rev = view.doc_rev;
+                let before_para_text = match &view
+                    .page_snapshot()
+                    .unwrap()
+                    .block(&para_id)
+                    .unwrap()
+                    .content
+                {
+                    BlockContent::Paragraph { text, .. } => text.plain.clone(),
+                    _ => unreachable!(),
+                };
 
-                // Idle Edgeless canvas: typing, CJK mark/unmark, and paste must be total no-ops.
+                // Idle Edgeless canvas: typing and CJK mark/unmark must be total no-ops.
                 view.replace_text_in_range(None, "q", window, cx);
                 view.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
                 view.unmark_text(window, cx);
-                view.paste(ui::ClipboardItem::new_string("leaked".into()), window, cx);
 
                 assert_eq!(
                     view.doc_rev, before_rev,
-                    "idle Edgeless must not mutate doc_rev"
+                    "idle Edgeless typing/IME must not mutate doc_rev"
                 );
                 assert_eq!(
                     view.page().unwrap().export_doc_json().unwrap(),
                     before_json,
-                    "idle Edgeless must leave doc JSON byte-identical"
+                    "idle Edgeless typing/IME must leave doc JSON byte-identical"
+                );
+
+                // Pasting plain text on an idle Edgeless canvas wraps it into a new Note
+                // without leaking into the pre-existing Page paragraph selection.
+                view.paste(ui::ClipboardItem::new_string("leaked".into()), window, cx);
+                let after_para_text = match &view
+                    .page_snapshot()
+                    .unwrap()
+                    .block(&para_id)
+                    .unwrap()
+                    .content
+                {
+                    BlockContent::Paragraph { text, .. } => text.plain.clone(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    after_para_text, before_para_text,
+                    "idle Edgeless paste must not leak into pre-existing Page paragraph"
                 );
 
                 // Image-only ClipboardItem (text() == None) paste into open label editor leaves text intact.

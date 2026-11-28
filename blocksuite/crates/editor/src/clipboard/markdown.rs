@@ -488,6 +488,22 @@ pub fn parse_inline_markdown(input: &str) -> Vec<TextDeltaOp> {
             rest = tail;
             continue;
         }
+        // Inline math $$...$$ (BlockSuite / AFFiNE double-dollar inline equation).
+        if let Some(after) = rest.strip_prefix("$$")
+            && let Some((tex, tail)) = after.split_once("$$")
+            && !tex.trim().is_empty()
+        {
+            flush(&mut plain, &mut ops);
+            ops.push(TextDeltaOp::Insert {
+                insert: TextInsert::Text(" ".to_string()),
+                format: Some(TextAttributes::from([(
+                    "latex".into(),
+                    Any::String(tex.trim().to_string()),
+                )])),
+            });
+            rest = tail;
+            continue;
+        }
         // Inline math $...$ (Pandoc/KaTeX currency guard: opening `$` not followed by space,
         // closing `$` not preceded by space and not followed by an ASCII digit).
         if let Some(after) = rest.strip_prefix('$')

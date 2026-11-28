@@ -11,6 +11,57 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
   const pendingCode = new Map();
   const cachedPdfBytes = new Map();
   const mountedHtmlEmbeds = new Map();
+  let embedsShielded = false;
+  let interactiveEmbedId = null;
+
+  function applyEmbedPointerEvents() {
+    for (const [id, entry] of mountedHtmlEmbeds.entries()) {
+      entry.iframe.style.pointerEvents =
+        !embedsShielded && interactiveEmbedId === id ? 'auto' : 'none';
+    }
+  }
+
+  function deactivateInteractiveEmbed() {
+    if (interactiveEmbedId !== null) {
+      interactiveEmbedId = null;
+      applyEmbedPointerEvents();
+    }
+  }
+
+  if (typeof globalThis.window?.addEventListener === 'function') {
+    globalThis.window.addEventListener(
+      'pointerdown',
+      event => {
+        if (embedsShielded) {
+          deactivateInteractiveEmbed();
+          return;
+        }
+        let hitId = null;
+        for (const [id, entry] of mountedHtmlEmbeds.entries()) {
+          if (entry.iframe.style.display === 'none') continue;
+          const r = entry.iframe.getBoundingClientRect();
+          if (
+            event.clientX >= r.left &&
+            event.clientX <= r.right &&
+            event.clientY >= r.top &&
+            event.clientY <= r.bottom
+          ) {
+            hitId = id;
+            break;
+          }
+        }
+        if (interactiveEmbedId !== hitId) {
+          interactiveEmbedId = hitId;
+          applyEmbedPointerEvents();
+        }
+      },
+      { capture: true }
+    );
+    globalThis.window.addEventListener('wheel', deactivateInteractiveEmbed, {
+      capture: true,
+      passive: true,
+    });
+  }
 
   function rememberPdfBytes(pdfKey, bytes) {
     if (cachedPdfBytes.has(pdfKey)) {
@@ -389,7 +440,12 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         iframe.setAttribute('referrerpolicy', 'no-referrer');
         iframe.style.position = 'absolute';
         iframe.style.border = '0';
-        iframe.style.pointerEvents = 'auto';
+        iframe.style.pointerEvents = 'none';
+        iframe.addEventListener('pointerleave', () => {
+          if (interactiveEmbedId === id) {
+            deactivateInteractiveEmbed();
+          }
+        });
         iframe.src = blobUrl;
         layer.append(iframe);
         entry = { iframe, blobUrl, html: htmlStr };
@@ -414,6 +470,9 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     unmountHtmlEmbed(id) {
       const entry = mountedHtmlEmbeds.get(id);
       if (!entry) return;
+      if (interactiveEmbedId === id) {
+        interactiveEmbedId = null;
+      }
       entry.iframe.remove();
       URL.revokeObjectURL(entry.blobUrl);
       mountedHtmlEmbeds.delete(id);
@@ -453,13 +512,15 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       }
     },
     shieldEmbeds(shielded) {
+      embedsShielded = Boolean(shielded);
+      if (embedsShielded) {
+        interactiveEmbedId = null;
+      }
       const layer = globalThis.document?.getElementById('embed-layer');
       if (!layer) return;
-      layer.style.visibility = shielded ? 'hidden' : 'visible';
+      layer.style.visibility = embedsShielded ? 'hidden' : 'visible';
       layer.style.pointerEvents = 'none';
-      for (const entry of mountedHtmlEmbeds.values()) {
-        entry.iframe.style.pointerEvents = shielded ? 'none' : 'auto';
-      }
+      applyEmbedPointerEvents();
     },
   };
 }

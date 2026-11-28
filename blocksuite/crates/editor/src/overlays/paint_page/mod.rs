@@ -435,6 +435,32 @@ impl Overlays {
                         elements.push(element.into_any_element());
                     }
                 }
+                FlowKind::SurfaceRef => {
+                    if let Some(reference) =
+                        scene
+                            .snapshot
+                            .block(&block.block_id)
+                            .and_then(|n| match &n.content {
+                                BlockContent::SurfaceRef { reference, .. }
+                                    if !reference.is_empty() =>
+                                {
+                                    Some(reference.clone())
+                                }
+                                _ => None,
+                            })
+                    {
+                        let event = OverlayEvent::JumpToSurfaceRef { reference };
+                        let element = place(viewport.to_local(&rect))
+                            .id(SharedString::from(format!(
+                                "surface-ref-{}",
+                                block.block_id
+                            )))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
+                        elements.push(element.into_any_element());
+                    }
+                }
                 FlowKind::ExternalEmbed => {
                     self.push_external_embed_controls(
                         block,

@@ -280,6 +280,10 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.doc_panel_tab.is_some() {
+            self.doc_panel_tab = None;
+            cx.notify();
+        }
         let now_ms = self.now_ms(cx);
         let input = self.link_input_state();
         if self.overlays.equation_editor().is_some() {
@@ -454,6 +458,11 @@ impl PlaygroundView {
     ) -> bool {
         if self.database_record_sheet.is_some() && event.keystroke.key.as_str() == "escape" {
             self.close_database_record_sheet(cx);
+            return true;
+        }
+        if self.doc_panel_tab.is_some() && event.keystroke.key.as_str() == "escape" {
+            self.doc_panel_tab = None;
+            cx.notify();
             return true;
         }
         if let Some(menu) = self.overlays.linked_doc_menu() {

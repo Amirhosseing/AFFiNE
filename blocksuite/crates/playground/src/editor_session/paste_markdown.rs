@@ -54,6 +54,35 @@ fn looks_like_markdown_or_url(raw: &str) -> bool {
         || raw.contains("](")
         || raw.contains('`')
         || has_paired_single_star(raw)
+        || has_paired_inline_math(raw)
+}
+
+fn has_paired_inline_math(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(idx) = rest.find('$') {
+        let after = &rest[idx + 1..];
+        if let Some(double_after) = after.strip_prefix('$') {
+            if let Some((tex, _)) = double_after.split_once("$$")
+                && !tex.trim().is_empty()
+                && !tex.contains('\n')
+            {
+                return true;
+            }
+            rest = double_after;
+            continue;
+        }
+        if !after.starts_with(char::is_whitespace)
+            && let Some((tex, tail)) = after.split_once('$')
+            && !tex.is_empty()
+            && !tex.contains('\n')
+            && !tex.ends_with(char::is_whitespace)
+            && !tail.starts_with(|c: char| c.is_ascii_digit())
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 fn has_paired_single_star(s: &str) -> bool {
@@ -259,5 +288,28 @@ mod tests {
         assert_eq!(md_slice.content[1].flavour, "affine:list");
 
         assert!(plain_text_paste_slice("plain line\nsecond line").is_none());
+        assert!(plain_text_paste_slice("Costs $5 and $10 total").is_none());
+
+        for (raw, expected_tex, expected_plain) in [
+            ("$$E=mc^2$$", "E=mc^2", " "),
+            ("Energy $$E = mc^2$$ holds", "E = mc^2", "Energy   holds"),
+            ("$a^2 + b^2 = c^2$", "a^2 + b^2 = c^2", " "),
+        ] {
+            let (slice, _) = plain_text_paste_slice(raw).expect("inline math must parse");
+            assert_eq!(slice.content.len(), 1, "raw={raw}");
+            assert_eq!(slice.content[0].plain(), expected_plain, "raw={raw}");
+            let delta = slice.content[0].props["text"]["delta"].as_array().unwrap();
+            assert!(
+                delta
+                    .iter()
+                    .any(|op| op["attributes"]["latex"] == expected_tex),
+                "expected latex={expected_tex:?} for raw={raw:?}, got {delta:?}"
+            );
+            assert!(
+                !slice.content[0].plain().contains('$'),
+                "raw={raw:?} must not leave stray `$` literals: {:?}",
+                slice.content[0].plain()
+            );
+        }
     }
 }

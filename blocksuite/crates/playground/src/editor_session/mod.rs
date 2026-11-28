@@ -15,6 +15,7 @@ pub use blocksuite_editor::editor_session::*;
 pub(crate) use commands::{
     HistoryRejectFault, set_history_reject_fault, take_history_reject_fallback_hits,
 };
+pub(crate) use paste_markdown::plain_text_paste_slice;
 
 use input_handler::{list, paragraph};
 

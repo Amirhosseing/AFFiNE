@@ -68,6 +68,11 @@ impl EntityInputHandler for PlaygroundView {
             *adjusted = Some(covered);
             return Some(text);
         }
+        if self.mode == crate::PlaygroundMode::Edgeless
+            && self.edgeless.authoring.editing_spatial_block().is_none()
+        {
+            return None;
+        }
         let text = self.display_text()?;
         let index = TextBiIndex::new(&text);
         let start = index.utf16_to_utf8_clamped(range.start as u64);
@@ -92,6 +97,11 @@ impl EntityInputHandler for PlaygroundView {
         if let Some(ed) = self.edgeless.authoring.label_editor() {
             let (range, reversed) = ed.shown_selection();
             return Some(UTF16Selection { range, reversed });
+        }
+        if self.mode == crate::PlaygroundMode::Edgeless
+            && self.edgeless.authoring.editing_spatial_block().is_none()
+        {
+            return None;
         }
         if let Some((_, r)) = self.composed_range()
             && let Some(pre) = &self.editor.preedit
@@ -123,6 +133,11 @@ impl EntityInputHandler for PlaygroundView {
         if let Some(ed) = self.edgeless.authoring.label_editor() {
             return Some(ed.display_text().encode_utf16().count());
         }
+        if self.mode == crate::PlaygroundMode::Edgeless
+            && self.edgeless.authoring.editing_spatial_block().is_none()
+        {
+            return None;
+        }
         Some(self.display_text()?.encode_utf16().count())
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
@@ -141,6 +156,11 @@ impl EntityInputHandler for PlaygroundView {
         if self
             .edgeless_label_input(w, cx, |ed| ed.select(r.clone()))
             .is_some()
+        {
+            return;
+        }
+        if self.mode == crate::PlaygroundMode::Edgeless
+            && self.edgeless.authoring.editing_spatial_block().is_none()
         {
             return;
         }
@@ -164,6 +184,11 @@ impl EntityInputHandler for PlaygroundView {
         }
         if let Some(ed) = self.edgeless.authoring.label_editor() {
             return ed.marked_range();
+        }
+        if self.mode == crate::PlaygroundMode::Edgeless
+            && self.edgeless.authoring.editing_spatial_block().is_none()
+        {
+            return None;
         }
         let (_, r) = self.composed_range()?;
         let start = r.start as usize;
@@ -377,6 +402,9 @@ impl EntityInputHandler for PlaygroundView {
         if self.mode == crate::PlaygroundMode::Edgeless {
             if let Some(bounds) = self.edgeless_label_screen_bounds(w) {
                 return vec![bounds];
+            }
+            if self.edgeless.authoring.editing_spatial_block().is_none() {
+                return vec![];
             }
             if let Some(sel) = &self.editor.selection {
                 let id = self

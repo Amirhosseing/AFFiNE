@@ -1058,7 +1058,8 @@ impl WebWindowInner {
                     && let Ok(data) = clipboard_data.get_data(&mime)
                     && !data.is_empty()
                 {
-                    rich_meta.insert(mime, serde_json::Value::String(data));
+                    let key = mime.strip_prefix("web ").unwrap_or(&mime);
+                    rich_meta.insert(key.into(), data.into());
                 }
             }
 
@@ -1068,16 +1069,11 @@ impl WebWindowInner {
             let mut image_files = Vec::new();
             let items = clipboard_data.items();
             for index in 0..items.length() {
-                let Some(item) = items.get(index) else {
-                    continue;
-                };
-                if item.kind() != "file" {
-                    continue;
-                }
-                let Some(format) = ImageFormat::from_mime_type(&item.type_()) else {
-                    continue;
-                };
-                if let Ok(Some(file)) = item.get_as_file() {
+                if let Some(item) = items.get(index)
+                    && item.kind() == "file"
+                    && let Some(format) = ImageFormat::from_mime_type(&item.type_())
+                    && let Ok(Some(file)) = item.get_as_file()
+                {
                     image_files.push((format, file));
                 }
             }

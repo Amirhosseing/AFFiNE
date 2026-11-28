@@ -21,6 +21,10 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         self.editor_focus.focus(window, cx);
+        if self.doc_panel_tab.is_some() {
+            self.doc_panel_tab = None;
+            cx.notify();
+        }
         let now_ms = self.now_ms(cx);
         self.overlays.close_context_menu(now_ms);
         let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));

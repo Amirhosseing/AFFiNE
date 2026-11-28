@@ -54,6 +54,7 @@ pub use preview::{
     parse_pdf_document, parse_pdf_renderer, preview_revision, register_math_preview_provider,
     register_pdf_page_provider, render_math_cached, render_pdf_page, rgba_pixels_to_render_image,
 };
+pub use surface_ref::surface_ref_target_bounds;
 pub use viewport::{
     PAGE_SURFACE_ID, PageViewport, PresenceMark, RemotePoint, RemotePresence, RemoteSelection,
     page_elements,

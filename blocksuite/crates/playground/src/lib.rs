@@ -9362,6 +9362,12 @@ pub(crate) mod tests {
             assert!(session.view(|v, _| v.active_table_cell().is_none()));
             let sv0 = session.view(|v, _| v.page().unwrap().encode_state_vector_v1().unwrap());
             type_text(&session, "q");
+            let sv_after_type =
+                session.view(|v, _| v.page().unwrap().encode_state_vector_v1().unwrap());
+            assert_eq!(
+                sv0, sv_after_type,
+                "typing in idle Edgeless must not mutate document"
+            );
             session.app.update(|cx| {
                 session
                     .window
@@ -9370,10 +9376,26 @@ pub(crate) mod tests {
                     })
                     .unwrap();
             });
-            let sv1 = session.view(|v, _| v.page().unwrap().encode_state_vector_v1().unwrap());
+            let cell_text = session.view(|v, _| {
+                let snap = v.page_snapshot().unwrap();
+                let t = snap
+                    .root
+                    .as_ref()
+                    .unwrap()
+                    .walk()
+                    .find_map(|b| match &b.content {
+                        BlockContent::Table(t) => Some(t),
+                        _ => None,
+                    })
+                    .expect("expected table block");
+                t.cells
+                    .get(&("row-1".to_string(), "col-0".to_string()))
+                    .map(|c| c.text.plain.clone())
+                    .unwrap_or_default()
+            });
             assert_eq!(
-                sv0, sv1,
-                "typing/pasting in Edgeless must not mutate table cell"
+                cell_text, "cell",
+                "pasting in Edgeless must not mutate previously focused table cell"
             );
         }
 
