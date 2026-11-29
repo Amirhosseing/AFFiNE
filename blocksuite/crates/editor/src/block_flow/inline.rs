@@ -394,7 +394,7 @@ pub(super) fn sanitize_single_line(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Shorten `text` with a trailing ellipsis until it fits `max_width`.
-pub(super) fn truncate_to_width(
+pub(crate) fn truncate_to_width(
     window: &Window,
     text: &str,
     style: &InlineStyle,

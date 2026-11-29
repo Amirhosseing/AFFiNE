@@ -266,7 +266,7 @@ impl PlaygroundView {
             {
                 let dots_color = palette.icon.opacity(0.8);
                 let pill_bg = palette.hover;
-                let hx = sr.x + 2.0;
+                let hx = sr.x - TABLE_ROW_HANDLE_WIDTH_PX - 2.0;
                 let hy = sr.y + ((sr.h - 20.0) * 0.5).max(2.0);
                 out.push(
                     div()
@@ -402,8 +402,9 @@ impl PlaygroundView {
                     grab_offset_y,
                     pointer_screen,
                     event_title,
+                    promoted,
                     ..
-                } => {
+                } if promoted => {
                     // Source chip 0.5 opacity dim placeholder.
                     if let Some(src_screen) = self.database_local_rect_to_screen(
                         &block_id,

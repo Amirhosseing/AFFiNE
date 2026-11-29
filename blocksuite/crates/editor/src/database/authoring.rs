@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use blocksuite_playground_doc::{
     DocResult,
-    read::{DatabaseData, DatabaseView},
+    read::{DatabaseData, DatabaseView, DatabaseViewMode},
     session::PageDocSession,
 };
 
@@ -14,9 +14,7 @@ use crate::block_flow::FlowRect;
 use super::{
     DatabaseFlowState,
     authoring_dispatch::handle_authoring_hit,
-    cell_editor::{
-        ParsedCellInput, initial_cell_draft, next_editable_cell, next_tag_color, parse_cell_draft,
-    },
+    cell_editor::{ParsedCellInput, next_editable_cell, next_tag_color, parse_cell_draft},
     column_ops, eval_database_filter_with_titles, sort_database_rows_with_titles,
 };
 
@@ -425,15 +423,14 @@ pub fn handle_authoring_key(
                         .rows
                         .iter()
                         .find(|r| r.row_id == editor.row_id)
-                        .and_then(|row| {
-                            if editor.col_type == "title" {
-                                Some(row.title.plain.clone())
-                            } else {
-                                data.columns
-                                    .iter()
-                                    .find(|c| c.id == editor.column_id)
-                                    .map(|col| initial_cell_draft(data, row, col, offset_at_ms))
-                            }
+                        .map(|row| {
+                            super::resolve_initial_cell_draft(
+                                data,
+                                row,
+                                &editor.column_id,
+                                &editor.col_type,
+                                offset_at_ms,
+                            )
                         });
                     let unchanged = initial.as_deref() == Some(editor.draft.as_str());
                     if !unchanged {
@@ -493,10 +490,36 @@ pub fn handle_authoring_key(
                         page_titles,
                     );
                     let cols: Vec<(String, String)> = match view {
-                        Some(v) => column_ops::resolve_visible_columns(v, data)
-                            .into_iter()
-                            .map(|c| (c.id, c.col_type))
-                            .collect(),
+                        Some(v) => match v.mode {
+                            DatabaseViewMode::Kanban => {
+                                let title_id = data
+                                    .columns
+                                    .iter()
+                                    .find(|c| c.column_type == "title")
+                                    .map_or("title", |c| c.id.as_str());
+                                let group_col =
+                                    v.group_by.as_ref().map_or("", |g| g.column_id.as_str());
+                                let mut out = vec![(title_id.to_string(), "title".to_string())];
+                                for c in
+                                    super::render_kanban::kanban_visible_columns(v, data, group_col)
+                                {
+                                    out.push((c.id.clone(), c.column_type.clone()));
+                                }
+                                out
+                            }
+                            DatabaseViewMode::Calendar => {
+                                let title_id = data
+                                    .columns
+                                    .iter()
+                                    .find(|c| c.column_type == "title")
+                                    .map_or("title", |c| c.id.as_str());
+                                vec![(title_id.to_string(), "title".to_string())]
+                            }
+                            _ => column_ops::resolve_visible_columns(v, data)
+                                .into_iter()
+                                .map(|c| (c.id, c.col_type))
+                                .collect(),
+                        },
                         None => data
                             .columns
                             .iter()
@@ -513,11 +536,14 @@ pub fn handle_authoring_key(
                         let next_draft = ordered_rows
                             .iter()
                             .find(|r| r.row_id == nr)
-                            .and_then(|row| {
-                                data.columns
-                                    .iter()
-                                    .find(|c| c.id == nc)
-                                    .map(|col| initial_cell_draft(data, row, col, offset_at_ms))
+                            .map(|row| {
+                                super::resolve_initial_cell_draft(
+                                    data,
+                                    row,
+                                    &nc,
+                                    &nty,
+                                    offset_at_ms,
+                                )
                             })
                             .unwrap_or_default();
                         flow_state.authoring_mut(block_id).active_cell = Some(ActiveCellEditor {

@@ -3,7 +3,7 @@
 
 use blocksuite_editor::{
     block_flow::FlowRect,
-    database::{self, DatabaseAuthoringHitKind},
+    database::{self, DatabaseAuthoringHitKind, DatabaseHitKind},
 };
 use blocksuite_playground_doc::session::DatabaseRowGroupUpdate;
 use ui::{Context, Window};
@@ -12,7 +12,8 @@ use crate::{PlaygroundView, TOPBAR_HEIGHT};
 
 use super::DatabaseDragState;
 
-/// Width of the left-edge Table row drag handle hot zone (px).
+/// Width of the left-gutter Table row drag handle pill (px), placed inside `LEFT_TOOL_BAR_WIDTH`
+/// (`[row.x - 20.0, row.x - 2.0]`) so it never overlaps the Title cell or its text.
 pub(crate) const TABLE_ROW_HANDLE_WIDTH_PX: f32 = 16.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,7 +24,7 @@ pub(crate) struct TableHoverState {
 }
 
 /// Collect ordered Table row bounding boxes `(row_id, rect)` from `EditCell` authoring hits.
-/// Returns empty when the active database view is not a Table view (no column headers).
+/// Keeps distinct rendered row bands separate (e.g. a `multi-select` row shown in two groups).
 pub(crate) fn collect_table_row_rects(
     hits: &[database::DatabaseAuthoringHit],
 ) -> Vec<(String, FlowRect)> {
@@ -36,7 +37,10 @@ pub(crate) fn collect_table_row_rects(
     let mut rows: Vec<(String, FlowRect)> = Vec::new();
     for h in hits {
         if let DatabaseAuthoringHitKind::EditCell { row_id, .. } = &h.kind {
-            if let Some((_, existing)) = rows.iter_mut().find(|(id, _)| id == row_id) {
+            if let Some((_, existing)) = rows
+                .iter_mut()
+                .find(|(id, r)| id == row_id && (r.y - h.rect.y).abs() < 2.0)
+            {
                 let left = existing.x.min(h.rect.x);
                 let top = existing.y.min(h.rect.y);
                 let right = existing.right().max(h.rect.right());
@@ -49,6 +53,29 @@ pub(crate) fn collect_table_row_rects(
     }
     rows.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
     rows
+}
+
+fn table_group_headers(hits: &[database::DatabaseHitTarget]) -> Vec<(String, FlowRect)> {
+    let mut groups: Vec<(String, FlowRect)> = hits
+        .iter()
+        .filter_map(|h| match &h.kind {
+            DatabaseHitKind::ToggleGroup { group_key } => Some((group_key.clone(), h.rect)),
+            _ => None,
+        })
+        .collect();
+    groups.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    groups
+}
+
+fn bucket_for_table_y(groups: &[(String, FlowRect)], y: f32) -> Option<String> {
+    if groups.is_empty() {
+        return None;
+    }
+    groups
+        .iter()
+        .rfind(|(_, r)| y >= r.y)
+        .or_else(|| groups.first())
+        .map(|(k, _)| k.clone())
 }
 
 /// Collect ordered Table column header boxes `(column_id, rect)` from `OpenColumnMenu` hits.
@@ -81,13 +108,12 @@ impl PlaygroundView {
         let hits = self.flow.database_authoring_hits(block_id);
         let rows = collect_table_row_rects(&hits);
         let Some((row_id, row_rect)) = rows.into_iter().find(|(_, r)| {
-            local_y >= r.y
-                && local_y <= r.bottom()
-                && click_x >= r.x - 4.0
-                && click_x <= r.x + TABLE_ROW_HANDLE_WIDTH_PX
+            local_y >= r.y && local_y <= r.bottom() && click_x >= r.x - 20.0 && click_x <= r.x - 2.0
         }) else {
             return false;
         };
+        let groups = table_group_headers(self.flow.database_hits(block_id));
+        let origin_bucket_key = bucket_for_table_y(&groups, row_rect.y + 1.0);
         let row_title = self
             .database_snapshot_data(block_id)
             .and_then(|db| {
@@ -103,10 +129,12 @@ impl PlaygroundView {
         self.database_drag = Some(DatabaseDragState::TableRowReorder {
             block_id: block_id.to_string(),
             row_id,
+            origin_bucket_key: origin_bucket_key.clone(),
+            target_bucket_key: origin_bucket_key,
             target_before_row_id: None,
             drop_line_local: None,
             source_row_rect: row_rect,
-            grab_offset_x: (click_x - row_rect.x).clamp(0.0, row_rect.w),
+            grab_offset_x: (click_x - row_rect.x).clamp(-20.0, row_rect.w),
             grab_offset_y: (local_y - row_rect.y).clamp(0.0, row_rect.h),
             pointer_screen: (pos_x, pos_y),
             row_title,
@@ -126,6 +154,7 @@ impl PlaygroundView {
         local_y: f32,
         pos_x: f32,
         pos_y: f32,
+        pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
     ) {
         let hits = self.flow.database_authoring_hits(block_id);
         let cols = collect_table_column_rects(&hits);
@@ -154,6 +183,7 @@ impl PlaygroundView {
             col_name,
             start_x: click_x,
             promoted: false,
+            pending_click,
         });
     }
 
@@ -168,6 +198,10 @@ impl PlaygroundView {
         let DatabaseDragState::TableRowReorder {
             block_id,
             row_id,
+            origin_bucket_key,
+            target_bucket_key: prev_target_bucket,
+            target_before_row_id: prev_before,
+            drop_line_local: prev_line,
             source_row_rect,
             grab_offset_x,
             grab_offset_y,
@@ -184,10 +218,40 @@ impl PlaygroundView {
         }
         let Some((_, local_y)) = self.database_block_local_coords(&block_id, pos_x, pos_y, window)
         else {
+            self.database_drag = Some(DatabaseDragState::TableRowReorder {
+                block_id,
+                row_id,
+                origin_bucket_key,
+                target_bucket_key: prev_target_bucket,
+                target_before_row_id: prev_before,
+                drop_line_local: prev_line,
+                source_row_rect,
+                grab_offset_x,
+                grab_offset_y,
+                pointer_screen: (pos_x, pos_y),
+                row_title,
+                start_y,
+                promoted,
+            });
             return promoted;
         };
         if !promoted {
             if (local_y - start_y).abs() < 4.0 {
+                self.database_drag = Some(DatabaseDragState::TableRowReorder {
+                    block_id,
+                    row_id,
+                    origin_bucket_key,
+                    target_bucket_key: prev_target_bucket,
+                    target_before_row_id: prev_before,
+                    drop_line_local: prev_line,
+                    source_row_rect,
+                    grab_offset_x,
+                    grab_offset_y,
+                    pointer_screen: (pos_x, pos_y),
+                    row_title,
+                    start_y,
+                    promoted: false,
+                });
                 return false;
             }
             self.finish_inline_targets(
@@ -201,26 +265,41 @@ impl PlaygroundView {
                 .dismiss_popovers();
         }
         let hits = self.flow.database_authoring_hits(&block_id);
-        let rows = collect_table_row_rects(&hits);
+        let all_rows = collect_table_row_rects(&hits);
+        let groups = table_group_headers(self.flow.database_hits(&block_id));
+        let next_bucket = bucket_for_table_y(&groups, local_y);
+        let same_group = next_bucket == origin_bucket_key;
+        let rows: Vec<(String, FlowRect)> = match &next_bucket {
+            Some(bk) => all_rows
+                .into_iter()
+                .filter(|(_, r)| bucket_for_table_y(&groups, r.y + 1.0).as_ref() == Some(bk))
+                .collect(),
+            None => all_rows,
+        };
         let insert_pos = rows
             .iter()
             .position(|(_, r)| (r.y + r.bottom()) * 0.5 > local_y);
         let (target_before_row_id, drop_line_local) = match insert_pos {
             Some(idx) => {
                 let (ref rid, rect) = rows[idx];
-                let prev_is_self = idx > 0 && rows[idx - 1].0 == row_id;
-                if rid == &row_id || prev_is_self {
-                    (Some(rid.clone()), None)
+                let prev_is_self = same_group && idx > 0 && rows[idx - 1].0 == row_id;
+                if same_group && (rid == &row_id || prev_is_self) {
+                    (Some(row_id.clone()), None)
                 } else {
                     (Some(rid.clone()), Some((rect.x, rect.y - 1.0, rect.w)))
                 }
             }
             None => {
-                let last_is_self = rows.last().is_some_and(|(id, _)| id == &row_id);
+                let last_is_self = same_group && rows.last().is_some_and(|(id, _)| id == &row_id);
                 if last_is_self {
-                    (None, None)
+                    (Some(row_id.clone()), None)
                 } else if let Some((_, last_r)) = rows.last() {
                     (None, Some((last_r.x, last_r.bottom() - 1.0, last_r.w)))
+                } else if let Some((_, gr)) = next_bucket
+                    .as_ref()
+                    .and_then(|bk| groups.iter().find(|(k, _)| k == bk))
+                {
+                    (None, Some((gr.x, gr.bottom() - 1.0, gr.w)))
                 } else {
                     (None, None)
                 }
@@ -229,6 +308,8 @@ impl PlaygroundView {
         self.database_drag = Some(DatabaseDragState::TableRowReorder {
             block_id,
             row_id,
+            origin_bucket_key,
+            target_bucket_key: next_bucket,
             target_before_row_id,
             drop_line_local,
             source_row_rect,
@@ -256,12 +337,15 @@ impl PlaygroundView {
             block_id,
             column_id,
             origin_col_index,
+            target_col_index: prev_target_idx,
+            drop_line_local: prev_line,
             source_header_rect,
             grab_offset_x,
             grab_offset_y,
             col_name,
             start_x,
             promoted,
+            pending_click,
             ..
         } = drag
         else {
@@ -272,6 +356,21 @@ impl PlaygroundView {
         }
         let Some((local_x, _)) = self.database_block_local_coords(&block_id, pos_x, pos_y, window)
         else {
+            self.database_drag = Some(DatabaseDragState::TableColumnReorder {
+                block_id,
+                column_id,
+                origin_col_index,
+                target_col_index: prev_target_idx,
+                drop_line_local: prev_line,
+                source_header_rect,
+                grab_offset_x,
+                grab_offset_y,
+                pointer_screen: (pos_x, pos_y),
+                col_name,
+                start_x,
+                promoted,
+                pending_click,
+            });
             return promoted;
         };
         let scroll_x = self
@@ -281,6 +380,21 @@ impl PlaygroundView {
         let cur_x = local_x + scroll_x;
         if !promoted {
             if (cur_x - start_x).abs() < 6.0 {
+                self.database_drag = Some(DatabaseDragState::TableColumnReorder {
+                    block_id,
+                    column_id,
+                    origin_col_index,
+                    target_col_index: prev_target_idx,
+                    drop_line_local: prev_line,
+                    source_header_rect,
+                    grab_offset_x,
+                    grab_offset_y,
+                    pointer_screen: (pos_x, pos_y),
+                    col_name,
+                    start_x,
+                    promoted: false,
+                    pending_click,
+                });
                 return false;
             }
             self.flow
@@ -337,6 +451,7 @@ impl PlaygroundView {
             col_name,
             start_x,
             promoted: true,
+            pending_click: None,
         });
         self.env_rev += 1;
         cx.notify();
@@ -352,6 +467,8 @@ impl PlaygroundView {
         let DatabaseDragState::TableRowReorder {
             block_id,
             row_id,
+            origin_bucket_key,
+            target_bucket_key,
             target_before_row_id,
             promoted,
             ..
@@ -362,24 +479,38 @@ impl PlaygroundView {
         if !promoted {
             return false;
         }
-        let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-        let mutated = if let Ok(page) = self.page_mut() {
-            let _ = page.stop_capturing();
-            let ok = page
-                .move_database_row(
-                    &block_id,
-                    &row_id,
-                    target_before_row_id.as_deref(),
-                    DatabaseRowGroupUpdate::None,
-                    now_ms,
-                )
-                .ok()
-                .flatten()
-                .is_some();
-            let _ = page.stop_capturing();
-            ok
+        let (before_sv, mutated) = if let (Some(orig_bk), Some(tgt_bk)) =
+            (origin_bucket_key.as_deref(), target_bucket_key.as_deref())
+        {
+            self.commit_grouped_database_row_move(
+                &block_id,
+                &row_id,
+                orig_bk,
+                tgt_bk,
+                target_before_row_id.as_deref(),
+                now_ms,
+            )
         } else {
-            false
+            let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
+            let ok = if let Ok(page) = self.page_mut() {
+                let _ = page.stop_capturing();
+                let res = page
+                    .move_database_row(
+                        &block_id,
+                        &row_id,
+                        target_before_row_id.as_deref(),
+                        DatabaseRowGroupUpdate::None,
+                        now_ms,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let _ = page.stop_capturing();
+                res
+            } else {
+                false
+            };
+            (before_sv, ok)
         };
         if mutated {
             self.sync_after_database_mutation(before_sv, cx);
@@ -394,6 +525,7 @@ impl PlaygroundView {
         &mut self,
         drag: DatabaseDragState,
         now_ms: u64,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let DatabaseDragState::TableColumnReorder {
@@ -402,12 +534,25 @@ impl PlaygroundView {
             origin_col_index,
             target_col_index,
             promoted,
+            pending_click,
             ..
         } = drag
         else {
             return false;
         };
-        if !promoted || target_col_index == origin_col_index {
+        if !promoted {
+            if let Some((hit, click_x)) = pending_click {
+                return self.dispatch_database_authoring_hit(
+                    &block_id,
+                    &hit,
+                    click_x,
+                    Some(window),
+                    cx,
+                );
+            }
+            return false;
+        }
+        if target_col_index == origin_col_index {
             return false;
         }
         let Some(db_data) = self.database_snapshot_data(&block_id) else {
@@ -480,8 +625,12 @@ impl PlaygroundView {
             let world_x = pos_x - geom.column_x;
             let world_y = pos_y - TOPBAR_HEIGHT + self.scroll_y;
             for block in &layout.blocks {
+                let br = block.rect();
                 if block.body.kind == crate::block_flow::FlowKind::Database
-                    && block.rect().contains(world_x, world_y)
+                    && world_y >= br.y
+                    && world_y <= br.bottom()
+                    && world_x >= br.x - 20.0
+                    && world_x <= br.right()
                 {
                     let lx = world_x - block.x;
                     let ly = world_y - block.y;
@@ -500,7 +649,9 @@ impl PlaygroundView {
                     });
                     let row_id = collect_table_row_rects(&hits)
                         .into_iter()
-                        .find(|(_, r)| r.contains(sx, ly))
+                        .find(|(_, r)| {
+                            ly >= r.y && ly <= r.bottom() && sx >= r.x - 22.0 && sx <= r.right()
+                        })
                         .map(|(id, _)| id);
                     if resize_col.is_some() || row_id.is_some() {
                         next_hover = Some(TableHoverState {

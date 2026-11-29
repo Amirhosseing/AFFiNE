@@ -14,7 +14,7 @@ use super::{
         ColumnMenuState, DatabaseAuthoringHit, DatabaseAuthoringHitKind, resolve_active_view,
     },
     calendar_edit::{create_calendar_row_on_day, reschedule_calendar_row_to_day},
-    cell_editor::{initial_cell_draft, is_editable_column_type, progress_from_bar_x},
+    cell_editor::{is_editable_column_type, progress_from_bar_x},
     column_ops::{insert_column_relative, make_new_column_spec, resolve_visible_columns},
     filter_sort_bar::{
         FilterRuleItem, append_filter_rule_json, build_group_by_for_column,
@@ -265,11 +265,8 @@ pub fn handle_authoring_hit(
                 .rows
                 .iter()
                 .find(|r| r.row_id == *row_id)
-                .and_then(|row| {
-                    data.columns
-                        .iter()
-                        .find(|c| c.id == *column_id)
-                        .map(|col| initial_cell_draft(data, row, col, offset_at_ms))
+                .map(|row| {
+                    super::resolve_initial_cell_draft(data, row, column_id, col_type, offset_at_ms)
                 })
                 .unwrap_or_default();
             let auth = flow_state.authoring_mut(block_id);
@@ -651,6 +648,23 @@ pub fn handle_authoring_hit(
                 offset_at_ms,
                 now_ms,
             )?;
+            if mutated {
+                let title_col_id = data
+                    .columns
+                    .iter()
+                    .find(|c| c.column_type == "title")
+                    .map_or_else(|| "title".to_string(), |c| c.id.clone());
+                let auth = flow_state.authoring_mut(block_id);
+                auth.dismiss_popovers();
+                auth.active_cell = Some(ActiveCellEditor {
+                    row_id,
+                    column_id: title_col_id,
+                    col_type: "title".to_string(),
+                    draft: "New Event".to_string(),
+                    error: None,
+                    select_filter: String::new(),
+                });
+            }
             Ok(AuthoringActionResult {
                 handled: true,
                 doc_mutated: mutated,

@@ -36,6 +36,25 @@ pub fn is_editable_column_type(col_type: &str) -> bool {
     !matches!(col_type, "created-time" | "image")
 }
 
+/// Format an existing cell value into its initial editable draft string, handling both explicit
+/// schema columns and synthesized virtual `"title"` columns (`col_type == "title"`).
+pub fn resolve_initial_cell_draft(
+    data: &DatabaseData,
+    row: &DatabaseRow,
+    column_id: &str,
+    col_type: &str,
+    offset_at_ms: &dyn Fn(i64) -> i32,
+) -> String {
+    if col_type == "title" {
+        return row.title.plain.clone();
+    }
+    data.columns
+        .iter()
+        .find(|c| c.id == column_id)
+        .map(|col| initial_cell_draft(data, row, col, offset_at_ms))
+        .unwrap_or_default()
+}
+
 /// Format an existing cell value into its initial editable draft string.
 pub fn initial_cell_draft(
     data: &DatabaseData,
@@ -712,4 +731,166 @@ pub(super) fn kanban_active_rich_cell_from_laid(
             rich_hit: Some(hit),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use blocksuite_playground_doc::read::{
+        DatabaseColumn, DatabaseData, DatabaseRow, DatabaseView, DatabaseViewHeader,
+        DatabaseViewMode, RichText,
+    };
+    use blocksuite_playground_doc::session::PageDocSession;
+
+    use crate::database::{
+        DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseAuthoringKey, DatabaseFlowState,
+        handle_authoring_hit, handle_authoring_key, resolve_initial_cell_draft,
+    };
+
+    #[test]
+    fn synthetic_title_column_initializes_draft_from_row_title_on_click_and_tab() {
+        let mut page = PageDocSession::new("page-synth-title", 7).unwrap();
+        let data = DatabaseData {
+            title: RichText::default(),
+            columns: vec![DatabaseColumn {
+                id: "col-notes".into(),
+                name: "Notes".into(),
+                column_type: "rich-text".into(),
+                data: serde_json::Value::Null,
+            }],
+            views: vec![DatabaseView {
+                id: "v-table".into(),
+                name: "Table".into(),
+                mode: DatabaseViewMode::Table,
+                columns: Vec::new(),
+                filter: None,
+                sort: None,
+                group_by: None,
+                group_properties: Vec::new(),
+                header: Some(DatabaseViewHeader {
+                    title_column: Some("title".into()),
+                    ..Default::default()
+                }),
+                date: None,
+                card: None,
+                ui: None,
+                extra: Default::default(),
+            }],
+            rows: vec![DatabaseRow {
+                row_id: "r1".into(),
+                title: RichText {
+                    plain: "Synthesized Title Text".into(),
+                    delta: Vec::new(),
+                },
+                created_at: None,
+            }],
+            cells: Default::default(),
+        };
+        let utc = |_: i64| 0;
+        let titles = BTreeMap::new();
+        assert_eq!(
+            resolve_initial_cell_draft(&data, &data.rows[0], "title", "title", &utc),
+            "Synthesized Title Text"
+        );
+
+        let mut states = DatabaseFlowState::default();
+        let hit = DatabaseAuthoringHit {
+            rect: crate::block_flow::FlowRect::new(0.0, 0.0, 220.0, 36.0),
+            kind: DatabaseAuthoringHitKind::EditCell {
+                row_id: "r1".into(),
+                column_id: "title".into(),
+                col_type: "title".into(),
+            },
+            scrolls_x: true,
+        };
+        handle_authoring_hit(&mut page, &mut states, "db1", &data, &hit, 10.0, &utc, 1).unwrap();
+        assert_eq!(
+            states
+                .state_for("db1")
+                .authoring
+                .active_cell
+                .as_ref()
+                .unwrap()
+                .draft,
+            "Synthesized Title Text"
+        );
+
+        // Tab forward to `col-notes`, then Shift+Tab back to synthesized `title` preserves non-empty draft.
+        handle_authoring_key(
+            &mut page,
+            &mut states,
+            "db1",
+            &data,
+            &titles,
+            DatabaseAuthoringKey::Tab,
+            &utc,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            states
+                .state_for("db1")
+                .authoring
+                .active_cell
+                .as_ref()
+                .unwrap()
+                .column_id,
+            "col-notes"
+        );
+        handle_authoring_key(
+            &mut page,
+            &mut states,
+            "db1",
+            &data,
+            &titles,
+            DatabaseAuthoringKey::ShiftTab,
+            &utc,
+            3,
+        )
+        .unwrap();
+        let back = states
+            .state_for("db1")
+            .authoring
+            .active_cell
+            .clone()
+            .unwrap();
+        assert_eq!(back.column_id, "title");
+        assert_eq!(back.draft, "Synthesized Title Text");
+
+        // Kanban view (`header: None`, no `title` in `data.columns`) also steps back to synthetic `title`.
+        let mut kanban_data = data.clone();
+        kanban_data.views[0].mode = DatabaseViewMode::Kanban;
+        kanban_data.views[0].header = None;
+        handle_authoring_key(
+            &mut page,
+            &mut states,
+            "db1",
+            &kanban_data,
+            &titles,
+            DatabaseAuthoringKey::Tab,
+            &utc,
+            4,
+        )
+        .unwrap();
+        handle_authoring_key(
+            &mut page,
+            &mut states,
+            "db1",
+            &kanban_data,
+            &titles,
+            DatabaseAuthoringKey::ShiftTab,
+            &utc,
+            5,
+        )
+        .unwrap();
+        let kb_back = states
+            .state_for("db1")
+            .authoring
+            .active_cell
+            .clone()
+            .unwrap();
+        assert_eq!(kb_back.column_id, "title");
+        assert_eq!(kb_back.draft, "Synthesized Title Text");
+    }
 }

@@ -185,10 +185,29 @@ pub(super) fn render_table_view(
 
     // 2. Rows (optionally grouped by `view.group_by`).
     if let Some(group_by) = &ctx.view.group_by {
+        let has_active_sort = !super::parse_sort_rules(ctx.view.sort.as_ref()).is_empty();
+        let sort_stripped_props;
+        let effective_group_props = if has_active_sort {
+            sort_stripped_props = ctx
+                .view
+                .group_properties
+                .iter()
+                .map(
+                    |gp| blocksuite_playground_doc::read::DatabaseGroupProperty {
+                        key: gp.key.clone(),
+                        hide: gp.hide,
+                        manually_card_sort: Vec::new(),
+                    },
+                )
+                .collect::<Vec<_>>();
+            sort_stripped_props.as_slice()
+        } else {
+            ctx.view.group_properties.as_slice()
+        };
         let buckets = group_database_rows_with_titles(
             ctx.rows,
             group_by,
-            &ctx.view.group_properties,
+            effective_group_props,
             ctx.data,
             ctx.now_ms,
             ctx.offset_at_ms,

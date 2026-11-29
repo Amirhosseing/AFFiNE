@@ -50,6 +50,70 @@ impl ResizeMode {
             ),
         }
     }
+
+    /// Intersect allowed handles across multiple selected elements (`interactivity/manager.ts:905`).
+    pub fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, _) | (_, Self::None) => Self::None,
+            (Self::All, m) | (m, Self::All) => m,
+            (Self::Edge, Self::Edge | Self::EdgeAndCorner) | (Self::EdgeAndCorner, Self::Edge) => {
+                Self::Edge
+            }
+            (Self::EdgeAndCorner, Self::EdgeAndCorner) => Self::EdgeAndCorner,
+            (Self::Corner, Self::Corner | Self::EdgeAndCorner)
+            | (Self::EdgeAndCorner, Self::Corner) => Self::Corner,
+            (Self::Edge, Self::Corner) | (Self::Corner, Self::Edge) => Self::None,
+        }
+    }
+}
+
+impl SpatialItemKind {
+    pub fn is_block(self) -> bool {
+        matches!(
+            self,
+            Self::Note | Self::Frame | Self::EdgelessText | Self::SurfaceBlock
+        )
+    }
+
+    pub fn is_rotatable(self) -> bool {
+        matches!(
+            self,
+            Self::Shape | Self::EdgelessText | Self::SurfaceText | Self::SurfaceBlock
+        )
+    }
+
+    pub fn resize_mode(self) -> ResizeMode {
+        match self {
+            Self::Note => ResizeMode::Edge,
+            Self::EdgelessText => ResizeMode::EdgeAndCorner,
+            Self::Shape
+            | Self::Frame
+            | Self::SurfaceBlock
+            | Self::SurfaceText
+            | Self::Group
+            | Self::Brush
+            | Self::Highlighter => ResizeMode::All,
+            Self::Connector => ResizeMode::None,
+        }
+    }
+
+    pub fn locks_ratio_on_handle(self, handle: HandleKind) -> bool {
+        match self {
+            Self::SurfaceBlock | Self::Group => true,
+            Self::EdgelessText | Self::SurfaceText => matches!(
+                handle,
+                HandleKind::NW | HandleKind::NE | HandleKind::SE | HandleKind::SW
+            ),
+            _ => false,
+        }
+    }
+
+    pub fn has_gfx_drag_handle(self) -> bool {
+        matches!(
+            self,
+            Self::Note | Self::Frame | Self::EdgelessText | Self::SurfaceBlock
+        )
+    }
 }
 
 /// Map a selection handle and element rotation angle (degrees) to the rotated cursor style,

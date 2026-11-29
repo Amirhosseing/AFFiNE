@@ -94,8 +94,15 @@ pub fn prepare_edgeless_scene(
                         };
                         let title_style = InlineStyle::new(FONT_SANS, 14.0, 500.0, title_color);
                         let max_screen_w = (rect.w * zoom).max(80.0);
-                        let title_inline = Rc::new(layout_inline(
+                        let inner_title_w = (max_screen_w - 8.0).max(20.0);
+                        let truncated = crate::block_flow::truncate_to_width(
+                            window,
                             title_text,
+                            &title_style,
+                            inner_title_w,
+                        );
+                        let title_inline = Rc::new(layout_inline(
+                            &truncated.text,
                             &title_style,
                             max_screen_w,
                             FRAME_TITLE_HEIGHT,

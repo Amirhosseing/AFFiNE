@@ -403,11 +403,13 @@ impl PlaygroundView {
             let world_x = f32::from(event.position.x) - geometry.column_x;
             let world_y = f32::from(event.position.y) - crate::TOPBAR_HEIGHT + self.scroll_y;
             if let Some((block_id, local_x, local_y)) = layout.blocks.iter().find_map(|block| {
-                (block.body.kind == FlowKind::Database && block.rect().contains(world_x, world_y))
-                    .then(|| {
-                        let r = block.rect();
-                        (block.block_id.clone(), world_x - r.x, world_y - r.y)
-                    })
+                let r = block.rect();
+                (block.body.kind == FlowKind::Database
+                    && world_y >= r.y
+                    && world_y <= r.bottom()
+                    && world_x >= r.x - 20.0
+                    && world_x <= r.right())
+                .then(|| (block.block_id.clone(), world_x - r.x, world_y - r.y))
             }) {
                 self.dismiss_all_database_authoring(Some(&block_id), cx);
                 let consumed =

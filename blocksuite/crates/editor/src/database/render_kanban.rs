@@ -92,10 +92,29 @@ pub(super) fn render_kanban_view(
         );
     };
 
+    let has_active_sort = !super::parse_sort_rules(ctx.view.sort.as_ref()).is_empty();
+    let sort_stripped_props;
+    let effective_group_props = if has_active_sort {
+        sort_stripped_props = ctx
+            .view
+            .group_properties
+            .iter()
+            .map(
+                |gp| blocksuite_playground_doc::read::DatabaseGroupProperty {
+                    key: gp.key.clone(),
+                    hide: gp.hide,
+                    manually_card_sort: Vec::new(),
+                },
+            )
+            .collect::<Vec<_>>();
+        sort_stripped_props.as_slice()
+    } else {
+        ctx.view.group_properties.as_slice()
+    };
     let buckets = group_database_rows_with_titles(
         ctx.rows,
         group_by,
-        &ctx.view.group_properties,
+        effective_group_props,
         ctx.data,
         ctx.now_ms,
         ctx.offset_at_ms,
@@ -227,21 +246,15 @@ pub(super) fn render_kanban_view(
         }
 
         if !ctx.mobile_readonly && show_lane_ops {
-            let ops_x = if ctx.direction.is_rtl() {
+            let plus_x = if ctx.direction.is_rtl() {
                 lane_x + LANE_PAD
             } else {
-                lane_x + LANE_WIDTH - LANE_PAD - 44.0
+                lane_x + LANE_WIDTH - LANE_PAD - 22.0
             };
-            let plus_rect = FlowRect::new(ops_x, cy + 1.0, 20.0, 20.0);
-            let more_rect = FlowRect::new(ops_x + 22.0, cy + 1.0, 20.0, 20.0);
+            let plus_rect = FlowRect::new(plus_x, cy + 1.0, 20.0, 20.0);
             prims.push(DatabasePrim::Icon {
                 rect: FlowRect::new(plus_rect.x + 3.0, plus_rect.y + 3.0, 14.0, 14.0),
                 icon: IconPaint::named("PlusIcon"),
-                color: ctx.palette.icon,
-            });
-            prims.push(DatabasePrim::Icon {
-                rect: FlowRect::new(more_rect.x + 3.0, more_rect.y + 3.0, 14.0, 14.0),
-                icon: IconPaint::named("MoreHorizontalIcon"),
                 color: ctx.palette.icon,
             });
             authoring_hits.push(DatabaseAuthoringHit {

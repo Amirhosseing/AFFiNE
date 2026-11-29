@@ -602,7 +602,8 @@ pub enum DatabaseRowGroupUpdate {
 impl PageDocSession {
     /// Reorder `row_id` within `block_id`'s `sys:children` (before `before_row_id`, or to the
     /// end when `None`) and optionally apply a grouping-column update in a single tracked undo
-    /// step. Returns `Ok(None)` when neither order nor group changes.
+    /// step. Returns `Ok(None)` when neither order nor group changes, or when a non-`None`
+    /// `before_row_id` anchor was concurrently deleted.
     pub fn move_database_row(
         &mut self,
         block_id: &str,
@@ -615,29 +616,42 @@ impl PageDocSession {
         let children_target =
             TypeTarget::Path(TypePath::root("blocks").key(block_id).key("sys:children"));
         let items = self.inner().read_array(&children_target)?;
-        let ids: Vec<String> = items
-            .into_iter()
-            .filter_map(|v| match v {
-                SessionReadValue::Any(Any::String(s)) => Some(s),
-                _ => None,
-            })
-            .collect();
-        let Some(from_idx) = ids.iter().position(|id| id == row_id) else {
+        let mut dedup_ids: Vec<String> = Vec::with_capacity(items.len());
+        let mut raw_remove_indices: Vec<usize> = Vec::new();
+        for (raw_idx, v) in items.into_iter().enumerate() {
+            if let SessionReadValue::Any(Any::String(s)) = v {
+                if s == row_id {
+                    raw_remove_indices.push(raw_idx);
+                    if !dedup_ids.iter().any(|existing| existing == &s) {
+                        dedup_ids.push(s);
+                    }
+                } else if dedup_ids.iter().any(|existing| existing == &s) {
+                    raw_remove_indices.push(raw_idx);
+                } else {
+                    dedup_ids.push(s);
+                }
+            }
+        }
+        let Some(from_idx) = dedup_ids.iter().position(|id| id == row_id) else {
             return Ok(None);
         };
         let target_idx = match before_row_id {
             Some(target_id) if target_id == row_id => from_idx,
             Some(target_id) => {
-                let mut remaining = ids.iter().filter(|id| id.as_str() != row_id);
+                let mut remaining = dedup_ids.iter().filter(|id| id.as_str() != row_id);
                 match remaining.position(|id| id == target_id) {
                     Some(pos) => pos,
-                    None => ids.len().saturating_sub(1),
+                    None => return Ok(None),
                 }
             }
-            None => ids.len().saturating_sub(1),
+            None => dedup_ids.len().saturating_sub(1),
         };
         let order_changes = target_idx != from_idx;
-        let has_group_update = !matches!(group_update, DatabaseRowGroupUpdate::None);
+        let has_group_update = match &group_update {
+            DatabaseRowGroupUpdate::None => false,
+            DatabaseRowGroupUpdate::SetCell { .. } => true,
+            DatabaseRowGroupUpdate::MoveMultiSelect { remove, add, .. } => remove != add,
+        };
         if !order_changes && !has_group_update {
             return Ok(None);
         }
@@ -647,8 +661,9 @@ impl PageDocSession {
             if order_changes {
                 let arr_target =
                     TypeTarget::Path(TypePath::root("blocks").key(&block_id).key("sys:children"));
-                page.inner_mut()
-                    .array_remove(&arr_target, from_idx as u64, 1)?;
+                for &idx in raw_remove_indices.iter().rev() {
+                    page.inner_mut().array_remove(&arr_target, idx as u64, 1)?;
+                }
                 page.inner_mut().array_insert(
                     &arr_target,
                     target_idx as u64,

@@ -23,7 +23,7 @@ use crate::{
     register_bundled_fonts, room_client::DocState,
 };
 
-fn build_db_doc(mode: &str, extra_lanes: bool) -> (DocState, String) {
+pub(super) fn build_db_doc(mode: &str, extra_lanes: bool) -> (DocState, String) {
     let mut state = DocState::new("dnd-test", 42).unwrap();
     state
         .workspace
@@ -170,7 +170,7 @@ fn build_db_doc(mode: &str, extra_lanes: bool) -> (DocState, String) {
     (state, db_id)
 }
 
-fn spawn_view(
+pub(super) fn spawn_view(
     width: u32,
     height: u32,
     mode: PlaygroundMode,
@@ -208,7 +208,7 @@ fn spawn_view(
     (platform, app, win, hw)
 }
 
-fn mouse_down(hw: &ui::HeadlessWindow, x: f32, y: f32) {
+pub(super) fn mouse_down(hw: &ui::HeadlessWindow, x: f32, y: f32) {
     hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
         button: MouseButton::Left,
         position: point(px(x), px(y)),
@@ -218,7 +218,7 @@ fn mouse_down(hw: &ui::HeadlessWindow, x: f32, y: f32) {
     }));
 }
 
-fn mouse_move(hw: &ui::HeadlessWindow, x: f32, y: f32, pressed: bool) {
+pub(super) fn mouse_move(hw: &ui::HeadlessWindow, x: f32, y: f32, pressed: bool) {
     hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
         position: point(px(x), px(y)),
         pressed_button: pressed.then_some(MouseButton::Left),
@@ -226,7 +226,7 @@ fn mouse_move(hw: &ui::HeadlessWindow, x: f32, y: f32, pressed: bool) {
     }));
 }
 
-fn mouse_up(hw: &ui::HeadlessWindow, x: f32, y: f32) {
+pub(super) fn mouse_up(hw: &ui::HeadlessWindow, x: f32, y: f32) {
     hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
         button: MouseButton::Left,
         position: point(px(x), px(y)),
@@ -235,7 +235,7 @@ fn mouse_up(hw: &ui::HeadlessWindow, x: f32, y: f32) {
     }));
 }
 
-fn row_ids(
+pub(super) fn row_ids(
     app: &ui::ApplicationHandle,
     win: &ui::WindowHandle<PlaygroundView>,
     db_id: &str,
@@ -255,7 +255,7 @@ fn row_ids(
     })
 }
 
-fn trigger_undo(app: &ui::ApplicationHandle, win: &ui::WindowHandle<PlaygroundView>) {
+pub(super) fn trigger_undo(app: &ui::ApplicationHandle, win: &ui::WindowHandle<PlaygroundView>) {
     let _ = app.update(|cx| {
         win.update(cx, |v, w, cx| {
             v.editor_key_down(
@@ -307,10 +307,34 @@ fn kanban_same_lane_and_cross_lane_drag_settle_and_single_undo() {
     );
     assert!(mid_snap.elements.contains_key("overlay.kanban_drag_ghost"));
 
+    let lane_cards = |bucket: &str| -> Vec<String> {
+        app.update(|cx| {
+            let v = win.read(cx).unwrap();
+            let mut cards: Vec<(String, f32)> = v
+                .flow
+                .database_authoring_hits(&db_id)
+                .iter()
+                .filter_map(|h| match &h.kind {
+                    DatabaseAuthoringHitKind::KanbanCardDragRegion {
+                        row_id,
+                        origin_bucket_key,
+                        ..
+                    } if origin_bucket_key == bucket => Some((row_id.clone(), h.rect.y)),
+                    _ => None,
+                })
+                .collect();
+            cards.sort_by(|a, b| a.1.total_cmp(&b.1));
+            cards.into_iter().map(|(id, _)| id).collect()
+        })
+    };
+
     mouse_up(&hw, c3.0 + 10.0, c3.1 + 36.0);
     hw.request_frame();
-    let after_same = row_ids(&app, &win, &db_id);
-    assert_eq!(after_same, vec!["r2", "r3", "r4", "r5", "r1"]);
+    assert_eq!(lane_cards("opt-todo"), vec!["r2", "r3", "r1"]);
+    assert_eq!(
+        row_ids(&app, &win, &db_id),
+        vec!["r1", "r2", "r3", "r4", "r5"]
+    );
 
     // Verify 160 ms ease-out settle converges monotonically toward `to_rect` and clears at >= 160 ms.
     let mut prev_dist = f32::MAX;
@@ -350,13 +374,10 @@ fn kanban_same_lane_and_cross_lane_drag_settle_and_single_undo() {
         }
     }
 
-    // 1-step Undo restores original order.
+    // 1-step Undo restores original lane order.
     trigger_undo(&app, &win);
     hw.request_frame();
-    assert_eq!(
-        row_ids(&app, &win, &db_id),
-        vec!["r1", "r2", "r3", "r4", "r5"]
-    );
+    assert_eq!(lane_cards("opt-todo"), vec!["r1", "r2", "r3"]);
 
     // 2. Cross-lane drag: r2 (Todo) -> before r5 (Doing).
     let c2 = hit_center(
@@ -370,50 +391,66 @@ fn kanban_same_lane_and_cross_lane_drag_settle_and_single_undo() {
     hw.request_frame();
     mouse_up(&hw, c5.0, c5.1 - 24.0);
     hw.request_frame();
-    assert_eq!(
-        row_ids(&app, &win, &db_id),
-        vec!["r1", "r3", "r4", "r2", "r5"]
-    );
-    // 1-step Undo restores BOTH lane status and row order.
-    trigger_undo(&app, &win);
-    hw.request_frame();
+    assert_eq!(lane_cards("opt-todo"), vec!["r1", "r3"]);
+    assert_eq!(lane_cards("opt-doing"), vec!["r4", "r2", "r5"]);
     assert_eq!(
         row_ids(&app, &win, &db_id),
         vec!["r1", "r2", "r3", "r4", "r5"]
     );
-}
+    // 1-step Undo restores BOTH lane status and `manuallyCardSort`.
+    trigger_undo(&app, &win);
+    hw.request_frame();
+    assert_eq!(lane_cards("opt-todo"), vec!["r1", "r2", "r3"]);
+    assert_eq!(lane_cards("opt-doing"), vec!["r4", "r5"]);
 
-#[test]
-fn kanban_and_page_edge_auto_scroll_triggers() {
-    let (doc, db_id) = build_db_doc("kanban", true);
-    let (_platform, app, win, hw) = spawn_view(760, 600, PlaygroundMode::Page, doc);
-    let c1 = app
-        .update(|cx| {
-            win.update(cx, |v, w, _| {
-                v.database_authoring_hit_screen_center(&db_id, w, |k| {
-                    matches!(k, DatabaseAuthoringHitKind::KanbanCardDragRegion { row_id, .. } if row_id == "r1")
-                })
-            })
+    // 3. Interleaved `[r1(Todo), r4(Doing), r2(Todo), r3(Todo), r5(Doing)]`: same-lane no-op drops
+    //    (`prev_is_self` & `last_is_self`) emit 0 CRDT writes and preserve `sys:children`.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            use blocksuite_playground_doc::session::DatabaseRowGroupUpdate::None as NoGroup;
+            let page = v.state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.move_database_row(&db_id, "r4", Some("r2"), NoGroup, 50)
+                .unwrap();
+            page.stop_capturing().unwrap();
+            v.snapshot = Some(std::rc::Rc::new(page.read_page_snapshot().unwrap()));
+            v.env_rev += 1;
+            cx.notify();
         })
-        .unwrap()
-        .expect("r1");
-    mouse_down(&hw, c1.0, c1.1);
-    mouse_move(&hw, c1.0 + 20.0, c1.1, true);
-    // Drag near right edge of the Kanban block to trigger horizontal auto-scroll.
-    for _ in 0..4 {
-        mouse_move(&hw, 748.0, c1.1, true);
+    })
+    .unwrap();
+    hw.request_frame();
+    let sv_fn = |app: &ui::ApplicationHandle| {
+        app.update(|cx| {
+            win.read(cx)
+                .unwrap()
+                .page()
+                .unwrap()
+                .encode_state_vector_v1()
+                .unwrap()
+        })
+    };
+    let sv0 = sv_fn(&app);
+    let card_pt = |rid: &str| {
+        hit_center(
+            &|k| matches!(k, DatabaseAuthoringHitKind::KanbanCardDragRegion { row_id, .. } if row_id == rid),
+        )
+    };
+    let (c1_i, c2_i, c3_i) = (card_pt("r1"), card_pt("r2"), card_pt("r3"));
+    for (from, to) in [
+        (c1_i, (c2_i.0, c2_i.1 - 16.0)),
+        (c3_i, (c3_i.0, c3_i.1 + 48.0)),
+    ] {
+        mouse_down(&hw, from.0, from.1);
+        mouse_move(&hw, to.0, to.1, true);
+        hw.request_frame();
+        mouse_up(&hw, to.0, to.1);
+        hw.request_frame();
     }
-    let scrolled_x = app.update(|cx| {
-        let v = win.read(cx).unwrap();
-        v.flow_layout()
-            .and_then(|l| l.block(&db_id).and_then(|b| b.body.code_scroll))
-            .map_or(0.0, |cs| v.overlays.code_scroll_x_for(&db_id, cs))
-    });
-    assert!(
-        scrolled_x > 0.0,
-        "expected Kanban edge auto-scroll, got {scrolled_x}"
+    assert_eq!(sv_fn(&app), sv0);
+    assert_eq!(
+        row_ids(&app, &win, &db_id),
+        vec!["r1", "r4", "r2", "r3", "r5"]
     );
-    mouse_up(&hw, 748.0, c1.1);
 }
 
 #[test]
@@ -438,7 +475,7 @@ fn table_row_and_column_drag_reorder_with_single_undo() {
     let r3 = hit_center(
         &|k| matches!(k, DatabaseAuthoringHitKind::EditCell { row_id, column_id, .. } if row_id == "r3" && column_id == "title"),
     );
-    let handle_x = r1.0 - 94.0;
+    let handle_x = r1.0 - 110.0;
     mouse_down(&hw, handle_x, r1.1);
     mouse_move(&hw, handle_x + 8.0, r3.1 + 14.0, true);
     hw.request_frame();

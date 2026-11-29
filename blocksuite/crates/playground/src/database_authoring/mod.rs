@@ -2,6 +2,7 @@
 //! and `blocksuite_editor::database` authoring controllers.
 
 mod dnd;
+mod dnd_grouped;
 mod dnd_table;
 mod geometry;
 mod inline;
@@ -12,6 +13,8 @@ mod paint_dnd;
 mod tests;
 #[cfg(test)]
 mod tests_authoring_lifecycle;
+#[cfg(test)]
+mod tests_dnd_grouped;
 #[cfg(test)]
 mod tests_dnd_motion;
 #[cfg(test)]
@@ -64,7 +67,9 @@ pub(crate) enum DatabaseDragState {
         grab_offset_x: f32,
         grab_offset_y: f32,
         pointer_screen: (f32, f32),
+        start_screen: (f32, f32),
         event_title: String,
+        promoted: bool,
     },
     KanbanMoveCard {
         block_id: String,
@@ -84,10 +89,13 @@ pub(crate) enum DatabaseDragState {
         start_x: f32,
         start_y: f32,
         promoted: bool,
+        pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
     },
     TableRowReorder {
         block_id: String,
         row_id: String,
+        origin_bucket_key: Option<String>,
+        target_bucket_key: Option<String>,
         target_before_row_id: Option<String>,
         drop_line_local: Option<(f32, f32, f32)>,
         source_row_rect: FlowRect,
@@ -111,6 +119,7 @@ pub(crate) enum DatabaseDragState {
         col_name: String,
         start_x: f32,
         promoted: bool,
+        pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
     },
 }
 
@@ -163,6 +172,12 @@ impl PlaygroundView {
                 changed = true;
             }
             if self.database_input.take().is_some() {
+                changed = true;
+            }
+            if self.database_settle.take().is_some() {
+                changed = true;
+            }
+            if self.database_hover_table.take().is_some() {
                 changed = true;
             }
         } else if self
@@ -303,7 +318,9 @@ impl PlaygroundView {
 
         let Some(hit) = hit else {
             let click_x = local_x + scroll_x;
-            self.maybe_arm_kanban_card_drag(block_id, local_x, local_y, click_x, pos_x, pos_y);
+            self.maybe_arm_kanban_card_drag(
+                block_id, local_x, local_y, click_x, pos_x, pos_y, None,
+            );
             let st = self.flow.database_state.state_for(block_id);
             if st.authoring.column_menu.is_some()
                 || st.authoring.active_cell.is_some()
@@ -389,17 +406,10 @@ impl PlaygroundView {
                     grab_offset_x: (local_x - hit.rect.x).clamp(0.0, hit.rect.w),
                     grab_offset_y: (local_y - hit.rect.y).clamp(0.0, hit.rect.h),
                     pointer_screen: (pos_x, pos_y),
+                    start_screen: (pos_x, pos_y),
                     event_title,
+                    promoted: false,
                 });
-                self.flow
-                    .database_state
-                    .authoring_mut(block_id)
-                    .calendar_drag = Some(CalendarDragState {
-                    row_id: row_id.clone(),
-                    origin_day: *day_index,
-                    target_day: *day_index,
-                });
-                self.env_rev += 1;
                 if let Some(w) = window {
                     self.editor_focus.focus(w, cx);
                 }
@@ -437,24 +447,65 @@ impl PlaygroundView {
                 return true;
             }
             DatabaseAuthoringHitKind::EditCell { .. } if self.database_drag.is_none() => {
-                self.maybe_arm_kanban_card_drag(block_id, local_x, local_y, click_x, pos_x, pos_y);
+                self.maybe_arm_kanban_card_drag(
+                    block_id,
+                    local_x,
+                    local_y,
+                    click_x,
+                    pos_x,
+                    pos_y,
+                    Some((hit.clone(), click_x)),
+                );
+                if self.database_drag.is_some() {
+                    if let Some(w) = window {
+                        self.editor_focus.focus(w, cx);
+                    }
+                    cx.notify();
+                    return true;
+                }
             }
             DatabaseAuthoringHitKind::OpenColumnMenu { column_id }
                 if self.database_drag.is_none() =>
             {
                 self.maybe_arm_table_column_drag(
-                    block_id, column_id, hit.rect, click_x, local_y, pos_x, pos_y,
+                    block_id,
+                    column_id,
+                    hit.rect,
+                    click_x,
+                    local_y,
+                    pos_x,
+                    pos_y,
+                    Some((hit.clone(), click_x)),
                 );
+                if self.database_drag.is_some() {
+                    if let Some(w) = window {
+                        self.editor_focus.focus(w, cx);
+                    }
+                    cx.notify();
+                    return true;
+                }
             }
             _ => {}
         }
 
+        self.dispatch_database_authoring_hit(block_id, &hit, click_x, window, cx)
+    }
+
+    pub(super) fn dispatch_database_authoring_hit(
+        &mut self,
+        block_id: &str,
+        hit: &database::DatabaseAuthoringHit,
+        click_x: f32,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(db_data) = self.database_snapshot_data(block_id) else {
             return false;
         };
         let keep_capturing = matches!(
             hit.kind,
             DatabaseAuthoringHitKind::KanbanAddRowInGroup { .. }
+                | DatabaseAuthoringHitKind::CalendarAddRowOnDay { .. }
         );
         let before_sel = keep_capturing.then(|| self.selection_snapshot()).flatten();
         let now_ms = self.now_ms(cx) as u64;
@@ -602,9 +653,39 @@ impl PlaygroundView {
                 source_chip_rect,
                 grab_offset_x,
                 grab_offset_y,
+                start_screen,
                 event_title,
+                promoted,
                 ..
             } => {
+                if !promoted && (pos_x - start_screen.0).hypot(pos_y - start_screen.1) < 4.0 {
+                    self.database_drag = Some(DatabaseDragState::CalendarReschedule {
+                        block_id,
+                        row_id,
+                        origin_day,
+                        target_day,
+                        span_days,
+                        source_chip_rect,
+                        grab_offset_x,
+                        grab_offset_y,
+                        pointer_screen: (pos_x, pos_y),
+                        start_screen,
+                        event_title,
+                        promoted: false,
+                    });
+                    return false;
+                }
+                if !promoted {
+                    self.finish_inline_targets(
+                        crate::overlays::InlineTargetEnd::DiscardPreedit,
+                        Some(window),
+                        Some(cx),
+                    );
+                    self.flow
+                        .database_state
+                        .authoring_mut(&block_id)
+                        .dismiss_popovers();
+                }
                 let Some((local_x, local_y)) =
                     self.database_block_local_coords(&block_id, pos_x, pos_y, window)
                 else {
@@ -633,9 +714,11 @@ impl PlaygroundView {
                     grab_offset_x,
                     grab_offset_y,
                     pointer_screen: (pos_x, pos_y),
+                    start_screen,
                     event_title,
+                    promoted: true,
                 });
-                if next_day != target_day {
+                if !promoted || next_day != target_day {
                     self.flow
                         .database_state
                         .authoring_mut(&block_id)
@@ -680,88 +763,9 @@ impl PlaygroundView {
                 block_id,
                 column_id,
                 ..
-            } => {
-                let preview = self
-                    .flow
-                    .database_state
-                    .state_for(&block_id)
-                    .authoring
-                    .column_resize
-                    .map(|r| r.preview_width_px as f32);
-                let Some(width_px) = preview else {
-                    return true;
-                };
-                let Some(db_data) = self.database_snapshot_data(&block_id) else {
-                    return true;
-                };
-                let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-                let mutated = {
-                    let Some(page) = self
-                        .page_id
-                        .as_deref()
-                        .and_then(|id| self.state.workspace.page_mut(id))
-                    else {
-                        return true;
-                    };
-                    let _ = page.stop_capturing();
-                    let res = database::commit_column_resize(
-                        page,
-                        &mut self.flow.database_state,
-                        &block_id,
-                        &db_data,
-                        &column_id,
-                        width_px,
-                        now_ms,
-                    )
-                    .unwrap_or(false);
-                    let _ = page.stop_capturing();
-                    res
-                };
-                if mutated {
-                    self.sync_after_database_mutation(before_sv, cx);
-                } else {
-                    self.env_rev += 1;
-                    cx.notify();
-                }
-                true
-            }
+            } => self.commit_column_resize_drag(block_id, column_id, now_ms, cx),
             DatabaseDragState::ProgressScrub { block_id, .. } => {
-                let preview = self
-                    .flow
-                    .database_state
-                    .authoring_mut(&block_id)
-                    .progress_preview
-                    .take();
-                if let Some(p) = preview {
-                    let before_sv = self.page().and_then(|pg| pg.encode_state_vector_v1().ok());
-                    let mutated = if let Ok(page) = self.page_mut() {
-                        let _ = page.stop_capturing();
-                        let ok = page
-                            .set_database_cell_value(
-                                &block_id,
-                                &p.row_id,
-                                &p.column_id,
-                                blocksuite_playground_doc::schema::DatabaseCellSpec::Integer(
-                                    p.value,
-                                ),
-                                now_ms,
-                            )
-                            .ok()
-                            .flatten()
-                            .is_some();
-                        let _ = page.stop_capturing();
-                        ok
-                    } else {
-                        false
-                    };
-                    if mutated {
-                        self.sync_after_database_mutation(before_sv, cx);
-                    } else {
-                        self.env_rev += 1;
-                        cx.notify();
-                    }
-                }
-                true
+                self.commit_progress_scrub_drag(block_id, now_ms, cx)
             }
             drag @ DatabaseDragState::CalendarReschedule { .. } => {
                 self.commit_calendar_reschedule_drag(drag, now_ms, window, cx)
@@ -773,7 +777,7 @@ impl PlaygroundView {
                 self.commit_table_row_drag(drag, now_ms, cx)
             }
             drag @ DatabaseDragState::TableColumnReorder { .. } => {
-                self.commit_table_column_drag(drag, now_ms, cx)
+                self.commit_table_column_drag(drag, now_ms, window, cx)
             }
         }
     }

@@ -456,4 +456,131 @@ impl PageDocSession {
             Ok(())
         })
     }
+
+    /// Move or reorder `row_id` within a grouped view (`Kanban` or grouped `Table`) by updating
+    /// `prop:views[view_id].groupProperties[].manuallyCardSort` (mirroring BlockSuite `0.27.5`
+    /// `GroupTrait.moveCardTo` -> `changeRowSort`) and optionally updating the grouping cell in
+    /// one tracked undo step, without mutating `sys:children`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_database_grouped_card(
+        &mut self,
+        block_id: &str,
+        view_id: &str,
+        row_id: &str,
+        ordered_group_keys: &[String],
+        origin_group_key: Option<&str>,
+        target_group_key: &str,
+        current_target_row_ids: &[String],
+        next_target_row_ids: &[String],
+        group_update: super::DatabaseRowGroupUpdate,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        if !super::database_row_exists(self, block_id, row_id) {
+            return Ok(None);
+        }
+        let has_group_update = match &group_update {
+            super::DatabaseRowGroupUpdate::None => false,
+            super::DatabaseRowGroupUpdate::SetCell { .. } => true,
+            super::DatabaseRowGroupUpdate::MoveMultiSelect { remove, add, .. } => remove != add,
+        };
+        let cross_group = origin_group_key.is_some_and(|orig| orig != target_group_key);
+        let order_changes = cross_group || current_target_row_ids != next_target_row_ids;
+        if !order_changes && !has_group_update {
+            return Ok(None);
+        }
+
+        let snap = self.read_page_snapshot()?;
+        let Some(BlockContent::Database(db)) = snap.block(block_id).map(|b| &b.content) else {
+            return Err(DocError::BlockNotFound(block_id.to_string()));
+        };
+        let Some(view) = db.views.iter().find(|v| v.id == view_id) else {
+            return Ok(None);
+        };
+
+        let mut final_keys: Vec<String> = Vec::with_capacity(ordered_group_keys.len() + 2);
+        for key in ordered_group_keys {
+            if !final_keys.iter().any(|k| k == key) {
+                final_keys.push(key.clone());
+            }
+        }
+        for gp in &view.group_properties {
+            if !final_keys.iter().any(|k| k == &gp.key) {
+                final_keys.push(gp.key.clone());
+            }
+        }
+        if !final_keys.iter().any(|k| k == target_group_key) {
+            final_keys.push(target_group_key.to_string());
+        }
+
+        let props_json: Vec<JsonValue> = final_keys
+            .iter()
+            .map(|key| {
+                let existing = view.group_properties.iter().find(|p| &p.key == key);
+                let hide = existing.is_some_and(|p| p.hide);
+                let sort_ids: Vec<String> = if key == target_group_key {
+                    next_target_row_ids.to_vec()
+                } else if cross_group && origin_group_key == Some(key.as_str()) {
+                    existing
+                        .map(|p| {
+                            p.manually_card_sort
+                                .iter()
+                                .filter(|id| id.as_str() != row_id)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    existing
+                        .map(|p| p.manually_card_sort.clone())
+                        .unwrap_or_default()
+                };
+                json!({
+                    "key": key,
+                    "hide": hide,
+                    "manuallyCardSort": sort_ids,
+                })
+            })
+            .collect();
+
+        let block_id = block_id.to_string();
+        let view_id = view_id.to_string();
+        let row_id = row_id.to_string();
+        self.structural_edit(now_ms, move |page| {
+            let Some(view_target) = find_view_target_in_tx(page, &block_id, &view_id)? else {
+                return Ok(());
+            };
+            page.inner_mut().map_set(
+                &view_target,
+                "groupProperties".to_string(),
+                json_to_session_value(&JsonValue::Array(props_json)),
+            )?;
+            match group_update {
+                super::DatabaseRowGroupUpdate::None => {}
+                super::DatabaseRowGroupUpdate::SetCell { column_id, value } => {
+                    super::write_cell_in_tx(
+                        page,
+                        &block_id,
+                        &row_id,
+                        &column_id,
+                        value.into_session_value(),
+                    )?;
+                }
+                super::DatabaseRowGroupUpdate::MoveMultiSelect {
+                    column_id,
+                    remove,
+                    add,
+                } => {
+                    super::select_options::move_multi_select_group_in_tx(
+                        page,
+                        &block_id,
+                        &row_id,
+                        &column_id,
+                        remove.as_deref(),
+                        add.as_deref(),
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
 }

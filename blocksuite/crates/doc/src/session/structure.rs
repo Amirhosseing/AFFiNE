@@ -76,6 +76,16 @@ impl PageDocSession {
         let mut graph = self.child_graph()?;
         let index = Self::child_slot(&graph, parent_id, block_id)?;
         graph.get_mut(parent_id).unwrap().remove(index as usize);
+        let raw_slots: Vec<u64> = self
+            .session
+            .read_array(&children_target(parent_id))?
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, item)| match item {
+                SessionReadValue::Any(Any::String(s)) if s == block_id => Some(i as u64),
+                _ => None,
+            })
+            .collect();
         let candidates = descendants(&graph, [block_id.to_owned()]);
         let external = graph
             .iter()
@@ -88,9 +98,11 @@ impl PageDocSession {
             });
         let retained = descendants(&graph, external);
         let was_numbered = self.numbered_order(block_id)?.is_some();
-        self.structural_edit(now_ms, |page| {
-            page.session
-                .array_remove(&children_target(parent_id), index, 1)?;
+        self.structural_edit(now_ms, move |page| {
+            for &slot in raw_slots.iter().rev() {
+                page.session
+                    .array_remove(&children_target(parent_id), slot, 1)?;
+            }
             for id in candidates.difference(&retained) {
                 page.session.map_remove(&page.blocks_target, id)?;
             }

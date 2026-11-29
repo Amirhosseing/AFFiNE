@@ -77,52 +77,6 @@ pub enum SpatialItemKind {
     Group,
 }
 
-impl SpatialItemKind {
-    pub fn is_block(self) -> bool {
-        matches!(
-            self,
-            Self::Note | Self::Frame | Self::EdgelessText | Self::SurfaceBlock
-        )
-    }
-
-    pub fn is_rotatable(self) -> bool {
-        matches!(
-            self,
-            Self::Shape | Self::EdgelessText | Self::SurfaceText | Self::SurfaceBlock
-        )
-    }
-
-    pub fn resize_mode(self) -> ResizeMode {
-        match self {
-            Self::Note => ResizeMode::Edge,
-            Self::EdgelessText | Self::SurfaceText => ResizeMode::EdgeAndCorner,
-            Self::Shape | Self::Frame => ResizeMode::All,
-            Self::SurfaceBlock | Self::Group | Self::Brush | Self::Highlighter => {
-                ResizeMode::Corner
-            }
-            Self::Connector => ResizeMode::None,
-        }
-    }
-
-    pub fn locks_ratio_on_handle(self, handle: HandleKind) -> bool {
-        match self {
-            Self::SurfaceBlock | Self::Group => true,
-            Self::EdgelessText | Self::SurfaceText => matches!(
-                handle,
-                HandleKind::NW | HandleKind::NE | HandleKind::SE | HandleKind::SW
-            ),
-            _ => false,
-        }
-    }
-
-    pub fn has_gfx_drag_handle(self) -> bool {
-        matches!(
-            self,
-            Self::Note | Self::Frame | Self::EdgelessText | Self::SurfaceBlock
-        )
-    }
-}
-
 /// Snapshot-derived world-space descriptor for one painted Edgeless item in paint order.
 #[derive(Clone, Debug)]
 pub struct SpatialItemInfo {
@@ -498,7 +452,8 @@ impl EdgelessAuthoringState {
         self.painted_items.iter().find(|i| i.id == *id)
     }
 
-    /// Active resize mode for the current selection.
+    /// Active resize mode for the current selection (`interactivity/manager.ts:905-928` handle
+    /// intersection across selected non-connector items).
     pub fn selection_resize_mode(&self) -> ResizeMode {
         if self.selection.is_empty() {
             return ResizeMode::None;
@@ -506,11 +461,17 @@ impl EdgelessAuthoringState {
         if let Some(single) = self.single_selected() {
             return single.kind.resize_mode();
         }
-        if self.selection_has_non_connector() {
-            ResizeMode::Corner
-        } else {
-            ResizeMode::None
+        let mut mode: Option<ResizeMode> = None;
+        for item in self.painted_items.iter() {
+            if !self.selection.contains(&item.id) || item.kind == SpatialItemKind::Connector {
+                continue;
+            }
+            mode = Some(match mode {
+                Some(acc) => acc.intersect(item.kind.resize_mode()),
+                None => item.kind.resize_mode(),
+            });
         }
+        mode.unwrap_or(ResizeMode::None)
     }
 
     /// Resolve the active hover or gesture cursor for the Edgeless canvas at `screen_pt`.
@@ -1159,10 +1120,10 @@ mod tests {
             ),
             (
                 SpatialItemKind::SurfaceBlock,
-                ResizeMode::Corner,
+                ResizeMode::All,
                 Some(HandleKind::NW),
-                None,
-                None,
+                Some(HandleKind::N),
+                Some(HandleKind::E),
                 Some(HandleKind::Rotate),
             ),
             (
@@ -1201,7 +1162,51 @@ mod tests {
             );
         }
 
-        // 3. Multi-selection uses ResizeMode::Corner (no edges, no outer rotate).
+        // 3. Multi-selection intersects allowed handles (`Shape + Shape => All`, `Shape + Note => Edge`, no outer rotate).
+        let mut multi_shapes = EdgelessAuthoringState::default();
+        multi_shapes.painted_items = vec![
+            mk_item(
+                "s1",
+                SpatialItemKind::Shape,
+                WorldRect::new(100.0, 100.0, 80.0, 80.0),
+                0.0,
+            ),
+            mk_item(
+                "s2",
+                SpatialItemKind::Shape,
+                WorldRect::new(220.0, 120.0, 80.0, 100.0),
+                0.0,
+            ),
+        ]
+        .into();
+        multi_shapes.selection.insert("s1".into());
+        multi_shapes.selection.insert("s2".into());
+        assert_eq!(multi_shapes.selection_resize_mode(), ResizeMode::All);
+        assert_eq!(
+            multi_shapes.hit_test_handles(
+                point(px(100.0), px(100.0)),
+                vp_origin,
+                1280.0,
+                800.0,
+                cam
+            ),
+            Some(HandleKind::NW)
+        );
+        assert_eq!(
+            multi_shapes.hit_test_handles(
+                point(px(160.0), px(100.0)),
+                vp_origin,
+                1280.0,
+                800.0,
+                cam
+            ),
+            Some(HandleKind::N)
+        );
+        assert_eq!(
+            multi_shapes.hit_test_handles(point(px(92.0), px(92.0)), vp_origin, 1280.0, 800.0, cam),
+            None
+        );
+
         let mut multi = EdgelessAuthoringState::default();
         multi.painted_items = vec![
             mk_item(
@@ -1220,10 +1225,10 @@ mod tests {
         .into();
         multi.selection.insert("a".into());
         multi.selection.insert("b".into());
-        assert_eq!(multi.selection_resize_mode(), ResizeMode::Corner);
+        assert_eq!(multi.selection_resize_mode(), ResizeMode::Edge);
         assert_eq!(
-            multi.hit_test_handles(point(px(100.0), px(100.0)), vp_origin, 1280.0, 800.0, cam),
-            Some(HandleKind::NW)
+            multi.hit_test_handles(point(px(300.0), px(160.0)), vp_origin, 1280.0, 800.0, cam),
+            Some(HandleKind::E)
         );
         assert_eq!(
             multi.hit_test_handles(point(px(160.0), px(100.0)), vp_origin, 1280.0, 800.0, cam),

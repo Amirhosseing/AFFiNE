@@ -461,7 +461,7 @@ fn record_page_table_motion(out_dir: &Path) -> Result<()> {
         &db_id,
         |k| matches!(k, DatabaseAuthoringHitKind::EditCell { row_id, column_id, .. } if row_id == "t-r3" && column_id == "title"),
     ) {
-        let handle_pt = (row1_cell.0 - 104.0, row1_cell.1);
+        let handle_pt = (row1_cell.0 - 120.0, row1_cell.1);
         demo.move_to(handle_pt, 8)?;
         demo.press();
         demo.hold(2)?;

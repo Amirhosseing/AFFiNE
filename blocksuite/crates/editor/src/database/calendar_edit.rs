@@ -146,7 +146,7 @@ pub fn create_calendar_row_on_day(
         return Ok(false);
     };
     let ts_ms = day_index_to_local_midnight_ms(day_index, offset_at_ms);
-    let commit = page.add_database_row_with_cells(
+    let commit = page.add_database_row_capturing_with_cells(
         block_id,
         row_id,
         title,

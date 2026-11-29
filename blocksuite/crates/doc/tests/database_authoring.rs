@@ -1519,3 +1519,448 @@ fn direct_first_edit_preserves_bare_delta_array_and_upgrades_row_map_object_cell
     }
     Ok(())
 }
+
+#[test]
+fn move_database_row_two_replica_concurrent_moves_dedup_subsequent_move_undo_and_deleted_anchor()
+-> DocResult<()> {
+    use blocksuite_playground_doc::session::DatabaseRowGroupUpdate;
+
+    let (mut peer_a, db) = seed_authoring_database()?;
+    peer_a.add_database_row_with_cells(&db, "r2", "Row 2", Vec::new(), 2)?;
+    peer_a.add_database_row_with_cells(&db, "r3", "Row 3", Vec::new(), 3)?;
+    peer_a.stop_capturing()?;
+    assert_eq!(
+        read_db(&peer_a, &db)
+            .rows
+            .iter()
+            .map(|r| r.row_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["r1", "r2", "r3"]
+    );
+
+    let mut peer_b = PageDocSession::new("page-db-auth", 202)?;
+    peer_b.apply_remote_update_v1(&peer_a.encode_update_v1()?)?;
+    let base_a = peer_a.encode_state_vector_v1()?;
+    let base_b = peer_b.encode_state_vector_v1()?;
+
+    // 1. Concurrent moves of the same row `r2`:
+    //    `peer_a` moves `r2` to the beginning (`before_row_id = Some("r1")`),
+    //    `peer_b` moves `r2` to the end (`before_row_id = None`).
+    assert!(
+        peer_a
+            .move_database_row(&db, "r2", Some("r1"), DatabaseRowGroupUpdate::None, 10)?
+            .is_some()
+    );
+    assert!(
+        peer_b
+            .move_database_row(&db, "r2", None, DatabaseRowGroupUpdate::None, 11)?
+            .is_some()
+    );
+    let diff_a = peer_a.encode_diff_v1(&base_a)?;
+    let diff_b = peer_b.encode_diff_v1(&base_b)?;
+    peer_a.apply_remote_update_v1(&diff_b)?;
+    peer_b.apply_remote_update_v1(&diff_a)?;
+
+    // After exchanging updates, both replicas converge to the exact same row order with
+    // every row ID appearing in strictly ONE position (both in `DatabaseData.rows` and `UnknownBlock.children`).
+    let rows_a: Vec<String> = read_db(&peer_a, &db)
+        .rows
+        .into_iter()
+        .map(|r| r.row_id)
+        .collect();
+    let rows_b: Vec<String> = read_db(&peer_b, &db)
+        .rows
+        .into_iter()
+        .map(|r| r.row_id)
+        .collect();
+    assert_eq!(rows_a, rows_b);
+    assert_eq!(rows_a.len(), 3);
+    for expected in ["r1", "r2", "r3"] {
+        assert_eq!(
+            rows_a.iter().filter(|id| id.as_str() == expected).count(),
+            1,
+            "row {expected} must have exactly one position after concurrent moves: {rows_a:?}"
+        );
+    }
+    assert_eq!(peer_a.read_unknown_block(&db)?.children, rows_a);
+    assert_eq!(peer_b.read_unknown_block(&db)?.children, rows_b);
+
+    // 2. Local undo on `peer_a` after concurrent merge + sync to `peer_b`:
+    //    both replicas remain converged with each row ID in strictly one position, and redo restores `rows_a`.
+    let sv_before_undo = peer_a.encode_state_vector_v1()?;
+    assert!(peer_a.undo()?.is_some());
+    let undo_diff = peer_a.encode_diff_v1(&sv_before_undo)?;
+    peer_b.apply_remote_update_v1(&undo_diff)?;
+    let undo_rows_a: Vec<String> = read_db(&peer_a, &db)
+        .rows
+        .into_iter()
+        .map(|r| r.row_id)
+        .collect();
+    let undo_rows_b: Vec<String> = read_db(&peer_b, &db)
+        .rows
+        .into_iter()
+        .map(|r| r.row_id)
+        .collect();
+    assert_eq!(undo_rows_a, undo_rows_b);
+    assert_eq!(undo_rows_a, vec!["r1", "r2", "r3"]);
+
+    let sv_before_redo = peer_a.encode_state_vector_v1()?;
+    assert!(peer_a.redo()?.is_some());
+    peer_b.apply_remote_update_v1(&peer_a.encode_diff_v1(&sv_before_redo)?)?;
+    assert_eq!(
+        read_db(&peer_b, &db)
+            .rows
+            .into_iter()
+            .map(|r| r.row_id)
+            .collect::<Vec<_>>(),
+        rows_a
+    );
+
+    // 3. Subsequent `move_database_row` heals any duplicate raw `sys:children` entries in one tracked
+    //    transaction, converges across replicas, and supports clean single-step undo.
+    let sv_before_heal = peer_a.encode_state_vector_v1()?;
+    assert!(
+        peer_a
+            .move_database_row(&db, "r2", Some("r3"), DatabaseRowGroupUpdate::None, 20)?
+            .is_some()
+    );
+    peer_b.apply_remote_update_v1(&peer_a.encode_diff_v1(&sv_before_heal)?)?;
+    for peer in [&peer_a, &peer_b] {
+        let rows: Vec<String> = read_db(peer, &db)
+            .rows
+            .into_iter()
+            .map(|r| r.row_id)
+            .collect();
+        assert_eq!(rows, vec!["r1", "r2", "r3"]);
+        let raw_arr = peer.inner().read_array(&y_octo::TypeTarget::Path(
+            y_octo::TypePath::root("blocks")
+                .key(&db)
+                .key("sys:children"),
+        ))?;
+        assert_eq!(
+            raw_arr.len(),
+            3,
+            "subsequent move must heal raw sys:children duplicates"
+        );
+    }
+    let sv_before_heal_undo = peer_a.encode_state_vector_v1()?;
+    assert!(peer_a.undo()?.is_some());
+    peer_b.apply_remote_update_v1(&peer_a.encode_diff_v1(&sv_before_heal_undo)?)?;
+    assert_eq!(
+        read_db(&peer_a, &db)
+            .rows
+            .into_iter()
+            .map(|r| r.row_id)
+            .collect::<Vec<_>>(),
+        rows_a
+    );
+
+    // 4. Stale `before_row_id` (collaborator deleted target row `r3` while drag was in flight) AND
+    //    no-op `MoveMultiSelect` (`remove == add`) both return `Ok(None)` with 0 CRDT writes.
+    let sv_del = peer_b.encode_state_vector_v1()?;
+    peer_b.delete_block_subtree(&db, "r3", 30)?;
+    peer_a.apply_remote_update_v1(&peer_b.encode_diff_v1(&sv_del)?)?;
+    let rows_after_del: Vec<String> = read_db(&peer_a, &db)
+        .rows
+        .into_iter()
+        .map(|r| r.row_id)
+        .collect();
+    assert_eq!(rows_after_del.len(), 2);
+    let sv_before_stale = peer_a.encode_state_vector_v1()?;
+    assert!(
+        peer_a
+            .move_database_row(&db, "r2", Some("r3"), DatabaseRowGroupUpdate::None, 31)?
+            .is_none(),
+        "dropping before a concurrently deleted target row must abort instead of appending to end"
+    );
+    assert!(
+        peer_a
+            .move_database_row(
+                &db,
+                "r2",
+                Some("r2"),
+                DatabaseRowGroupUpdate::MoveMultiSelect {
+                    column_id: "col-tags".into(),
+                    remove: Some("t-a".into()),
+                    add: Some("t-a".into()),
+                },
+                32,
+            )?
+            .is_none()
+    );
+    assert_eq!(peer_a.encode_state_vector_v1()?, sv_before_stale);
+    assert_eq!(
+        read_db(&peer_a, &db)
+            .rows
+            .into_iter()
+            .map(|r| r.row_id)
+            .collect::<Vec<_>>(),
+        rows_after_del
+    );
+    Ok(())
+}
+
+#[test]
+fn move_database_grouped_card_manually_card_sort_all_js_cases_and_single_undo() -> DocResult<()> {
+    use blocksuite_playground_doc::{
+        read::DatabaseGroupBy, schema::DatabaseCellSpec, session::DatabaseRowGroupUpdate,
+    };
+
+    let (mut page, db) = seed_authoring_database()?;
+    page.set_database_cell_value(
+        &db,
+        "r1",
+        "col-status",
+        DatabaseCellSpec::Text("s-todo".into()),
+        2,
+    )?;
+    for (rid, title, status, ts) in [
+        ("r2", "Row 2", "s-todo", 3),
+        ("r3", "Row 3", "s-todo", 4),
+        ("r4", "Row 4", "s-done", 5),
+        ("r5", "Row 5", "s-done", 6),
+    ] {
+        page.add_database_row_with_cells(
+            &db,
+            rid,
+            title,
+            vec![("col-status".into(), DatabaseCellSpec::Text(status.into()))],
+            ts,
+        )?;
+    }
+    page.set_database_view_group_by(
+        &db,
+        "v-table",
+        Some(DatabaseGroupBy {
+            kind: "groupBy".into(),
+            column_id: "col-status".into(),
+            name: "select".into(),
+            sort: None,
+            hide_empty: None,
+        }),
+        7,
+    )?;
+    page.stop_capturing()?;
+
+    let initial_children: Vec<String> = read_db(&page, &db)
+        .rows
+        .into_iter()
+        .map(|r| r.row_id)
+        .collect();
+    assert_eq!(initial_children, vec!["r1", "r2", "r3", "r4", "r5"]);
+    let group_keys = vec!["s-todo".to_string(), "s-done".to_string()];
+
+    // Case 0: Same-group no-op drop (`current == next`) produces 0 CRDT writes and 0 Undo steps.
+    let sv0 = page.encode_state_vector_v1()?;
+    assert!(
+        page.move_database_grouped_card(
+            &db,
+            "v-table",
+            "r2",
+            &group_keys,
+            Some("s-todo"),
+            "s-todo",
+            &["r1".into(), "r2".into(), "r3".into()],
+            &["r1".into(), "r2".into(), "r3".into()],
+            DatabaseRowGroupUpdate::None,
+            10,
+        )?
+        .is_none()
+    );
+    assert_eq!(page.encode_state_vector_v1()?, sv0);
+
+    // Case 1: Empty `manuallyCardSort` -> drag `r3` above `r1` writes `manuallyCardSort` ONLY on
+    // `v-table`, leaving `sys:children` untouched (`["r1", "r2", "r3", "r4", "r5"]`).
+    assert!(
+        page.move_database_grouped_card(
+            &db,
+            "v-table",
+            "r3",
+            &group_keys,
+            Some("s-todo"),
+            "s-todo",
+            &["r1".into(), "r2".into(), "r3".into()],
+            &["r3".into(), "r1".into(), "r2".into()],
+            DatabaseRowGroupUpdate::None,
+            11,
+        )?
+        .is_some()
+    );
+    let snap1 = read_db(&page, &db);
+    assert_eq!(
+        snap1
+            .rows
+            .iter()
+            .map(|r| r.row_id.as_str())
+            .collect::<Vec<_>>(),
+        initial_children
+    );
+    let v1 = snap1.views.iter().find(|v| v.id == "v-table").unwrap();
+    assert_eq!(
+        v1.group_properties
+            .iter()
+            .find(|g| g.key == "s-todo")
+            .unwrap()
+            .manually_card_sort,
+        vec!["r3", "r1", "r2"]
+    );
+
+    // Case 2: Existing JS-written `manuallyCardSort: ["r3", "r2", "r1"]` -> drag `r1` above `r3`
+    // updates `manuallyCardSort` to `["r1", "r3", "r2"]` and single Undo restores previous order.
+    assert!(
+        page.move_database_grouped_card(
+            &db,
+            "v-table",
+            "r2",
+            &group_keys,
+            Some("s-todo"),
+            "s-todo",
+            &["r3".into(), "r1".into(), "r2".into()],
+            &["r3".into(), "r2".into(), "r1".into()],
+            DatabaseRowGroupUpdate::None,
+            12,
+        )?
+        .is_some()
+    );
+    assert!(
+        page.move_database_grouped_card(
+            &db,
+            "v-table",
+            "r1",
+            &group_keys,
+            Some("s-todo"),
+            "s-todo",
+            &["r3".into(), "r2".into(), "r1".into()],
+            &["r1".into(), "r3".into(), "r2".into()],
+            DatabaseRowGroupUpdate::None,
+            13,
+        )?
+        .is_some()
+    );
+    let snap2 = read_db(&page, &db);
+    assert_eq!(
+        snap2
+            .views
+            .iter()
+            .find(|v| v.id == "v-table")
+            .unwrap()
+            .group_properties
+            .iter()
+            .find(|g| g.key == "s-todo")
+            .unwrap()
+            .manually_card_sort,
+        vec!["r1", "r3", "r2"]
+    );
+    assert!(page.undo()?.is_some());
+    assert_eq!(
+        read_db(&page, &db)
+            .views
+            .iter()
+            .find(|v| v.id == "v-table")
+            .unwrap()
+            .group_properties
+            .iter()
+            .find(|g| g.key == "s-todo")
+            .unwrap()
+            .manually_card_sort,
+        vec!["r3", "r2", "r1"]
+    );
+
+    // Case 3: Cross-group drag (`r1` from `s-todo` above `r5` in `s-done` whose `manuallyCardSort`
+    // is `["r5", "r4"]`) updates both `prop:cells` AND `manuallyCardSort = ["r1", "r5", "r4"]`
+    // (stripping `r1` from `s-todo`), and one single `undo()` reverts BOTH cell and sort order!
+    assert!(
+        page.move_database_grouped_card(
+            &db,
+            "v-table",
+            "r5",
+            &group_keys,
+            Some("s-done"),
+            "s-done",
+            &["r4".into(), "r5".into()],
+            &["r5".into(), "r4".into()],
+            DatabaseRowGroupUpdate::None,
+            14,
+        )?
+        .is_some()
+    );
+    assert!(
+        page.move_database_grouped_card(
+            &db,
+            "v-table",
+            "r1",
+            &group_keys,
+            Some("s-todo"),
+            "s-done",
+            &["r5".into(), "r4".into()],
+            &["r1".into(), "r5".into(), "r4".into()],
+            DatabaseRowGroupUpdate::SetCell {
+                column_id: "col-status".into(),
+                value: DatabaseCellSpec::Text("s-done".into()),
+            },
+            15,
+        )?
+        .is_some()
+    );
+    let snap3 = read_db(&page, &db);
+    assert_eq!(
+        snap3.cells[&("r1".to_string(), "col-status".to_string())].as_str(),
+        Some("s-done")
+    );
+    let v3 = snap3.views.iter().find(|v| v.id == "v-table").unwrap();
+    assert_eq!(
+        v3.group_properties
+            .iter()
+            .find(|g| g.key == "s-done")
+            .unwrap()
+            .manually_card_sort,
+        vec!["r1", "r5", "r4"]
+    );
+    assert_eq!(
+        v3.group_properties
+            .iter()
+            .find(|g| g.key == "s-todo")
+            .unwrap()
+            .manually_card_sort,
+        vec!["r3", "r2"]
+    );
+    assert_eq!(
+        snap3
+            .rows
+            .iter()
+            .map(|r| r.row_id.as_str())
+            .collect::<Vec<_>>(),
+        initial_children
+    );
+
+    assert!(page.undo()?.is_some());
+    let snap_undone = read_db(&page, &db);
+    assert_eq!(
+        snap_undone.cells[&("r1".to_string(), "col-status".to_string())].as_str(),
+        Some("s-todo")
+    );
+    let v_undone = snap_undone
+        .views
+        .iter()
+        .find(|v| v.id == "v-table")
+        .unwrap();
+    assert_eq!(
+        v_undone
+            .group_properties
+            .iter()
+            .find(|g| g.key == "s-done")
+            .unwrap()
+            .manually_card_sort,
+        vec!["r5", "r4"]
+    );
+    assert_eq!(
+        v_undone
+            .group_properties
+            .iter()
+            .find(|g| g.key == "s-todo")
+            .unwrap()
+            .manually_card_sort,
+        vec!["r3", "r2", "r1"]
+    );
+    Ok(())
+}

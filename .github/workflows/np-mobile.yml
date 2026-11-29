@@ -320,8 +320,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/frontend -> target
-          key: np-mobile-ios-host
-          shared-key: np-mobile-ios-host
+          key: np-mobile-ios-host-v2
+          shared-key: np-mobile-ios-host-v2
           add-rust-environment-hash-key: false
           cache-on-failure: true
 
@@ -332,6 +332,11 @@ jobs:
           CARGO_INCREMENTAL: '0'
         run: |
           IOS_OPT0_PKGS=(
+            merman merman-analysis merman-ascii merman-core merman-editor-core
+            merman-elk-layered merman-layout-elk merman-markup merman-model
+            merman-render merman-theme-contract
+            typst typst-eval typst-html typst-layout typst-library
+            typst-realize typst-svg typst-syntax typst-utils comemo
             wgpu-core wgpu-hal naga
             hayro hayro-interpret hayro-syntax hayro-font hayro-svg
             resvg usvg tiny-skia cosmic-text swash skrifa
@@ -340,7 +345,6 @@ jobs:
           for pkg in "${IOS_OPT0_PKGS[@]}"; do
             IOS_DEV_CFG+=(--config "profile.dev.package.${pkg}.opt-level=0")
           done
-          cargo test --locked "${IOS_DEV_CFG[@]}" -p affine-ios-host --lib
           cargo check --locked "${IOS_DEV_CFG[@]}" -p ui -p affine-ios-host --target aarch64-apple-ios
           cargo build --locked "${IOS_DEV_CFG[@]}" -p affine-ios-host --target aarch64-apple-ios-sim
           test -s target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a

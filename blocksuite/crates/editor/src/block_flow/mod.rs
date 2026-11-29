@@ -60,7 +60,8 @@ pub use viewport::{
     page_elements,
 };
 
-use inline::{InlinePiece, Prim, baseline_in_line, paint_quad, shape, truncate_to_width};
+pub(crate) use inline::truncate_to_width;
+use inline::{InlinePiece, Prim, baseline_in_line, paint_quad, shape};
 use layout::FlowPass;
 
 use blocksuite_playground_doc::schema::ParagraphType;

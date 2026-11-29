@@ -566,6 +566,8 @@ impl PlaygroundView {
         self.last_link_popup_caret = None;
         self.database_readonly_toast_shown = false;
         self.database_record_sheet = None;
+        self.database_settle = None;
+        self.database_hover_table = None;
         self.pending_media_pick = None;
         self.image_resize_drag = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);

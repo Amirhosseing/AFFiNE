@@ -7,9 +7,7 @@ use blocksuite_editor::{
     block_flow::FlowRect,
     database::{self, DatabaseAuthoringHitKind},
 };
-use blocksuite_playground_doc::{
-    read::DatabaseData, schema::DatabaseCellSpec, session::DatabaseRowGroupUpdate,
-};
+use blocksuite_playground_doc::read::DatabaseData;
 use ui::{Context, Window};
 
 use crate::{PlaygroundView, TOPBAR_HEIGHT};
@@ -251,6 +249,7 @@ impl PlaygroundView {
         scrolled
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn maybe_arm_kanban_card_drag(
         &mut self,
         block_id: &str,
@@ -259,6 +258,7 @@ impl PlaygroundView {
         click_x: f32,
         pos_x: f32,
         pos_y: f32,
+        pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
     ) {
         let code_scroll = self
             .flow_layout()
@@ -313,6 +313,7 @@ impl PlaygroundView {
                 start_x: click_x,
                 start_y: local_y,
                 promoted: false,
+                pending_click,
             });
         }
     }
@@ -332,6 +333,8 @@ impl PlaygroundView {
             origin_bucket_key,
             target_bucket_key,
             target_seed,
+            target_before_row_id: prev_before,
+            drop_line_local: prev_line,
             source_card_rect,
             grab_offset_x,
             grab_offset_y,
@@ -340,6 +343,7 @@ impl PlaygroundView {
             start_x,
             start_y,
             promoted,
+            pending_click,
             ..
         } = drag
         else {
@@ -351,6 +355,26 @@ impl PlaygroundView {
         let Some((local_x, local_y)) =
             self.database_block_local_coords(&block_id, pos_x, pos_y, window)
         else {
+            self.database_drag = Some(DatabaseDragState::KanbanMoveCard {
+                block_id,
+                row_id,
+                column_id,
+                origin_bucket_key,
+                target_bucket_key,
+                target_seed,
+                target_before_row_id: prev_before,
+                drop_line_local: prev_line,
+                source_card_rect,
+                grab_offset_x,
+                grab_offset_y,
+                pointer_screen: (pos_x, pos_y),
+                card_title,
+                card_tags,
+                start_x,
+                start_y,
+                promoted,
+                pending_click,
+            });
             return promoted;
         };
         let scroll_x = self
@@ -360,6 +384,26 @@ impl PlaygroundView {
         let cur_x = local_x + scroll_x;
         if !promoted {
             if (cur_x - start_x).hypot(local_y - start_y) < 5.0 {
+                self.database_drag = Some(DatabaseDragState::KanbanMoveCard {
+                    block_id,
+                    row_id,
+                    column_id,
+                    origin_bucket_key,
+                    target_bucket_key,
+                    target_seed,
+                    target_before_row_id: prev_before,
+                    drop_line_local: prev_line,
+                    source_card_rect,
+                    grab_offset_x,
+                    grab_offset_y,
+                    pointer_screen: (pos_x, pos_y),
+                    card_title,
+                    card_tags,
+                    start_x,
+                    start_y,
+                    promoted: false,
+                    pending_click,
+                });
                 return false;
             }
             self.finish_inline_targets(
@@ -425,7 +469,7 @@ impl PlaygroundView {
                 let (ref card_id, card_rect) = lane_cards[idx];
                 let prev_is_self = idx > 0 && lane_cards[idx - 1].0 == row_id;
                 if card_id == &row_id || prev_is_self {
-                    (Some(card_id.clone()), None)
+                    (Some(row_id.clone()), None)
                 } else {
                     (
                         Some(card_id.clone()),
@@ -436,7 +480,7 @@ impl PlaygroundView {
             None => {
                 let last_is_self = lane_cards.last().is_some_and(|(id, _)| id == &row_id);
                 if last_is_self {
-                    (None, None)
+                    (Some(row_id.clone()), None)
                 } else if let Some((_, last_rect)) = lane_cards.last() {
                     (
                         None,
@@ -471,6 +515,7 @@ impl PlaygroundView {
             start_x,
             start_y,
             promoted: true,
+            pending_click: None,
         });
         self.flow
             .database_state
@@ -495,10 +540,8 @@ impl PlaygroundView {
         let DatabaseDragState::KanbanMoveCard {
             block_id,
             row_id,
-            column_id,
             origin_bucket_key,
             target_bucket_key,
-            target_seed,
             target_before_row_id,
             drop_line_local,
             source_card_rect,
@@ -508,12 +551,22 @@ impl PlaygroundView {
             card_title,
             card_tags,
             promoted,
+            pending_click,
             ..
         } = drag
         else {
             return false;
         };
         if !promoted {
+            if let Some((hit, click_x)) = pending_click {
+                return self.dispatch_database_authoring_hit(
+                    &block_id,
+                    &hit,
+                    click_x,
+                    Some(window),
+                    cx,
+                );
+            }
             return false;
         }
         self.flow
@@ -527,61 +580,14 @@ impl PlaygroundView {
             source_card_rect.w,
             source_card_rect.h,
         );
-        let group_update = if target_bucket_key != origin_bucket_key {
-            let is_multi_select = self
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.block(&block_id))
-                .and_then(|n| match &n.content {
-                    blocksuite_playground_doc::read::BlockContent::Database(db) => {
-                        db.columns.iter().find(|c| c.id == column_id)
-                    }
-                    _ => None,
-                })
-                .is_some_and(|c| c.column_type == "multi-select");
-            if is_multi_select {
-                DatabaseRowGroupUpdate::MoveMultiSelect {
-                    column_id: column_id.clone(),
-                    remove: (origin_bucket_key != "Ungroups").then_some(origin_bucket_key),
-                    add: (target_bucket_key != "Ungroups").then_some(target_bucket_key.clone()),
-                }
-            } else {
-                let spec_opt = if target_bucket_key == "Ungroups" {
-                    Some(DatabaseCellSpec::Null)
-                } else {
-                    target_seed
-                };
-                match spec_opt {
-                    Some(value) => DatabaseRowGroupUpdate::SetCell {
-                        column_id: column_id.clone(),
-                        value,
-                    },
-                    None => DatabaseRowGroupUpdate::None,
-                }
-            }
-        } else {
-            DatabaseRowGroupUpdate::None
-        };
-
-        let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-        let mutated = if let Ok(page) = self.page_mut() {
-            let _ = page.stop_capturing();
-            let ok = page
-                .move_database_row(
-                    &block_id,
-                    &row_id,
-                    target_before_row_id.as_deref(),
-                    group_update,
-                    now_ms,
-                )
-                .ok()
-                .flatten()
-                .is_some();
-            let _ = page.stop_capturing();
-            ok
-        } else {
-            false
-        };
+        let (before_sv, mutated) = self.commit_grouped_database_row_move(
+            &block_id,
+            &row_id,
+            &origin_bucket_key,
+            &target_bucket_key,
+            target_before_row_id.as_deref(),
+            now_ms,
+        );
 
         // Compute destination screen rect for the 160 ms ease-out settle animation.
         let to_rect = self
@@ -633,6 +639,7 @@ impl PlaygroundView {
             grab_offset_y,
             pointer_screen,
             event_title,
+            promoted,
             ..
         } = drag
         else {
@@ -642,6 +649,33 @@ impl PlaygroundView {
             .database_state
             .authoring_mut(&block_id)
             .calendar_drag = None;
+        if !promoted {
+            if let Some(db_data) = self.database_snapshot_data(&block_id)
+                && let Some(row) = db_data.rows.iter().find(|r| r.row_id == row_id)
+            {
+                let title_col_id = db_data
+                    .columns
+                    .iter()
+                    .find(|c| c.column_type == "title")
+                    .map_or_else(|| "title".to_string(), |c| c.id.clone());
+                let auth = self.flow.database_state.authoring_mut(&block_id);
+                auth.dismiss_popovers();
+                auth.active_cell = Some(database::ActiveCellEditor {
+                    row_id,
+                    column_id: title_col_id,
+                    col_type: "title".to_string(),
+                    draft: row.title.plain.clone(),
+                    error: None,
+                    select_filter: String::new(),
+                });
+                self.editor_focus.focus(window, cx);
+                self.env_rev += 1;
+                cx.notify();
+                self.sync_database_authoring_input(Some(window), cx);
+                return true;
+            }
+            return false;
+        }
         let from_rect = FlowRect::new(
             pointer_screen.0 - grab_offset_x,
             pointer_screen.1 - grab_offset_y,

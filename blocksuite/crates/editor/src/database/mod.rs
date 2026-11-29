@@ -43,7 +43,7 @@ pub use calendar_edit::{
 pub use cell_editor::{
     ParsedCellInput, initial_cell_draft, is_editable_column_type, next_editable_cell,
     next_tag_color, normalize_url_input, parse_cell_draft, parse_date_input_ms,
-    progress_from_bar_x,
+    progress_from_bar_x, resolve_initial_cell_draft,
 };
 pub use column_ops::{
     COLUMN_TYPES, TAG_COLOR_PALETTE, column_type_label, insert_column_relative,

@@ -593,6 +593,23 @@ pub fn layout_database_block(
         DatabaseViewMode::Kanban => render_kanban::render_kanban_view(&ctx, content_top),
         DatabaseViewMode::Calendar => {
             let (h, mx, vp, vh, vah, pa) = render_calendar::render_calendar_view(&ctx, content_top);
+            let cal_active = ui_state
+                .authoring
+                .active_cell
+                .as_ref()
+                .filter(|ed| ed.col_type == "title")
+                .and_then(|ed| {
+                    vah.iter().find_map(|hit| match &hit.kind {
+                        super::DatabaseAuthoringHitKind::CalendarDragEventStart {
+                            row_id, ..
+                        } if row_id == &ed.row_id => Some(super::DatabaseActiveCellLayout {
+                            rect: hit.rect,
+                            scrolls_x: false,
+                            rich_hit: None,
+                        }),
+                        _ => None,
+                    })
+                });
             (
                 h,
                 mx,
@@ -603,7 +620,7 @@ pub fn layout_database_block(
                     rect: FlowRect::new(x, y, 120.0, 28.0),
                     scrolls_x: false,
                 }),
-                None,
+                cal_active,
             )
         }
         DatabaseViewMode::Unknown(_) => render_table::render_table_view(&ctx, content_top),
