@@ -35,8 +35,6 @@ pub struct BlockFlow {
     pub embeds_shielded: bool,
     /// Optional container-level default text color override (used by `affine:edgeless-text`).
     pub text_color_override: Option<Hsla>,
-    /// Optional container-level default body font size override in px (used by `affine:edgeless-text`).
-    pub font_size_override: Option<f32>,
 }
 
 pub(super) struct FlowPass<'a> {
@@ -56,7 +54,6 @@ pub(super) struct FlowPass<'a> {
     pub(super) embed_states: &'a HashMap<String, EmbedCardState>,
     pub(super) embeds_shielded: bool,
     pub(super) text_color_override: Option<Hsla>,
-    pub(super) font_size_override: Option<f32>,
     pub(super) blocks: Vec<FlowBlock>,
     pub(super) stats: FlowStats,
     pub(super) y: f32,
@@ -126,7 +123,6 @@ impl BlockFlow {
             embed_states: &self.embed_states,
             embeds_shielded: self.embeds_shielded,
             text_color_override: self.text_color_override,
-            font_size_override: self.font_size_override,
             blocks: Vec::new(),
             stats: FlowStats::default(),
             y: 0.0,
@@ -231,7 +227,6 @@ impl BlockFlow {
             embed_states: &self.embed_states,
             embeds_shielded: self.embeds_shielded,
             text_color_override: self.text_color_override,
-            font_size_override: self.font_size_override,
             blocks: Vec::new(),
             stats: FlowStats::default(),
             y: 0.0,
@@ -279,7 +274,6 @@ impl<'a> FlowPass<'a> {
         if let Some(c) = self.text_color_override {
             (c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()).hash(&mut hasher);
         }
-        self.font_size_override.map(f32::to_bits).hash(&mut hasher);
         let fingerprint = hasher.finish();
 
         let body = match self.previous.get(key) {

@@ -493,10 +493,8 @@ impl super::Overlays {
             .filter(|menu| !menu.presence.closing)
         {
             Some(menu) => {
-                let closed_id = menu.block_id.clone();
                 menu.turn_into_open = false;
                 menu.presence.close(now_ms);
-                self.last_closed_block_menu = Some((closed_id, now_ms));
                 true
             }
             None => false,

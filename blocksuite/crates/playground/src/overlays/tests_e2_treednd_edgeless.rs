@@ -600,13 +600,18 @@ fn e2_edgeless_zoom_bar_bottom_left_fit_motion_and_element_toolbar_undo() {
 }
 
 #[test]
-fn e2_r2_p0_heading_collapse_split_and_numbered_list_renumber() {
-    let mut state = DocState::new("e2-r2", 7).unwrap();
-    state.workspace.create_page(HOME_PAGE_ID, "R2", 1).unwrap();
+fn heading_collapse_split_and_numbered_list_renumber() {
+    let mut state = DocState::new("heading-collapse-renumber", 7).unwrap();
+    state
+        .workspace
+        .create_page(HOME_PAGE_ID, "CollapseRenumber", 1)
+        .unwrap();
     let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
     page.add_block(
         "root",
-        BlockSpec::Page { title: "R2".into() },
+        BlockSpec::Page {
+            title: "CollapseRenumber".into(),
+        },
         None,
         None,
         1,
@@ -620,7 +625,7 @@ fn e2_r2_p0_heading_collapse_split_and_numbered_list_renumber() {
         1,
     )
     .unwrap();
-    // P0-2: locally collapsed paragraph with a child.
+    // Locally collapsed paragraph with a child.
     page.add_block(
         "p_parent",
         BlockSpec::Paragraph {
@@ -765,7 +770,7 @@ fn e2_r2_p0_heading_collapse_split_and_numbered_list_renumber() {
 }
 
 #[cfg(test)]
-mod r2_regression_tests {
+mod block_menu_and_edgeless_toolbar_tests {
     use blocksuite_playground_doc::{
         read::{BlockContent, ColorValue, SurfaceElementKind},
         schema::{BlockSpec, ConnectorEndpointSpec, ListType, ParagraphType, SurfaceElementSpec},
@@ -810,7 +815,7 @@ mod r2_regression_tests {
     }
 
     #[test]
-    fn e2_r2_real_pointer_turn_into_submenu_click_and_second_handle_click_toggle() {
+    fn real_pointer_turn_into_submenu_click_and_second_handle_click_toggle() {
         let (platform, app, win, hw) = open_view(build_e2_page_state(), PlaygroundMode::Page);
         hw.request_frame();
 
@@ -909,7 +914,7 @@ mod r2_regression_tests {
     }
 
     #[test]
-    fn e2_r2_duplicate_numbered_list_and_database_subtree_with_remapped_cells() {
+    fn duplicate_numbered_list_and_database_subtree_with_remapped_cells() {
         let (_platform, app, win, hw) =
             open_view(crate::seed_showcase_doc().unwrap(), PlaygroundMode::Page);
         hw.request_frame();
@@ -957,6 +962,149 @@ mod r2_regression_tests {
                 } else {
                     panic!("expected BlockContent::Database");
                 }
+            })
+        })
+        .unwrap();
+
+        // 1b. Database whose legitimate row block ID is `"value"` preserves all sibling rows'
+        //     cells (`Budget = 18000`, `Status`, `Tags`) when duplicated via BlockMenuAction::Duplicate.
+        let mut val_db_state = DocState::new("dup-db-row-value", 10).unwrap();
+        val_db_state
+            .workspace
+            .create_page(HOME_PAGE_ID, "DupValueRow", 1)
+            .unwrap();
+        {
+            use blocksuite_playground_doc::schema::{
+                DatabaseCellSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec,
+            };
+            use std::collections::BTreeMap;
+
+            let page = val_db_state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "DupValueRow".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block(
+                "n1",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                Some(0),
+                1,
+            )
+            .unwrap();
+            page.add_block(
+                "db-val",
+                BlockSpec::Database(DatabaseSpec {
+                    title: "Budget DB".into(),
+                    columns: vec![
+                        DatabaseColumnSpec {
+                            id: "col-budget".into(),
+                            column_type: "number".into(),
+                            name: "Budget".into(),
+                            data: serde_json::json!({}),
+                        },
+                        DatabaseColumnSpec {
+                            id: "col-status".into(),
+                            column_type: "select".into(),
+                            name: "Status".into(),
+                            data: serde_json::json!({}),
+                        },
+                    ],
+                    views: vec![DatabaseViewSpec {
+                        id: "v-table".into(),
+                        name: "Table".into(),
+                        mode: "table".into(),
+                        raw: serde_json::json!({"columns": []}),
+                    }],
+                    cells: BTreeMap::from([
+                        (
+                            "value".into(),
+                            BTreeMap::from([(
+                                "col-budget".into(),
+                                DatabaseCellSpec::Integer(12000),
+                            )]),
+                        ),
+                        (
+                            "row-2".into(),
+                            BTreeMap::from([
+                                ("col-budget".into(), DatabaseCellSpec::Integer(18000)),
+                                ("col-status".into(), DatabaseCellSpec::Text("Done".into())),
+                            ]),
+                        ),
+                    ]),
+                }),
+                Some("n1"),
+                Some(0),
+                2,
+            )
+            .unwrap();
+            page.add_block(
+                "value",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "Row named value".into(),
+                },
+                Some("db-val"),
+                Some(0),
+                3,
+            )
+            .unwrap();
+            page.add_block(
+                "row-2",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "Second row".into(),
+                },
+                Some("db-val"),
+                Some(1),
+                4,
+            )
+            .unwrap();
+        }
+        let (_pv, appv, winv, hwv) = open_view(val_db_state, PlaygroundMode::Page);
+        hwv.request_frame();
+        appv.update(|cx| {
+            winv.update(cx, |v, w, cx| {
+                v.dispatch_overlay(
+                    OverlayEvent::BlockMenuAction {
+                        block_id: "db-val".into(),
+                        action: BlockMenuAction::Duplicate,
+                    },
+                    w,
+                    cx,
+                );
+                let snap = v.page_snapshot().unwrap();
+                let dup_db = &snap.block("n1").unwrap().children[1];
+                assert_eq!(dup_db.children.len(), 2);
+                let dup_r1 = &dup_db.children[0].id;
+                let dup_r2 = &dup_db.children[1].id;
+                let BlockContent::Database(db) = &dup_db.content else {
+                    panic!("expected Database");
+                };
+                assert_eq!(
+                    db.cells
+                        .get(&(dup_r1.clone(), "col-budget".into()))
+                        .and_then(|c| c.as_i64()),
+                    Some(12000)
+                );
+                assert_eq!(
+                    db.cells
+                        .get(&(dup_r2.clone(), "col-budget".into()))
+                        .and_then(|c| c.as_i64()),
+                    Some(18000)
+                );
+                assert_eq!(
+                    db.cells.get(&(dup_r2.clone(), "col-status".into())),
+                    Some(&blocksuite_playground_doc::read::DatabaseCellValue::Text(
+                        "Done".into()
+                    ))
+                );
             })
         })
         .unwrap();
@@ -1063,6 +1211,33 @@ mod r2_regression_tests {
                     })
                     .collect();
                 assert_eq!(orders_2, vec![Some(1), Some(2), Some(3), Some(4), Some(5)]);
+
+                // Multi-block selection `["l1", "l2"]`: opening the handle menu on `"l1"` preserves
+                // the multi-block selection and `Duplicate` inserts after `"l2"` (`One, Two, One, Two, ...`).
+                v.set_block_selection(vec!["l1".into(), "l2".into()], false, w, cx);
+                v.select_block_for_menu("l1".into(), w, cx);
+                assert_eq!(v.editor.block_selection, vec!["l1", "l2"]);
+                v.dispatch_overlay(
+                    OverlayEvent::BlockMenuAction {
+                        block_id: "l1".into(),
+                        action: BlockMenuAction::Duplicate,
+                    },
+                    w,
+                    cx,
+                );
+                let texts: Vec<String> = v
+                    .page_snapshot()
+                    .unwrap()
+                    .block("n1")
+                    .unwrap()
+                    .children
+                    .iter()
+                    .map(|c| match &c.content {
+                        BlockContent::List { text, .. } => text.plain.clone(),
+                        _ => String::new(),
+                    })
+                    .collect();
+                assert_eq!(&texts[..4], &["One", "Two", "One", "Two"]);
             })
         })
         .unwrap();
@@ -1151,8 +1326,8 @@ mod r2_regression_tests {
     }
 
     #[test]
-    fn e2_r2_connector_fontsize_preserves_label_color_and_dark_note_palette_and_brush_toolbar() {
-        let mut state = DocState::new("conn-r2", 11).unwrap();
+    fn connector_fontsize_preserves_label_color_and_dark_note_palette_and_brush_toolbar() {
+        let mut state = DocState::new("conn-style", 11).unwrap();
         state
             .workspace
             .create_page(HOME_PAGE_ID, "Conn", 1)
@@ -1223,9 +1398,31 @@ mod r2_regression_tests {
                 5,
             )
             .unwrap();
+            page.add_block(
+                "et1",
+                BlockSpec::EdgelessText {
+                    xywh: Some("[400,60,240,64]".into()),
+                },
+                Some("surf"),
+                None,
+                6,
+            )
+            .unwrap();
+            page.add_block(
+                "et1-p1",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::H4,
+                    text: "Scaled EdgelessText".into(),
+                },
+                Some("et1"),
+                Some(0),
+                7,
+            )
+            .unwrap();
         }
-        let (_platform, app, win, hw) = open_view(state, PlaygroundMode::Edgeless);
+        let (platform, app, win, hw) = open_view(state, PlaygroundMode::Edgeless);
         hw.request_frame();
+        platform.run_until_parked();
 
         app.update(|cx| {
             win.update(cx, |v, _, cx| {
@@ -1279,6 +1476,28 @@ mod r2_regression_tests {
                 .expect("Brush element must produce ElementToolbarSummary");
                 assert!(brush_summary.has_stroke && brush_summary.has_stroke_width);
                 assert!(!brush_summary.has_stroke_style);
+
+                // 4. `affine:edgeless-text` omits font-size control (`Omit<TextStyleProps, 'fontSize'>`)
+                //    and `SetFontSize` writes zero `prop:fontSize` keys into the CRDT block.
+                v.edgeless_set_selection(["et1".to_string()], cx);
+                let et_summary = crate::edgeless::summarize_element_toolbar(
+                    &v.page_snapshot().unwrap(),
+                    &v.edgeless.authoring,
+                    PlaygroundTheme::Light,
+                    &PlaygroundTheme::Light.palette(),
+                )
+                .expect("EdgelessText summary");
+                assert!(et_summary.has_stroke);
+                assert!(
+                    !et_summary.has_font_size,
+                    "affine:edgeless-text must omit font-size control matching Web actions.ts"
+                );
+                v.apply_edgeless_element_action(EdgelessElementAction::SetFontSize(40.0), cx);
+                let et_props = &v.page_snapshot().unwrap().block("et1").unwrap().props;
+                assert!(
+                    !et_props.contains_key("prop:fontSize"),
+                    "SetFontSize must never write prop:fontSize onto affine:edgeless-text"
+                );
             })
         })
         .unwrap();

@@ -594,23 +594,15 @@ pub fn prop_bool(node: &BlockNode, key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-/// Extract container-level `(text_color, font_size)` overrides for an `affine:edgeless-text` node.
-pub(super) fn edgeless_text_style_overrides(
+/// Extract the container-level `prop:color` override for an `affine:edgeless-text` node.
+pub(super) fn edgeless_text_color_override(
     node: &BlockNode,
     theme: PlaygroundTheme,
-) -> (Option<Hsla>, Option<f32>) {
-    let color = node
-        .props
+) -> Option<Hsla> {
+    node.props
         .get("prop:color")
         .and_then(|v| resolve_edgeless_color(v, theme))
-        .filter(|c| !c.is_transparent());
-    let font_size = node
-        .props
-        .get("prop:fontSize")
-        .and_then(JsonValue::as_f64)
-        .map(|v| v as f32)
-        .filter(|v| v.is_finite() && *v > 0.0);
-    (color, font_size)
+        .filter(|c| !c.is_transparent())
 }
 
 /// Inputs needed to prepare and build one Edgeless canvas frame.

@@ -385,10 +385,15 @@ impl SliceBlock {
                 && key == "cells"
                 && let Value::Object(outer) = v
             {
-                let rows = outer
-                    .get("value")
-                    .and_then(Value::as_object)
-                    .unwrap_or(outer);
+                let rows = if outer.get("$blocksuite:internal:native$") == Some(&Value::Bool(true))
+                {
+                    outer
+                        .get("value")
+                        .and_then(Value::as_object)
+                        .unwrap_or(outer)
+                } else {
+                    outer
+                };
                 let mut remapped = Vec::with_capacity(rows.len());
                 for (old_row_id, row_cells) in rows {
                     let new_row_id = id_map
@@ -909,5 +914,47 @@ mod tests {
         assert_eq!(parsed_page.content.len(), 1);
         assert_eq!(parsed_page.content[0].flavour, "affine:paragraph");
         assert_eq!(parsed_page.content[0].plain(), "First");
+    }
+
+    #[test]
+    fn database_cells_with_row_id_named_value_preserve_sibling_rows() {
+        let id_map = std::collections::HashMap::from([
+            ("value".to_string(), "dup-value".to_string()),
+            ("row-2".to_string(), "dup-row-2".to_string()),
+        ]);
+        for wrapped in [false, true] {
+            let raw_rows = json!({
+                "value": { "col-budget": { "columnId": "col-budget", "value": 12000 } },
+                "row-2": { "col-budget": { "columnId": "col-budget", "value": 18000 } },
+            });
+            let cells_prop = if wrapped {
+                json!({ "$blocksuite:internal:native$": true, "value": raw_rows })
+            } else {
+                raw_rows
+            };
+            let db_block = SliceBlock {
+                kind: "block".into(),
+                id: "db-1".into(),
+                flavour: "affine:database".into(),
+                version: Some(3),
+                props: BTreeMap::from([("cells".into(), cells_prop)]),
+                children: Vec::new(),
+            };
+            let entries = db_block
+                .properties_with_id_map(&id_map)
+                .expect("properties_with_id_map");
+            let Some((_, y_octo::SessionValue::Map(remapped))) =
+                entries.iter().find(|(k, _)| k == "prop:cells")
+            else {
+                panic!("expected prop:cells map (wrapped={wrapped})");
+            };
+            let keys: std::collections::BTreeSet<&str> =
+                remapped.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(
+                keys,
+                std::collections::BTreeSet::from(["dup-value", "dup-row-2"]),
+                "both row keys must survive and remap (wrapped={wrapped})"
+            );
+        }
     }
 }

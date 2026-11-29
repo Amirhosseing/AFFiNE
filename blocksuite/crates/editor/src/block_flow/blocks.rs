@@ -18,17 +18,7 @@ impl FlowPass<'_> {
         width: f32,
         align: BlockAlign,
     ) -> BlockBody {
-        let mut spec = paragraph_spec(kind);
-        if let Some(fs) = self.font_size_override
-            && matches!(kind, ParagraphType::Text | ParagraphType::Quote)
-            && fs.is_finite()
-            && fs > 0.0
-        {
-            let ratio = fs / spec.font_size.max(1.0);
-            spec.font_size = fs;
-            spec.line_height = (spec.line_height * ratio).round().max(fs);
-            spec.baseline = (spec.baseline * ratio).round();
-        }
+        let spec = paragraph_spec(kind);
         let (pad_start, pad_top, pad_bottom) = match kind {
             ParagraphType::Quote => QUOTE_PADDING,
             _ => (0.0, 0.0, 0.0),
@@ -99,16 +89,7 @@ impl FlowPass<'_> {
         width: f32,
         align: BlockAlign,
     ) -> BlockBody {
-        let mut spec = paragraph_spec(ParagraphType::Text);
-        if let Some(fs) = self.font_size_override
-            && fs.is_finite()
-            && fs > 0.0
-        {
-            let ratio = fs / spec.font_size.max(1.0);
-            spec.font_size = fs;
-            spec.line_height = (spec.line_height * ratio).round().max(fs);
-            spec.baseline = (spec.baseline * ratio).round();
-        }
+        let spec = paragraph_spec(ParagraphType::Text);
         let ink = if kind == ListType::Todo && checked {
             self.palette.text_secondary
         } else {

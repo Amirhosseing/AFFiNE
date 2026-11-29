@@ -44,9 +44,8 @@ pub(super) fn conversion_shortcut(key: &str, alt: bool, shift: bool) -> Option<S
 }
 
 impl PlaygroundView {
-    /// Single authoritative write entry for setting or clearing whole-block selection
-    /// (`editor.block_selection`), committing any active IME preedit, clearing text selection,
-    /// and synchronizing awareness and platform input handlers.
+    /// Set or clear whole-block selection (`editor.block_selection`), committing any active IME
+    /// preedit, clearing text selection, and synchronizing awareness and platform input handlers.
     pub(crate) fn set_block_selection(
         &mut self,
         ids: Vec<String>,

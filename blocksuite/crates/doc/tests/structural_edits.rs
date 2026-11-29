@@ -929,3 +929,117 @@ fn frame_child_ids_crdt_convergence_and_deletion_edge_cases() -> DocResult {
     }
     Ok(())
 }
+
+#[test]
+fn reparent_non_numbered_list_preserves_custom_start_and_splits_numbered_run() -> DocResult {
+    use blocksuite_playground_doc::schema::ListType;
+
+    // 1. Moving a bulleted list item placed right before a custom-start `[5, 6]` numbered list
+    //    to another parent must leave `prop:order` as `[5, 6]` (matching moving a paragraph).
+    let mut page = PageDocSession::new("doc-bullet-custom", 401)?;
+    page.add_block(
+        "root",
+        BlockSpec::Page {
+            title: "Custom".into(),
+        },
+        None,
+        None,
+        1,
+    )?;
+    page.add_block(
+        "n1",
+        BlockSpec::Note { xywh: None },
+        Some("root"),
+        Some(0),
+        1,
+    )?;
+    page.add_block(
+        "n2",
+        BlockSpec::Note { xywh: None },
+        Some("root"),
+        Some(1),
+        1,
+    )?;
+    page.add_block(
+        "b1",
+        BlockSpec::List {
+            list_type: ListType::Bulleted,
+            text: "Bullet".into(),
+            checked: false,
+            order: None,
+        },
+        Some("n1"),
+        Some(0),
+        2,
+    )?;
+    for (slot, (id, ord)) in [("l5", 5), ("l6", 6)].into_iter().enumerate() {
+        page.add_block(
+            id,
+            BlockSpec::List {
+                list_type: ListType::Numbered,
+                text: id.into(),
+                checked: false,
+                order: Some(ord),
+            },
+            Some("n1"),
+            Some((slot + 1) as u64),
+            3 + slot as u64,
+        )?;
+    }
+    page.reparent_block("b1", "n1", "n2", 0, 10)?;
+    let exported = page.export_doc_json()?;
+    assert_eq!(exported["blocks"]["l5"]["prop:order"], 5);
+    assert_eq!(exported["blocks"]["l6"]["prop:order"], 6);
+
+    // 2. Moving a bulleted list item into the middle of `[1, 2, 3]` splits the right half into
+    //    `[1, •, 1, 2]`, matching moving an ordinary paragraph into `[1, 2, 3]`.
+    let mut split_page = PageDocSession::new("doc-bullet-split", 402)?;
+    split_page.add_block(
+        "root",
+        BlockSpec::Page {
+            title: "Split".into(),
+        },
+        None,
+        None,
+        1,
+    )?;
+    split_page.add_block(
+        "n1",
+        BlockSpec::Note { xywh: None },
+        Some("root"),
+        Some(0),
+        1,
+    )?;
+    for (slot, id) in ["n_a", "n_b", "n_c"].into_iter().enumerate() {
+        split_page.add_block(
+            id,
+            BlockSpec::List {
+                list_type: ListType::Numbered,
+                text: id.into(),
+                checked: false,
+                order: Some((slot + 1) as i32),
+            },
+            Some("n1"),
+            Some(slot as u64),
+            2 + slot as u64,
+        )?;
+    }
+    split_page.add_block(
+        "bullet",
+        BlockSpec::List {
+            list_type: ListType::Bulleted,
+            text: "Sep".into(),
+            checked: false,
+            order: None,
+        },
+        Some("n1"),
+        Some(3),
+        5,
+    )?;
+    split_page.reparent_block("bullet", "n1", "n1", 1, 6)?;
+    let split_json = split_page.export_doc_json()?;
+    assert_eq!(split_json["blocks"]["n_a"]["prop:order"], 1);
+    assert_eq!(split_json["blocks"]["n_b"]["prop:order"], 1);
+    assert_eq!(split_json["blocks"]["n_c"]["prop:order"], 2);
+    Ok(())
+}

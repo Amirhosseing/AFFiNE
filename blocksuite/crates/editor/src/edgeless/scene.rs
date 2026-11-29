@@ -11,7 +11,7 @@ use crate::{
     theme::FONT_SANS,
 };
 
-use super::canvas::edgeless_text_style_overrides;
+use super::canvas::edgeless_text_color_override;
 use super::{
     CachedNoteFlow, CachedSurfaces, EdgelessCanvasState, EdgelessRenderInput, FRAME_TITLE_GAP,
     FRAME_TITLE_HEIGHT, Layers, NOTE_CARD_PADDING, PaintEdgelessText, PaintFrame, PaintItem,
@@ -294,17 +294,15 @@ pub fn prepare_edgeless_scene(
                                             input.direction,
                                         )
                                     });
-                                let (text_color_override, font_size_override) =
-                                    edgeless_text_style_overrides(child, input.theme);
+                                let text_color_override =
+                                    edgeless_text_color_override(child, input.theme);
                                 entry.flow.text_color_override = text_color_override;
-                                entry.flow.font_size_override = font_size_override;
                                 let final_width = if has_max_width {
                                     min_unscaled_w
                                 } else {
                                     let measure_in = make_flow_input(10_000.0, ui::Direction::Ltr);
                                     let mut measure_flow = BlockFlow::new();
                                     measure_flow.text_color_override = text_color_override;
-                                    measure_flow.font_size_override = font_size_override;
                                     let measured = measure_flow.layout_nodes(
                                         &child.children,
                                         &measure_in,

@@ -89,9 +89,13 @@ pub fn summarize_element_toolbar(
                 has_stroke_width = true;
                 has_any = true;
             }
-            SpatialItemKind::SurfaceText | SpatialItemKind::EdgelessText => {
+            SpatialItemKind::SurfaceText => {
                 has_stroke = true;
                 has_font_size = true;
+                has_any = true;
+            }
+            SpatialItemKind::EdgelessText => {
+                has_stroke = true;
                 has_any = true;
             }
             SpatialItemKind::Note => {
@@ -127,20 +131,13 @@ pub fn summarize_element_toolbar(
                     note_in_page = *display_mode != NoteDisplayMode::EdgelessOnly;
                     got_note_mode = true;
                 }
-                if item.kind == SpatialItemKind::EdgelessText {
-                    if !got_stroke
-                        && let Some(col) = node.props.get("prop:color")
-                        && let Some(c) = resolve_edgeless_color(col, theme)
-                    {
-                        stroke_color = c;
-                        got_stroke = true;
-                    }
-                    if !got_font
-                        && let Some(fs) = node.props.get("prop:fontSize").and_then(|v| v.as_f64())
-                    {
-                        font_size = fs;
-                        got_font = true;
-                    }
+                if item.kind == SpatialItemKind::EdgelessText
+                    && !got_stroke
+                    && let Some(col) = node.props.get("prop:color")
+                    && let Some(c) = resolve_edgeless_color(col, theme)
+                {
+                    stroke_color = c;
+                    got_stroke = true;
                 }
             }
             continue;

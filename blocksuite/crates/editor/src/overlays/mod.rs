@@ -652,7 +652,6 @@ pub struct Overlays {
     pub(super) keyboard_toolbar: KeyboardToolbarState,
     pub(super) context_menu: Option<ContextMenuState>,
     pub(super) block_menu: Option<BlockMenuState>,
-    pub(super) last_closed_block_menu: Option<(String, f64)>,
     pub(super) context_toast: Option<ContextToast>,
     pub(super) context_toast_generation: u64,
     pub(super) database_readonly: bool,

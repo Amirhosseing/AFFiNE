@@ -257,7 +257,7 @@ impl PageDocSession {
             index as usize
         };
         self.structural_edit(now_ms, |page| {
-            let is_list = page.read_unknown_block(block_id)?.flavour == "affine:list";
+            let is_numbered = page.numbered_order(block_id)?.is_some();
             page.session
                 .array_remove(&children_target(old_parent_id), index, 1)?;
             page.session.array_insert(
@@ -278,7 +278,7 @@ impl PageDocSession {
                     SessionValue::Any(Any::False),
                 )?;
             }
-            if is_list {
+            if is_numbered {
                 page.correct_numbered_order_from(old_parent_id, old_gap_after, 1)?;
                 page.correct_numbered_order_from(new_parent_id, new_index as usize, 1)?;
             } else {

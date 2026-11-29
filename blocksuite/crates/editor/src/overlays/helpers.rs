@@ -126,15 +126,10 @@ impl Overlays {
         anchor: Option<(f32, f32)>,
         now_ms: f64,
     ) {
-        let menu_was_open_for_self = self.block_menu().is_some_and(|m| m.block_id == block_id)
-            || self
-                .last_closed_block_menu
-                .as_ref()
-                .is_some_and(|(id, t)| *id == block_id && (now_ms - *t).abs() <= 1.0);
+        let menu_was_open_for_self = self.block_menu().is_some_and(|m| m.block_id == block_id);
         self.close_slash(now_ms);
         self.close_link_field();
         self.close_block_menu(now_ms);
-        self.last_closed_block_menu = None;
         let ids = if dragged_ids.is_empty() {
             vec![block_id.clone()]
         } else {
@@ -199,7 +194,6 @@ impl Overlays {
         self.bookmark = None;
         self.context_menu = None;
         self.block_menu = None;
-        self.last_closed_block_menu = None;
         self.context_toast = None;
         self.keyboard_toolbar.visible = false;
         self.keyboard_toolbar.close_transient();

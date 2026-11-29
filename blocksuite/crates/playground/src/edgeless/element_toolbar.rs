@@ -423,14 +423,6 @@ impl PlaygroundView {
                             )?;
                         }
                     }
-                    (EdgelessElementAction::SetFontSize(fs), SpatialItemKind::EdgelessText) => {
-                        page.set_block_prop(
-                            id,
-                            "prop:fontSize",
-                            SessionValue::Any(Any::Float64((*fs).into())),
-                            now_ms,
-                        )?;
-                    }
                     _ => {}
                 }
             }

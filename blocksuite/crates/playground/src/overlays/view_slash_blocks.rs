@@ -313,14 +313,17 @@ impl PlaygroundView {
         cx.notify();
     }
 
-    /// Select a single block into `block_selection` when opening its drag-handle block menu.
+    /// Ensure `block_id` is in `block_selection` when opening its drag-handle block menu,
+    /// preserving an existing multi-block selection when `block_id` is already part of it.
     pub(super) fn select_block_for_menu(
         &mut self,
         block_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_block_selection(vec![block_id], false, window, cx);
+        if !self.editor.block_selection.contains(&block_id) {
+            self.set_block_selection(vec![block_id], false, window, cx);
+        }
     }
 
     /// Execute one command from the drag-handle block action menu (`MoveUp`, `MoveDown`,
@@ -371,7 +374,8 @@ impl PlaygroundView {
                 let Some(root) = snapshot.root.as_ref() else {
                     return Ok(());
                 };
-                let Some((parent, slot)) = find_parent(root, block_id) else {
+                let anchor_id = ids.last().map(String::as_str).unwrap_or(block_id);
+                let Some((parent, slot)) = find_parent(root, anchor_id) else {
                     return Ok(());
                 };
                 let insert_slot =
@@ -381,8 +385,7 @@ impl PlaygroundView {
                 }
             }
             BlockMenuAction::TurnInto(command) => {
-                let target = [block_id.to_string()];
-                let _ = self.convert_blocks_by_ids(&target, command, false, window, cx)?;
+                let _ = self.convert_blocks_by_ids(&ids, command, false, window, cx)?;
             }
         }
         Ok(())
