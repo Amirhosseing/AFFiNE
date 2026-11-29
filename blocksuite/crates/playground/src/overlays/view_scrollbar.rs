@@ -31,6 +31,29 @@ impl PlaygroundView {
             f32::from(event.position.y),
             event.pressed_button == Some(MouseButton::Left),
         );
+        if self.mode == PlaygroundMode::Page && pressed && self.overlays.dragged_block().is_some() {
+            let vp_h = f32::from(window.viewport_size().height);
+            let max_scroll = self.max_scroll;
+            let edge = 56.0_f32;
+            if max_scroll > 0.0 {
+                let delta = if my < TOPBAR_HEIGHT + edge {
+                    let ratio = ((TOPBAR_HEIGHT + edge - my) / edge).clamp(0.15, 1.0);
+                    -14.0 * ratio
+                } else if my > vp_h - edge {
+                    let ratio = ((my - (vp_h - edge)) / edge).clamp(0.15, 1.0);
+                    14.0 * ratio
+                } else {
+                    0.0
+                };
+                if delta.abs() > 0.1 {
+                    let next = (self.scroll_y + delta).clamp(0.0, max_scroll);
+                    if (next - self.scroll_y).abs() > 0.1 {
+                        self.scroll_y = next;
+                        cx.notify();
+                    }
+                }
+            }
+        }
         self.dispatch_overlay(
             OverlayEvent::PointerMoved {
                 x: mx,

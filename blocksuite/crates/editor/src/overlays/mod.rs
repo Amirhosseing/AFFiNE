@@ -257,6 +257,7 @@ pub(super) struct BlockDrag {
     pub(super) block_id: String,
     pub(super) dragged_ids: Vec<String>,
     pub(super) start_screen: Option<(f32, f32)>,
+    pub(super) pointer_screen: Option<(f32, f32)>,
     pub(super) moved: bool,
     pub(super) menu_was_open_for_self: bool,
     pub(super) slot: Option<TreeDropTarget>,

@@ -1,14 +1,19 @@
 //! Desktop interactive mouse, drag, keyboard, and IME wiring between [`PlaygroundView`]
 //! and `blocksuite_editor::database` authoring controllers.
 
+mod dnd;
+mod dnd_table;
 mod geometry;
 mod inline;
 mod keys;
 mod paint;
+mod paint_dnd;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_authoring_lifecycle;
+#[cfg(test)]
+mod tests_dnd_motion;
 #[cfg(test)]
 mod tests_inline_and_popovers;
 #[cfg(test)]
@@ -16,10 +21,16 @@ mod tests_kanban_and_richtext;
 #[cfg(test)]
 mod tests_scalar_edgeless_calendar;
 
+pub(crate) use dnd::DatabaseDropSettle;
+pub(crate) use dnd_table::TableHoverState;
 pub(crate) use inline::DatabaseInlineSession;
 
-use blocksuite_editor::database::{
-    self, CalendarDragState, ColumnResizePreview, DatabaseAuthoringHitKind, ProgressScrubPreview,
+use blocksuite_editor::{
+    block_flow::FlowRect,
+    database::{
+        self, CalendarDragState, ColumnResizePreview, DatabaseAuthoringHitKind,
+        ProgressScrubPreview,
+    },
 };
 use blocksuite_playground_doc::read::{BlockContent, DatabaseData};
 use ui::{Context, MouseButton, MouseMoveEvent, Window};
@@ -48,6 +59,12 @@ pub(crate) enum DatabaseDragState {
         row_id: String,
         origin_day: i64,
         target_day: i64,
+        span_days: i64,
+        source_chip_rect: FlowRect,
+        grab_offset_x: f32,
+        grab_offset_y: f32,
+        pointer_screen: (f32, f32),
+        event_title: String,
     },
     KanbanMoveCard {
         block_id: String,
@@ -56,8 +73,43 @@ pub(crate) enum DatabaseDragState {
         origin_bucket_key: String,
         target_bucket_key: String,
         target_seed: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
+        target_before_row_id: Option<String>,
+        drop_line_local: Option<(f32, f32, f32)>,
+        source_card_rect: FlowRect,
+        grab_offset_x: f32,
+        grab_offset_y: f32,
+        pointer_screen: (f32, f32),
+        card_title: String,
+        card_tags: Vec<String>,
         start_x: f32,
         start_y: f32,
+        promoted: bool,
+    },
+    TableRowReorder {
+        block_id: String,
+        row_id: String,
+        target_before_row_id: Option<String>,
+        drop_line_local: Option<(f32, f32, f32)>,
+        source_row_rect: FlowRect,
+        grab_offset_x: f32,
+        grab_offset_y: f32,
+        pointer_screen: (f32, f32),
+        row_title: String,
+        start_y: f32,
+        promoted: bool,
+    },
+    TableColumnReorder {
+        block_id: String,
+        column_id: String,
+        origin_col_index: usize,
+        target_col_index: usize,
+        drop_line_local: Option<(f32, f32, f32)>,
+        source_header_rect: FlowRect,
+        grab_offset_x: f32,
+        grab_offset_y: f32,
+        pointer_screen: (f32, f32),
+        col_name: String,
+        start_x: f32,
         promoted: bool,
     },
 }
@@ -218,9 +270,40 @@ impl PlaygroundView {
             })
             .cloned();
 
+        let (pos_x, pos_y) = window
+            .as_deref()
+            .and_then(|w| {
+                self.database_local_rect_to_screen(
+                    block_id,
+                    FlowRect::new(local_x, local_y, 1.0, 1.0),
+                    false,
+                    w,
+                )
+            })
+            .map_or((local_x, local_y), |r| (r.x, r.y));
+
+        // Left-edge Table row drag handle takes priority over EditCell so dragging rows never
+        // accidentally focuses an inline text editor.
+        if self.database_drag.is_none()
+            && self.maybe_start_table_row_drag(
+                block_id,
+                local_x,
+                local_y,
+                local_x + scroll_x,
+                pos_x,
+                pos_y,
+            )
+        {
+            if let Some(w) = window {
+                self.editor_focus.focus(w, cx);
+            }
+            cx.notify();
+            return true;
+        }
+
         let Some(hit) = hit else {
             let click_x = local_x + scroll_x;
-            self.maybe_arm_kanban_card_drag(block_id, local_x, local_y, click_x);
+            self.maybe_arm_kanban_card_drag(block_id, local_x, local_y, click_x, pos_x, pos_y);
             let st = self.flow.database_state.state_for(block_id);
             if st.authoring.column_menu.is_some()
                 || st.authoring.active_cell.is_some()
@@ -270,11 +353,43 @@ impl PlaygroundView {
                 return true;
             }
             DatabaseAuthoringHitKind::CalendarDragEventStart { row_id, day_index } => {
+                let (span_days, event_title) = self
+                    .database_snapshot_data(block_id)
+                    .map(|db| {
+                        let active_view = self
+                            .flow
+                            .database_state
+                            .state_for(block_id)
+                            .active_view_id
+                            .clone();
+                        let span =
+                            dnd::calendar_event_span_days(&db, active_view.as_deref(), row_id);
+                        let title = db
+                            .rows
+                            .iter()
+                            .find(|r| r.row_id == *row_id)
+                            .map(|r| {
+                                blocksuite_editor::database::resolve_rich_text_plain(
+                                    &r.title,
+                                    &self.page_titles,
+                                )
+                            })
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| "Event".to_string());
+                        (span, title)
+                    })
+                    .unwrap_or_else(|| (1, "Event".to_string()));
                 self.database_drag = Some(DatabaseDragState::CalendarReschedule {
                     block_id: block_id.to_string(),
                     row_id: row_id.clone(),
                     origin_day: *day_index,
                     target_day: *day_index,
+                    span_days,
+                    source_chip_rect: hit.rect,
+                    grab_offset_x: (local_x - hit.rect.x).clamp(0.0, hit.rect.w),
+                    grab_offset_y: (local_y - hit.rect.y).clamp(0.0, hit.rect.h),
+                    pointer_screen: (pos_x, pos_y),
+                    event_title,
                 });
                 self.flow
                     .database_state
@@ -322,7 +437,14 @@ impl PlaygroundView {
                 return true;
             }
             DatabaseAuthoringHitKind::EditCell { .. } if self.database_drag.is_none() => {
-                self.maybe_arm_kanban_card_drag(block_id, local_x, local_y, click_x);
+                self.maybe_arm_kanban_card_drag(block_id, local_x, local_y, click_x, pos_x, pos_y);
+            }
+            DatabaseAuthoringHitKind::OpenColumnMenu { column_id }
+                if self.database_drag.is_none() =>
+            {
+                self.maybe_arm_table_column_drag(
+                    block_id, column_id, hit.rect, click_x, local_y, pos_x, pos_y,
+                );
             }
             _ => {}
         }
@@ -403,6 +525,7 @@ impl PlaygroundView {
         let pos_y = f32::from(event.position.y);
         let Some(drag) = self.database_drag.clone() else {
             self.update_calendar_hover(pos_x, pos_y, window, cx);
+            self.update_table_hover(pos_x, pos_y, window, cx);
             return false;
         };
         if event.pressed_button != Some(MouseButton::Left) {
@@ -475,6 +598,12 @@ impl PlaygroundView {
                 row_id,
                 origin_day,
                 target_day,
+                span_days,
+                source_chip_rect,
+                grab_offset_x,
+                grab_offset_y,
+                event_title,
+                ..
             } => {
                 let Some((local_x, local_y)) =
                     self.database_block_local_coords(&block_id, pos_x, pos_y, window)
@@ -493,15 +622,20 @@ impl PlaygroundView {
                         }
                         _ => None,
                     });
-                if let Some(next_day) = hovered_day
-                    && next_day != target_day
-                {
-                    self.database_drag = Some(DatabaseDragState::CalendarReschedule {
-                        block_id: block_id.clone(),
-                        row_id: row_id.clone(),
-                        origin_day,
-                        target_day: next_day,
-                    });
+                let next_day = hovered_day.unwrap_or(target_day);
+                self.database_drag = Some(DatabaseDragState::CalendarReschedule {
+                    block_id: block_id.clone(),
+                    row_id: row_id.clone(),
+                    origin_day,
+                    target_day: next_day,
+                    span_days,
+                    source_chip_rect,
+                    grab_offset_x,
+                    grab_offset_y,
+                    pointer_screen: (pos_x, pos_y),
+                    event_title,
+                });
+                if next_day != target_day {
                     self.flow
                         .database_state
                         .authoring_mut(&block_id)
@@ -511,115 +645,26 @@ impl PlaygroundView {
                         target_day: next_day,
                     });
                     self.env_rev += 1;
-                    cx.notify();
                 }
+                cx.notify();
                 true
             }
-            DatabaseDragState::KanbanMoveCard {
-                block_id,
-                row_id,
-                column_id,
-                origin_bucket_key,
-                target_bucket_key,
-                target_seed,
-                start_x,
-                start_y,
-                promoted,
-            } => self.update_kanban_card_drag(
-                block_id,
-                row_id,
-                column_id,
-                origin_bucket_key,
-                target_bucket_key,
-                target_seed,
-                start_x,
-                start_y,
-                promoted,
-                pos_x,
-                pos_y,
-                window,
-                cx,
-            ),
-        }
-    }
-
-    fn update_calendar_hover(
-        &mut self,
-        pos_x: f32,
-        pos_y: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut hit_target: Option<(String, i64)> = None;
-        let mut kanban_target: Option<(String, String)> = None;
-        if pos_y >= crate::TOPBAR_HEIGHT
-            && let Some(layout) = self.flow_layout()
-        {
-            let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-            let world_x = pos_x - geom.column_x;
-            let world_y = pos_y - crate::TOPBAR_HEIGHT + self.scroll_y;
-            for block in &layout.blocks {
-                if block.body.kind == crate::block_flow::FlowKind::Database
-                    && block.rect().contains(world_x, world_y)
-                {
-                    let lx = world_x - block.x;
-                    let ly = world_y - block.y;
-                    let sx = block
-                        .body
-                        .code_scroll
-                        .map_or(0.0, |cs| self.overlays.code_scroll_x_for(&block.block_id, cs));
-                    for h in self.flow.database_authoring_hits(&block.block_id) {
-                        let hx = if h.scrolls_x { lx + sx } else { lx };
-                        if !h.rect.contains(hx, ly) {
-                            continue;
-                        }
-                        match &h.kind {
-                            DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index } => {
-                                hit_target = Some((block.block_id.clone(), *day_index));
-                            }
-                            DatabaseAuthoringHitKind::KanbanLaneDropTarget { bucket_key, .. } => {
-                                kanban_target = Some((block.block_id.clone(), bucket_key.clone()));
-                            }
-                            _ => {}
-                        }
-                    }
-                    break;
-                }
+            drag @ DatabaseDragState::KanbanMoveCard { .. } => {
+                self.update_kanban_card_drag(drag, pos_x, pos_y, window, cx)
             }
-        }
-        let mut changed = false;
-        for (bid, st) in &mut self.flow.database_state.ui_states {
-            let desired_day = hit_target
-                .as_ref()
-                .and_then(|(hb, d)| (hb == bid).then_some(*d));
-            if st.calendar_hovered_day != desired_day {
-                st.calendar_hovered_day = desired_day;
-                changed = true;
+            drag @ DatabaseDragState::TableRowReorder { .. } => {
+                self.update_table_row_drag(drag, pos_x, pos_y, window, cx)
             }
-            let desired_lane = kanban_target
-                .as_ref()
-                .and_then(|(hb, k)| (hb == bid).then(|| k.clone()));
-            if st.kanban_hovered_lane != desired_lane {
-                st.kanban_hovered_lane = desired_lane;
-                changed = true;
+            drag @ DatabaseDragState::TableColumnReorder { .. } => {
+                self.update_table_column_drag(drag, pos_x, pos_y, window, cx)
             }
-        }
-        if let Some((hb, d)) = hit_target {
-            changed |= self.flow.database_state.set_calendar_hovered_day(&hb, Some(d));
-        }
-        if let Some((hb, k)) = kanban_target {
-            changed |= self.flow.database_state.set_kanban_hovered_lane(&hb, Some(k));
-        }
-        if changed {
-            self.env_rev += 1;
-            cx.notify();
         }
     }
 
     /// Commit any active database drag on pointer release in a single CRDT undo step.
     pub(crate) fn database_authoring_mouse_up(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(drag) = self.database_drag.take() else {
@@ -630,7 +675,6 @@ impl PlaygroundView {
             return false;
         }
         let now_ms = self.now_ms(cx) as u64;
-        let offset_at = self.utc_offset_resolver();
         match drag {
             DatabaseDragState::ColumnResize {
                 block_id,
@@ -719,75 +763,18 @@ impl PlaygroundView {
                 }
                 true
             }
-            DatabaseDragState::CalendarReschedule {
-                block_id,
-                row_id,
-                origin_day,
-                target_day,
-            } => {
-                self.flow
-                    .database_state
-                    .authoring_mut(&block_id)
-                    .calendar_drag = None;
-                if target_day != origin_day
-                    && let Some(db_data) = self.database_snapshot_data(&block_id)
-                {
-                    let ui_state = self.flow.database_state.state_for(&block_id);
-                    let view = ui_state
-                        .active_view_id
-                        .as_deref()
-                        .and_then(|id| db_data.views.iter().find(|v| v.id == id))
-                        .or_else(|| db_data.views.first())
-                        .cloned();
-                    if let Some(view) = view {
-                        let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-                        let mutated = {
-                            let Some(page) = self
-                                .page_id
-                                .as_deref()
-                                .and_then(|id| self.state.workspace.page_mut(id))
-                            else {
-                                return true;
-                            };
-                            let _ = page.stop_capturing();
-                            let res = database::reschedule_calendar_row_to_day(
-                                page, &block_id, &view, &db_data, &row_id, target_day, &offset_at,
-                                now_ms,
-                            )
-                            .unwrap_or(false);
-                            let _ = page.stop_capturing();
-                            res
-                        };
-                        if mutated {
-                            self.sync_after_database_mutation(before_sv, cx);
-                            return true;
-                        }
-                    }
-                }
-                self.env_rev += 1;
-                cx.notify();
-                true
+            drag @ DatabaseDragState::CalendarReschedule { .. } => {
+                self.commit_calendar_reschedule_drag(drag, now_ms, window, cx)
             }
-            DatabaseDragState::KanbanMoveCard {
-                block_id,
-                row_id,
-                column_id,
-                origin_bucket_key,
-                target_bucket_key,
-                target_seed,
-                promoted,
-                ..
-            } => self.commit_kanban_card_drag(
-                block_id,
-                row_id,
-                column_id,
-                origin_bucket_key,
-                target_bucket_key,
-                target_seed,
-                promoted,
-                now_ms,
-                cx,
-            ),
+            drag @ DatabaseDragState::KanbanMoveCard { .. } => {
+                self.commit_kanban_card_drag(drag, now_ms, window, cx)
+            }
+            drag @ DatabaseDragState::TableRowReorder { .. } => {
+                self.commit_table_row_drag(drag, now_ms, cx)
+            }
+            drag @ DatabaseDragState::TableColumnReorder { .. } => {
+                self.commit_table_column_drag(drag, now_ms, cx)
+            }
         }
     }
 }

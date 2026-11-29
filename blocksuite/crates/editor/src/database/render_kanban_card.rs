@@ -345,7 +345,12 @@ pub(super) fn render_kanban_card(
     };
     // Subtle 2px drop-shadow layer (`kanban/pc/card.ts`: `box-shadow: 0px 2px 3px 0px rgba(0,0,0,0.05)`).
     prims.push(DatabasePrim::Quad {
-        rect: FlowRect::new(card_rect.x + 2.0, card_rect.bottom(), (card_rect.w - 4.0).max(1.0), 2.0),
+        rect: FlowRect::new(
+            card_rect.x + 2.0,
+            card_rect.bottom(),
+            (card_rect.w - 4.0).max(1.0),
+            2.0,
+        ),
         fill: Some(ui::Hsla::black().opacity(shadow_alpha)),
         border: None,
         radius: 2.0,
@@ -435,16 +440,19 @@ pub(super) fn render_kanban_card(
     if !prop_lines.is_empty() {
         // `.card-header.has-divider`: subtle hairline between header and property body.
         prims.push(DbRenderCtx::hairline(
-            FlowRect::new(card_rect.x + 1.0, card_rect.y + header_h, (card_rect.w - 2.0).max(1.0), 1.0),
+            FlowRect::new(
+                card_rect.x + 1.0,
+                card_rect.y + header_h,
+                (card_rect.w - 2.0).max(1.0),
+                1.0,
+            ),
             ctx.inside_border().opacity(0.75),
         ));
     }
 
     let mut py = card_rect.y + header_h + CARD_PAD;
-    for ((prop, this_prop_h), placed_pills) in prop_lines
-        .into_iter()
-        .zip(prop_heights)
-        .zip(wrapped_pills)
+    for ((prop, this_prop_h), placed_pills) in
+        prop_lines.into_iter().zip(prop_heights).zip(wrapped_pills)
     {
         let prop_rect = FlowRect::new(inner_x, py, inner_w, this_prop_h);
         match prop {

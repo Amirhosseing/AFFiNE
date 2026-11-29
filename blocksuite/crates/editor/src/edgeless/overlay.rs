@@ -10,7 +10,8 @@ use crate::theme::{Palette, PlaygroundTheme};
 
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessCamera, EdgelessGesture, HandleKind,
-    ResizeMode, SpatialItemKind, constrain_shift_square, normalized_rect,
+    ResizeMode, SnapGuideLine, SpatialItemKind, compute_edgeless_drag_snap, constrain_shift_square,
+    format_rotation_hud, format_size_hud, hovered_frame_for_drag, normalized_rect,
     overlay_label::build_inline_label_editor_overlay, rotate_point_around,
 };
 
@@ -328,6 +329,125 @@ pub fn build_edgeless_authoring_overlay(
                 );
             }
             elements.push(dh.into_any_element());
+        }
+
+        // Compact live W x H or angle HUD capsule during ResizeSelection / RotateSelection.
+        let hud_label = match &authoring.gesture {
+            Some(EdgelessGesture::ResizeSelection { .. }) => {
+                Some(format_size_hud(sel_box.w, sel_box.h))
+            }
+            Some(EdgelessGesture::RotateSelection { current_rotate, .. }) => {
+                Some(format_rotation_hud(*current_rotate))
+            }
+            _ => None,
+        };
+        if let Some(label) = hud_label {
+            let hud_x = (mx - 38.0).clamp(6.0, (viewport_width - 82.0).max(6.0));
+            let hud_y = (y1 + 10.0).clamp(6.0, (viewport_height - 28.0).max(6.0));
+            elements.push(
+                div()
+                    .absolute()
+                    .left(px(hud_x.round()))
+                    .top(px(hud_y.round()))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(palette.text_primary.opacity(0.86))
+                    .text_size(px(11.0))
+                    .text_color(palette.background)
+                    .snapshot("edgeless.transform_hud", Some(EDGELESS_VIEWPORT_ID))
+                    .snapshot_text(label.clone())
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+    }
+
+    // 1b. DragSelection intermediate visuals: target Frame 2px brand highlight + 1px Snap Guidelines.
+    if let Some(EdgelessGesture::DragSelection {
+        start_world,
+        current_world,
+        initial,
+        ..
+    }) = &authoring.gesture
+        && (current_world.0 - start_world.0).hypot(current_world.1 - start_world.1) >= 1.0
+    {
+        if let Some(frame_id) =
+            hovered_frame_for_drag(&authoring.painted_items, authoring.gesture.as_ref())
+            && let Some(frame) = authoring.painted_items.iter().find(|i| i.id == frame_id)
+        {
+            let ftl = camera.world_to_screen(point(px(frame.rect.x), px(frame.rect.y)), vp_origin);
+            let fbr = camera.world_to_screen(
+                point(px(frame.rect.right()), px(frame.rect.bottom())),
+                vp_origin,
+            );
+            let fx = f32::from(ftl.x);
+            let fy = f32::from(ftl.y);
+            let fw = (f32::from(fbr.x) - fx).max(2.0);
+            let fh = (f32::from(fbr.y) - fy).max(2.0);
+            elements.push(
+                div()
+                    .absolute()
+                    .left(px(fx))
+                    .top(px(fy))
+                    .w(px(fw))
+                    .h(px(fh))
+                    .rounded(px(8.0))
+                    .border_2()
+                    .border_color(brand)
+                    .bg(brand.opacity(0.06))
+                    .snapshot("edgeless.frame_drop_highlight", Some(EDGELESS_VIEWPORT_ID))
+                    .into_any_element(),
+            );
+        }
+        if let Some(sel_box) = authoring.selection_world_box() {
+            let dragged: std::collections::BTreeSet<&str> =
+                initial.iter().map(|i| i.id.as_str()).collect();
+            let snap = compute_edgeless_drag_snap(
+                &authoring.painted_items,
+                &dragged,
+                sel_box,
+                1.5 / camera.zoom.max(0.1),
+            );
+            let guide_color: Hsla = ui::rgba(0xf43f5eff).into();
+            for guide in snap.guides {
+                match guide {
+                    SnapGuideLine::Vertical { x, y0, y1 } => {
+                        let p0 = camera.world_to_screen(point(px(x), px(y0)), vp_origin);
+                        let p1 = camera.world_to_screen(point(px(x), px(y1)), vp_origin);
+                        let sy0 = f32::from(p0.y).min(f32::from(p1.y));
+                        let sh = (f32::from(p1.y) - f32::from(p0.y)).abs().max(2.0);
+                        elements.push(
+                            div()
+                                .absolute()
+                                .left(px(f32::from(p0.x).round()))
+                                .top(px(sy0.round()))
+                                .w(px(1.0))
+                                .h(px(sh.round()))
+                                .bg(guide_color)
+                                .snapshot("edgeless.snap_guideline", Some(EDGELESS_VIEWPORT_ID))
+                                .into_any_element(),
+                        );
+                    }
+                    SnapGuideLine::Horizontal { y, x0, x1 } => {
+                        let p0 = camera.world_to_screen(point(px(x0), px(y)), vp_origin);
+                        let p1 = camera.world_to_screen(point(px(x1), px(y)), vp_origin);
+                        let sx0 = f32::from(p0.x).min(f32::from(p1.x));
+                        let sw = (f32::from(p1.x) - f32::from(p0.x)).abs().max(2.0);
+                        elements.push(
+                            div()
+                                .absolute()
+                                .left(px(sx0.round()))
+                                .top(px(f32::from(p0.y).round()))
+                                .w(px(sw.round()))
+                                .h(px(1.0))
+                                .bg(guide_color)
+                                .snapshot("edgeless.snap_guideline", Some(EDGELESS_VIEWPORT_ID))
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -150,13 +150,12 @@ impl Overlays {
                         effects.redraw = true;
                     }
                     if drag.moved {
+                        drag.pointer_screen = Some((x, y));
                         let (world_x, world_y) = scene.screen_to_world(x, y);
                         let slot =
                             resolve_tree_drop_target(scene, &drag.dragged_ids, world_x, world_y);
-                        if slot != drag.slot {
-                            drag.slot = slot;
-                            effects.redraw = true;
-                        }
+                        drag.slot = slot;
+                        effects.redraw = true;
                     }
                 } else {
                     // A pointer on an open popover does not reach the blocks under it.

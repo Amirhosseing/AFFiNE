@@ -41,7 +41,21 @@ pub(super) struct DemoRecorder<'a> {
     pressed: bool,
 }
 
-impl DemoRecorder<'_> {
+impl<'a> DemoRecorder<'a> {
+    pub(super) fn new(session: &'a HeadlessSession, dir: PathBuf, pointer: (f32, f32)) -> Self {
+        Self {
+            session,
+            dir,
+            frames: 0,
+            pointer,
+            pressed: false,
+        }
+    }
+
+    pub(super) fn frame_count(&self) -> usize {
+        self.frames
+    }
+
     /// Let one frame interval pass on the scheduler clock, draw, audit and save the frame.
     pub(super) fn frame(&mut self) -> Result<()> {
         let session = self.session;

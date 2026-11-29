@@ -458,6 +458,28 @@ impl PlaygroundView {
             _ => None,
         };
 
+        let drag_snap = if let Some(EdgelessGesture::DragSelection {
+            start_world,
+            initial,
+            ..
+        }) = &self.edgeless.authoring.gesture
+        {
+            let (raw_dx, raw_dy) = if shift {
+                super::constrain_shift_drag(*start_world, (wx, wy))
+            } else {
+                (wx - start_world.0, wy - start_world.1)
+            };
+            Some(super::compute_drag_selection_snap_delta(
+                &self.edgeless.authoring.painted_items,
+                initial,
+                raw_dx,
+                raw_dy,
+                zoom,
+            ))
+        } else {
+            None
+        };
+
         match self.edgeless.authoring.gesture.as_mut() {
             Some(EdgelessGesture::Pan {
                 start_screen,
@@ -507,8 +529,13 @@ impl PlaygroundView {
                 current_world,
                 shift: g_shift,
                 ..
-            })
-            | Some(EdgelessGesture::ResizeSelection {
+            }) => {
+                let (sdx, sdy) = drag_snap.unwrap_or((0.0, 0.0));
+                *current_world = (wx + sdx, wy + sdy);
+                *g_shift = shift;
+                cx.notify();
+            }
+            Some(EdgelessGesture::ResizeSelection {
                 current_world,
                 shift: g_shift,
                 ..

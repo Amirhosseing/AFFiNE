@@ -139,6 +139,7 @@ impl Overlays {
             block_id,
             dragged_ids: ids,
             start_screen: anchor,
+            pointer_screen: anchor,
             moved: anchor.is_none(),
             menu_was_open_for_self,
             slot: None,

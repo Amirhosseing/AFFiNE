@@ -180,7 +180,10 @@ pub(super) fn render_calendar_view(
     let month_label = isolate_ltr(&format_calendar_month_title(year, month));
     let month_w = (actual_grid_w - 140.0).clamp(140.0, 220.0);
     let (month_x, month_align) = if ctx.direction.is_rtl() {
-        (PAD_X + (actual_grid_w - month_w).max(0.0), InlineAlign::Right)
+        (
+            PAD_X + (actual_grid_w - month_w).max(0.0),
+            InlineAlign::Right,
+        )
     } else {
         (PAD_X, InlineAlign::Left)
     };
@@ -677,7 +680,12 @@ pub(super) fn render_calendar_view(
                 };
                 prims.push(ctx.single_line_clipped(
                     &entry.title,
-                    InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ctx.palette.text_primary),
+                    InlineStyle::new(
+                        FONT_SANS,
+                        TYPOGRAPHY.font_xs_px,
+                        500.0,
+                        ctx.palette.text_primary,
+                    ),
                     chip_rect.x + 6.0,
                     chip_rect.y,
                     (chip_rect.w - 10.0).max(1.0),
@@ -768,7 +776,12 @@ pub(super) fn render_calendar_view(
             };
             prims.push(ctx.single_line_clipped(
                 &seg.entry.title,
-                InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ctx.palette.text_primary),
+                InlineStyle::new(
+                    FONT_SANS,
+                    TYPOGRAPHY.font_xs_px,
+                    500.0,
+                    ctx.palette.text_primary,
+                ),
                 seg_rect.x + 7.0,
                 seg_rect.y,
                 (seg_rect.w - 12.0).max(1.0),
@@ -780,6 +793,15 @@ pub(super) fn render_calendar_view(
                     rect: seg_rect,
                     kind: DatabaseHitKind::OpenRecord {
                         row_id: seg.entry.row_id.clone(),
+                    },
+                    scrolls_x: false,
+                });
+            } else if let Some(start_day) = week.get(seg.start_index).map(|d| d.day_index) {
+                authoring_hits.push(DatabaseAuthoringHit {
+                    rect: seg_rect,
+                    kind: DatabaseAuthoringHitKind::CalendarDragEventStart {
+                        row_id: seg.entry.row_id.clone(),
+                        day_index: start_day,
                     },
                     scrolls_x: false,
                 });

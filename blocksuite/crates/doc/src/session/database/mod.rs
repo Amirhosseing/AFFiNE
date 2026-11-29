@@ -581,6 +581,109 @@ impl PageDocSession {
         };
         self.structural_edit_with_capture(now_ms, close_capture_after, apply)
     }
+}
+
+/// Optional grouping-column update bundled with [`PageDocSession::move_database_row`] so
+/// cross-lane Kanban drops reorder `sys:children` and update the group column in one Undo step.
+#[derive(Clone, Debug)]
+pub enum DatabaseRowGroupUpdate {
+    None,
+    SetCell {
+        column_id: String,
+        value: DatabaseCellSpec,
+    },
+    MoveMultiSelect {
+        column_id: String,
+        remove: Option<String>,
+        add: Option<String>,
+    },
+}
+
+impl PageDocSession {
+    /// Reorder `row_id` within `block_id`'s `sys:children` (before `before_row_id`, or to the
+    /// end when `None`) and optionally apply a grouping-column update in a single tracked undo
+    /// step. Returns `Ok(None)` when neither order nor group changes.
+    pub fn move_database_row(
+        &mut self,
+        block_id: &str,
+        row_id: &str,
+        before_row_id: Option<&str>,
+        group_update: DatabaseRowGroupUpdate,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        ensure_database_block_exists(self, block_id)?;
+        let children_target =
+            TypeTarget::Path(TypePath::root("blocks").key(block_id).key("sys:children"));
+        let items = self.inner().read_array(&children_target)?;
+        let ids: Vec<String> = items
+            .into_iter()
+            .filter_map(|v| match v {
+                SessionReadValue::Any(Any::String(s)) => Some(s),
+                _ => None,
+            })
+            .collect();
+        let Some(from_idx) = ids.iter().position(|id| id == row_id) else {
+            return Ok(None);
+        };
+        let target_idx = match before_row_id {
+            Some(target_id) if target_id == row_id => from_idx,
+            Some(target_id) => {
+                let mut remaining = ids.iter().filter(|id| id.as_str() != row_id);
+                match remaining.position(|id| id == target_id) {
+                    Some(pos) => pos,
+                    None => ids.len().saturating_sub(1),
+                }
+            }
+            None => ids.len().saturating_sub(1),
+        };
+        let order_changes = target_idx != from_idx;
+        let has_group_update = !matches!(group_update, DatabaseRowGroupUpdate::None);
+        if !order_changes && !has_group_update {
+            return Ok(None);
+        }
+        let block_id = block_id.to_string();
+        let row_id = row_id.to_string();
+        self.structural_edit(now_ms, move |page| {
+            if order_changes {
+                let arr_target =
+                    TypeTarget::Path(TypePath::root("blocks").key(&block_id).key("sys:children"));
+                page.inner_mut()
+                    .array_remove(&arr_target, from_idx as u64, 1)?;
+                page.inner_mut().array_insert(
+                    &arr_target,
+                    target_idx as u64,
+                    vec![SessionValue::Any(Any::String(row_id.clone()))],
+                )?;
+            }
+            match group_update {
+                DatabaseRowGroupUpdate::None => {}
+                DatabaseRowGroupUpdate::SetCell { column_id, value } => {
+                    write_cell_in_tx(
+                        page,
+                        &block_id,
+                        &row_id,
+                        &column_id,
+                        value.into_session_value(),
+                    )?;
+                }
+                DatabaseRowGroupUpdate::MoveMultiSelect {
+                    column_id,
+                    remove,
+                    add,
+                } => {
+                    select_options::move_multi_select_group_in_tx(
+                        page,
+                        &block_id,
+                        &row_id,
+                        &column_id,
+                        remove.as_deref(),
+                        add.as_deref(),
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
 
     /// Reschedule a Calendar row by shifting its `start_column_id` (and preserving duration by
     /// shifting `end_column_id` when present) in one tracked undo step.

@@ -59,7 +59,10 @@ fn toolbar_buttons<'a>(
         format!("Sort ({sort_count})")
     };
     let group_label = match &view.group_by {
-        Some(gb) => format!("Group: {}", column_name_for(&ctx.data.columns, &gb.column_id)),
+        Some(gb) => format!(
+            "Group: {}",
+            column_name_for(&ctx.data.columns, &gb.column_id)
+        ),
         None => "Group by".to_string(),
     };
     [

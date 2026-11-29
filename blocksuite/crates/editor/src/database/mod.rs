@@ -209,11 +209,7 @@ impl DatabaseFlowState {
         true
     }
 
-    pub fn set_kanban_hovered_lane(
-        &mut self,
-        block_id: &str,
-        bucket_key: Option<String>,
-    ) -> bool {
+    pub fn set_kanban_hovered_lane(&mut self, block_id: &str, bucket_key: Option<String>) -> bool {
         let entry = self.ui_states.entry(block_id.to_string()).or_default();
         if entry.kanban_hovered_lane == bucket_key {
             return false;

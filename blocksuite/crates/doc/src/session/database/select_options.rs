@@ -146,6 +146,44 @@ fn mutate_multi_select_cell_in_tx(
     )
 }
 
+pub(super) fn move_multi_select_group_in_tx(
+    page: &mut PageDocSession,
+    block_id: &str,
+    row_id: &str,
+    column_id: &str,
+    rem: Option<&str>,
+    add: Option<&str>,
+) -> DocResult<()> {
+    if let Some(arr_target) = find_live_multi_select_array_in_tx(page, block_id, row_id, column_id)?
+    {
+        if let Some(r) = rem {
+            mutate_multi_select_array_in_place(
+                page,
+                &arr_target,
+                MultiSelectOp::RemoveIfPresent(r),
+            )?;
+        }
+        if let Some(a) = add {
+            mutate_multi_select_array_in_place(page, &arr_target, MultiSelectOp::AddIfAbsent(a))?;
+        }
+        return Ok(());
+    }
+    let mut next = read_existing_multi_select_strings(page, block_id, row_id, column_id)?;
+    if let Some(r) = rem {
+        next = apply_multi_select_op_to_vec(next, MultiSelectOp::RemoveIfPresent(r));
+    }
+    if let Some(a) = add {
+        next = apply_multi_select_op_to_vec(next, MultiSelectOp::AddIfAbsent(a));
+    }
+    write_cell_in_tx(
+        page,
+        block_id,
+        row_id,
+        column_id,
+        DatabaseCellSpec::MultiSelect(next).into_session_value(),
+    )
+}
+
 impl PageDocSession {
     /// Toggle a single `option_id` inside a `multi-select` cell's live `Y.Array` in place, so
     /// concurrent tag edits across collaborators merge losslessly without clobbering sibling tags.
@@ -202,39 +240,13 @@ impl PageDocSession {
         let rem = remove_option_id.map(str::to_string);
         let add = add_option_id.map(str::to_string);
         self.structural_edit(now_ms, move |page| {
-            if let Some(arr_target) =
-                find_live_multi_select_array_in_tx(page, &block_id, &row_id, &column_id)?
-            {
-                if let Some(ref r) = rem {
-                    mutate_multi_select_array_in_place(
-                        page,
-                        &arr_target,
-                        MultiSelectOp::RemoveIfPresent(r),
-                    )?;
-                }
-                if let Some(ref a) = add {
-                    mutate_multi_select_array_in_place(
-                        page,
-                        &arr_target,
-                        MultiSelectOp::AddIfAbsent(a),
-                    )?;
-                }
-                return Ok(());
-            }
-            let mut next =
-                read_existing_multi_select_strings(page, &block_id, &row_id, &column_id)?;
-            if let Some(ref r) = rem {
-                next = apply_multi_select_op_to_vec(next, MultiSelectOp::RemoveIfPresent(r));
-            }
-            if let Some(ref a) = add {
-                next = apply_multi_select_op_to_vec(next, MultiSelectOp::AddIfAbsent(a));
-            }
-            write_cell_in_tx(
+            move_multi_select_group_in_tx(
                 page,
                 &block_id,
                 &row_id,
                 &column_id,
-                DatabaseCellSpec::MultiSelect(next).into_session_value(),
+                rem.as_deref(),
+                add.as_deref(),
             )
         })
     }

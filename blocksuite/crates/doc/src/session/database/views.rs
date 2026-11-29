@@ -326,10 +326,10 @@ impl PageDocSession {
             if !ordered.iter().any(|c| c.id == schema_col.id) {
                 ordered.push(DatabaseViewColumn {
                     id: schema_col.id.clone(),
-                    width: Some(if schema_col.column_type == "title" {
-                        220.0
-                    } else {
-                        180.0
+                    width: Some(match schema_col.column_type.as_str() {
+                        "title" => 220.0,
+                        "checkbox" => 100.0,
+                        _ => 180.0,
                     }),
                     hide: None,
                     stat_calc_type: None,

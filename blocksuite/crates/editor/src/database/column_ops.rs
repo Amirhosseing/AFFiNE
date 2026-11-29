@@ -112,9 +112,10 @@ pub(super) fn resolve_visible_columns<'a>(
         let Some(schema) = data.columns.iter().find(|c| c.id == vc.id) else {
             continue;
         };
-        let w = vc
-            .width
-            .map_or_else(|| default_width_for_type(&schema.column_type), |w| (w as f32).max(MIN_COLUMN_WIDTH));
+        let w = vc.width.map_or_else(
+            || default_width_for_type(&schema.column_type),
+            |w| (w as f32).max(MIN_COLUMN_WIDTH),
+        );
         result.push(ResolvedTableCol {
             id: schema.id.clone(),
             name: schema.name.clone(),

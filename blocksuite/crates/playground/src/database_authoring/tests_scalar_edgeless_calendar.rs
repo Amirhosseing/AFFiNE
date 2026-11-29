@@ -131,14 +131,11 @@ fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calend
 
     let (target_day, day_pt) = app.update(|cx| {
         win.update(cx, |v, w, _| {
-            let db_bounds = w
-                .frame_snapshot()
-                .elements
-                .get("page.block.showcase-database")
-                .expect("calendar visible")
-                .bounds;
+            let layout = v.flow_layout().unwrap();
+            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
+            let db_block = layout.block(&db_id).unwrap();
             let (day_idx, rect) = v
-                .database_authoring_hits(db_id)
+                .database_authoring_hits(&db_id)
                 .iter()
                 .filter_map(|h| match h.kind {
                     DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index } => {
@@ -146,13 +143,13 @@ fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calend
                     }
                     _ => None,
                 })
-                .nth(17)
-                .expect("18th calendar day cell");
+                .nth(10)
+                .expect("11th calendar day cell");
             (
                 day_idx,
                 point(
-                    px(db_bounds.x + rect.x + 28.0),
-                    px(db_bounds.y + rect.y + 28.0),
+                    px(geom.column_x + db_block.x + rect.x + 30.0),
+                    px(crate::TOPBAR_HEIGHT + db_block.y - v.scroll_y + rect.y + 30.0),
                 ),
             )
         })
@@ -167,7 +164,7 @@ fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calend
             };
             v.root_mouse_move(&mv, w, cx);
             assert_eq!(
-                v.flow.database_state.state_for(db_id).calendar_hovered_day,
+                v.flow.database_state.state_for(&db_id).calendar_hovered_day,
                 Some(target_day),
                 "hovering desktop Calendar day cell must set calendar_hovered_day"
             );
@@ -178,7 +175,10 @@ fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calend
     tick();
     let sel_day = app.update(|cx| {
         win.update(cx, |v, _, _| {
-            v.flow.database_state.state_for(db_id).calendar_selected_day
+            v.flow
+                .database_state
+                .state_for(&db_id)
+                .calendar_selected_day
         })
         .unwrap()
     });

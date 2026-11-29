@@ -13,6 +13,7 @@ mod order;
 mod overlay;
 mod overlay_label;
 mod scene;
+mod snap_guides;
 mod toolbar;
 
 pub use camera::{
@@ -52,6 +53,11 @@ pub use order::{Layers, PaintItem};
 pub use overlay::build_edgeless_authoring_overlay;
 pub use overlay_label::{label_editor_text_origin, layout_label_editor_paragraph};
 pub use scene::{PreparedEdgelessScene, collect_frame_children, prepare_edgeless_scene};
+pub use snap_guides::{
+    EDGELESS_SNAP_THRESHOLD_PX, EdgelessSnapResult, SnapGuideLine,
+    compute_drag_selection_snap_delta, compute_edgeless_drag_snap, format_rotation_hud,
+    format_size_hud,
+};
 pub use toolbar::{
     EdgelessTool, EdgelessToolbarHost, ShapePickerVisualState, ShapePreset, build_edgeless_toolbar,
     build_zoom_controls,

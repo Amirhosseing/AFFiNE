@@ -7,9 +7,7 @@ use anyhow::Result;
 use blocksuite_playground_doc::schema::{
     BlockSpec, DatabaseCellSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec, ParagraphType,
 };
-use playground::{
-    HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme, room_client::DocState,
-};
+use playground::{HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme, room_client::DocState};
 use serde_json::json;
 
 use super::{
@@ -26,7 +24,10 @@ fn build_db_visual_doc() -> Result<(DocState, String)> {
         cells.insert(
             "row-1".into(),
             BTreeMap::from([
-                ("col-status".into(), DatabaseCellSpec::Text("opt-doing".into())),
+                (
+                    "col-status".into(),
+                    DatabaseCellSpec::Text("opt-doing".into()),
+                ),
                 (
                     "col-tags".into(),
                     DatabaseCellSpec::MultiSelect(vec![
@@ -51,7 +52,10 @@ fn build_db_visual_doc() -> Result<(DocState, String)> {
         cells.insert(
             "row-2".into(),
             BTreeMap::from([
-                ("col-status".into(), DatabaseCellSpec::Text("opt-todo".into())),
+                (
+                    "col-status".into(),
+                    DatabaseCellSpec::Text("opt-todo".into()),
+                ),
                 (
                     "col-tags".into(),
                     DatabaseCellSpec::MultiSelect(vec!["tag-core".into(), "tag-ui".into()]),
@@ -68,7 +72,10 @@ fn build_db_visual_doc() -> Result<(DocState, String)> {
         cells.insert(
             "row-3".into(),
             BTreeMap::from([
-                ("col-status".into(), DatabaseCellSpec::Text("opt-done".into())),
+                (
+                    "col-status".into(),
+                    DatabaseCellSpec::Text("opt-done".into()),
+                ),
                 (
                     "col-tags".into(),
                     DatabaseCellSpec::MultiSelect(vec!["tag-rust".into()]),

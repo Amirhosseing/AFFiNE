@@ -70,7 +70,7 @@ impl Overlays {
         let layout = scene.layout;
         let mut elements = Vec::new();
 
-        // The dragged blocks are tinted where they still sit.
+        // The dragged blocks are dimmed to ~0.45 opacity where they still sit.
         if let Some(drag) = self.drag.as_ref().filter(|d| d.moved) {
             for dragged_id in &drag.dragged_ids {
                 if let Some(block) = layout.block(dragged_id) {
@@ -79,7 +79,9 @@ impl Overlays {
                         elements.push(
                             place(viewport.to_local(&rect))
                                 .rounded(px(4.0))
-                                .bg(palette.hover)
+                                .bg(palette.background.opacity(0.55))
+                                .border_1()
+                                .border_color(palette.border.opacity(0.6))
                                 .into_any_element(),
                         );
                     }
@@ -606,6 +608,70 @@ impl Overlays {
                 }
                 elements.push(element.into_any_element());
             }
+        }
+
+        // Semi-transparent floating block summary preview tracking the pointer during block drag.
+        if let Some(drag) = self.drag.as_ref().filter(|d| d.moved)
+            && let Some((sx, sy)) = drag.pointer_screen
+        {
+            let raw_text = scene
+                .snapshot
+                .block(&drag.block_id)
+                .and_then(block_text)
+                .map_or("", |rt| rt.plain.as_str());
+            let trimmed = raw_text.trim();
+            let summary = if trimmed.is_empty() {
+                "Block".to_string()
+            } else if trimmed.chars().count() > 38 {
+                let head: String = trimmed.chars().take(37).collect();
+                format!("{head}…")
+            } else {
+                trimmed.to_string()
+            };
+            let count = drag.dragged_ids.len();
+            let ghost_w = 248.0_f32;
+            let ghost_h = 34.0_f32;
+            let gx = (sx + 14.0).clamp(4.0, (scene.window.0 - ghost_w - 4.0).max(4.0));
+            let top_offset = (scene.window.1 - viewport.height - scene.bottom_inset).max(0.0);
+            let gy =
+                (sy - top_offset - 14.0).clamp(4.0, (viewport.height - ghost_h - 4.0).max(4.0));
+            let mut ghost = div()
+                .absolute()
+                .left(px(gx.round()))
+                .top(px(gy.round()))
+                .w(px(ghost_w))
+                .h(px(ghost_h))
+                .px(px(10.0))
+                .rounded(px(8.0))
+                .bg(palette.background.opacity(0.92))
+                .border_1()
+                .border_color(palette.brand.opacity(0.65))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .snapshot("overlay.block_drag_ghost", None)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .text_color(palette.text_primary.opacity(0.9))
+                        .overflow_hidden()
+                        .child(summary),
+                );
+            if count > 1 {
+                ghost = ghost.child(
+                    div()
+                        .flex_none()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(10.0))
+                        .bg(palette.brand)
+                        .text_size(px(10.0))
+                        .text_color(palette.on_accent)
+                        .child(format!("{count} blocks")),
+                );
+            }
+            elements.push(ghost.into_any_element());
         }
 
         (paint, elements)

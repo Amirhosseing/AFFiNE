@@ -20,6 +20,34 @@ use crate::{PlaygroundView, TOPBAR_HEIGHT};
 use super::inline::DatabaseInlineTarget;
 
 impl PlaygroundView {
+    /// Locate the screen-space center of the first database authoring hit matching `pred`.
+    pub fn database_authoring_hit_screen_center<F>(
+        &self,
+        block_id: &str,
+        window: &Window,
+        pred: F,
+    ) -> Option<(f32, f32)>
+    where
+        F: Fn(&database::DatabaseAuthoringHitKind) -> bool,
+    {
+        let layout = self.flow_layout()?;
+        let block = layout.block(block_id)?;
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+        let scroll_x = block
+            .body
+            .code_scroll
+            .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs));
+        let hit = self
+            .flow
+            .database_authoring_hits(block_id)
+            .iter()
+            .find(|h| pred(&h.kind))?;
+        let sx = geom.column_x + block.x + (hit.rect.x + hit.rect.w * 0.5)
+            - if hit.scrolls_x { scroll_x } else { 0.0 };
+        let sy = TOPBAR_HEIGHT + block.y + (hit.rect.y + hit.rect.h * 0.5) - self.scroll_y;
+        Some((sx, sy))
+    }
+
     /// Splice any active database `LiveRichCell` IME preedit into a cloned snapshot via
     /// `split_delta` so untouched bold/italic/color/link/`@reference` marks remain intact.
     pub(crate) fn apply_database_cell_preedit_to_snapshot(
@@ -423,211 +451,86 @@ impl PlaygroundView {
         self.sync_database_authoring_input(window, cx);
     }
 
-    pub(super) fn maybe_arm_kanban_card_drag(
+    pub(super) fn update_calendar_hover(
         &mut self,
-        block_id: &str,
-        local_x: f32,
-        local_y: f32,
-        click_x: f32,
-    ) {
-        let code_scroll = self
-            .flow_layout()
-            .and_then(|l| l.block(block_id).and_then(|b| b.body.code_scroll));
-        let card = self
-            .flow
-            .database_authoring_hits(block_id)
-            .iter()
-            .rev()
-            .find_map(|h| {
-                if h.scrolls_x
-                    && let Some(cs) = code_scroll
-                    && !cs.area.contains(local_x, local_y)
-                {
-                    return None;
-                }
-                let tx = if h.scrolls_x { click_x } else { local_x };
-                match &h.kind {
-                    database::DatabaseAuthoringHitKind::KanbanCardDragRegion {
-                        row_id,
-                        column_id,
-                        origin_bucket_key,
-                    } if h.rect.contains(tx, local_y) => {
-                        Some((row_id.clone(), column_id.clone(), origin_bucket_key.clone()))
-                    }
-                    _ => None,
-                }
-            });
-        if let Some((row_id, column_id, origin_bucket_key)) = card {
-            self.database_drag = Some(super::DatabaseDragState::KanbanMoveCard {
-                block_id: block_id.to_string(),
-                row_id,
-                column_id,
-                origin_bucket_key: origin_bucket_key.clone(),
-                target_bucket_key: origin_bucket_key,
-                target_seed: None,
-                start_x: click_x,
-                start_y: local_y,
-                promoted: false,
-            });
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn update_kanban_card_drag(
-        &mut self,
-        block_id: String,
-        row_id: String,
-        column_id: String,
-        origin_bucket_key: String,
-        target_bucket_key: String,
-        target_seed: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
-        start_x: f32,
-        start_y: f32,
-        promoted: bool,
         pos_x: f32,
         pos_y: f32,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let Some((local_x, local_y)) =
-            self.database_block_local_coords(&block_id, pos_x, pos_y, window)
-        else {
-            return promoted;
-        };
-        let scroll_x = self
-            .flow_layout()
-            .and_then(|l| l.block(&block_id).and_then(|b| b.body.code_scroll))
-            .map_or(0.0, |cs| self.overlays.code_scroll_x_for(&block_id, cs));
-        let cur_x = local_x + scroll_x;
-        if !promoted {
-            if (cur_x - start_x).hypot(local_y - start_y) < 5.0 {
-                return false;
-            }
-            self.finish_inline_targets(
-                crate::overlays::InlineTargetEnd::DiscardPreedit,
-                Some(window),
-                Some(cx),
-            );
-            self.flow
-                .database_state
-                .authoring_mut(&block_id)
-                .dismiss_popovers();
-        }
-        let hovered_lane = self
-            .flow
-            .database_authoring_hits(&block_id)
-            .iter()
-            .find_map(|h| match &h.kind {
-                database::DatabaseAuthoringHitKind::KanbanLaneDropTarget {
-                    bucket_key,
-                    seed_value,
-                    ..
-                } if h.rect.contains(cur_x, local_y) => {
-                    Some((bucket_key.clone(), seed_value.clone()))
-                }
-                _ => None,
-            });
-        let (next_key, next_seed) =
-            hovered_lane.unwrap_or((target_bucket_key.clone(), target_seed.clone()));
-        self.database_drag = Some(super::DatabaseDragState::KanbanMoveCard {
-            block_id: block_id.clone(),
-            row_id: row_id.clone(),
-            column_id: column_id.clone(),
-            origin_bucket_key,
-            target_bucket_key: next_key.clone(),
-            target_seed: next_seed,
-            start_x,
-            start_y,
-            promoted: true,
-        });
-        self.flow
-            .database_state
-            .authoring_mut(&block_id)
-            .kanban_drag = Some(database::KanbanDragState {
-            row_id,
-            column_id,
-            target_bucket_key: next_key,
-        });
-        self.env_rev += 1;
-        cx.notify();
-        true
-    }
-
-    pub(super) fn commit_kanban_card_drag(
-        &mut self,
-        block_id: String,
-        row_id: String,
-        column_id: String,
-        origin_bucket_key: String,
-        target_bucket_key: String,
-        target_seed: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
-        promoted: bool,
-        now_ms: u64,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !promoted {
-            return false;
-        }
-        self.flow
-            .database_state
-            .authoring_mut(&block_id)
-            .kanban_drag = None;
-        if target_bucket_key != origin_bucket_key {
-            let is_multi_select = self
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.block(&block_id))
-                .and_then(|n| match &n.content {
-                    blocksuite_playground_doc::read::BlockContent::Database(db) => {
-                        db.columns.iter().find(|c| c.id == column_id)
+    ) {
+        let mut hit_target: Option<(String, i64)> = None;
+        let mut kanban_target: Option<(String, String)> = None;
+        if pos_y >= TOPBAR_HEIGHT
+            && let Some(layout) = self.flow_layout()
+        {
+            let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+            let world_x = pos_x - geom.column_x;
+            let world_y = pos_y - TOPBAR_HEIGHT + self.scroll_y;
+            for block in &layout.blocks {
+                if block.body.kind == crate::block_flow::FlowKind::Database
+                    && block.rect().contains(world_x, world_y)
+                {
+                    let lx = world_x - block.x;
+                    let ly = world_y - block.y;
+                    let sx = block.body.code_scroll.map_or(0.0, |cs| {
+                        self.overlays.code_scroll_x_for(&block.block_id, cs)
+                    });
+                    for h in self.flow.database_authoring_hits(&block.block_id) {
+                        let hx = if h.scrolls_x { lx + sx } else { lx };
+                        if !h.rect.contains(hx, ly) {
+                            continue;
+                        }
+                        match &h.kind {
+                            database::DatabaseAuthoringHitKind::CalendarDayDropTarget {
+                                day_index,
+                            } => {
+                                hit_target = Some((block.block_id.clone(), *day_index));
+                            }
+                            database::DatabaseAuthoringHitKind::KanbanLaneDropTarget {
+                                bucket_key,
+                                ..
+                            } => {
+                                kanban_target = Some((block.block_id.clone(), bucket_key.clone()));
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => None,
-                })
-                .is_some_and(|c| c.column_type == "multi-select");
-            let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-            let mutated = if is_multi_select {
-                let rem = (origin_bucket_key != "Ungroups").then_some(origin_bucket_key.as_str());
-                let add = (target_bucket_key != "Ungroups").then_some(target_bucket_key.as_str());
-                if let Ok(page) = self.page_mut() {
-                    let _ = page.stop_capturing();
-                    let ok = page
-                        .move_database_multi_select_group(
-                            &block_id, &row_id, &column_id, rem, add, now_ms,
-                        )
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    let _ = page.stop_capturing();
-                    ok
-                } else {
-                    false
+                    break;
                 }
-            } else {
-                let spec_opt = if target_bucket_key == "Ungroups" {
-                    Some(blocksuite_playground_doc::schema::DatabaseCellSpec::Null)
-                } else {
-                    target_seed
-                };
-                if let (Some(spec), Ok(page)) = (spec_opt, self.page_mut()) {
-                    let _ = page.stop_capturing();
-                    let ok = page
-                        .set_database_cell_value(&block_id, &row_id, &column_id, spec, now_ms)
-                        .ok()
-                        .flatten()
-                        .is_some();
-                    let _ = page.stop_capturing();
-                    ok
-                } else {
-                    false
-                }
-            };
-            if mutated {
-                self.sync_after_database_mutation(before_sv, cx);
-                return true;
             }
         }
-        self.env_rev += 1;
-        cx.notify();
-        true
+        let mut changed = false;
+        for (bid, st) in &mut self.flow.database_state.ui_states {
+            let desired_day = hit_target
+                .as_ref()
+                .and_then(|(hb, d)| (hb == bid).then_some(*d));
+            if st.calendar_hovered_day != desired_day {
+                st.calendar_hovered_day = desired_day;
+                changed = true;
+            }
+            let desired_lane = kanban_target
+                .as_ref()
+                .and_then(|(hb, k)| (hb == bid).then(|| k.clone()));
+            if st.kanban_hovered_lane != desired_lane {
+                st.kanban_hovered_lane = desired_lane;
+                changed = true;
+            }
+        }
+        if let Some((hb, d)) = hit_target {
+            changed |= self
+                .flow
+                .database_state
+                .set_calendar_hovered_day(&hb, Some(d));
+        }
+        if let Some((hb, k)) = kanban_target {
+            changed |= self
+                .flow
+                .database_state
+                .set_kanban_hovered_lane(&hb, Some(k));
+        }
+        if changed {
+            self.env_rev += 1;
+            cx.notify();
+        }
     }
 }

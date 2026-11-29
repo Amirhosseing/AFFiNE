@@ -9,6 +9,7 @@ mod workspace;
 pub use surface::PastedBlockNode;
 pub use table_cell::LiveTableCell;
 
+pub use database::DatabaseRowGroupUpdate;
 pub(crate) use database::parse_legacy_delta_any;
 pub use export::any_to_normalized_json;
 pub use workspace::WorkspaceSession;

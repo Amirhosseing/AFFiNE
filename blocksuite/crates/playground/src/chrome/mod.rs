@@ -457,6 +457,7 @@ impl ui::Render for PlaygroundView {
             && let Some(layout) = self.flow_layout()
         {
             popovers.extend(self.database_popover_elements(&layout, window, cx));
+            popovers.extend(self.database_dnd_overlay_elements(window, cx));
         }
         popovers.extend(self.render_touch_selection_menu(&palette, window, cx));
         popovers.extend(self.render_database_record_sheet(&palette, window, cx));

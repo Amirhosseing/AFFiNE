@@ -411,9 +411,15 @@ fn render_table_row(
             });
         } else {
             if slot_idx + 1 < ordered_col_indices.len() || !ctx.mobile_readonly {
-                prims.push(DbRenderCtx::hairline(FlowRect::new(cell_rect.right() - 1.0, cell_rect.y, 1.0, cell_rect.h), border_col));
+                prims.push(DbRenderCtx::hairline(
+                    FlowRect::new(cell_rect.right() - 1.0, cell_rect.y, 1.0, cell_rect.h),
+                    border_col,
+                ));
             }
-            prims.push(DbRenderCtx::hairline(FlowRect::new(cell_rect.x, cell_rect.bottom() - 1.0, cell_rect.w, 1.0), border_col));
+            prims.push(DbRenderCtx::hairline(
+                FlowRect::new(cell_rect.x, cell_rect.bottom() - 1.0, cell_rect.w, 1.0),
+                border_col,
+            ));
         }
         let inner_x = cell_rect.x + 8.0;
         let inner_w = (cell_rect.w - 16.0).max(1.0);

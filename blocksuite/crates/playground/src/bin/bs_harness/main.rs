@@ -2,6 +2,7 @@ mod bench;
 mod database_authoring_evidence;
 mod db_visual_evidence;
 mod demo;
+mod dnd_motion_evidence;
 mod edgeless_evidence;
 mod edgeless_selection_evidence;
 mod embed_preview_evidence;
@@ -537,6 +538,15 @@ fn main() -> Result<()> {
                 .context("record-authoring-demo requires an output directory")?
                 .into(),
         ),
+        "record-dnd-evidence" => {
+            let scene = args
+                .next()
+                .context("record-dnd-evidence requires <kanban|page-table|edgeless>")?;
+            let dir = args
+                .next()
+                .context("record-dnd-evidence requires an output directory")?;
+            dnd_motion_evidence::record_dnd_evidence(&scene, dir.into())
+        }
         "record-demo" => {
             let dir = args
                 .next()
