@@ -29,7 +29,7 @@ use crate::{
     HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme, PlaygroundView, room_client::DocState,
 };
 
-fn seed_authoring_doc(title_less: bool) -> (DocState, String) {
+pub(super) fn seed_authoring_doc(title_less: bool) -> (DocState, String) {
     let mut state = DocState::new("db-spec", 95).expect("doc");
     state.workspace.initialize_meta().unwrap();
     state
@@ -184,7 +184,7 @@ fn seed_authoring_doc(title_less: bool) -> (DocState, String) {
     (state, db_id)
 }
 
-fn open_authoring_window(
+pub(super) fn open_authoring_window(
     w: u32,
     h: u32,
     opts: PlaygroundOptions,

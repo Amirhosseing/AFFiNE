@@ -1,13 +1,26 @@
 //! Pure Filter and Sort evaluation for `affine:database` views, aligned with
 //! `0.27.5` `core/filter/filter-fn/*.ts` and `core/sort/eval.ts`.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 use blocksuite_playground_doc::read::{DatabaseCellValue, DatabaseData, DatabaseRow};
 use serde_json::Value as JsonValue;
 
+use super::resolve_rich_text_plain;
+
 /// Evaluate a BlockSuite `FilterGroup` / `Filter` tree against one database row.
 pub fn eval_database_filter(filter: &JsonValue, data: &DatabaseData, row: &DatabaseRow) -> bool {
+    eval_database_filter_with_titles(filter, data, row, &BTreeMap::new())
+}
+
+/// Evaluate a BlockSuite `FilterGroup` / `Filter` tree against one database row, expanding
+/// `@reference` (`LinkedPage`) chips via `page_titles`.
+pub fn eval_database_filter_with_titles(
+    filter: &JsonValue,
+    data: &DatabaseData,
+    row: &DatabaseRow,
+    page_titles: &BTreeMap<String, String>,
+) -> bool {
     let Some(obj) = filter.as_object() else {
         return true;
     };
@@ -19,13 +32,13 @@ pub fn eval_database_filter(filter: &JsonValue, data: &DatabaseData, row: &Datab
             match obj.get("op").and_then(JsonValue::as_str) {
                 Some("or") => conditions
                     .iter()
-                    .any(|c| eval_database_filter(c, data, row)),
+                    .any(|c| eval_database_filter_with_titles(c, data, row, page_titles)),
                 _ => conditions
                     .iter()
-                    .all(|c| eval_database_filter(c, data, row)),
+                    .all(|c| eval_database_filter_with_titles(c, data, row, page_titles)),
             }
         }
-        Some("filter") => eval_single_filter(obj, data, row),
+        Some("filter") => eval_single_filter(obj, data, row, page_titles),
         _ => true,
     }
 }
@@ -34,6 +47,7 @@ fn eval_single_filter(
     obj: &serde_json::Map<String, JsonValue>,
     data: &DatabaseData,
     row: &DatabaseRow,
+    page_titles: &BTreeMap<String, String>,
 ) -> bool {
     let Some(col_id) = obj
         .get("left")
@@ -50,7 +64,7 @@ fn eval_single_filter(
         .and_then(JsonValue::as_array)
         .and_then(|a| a.first())
         .and_then(|v| v.get("value"));
-    let cell_text = row_cell_text(data, row, col_id);
+    let cell_text = row_cell_text_with_titles(data, row, col_id, page_titles);
     let cell_num = data
         .cells
         .get(&(row.row_id.clone(), col_id.to_string()))
@@ -235,6 +249,16 @@ pub fn sort_database_rows(
     sort: Option<&JsonValue>,
     data: &DatabaseData,
 ) -> Vec<DatabaseRow> {
+    sort_database_rows_with_titles(rows, sort, data, &BTreeMap::new())
+}
+
+/// Sort filtered database rows expanding `@reference` (`LinkedPage`) chips via `page_titles`.
+pub fn sort_database_rows_with_titles(
+    rows: &[DatabaseRow],
+    sort: Option<&JsonValue>,
+    data: &DatabaseData,
+    page_titles: &BTreeMap<String, String>,
+) -> Vec<DatabaseRow> {
     let mut out = rows.to_vec();
     let Some(rules) = sort
         .and_then(|s| s.get("sortBy"))
@@ -262,7 +286,7 @@ pub fn sort_database_rows(
     }
     stable_merge_sort(&mut out, |a, b| {
         for &(col_id, desc) in &parsed {
-            let ord = compare_row_cells_with_direction(data, a, b, col_id, desc);
+            let ord = compare_row_cells_with_direction(data, a, b, col_id, desc, page_titles);
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -321,6 +345,7 @@ fn compare_row_cells_with_direction(
     b: &DatabaseRow,
     col_id: &str,
     desc: bool,
+    page_titles: &BTreeMap<String, String>,
 ) -> Ordering {
     let col = data.columns.iter().find(|c| c.id == col_id);
     let col_type = if col_id == "title" {
@@ -401,8 +426,8 @@ fn compare_row_cells_with_direction(
             )
         }
         _ => {
-            let ta = row_cell_text(data, a, col_id);
-            let tb = row_cell_text(data, b, col_id);
+            let ta = row_cell_text_with_titles(data, a, col_id, page_titles);
+            let tb = row_cell_text_with_titles(data, b, col_id, page_titles);
             compare_option_values(
                 (!ta.is_empty()).then_some(ta),
                 (!tb.is_empty()).then_some(tb),
@@ -516,7 +541,12 @@ fn js_parse_int_prefix(s: &str) -> Option<f64> {
     Some(if acc == 0.0 { 0.0 } else { sign * acc })
 }
 
-pub(super) fn row_cell_text(data: &DatabaseData, row: &DatabaseRow, col_id: &str) -> String {
+pub(super) fn row_cell_text_with_titles(
+    data: &DatabaseData,
+    row: &DatabaseRow,
+    col_id: &str,
+    page_titles: &BTreeMap<String, String>,
+) -> String {
     if col_id == "title"
         || data
             .columns
@@ -524,11 +554,11 @@ pub(super) fn row_cell_text(data: &DatabaseData, row: &DatabaseRow, col_id: &str
             .find(|c| c.id == col_id)
             .is_some_and(|c| c.column_type == "title")
     {
-        return row.title.plain.clone();
+        return resolve_rich_text_plain(&row.title, page_titles);
     }
     match data.cells.get(&(row.row_id.clone(), col_id.to_string())) {
         Some(DatabaseCellValue::Text(s)) => s.clone(),
-        Some(DatabaseCellValue::RichText(rt)) => rt.plain.clone(),
+        Some(DatabaseCellValue::RichText(rt)) => resolve_rich_text_plain(rt, page_titles),
         Some(DatabaseCellValue::Bool(b)) => b.to_string(),
         Some(DatabaseCellValue::Integer(n)) => n.to_string(),
         Some(DatabaseCellValue::Number(n)) => n.to_string(),
@@ -980,7 +1010,9 @@ mod tests {
         });
         let sorted_str: Vec<String> = sort_database_rows(&rows, Some(&sort_str_asc), &data)
             .iter()
-            .map(|r| row_cell_text(&data, r, "col-str"))
+            .map(|r| {
+                row_cell_text_with_titles(&data, r, "col-str", &std::collections::BTreeMap::new())
+            })
             .collect();
         assert_eq!(
             sorted_str,

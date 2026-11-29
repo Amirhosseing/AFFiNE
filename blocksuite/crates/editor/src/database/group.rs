@@ -3,13 +3,14 @@
 
 use std::{cmp::Ordering, collections::BTreeMap};
 
-use blocksuite_playground_doc::read::{
-    DatabaseCellValue, DatabaseData, DatabaseGroupBy, DatabaseGroupProperty, DatabaseRow,
+use blocksuite_playground_doc::{
+    read::{DatabaseCellValue, DatabaseData, DatabaseGroupBy, DatabaseGroupProperty, DatabaseRow},
+    schema::DatabaseCellSpec,
 };
 
 use crate::block_flow::civil_from_days;
 
-use super::{days_from_civil, local_day_index, query::row_cell_text};
+use super::{days_from_civil, local_day_index, query::row_cell_text_with_titles};
 
 /// Canonical `0.27.5` key for the ungrouped bucket (`define.ts` / `groupProperties`).
 pub const UNGROUPS_KEY: &str = "Ungroups";
@@ -30,6 +31,8 @@ pub struct DatabaseGroupBucket {
     pub key: String,
     pub label: String,
     pub color: Option<String>,
+    /// Typed seed value to populate when creating or dropping a card into this group lane.
+    pub seed_value: Option<DatabaseCellSpec>,
     pub rows: Vec<DatabaseRow>,
 }
 
@@ -234,6 +237,27 @@ pub fn group_database_rows(
     now_ms: i64,
     offset_at_ms: &dyn Fn(i64) -> i32,
 ) -> Vec<DatabaseGroupBucket> {
+    group_database_rows_with_titles(
+        rows,
+        group_by,
+        group_properties,
+        data,
+        now_ms,
+        offset_at_ms,
+        &BTreeMap::new(),
+    )
+}
+
+/// Group rows into ordered buckets, expanding `@reference` chips via `page_titles`.
+pub fn group_database_rows_with_titles(
+    rows: &[DatabaseRow],
+    group_by: &DatabaseGroupBy,
+    group_properties: &[DatabaseGroupProperty],
+    data: &DatabaseData,
+    now_ms: i64,
+    offset_at_ms: &dyn Fn(i64) -> i32,
+    page_titles: &BTreeMap<String, String>,
+) -> Vec<DatabaseGroupBucket> {
     let col = data.columns.iter().find(|c| c.id == group_by.column_id);
     let col_name = col.map_or("Value", |c| {
         if c.name.is_empty() {
@@ -334,7 +358,7 @@ pub fn group_database_rows(
                 }
             }
             (_, Some(val)) if !val.is_empty() => {
-                let label = row_cell_text(data, row, &group_by.column_id);
+                let label = row_cell_text_with_titles(data, row, &group_by.column_id, page_titles);
                 if label.is_empty() {
                     vec![no_value_key.clone()]
                 } else {
@@ -413,10 +437,38 @@ pub fn group_database_rows(
             .get(&key)
             .cloned()
             .unwrap_or_else(|| (key.clone(), None));
+        let seed_value = if key == UNGROUPS_KEY {
+            None
+        } else {
+            match col_type {
+                "select" => Some(DatabaseCellSpec::Text(key.clone())),
+                "multi-select" => Some(DatabaseCellSpec::MultiSelect(vec![key.clone()])),
+                "checkbox" => Some(DatabaseCellSpec::Bool(key == "true")),
+                _ if is_date => match key.as_str() {
+                    "today" => Some(DatabaseCellSpec::Integer(now_ms)),
+                    "tomorrow" => {
+                        Some(DatabaseCellSpec::Integer(now_ms.saturating_add(86_400_000)))
+                    }
+                    "yesterday" => {
+                        Some(DatabaseCellSpec::Integer(now_ms.saturating_sub(86_400_000)))
+                    }
+                    _ => key.parse::<i64>().ok().map(DatabaseCellSpec::Integer),
+                },
+                _ if is_number => key
+                    .strip_prefix("g:")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(|b| DatabaseCellSpec::Number((b.saturating_mul(10)) as f64)),
+                "rich-text" => {
+                    (!label.is_empty()).then(|| DatabaseCellSpec::RichText(label.clone()))
+                }
+                _ => (!label.is_empty()).then(|| DatabaseCellSpec::Text(label.clone())),
+            }
+        };
         buckets.push(DatabaseGroupBucket {
             key,
             label,
             color,
+            seed_value,
             rows: group_rows,
         });
     }

@@ -16,8 +16,8 @@ pub(super) use super::render_types::DbRenderCtx;
 pub use super::render_types::{DatabaseLayoutOutput, DatabasePrim};
 use super::{
     DatabaseHitKind, DatabaseHitTarget, DatabasePopoverAnchor, DatabaseUiState, InlineAxis,
-    MOBILE_DATABASE_READONLY_NOTICE, eval_database_filter, filter_sort_bar, render_calendar,
-    render_kanban, render_table, sort_database_rows,
+    MOBILE_DATABASE_READONLY_NOTICE, eval_database_filter_with_titles, filter_sort_bar,
+    render_calendar, render_kanban, render_table, sort_database_rows_with_titles,
 };
 
 /// Lay out an `affine:database` block with its header, view-switcher tabs, optional mobile
@@ -503,11 +503,16 @@ pub fn layout_database_block(
             active_view
                 .filter
                 .as_ref()
-                .is_none_or(|f| eval_database_filter(f, data, row))
+                .is_none_or(|f| eval_database_filter_with_titles(f, data, row, page_titles))
         })
         .cloned()
         .collect();
-    let ordered_rows = sort_database_rows(&filtered_rows, active_view.sort.as_ref(), data);
+    let ordered_rows = sort_database_rows_with_titles(
+        &filtered_rows,
+        active_view.sort.as_ref(),
+        data,
+        page_titles,
+    );
 
     let ctx = DbRenderCtx {
         data,
@@ -542,7 +547,7 @@ pub fn layout_database_block(
         view_hits,
         view_auth_hits,
         view_popover_anchor,
-        active_cell_rect,
+        active_cell,
     ) = match active_view.mode {
         DatabaseViewMode::Table => render_table::render_table_view(&ctx, content_top),
         DatabaseViewMode::Kanban => render_kanban::render_kanban_view(&ctx, content_top),
@@ -604,7 +609,7 @@ pub fn layout_database_block(
         0.0
     };
     let code_scroll = (content_max_x > 0.0).then(|| CodeScroll {
-        area: FlowRect::new(12.0, content_top, (width - 24.0).max(1.0), content_h),
+        area: FlowRect::new(8.0, content_top, (width - 16.0).max(1.0), content_h),
         max_x: content_max_x,
         initial_x,
     });
@@ -644,7 +649,7 @@ pub fn layout_database_block(
         hits,
         authoring_hits,
         popover_anchor,
-        active_cell_rect,
+        active_cell,
         view_tabs_scroll_px,
         view_tabs_max_scroll_px,
     }

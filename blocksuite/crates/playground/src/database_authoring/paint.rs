@@ -17,8 +17,6 @@ use ui::{
 
 use crate::{PlaygroundView, TOPBAR_HEIGHT};
 
-use super::inline::DatabaseInlineTarget;
-
 /// Paint an inline text input's text (when `paint_text` is true), selection highlight band,
 /// IME preedit underline, and 500 ms blinking caret inside `screen_rect` (absolute window coords).
 #[allow(clippy::too_many_arguments)]
@@ -274,32 +272,90 @@ impl PlaygroundView {
             .as_ref()
             .is_some_and(|e| e.error.is_some());
         if !has_error {
-            let paint_text = matches!(session.target, DatabaseInlineTarget::ScalarCell { .. });
-            let font_weight = if matches!(
-                session.target,
-                DatabaseInlineTarget::LiveRichCell { is_title: true, .. }
-            ) {
-                500.0
+            if let Some(hit) = self.flow.database_active_cell_rich(block_id) {
+                let lh = hit.text.line_height();
+                let ox = block.x + hit.text_origin.0 - scroll_x;
+                let oy = block.y + hit.text_origin.1;
+                let (sel, reversed) = session.anchored.input.shown_selection();
+                let marked = session.anchored.input.marked_range();
+                let clip_x = |r: FlowRect| -> Option<FlowRect> {
+                    let l = r.x.max(vis_left);
+                    let rr = r.right().min(vis_right);
+                    (rr > l).then(|| FlowRect::new(l, r.y, rr - l, r.h))
+                };
+                if let Some(marked) = &marked {
+                    for (line, a, b) in hit.text.selection_spans(marked.start, marked.end) {
+                        let y = (oy + line as f32 * lh + lh - 1.5).min(cell_world.bottom() - 2.0);
+                        if let Some(c) = clip_x(FlowRect::new(ox + a, y, (b - a).max(2.0), 1.5)) {
+                            out.push(
+                                div()
+                                    .absolute()
+                                    .left(px(v.column_x + c.x))
+                                    .top(px(c.y - v.scroll_y))
+                                    .w(px(c.w))
+                                    .h(px(1.5))
+                                    .bg(palette.text_secondary)
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+                if !sel.is_empty() {
+                    for (line, a, b) in hit.text.selection_spans(sel.start, sel.end) {
+                        let span =
+                            FlowRect::new(ox + a, oy + line as f32 * lh, (b - a).max(2.0), lh);
+                        if let Some(c) = clip_x(span) {
+                            out.push(
+                                div()
+                                    .absolute()
+                                    .left(px(v.column_x + c.x))
+                                    .top(px(c.y - v.scroll_y))
+                                    .w(px(c.w))
+                                    .h(px(c.h))
+                                    .bg(palette.brand.opacity(0.22))
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                } else if caret_alpha > 0.01 {
+                    let caret_pos = if reversed { sel.start } else { sel.end };
+                    let (cx_off, line) = hit.text.caret(caret_pos);
+                    let caret_x = (ox + cx_off).clamp(vis_left, (vis_right - 1.5).max(vis_left));
+                    let caret_y = (oy + line as f32 * lh).clamp(
+                        cell_world.y + 1.0,
+                        (cell_world.bottom() - lh).max(cell_world.y + 1.0),
+                    );
+                    out.push(
+                        div()
+                            .absolute()
+                            .left(px(v.column_x + caret_x))
+                            .top(px(caret_y - v.scroll_y))
+                            .w(px(1.5))
+                            .h(px(lh.min((cell_world.h - 2.0).max(12.0))))
+                            .bg(palette.brand.opacity(caret_alpha))
+                            .snapshot("page.database_cell_caret", Some(PAGE_SURFACE_ID))
+                            .into_any_element(),
+                    );
+                }
             } else {
-                400.0
-            };
-            let page_local_rect = FlowRect::new(
-                v.column_x + cell_world.x,
-                cell_world.y - v.scroll_y,
-                cell_world.w,
-                cell_world.h,
-            );
-            out.extend(paint_inline_box_elements(
-                &session.anchored.input,
-                page_local_rect,
-                TYPOGRAPHY.font_sm_px,
-                font_weight,
-                paint_text,
-                palette,
-                caret_alpha,
-                Some("page.database_cell_caret"),
-                window,
-            ));
+                let page_local_rect = FlowRect::new(
+                    v.column_x + cell_world.x,
+                    cell_world.y - v.scroll_y,
+                    cell_world.w,
+                    cell_world.h,
+                );
+                out.extend(paint_inline_box_elements(
+                    &session.anchored.input,
+                    page_local_rect,
+                    TYPOGRAPHY.font_sm_px,
+                    400.0,
+                    true,
+                    palette,
+                    caret_alpha,
+                    Some("page.database_cell_caret"),
+                    window,
+                ));
+            }
         }
         out
     }
@@ -394,9 +450,17 @@ impl PlaygroundView {
                             DatabasePrim::Icon { rect, icon, color } => {
                                 icon.paint(rect.bounds(origin), *color, window, cx);
                             }
-                            DatabasePrim::Chevron { rect, color, .. } => {
-                                let icon =
-                                    blocksuite_editor::theme::IconPaint::named("ToggleRightIcon");
+                            DatabasePrim::Chevron {
+                                rect,
+                                collapsed,
+                                color,
+                            } => {
+                                let icon_name = if *collapsed {
+                                    "ToggleRightIcon"
+                                } else {
+                                    "ToggleDownIcon"
+                                };
+                                let icon = blocksuite_editor::theme::IconPaint::named(icon_name);
                                 icon.paint(rect.bounds(origin), *color, window, cx);
                             }
                         }

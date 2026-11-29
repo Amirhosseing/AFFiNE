@@ -47,7 +47,7 @@ pub(super) fn is_inline_latex_at(page: &PageDocSession, block_id: &str, utf16_of
 
 impl PlaygroundView {
     /// Snapshot of the editor's selection for the undo entry an edit creates.
-    pub(super) fn selection_snapshot(&self) -> Option<SelectionSnapshot> {
+    pub(crate) fn selection_snapshot(&self) -> Option<SelectionSnapshot> {
         self.editor.selection.as_ref()?.snapshot(self.page()?).ok()
     }
 

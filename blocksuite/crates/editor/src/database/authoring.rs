@@ -94,6 +94,14 @@ pub struct CalendarDragState {
     pub target_day: i64,
 }
 
+/// Active Kanban cross-lane card drag preview.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KanbanDragState {
+    pub row_id: String,
+    pub column_id: String,
+    pub target_bucket_key: String,
+}
+
 /// All transient authoring UI state for one `affine:database` block.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DatabaseAuthoringState {
@@ -104,6 +112,7 @@ pub struct DatabaseAuthoringState {
     pub toolbar_panel: Option<ActiveToolbarPanel>,
     pub filter_draft: FilterDraftState,
     pub calendar_drag: Option<CalendarDragState>,
+    pub kanban_drag: Option<KanbanDragState>,
 }
 
 impl DatabaseAuthoringState {
@@ -115,7 +124,7 @@ impl DatabaseAuthoringState {
 }
 
 /// Interactive authoring hit target emitted by Table / Kanban / Calendar renderers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DatabaseAuthoringHitKind {
     AddColumn,
     OpenColumnMenu {
@@ -199,7 +208,17 @@ pub enum DatabaseAuthoringHitKind {
     FilterDraftApply,
     KanbanAddRowInGroup {
         column_id: String,
-        option_value: Option<String>,
+        seed_value: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
+    },
+    KanbanCardDragRegion {
+        row_id: String,
+        column_id: String,
+        origin_bucket_key: String,
+    },
+    KanbanLaneDropTarget {
+        column_id: String,
+        bucket_key: String,
+        seed_value: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
     },
     CalendarAddRowOnDay {
         day_index: i64,

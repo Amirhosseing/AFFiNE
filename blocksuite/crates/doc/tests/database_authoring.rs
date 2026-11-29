@@ -1059,5 +1059,200 @@ fn concurrent_multi_select_toggle_and_legacy_any_object_cells_preserve_data() ->
         Some("Legacy note!"),
         "first edit on legacy Any::Object prop:cells must preserve existing text"
     );
+
+    // 3. New empty row via `add_database_row`: concurrent toggles of `"t-a"` and `"t-b"` on two
+    //    replicas must merge to `["t-a", "t-b"]`; concurrent toggles of the same `"t-c"` tag must
+    //    deduplicate cleanly to `["t-a", "t-b", "t-c"]` and untoggle back cleanly.
+    peer_a.add_database_row(&db_id, "r-new", 965)?;
+    let row_sync = peer_a.encode_update_v1()?;
+    let mut peer_c = PageDocSession::new("page-db-auth", 33)?;
+    peer_c.apply_remote_update_v1(&row_sync)?;
+
+    let sv_a2 = peer_a.encode_state_vector_v1()?;
+    let sv_c2 = peer_c.encode_state_vector_v1()?;
+    peer_a.toggle_database_multi_select_option(&db_id, "r-new", "col-tags", "t-a", 966)?;
+    peer_c.toggle_database_multi_select_option(&db_id, "r-new", "col-tags", "t-b", 967)?;
+    let da2 = peer_a.encode_diff_v1(&sv_c2)?;
+    let dc2 = peer_c.encode_diff_v1(&sv_a2)?;
+    peer_a.apply_remote_update_v1(&dc2)?;
+    peer_c.apply_remote_update_v1(&da2)?;
+
+    let mut new_tags_a =
+        read_db(&peer_a, &db_id).cells[&("r-new".into(), "col-tags".into())].as_string_list();
+    let new_tags_c =
+        read_db(&peer_c, &db_id).cells[&("r-new".into(), "col-tags".into())].as_string_list();
+    assert_eq!(new_tags_a, new_tags_c);
+    new_tags_a.sort();
+    assert_eq!(
+        new_tags_a,
+        vec!["t-a", "t-b"],
+        "concurrent multi-select toggles on add_database_row must retain both tags"
+    );
+
+    let sv_a3 = peer_a.encode_state_vector_v1()?;
+    let sv_c3 = peer_c.encode_state_vector_v1()?;
+    peer_a.toggle_database_multi_select_option(&db_id, "r-new", "col-tags", "t-same", 968)?;
+    peer_c.toggle_database_multi_select_option(&db_id, "r-new", "col-tags", "t-same", 969)?;
+    let da3 = peer_a.encode_diff_v1(&sv_c3)?;
+    let dc3 = peer_c.encode_diff_v1(&sv_a3)?;
+    peer_a.apply_remote_update_v1(&dc3)?;
+    peer_c.apply_remote_update_v1(&da3)?;
+
+    let dedup_a =
+        read_db(&peer_a, &db_id).cells[&("r-new".into(), "col-tags".into())].as_string_list();
+    let dedup_c =
+        read_db(&peer_c, &db_id).cells[&("r-new".into(), "col-tags".into())].as_string_list();
+    assert_eq!(dedup_a, dedup_c);
+    assert_eq!(
+        dedup_a.iter().filter(|s| s.as_str() == "t-same").count(),
+        1,
+        "concurrent toggles of the same tag must deduplicate on read, got {dedup_a:?}"
+    );
+
+    // 4. Legacy formatted delta (`{"delta": [{"insert": "Legacy", "attributes": {"bold": true}},
+    //    {"insert": " note"}]}`) + legacy `Any::Object` multi-select: first edit preserves bold
+    //    formatting AND survives full `undo` + `redo`.
+    let mut rich_legacy = PageDocSession::new("page-db-legacy-delta", 44)?;
+    rich_legacy.add_block(
+        "p-leg",
+        BlockSpec::Page {
+            title: "Legacy".into(),
+        },
+        None,
+        None,
+        1,
+    )?;
+    rich_legacy.add_block(
+        "n-leg",
+        BlockSpec::Note { xywh: None },
+        Some("p-leg"),
+        None,
+        2,
+    )?;
+    rich_legacy.add_block(
+        "db-leg",
+        BlockSpec::Database(DatabaseSpec {
+            title: "Legacy DB".into(),
+            columns: vec![
+                DatabaseColumnSpec {
+                    id: "title".into(),
+                    column_type: "title".into(),
+                    name: "Title".into(),
+                    data: json!({}),
+                },
+                DatabaseColumnSpec {
+                    id: "col-note".into(),
+                    column_type: "rich-text".into(),
+                    name: "Notes".into(),
+                    data: json!({}),
+                },
+                DatabaseColumnSpec {
+                    id: "col-tags".into(),
+                    column_type: "multi-select".into(),
+                    name: "Tags".into(),
+                    data: json!({"options": []}),
+                },
+            ],
+            views: vec![DatabaseViewSpec {
+                id: "v1".into(),
+                name: "Table".into(),
+                mode: "table".into(),
+                raw: json!({"columns": []}),
+            }],
+            cells: BTreeMap::new(),
+        }),
+        Some("n-leg"),
+        None,
+        3,
+    )?;
+    rich_legacy.add_block(
+        "r-leg",
+        BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: "Row".into(),
+        },
+        Some("db-leg"),
+        None,
+        4,
+    )?;
+    let leg_cells: y_octo::Any = serde_json::from_value(json!({
+        "r-leg": {
+            "col-note": {
+                "columnId": "col-note",
+                "value": {
+                    "$blocksuite:internal:text$": true,
+                    "delta": [
+                        { "insert": "Legacy", "attributes": { "bold": true } },
+                        { "insert": " note" }
+                    ]
+                }
+            },
+            "col-tags": {
+                "columnId": "col-tags",
+                "value": ["tag-ui"]
+            }
+        }
+    }))
+    .expect("legacy delta cells");
+    let leg_db_target = y_octo::TypeTarget::Path(y_octo::TypePath::root("blocks").key("db-leg"));
+    rich_legacy
+        .inner_mut()
+        .begin_tx(y_octo::SessionTxOrigin::Untracked)?;
+    rich_legacy.inner_mut().map_set(
+        &leg_db_target,
+        "prop:cells".to_string(),
+        y_octo::SessionValue::Any(leg_cells),
+    )?;
+    rich_legacy.inner_mut().commit_tx()?;
+    rich_legacy.stop_capturing()?;
+
+    rich_legacy.splice_database_cell_text("db-leg", "r-leg", "col-note", 11, 0, "!", 100)?;
+    rich_legacy.stop_capturing()?;
+    rich_legacy.toggle_database_multi_select_option("db-leg", "r-leg", "col-tags", "tag-b", 200)?;
+    rich_legacy.stop_capturing()?;
+
+    let check_bold_and_plain = |page: &PageDocSession, expected_plain: &str| {
+        let cell = &read_db(page, "db-leg").cells[&("r-leg".into(), "col-note".into())];
+        let blocksuite_playground_doc::read::DatabaseCellValue::RichText(rt) = cell else {
+            panic!("expected RichText cell, got {cell:?}");
+        };
+        assert_eq!(rt.plain, expected_plain);
+        assert!(
+            rt.delta.iter().any(|op| matches!(
+                op,
+                y_octo::TextDeltaOp::Insert {
+                    insert: y_octo::TextInsert::Text(t),
+                    format: Some(f),
+                } if t == "Legacy" && f.get("bold") == Some(&y_octo::Any::True)
+            )),
+            "bold mark on 'Legacy' must survive edit/undo/redo, got {:?}",
+            rt.delta
+        );
+    };
+
+    check_bold_and_plain(&rich_legacy, "Legacy note!");
+    assert_eq!(
+        read_db(&rich_legacy, "db-leg").cells[&("r-leg".into(), "col-tags".into())]
+            .as_string_list(),
+        vec!["tag-ui", "tag-b"]
+    );
+
+    assert!(rich_legacy.undo()?.is_some());
+    assert_eq!(
+        read_db(&rich_legacy, "db-leg").cells[&("r-leg".into(), "col-tags".into())]
+            .as_string_list(),
+        vec!["tag-ui"]
+    );
+    assert!(rich_legacy.undo()?.is_some());
+    check_bold_and_plain(&rich_legacy, "Legacy note");
+
+    assert!(rich_legacy.redo()?.is_some());
+    check_bold_and_plain(&rich_legacy, "Legacy note!");
+    assert!(rich_legacy.redo()?.is_some());
+    assert_eq!(
+        read_db(&rich_legacy, "db-leg").cells[&("r-leg".into(), "col-tags".into())]
+            .as_string_list(),
+        vec!["tag-ui", "tag-b"]
+    );
     Ok(())
 }

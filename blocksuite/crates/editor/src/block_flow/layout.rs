@@ -22,7 +22,7 @@ pub struct BlockFlow {
     database_hits: HashMap<String, Vec<crate::database::DatabaseHitTarget>>,
     database_authoring_hits: HashMap<String, Vec<crate::database::DatabaseAuthoringHit>>,
     database_popover_anchors: HashMap<String, crate::database::DatabasePopoverAnchor>,
-    database_active_cell_rects: HashMap<String, (FlowRect, bool)>,
+    database_active_cells: HashMap<String, crate::database::DatabaseActiveCellLayout>,
     database_view_tabs_max_scroll: HashMap<String, (i32, i32)>,
     pub database_state: crate::database::DatabaseFlowState,
     /// `affine:code` block ids currently toggled into visual preview mode (zero CRDT writeback).
@@ -52,7 +52,7 @@ pub(super) struct FlowPass<'a> {
     pub(super) database_hits: HashMap<String, Vec<crate::database::DatabaseHitTarget>>,
     pub(super) database_authoring_hits: HashMap<String, Vec<crate::database::DatabaseAuthoringHit>>,
     pub(super) database_popover_anchors: HashMap<String, crate::database::DatabasePopoverAnchor>,
-    pub(super) database_active_cell_rects: HashMap<String, (FlowRect, bool)>,
+    pub(super) database_active_cells: HashMap<String, crate::database::DatabaseActiveCellLayout>,
     pub(super) database_view_tabs_max_scroll: HashMap<String, (i32, i32)>,
     pub(super) code_preview_blocks: &'a BTreeSet<String>,
     pub(super) local_collapsed: &'a BTreeSet<String>,
@@ -99,7 +99,16 @@ impl BlockFlow {
 
     /// Block-local `(rect, scrolls_x)` of the active inline-edited cell for `block_id`.
     pub fn database_active_cell_rect(&self, block_id: &str) -> Option<(FlowRect, bool)> {
-        self.database_active_cell_rects.get(block_id).copied()
+        self.database_active_cells
+            .get(block_id)
+            .map(|c| (c.rect, c.scrolls_x))
+    }
+
+    /// Laid-out rich-text geometry (`TableCellHit`) of the active `LiveRichCell` for `block_id`.
+    pub fn database_active_cell_rich(&self, block_id: &str) -> Option<&super::body::TableCellHit> {
+        self.database_active_cells
+            .get(block_id)
+            .and_then(|c| c.rich_hit.as_ref())
     }
 
     /// Measured `(scroll_px, max_scroll_px)` of `block_id`'s touch view-tab strip.
@@ -147,7 +156,7 @@ impl BlockFlow {
             database_hits: std::mem::take(&mut self.database_hits),
             database_authoring_hits: std::mem::take(&mut self.database_authoring_hits),
             database_popover_anchors: std::mem::take(&mut self.database_popover_anchors),
-            database_active_cell_rects: std::mem::take(&mut self.database_active_cell_rects),
+            database_active_cells: std::mem::take(&mut self.database_active_cells),
             database_view_tabs_max_scroll: std::mem::take(&mut self.database_view_tabs_max_scroll),
             code_preview_blocks: &self.code_preview_blocks,
             local_collapsed: &self.local_collapsed,
@@ -210,7 +219,7 @@ impl BlockFlow {
         self.database_hits = pass.database_hits;
         self.database_authoring_hits = pass.database_authoring_hits;
         self.database_popover_anchors = pass.database_popover_anchors;
-        self.database_active_cell_rects = pass.database_active_cell_rects;
+        self.database_active_cells = pass.database_active_cells;
         self.database_view_tabs_max_scroll = pass.database_view_tabs_max_scroll;
         FlowLayout {
             blocks: pass.blocks,
@@ -257,7 +266,7 @@ impl BlockFlow {
             database_hits: std::mem::take(&mut self.database_hits),
             database_authoring_hits: std::mem::take(&mut self.database_authoring_hits),
             database_popover_anchors: std::mem::take(&mut self.database_popover_anchors),
-            database_active_cell_rects: std::mem::take(&mut self.database_active_cell_rects),
+            database_active_cells: std::mem::take(&mut self.database_active_cells),
             database_view_tabs_max_scroll: std::mem::take(&mut self.database_view_tabs_max_scroll),
             code_preview_blocks: &self.code_preview_blocks,
             local_collapsed: &self.local_collapsed,
@@ -278,7 +287,7 @@ impl BlockFlow {
         self.database_hits = pass.database_hits;
         self.database_authoring_hits = pass.database_authoring_hits;
         self.database_popover_anchors = pass.database_popover_anchors;
-        self.database_active_cell_rects = pass.database_active_cell_rects;
+        self.database_active_cells = pass.database_active_cells;
         self.database_view_tabs_max_scroll = pass.database_view_tabs_max_scroll;
         FlowLayout {
             blocks: pass.blocks,

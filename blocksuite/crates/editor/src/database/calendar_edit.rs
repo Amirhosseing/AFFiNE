@@ -9,12 +9,46 @@ use blocksuite_playground_doc::{
     session::PageDocSession,
 };
 
-use crate::block_flow::FlowRect;
+use crate::block_flow::{FlowRect, FormFactor, civil_from_days};
 
 use super::{
-    DatabaseAuthoringHit, DatabaseAuthoringHitKind, local_day_index,
+    DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseUiState, local_day_index,
     render::{DatabasePrim, DbRenderCtx},
 };
+
+/// Single authoritative resolver for a Calendar view's displayed `(year, month 1..=12)`,
+/// shared by `render_calendar_view`, `layout_database_block`, and `PlaygroundView`.
+pub fn resolve_calendar_display_month(
+    view: &DatabaseView,
+    data: &DatabaseData,
+    ordered_rows: &[blocksuite_playground_doc::read::DatabaseRow],
+    ui_state: &DatabaseUiState,
+    form_factor: FormFactor,
+    now_ms: i64,
+    offset_at_ms: &dyn Fn(i64) -> i32,
+) -> (i32, u32) {
+    if let Some(month) = ui_state.calendar_month {
+        return month;
+    }
+    let today_day = local_day_index(now_ms, offset_at_ms);
+    let (today_y, today_m, _) = civil_from_days(today_day);
+    if form_factor == FormFactor::Phone {
+        return (today_y as i32, today_m);
+    }
+    let (start_col_id, _) = resolve_calendar_date_columns(view, data);
+    if let Some(col_id) = start_col_id
+        && let Some(first_ts) = ordered_rows.iter().find_map(|row| {
+            data.cells
+                .get(&(row.row_id.clone(), col_id.to_string()))
+                .and_then(DatabaseCellValue::as_i64)
+        })
+    {
+        let d = local_day_index(first_ts, offset_at_ms);
+        let (ey, em, _) = civil_from_days(d);
+        return (ey as i32, em);
+    }
+    (today_y as i32, today_m)
+}
 
 /// Render the desktop writable Calendar day-cell `+` button (shown visually on active/selected/today
 /// day cells rather than cluttering all 35 cells) and drop-target hit regions.

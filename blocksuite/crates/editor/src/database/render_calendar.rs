@@ -24,47 +24,7 @@ const EVENT_CHIP_GAP: f32 = 3.0;
 const MIN_WEEK_HEIGHT: f32 = 64.0;
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-/// Single authoritative resolver for a Calendar view's displayed `(year, month 1..=12)`,
-/// shared by `render_calendar_view`, `layout_database_block`, and `PlaygroundView`.
-pub fn resolve_calendar_display_month(
-    view: &blocksuite_playground_doc::read::DatabaseView,
-    data: &blocksuite_playground_doc::read::DatabaseData,
-    ordered_rows: &[blocksuite_playground_doc::read::DatabaseRow],
-    ui_state: &super::DatabaseUiState,
-    form_factor: crate::block_flow::FormFactor,
-    now_ms: i64,
-    offset_at_ms: &dyn Fn(i64) -> i32,
-) -> (i32, u32) {
-    if let Some(month) = ui_state.calendar_month {
-        return month;
-    }
-    let today_day = local_day_index(now_ms, offset_at_ms);
-    let (today_y, today_m, _) = civil_from_days(today_day);
-    if form_factor == crate::block_flow::FormFactor::Phone {
-        return (today_y as i32, today_m);
-    }
-    let start_col_id = view
-        .date
-        .as_ref()
-        .and_then(|d| d.start_column_id.as_deref())
-        .filter(|id| {
-            data.columns
-                .iter()
-                .any(|c| c.id == *id && c.column_type == "date")
-        });
-    if let Some(col_id) = start_col_id
-        && let Some(first_ts) = ordered_rows.iter().find_map(|row| {
-            data.cells
-                .get(&(row.row_id.clone(), col_id.to_string()))
-                .and_then(DatabaseCellValue::as_i64)
-        })
-    {
-        let d = local_day_index(first_ts, offset_at_ms);
-        let (ey, em, _) = civil_from_days(d);
-        return (ey as i32, em);
-    }
-    (today_y as i32, today_m)
-}
+pub use super::calendar_edit::resolve_calendar_display_month;
 
 pub(super) fn render_calendar_view(
     ctx: &DbRenderCtx<'_>,
@@ -81,29 +41,8 @@ pub(super) fn render_calendar_view(
     let mut hits = Vec::new();
     let mut authoring_hits = Vec::new();
 
-    // Resolve mapped start/end date columns.
-    let start_col_id = ctx
-        .view
-        .date
-        .as_ref()
-        .and_then(|d| d.start_column_id.as_deref())
-        .filter(|id| {
-            ctx.data
-                .columns
-                .iter()
-                .any(|c| c.id == *id && c.column_type == "date")
-        });
-    let end_col_id = ctx
-        .view
-        .date
-        .as_ref()
-        .and_then(|d| d.end_column_id.as_deref())
-        .filter(|id| {
-            ctx.data
-                .columns
-                .iter()
-                .any(|c| c.id == *id && c.column_type == "date")
-        });
+    let (start_col_id, end_col_id) =
+        super::calendar_edit::resolve_calendar_date_columns(ctx.view, ctx.data);
 
     let Some(start_col_id) = start_col_id else {
         let empty_rect = FlowRect::new(PAD_X, top_y, (ctx.width - 2.0 * PAD_X).max(1.0), 76.0);

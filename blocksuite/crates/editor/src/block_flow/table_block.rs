@@ -229,11 +229,11 @@ impl FlowPass<'_> {
         } else {
             self.database_popover_anchors.remove(block_id);
         }
-        if let Some(rect) = output.active_cell_rect {
-            self.database_active_cell_rects
-                .insert(block_id.to_string(), rect);
+        if let Some(cell) = output.active_cell {
+            self.database_active_cells
+                .insert(block_id.to_string(), cell);
         } else {
-            self.database_active_cell_rects.remove(block_id);
+            self.database_active_cells.remove(block_id);
         }
         self.database_view_tabs_max_scroll.insert(
             block_id.to_string(),

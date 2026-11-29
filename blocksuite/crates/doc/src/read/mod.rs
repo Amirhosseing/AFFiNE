@@ -35,11 +35,8 @@ impl RichText {
 /// `prop:displayMode` of an `affine:note`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteDisplayMode {
-    /// Shown in both Page and Edgeless modes (`"both"`).
     Both,
-    /// Shown only in Page mode (`"doc"`).
     DocOnly,
-    /// Shown only in Edgeless mode (`"edgeless"`).
     EdgelessOnly,
 }
 
@@ -51,10 +48,8 @@ impl NoteDisplayMode {
             Self::EdgelessOnly => "edgeless",
         }
     }
-
     fn parse(value: Option<&str>) -> Self {
         match value {
-            // BlockSuite writes `"doc"`; `"page"` is read as the same mode.
             Some("doc" | "page") => Self::DocOnly,
             Some("edgeless") => Self::EdgelessOnly,
             _ => Self::Both,
@@ -62,8 +57,7 @@ impl NoteDisplayMode {
     }
 }
 
-/// `prop:textAlign` of a paragraph or list item. Children without a value of their own
-/// inherit the alignment of the nearest ancestor that has one.
+/// `prop:textAlign` of a paragraph or list item (inherited from nearest ancestor if unset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     Left,
@@ -79,7 +73,6 @@ impl TextAlign {
             Self::Right => "right",
         }
     }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "left" => Some(Self::Left),
@@ -683,7 +676,7 @@ impl SnapshotReader<'_> {
 
 /// Merge adjacent string inserts that share identical attributes (as Yjs `toDelta()` does)
 /// and collect the plain string. Embeds stay separate ops and add nothing to `plain`.
-fn coalesce_delta(raw: Vec<TextDeltaOp>) -> RichText {
+pub(crate) fn coalesce_delta(raw: Vec<TextDeltaOp>) -> RichText {
     let mut plain = String::new();
     let mut delta: Vec<TextDeltaOp> = Vec::with_capacity(raw.len());
     for op in raw {

@@ -16,9 +16,9 @@ use crate::{
 use super::{
     DatabaseUiState,
     authoring::{DatabaseAuthoringHit, DatabasePopoverAnchor},
-    cell_editor, column_ops, eval_database_filter, filter_sort_bar,
+    cell_editor, column_ops, eval_database_filter_with_titles, filter_sort_bar,
     render::{DatabasePrim, DbRenderCtx},
-    sort_database_rows,
+    sort_database_rows_with_titles,
 };
 
 /// Screen-space geometry, paint primitives, and hit targets for an active database popover.
@@ -78,12 +78,17 @@ pub fn layout_database_popover_overlay(
         Some(f) => data
             .rows
             .iter()
-            .filter(|r| eval_database_filter(f, data, r))
+            .filter(|r| eval_database_filter_with_titles(f, data, r, page_titles))
             .cloned()
             .collect(),
         None => data.rows.clone(),
     };
-    let ordered_rows = sort_database_rows(&filtered_rows, active_view.sort.as_ref(), data);
+    let ordered_rows = sort_database_rows_with_titles(
+        &filtered_rows,
+        active_view.sort.as_ref(),
+        data,
+        page_titles,
+    );
     let palette = theme.palette();
 
     let ctx = DbRenderCtx {

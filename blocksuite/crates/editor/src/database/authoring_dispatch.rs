@@ -14,9 +14,7 @@ use super::{
         ColumnMenuState, DatabaseAuthoringHit, DatabaseAuthoringHitKind, resolve_active_view,
     },
     calendar_edit::{create_calendar_row_on_day, reschedule_calendar_row_to_day},
-    cell_editor::{
-        initial_cell_draft, is_editable_column_type, parse_date_input_ms, progress_from_bar_x,
-    },
+    cell_editor::{initial_cell_draft, is_editable_column_type, progress_from_bar_x},
     column_ops::{insert_column_relative, make_new_column_spec, resolve_visible_columns},
     filter_sort_bar::{
         FilterRuleItem, append_filter_rule_json, build_group_by_for_column,
@@ -606,53 +604,40 @@ pub fn handle_authoring_hit(
         }
         DatabaseAuthoringHitKind::KanbanAddRowInGroup {
             column_id,
-            option_value,
+            seed_value,
         } => {
             let row_id = fresh_database_id(page, data, "row");
             let mut initial = Vec::new();
-            if let Some(opt_val) = option_value {
-                let col_type = data
-                    .columns
-                    .iter()
-                    .find(|c| c.id == *column_id)
-                    .map_or("select", |c| c.column_type.as_str());
-                let spec = match col_type {
-                    "multi-select" => Some(DatabaseCellSpec::MultiSelect(vec![opt_val.clone()])),
-                    "checkbox" => Some(DatabaseCellSpec::Bool(matches!(
-                        opt_val.trim().to_ascii_lowercase().as_str(),
-                        "true" | "1" | "checked" | "yes"
-                    ))),
-                    "rich-text" => Some(DatabaseCellSpec::RichText(opt_val.clone())),
-                    "number" => opt_val
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite())
-                        .map(DatabaseCellSpec::Number),
-                    "progress" => opt_val
-                        .trim()
-                        .parse::<i64>()
-                        .ok()
-                        .map(|n| DatabaseCellSpec::Integer(n.clamp(0, 100))),
-                    "date" => opt_val
-                        .trim()
-                        .parse::<i64>()
-                        .ok()
-                        .or_else(|| parse_date_input_ms(opt_val, offset_at_ms))
-                        .map(DatabaseCellSpec::Integer),
-                    _ => Some(DatabaseCellSpec::Text(opt_val.clone())),
-                };
-                if let Some(spec) = spec {
-                    initial.push((column_id.clone(), spec));
-                }
+            if let Some(spec) = seed_value {
+                initial.push((column_id.clone(), spec.clone()));
             }
+            let title_col_id = data
+                .columns
+                .iter()
+                .find(|c| c.column_type == "title")
+                .map_or_else(|| "title".to_string(), |c| c.id.clone());
             let commit =
-                page.add_database_row_with_cells(block_id, &row_id, "New Task", initial, now_ms)?;
+                page.add_database_row_capturing_with_cells(block_id, &row_id, "", initial, now_ms)?;
+            let auth = flow_state.authoring_mut(block_id);
+            auth.dismiss_popovers();
+            auth.active_cell = Some(ActiveCellEditor {
+                row_id,
+                column_id: title_col_id,
+                col_type: "title".to_string(),
+                draft: String::new(),
+                error: None,
+                select_filter: String::new(),
+            });
             Ok(AuthoringActionResult {
                 handled: true,
                 doc_mutated: commit.is_some(),
             })
         }
+        DatabaseAuthoringHitKind::KanbanCardDragRegion { .. }
+        | DatabaseAuthoringHitKind::KanbanLaneDropTarget { .. } => Ok(AuthoringActionResult {
+            handled: false,
+            doc_mutated: false,
+        }),
         DatabaseAuthoringHitKind::CalendarAddRowOnDay { day_index } => {
             let row_id = fresh_database_id(page, data, "row");
             let mutated = create_calendar_row_on_day(

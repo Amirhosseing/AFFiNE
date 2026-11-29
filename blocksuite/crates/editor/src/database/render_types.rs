@@ -7,7 +7,8 @@ use ui::{Hsla, Window};
 
 use crate::{
     block_flow::{
-        CodeScroll, FlowRect, InlineAlign, InlineBaseline, InlineLayout, InlineStyle, layout_inline,
+        CodeScroll, FlowRect, InlineAlign, InlineBaseline, InlineLayout, InlineStyle, TableCellHit,
+        layout_inline,
     },
     rich_text::LaidOutRichParagraph,
     theme::{IconPaint, Palette, PlaygroundTheme},
@@ -49,6 +50,15 @@ pub enum DatabasePrim {
     },
 }
 
+/// Block-local geometry and optional laid-out rich paragraph for the currently focused
+/// inline-edited database cell (`LiveRichCell` or `ScalarCell`).
+#[derive(Clone)]
+pub struct DatabaseActiveCellLayout {
+    pub rect: FlowRect,
+    pub scrolls_x: bool,
+    pub rich_hit: Option<TableCellHit>,
+}
+
 /// Complete laid-out database block ready to wrap in `BlockBody`.
 pub struct DatabaseLayoutOutput {
     pub height: f32,
@@ -58,7 +68,7 @@ pub struct DatabaseLayoutOutput {
     pub hits: Vec<DatabaseHitTarget>,
     pub authoring_hits: Vec<DatabaseAuthoringHit>,
     pub popover_anchor: Option<DatabasePopoverAnchor>,
-    pub active_cell_rect: Option<(FlowRect, bool)>,
+    pub active_cell: Option<DatabaseActiveCellLayout>,
     pub view_tabs_scroll_px: i32,
     pub view_tabs_max_scroll_px: i32,
 }

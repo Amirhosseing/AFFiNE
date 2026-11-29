@@ -524,34 +524,44 @@ pub(super) fn render_select_popover_at(
     Some(input_rect)
 }
 
-/// Lay out a database `title` or `rich-text` cell preserving inline styles (bold, italic,
-/// underline, strikethrough, inline code, foreground/background colors, links, `@reference`
-/// document title chips) and multiline wrapping.
-pub(super) fn layout_rich_cell(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layout_rich_cell_sized(
     ctx: &DbRenderCtx<'_>,
     rt: &blocksuite_playground_doc::read::RichText,
+    font_size: f32,
+    line_height: f32,
     weight: f32,
     ink: ui::Hsla,
     max_width: f32,
+    allow_empty: bool,
     align: InlineAlign,
 ) -> Option<std::sync::Arc<crate::rich_text::LaidOutRichParagraph>> {
-    if rt.delta.is_empty() && rt.plain.is_empty() {
+    if !allow_empty && rt.delta.is_empty() && rt.plain.is_empty() {
         return None;
     }
-    let paragraph =
-        crate::rich_text::RichParagraph::from_delta_with_resolver(rt.delta.clone(), |page_id| {
-            ctx.page_titles.get(page_id).cloned()
-        })
-        .ok()?;
+    let has_workspace_index = !ctx.page_titles.is_empty();
+    let paragraph = crate::rich_text::RichParagraph::from_delta_with_reference_resolver(
+        rt.delta.clone(),
+        |page_id| {
+            if let Some(title) = ctx.page_titles.get(page_id) {
+                crate::rich_text::ReferenceResolution::Found(title.clone())
+            } else if has_workspace_index {
+                crate::rich_text::ReferenceResolution::Deleted
+            } else {
+                crate::rich_text::ReferenceResolution::Unknown
+            }
+        },
+    )
+    .ok()?;
     let mut style = crate::rich_text::RichParagraphStyle::from_theme(ctx.theme.mode());
-    let code_font_size = (TYPOGRAPHY.font_sm_px - 2.0).max(9.0);
+    let code_font_size = (font_size - 2.0).max(9.0);
     let code_scale = code_font_size / style.code_font_size;
     style.code_font_size = code_font_size;
     style.code_baseline *= code_scale;
     style.code_descent *= code_scale;
-    style.font_size = TYPOGRAPHY.font_sm_px;
+    style.font_size = font_size;
     style.base_weight = ui::FontWeight(weight);
-    style.line_height = 20.0;
+    style.line_height = line_height;
     style.align = match align {
         InlineAlign::Left => ui::TextAlign::Left,
         InlineAlign::Center => ui::TextAlign::Center,
@@ -581,22 +591,47 @@ pub(super) fn prelayout_table_row_rich_cells(
 ) {
     let mut layouts = Vec::with_capacity(ordered_col_indices.len());
     let mut row_h = min_row_h;
+    let empty_rt = blocksuite_playground_doc::read::RichText::default();
     for &c_idx in ordered_col_indices {
         let col = &cols[c_idx];
         let inner_w = (col.width - 16.0).max(1.0);
+        let is_active = ctx
+            .ui_state
+            .authoring
+            .active_cell
+            .as_ref()
+            .is_some_and(|e| e.row_id == row.row_id && e.column_id == col.id);
         let laid = if col.col_type == "title" {
-            layout_rich_cell(
+            layout_rich_cell_sized(
                 ctx,
                 &row.title,
+                TYPOGRAPHY.font_sm_px,
+                20.0,
                 500.0,
                 ctx.palette.text_primary,
                 inner_w,
+                is_active,
                 align,
             )
-        } else if let Some(blocksuite_playground_doc::read::DatabaseCellValue::RichText(rt)) =
-            ctx.data.cells.get(&(row.row_id.clone(), col.id.clone()))
-        {
-            layout_rich_cell(ctx, rt, 400.0, ctx.palette.text_primary, inner_w, align)
+        } else if col.col_type == "rich-text" {
+            let rt = match ctx.data.cells.get(&(row.row_id.clone(), col.id.clone())) {
+                Some(blocksuite_playground_doc::read::DatabaseCellValue::RichText(rt)) => Some(rt),
+                _ if is_active => Some(&empty_rt),
+                _ => None,
+            };
+            rt.and_then(|rt| {
+                layout_rich_cell_sized(
+                    ctx,
+                    rt,
+                    TYPOGRAPHY.font_sm_px,
+                    20.0,
+                    400.0,
+                    ctx.palette.text_primary,
+                    inner_w,
+                    is_active,
+                    align,
+                )
+            })
         } else {
             None
         };
@@ -618,21 +653,84 @@ pub(super) fn rich_cell_prim(
     cell_rect: FlowRect,
     min_row_h: f32,
 ) -> DatabasePrim {
+    rich_cell_prim_with_hit("", "", laid, inner_x, inner_w, cell_rect, min_row_h).0
+}
+
+/// Build both the [`DatabasePrim::Rich`] paint primitive and the matching [`TableCellHit`]
+/// geometry so `LiveRichCell` caret, selection spans, hit-testing, and IME candidate bounds share
+/// one exact `LaidOutRichParagraph` source.
+pub(super) fn rich_cell_prim_with_hit(
+    row_id: &str,
+    column_id: &str,
+    laid: std::sync::Arc<crate::rich_text::LaidOutRichParagraph>,
+    inner_x: f32,
+    inner_w: f32,
+    cell_rect: FlowRect,
+    min_row_h: f32,
+) -> (DatabasePrim, crate::block_flow::TableCellHit) {
     let lh = f32::from(laid.line_height());
     let text_y = if laid.lines().len() <= 1 {
-        cell_rect.y + ((min_row_h - lh) * 0.5).floor().max(4.0)
+        cell_rect.y + ((min_row_h - lh) * 0.5).floor().max(2.0)
     } else {
         cell_rect.y + 6.0
     };
-    DatabasePrim::Rich {
+    let prim = DatabasePrim::Rich {
         x: inner_x,
         y: text_y,
-        layout: laid,
+        layout: laid.clone(),
         clip: Some(FlowRect::new(
             inner_x,
-            cell_rect.y + 2.0,
+            cell_rect.y + 1.0,
             inner_w,
-            (cell_rect.h - 4.0).max(1.0),
+            (cell_rect.h - 2.0).max(1.0),
         )),
-    }
+    };
+    let hit = crate::block_flow::TableCellHit {
+        row_id: row_id.to_string(),
+        column_id: column_id.to_string(),
+        rect: cell_rect,
+        text_origin: (inner_x, text_y),
+        text: crate::block_flow::FlowTextLayout::Rich(laid),
+    };
+    (prim, hit)
+}
+
+/// Lay out and build `(DatabasePrim::Rich, DatabaseActiveCellLayout)` for an active Kanban card
+/// title or `rich-text` property cell.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kanban_active_rich_cell(
+    ctx: &DbRenderCtx<'_>,
+    row_id: &str,
+    column_id: &str,
+    rt: &blocksuite_playground_doc::read::RichText,
+    font_size: f32,
+    line_height: f32,
+    weight: f32,
+    inner_x: f32,
+    inner_w: f32,
+    cell_rect: FlowRect,
+    min_h: f32,
+    align: InlineAlign,
+) -> Option<(DatabasePrim, super::DatabaseActiveCellLayout)> {
+    let laid = layout_rich_cell_sized(
+        ctx,
+        rt,
+        font_size,
+        line_height,
+        weight,
+        ctx.palette.text_primary,
+        inner_w,
+        true,
+        align,
+    )?;
+    let (prim, hit) =
+        rich_cell_prim_with_hit(row_id, column_id, laid, inner_x, inner_w, cell_rect, min_h);
+    Some((
+        prim,
+        super::DatabaseActiveCellLayout {
+            rect: cell_rect,
+            scrolls_x: true,
+            rich_hit: Some(hit),
+        },
+    ))
 }

@@ -9,7 +9,7 @@ use blocksuite_editor::{
     },
     inline_input::{AnchoredInlineInput, TextSplice},
 };
-use blocksuite_playground_doc::read::{BlockContent, DatabaseCellValue};
+use blocksuite_playground_doc::read::BlockContent;
 use ui::{Context, Window};
 
 use crate::{PlaygroundView, overlays::InlineTargetEnd};
@@ -211,7 +211,9 @@ impl PlaygroundView {
         None
     }
 
-    fn desired_database_inline_target(&self) -> Option<(DatabaseInlineTarget, String, bool)> {
+    pub(super) fn desired_database_inline_target(
+        &self,
+    ) -> Option<(DatabaseInlineTarget, String, bool)> {
         if self.is_database_write_readonly() {
             return None;
         }
@@ -512,7 +514,71 @@ impl PlaygroundView {
             return false;
         };
         let block_id = session.target.block_id().to_string();
-        if end == InlineTargetEnd::CommitPreedit {
+        if end == InlineTargetEnd::DiscardPreedit {
+            session.anchored.input.cancel_preedit();
+            if !self.is_database_write_readonly() {
+                let now_ms = cx.as_ref().map(|c| self.now_ms(c) as u64).unwrap_or(0);
+                let offset_at = self.utc_offset_resolver();
+                match &session.target {
+                    DatabaseInlineTarget::ScalarCell {
+                        block_id,
+                        row_id,
+                        column_id,
+                        col_type,
+                        initial,
+                    } => {
+                        let final_text = session.anchored.input.text();
+                        if final_text != initial.as_str()
+                            && let Ok(ParsedCellInput::Cell(spec)) =
+                                parse_cell_draft(col_type, final_text, &offset_at)
+                        {
+                            let before_sv =
+                                self.page().and_then(|p| p.encode_state_vector_v1().ok());
+                            let mutated = if let Ok(page) = self.page_mut() {
+                                page.set_database_cell_value(
+                                    block_id, row_id, column_id, spec, now_ms,
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some()
+                            } else {
+                                false
+                            };
+                            if mutated && let Some(cx_ref) = cx {
+                                self.sync_after_database_mutation(before_sv, cx_ref);
+                            } else if mutated {
+                                self.refresh_document();
+                            }
+                        }
+                    }
+                    DatabaseInlineTarget::ColumnRename {
+                        block_id,
+                        column_id,
+                        initial,
+                    } => {
+                        let trimmed = session.anchored.input.text().trim();
+                        if !trimmed.is_empty() && trimmed != initial.as_str() {
+                            let before_sv =
+                                self.page().and_then(|p| p.encode_state_vector_v1().ok());
+                            let mutated = if let Ok(page) = self.page_mut() {
+                                page.rename_database_column(block_id, column_id, trimmed, now_ms)
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                            } else {
+                                false
+                            };
+                            if mutated && let Some(cx_ref) = cx {
+                                self.sync_after_database_mutation(before_sv, cx_ref);
+                            } else if mutated {
+                                self.refresh_document();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if end == InlineTargetEnd::CommitPreedit {
             let unmark_splice = session.anchored.input.unmark();
             if unmark_splice.is_some() {
                 session.dirty = true;
@@ -588,6 +654,32 @@ impl PlaygroundView {
                         }
                     }
                 }
+                DatabaseInlineTarget::ColumnRename {
+                    block_id,
+                    column_id,
+                    initial,
+                } => {
+                    let trimmed = session.anchored.input.text().trim();
+                    if !self.is_database_write_readonly()
+                        && !trimmed.is_empty()
+                        && trimmed != initial.as_str()
+                    {
+                        let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
+                        let mutated = if let Ok(page) = self.page_mut() {
+                            page.rename_database_column(block_id, column_id, trimmed, now_ms)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        } else {
+                            false
+                        };
+                        if mutated && let Some(cx_ref) = cx {
+                            self.sync_after_database_mutation(before_sv, cx_ref);
+                        } else if mutated {
+                            self.refresh_document();
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -597,112 +689,5 @@ impl PlaygroundView {
             .dismiss_popovers();
         self.env_rev += 1;
         true
-    }
-
-    /// Reconcile open database authoring popovers and `self.database_input` after a snapshot
-    /// refresh (Undo/Redo or remote collaborator edit).
-    pub(crate) fn sync_database_authoring_from_snapshot(&mut self) {
-        let block_ids: Vec<String> = self.flow.database_state.ui_states.keys().cloned().collect();
-        for bid in block_ids {
-            let db_opt = self
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.block(&bid))
-                .and_then(|n| match &n.content {
-                    BlockContent::Database(db) => Some(db.clone()),
-                    _ => None,
-                });
-            let Some(db) = db_opt else {
-                let a = self.flow.database_state.authoring_mut(&bid);
-                a.dismiss_popovers();
-                a.calendar_drag = None;
-                a.column_resize = None;
-                a.progress_preview = None;
-                continue;
-            };
-            let a = self.flow.database_state.authoring_mut(&bid);
-            if let Some(cm) = &a.column_menu
-                && cm.column_id != "title"
-                && !db.columns.iter().any(|c| c.id == cm.column_id)
-            {
-                a.column_menu = None;
-            }
-            if let Some(ed) = &a.active_cell {
-                let row_ok = db.rows.iter().any(|r| r.row_id == ed.row_id);
-                let col_ok = ed.col_type == "title"
-                    || db
-                        .columns
-                        .iter()
-                        .any(|c| c.id == ed.column_id && c.column_type == ed.col_type);
-                if !row_ok || !col_ok {
-                    a.active_cell = None;
-                }
-            }
-        }
-
-        let Some(mut session) = self.database_input.take() else {
-            return;
-        };
-        let Some((desired_target, _, _)) = self.desired_database_inline_target() else {
-            self.env_rev += 1;
-            return;
-        };
-        if !session.target.same_slot(&desired_target) {
-            self.env_rev += 1;
-            return;
-        }
-        if let DatabaseInlineTarget::LiveRichCell {
-            ref block_id,
-            ref row_id,
-            ref column_id,
-            is_title,
-        } = session.target
-        {
-            let latest = self
-                .database_snapshot_data(block_id)
-                .and_then(|db| {
-                    let row = db.rows.iter().find(|r| &r.row_id == row_id)?;
-                    if is_title {
-                        Some(row.title.plain.clone())
-                    } else {
-                        match db.cells.get(&(row_id.clone(), column_id.clone())) {
-                            Some(DatabaseCellValue::RichText(rt)) => Some(rt.plain.clone()),
-                            Some(DatabaseCellValue::Text(s)) => Some(s.clone()),
-                            _ => Some(String::new()),
-                        }
-                    }
-                })
-                .unwrap_or_default();
-            session.anchored.reconcile_from_text(latest.clone(), |pos| {
-                self.page()
-                    .and_then(|p| {
-                        p.resolve_database_cell_relative_position(
-                            block_id, row_id, column_id, is_title, pos,
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                    .map(|off| off as usize)
-            });
-            if let Some(page) = self.page() {
-                session.anchored.update_anchors(|off| {
-                    page.encode_database_cell_relative_position(
-                        block_id, row_id, column_id, is_title, off as u64,
-                    )
-                    .ok()
-                    .flatten()
-                });
-            }
-            if let Some(ed) = self
-                .flow
-                .database_state
-                .authoring_mut(block_id)
-                .active_cell
-                .as_mut()
-            {
-                ed.draft = latest;
-            }
-        }
-        self.database_input = Some(session);
     }
 }

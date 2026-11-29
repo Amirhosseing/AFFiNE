@@ -16,6 +16,7 @@ mod query;
 mod render;
 mod render_calendar;
 mod render_kanban;
+mod render_kanban_card;
 mod render_table;
 mod render_types;
 
@@ -27,7 +28,7 @@ pub use authoring::{
     ActiveCellEditor, ActiveToolbarPanel, AuthoringActionResult, CalendarDragState,
     ColumnMenuState, ColumnResizePreview, DatabaseAuthoringHit, DatabaseAuthoringHitKind,
     DatabaseAuthoringKey, DatabaseAuthoringState, DatabasePopoverAnchor, FilterDraftState,
-    ProgressScrubPreview, commit_column_resize, handle_authoring_key,
+    KanbanDragState, ProgressScrubPreview, commit_column_resize, handle_authoring_key,
 };
 pub use authoring_dispatch::handle_authoring_hit;
 pub use calendar::{
@@ -60,11 +61,15 @@ pub use format::{
     format_database_number, format_database_progress, isolate_bidi, isolate_ltr,
     resolve_rich_text_plain, resolve_tag_accent, resolve_tag_color,
 };
-pub use group::{DatabaseGroupBucket, group_database_rows};
+pub use group::{DatabaseGroupBucket, group_database_rows, group_database_rows_with_titles};
 pub use popover_overlay::{DatabasePopoverOverlay, layout_database_popover_overlay};
-pub use query::{eval_database_filter, sort_database_rows};
+pub use query::{
+    eval_database_filter, eval_database_filter_with_titles, sort_database_rows,
+    sort_database_rows_with_titles,
+};
 pub use render::{DatabaseLayoutOutput, DatabasePrim, layout_database_block};
 pub use render_calendar::resolve_calendar_display_month;
+pub use render_types::DatabaseActiveCellLayout;
 
 /// Unified logical-to-physical horizontal coordinate mapper shared by `affine:table`
 /// and `affine:database` (`Table`, `Kanban`, and `Calendar` views).

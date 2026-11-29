@@ -3,20 +3,24 @@
 
 mod geometry;
 mod inline;
+mod keys;
 mod paint;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_inline_and_popovers;
+#[cfg(test)]
+mod tests_r14;
+#[cfg(test)]
+mod tests_r14_lifecycle;
 
 pub(crate) use inline::DatabaseInlineSession;
 
 use blocksuite_editor::database::{
-    self, CalendarDragState, ColumnResizePreview, DatabaseAuthoringHitKind, DatabaseAuthoringKey,
-    ProgressScrubPreview,
+    self, CalendarDragState, ColumnResizePreview, DatabaseAuthoringHitKind, ProgressScrubPreview,
 };
 use blocksuite_playground_doc::read::{BlockContent, DatabaseData};
-use ui::{Context, KeyDownEvent, MouseButton, MouseMoveEvent, Window};
+use ui::{Context, MouseButton, MouseMoveEvent, Window};
 
 use crate::PlaygroundView;
 
@@ -42,6 +46,17 @@ pub(crate) enum DatabaseDragState {
         row_id: String,
         origin_day: i64,
         target_day: i64,
+    },
+    KanbanMoveCard {
+        block_id: String,
+        row_id: String,
+        column_id: String,
+        origin_bucket_key: String,
+        target_bucket_key: String,
+        target_seed: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
+        start_x: f32,
+        start_y: f32,
+        promoted: bool,
     },
 }
 
@@ -76,12 +91,14 @@ impl PlaygroundView {
                 || a.active_cell.is_some()
                 || a.toolbar_panel.is_some()
                 || a.calendar_drag.is_some()
+                || a.kanban_drag.is_some()
                 || a.column_resize.is_some()
                 || a.progress_preview.is_some()
             {
                 let auth = self.flow.database_state.authoring_mut(&id);
                 auth.dismiss_popovers();
                 auth.calendar_drag = None;
+                auth.kanban_drag = None;
                 auth.column_resize = None;
                 auth.progress_preview = None;
                 changed = true;
@@ -108,7 +125,7 @@ impl PlaygroundView {
         }
     }
 
-    fn database_snapshot_data(&self, block_id: &str) -> Option<DatabaseData> {
+    pub(super) fn database_snapshot_data(&self, block_id: &str) -> Option<DatabaseData> {
         let snap = self.snapshot.as_ref()?;
         match &snap.block(block_id)?.content {
             BlockContent::Database(db) => Some(db.clone()),
@@ -132,7 +149,11 @@ impl PlaygroundView {
         Some((world_x - r.x, world_y - r.y))
     }
 
-    fn sync_after_database_mutation(&mut self, before_sv: Option<Vec<u8>>, cx: &mut Context<Self>) {
+    pub(super) fn sync_after_database_mutation(
+        &mut self,
+        before_sv: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(sv) = before_sv
             && let Some(page_id) = self.page_id.clone()
             && let Some(page) = self.page()
@@ -174,6 +195,8 @@ impl PlaygroundView {
                 if matches!(
                     h.kind,
                     DatabaseAuthoringHitKind::CalendarDayDropTarget { .. }
+                        | DatabaseAuthoringHitKind::KanbanLaneDropTarget { .. }
+                        | DatabaseAuthoringHitKind::KanbanCardDragRegion { .. }
                 ) && self.database_drag.is_none()
                 {
                     return false;
@@ -194,7 +217,8 @@ impl PlaygroundView {
             .cloned();
 
         let Some(hit) = hit else {
-            // Clicking an empty region inside the database dismisses open popovers cleanly.
+            let click_x = local_x + scroll_x;
+            self.maybe_arm_kanban_card_drag(block_id, local_x, local_y, click_x);
             let st = self.flow.database_state.state_for(block_id);
             if st.authoring.column_menu.is_some()
                 || st.authoring.active_cell.is_some()
@@ -295,12 +319,20 @@ impl PlaygroundView {
                 cx.notify();
                 return true;
             }
+            DatabaseAuthoringHitKind::EditCell { .. } if self.database_drag.is_none() => {
+                self.maybe_arm_kanban_card_drag(block_id, local_x, local_y, click_x);
+            }
             _ => {}
         }
 
         let Some(db_data) = self.database_snapshot_data(block_id) else {
             return false;
         };
+        let keep_capturing = matches!(
+            hit.kind,
+            DatabaseAuthoringHitKind::KanbanAddRowInGroup { .. }
+        );
+        let before_sel = keep_capturing.then(|| self.selection_snapshot()).flatten();
         let now_ms = self.now_ms(cx) as u64;
         let offset_at = self.utc_offset_resolver();
         let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
@@ -323,7 +355,15 @@ impl PlaygroundView {
                 &offset_at,
                 now_ms,
             );
-            let _ = page.stop_capturing();
+            if keep_capturing {
+                if let (Ok(r), Some(before)) = (&res, before_sel)
+                    && r.doc_mutated
+                {
+                    let _ = page.set_undo_selection_snapshot(before);
+                }
+            } else {
+                let _ = page.stop_capturing();
+            }
             res
         };
         match outcome {
@@ -471,6 +511,31 @@ impl PlaygroundView {
                 }
                 true
             }
+            DatabaseDragState::KanbanMoveCard {
+                block_id,
+                row_id,
+                column_id,
+                origin_bucket_key,
+                target_bucket_key,
+                target_seed,
+                start_x,
+                start_y,
+                promoted,
+            } => self.update_kanban_card_drag(
+                block_id,
+                row_id,
+                column_id,
+                origin_bucket_key,
+                target_bucket_key,
+                target_seed,
+                start_x,
+                start_y,
+                promoted,
+                pos_x,
+                pos_y,
+                window,
+                cx,
+            ),
         }
     }
 
@@ -626,157 +691,26 @@ impl PlaygroundView {
                 cx.notify();
                 true
             }
-        }
-    }
-
-    /// Route control/navigation keys to an active database authoring input. Printable text and
-    /// CJK IME composition enter exclusively via [`ui::EntityInputHandler`]. `Cmd/Ctrl+Z` /
-    /// `Shift+Cmd/Ctrl+Z` dismiss popovers and pass through to native Undo/Redo.
-    pub(crate) fn database_authoring_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(block_id) = self.active_database_authoring_block() else {
-            return false;
-        };
-        let m = event.keystroke.modifiers;
-        let cmd = m.secondary(cx);
-        let key = event.keystroke.key.as_str();
-        if cmd && matches!(key, "z" | "y") {
-            self.finish_inline_targets(
-                crate::overlays::InlineTargetEnd::DiscardPreedit,
-                Some(window),
-                Some(cx),
-            );
-            self.flow
-                .database_state
-                .authoring_mut(&block_id)
-                .dismiss_popovers();
-            self.env_rev += 1;
-            return false;
-        }
-        if self
-            .database_input
-            .as_ref()
-            .is_some_and(|d| d.anchored.input.composing())
-        {
-            if key == "escape" {
-                let _ = self.database_authoring_input_edit(window, cx, |a| {
-                    a.input.cancel_preedit();
-                    None
-                });
-                return true;
-            }
-            return false;
-        }
-        if key == "enter"
-            && m.shift
-            && self
-                .database_input
-                .as_ref()
-                .is_some_and(|d| d.anchored.input.multiline)
-        {
-            return self.database_authoring_input_edit(window, cx, |a| a.input.replace(None, "\n"));
-        }
-        if cmd && key == "a" {
-            return self.database_authoring_input_edit(window, cx, |a| {
-                a.input.select_all();
-                None
-            });
-        }
-        if matches!(
-            key,
-            "backspace" | "delete" | "left" | "right" | "home" | "end" | "up" | "down"
-        ) {
-            if self.database_input.is_some() {
-                return self.database_authoring_input_edit(window, cx, |a| {
-                    a.input.key(key, m.shift, cmd).flatten()
-                });
-            }
-            return false;
-        }
-        let mapped = match key {
-            "enter" => Some(DatabaseAuthoringKey::Enter),
-            "escape" => Some(DatabaseAuthoringKey::Escape),
-            "tab" if m.shift => Some(DatabaseAuthoringKey::ShiftTab),
-            "tab" => Some(DatabaseAuthoringKey::Tab),
-            _ => None,
-        };
-        let Some(auth_key) = mapped else {
-            return false;
-        };
-        // For LiveRichCell, text edits are already spliced directly into Y.Text; Enter/Escape
-        // close cleanly with zero redundant writes, and Tab/Shift+Tab step to the next visible cell.
-        if self
-            .database_input
-            .as_ref()
-            .is_some_and(|d| d.target.is_live_rich_cell())
-            && matches!(
-                auth_key,
-                DatabaseAuthoringKey::Enter | DatabaseAuthoringKey::Escape
-            )
-        {
-            let end = if auth_key == DatabaseAuthoringKey::Enter {
-                crate::overlays::InlineTargetEnd::CommitPreedit
-            } else {
-                crate::overlays::InlineTargetEnd::DiscardPreedit
-            };
-            self.finish_inline_targets(end, Some(window), Some(cx));
-            return true;
-        }
-        let handled = self.dispatch_database_authoring_key(&block_id, auth_key, cx);
-        if handled {
-            self.sync_database_authoring_input(Some(window), cx);
-        }
-        handled
-    }
-
-    fn dispatch_database_authoring_key(
-        &mut self,
-        block_id: &str,
-        key: DatabaseAuthoringKey,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(db_data) = self.database_snapshot_data(block_id) else {
-            return false;
-        };
-        let now_ms = self.now_ms(cx) as u64;
-        let offset_at = self.utc_offset_resolver();
-        let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-        let outcome = {
-            let Some(page) = self
-                .page_id
-                .as_deref()
-                .and_then(|id| self.state.workspace.page_mut(id))
-            else {
-                return false;
-            };
-            let _ = page.stop_capturing();
-            let res = database::handle_authoring_key(
-                page,
-                &mut self.flow.database_state,
+            DatabaseDragState::KanbanMoveCard {
                 block_id,
-                &db_data,
-                key,
-                &offset_at,
+                row_id,
+                column_id,
+                origin_bucket_key,
+                target_bucket_key,
+                target_seed,
+                promoted,
+                ..
+            } => self.commit_kanban_card_drag(
+                block_id,
+                row_id,
+                column_id,
+                origin_bucket_key,
+                target_bucket_key,
+                target_seed,
+                promoted,
                 now_ms,
-            );
-            let _ = page.stop_capturing();
-            res
-        };
-        match outcome {
-            Ok(res) if res.handled => {
-                if res.doc_mutated {
-                    self.sync_after_database_mutation(before_sv, cx);
-                } else {
-                    self.env_rev += 1;
-                    cx.notify();
-                }
-                true
-            }
-            _ => false,
+                cx,
+            ),
         }
     }
 }

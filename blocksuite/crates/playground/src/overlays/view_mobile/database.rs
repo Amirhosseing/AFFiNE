@@ -475,13 +475,12 @@ impl PlaygroundView {
                 let row_id = self.fresh_block_id();
                 if let Ok(page) = self.page_mut() {
                     let _ = page.stop_capturing();
-                    if let Ok(commit) = page.add_database_row(block_id, &row_id, now_ms) {
+                    if let Ok(commit) = page.add_database_row_capturing(block_id, &row_id, now_ms) {
                         if commit.is_some()
                             && let Some(before) = before
                         {
                             let _ = page.set_undo_selection_snapshot(before);
                         }
-                        let _ = page.stop_capturing();
                         let mut window = window;
                         self.apply_database_commit(commit, window.as_deref_mut(), cx);
                         self.focus_database_first_editable_cell(block_id, &row_id, window, cx);
@@ -511,14 +510,18 @@ impl PlaygroundView {
                 .rows
                 .iter()
                 .filter(|row| {
-                    active_view
-                        .filter
-                        .as_ref()
-                        .is_none_or(|f| database::eval_database_filter(f, db, row))
+                    active_view.filter.as_ref().is_none_or(|f| {
+                        database::eval_database_filter_with_titles(f, db, row, &self.page_titles)
+                    })
                 })
                 .cloned()
                 .collect();
-            let ordered = database::sort_database_rows(&filtered, active_view.sort.as_ref(), db);
+            let ordered = database::sort_database_rows_with_titles(
+                &filtered,
+                active_view.sort.as_ref(),
+                db,
+                &self.page_titles,
+            );
             return database::resolve_calendar_display_month(
                 active_view,
                 db,

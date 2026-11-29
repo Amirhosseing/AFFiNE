@@ -10,12 +10,12 @@ use y_octo::{Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
 use crate::{
     DocError, DocResult,
     read::BlockContent,
-    schema::{DatabaseColumnSpec, json_to_session_value},
+    schema::{DatabaseCellSpec, DatabaseColumnSpec, json_to_session_value},
 };
 
 use super::{
     PageCommit, PageDocSession, any_to_session_value, coerce::coerce_column_cells,
-    ensure_database_block_exists, write_cell_in_tx,
+    ensure_database_block_exists, write_multi_row_cells_in_tx,
 };
 
 fn column_spec_to_session_value(col: &DatabaseColumnSpec) -> SessionValue {
@@ -140,10 +140,10 @@ impl PageDocSession {
     ) -> DocResult<PageCommit> {
         ensure_database_block_exists(self, block_id)?;
         let snap = self.read_page_snapshot()?;
-        let existing_col_ids: Vec<(String, i32)> = snap
+        let (existing_col_ids, existing_row_ids): (Vec<(String, i32)>, Vec<String>) = snap
             .block(block_id)
             .and_then(|b| match &b.content {
-                BlockContent::Database(db) => Some(
+                BlockContent::Database(db) => Some((
                     db.columns
                         .iter()
                         .map(|c| {
@@ -153,7 +153,8 @@ impl PageDocSession {
                             )
                         })
                         .collect(),
-                ),
+                    db.rows.iter().map(|r| r.row_id.clone()).collect(),
+                )),
                 _ => None,
             })
             .unwrap_or_default();
@@ -244,6 +245,21 @@ impl PageDocSession {
                     }
                 }
             }
+            if spec.column_type == "multi-select" && !existing_row_ids.is_empty() {
+                let init_rows: Vec<(String, Vec<(String, SessionValue)>)> = existing_row_ids
+                    .into_iter()
+                    .map(|row_id| {
+                        (
+                            row_id,
+                            vec![(
+                                spec.id.clone(),
+                                DatabaseCellSpec::MultiSelect(Vec::new()).into_session_value(),
+                            )],
+                        )
+                    })
+                    .collect();
+                write_multi_row_cells_in_tx(page, &block_id, init_rows)?;
+            }
             Ok(())
         })
     }
@@ -261,13 +277,11 @@ impl PageDocSession {
         let column_id = column_id.to_string();
         let new_name = new_name.to_string();
         self.structural_edit(now_ms, move |page| {
-            let Some(target) = ensure_column_map_target_in_tx(page, &block_id, &column_id)? else {
-                return Ok(());
-            };
-            page.inner_mut().map_set(
-                &target,
-                "name".to_string(),
-                SessionValue::Any(Any::String(new_name)),
+            let _ = update_column_fields_in_tx(
+                page,
+                &block_id,
+                &column_id,
+                vec![("name", SessionValue::Any(Any::String(new_name)))],
             )?;
             Ok(())
         })
@@ -485,65 +499,113 @@ impl PageDocSession {
             return Ok(None);
         }
 
-        let (new_data, coerced_cells) =
+        let (new_data, mut coerced_cells) =
             coerce_column_cells(db, &old_col, column_id, target_type, self.client_id());
+        if target_type == "multi-select" {
+            for row in &db.rows {
+                if !coerced_cells.iter().any(|(rid, _)| rid == &row.row_id) {
+                    coerced_cells.push((
+                        row.row_id.clone(),
+                        DatabaseCellSpec::MultiSelect(Vec::new()),
+                    ));
+                }
+            }
+        }
+        let mut pruned_view_filters: BTreeMap<String, JsonValue> = BTreeMap::new();
+        for view in &db.views {
+            if let Some(f) = &view.filter
+                && let Some(pruned) = prune_filter_node(f, column_id)
+                && &pruned != f
+            {
+                pruned_view_filters.insert(view.id.clone(), pruned);
+            }
+        }
 
         let block_id = block_id.to_string();
         let column_id = column_id.to_string();
         let target_type = target_type.to_string();
         self.structural_edit(now_ms, move |page| {
-            let Some(target) = ensure_column_map_target_in_tx(page, &block_id, &column_id)? else {
+            if !update_column_fields_in_tx(
+                page,
+                &block_id,
+                &column_id,
+                vec![
+                    ("type", SessionValue::Any(Any::String(target_type))),
+                    ("data", json_to_session_value(&new_data)),
+                ],
+            )? {
                 return Ok(());
-            };
-            page.inner_mut().map_set(
-                &target,
-                "type".to_string(),
-                SessionValue::Any(Any::String(target_type)),
-            )?;
-            page.inner_mut().map_set(
-                &target,
-                "data".to_string(),
-                json_to_session_value(&new_data),
-            )?;
-            for (row_id, coerced) in coerced_cells {
-                write_cell_in_tx(
-                    page,
-                    &block_id,
-                    &row_id,
-                    &column_id,
-                    coerced.into_session_value(),
-                )?;
             }
-            Ok(())
+            if !pruned_view_filters.is_empty() {
+                let views_target =
+                    TypeTarget::Path(TypePath::root("blocks").key(&block_id).key("prop:views"));
+                if let Ok(views) = page.inner().read_array(&views_target) {
+                    for view_item in views {
+                        let SessionReadValue::Map(view_map_id) = view_item else {
+                            continue;
+                        };
+                        let view_target = TypeTarget::Identity(view_map_id);
+                        if let Some(SessionReadValue::Any(Any::String(vid))) =
+                            page.inner().get_map_value(&view_target, "id")?
+                            && let Some(next_f) = pruned_view_filters.get(&vid)
+                        {
+                            page.inner_mut().map_set(
+                                &view_target,
+                                "filter".to_string(),
+                                json_to_session_value(next_f),
+                            )?;
+                        }
+                    }
+                }
+            }
+            let row_updates: Vec<(String, Vec<(String, SessionValue)>)> = coerced_cells
+                .into_iter()
+                .map(|(row_id, coerced)| {
+                    (
+                        row_id,
+                        vec![(column_id.clone(), coerced.into_session_value())],
+                    )
+                })
+                .collect();
+            write_multi_row_cells_in_tx(page, &block_id, row_updates)
         })
     }
 }
 
-/// Locate `column_id` inside `prop:columns` and, if stored as a legacy `Any::Object` scalar,
-/// upgrade it in-place to a `Y.Map` so callers can safely `map_set` on the returned target.
-pub(super) fn ensure_column_map_target_in_tx(
+/// Update fields on `column_id` inside `prop:columns`, folding the new fields directly into the
+/// upgraded `SessionValue::Map` if the column was stored as a legacy `Any::Object` scalar.
+pub(super) fn update_column_fields_in_tx(
     page: &mut PageDocSession,
     block_id: &str,
     column_id: &str,
-) -> DocResult<Option<TypeTarget>> {
+    fields: Vec<(&str, SessionValue)>,
+) -> DocResult<bool> {
     let Some((idx, target)) = find_column_index_in_tx(page, block_id, column_id)? else {
-        return Ok(None);
+        return Ok(false);
     };
     let cols_target = TypeTarget::Path(TypePath::root("blocks").key(block_id).key("prop:columns"));
     if target != cols_target {
-        return Ok(Some(target));
+        for (k, v) in fields {
+            page.inner_mut().map_set(&target, k.to_string(), v)?;
+        }
+        return Ok(true);
     }
     let items = page.inner().read_array(&cols_target)?;
-    let Some(SessionReadValue::Any(Any::Object(obj))) = items.into_iter().nth(idx) else {
-        return Ok(None);
+    let Some(SessionReadValue::Any(Any::Object(mut obj))) = items.into_iter().nth(idx) else {
+        return Ok(false);
     };
-    let upgraded = SessionValue::Map(
-        obj.into_iter()
-            .map(|(k, v)| (k, any_to_session_value(v)))
-            .collect(),
-    );
+    for (k, _) in &fields {
+        obj.remove(*k);
+    }
+    let mut entries: Vec<(String, SessionValue)> = obj
+        .into_iter()
+        .map(|(k, v)| (k, any_to_session_value(v)))
+        .collect();
+    for (k, v) in fields {
+        entries.push((k.to_string(), v));
+    }
     page.inner_mut().array_remove(&cols_target, idx as u64, 1)?;
     page.inner_mut()
-        .array_insert(&cols_target, idx as u64, vec![upgraded])?;
-    Ok(find_column_index_in_tx(page, block_id, column_id)?.map(|(_, t)| t))
+        .array_insert(&cols_target, idx as u64, vec![SessionValue::Map(entries)])?;
+    Ok(true)
 }

@@ -8,13 +8,16 @@ use crate::{
 };
 
 use super::{
-    DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitKind, DatabaseHitTarget,
-    DatabasePopoverAnchor, InlineAxis,
-    cell_editor::{is_editable_column_type, prelayout_table_row_rich_cells, rich_cell_prim},
+    DatabaseActiveCellLayout, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitKind,
+    DatabaseHitTarget, DatabasePopoverAnchor, InlineAxis,
+    cell_editor::{
+        is_editable_column_type, prelayout_table_row_rich_cells, rich_cell_prim,
+        rich_cell_prim_with_hit,
+    },
     column_icon_name,
     column_ops::{MIN_COLUMN_WIDTH, ResolvedTableCol, resolve_visible_columns},
     format_database_created_time, format_database_date, format_database_number,
-    format_database_progress, group_database_rows, isolate_ltr,
+    format_database_progress, group_database_rows_with_titles, isolate_ltr,
     render::{DatabasePrim, DbRenderCtx},
     resolve_tag_color,
 };
@@ -35,7 +38,7 @@ pub(super) fn render_table_view(
     Vec<DatabaseHitTarget>,
     Vec<DatabaseAuthoringHit>,
     Option<DatabasePopoverAnchor>,
-    Option<(FlowRect, bool)>,
+    Option<DatabaseActiveCellLayout>,
 ) {
     let mut cols = resolve_visible_columns(ctx.view, ctx.data);
     if let Some(resize) = &ctx.ui_state.authoring.column_resize {
@@ -177,13 +180,14 @@ pub(super) fn render_table_view(
 
     // 2. Rows (optionally grouped by `view.group_by`).
     if let Some(group_by) = &ctx.view.group_by {
-        let buckets = group_database_rows(
+        let buckets = group_database_rows_with_titles(
             ctx.rows,
             group_by,
             &ctx.view.group_properties,
             ctx.data,
             ctx.now_ms,
             ctx.offset_at_ms,
+            ctx.page_titles,
         );
         for bucket in buckets {
             let collapsed = ctx.ui_state.collapsed_groups.contains(&bucket.key);
@@ -375,7 +379,7 @@ fn render_table_row(
     hits: &mut Vec<DatabaseHitTarget>,
     authoring_hits: &mut Vec<DatabaseAuthoringHit>,
     popover_anchor: &mut Option<DatabasePopoverAnchor>,
-    active_cell_rect: &mut Option<(FlowRect, bool)>,
+    active_cell_rect: &mut Option<DatabaseActiveCellLayout>,
 ) -> f32 {
     let align = if ctx.direction.is_rtl() {
         InlineAlign::Right
@@ -418,7 +422,6 @@ fn render_table_row(
                     scrolls_x: true,
                 });
             } else {
-                *active_cell_rect = Some((cell_rect, true));
                 if !ctx.mobile_readonly {
                     authoring_hits.push(DatabaseAuthoringHit {
                         rect: cell_rect,
@@ -430,6 +433,7 @@ fn render_table_row(
                         scrolls_x: true,
                     });
                 }
+                let mut rich_hit = None;
                 if let Some(err) = &ed.error {
                     prims.push(ctx.single_line_clipped(
                         err.as_str(),
@@ -443,16 +447,23 @@ fn render_table_row(
                 } else if matches!(col.col_type.as_str(), "title" | "rich-text")
                     && let Some(laid) = rich_layouts.get(slot_idx).and_then(Option::as_ref)
                 {
-                    // Live rich text is rendered in place (including formatting marks & spliced
-                    // IME preedit); InlineBoxPaint overlays caret/selection/focus ring on top.
-                    prims.push(rich_cell_prim(
+                    let (prim, hit) = rich_cell_prim_with_hit(
+                        &row.row_id,
+                        &col.id,
                         laid.clone(),
                         inner_x,
                         inner_w,
                         cell_rect,
                         ROW_HEIGHT,
-                    ));
+                    );
+                    prims.push(prim);
+                    rich_hit = Some(hit);
                 }
+                *active_cell_rect = Some(DatabaseActiveCellLayout {
+                    rect: cell_rect,
+                    scrolls_x: true,
+                    rich_hit,
+                });
                 cell_x += col.width;
                 continue;
             }

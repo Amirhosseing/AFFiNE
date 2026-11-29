@@ -527,7 +527,11 @@ impl PlaygroundView {
 
     /// Replace the shown document, e.g. with one prepared by a host or a test.
     pub fn set_document(&mut self, state: crate::DocState, cx: &mut ui::Context<Self>) {
-        self.finish_inline_targets(crate::overlays::InlineTargetEnd::DiscardPreedit, None, None);
+        self.finish_inline_targets(
+            crate::overlays::InlineTargetEnd::DiscardPreedit,
+            None,
+            Some(cx),
+        );
         self.editor = Default::default();
         self.full_width_pages.clear();
         self.overlays.reset();

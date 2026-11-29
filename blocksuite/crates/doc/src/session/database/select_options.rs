@@ -1,7 +1,7 @@
 //! Select / multi-select option CRUD operations for `affine:database` columns.
 
 use serde_json::{Value as JsonValue, json};
-use y_octo::{Any, SessionReadValue, SessionValue, TypeTarget};
+use y_octo::{Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
 
 use crate::{
     DocError, DocResult,
@@ -10,8 +10,8 @@ use crate::{
 };
 
 use super::{
-    PageCommit, PageDocSession, columns::ensure_column_map_target_in_tx, database_row_exists,
-    ensure_cell_map_target_in_tx, ensure_database_block_exists, write_cell_in_tx,
+    PageCommit, PageDocSession, columns::update_column_fields_in_tx, database_row_exists,
+    ensure_database_block_exists, write_cell_in_tx, write_multi_row_cells_in_tx,
 };
 
 #[derive(Clone, Copy)]
@@ -27,6 +27,176 @@ enum SelectOptionCellUpdate {
     AddMulti(String, String),
 }
 
+/// Locate a pre-existing live `Y.Array` at `blocks[block_id].prop:cells[row_id][column_id].value`
+/// without mutating or upgrading any legacy `Any::Object` maps.
+fn find_live_multi_select_array_in_tx(
+    page: &PageDocSession,
+    block_id: &str,
+    row_id: &str,
+    column_id: &str,
+) -> DocResult<Option<TypeTarget>> {
+    let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
+    let Some(SessionReadValue::Map(cells_id)) =
+        page.inner().get_map_value(&db_target, "prop:cells")?
+    else {
+        return Ok(None);
+    };
+    let cells_target = TypeTarget::Identity(cells_id);
+    let Some(SessionReadValue::Map(row_id_map)) =
+        page.inner().get_map_value(&cells_target, row_id)?
+    else {
+        return Ok(None);
+    };
+    let row_target = TypeTarget::Identity(row_id_map);
+    let Some(SessionReadValue::Map(cell_id_map)) =
+        page.inner().get_map_value(&row_target, column_id)?
+    else {
+        return Ok(None);
+    };
+    let cell_target = TypeTarget::Identity(cell_id_map);
+    let Some(SessionReadValue::Array(arr_id)) =
+        page.inner().get_map_value(&cell_target, "value")?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(TypeTarget::Identity(arr_id)))
+}
+
+fn read_existing_multi_select_strings(
+    page: &PageDocSession,
+    block_id: &str,
+    row_id: &str,
+    column_id: &str,
+) -> DocResult<Vec<String>> {
+    let extract_any_list = |any: &Any| -> Vec<String> {
+        let arr_opt = match any {
+            Any::Array(arr) => Some(arr),
+            Any::Object(obj) => match obj.get("value") {
+                Some(Any::Array(arr)) => Some(arr),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(arr) = arr_opt else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in arr {
+            if let Any::String(s) = item
+                && !out.contains(s)
+            {
+                out.push(s.clone());
+            }
+        }
+        out
+    };
+    let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
+    match page.inner().get_map_value(&db_target, "prop:cells")? {
+        Some(SessionReadValue::Map(cells_id)) => {
+            let cells_target = TypeTarget::Identity(cells_id);
+            match page.inner().get_map_value(&cells_target, row_id)? {
+                Some(SessionReadValue::Map(row_map_id)) => {
+                    let row_target = TypeTarget::Identity(row_map_id);
+                    match page.inner().get_map_value(&row_target, column_id)? {
+                        Some(SessionReadValue::Map(cell_map_id)) => {
+                            let cell_target = TypeTarget::Identity(cell_map_id);
+                            match page.inner().get_map_value(&cell_target, "value")? {
+                                Some(SessionReadValue::Any(any)) => Ok(extract_any_list(&any)),
+                                _ => Ok(Vec::new()),
+                            }
+                        }
+                        Some(SessionReadValue::Any(any)) => Ok(extract_any_list(&any)),
+                        _ => Ok(Vec::new()),
+                    }
+                }
+                Some(SessionReadValue::Any(Any::Object(row_obj))) => Ok(row_obj
+                    .get(column_id)
+                    .map(extract_any_list)
+                    .unwrap_or_default()),
+                _ => Ok(Vec::new()),
+            }
+        }
+        Some(SessionReadValue::Any(Any::Object(cells_obj))) => Ok(cells_obj
+            .get(row_id)
+            .and_then(|r| match r {
+                Any::Object(ro) => ro.get(column_id).map(extract_any_list),
+                _ => None,
+            })
+            .unwrap_or_default()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn apply_multi_select_op_to_vec(mut items: Vec<String>, op: MultiSelectOp<'_>) -> Vec<String> {
+    match op {
+        MultiSelectOp::Toggle(id) => {
+            if items.iter().any(|s| s == id) {
+                items.retain(|s| s != id);
+            } else {
+                items.push(id.to_string());
+            }
+        }
+        MultiSelectOp::AddIfAbsent(id) => {
+            if !items.iter().any(|s| s == id) {
+                items.push(id.to_string());
+            }
+        }
+        MultiSelectOp::RemoveIfPresent(id) => {
+            items.retain(|s| s != id);
+        }
+    }
+    items
+}
+
+fn mutate_multi_select_array_in_place(
+    page: &mut PageDocSession,
+    arr_target: &TypeTarget,
+    op: MultiSelectOp<'_>,
+) -> DocResult<()> {
+    let items = page.inner().read_array(arr_target)?;
+    let matches_idx: Vec<u64> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, v)| match (v, &op) {
+            (
+                SessionReadValue::Any(Any::String(s)),
+                MultiSelectOp::Toggle(id)
+                | MultiSelectOp::AddIfAbsent(id)
+                | MultiSelectOp::RemoveIfPresent(id),
+            ) if s == id => Some(idx as u64),
+            _ => None,
+        })
+        .collect();
+    match op {
+        MultiSelectOp::Toggle(id) => {
+            if matches_idx.is_empty() {
+                page.inner_mut().array_push(
+                    arr_target,
+                    vec![SessionValue::Any(Any::String(id.to_string()))],
+                )?;
+            } else {
+                for &idx in matches_idx.iter().rev() {
+                    page.inner_mut().array_remove(arr_target, idx, 1)?;
+                }
+            }
+        }
+        MultiSelectOp::AddIfAbsent(id) => {
+            if matches_idx.is_empty() {
+                page.inner_mut().array_push(
+                    arr_target,
+                    vec![SessionValue::Any(Any::String(id.to_string()))],
+                )?;
+            }
+        }
+        MultiSelectOp::RemoveIfPresent(_) => {
+            for &idx in matches_idx.iter().rev() {
+                page.inner_mut().array_remove(arr_target, idx, 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn mutate_multi_select_cell_in_tx(
     page: &mut PageDocSession,
     block_id: &str,
@@ -34,66 +204,19 @@ fn mutate_multi_select_cell_in_tx(
     column_id: &str,
     op: MultiSelectOp<'_>,
 ) -> DocResult<()> {
-    let cell_target = ensure_cell_map_target_in_tx(page, block_id, row_id, column_id)?;
-    if let Some(SessionReadValue::Array(arr_id)) =
-        page.inner().get_map_value(&cell_target, "value")?
+    if let Some(arr_target) = find_live_multi_select_array_in_tx(page, block_id, row_id, column_id)?
     {
-        let arr_target = TypeTarget::Identity(arr_id);
-        let items = page.inner().read_array(&arr_target)?;
-        let matches_idx: Vec<u64> = items
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, v)| match (v, &op) {
-                (
-                    SessionReadValue::Any(Any::String(s)),
-                    MultiSelectOp::Toggle(id)
-                    | MultiSelectOp::AddIfAbsent(id)
-                    | MultiSelectOp::RemoveIfPresent(id),
-                ) if s == id => Some(idx as u64),
-                _ => None,
-            })
-            .collect();
-        match op {
-            MultiSelectOp::Toggle(id) => {
-                if matches_idx.is_empty() {
-                    page.inner_mut().array_push(
-                        &arr_target,
-                        vec![SessionValue::Any(Any::String(id.to_string()))],
-                    )?;
-                } else {
-                    for &idx in matches_idx.iter().rev() {
-                        page.inner_mut().array_remove(&arr_target, idx, 1)?;
-                    }
-                }
-            }
-            MultiSelectOp::AddIfAbsent(id) => {
-                if matches_idx.is_empty() {
-                    page.inner_mut().array_push(
-                        &arr_target,
-                        vec![SessionValue::Any(Any::String(id.to_string()))],
-                    )?;
-                }
-            }
-            MultiSelectOp::RemoveIfPresent(_) => {
-                for &idx in matches_idx.iter().rev() {
-                    page.inner_mut().array_remove(&arr_target, idx, 1)?;
-                }
-            }
-        }
-        return Ok(());
+        return mutate_multi_select_array_in_place(page, &arr_target, op);
     }
-
-    match op {
-        MultiSelectOp::Toggle(id) | MultiSelectOp::AddIfAbsent(id) => {
-            page.inner_mut().map_set(
-                &cell_target,
-                "value".to_string(),
-                SessionValue::Array(vec![SessionValue::Any(Any::String(id.to_string()))]),
-            )?;
-        }
-        MultiSelectOp::RemoveIfPresent(_) => {}
-    }
-    Ok(())
+    let existing = read_existing_multi_select_strings(page, block_id, row_id, column_id)?;
+    let next = apply_multi_select_op_to_vec(existing, op);
+    write_cell_in_tx(
+        page,
+        block_id,
+        row_id,
+        column_id,
+        DatabaseCellSpec::MultiSelect(next).into_session_value(),
+    )
 }
 
 impl PageDocSession {
@@ -238,14 +361,14 @@ impl PageDocSession {
         let block_id = block_id.to_string();
         let column_id = column_id.to_string();
         self.structural_edit(now_ms, move |page| {
-            let Some(target) = ensure_column_map_target_in_tx(page, &block_id, &column_id)? else {
+            if !update_column_fields_in_tx(
+                page,
+                &block_id,
+                &column_id,
+                vec![("data", json_to_session_value(&next_data))],
+            )? {
                 return Ok(());
-            };
-            page.inner_mut().map_set(
-                &target,
-                "data".to_string(),
-                json_to_session_value(&next_data),
-            )?;
+            }
             match cell_update {
                 Some(SelectOptionCellUpdate::Set(row_id, spec)) => {
                     write_cell_in_tx(
@@ -323,33 +446,50 @@ impl PageDocSession {
         let column_id = column_id.to_string();
         let option_id = option_id.to_string();
         self.structural_edit(now_ms, move |page| {
-            let Some(target) = ensure_column_map_target_in_tx(page, &block_id, &column_id)? else {
+            if !update_column_fields_in_tx(
+                page,
+                &block_id,
+                &column_id,
+                vec![("data", json_to_session_value(&next_data))],
+            )? {
                 return Ok(());
-            };
-            page.inner_mut().map_set(
-                &target,
-                "data".to_string(),
-                json_to_session_value(&next_data),
-            )?;
+            }
+            let mut batch_updates: Vec<(String, Vec<(String, SessionValue)>)> = Vec::new();
             for row_id in clear_single_rows {
-                write_cell_in_tx(
-                    page,
-                    &block_id,
-                    &row_id,
-                    &column_id,
-                    DatabaseCellSpec::Null.into_session_value(),
-                )?;
+                batch_updates.push((
+                    row_id,
+                    vec![(
+                        column_id.clone(),
+                        DatabaseCellSpec::Null.into_session_value(),
+                    )],
+                ));
             }
             for row_id in strip_multi_rows {
-                mutate_multi_select_cell_in_tx(
-                    page,
-                    &block_id,
-                    &row_id,
-                    &column_id,
-                    MultiSelectOp::RemoveIfPresent(&option_id),
-                )?;
+                if let Some(arr_target) =
+                    find_live_multi_select_array_in_tx(page, &block_id, &row_id, &column_id)?
+                {
+                    mutate_multi_select_array_in_place(
+                        page,
+                        &arr_target,
+                        MultiSelectOp::RemoveIfPresent(&option_id),
+                    )?;
+                } else {
+                    let existing =
+                        read_existing_multi_select_strings(page, &block_id, &row_id, &column_id)?;
+                    let next = apply_multi_select_op_to_vec(
+                        existing,
+                        MultiSelectOp::RemoveIfPresent(&option_id),
+                    );
+                    batch_updates.push((
+                        row_id,
+                        vec![(
+                            column_id.clone(),
+                            DatabaseCellSpec::MultiSelect(next).into_session_value(),
+                        )],
+                    ));
+                }
             }
-            Ok(())
+            write_multi_row_cells_in_tx(page, &block_id, batch_updates)
         })
     }
 }

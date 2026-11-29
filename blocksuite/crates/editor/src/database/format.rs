@@ -225,11 +225,12 @@ pub fn resolve_rich_text_plain(
                         _ => None,
                     });
             if let Some(pid) = ref_page_id {
-                let title = page_titles
-                    .get(pid)
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Untitled");
+                let title = match page_titles.get(pid) {
+                    Some(s) if !s.is_empty() => s.as_str(),
+                    Some(_) => "Untitled",
+                    None if !page_titles.is_empty() => "Deleted page",
+                    None => "Untitled",
+                };
                 out.push('@');
                 out.push_str(title);
             } else if let y_octo::TextInsert::Text(s) = insert {

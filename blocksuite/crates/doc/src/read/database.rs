@@ -452,7 +452,7 @@ impl SnapshotReader<'_> {
                     }
                 }
                 if all_strings {
-                    Ok(DatabaseCellValue::MultiSelect(strings))
+                    Ok(DatabaseCellValue::MultiSelect(dedup_strings(strings)))
                 } else {
                     Ok(DatabaseCellValue::Json(self.page.export_y_value(value)?))
                 }
@@ -463,6 +463,16 @@ impl SnapshotReader<'_> {
             }
         }
     }
+}
+
+fn dedup_strings(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in items {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 fn decode_any_cell_value(any: &Any) -> DatabaseCellValue {
@@ -477,18 +487,19 @@ fn decode_any_cell_value(any: &Any) -> DatabaseCellValue {
         Any::String(s) => DatabaseCellValue::Text(s.clone()),
         Any::Array(items) => {
             if items.iter().all(|v| matches!(v, Any::String(_))) {
-                DatabaseCellValue::MultiSelect(
-                    items
-                        .iter()
-                        .filter_map(|v| match v {
-                            Any::String(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                )
+                DatabaseCellValue::MultiSelect(dedup_strings(items.iter().filter_map(
+                    |v| match v {
+                        Any::String(s) => Some(s.clone()),
+                        _ => None,
+                    },
+                )))
             } else {
                 DatabaseCellValue::Json(serde_json::to_value(any).unwrap_or(JsonValue::Null))
             }
+        }
+        Any::Object(obj) if matches!(obj.get("delta"), Some(Any::Array(_))) => {
+            let ops = crate::session::parse_legacy_delta_any(any).unwrap_or_default();
+            DatabaseCellValue::RichText(super::coalesce_delta(ops))
         }
         other => DatabaseCellValue::Json(serde_json::to_value(other).unwrap_or(JsonValue::Null)),
     }
@@ -508,12 +519,18 @@ fn decode_json_cell_value(value: &JsonValue) -> DatabaseCellValue {
         JsonValue::String(s) => DatabaseCellValue::Text(s.clone()),
         JsonValue::Array(items) => {
             if items.iter().all(JsonValue::is_string) {
-                DatabaseCellValue::MultiSelect(
-                    items
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect(),
-                )
+                DatabaseCellValue::MultiSelect(dedup_strings(
+                    items.iter().filter_map(|v| v.as_str().map(str::to_string)),
+                ))
+            } else {
+                DatabaseCellValue::Json(value.clone())
+            }
+        }
+        JsonValue::Object(obj) if obj.get("delta").is_some_and(JsonValue::is_array) => {
+            if let Ok(any) = serde_json::from_value::<Any>(value.clone())
+                && let Some(ops) = crate::session::parse_legacy_delta_any(&any)
+            {
+                DatabaseCellValue::RichText(super::coalesce_delta(ops))
             } else {
                 DatabaseCellValue::Json(value.clone())
             }

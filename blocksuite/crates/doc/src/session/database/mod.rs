@@ -7,10 +7,13 @@ mod columns;
 mod select_options;
 mod views;
 
+pub(crate) use cell_text::parse_legacy_delta_any;
+
 use y_octo::{AHashMap, Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
 
 use crate::{
     DocError, DocResult,
+    read::BlockContent,
     schema::{BlockSpec, DatabaseCellSpec, ParagraphType},
 };
 
@@ -30,10 +33,22 @@ pub(super) fn any_to_session_value(any: Any) -> SessionValue {
     }
 }
 
-fn upgrade_existing_cell_object_to_map(
-    cell_obj: AHashMap<String, Any>,
+fn new_cell_map(column_id: &str, value: SessionValue) -> SessionValue {
+    SessionValue::Map(vec![
+        (
+            "columnId".to_string(),
+            SessionValue::Any(Any::String(column_id.to_string())),
+        ),
+        ("value".to_string(), value),
+    ])
+}
+
+fn upgrade_cell_object_to_map(
+    mut cell_obj: AHashMap<String, Any>,
     column_id: &str,
+    value: SessionValue,
 ) -> SessionValue {
+    cell_obj.remove("value");
     let has_col_id = cell_obj.contains_key("columnId");
     let mut entries: Vec<(String, SessionValue)> = cell_obj
         .into_iter()
@@ -45,30 +60,151 @@ fn upgrade_existing_cell_object_to_map(
             SessionValue::Any(Any::String(column_id.to_string())),
         ));
     }
+    entries.push(("value".to_string(), value));
     SessionValue::Map(entries)
 }
 
-/// Ensure `prop:cells`, `prop:cells[row_id]`, and `prop:cells[row_id][column_id]` exist as live
-/// shared `Y.Map`s inside an active transaction, upgrading any legacy `Any::Object` wrappers in
-/// place while preserving all existing sibling rows, sibling cells, and cell `"value"` payloads.
-pub(super) fn ensure_cell_map_target_in_tx(
+fn fold_updates_into_row_object(
+    mut row_obj: AHashMap<String, Any>,
+    cell_updates: Vec<(String, SessionValue)>,
+) -> SessionValue {
+    let mut updated_entries: Vec<(String, SessionValue)> = Vec::with_capacity(cell_updates.len());
+    for (col_id, val) in cell_updates {
+        let removed = row_obj.remove(&col_id).or_else(|| {
+            let alt_key = row_obj.iter().find_map(|(k, v)| match v {
+                Any::Object(o) if o.get("columnId") == Some(&Any::String(col_id.clone())) => {
+                    Some(k.clone())
+                }
+                _ => None,
+            })?;
+            row_obj.remove(&alt_key)
+        });
+        let cell_map = match removed {
+            Some(Any::Object(cell_obj)) => upgrade_cell_object_to_map(*cell_obj, &col_id, val),
+            _ => new_cell_map(&col_id, val),
+        };
+        updated_entries.push((col_id, cell_map));
+    }
+    let mut entries: Vec<(String, SessionValue)> = row_obj
+        .into_iter()
+        .map(|(k, v)| (k, any_to_session_value(v)))
+        .collect();
+    entries.extend(updated_entries);
+    SessionValue::Map(entries)
+}
+
+/// Write cell values across one or more rows inside an active transaction, folding any legacy
+/// `Any::Object` upgrades at `prop:cells`, `row_id`, or `column_id` into a single `map_set` so
+/// `y-octo`'s `UndoManager` never mutates a newly inserted nested `Y.Map` twice in one tx.
+pub(super) fn write_multi_row_cells_in_tx(
     page: &mut PageDocSession,
     block_id: &str,
-    row_id: &str,
-    column_id: &str,
-) -> DocResult<TypeTarget> {
+    row_updates: Vec<(String, Vec<(String, SessionValue)>)>,
+) -> DocResult<()> {
+    if row_updates.is_empty() {
+        return Ok(());
+    }
     let db_path = TypePath::root("blocks").key(block_id);
     let db_target = TypeTarget::Path(db_path.clone());
     let cells_path = db_path.key("prop:cells");
     let cells_target = TypeTarget::Path(cells_path.clone());
 
     match page.inner().get_map_value(&db_target, "prop:cells")? {
-        Some(SessionReadValue::Map(_)) => {}
-        Some(SessionReadValue::Any(Any::Object(cells_obj))) => {
-            let upgraded: Vec<(String, SessionValue)> = cells_obj
+        Some(SessionReadValue::Map(_)) => {
+            for (row_id, cell_updates) in row_updates {
+                if cell_updates.is_empty() {
+                    continue;
+                }
+                let existing_row = page.inner().get_map_value(&cells_target, &row_id)?;
+                match existing_row {
+                    Some(SessionReadValue::Map(_)) => {
+                        let row_path = cells_path.clone().key(&row_id);
+                        let row_target = TypeTarget::Path(row_path.clone());
+                        for (col_id, val) in cell_updates {
+                            let existing_cell = page.inner().get_map_value(&row_target, &col_id)?;
+                            match existing_cell {
+                                Some(SessionReadValue::Map(_)) => {
+                                    let cell_target =
+                                        TypeTarget::Path(row_path.clone().key(&col_id));
+                                    if page
+                                        .inner()
+                                        .get_map_value(&cell_target, "columnId")?
+                                        .is_none()
+                                    {
+                                        page.inner_mut().map_set(
+                                            &cell_target,
+                                            "columnId".to_string(),
+                                            SessionValue::Any(Any::String(col_id)),
+                                        )?;
+                                    }
+                                    page.inner_mut().map_set(
+                                        &cell_target,
+                                        "value".to_string(),
+                                        val,
+                                    )?;
+                                }
+                                Some(SessionReadValue::Any(Any::Object(cell_obj))) => {
+                                    let upgraded =
+                                        upgrade_cell_object_to_map(*cell_obj, &col_id, val);
+                                    page.inner_mut().map_set(&row_target, col_id, upgraded)?;
+                                }
+                                _ => {
+                                    let cell_val = new_cell_map(&col_id, val);
+                                    page.inner_mut().map_set(&row_target, col_id, cell_val)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(SessionReadValue::Any(Any::Object(row_obj))) => {
+                        let upgraded_row = fold_updates_into_row_object(*row_obj, cell_updates);
+                        page.inner_mut()
+                            .map_set(&cells_target, row_id, upgraded_row)?;
+                    }
+                    _ => {
+                        let entries: Vec<(String, SessionValue)> = cell_updates
+                            .into_iter()
+                            .map(|(col_id, val)| {
+                                let cell_val = new_cell_map(&col_id, val);
+                                (col_id, cell_val)
+                            })
+                            .collect();
+                        page.inner_mut().map_set(
+                            &cells_target,
+                            row_id,
+                            SessionValue::Map(entries),
+                        )?;
+                    }
+                }
+            }
+        }
+        Some(SessionReadValue::Any(Any::Object(mut cells_obj))) => {
+            let mut updated_rows: Vec<(String, SessionValue)> =
+                Vec::with_capacity(row_updates.len());
+            for (row_id, cell_updates) in row_updates {
+                if cell_updates.is_empty() {
+                    continue;
+                }
+                let row_map = match cells_obj.remove(&row_id) {
+                    Some(Any::Object(row_obj)) => {
+                        fold_updates_into_row_object(*row_obj, cell_updates)
+                    }
+                    _ => SessionValue::Map(
+                        cell_updates
+                            .into_iter()
+                            .map(|(col_id, val)| {
+                                let cell_val = new_cell_map(&col_id, val);
+                                (col_id, cell_val)
+                            })
+                            .collect(),
+                    ),
+                };
+                updated_rows.push((row_id, row_map));
+            }
+            let mut upgraded: Vec<(String, SessionValue)> = cells_obj
                 .into_iter()
                 .map(|(k, v)| (k, any_to_session_value(v)))
                 .collect();
+            upgraded.extend(updated_rows);
             page.inner_mut().map_set(
                 &db_target,
                 "prop:cells".to_string(),
@@ -76,10 +212,24 @@ pub(super) fn ensure_cell_map_target_in_tx(
             )?;
         }
         None => {
+            let mut rows_vec: Vec<(String, SessionValue)> = Vec::with_capacity(row_updates.len());
+            for (row_id, cell_updates) in row_updates {
+                if cell_updates.is_empty() {
+                    continue;
+                }
+                let entries: Vec<(String, SessionValue)> = cell_updates
+                    .into_iter()
+                    .map(|(col_id, val)| {
+                        let cell_val = new_cell_map(&col_id, val);
+                        (col_id, cell_val)
+                    })
+                    .collect();
+                rows_vec.push((row_id, SessionValue::Map(entries)));
+            }
             page.inner_mut().map_set(
                 &db_target,
                 "prop:cells".to_string(),
-                SessionValue::Map(Vec::new()),
+                SessionValue::Map(rows_vec),
             )?;
         }
         Some(_) => {
@@ -88,74 +238,16 @@ pub(super) fn ensure_cell_map_target_in_tx(
             ));
         }
     }
+    Ok(())
+}
 
-    let row_path = cells_path.key(row_id);
-    let row_target = TypeTarget::Path(row_path.clone());
-    match page.inner().get_map_value(&cells_target, row_id)? {
-        Some(SessionReadValue::Map(_)) => {}
-        Some(SessionReadValue::Any(Any::Object(row_obj))) => {
-            let upgraded_row: Vec<(String, SessionValue)> = row_obj
-                .into_iter()
-                .map(|(k, v)| match v {
-                    Any::Object(cell_obj) => {
-                        let cid = cell_obj
-                            .get("columnId")
-                            .and_then(|c| match c {
-                                Any::String(s) if !s.is_empty() => Some(s.clone()),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| k.clone());
-                        (k, upgrade_existing_cell_object_to_map(*cell_obj, &cid))
-                    }
-                    other => (k, any_to_session_value(other)),
-                })
-                .collect();
-            page.inner_mut().map_set(
-                &cells_target,
-                row_id.to_string(),
-                SessionValue::Map(upgraded_row),
-            )?;
-        }
-        _ => {
-            page.inner_mut().map_set(
-                &cells_target,
-                row_id.to_string(),
-                SessionValue::Map(Vec::new()),
-            )?;
-        }
-    }
-
-    let cell_target = TypeTarget::Path(row_path.key(column_id));
-    match page.inner().get_map_value(&row_target, column_id)? {
-        Some(SessionReadValue::Map(_)) => {
-            if page
-                .inner()
-                .get_map_value(&cell_target, "columnId")?
-                .is_none()
-            {
-                page.inner_mut().map_set(
-                    &cell_target,
-                    "columnId".to_string(),
-                    SessionValue::Any(Any::String(column_id.to_string())),
-                )?;
-            }
-        }
-        Some(SessionReadValue::Any(Any::Object(cell_obj))) => {
-            let upgraded = upgrade_existing_cell_object_to_map(*cell_obj, column_id);
-            page.inner_mut()
-                .map_set(&row_target, column_id.to_string(), upgraded)?;
-        }
-        _ => {
-            let cell_val = SessionValue::Map(vec![(
-                "columnId".to_string(),
-                SessionValue::Any(Any::String(column_id.to_string())),
-            )]);
-            page.inner_mut()
-                .map_set(&row_target, column_id.to_string(), cell_val)?;
-        }
-    }
-
-    Ok(cell_target)
+pub(super) fn write_row_cells_in_tx(
+    page: &mut PageDocSession,
+    block_id: &str,
+    row_id: &str,
+    cell_updates: Vec<(String, SessionValue)>,
+) -> DocResult<()> {
+    write_multi_row_cells_in_tx(page, block_id, vec![(row_id.to_string(), cell_updates)])
 }
 
 pub(super) fn write_cell_in_tx(
@@ -165,10 +257,7 @@ pub(super) fn write_cell_in_tx(
     column_id: &str,
     value: SessionValue,
 ) -> DocResult<()> {
-    let cell_target = ensure_cell_map_target_in_tx(page, block_id, row_id, column_id)?;
-    page.inner_mut()
-        .map_set(&cell_target, "value".to_string(), value)?;
-    Ok(())
+    write_row_cells_in_tx(page, block_id, row_id, vec![(column_id.to_string(), value)])
 }
 
 pub(super) fn database_row_exists(page: &PageDocSession, block_id: &str, row_id: &str) -> bool {
@@ -290,15 +379,26 @@ impl PageDocSession {
     }
 
     /// Append a new empty `affine:paragraph` row block under an `affine:database` block AND
-    /// pre-initialize its empty shared `Y.Map` entry in `prop:cells[row_id]` within the same
-    /// tracked commit.
+    /// pre-initialize its shared `Y.Map` entry in `prop:cells[row_id]` (including empty shared
+    /// `Y.Array` cells for `multi-select` columns) within the same tracked commit.
     pub fn add_database_row(
         &mut self,
         block_id: &str,
         row_id: &str,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        self.add_database_row_with_cells(block_id, row_id, "", Vec::new(), now_ms)
+        self.add_database_row_with_cells_inner(block_id, row_id, "", Vec::new(), now_ms, true)
+    }
+
+    /// Like [`Self::add_database_row`], but leaves the 500 ms undo capture window open after
+    /// committing so immediate typing into the auto-focused cell merges into one Undo step.
+    pub fn add_database_row_capturing(
+        &mut self,
+        block_id: &str,
+        row_id: &str,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        self.add_database_row_with_cells_inner(block_id, row_id, "", Vec::new(), now_ms, false)
     }
 
     /// Append a new `affine:paragraph` row block with initial title and cell values under an
@@ -312,6 +412,38 @@ impl PageDocSession {
         initial_cells: Vec<(String, DatabaseCellSpec)>,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
+        self.add_database_row_with_cells_inner(block_id, row_id, title, initial_cells, now_ms, true)
+    }
+
+    /// Like [`Self::add_database_row_with_cells`], leaving the 500 ms undo capture window open so
+    /// immediate typing into the newly focused card title merges into a single Undo step.
+    pub fn add_database_row_capturing_with_cells(
+        &mut self,
+        block_id: &str,
+        row_id: &str,
+        title: &str,
+        initial_cells: Vec<(String, DatabaseCellSpec)>,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        self.add_database_row_with_cells_inner(
+            block_id,
+            row_id,
+            title,
+            initial_cells,
+            now_ms,
+            false,
+        )
+    }
+
+    fn add_database_row_with_cells_inner(
+        &mut self,
+        block_id: &str,
+        row_id: &str,
+        title: &str,
+        mut initial_cells: Vec<(String, DatabaseCellSpec)>,
+        now_ms: u64,
+        close_capture_after: bool,
+    ) -> DocResult<PageCommit> {
         ensure_database_block_exists(self, block_id)?;
         let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
         let existing_cells = self.inner().get_map_value(&db_target, "prop:cells")?;
@@ -323,23 +455,28 @@ impl PageDocSession {
                 "database prop:cells has unsupported scalar representation".into(),
             ));
         }
+        if let Ok(snap) = self.read_page_snapshot()
+            && let Some(BlockContent::Database(db)) = snap.block(block_id).map(|b| &b.content)
+        {
+            for col in &db.columns {
+                if col.column_type == "multi-select"
+                    && !initial_cells.iter().any(|(cid, _)| cid == &col.id)
+                {
+                    initial_cells.push((col.id.clone(), DatabaseCellSpec::MultiSelect(Vec::new())));
+                }
+            }
+        }
         let block_id = block_id.to_string();
         let row_id = row_id.to_string();
         let title = title.to_string();
-        self.structural_edit(now_ms, move |page| {
+        let apply = move |page: &mut Self| -> DocResult<()> {
             let db_path = TypePath::root("blocks").key(&block_id);
             let db_map_target = TypeTarget::Path(db_path.clone());
             let cells_target = TypeTarget::Path(db_path.clone().key("prop:cells"));
             let row_entries: Vec<(String, SessionValue)> = initial_cells
                 .into_iter()
                 .map(|(col_id, spec)| {
-                    let cell_val = SessionValue::Map(vec![
-                        (
-                            "columnId".to_string(),
-                            SessionValue::Any(Any::String(col_id.clone())),
-                        ),
-                        ("value".to_string(), spec.into_session_value()),
-                    ]);
+                    let cell_val = new_cell_map(&col_id, spec.into_session_value());
                     (col_id, cell_val)
                 })
                 .collect();
@@ -392,7 +529,18 @@ impl PageDocSession {
                 vec![SessionValue::Any(Any::String(row_id.clone()))],
             )?;
             Ok(())
-        })
+        };
+        if close_capture_after {
+            self.structural_edit(now_ms, apply)
+        } else {
+            self.stop_capturing()?;
+            self.advance_time(now_ms);
+            self.session.begin_tx(y_octo::SessionTxOrigin::Tracked)?;
+            let res = apply(self);
+            let commit = self.session.commit_tx();
+            res?;
+            Ok(self.record_commit(commit?))
+        }
     }
 
     /// Reschedule a Calendar row by shifting its `start_column_id` (and preserving duration by
@@ -416,23 +564,17 @@ impl PageDocSession {
         let start_col_id = start_col_id.to_string();
         let end_col_id = end_col_id.map(str::to_string);
         self.structural_edit(now_ms, move |page| {
-            write_cell_in_tx(
-                page,
-                &block_id,
-                &row_id,
-                &start_col_id,
+            let mut updates = vec![(
+                start_col_id,
                 DatabaseCellSpec::Integer(new_start_ms).into_session_value(),
-            )?;
-            if let (Some(end_col), Some(end_ms)) = (end_col_id.as_deref(), new_end_ms) {
-                write_cell_in_tx(
-                    page,
-                    &block_id,
-                    &row_id,
+            )];
+            if let (Some(end_col), Some(end_ms)) = (end_col_id, new_end_ms) {
+                updates.push((
                     end_col,
                     DatabaseCellSpec::Integer(end_ms).into_session_value(),
-                )?;
+                ));
             }
-            Ok(())
+            write_row_cells_in_tx(page, &block_id, &row_id, updates)
         })
     }
 }
