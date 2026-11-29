@@ -416,6 +416,239 @@ fn database_three_view_visual_layout_toolbar_kanban_hover_pills_and_table_header
                 hovered_out.prims.len() > idle_out.prims.len(),
                 "hovering a Kanban lane must paint the lane header ops and footer Add button"
             );
+
+            // 3. Narrow 390px Desktop container (`342px` block width): keeps active `v-kanban`
+            //    visible in natural order, wraps Filter/Sort/Group onto the second row without
+            //    colliding with `More`, and keeps block height invariant when `more_views_open`.
+            let mut narrow_kanban = DatabaseUiState {
+                active_view_id: Some("v-kanban".into()),
+                ..Default::default()
+            };
+            let narrow_closed = layout_database_block(
+                &db_data,
+                &narrow_kanban,
+                342.0,
+                PlaygroundTheme::Dark,
+                ui::Direction::Ltr,
+                crate::FormFactor::Desktop,
+                false,
+                1_773_014_400_000,
+                &zero_offset,
+                &titles,
+                window,
+            );
+            assert!(
+                narrow_closed.hits.iter().any(|h| matches!(
+                    &h.kind,
+                    DatabaseHitKind::SwitchView { view_id } if view_id == "v-kanban"
+                )),
+                "active Kanban tab must remain visible on 390px narrow desktop viewport"
+            );
+            let narrow_tab_y = narrow_closed
+                .hits
+                .iter()
+                .find_map(|h| {
+                    matches!(h.kind, DatabaseHitKind::SwitchView { .. }).then_some(h.rect.y)
+                })
+                .expect("narrow view tab");
+            let narrow_filter_y = narrow_closed
+                .authoring_hits
+                .iter()
+                .find_map(|h| {
+                    matches!(h.kind, DatabaseAuthoringHitKind::ToolbarToggleFilter)
+                        .then_some(h.rect.y)
+                })
+                .expect("narrow Filter trigger");
+            assert!(
+                narrow_filter_y > narrow_tab_y + 20.0,
+                "narrow 342px desktop block must wrap Filter/Sort/Group onto the second row"
+            );
+            narrow_kanban.more_views_open = true;
+            let narrow_open = layout_database_block(
+                &db_data,
+                &narrow_kanban,
+                342.0,
+                PlaygroundTheme::Dark,
+                ui::Direction::Ltr,
+                crate::FormFactor::Desktop,
+                false,
+                1_773_014_400_000,
+                &zero_offset,
+                &titles,
+                window,
+            );
+            assert_eq!(
+                narrow_closed.height, narrow_open.height,
+                "opening More views menu must render in screen-space Overlays without shifting block height"
+            );
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn calendar_add_event_hides_underlying_chip_text_clips_drop_line_and_places_first_click_caret() {
+    let (state, db_id) = seed_authoring_doc(false);
+    let (platform, app, win, headless) = open_authoring_window(
+        1024,
+        760,
+        PlaygroundOptions {
+            theme: PlaygroundTheme::Light,
+            ..Default::default()
+        },
+        state,
+    );
+    let tick = || {
+        platform.run_until_parked();
+        headless.request_frame();
+        platform.run_until_parked();
+    };
+    tick();
+
+    // 1. First single-click near the left/middle of an unfocused Table `Title` cell places the
+    //    caret inside the string (`< len`), not at `end..end`.
+    let title_mid_pt = app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
+            let layout = v.flow_layout().expect("layout");
+            let block = layout.block(&db_id).expect("db block");
+            let hit = v
+                .flow
+                .database_authoring_hits(&db_id)
+                .iter()
+                .find(|h| matches!(&h.kind, DatabaseAuthoringHitKind::EditCell { col_type, .. } if col_type == "title"))
+                .expect("title EditCell hit");
+            point(
+                px(geom.column_x + block.x + hit.rect.x + 24.0),
+                px(crate::TOPBAR_HEIGHT + block.y + hit.rect.y + hit.rect.h * 0.5 - v.scroll_y),
+            )
+        })
+        .unwrap()
+    });
+    headless.simulate_click(title_mid_pt);
+    tick();
+    app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let sess = v.database_input.as_ref().expect("active title session");
+            let text_len = sess.anchored.input.text.encode_utf16().count();
+            let (sel, _) = sess.anchored.input.shown_selection();
+            assert!(
+                text_len >= 6 && sel.start > 0 && sel.start < text_len,
+                "first click inside Title text must place caret mid-word (got {}..{} of len {})",
+                sel.start,
+                sel.end,
+                text_len
+            );
+            // Clipped local-to-screen rect clamps wide table row drop lines to the horizontal grid
+            // scroll area (`code_scroll.area`, `8..width-8`), never protruding 8px past the grid border.
+            let layout = v.flow_layout().expect("layout");
+            let block = layout.block(&db_id).expect("db block");
+            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
+            let grid_right = block.body.code_scroll.map_or(
+                geom.column_x + block.x + (block.body.width - 8.0).max(9.0),
+                |cs| geom.column_x + block.x + cs.area.right(),
+            );
+            let clipped = v
+                .database_clipped_local_rect_to_screen(
+                    &db_id,
+                    blocksuite_editor::block_flow::FlowRect::new(
+                        8.0,
+                        80.0,
+                        block.body.width + 240.0,
+                        2.0,
+                    ),
+                    true,
+                    w,
+                )
+                .expect("clipped rect");
+            assert!(
+                (clipped.right() - grid_right).abs() <= 0.5,
+                "table drop line right edge ({}) must clip cleanly to grid viewport right ({})",
+                clipped.right(),
+                grid_right
+            );
+        })
+        .unwrap();
+    });
+
+    // 2. Switch to Calendar view on `build_e2e_database_doc`, hover a day cell, click `+`, and
+    //    verify empty initial draft (no `"New Event"` prefix).
+    let (cal_state, cal_db_id) = build_e2e_database_doc();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.dismiss_all_database_authoring(None, cx);
+            v.set_document(cal_state, cx);
+            v.set_database_active_view(&cal_db_id, "v-cal", cx);
+        })
+        .unwrap();
+    });
+    tick();
+    headless.dispatch_input(PlatformInput::Scroll(ScrollEvent {
+        position: point(px(640.0), px(380.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    }));
+    tick();
+    let day_pt = app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let layout = v.flow_layout().unwrap();
+            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
+            let db_block = layout.block(&cal_db_id).unwrap();
+            let rect = v
+                .database_authoring_hits(&cal_db_id)
+                .iter()
+                .find_map(|h| match h.kind {
+                    DatabaseAuthoringHitKind::CalendarDayDropTarget { .. } => Some(h.rect),
+                    _ => None,
+                })
+                .expect("calendar day cell");
+            point(
+                px(geom.column_x + db_block.x + rect.x + 24.0),
+                px(crate::TOPBAR_HEIGHT + db_block.y - v.scroll_y + rect.y + 24.0),
+            )
+        })
+        .unwrap()
+    });
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            v.root_mouse_move(
+                &MouseMoveEvent {
+                    position: day_pt,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                },
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+    });
+    tick();
+    let plus_pt = app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            v.database_authoring_hit_screen_center(&cal_db_id, w, |k| {
+                matches!(k, DatabaseAuthoringHitKind::CalendarAddRowOnDay { .. })
+            })
+            .map(|(x, y)| point(px(x), px(y)))
+            .expect("Calendar day + button")
+        })
+        .unwrap()
+    });
+    headless.simulate_click(plus_pt);
+    tick();
+    app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let sess = v
+                .database_input
+                .as_ref()
+                .expect("active calendar title input");
+            assert_eq!(
+                sess.anchored.input.display_text(),
+                "",
+                "Calendar + must open with empty draft rather than prepending 'New Event'"
+            );
         })
         .unwrap();
     });

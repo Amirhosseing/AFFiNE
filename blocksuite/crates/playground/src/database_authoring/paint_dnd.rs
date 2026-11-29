@@ -489,9 +489,12 @@ impl PlaygroundView {
                     promoted,
                     ..
                 } if promoted => {
-                    if let Some(src_screen) =
-                        self.database_local_rect_to_screen(&block_id, source_row_rect, true, window)
-                    {
+                    if let Some(src_screen) = self.database_clipped_local_rect_to_screen(
+                        &block_id,
+                        source_row_rect,
+                        true,
+                        window,
+                    ) {
                         out.push(
                             div()
                                 .absolute()
@@ -504,7 +507,7 @@ impl PlaygroundView {
                         );
                     }
                     if let Some((lx, ly, lw)) = drop_line_local
-                        && let Some(line_screen) = self.database_local_rect_to_screen(
+                        && let Some(line_screen) = self.database_clipped_local_rect_to_screen(
                             &block_id,
                             FlowRect::new(lx, ly, lw, 2.0),
                             true,
@@ -557,7 +560,7 @@ impl PlaygroundView {
                     promoted,
                     ..
                 } if promoted => {
-                    if let Some(src_screen) = self.database_local_rect_to_screen(
+                    if let Some(src_screen) = self.database_clipped_local_rect_to_screen(
                         &block_id,
                         source_header_rect,
                         true,
@@ -575,7 +578,7 @@ impl PlaygroundView {
                         );
                     }
                     if let Some((lx, ly, lh)) = drop_line_local
-                        && let Some(line_screen) = self.database_local_rect_to_screen(
+                        && let Some(line_screen) = self.database_clipped_local_rect_to_screen(
                             &block_id,
                             FlowRect::new(lx, ly, 2.0, lh),
                             true,

@@ -364,6 +364,7 @@ pub(super) fn render_db_authoring_evidence(out_dir: &Path) -> Result<()> {
                             draft: String::new(),
                             error: None,
                             select_filter: "Urgent".into(),
+                            calendar_day_index: None,
                         });
                     },
                     cx,
@@ -435,6 +436,7 @@ pub(super) fn render_db_authoring_evidence(out_dir: &Path) -> Result<()> {
                             draft: String::new(),
                             error: None,
                             select_filter: String::new(),
+                            calendar_day_index: None,
                         });
                     },
                     cx,
@@ -507,6 +509,7 @@ pub(super) fn render_db_authoring_evidence(out_dir: &Path) -> Result<()> {
                         draft: "Column Schema & Type Switcher".into(),
                         error: None,
                         select_filter: String::new(),
+                        calendar_day_index: None,
                     });
                 },
                 cx,
@@ -580,6 +583,7 @@ pub(super) fn render_db_authoring_evidence(out_dir: &Path) -> Result<()> {
                         draft: "Column Schema & Type Switcher".into(),
                         error: None,
                         select_filter: String::new(),
+                        calendar_day_index: None,
                     });
                 },
                 cx,

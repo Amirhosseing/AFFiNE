@@ -69,6 +69,7 @@ pub struct DatabaseLayoutOutput {
     pub authoring_hits: Vec<DatabaseAuthoringHit>,
     pub popover_anchor: Option<DatabasePopoverAnchor>,
     pub active_cell: Option<DatabaseActiveCellLayout>,
+    pub overflow_tabs: Vec<usize>,
     pub view_tabs_scroll_px: i32,
     pub view_tabs_max_scroll_px: i32,
 }

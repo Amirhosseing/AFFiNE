@@ -152,6 +152,116 @@ impl PlaygroundView {
         )
     }
 
+    pub(crate) fn database_local_rect_to_screen(
+        &self,
+        block_id: &str,
+        local_rect: FlowRect,
+        scrolls_x: bool,
+        window: &Window,
+    ) -> Option<FlowRect> {
+        let layout = self.flow_layout()?;
+        let block = layout.block(block_id)?;
+        let scroll_x = if scrolls_x {
+            block
+                .body
+                .code_scroll
+                .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs))
+        } else {
+            0.0
+        };
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+        Some(FlowRect::new(
+            geom.column_x + block.x + local_rect.x - scroll_x,
+            TOPBAR_HEIGHT + block.y + local_rect.y - self.scroll_y,
+            local_rect.w,
+            local_rect.h,
+        ))
+    }
+
+    /// Convert a block-local database rect to screen space and clip horizontally to the visible
+    /// bounds of `block_id` (`[column_x + block.x, column_x + block.x + block.body.width]`).
+    pub(crate) fn database_clipped_local_rect_to_screen(
+        &self,
+        block_id: &str,
+        local_rect: FlowRect,
+        scrolls_x: bool,
+        window: &Window,
+    ) -> Option<FlowRect> {
+        let raw = self.database_local_rect_to_screen(block_id, local_rect, scrolls_x, window)?;
+        let layout = self.flow_layout()?;
+        let block = layout.block(block_id)?;
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+        let (vis_left, vis_right) = if let Some(cs) = block.body.code_scroll {
+            (
+                geom.column_x + block.x + cs.area.x,
+                geom.column_x + block.x + cs.area.right(),
+            )
+        } else {
+            (
+                geom.column_x + block.x + 8.0,
+                geom.column_x + block.x + (block.body.width - 8.0).max(9.0),
+            )
+        };
+        let left = raw.x.max(vis_left);
+        let right = raw.right().min(vis_right);
+        (right > left).then(|| FlowRect::new(left, raw.y, right - left, raw.h))
+    }
+
+    fn resolve_active_cell_local_rect(
+        &self,
+        session: &super::DatabaseInlineSession,
+    ) -> Option<(FlowRect, bool)> {
+        let block_id = session.target.block_id();
+        let (target_row, target_col, is_title) = match &session.target {
+            DatabaseInlineTarget::LiveRichCell {
+                row_id,
+                column_id,
+                is_title,
+                ..
+            } => (row_id.as_str(), column_id.as_str(), *is_title),
+            DatabaseInlineTarget::ScalarCell {
+                row_id, column_id, ..
+            } => (row_id.as_str(), column_id.as_str(), false),
+            _ => return None,
+        };
+        if let Some(hit) = self.flow.database_active_cell_rich(block_id)
+            && hit.row_id == target_row
+            && hit.column_id == target_col
+            && let Some(active) = self.flow.database_active_cell_rect(block_id)
+        {
+            return Some(active);
+        }
+        let active_cal_day = self
+            .flow
+            .database_state
+            .state_for(block_id)
+            .authoring
+            .active_cell
+            .as_ref()
+            .and_then(|ed| ed.calendar_day_index);
+        let auth_hits = self.flow.database_authoring_hits(block_id);
+        if is_title
+            && let Some(h) = auth_hits.iter().find(|h| match &h.kind {
+                database::DatabaseAuthoringHitKind::CalendarDragEventStart {
+                    row_id,
+                    day_index,
+                } => row_id == target_row && active_cal_day.is_none_or(|d| d == *day_index),
+                _ => false,
+            })
+        {
+            return Some((h.rect, h.scrolls_x));
+        }
+        if let Some(h) = auth_hits.iter().rev().find(|h| match &h.kind {
+            database::DatabaseAuthoringHitKind::EditCell {
+                row_id, column_id, ..
+            } => row_id == target_row && column_id == target_col,
+            _ => false,
+        }) {
+            return Some((h.rect, h.scrolls_x));
+        }
+        self.flow.database_active_cell_rect(block_id)
+    }
+
     /// Screen-space box `(rect, font_size)` of the active database inline input (cell or popover
     /// text box), accounting for horizontal table scroll and page vertical scroll.
     pub(crate) fn database_inline_screen_box(&self, w: &Window) -> Option<(FlowRect, f32)> {
@@ -163,7 +273,7 @@ impl PlaygroundView {
         }
         let block_id = session.target.block_id();
         let block = layout.block(block_id)?;
-        let (cell_rect, scrolls_x) = self.flow.database_active_cell_rect(block_id)?;
+        let (cell_rect, scrolls_x) = self.resolve_active_cell_local_rect(session)?;
         let scroll_x = if scrolls_x {
             block
                 .body
@@ -175,9 +285,14 @@ impl PlaygroundView {
         let geom = self.current_page_geometry(f32::from(w.viewport_size().width));
         let screen_x = geom.column_x + block.x + cell_rect.x - scroll_x;
         let screen_y = TOPBAR_HEIGHT + block.y + cell_rect.y - self.scroll_y;
+        let font_px = if cell_rect.h <= 26.0 {
+            TYPOGRAPHY.font_xs_px
+        } else {
+            TYPOGRAPHY.font_sm_px
+        };
         Some((
             FlowRect::new(screen_x, screen_y, cell_rect.w, cell_rect.h),
-            TYPOGRAPHY.font_sm_px,
+            font_px,
         ))
     }
 
@@ -190,10 +305,19 @@ impl PlaygroundView {
         let session = self.database_input.as_ref()?;
         if !session.target.is_popover_field() {
             let block_id = session.target.block_id();
-            if let Some(layout) = self.flow_layout()
+            let target_ids = match &session.target {
+                DatabaseInlineTarget::LiveRichCell {
+                    row_id, column_id, ..
+                } => Some((row_id.as_str(), column_id.as_str())),
+                _ => None,
+            };
+            if let Some((target_row, target_col)) = target_ids
+                && let Some(layout) = self.flow_layout()
                 && let Some(block) = layout.block(block_id)
                 && let Some((_, scrolls_x)) = self.flow.database_active_cell_rect(block_id)
                 && let Some(hit) = self.flow.database_active_cell_rich(block_id)
+                && hit.row_id == target_row
+                && hit.column_id == target_col
             {
                 let scroll_x = if scrolls_x {
                     block
@@ -337,6 +461,27 @@ impl PlaygroundView {
         Some(FlowRect::new(caret_x, caret_y, 2.0, lh).bounds(point(px(0.0), px(0.0))))
     }
 
+    /// Position the caret of a newly focused database inline cell at the exact clicked character
+    /// index rather than defaulting to `end..end`.
+    pub(crate) fn place_database_inline_caret_at_point(
+        &mut self,
+        p: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .database_input
+            .as_ref()
+            .is_some_and(|s| !s.target.is_popover_field())
+            && let Some(off) = self.database_inline_character_index_for_point(p, window)
+        {
+            let _ = self.database_authoring_input_edit(window, cx, |a| {
+                a.input.select(off..off);
+                None
+            });
+        }
+    }
+
     /// Focus the first visible editable non-checkbox column of `row_id` into the database inline
     /// editor (used after `+ New record` on both title and title-less tables).
     pub(crate) fn focus_database_first_editable_cell(
@@ -442,6 +587,7 @@ impl PlaygroundView {
             draft,
             error: None,
             select_filter: String::new(),
+            calendar_day_index: None,
         });
         self.env_rev += 1;
         let mut window = window;

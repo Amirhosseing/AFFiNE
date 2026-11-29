@@ -49,7 +49,7 @@ pub struct ProgressScrubPreview {
     pub value: i64,
 }
 
-/// Active in-place cell editor (Table or Kanban).
+/// Active in-place cell editor (Table, Kanban, or Calendar).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActiveCellEditor {
     pub row_id: String,
@@ -58,6 +58,7 @@ pub struct ActiveCellEditor {
     pub draft: String,
     pub error: Option<String>,
     pub select_filter: String,
+    pub calendar_day_index: Option<i64>,
 }
 
 /// Currently open top toolbar dropdown panel.
@@ -229,6 +230,9 @@ pub enum DatabaseAuthoringHitKind {
     },
     CalendarDayDropTarget {
         day_index: i64,
+    },
+    SwitchView {
+        view_id: String,
     },
 }
 
@@ -553,6 +557,7 @@ pub fn handle_authoring_key(
                             draft: next_draft,
                             error: None,
                             select_filter: String::new(),
+                            calendar_day_index: None,
                         });
                         return Ok(AuthoringActionResult {
                             handled: true,
@@ -621,6 +626,13 @@ pub fn handle_authoring_key(
                 });
             }
         }
+    }
+
+    if key == DatabaseAuthoringKey::Escape && flow_state.close_more_views(block_id) {
+        return Ok(AuthoringActionResult {
+            handled: true,
+            doc_mutated: false,
+        });
     }
 
     Ok(AuthoringActionResult {

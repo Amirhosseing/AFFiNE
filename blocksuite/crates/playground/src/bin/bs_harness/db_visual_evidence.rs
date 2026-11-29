@@ -16,6 +16,10 @@ use super::{
 };
 
 fn build_db_visual_doc() -> Result<(DocState, String)> {
+    build_db_visual_doc_ext(false)
+}
+
+fn build_db_visual_doc_ext(extra_overflow_views: bool) -> Result<(DocState, String)> {
     let mut state = new_doc_state("Database Visual Parity")?;
     let db_id = "db-visual".to_string();
     {
@@ -201,7 +205,28 @@ fn build_db_visual_doc() -> Result<(DocState, String)> {
                             }
                         }),
                     },
-                ],
+                ]
+                .into_iter()
+                .chain(
+                    extra_overflow_views
+                        .then_some([
+                            DatabaseViewSpec {
+                                id: "v-roadmap".into(),
+                                name: "Release Roadmap".into(),
+                                mode: "table".into(),
+                                raw: json!({}),
+                            },
+                            DatabaseViewSpec {
+                                id: "v-backlog".into(),
+                                name: "Sprint Backlog".into(),
+                                mode: "table".into(),
+                                raw: json!({}),
+                            },
+                        ])
+                        .into_iter()
+                        .flatten(),
+                )
+                .collect(),
                 cells,
             }),
             Some("p-note"),
@@ -290,6 +315,188 @@ pub(super) fn render_db_visual_evidence(
             let stem = format!("{prefix}-db-phone-{view_name}-light");
             save_session_png(&session, &out_dir.join(format!("{stem}.png")), &stem)?;
         }
+    }
+
+    Ok(())
+}
+
+pub(super) fn render_r19_visual_evidence(out_dir: &Path, prefix: &str) -> Result<()> {
+    use anyhow::Context as _;
+    use playground::database::DatabaseAuthoringHitKind;
+
+    use super::dnd_motion_evidence::db_hit_screen_center;
+
+    std::fs::create_dir_all(out_dir)?;
+    let save_r19_png = |session: &super::HeadlessSession, stem: &str| -> Result<()> {
+        let path = out_dir.join(format!("{stem}.png"));
+        save_session_png(session, &path, stem)
+    };
+
+    // 1. R19-P1-1: Calendar in-place title edit (`v-cal`, clicking `row-2` chip).
+    {
+        let (state, db_id) = build_db_visual_doc()?;
+        let session = start_headless_session(
+            960,
+            680,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| {
+            v.set_document(state, cx);
+            v.set_database_active_view(&db_id, "v-cal", cx);
+        })?;
+        session.settle(60);
+        session.frame()?;
+        let chip_pt = db_hit_screen_center(&session, &db_id, |k| {
+            matches!(
+                k,
+                DatabaseAuthoringHitKind::CalendarDragEventStart { row_id, .. } if row_id == "row-2"
+            )
+        })
+        .or_else(|| {
+            db_hit_screen_center(&session, &db_id, |k| {
+                matches!(k, DatabaseAuthoringHitKind::CalendarDragEventStart { .. })
+            })
+        })
+        .context("calendar chip not found")?;
+        session.pointer_move(chip_pt.0, chip_pt.1, false);
+        session.pointer_down(chip_pt.0, chip_pt.1);
+        session.settle(16);
+        session.pointer_up(chip_pt.0, chip_pt.1);
+        session.settle(30);
+        let stem = format!("{prefix}-r19-calendar-inline-edit-light");
+        save_r19_png(&session, &stem)?;
+    }
+
+    // 2. R19-P2-1: Wide Table row drag inside 760px viewport (`TableRowReorder` drop line clipped).
+    {
+        let (state, db_id) = build_db_visual_doc()?;
+        let session = start_headless_session(
+            760,
+            560,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| {
+            v.set_document(state, cx);
+            v.set_database_active_view(&db_id, "v-table", cx);
+        })?;
+        session.settle(60);
+        session.frame()?;
+        let row1_cell = db_hit_screen_center(&session, &db_id, |k| {
+            matches!(
+                k,
+                DatabaseAuthoringHitKind::EditCell { row_id, column_id, .. }
+                    if row_id == "row-1" && column_id == "title"
+            )
+        })
+        .context("row-1 title cell not found")?;
+        let row3_cell = db_hit_screen_center(&session, &db_id, |k| {
+            matches!(
+                k,
+                DatabaseAuthoringHitKind::EditCell { row_id, column_id, .. }
+                    if row_id == "row-3" && column_id == "title"
+            )
+        })
+        .context("row-3 title cell not found")?;
+        session.pointer_move(row1_cell.0, row1_cell.1, false);
+        session.settle(32);
+        session.frame()?;
+        let handle_pt = (row1_cell.0 - 115.0, row1_cell.1);
+        session.pointer_move(handle_pt.0, handle_pt.1, false);
+        session.settle(16);
+        session.pointer_down(handle_pt.0, handle_pt.1);
+        session.settle(32);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            let x = handle_pt.0 + 18.0 * t;
+            let y = handle_pt.1 + (row3_cell.1 + 16.0 - handle_pt.1) * t;
+            session.pointer_move(x, y, true);
+            session.settle(16);
+        }
+        let stem = format!("{prefix}-r19-table-row-drag-clipped-light");
+        save_r19_png(&session, &stem)?;
+        session.pointer_up(handle_pt.0 + 18.0, row3_cell.1 + 16.0);
+    }
+
+    // 3. R19-P2-2: 390x844 narrow Desktop Kanban view switcher (closed & floating More open, Dark).
+    {
+        let (state, db_id) = build_db_visual_doc_ext(true)?;
+        let session = start_headless_session(
+            390,
+            844,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Dark,
+                form_factor: playground::FormFactor::Desktop,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| {
+            v.set_document(state, cx);
+            v.set_database_active_view(&db_id, "v-kanban", cx);
+        })?;
+        session.settle(60);
+        session.frame()?;
+        let stem_closed = format!("{prefix}-r19-narrow-desktop-kanban-dark");
+        save_r19_png(&session, &stem_closed)?;
+
+        session.view(|v, cx| {
+            let more_rect = v
+                .database_hits(&db_id)
+                .iter()
+                .find(|h| {
+                    matches!(
+                        h.kind,
+                        playground::database::DatabaseHitKind::ToggleMoreViews
+                    )
+                })
+                .map(|h| h.rect);
+            if let Some(r) = more_rect {
+                let _ = v.click_database_point(&db_id, r.x + r.w * 0.5, r.y + r.h * 0.5, None, cx);
+            }
+        })?;
+        session.settle(60);
+        let stem_open = format!("{prefix}-r19-narrow-desktop-kanban-more-dark");
+        save_r19_png(&session, &stem_open)?;
+    }
+
+    // 4. R19-P2-3: Table `Title` cell first click in middle of string places caret at click X.
+    {
+        let (state, db_id) = build_db_visual_doc()?;
+        let session = start_headless_session(
+            960,
+            520,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| {
+            v.set_document(state, cx);
+            v.set_database_active_view(&db_id, "v-table", cx);
+        })?;
+        session.settle(60);
+        session.frame()?;
+        let row2_cell = db_hit_screen_center(&session, &db_id, |k| {
+            matches!(
+                k,
+                DatabaseAuthoringHitKind::EditCell { row_id, column_id, .. }
+                    if row_id == "row-2" && column_id == "title"
+            )
+        })
+        .context("row-2 title cell not found")?;
+        let click_pt = (row2_cell.0 - 44.0, row2_cell.1);
+        session.pointer_move(click_pt.0, click_pt.1, false);
+        session.pointer_down(click_pt.0, click_pt.1);
+        session.settle(16);
+        session.pointer_up(click_pt.0, click_pt.1);
+        session.settle(30);
+        let stem = format!("{prefix}-r19-table-first-click-caret-light");
+        save_r19_png(&session, &stem)?;
     }
 
     Ok(())

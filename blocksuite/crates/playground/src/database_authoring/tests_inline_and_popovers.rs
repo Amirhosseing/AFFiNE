@@ -361,6 +361,7 @@ fn noop_richtext_focus_writes_zero_crdt_updates_and_shift_enter_splices() {
                         draft: "Keep formatted note".into(),
                         error: None,
                         select_filter: String::new(),
+                        calendar_day_index: None,
                     });
                 },
                 cx,
@@ -406,6 +407,7 @@ fn noop_richtext_focus_writes_zero_crdt_updates_and_shift_enter_splices() {
                         draft: "Keep formatted note".into(),
                         error: None,
                         select_filter: String::new(),
+                        calendar_day_index: None,
                     });
                 },
                 cx,
@@ -582,6 +584,7 @@ fn selection_move_tracks_remote_insert_and_remote_col_type_change_invalidates_ed
                         draft: "Keep formatted note".into(),
                         error: None,
                         select_filter: String::new(),
+                        calendar_day_index: None,
                     });
                 },
                 cx,

@@ -23,6 +23,7 @@ pub struct BlockFlow {
     database_authoring_hits: HashMap<String, Vec<crate::database::DatabaseAuthoringHit>>,
     database_popover_anchors: HashMap<String, crate::database::DatabasePopoverAnchor>,
     database_active_cells: HashMap<String, crate::database::DatabaseActiveCellLayout>,
+    database_overflow_tabs: HashMap<String, Vec<usize>>,
     database_view_tabs_max_scroll: HashMap<String, (i32, i32)>,
     pub database_state: crate::database::DatabaseFlowState,
     /// `affine:code` block ids currently toggled into visual preview mode (zero CRDT writeback).
@@ -55,6 +56,7 @@ pub(super) struct FlowPass<'a> {
     pub(super) database_authoring_hits: HashMap<String, Vec<crate::database::DatabaseAuthoringHit>>,
     pub(super) database_popover_anchors: HashMap<String, crate::database::DatabasePopoverAnchor>,
     pub(super) database_active_cells: HashMap<String, crate::database::DatabaseActiveCellLayout>,
+    pub(super) database_overflow_tabs: HashMap<String, Vec<usize>>,
     pub(super) database_view_tabs_max_scroll: HashMap<String, (i32, i32)>,
     pub(super) code_preview_blocks: &'a BTreeSet<String>,
     pub(super) local_collapsed: &'a BTreeSet<String>,
@@ -114,6 +116,13 @@ impl BlockFlow {
             .and_then(|c| c.rich_hit.as_ref())
     }
 
+    /// Overflow view indices computed for `block_id`'s desktop `"N More"` view menu.
+    pub fn database_overflow_tabs(&self, block_id: &str) -> &[usize] {
+        self.database_overflow_tabs
+            .get(block_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Measured `(scroll_px, max_scroll_px)` of `block_id`'s touch view-tab strip.
     pub fn database_view_tabs_metrics(&self, block_id: &str) -> (i32, i32) {
         self.database_view_tabs_max_scroll
@@ -160,6 +169,7 @@ impl BlockFlow {
             database_authoring_hits: std::mem::take(&mut self.database_authoring_hits),
             database_popover_anchors: std::mem::take(&mut self.database_popover_anchors),
             database_active_cells: std::mem::take(&mut self.database_active_cells),
+            database_overflow_tabs: std::mem::take(&mut self.database_overflow_tabs),
             database_view_tabs_max_scroll: std::mem::take(&mut self.database_view_tabs_max_scroll),
             code_preview_blocks: &self.code_preview_blocks,
             local_collapsed: &self.local_collapsed,
@@ -227,6 +237,7 @@ impl BlockFlow {
         self.database_authoring_hits = pass.database_authoring_hits;
         self.database_popover_anchors = pass.database_popover_anchors;
         self.database_active_cells = pass.database_active_cells;
+        self.database_overflow_tabs = pass.database_overflow_tabs;
         self.database_view_tabs_max_scroll = pass.database_view_tabs_max_scroll;
         FlowLayout {
             blocks: pass.blocks,
@@ -274,6 +285,7 @@ impl BlockFlow {
             database_authoring_hits: std::mem::take(&mut self.database_authoring_hits),
             database_popover_anchors: std::mem::take(&mut self.database_popover_anchors),
             database_active_cells: std::mem::take(&mut self.database_active_cells),
+            database_overflow_tabs: std::mem::take(&mut self.database_overflow_tabs),
             database_view_tabs_max_scroll: std::mem::take(&mut self.database_view_tabs_max_scroll),
             code_preview_blocks: &self.code_preview_blocks,
             local_collapsed: &self.local_collapsed,
@@ -299,6 +311,7 @@ impl BlockFlow {
         self.database_authoring_hits = pass.database_authoring_hits;
         self.database_popover_anchors = pass.database_popover_anchors;
         self.database_active_cells = pass.database_active_cells;
+        self.database_overflow_tabs = pass.database_overflow_tabs;
         self.database_view_tabs_max_scroll = pass.database_view_tabs_max_scroll;
         FlowLayout {
             blocks: pass.blocks,

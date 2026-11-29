@@ -317,7 +317,11 @@ fn build_edgeless_motion_doc() -> Result<DocState> {
     Ok(state)
 }
 
-fn db_hit_screen_center<F>(session: &HeadlessSession, block_id: &str, pred: F) -> Option<(f32, f32)>
+pub(super) fn db_hit_screen_center<F>(
+    session: &HeadlessSession,
+    block_id: &str,
+    pred: F,
+) -> Option<(f32, f32)>
 where
     F: Fn(&DatabaseAuthoringHitKind) -> bool,
 {

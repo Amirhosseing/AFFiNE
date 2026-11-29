@@ -1,8 +1,6 @@
 //! Calendar view renderer for `affine:database` (`0.27.5` `calendar/layout.ts` &
 //! `calendar-view-manager.ts`).
 
-use blocksuite_playground_doc::read::DatabaseCellValue;
-
 use crate::{
     block_flow::{FlowRect, InlineAlign, InlineStyle, civil_from_days},
     theme::{FONT_SANS, TYPOGRAPHY},
@@ -12,7 +10,7 @@ use super::{
     CalendarEntry, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitKind,
     DatabaseHitTarget, InlineAxis, create_calendar_month_layout, isolate_ltr, local_day_index,
     render::{DatabasePrim, DbRenderCtx},
-    resolve_rich_text_plain, resolve_tag_accent,
+    resolve_tag_accent,
 };
 
 const PAD_X: f32 = 8.0;
@@ -37,6 +35,7 @@ fn push_calendar_event_chip(
     draw_stripe: bool,
     text_pad_x: f32,
     drag_start_day: Option<i64>,
+    hide_active_chip: &mut Option<(&str, Option<i64>)>,
     prims: &mut Vec<DatabasePrim>,
     hits: &mut Vec<DatabaseHitTarget>,
     authoring_hits: &mut Vec<DatabaseAuthoringHit>,
@@ -71,20 +70,29 @@ fn push_calendar_event_chip(
     } else {
         InlineAlign::Left
     };
-    prims.push(ctx.single_line_clipped(
-        &entry.title,
-        InlineStyle::new(
-            FONT_SANS,
-            TYPOGRAPHY.font_xs_px,
-            500.0,
-            ctx.palette.text_primary,
-        ),
-        rect.x + text_pad_x,
-        rect.y,
-        (rect.w - text_pad_x - 4.0).max(1.0),
-        EVENT_CHIP_HEIGHT,
-        align,
-    ));
+    let should_hide_title = hide_active_chip.is_some_and(|(active_row, active_day)| {
+        active_row == entry.row_id
+            && drag_start_day.is_some()
+            && active_day.is_none_or(|d| Some(d) == drag_start_day)
+    });
+    if should_hide_title {
+        *hide_active_chip = None;
+    } else {
+        prims.push(ctx.single_line_clipped(
+            &entry.title,
+            InlineStyle::new(
+                FONT_SANS,
+                TYPOGRAPHY.font_xs_px,
+                500.0,
+                ctx.palette.text_primary,
+            ),
+            rect.x + text_pad_x,
+            rect.y,
+            (rect.w - text_pad_x - 4.0).max(1.0),
+            EVENT_CHIP_HEIGHT,
+            align,
+        ));
+    }
     if ctx.mobile_readonly {
         hits.push(DatabaseHitTarget {
             rect,
@@ -151,55 +159,7 @@ pub(super) fn render_calendar_view(
 
     // Determine displayed month via the single authoritative resolver.
     let today_day = local_day_index(ctx.now_ms, ctx.offset_at_ms);
-    let entries: Vec<CalendarEntry> = ctx
-        .rows
-        .iter()
-        .filter_map(|row| {
-            let start_at = ctx
-                .data
-                .cells
-                .get(&(row.row_id.clone(), start_col_id.to_string()))
-                .and_then(DatabaseCellValue::as_i64)?;
-            let end_at = end_col_id.and_then(|eid| {
-                ctx.data
-                    .cells
-                    .get(&(row.row_id.clone(), eid.to_string()))
-                    .and_then(DatabaseCellValue::as_i64)
-                    .filter(|&e| e >= start_at)
-            });
-            // Derive optional accent color from the first select column if present.
-            let color = ctx
-                .data
-                .columns
-                .iter()
-                .find(|c| c.column_type == "select")
-                .and_then(|c| {
-                    let val = ctx
-                        .data
-                        .cells
-                        .get(&(row.row_id.clone(), c.id.clone()))
-                        .and_then(DatabaseCellValue::as_str)?;
-                    c.select_options()
-                        .into_iter()
-                        .find(|o| o.id == val || o.value == val)
-                        .map(|o| o.color)
-                });
-            let resolved_title = resolve_rich_text_plain(&row.title, ctx.page_titles);
-            Some(CalendarEntry {
-                id: format!("database:{}", row.row_id),
-                row_id: row.row_id.clone(),
-                title: if resolved_title.trim().is_empty() {
-                    "Untitled".to_string()
-                } else {
-                    resolved_title
-                },
-                color,
-                start_at_ms: start_at,
-                end_at_ms: end_at,
-                badges: Vec::new(),
-            })
-        })
-        .collect();
+    let entries = super::calendar_edit::collect_calendar_entries(ctx, start_col_id, end_col_id);
 
     let is_phone = ctx.form_factor == crate::block_flow::FormFactor::Phone;
     let (year, month) = resolve_calendar_display_month(
@@ -223,7 +183,7 @@ pub(super) fn render_calendar_view(
     let nav_h = if is_phone { 44.0 } else { NAV_HEIGHT };
     let btn_h = if is_phone { 44.0 } else { 28.0 };
     let (step_w, today_w) = if is_phone { (44.0, 62.0) } else { (28.0, 56.0) };
-    let nav_buttons: [(&str, f32, DatabaseHitKind); 3] = if ctx.direction.is_rtl() {
+    let nav_buttons = if ctx.direction.is_rtl() {
         [
             (">", step_w, DatabaseHitKind::CalendarNextMonth),
             ("Today", today_w, DatabaseHitKind::CalendarToday),
@@ -246,14 +206,15 @@ pub(super) fn render_calendar_view(
     } else {
         (PAD_X, InlineAlign::Left)
     };
+    let title_style = InlineStyle::new(
+        FONT_SANS,
+        TYPOGRAPHY.font_base_px,
+        600.0,
+        ctx.palette.text_primary,
+    );
     prims.push(ctx.single_line_clipped(
         &month_label,
-        InlineStyle::new(
-            FONT_SANS,
-            TYPOGRAPHY.font_base_px,
-            600.0,
-            ctx.palette.text_primary,
-        ),
+        title_style,
         month_x,
         y,
         month_w,
@@ -285,25 +246,25 @@ pub(super) fn render_calendar_view(
                 icon_sz,
                 icon_sz,
             );
-            let icon = if label == "<" {
-                crate::theme::IconPaint::named("ToggleRightIcon").rotated(std::f32::consts::PI)
-            } else {
-                crate::theme::IconPaint::named("ToggleRightIcon")
-            };
+            let mut icon = crate::theme::IconPaint::named("ToggleRightIcon");
+            if label == "<" {
+                icon = icon.rotated(std::f32::consts::PI);
+            }
             prims.push(DatabasePrim::Icon {
                 rect: icon_rect,
                 icon,
                 color: ctx.palette.icon,
             });
         } else {
+            let btn_style = InlineStyle::new(
+                FONT_SANS,
+                TYPOGRAPHY.font_xs_px + 1.0,
+                500.0,
+                ctx.palette.brand,
+            );
             prims.push(ctx.single_line_clipped(
                 label,
-                InlineStyle::new(
-                    FONT_SANS,
-                    TYPOGRAPHY.font_xs_px + 1.0,
-                    500.0,
-                    ctx.palette.brand,
-                ),
+                btn_style,
                 rect.x,
                 rect.y,
                 rect.w,
@@ -600,6 +561,16 @@ pub(super) fn render_calendar_view(
         crate::theme::PlaygroundTheme::Dark => 0.22,
     };
     let grid_top_y = y;
+    let mut hide_active_row = (!ctx.mobile_readonly)
+        .then(|| {
+            ctx.ui_state
+                .authoring
+                .active_cell
+                .as_ref()
+                .filter(|ed| ed.col_type == "title" && ed.error.is_none())
+                .map(|ed| (ed.row_id.as_str(), ed.calendar_day_index))
+        })
+        .flatten();
     prims.push(DbRenderCtx::hairline(
         FlowRect::new(PAD_X, grid_top_y, actual_grid_w, 1.0),
         grid_border,
@@ -718,6 +689,7 @@ pub(super) fn render_calendar_view(
                     true,
                     6.0,
                     Some(day.day_index),
+                    &mut hide_active_row,
                     &mut prims,
                     &mut hits,
                     &mut authoring_hits,
@@ -765,6 +737,7 @@ pub(super) fn render_calendar_view(
                 !seg.starts_before_week,
                 7.0,
                 week.get(seg.start_index).map(|d| d.day_index),
+                &mut hide_active_row,
                 &mut prims,
                 &mut hits,
                 &mut authoring_hits,

@@ -25,6 +25,8 @@ mod tests_inline_and_popovers;
 mod tests_kanban_and_richtext;
 #[cfg(test)]
 mod tests_scalar_edgeless_calendar;
+#[cfg(test)]
+mod tests_wave5e_r2;
 
 pub(crate) use dnd::DatabaseDropSettle;
 pub(crate) use dnd_table::TableHoverState;
@@ -152,7 +154,8 @@ impl PlaygroundView {
         for id in ids {
             let st = self.flow.database_state.state_for(&id);
             let a = &st.authoring;
-            if a.column_menu.is_some()
+            if st.more_views_open
+                || a.column_menu.is_some()
                 || a.active_cell.is_some()
                 || a.toolbar_panel.is_some()
                 || a.calendar_drag.is_some()
@@ -160,6 +163,7 @@ impl PlaygroundView {
                 || a.column_resize.is_some()
                 || a.progress_preview.is_some()
             {
+                let _ = self.flow.database_state.close_more_views(&id);
                 let auth = self.flow.database_state.authoring_mut(&id);
                 auth.dismiss_popovers();
                 auth.calendar_drag = None;
@@ -311,6 +315,7 @@ impl PlaygroundView {
                 pos_y,
             )
         {
+            let _ = self.flow.database_state.close_more_views(block_id);
             if let Some(w) = window {
                 self.editor_focus.focus(w, cx);
             }
@@ -338,6 +343,8 @@ impl PlaygroundView {
             }
             return false;
         };
+
+        let _ = self.flow.database_state.close_more_views(block_id);
 
         let click_x = if hit.scrolls_x {
             local_x + scroll_x

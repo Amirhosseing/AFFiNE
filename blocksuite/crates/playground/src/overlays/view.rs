@@ -412,8 +412,15 @@ impl PlaygroundView {
                 .then(|| (block.block_id.clone(), world_x - r.x, world_y - r.y))
             }) {
                 self.dismiss_all_database_authoring(Some(&block_id), cx);
+                let prev_slot = self.database_input.as_ref().map(|s| s.target.clone());
                 let consumed =
                     self.click_database_point(&block_id, local_x, local_y, Some(window), cx);
+                if self.database_input.as_ref().is_some_and(|s| {
+                    !s.target.is_popover_field()
+                        && prev_slot.as_ref().is_none_or(|p| !p.same_slot(&s.target))
+                }) {
+                    self.place_database_inline_caret_at_point(event.position, window, cx);
+                }
                 self.show_database_readonly_toast_once(cx);
                 if self.database_input.is_none() {
                     self.clear_body_selection(window, cx);

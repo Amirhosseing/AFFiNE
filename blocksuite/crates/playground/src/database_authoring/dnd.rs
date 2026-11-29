@@ -572,13 +572,21 @@ impl PlaygroundView {
         };
         if !promoted {
             if let Some((hit, click_x)) = pending_click {
-                return self.dispatch_database_authoring_hit(
+                let handled = self.dispatch_database_authoring_hit(
                     &block_id,
                     &hit,
                     click_x,
                     Some(window),
                     cx,
                 );
+                if handled && matches!(hit.kind, DatabaseAuthoringHitKind::EditCell { .. }) {
+                    self.place_database_inline_caret_at_point(
+                        ui::point(ui::px(pointer_screen.0), ui::px(pointer_screen.1)),
+                        window,
+                        cx,
+                    );
+                }
+                return handled;
             }
             return false;
         }
@@ -680,11 +688,17 @@ impl PlaygroundView {
                     draft: row.title.plain.clone(),
                     error: None,
                     select_filter: String::new(),
+                    calendar_day_index: Some(origin_day),
                 });
                 self.editor_focus.focus(window, cx);
                 self.env_rev += 1;
                 cx.notify();
                 self.sync_database_authoring_input(Some(window), cx);
+                self.place_database_inline_caret_at_point(
+                    ui::point(ui::px(pointer_screen.0), ui::px(pointer_screen.1)),
+                    window,
+                    cx,
+                );
                 return true;
             }
             return false;
@@ -762,31 +776,5 @@ impl PlaygroundView {
         self.env_rev += 1;
         cx.notify();
         true
-    }
-
-    pub(crate) fn database_local_rect_to_screen(
-        &self,
-        block_id: &str,
-        local_rect: FlowRect,
-        scrolls_x: bool,
-        window: &Window,
-    ) -> Option<FlowRect> {
-        let layout = self.flow_layout()?;
-        let block = layout.block(block_id)?;
-        let scroll_x = if scrolls_x {
-            block
-                .body
-                .code_scroll
-                .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs))
-        } else {
-            0.0
-        };
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        Some(FlowRect::new(
-            geom.column_x + block.x + local_rect.x - scroll_x,
-            TOPBAR_HEIGHT + block.y + local_rect.y - self.scroll_y,
-            local_rect.w,
-            local_rect.h,
-        ))
     }
 }

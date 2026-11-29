@@ -12,9 +12,65 @@ use blocksuite_playground_doc::{
 use crate::block_flow::{FlowRect, FormFactor, civil_from_days};
 
 use super::{
-    DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseUiState, local_day_index,
+    CalendarEntry, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseUiState,
+    local_day_index,
     render::{DatabasePrim, DbRenderCtx},
+    resolve_rich_text_plain,
 };
+
+pub(super) fn collect_calendar_entries(
+    ctx: &DbRenderCtx<'_>,
+    start_col_id: &str,
+    end_col_id: Option<&str>,
+) -> Vec<CalendarEntry> {
+    ctx.rows
+        .iter()
+        .filter_map(|row| {
+            let start_at = ctx
+                .data
+                .cells
+                .get(&(row.row_id.clone(), start_col_id.to_string()))
+                .and_then(DatabaseCellValue::as_i64)?;
+            let end_at = end_col_id.and_then(|eid| {
+                ctx.data
+                    .cells
+                    .get(&(row.row_id.clone(), eid.to_string()))
+                    .and_then(DatabaseCellValue::as_i64)
+                    .filter(|&e| e >= start_at)
+            });
+            let color = ctx
+                .data
+                .columns
+                .iter()
+                .find(|c| c.column_type == "select")
+                .and_then(|c| {
+                    let val = ctx
+                        .data
+                        .cells
+                        .get(&(row.row_id.clone(), c.id.clone()))
+                        .and_then(DatabaseCellValue::as_str)?;
+                    c.select_options()
+                        .into_iter()
+                        .find(|o| o.id == val || o.value == val)
+                        .map(|o| o.color)
+                });
+            let resolved_title = resolve_rich_text_plain(&row.title, ctx.page_titles);
+            Some(CalendarEntry {
+                id: format!("database:{}", row.row_id),
+                row_id: row.row_id.clone(),
+                title: if resolved_title.trim().is_empty() {
+                    "Untitled".to_string()
+                } else {
+                    resolved_title
+                },
+                color,
+                start_at_ms: start_at,
+                end_at_ms: end_at,
+                badges: Vec::new(),
+            })
+        })
+        .collect()
+}
 
 /// Single authoritative resolver for a Calendar view's displayed `(year, month 1..=12)`,
 /// shared by `render_calendar_view`, `layout_database_block`, and `PlaygroundView`.

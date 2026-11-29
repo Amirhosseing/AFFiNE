@@ -222,7 +222,22 @@ impl DatabaseFlowState {
     pub fn toggle_more_views(&mut self, block_id: &str) {
         let entry = self.ui_states.entry(block_id.to_string()).or_default();
         entry.more_views_open = !entry.more_views_open;
+        if entry.more_views_open {
+            entry.authoring.dismiss_popovers();
+        }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn close_more_views(&mut self, block_id: &str) -> bool {
+        let Some(entry) = self.ui_states.get_mut(block_id) else {
+            return false;
+        };
+        if !entry.more_views_open {
+            return false;
+        }
+        entry.more_views_open = false;
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     pub fn scroll_view_tabs(&mut self, block_id: &str, delta_px: i32, max_px: i32) -> bool {

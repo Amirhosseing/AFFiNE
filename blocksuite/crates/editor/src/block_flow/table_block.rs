@@ -235,6 +235,12 @@ impl FlowPass<'_> {
         } else {
             self.database_active_cells.remove(block_id);
         }
+        if output.overflow_tabs.is_empty() {
+            self.database_overflow_tabs.remove(block_id);
+        } else {
+            self.database_overflow_tabs
+                .insert(block_id.to_string(), output.overflow_tabs);
+        }
         self.database_view_tabs_max_scroll.insert(
             block_id.to_string(),
             (output.view_tabs_scroll_px, output.view_tabs_max_scroll_px),

@@ -278,6 +278,7 @@ pub fn handle_authoring_hit(
                 draft,
                 error: None,
                 select_filter: String::new(),
+                calendar_day_index: None,
             });
             Ok(AuthoringActionResult {
                 handled: true,
@@ -624,6 +625,7 @@ pub fn handle_authoring_hit(
                 draft: String::new(),
                 error: None,
                 select_filter: String::new(),
+                calendar_day_index: None,
             });
             Ok(AuthoringActionResult {
                 handled: true,
@@ -643,7 +645,7 @@ pub fn handle_authoring_hit(
                 &view,
                 data,
                 &row_id,
-                "New Event",
+                "",
                 *day_index,
                 offset_at_ms,
                 now_ms,
@@ -660,14 +662,23 @@ pub fn handle_authoring_hit(
                     row_id,
                     column_id: title_col_id,
                     col_type: "title".to_string(),
-                    draft: "New Event".to_string(),
+                    draft: String::new(),
                     error: None,
                     select_filter: String::new(),
+                    calendar_day_index: Some(*day_index),
                 });
             }
             Ok(AuthoringActionResult {
                 handled: true,
                 doc_mutated: mutated,
+            })
+        }
+        DatabaseAuthoringHitKind::SwitchView { view_id } => {
+            flow_state.set_active_view(block_id, view_id.clone());
+            flow_state.authoring_mut(block_id).dismiss_popovers();
+            Ok(AuthoringActionResult {
+                handled: true,
+                doc_mutated: false,
             })
         }
         DatabaseAuthoringHitKind::CalendarDragEventStart { row_id, day_index } => {

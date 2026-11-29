@@ -31,6 +31,7 @@ impl PlaygroundView {
                 Some(window),
                 Some(cx),
             );
+            let _ = self.flow.database_state.close_more_views(&block_id);
             self.flow
                 .database_state
                 .authoring_mut(&block_id)
@@ -88,6 +89,13 @@ impl PlaygroundView {
         let Some(auth_key) = mapped else {
             return false;
         };
+        if auth_key == DatabaseAuthoringKey::Escape
+            && self.flow.database_state.close_more_views(&block_id)
+        {
+            self.env_rev += 1;
+            cx.notify();
+            return true;
+        }
         if self
             .database_input
             .as_ref()

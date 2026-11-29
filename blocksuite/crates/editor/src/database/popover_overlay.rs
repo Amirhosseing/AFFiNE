@@ -8,16 +8,16 @@ use blocksuite_playground_doc::read::DatabaseData;
 use ui::{Direction, Window};
 
 use crate::{
-    block_flow::{FlowRect, FormFactor},
+    block_flow::{FlowRect, FormFactor, InlineStyle},
     overlays::{Placement, place_popover},
-    theme::PlaygroundTheme,
+    theme::{FONT_SANS, PlaygroundTheme, TYPOGRAPHY},
 };
 
 use super::{
     DatabaseUiState,
-    authoring::{DatabaseAuthoringHit, DatabasePopoverAnchor},
+    authoring::{DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabasePopoverAnchor},
     cell_editor, column_ops, eval_database_filter_with_titles, filter_sort_bar,
-    render::{DatabasePrim, DbRenderCtx},
+    render::{DatabasePrim, DbRenderCtx, tab_label_for},
     sort_database_rows_with_titles,
 };
 
@@ -43,8 +43,10 @@ pub fn layout_database_popover_overlay(
     data: &DatabaseData,
     ui_state: &DatabaseUiState,
     block_screen_origin: (f32, f32),
+    block_width: f32,
     scroll_x: f32,
     anchor: Option<DatabasePopoverAnchor>,
+    overflow_tabs: &[usize],
     window_size: (f32, f32),
     topbar_h: f32,
     theme: PlaygroundTheme,
@@ -56,15 +58,16 @@ pub fn layout_database_popover_overlay(
     page_titles: &BTreeMap<String, String>,
     window: &Window,
 ) -> Option<DatabasePopoverOverlay> {
-    if mobile_readonly {
-        return None;
-    }
     let auth = &ui_state.authoring;
-    let has_select = auth
-        .active_cell
-        .as_ref()
-        .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select"));
-    if auth.column_menu.is_none() && !has_select && auth.toolbar_panel.is_none() {
+    let has_select = !mobile_readonly
+        && auth
+            .active_cell
+            .as_ref()
+            .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select"));
+    let has_writable_popover = !mobile_readonly
+        && (auth.column_menu.is_some() || has_select || auth.toolbar_panel.is_some());
+    let has_more_views = !form_factor.is_touch_form_factor() && ui_state.more_views_open;
+    if !has_writable_popover && !has_more_views {
         return None;
     }
 
@@ -100,7 +103,7 @@ pub fn layout_database_popover_overlay(
         palette,
         direction,
         form_factor,
-        width: window_size.0,
+        width: block_width.max(1.0),
         mobile_readonly,
         now_ms,
         offset_at_ms,
@@ -132,7 +135,7 @@ pub fn layout_database_popover_overlay(
     let mut prims = Vec::new();
     let mut hits = Vec::new();
 
-    let (bounds, text_input_rect) = if let Some(menu) = &auth.column_menu {
+    let (bounds, text_input_rect) = if !mobile_readonly && let Some(menu) = &auth.column_menu {
         let size = column_ops::measure_column_menu_size(&ctx, menu);
         let placed = place_popover(
             anchor_screen,
@@ -151,10 +154,11 @@ pub fn layout_database_popover_overlay(
             &mut hits,
         );
         (placed.rect, Some(input_rect))
-    } else if let Some(ed) = auth
-        .active_cell
-        .as_ref()
-        .filter(|e| matches!(e.col_type.as_str(), "select" | "multi-select"))
+    } else if !mobile_readonly
+        && let Some(ed) = auth
+            .active_cell
+            .as_ref()
+            .filter(|e| matches!(e.col_type.as_str(), "select" | "multi-select"))
     {
         let size = cell_editor::measure_select_popover_size(&ctx, ed)?;
         let placed = place_popover(
@@ -168,7 +172,7 @@ pub fn layout_database_popover_overlay(
         let input_rect =
             cell_editor::render_select_popover_at(&ctx, ed, placed.rect, &mut prims, &mut hits);
         (placed.rect, input_rect)
-    } else if let Some(panel) = auth.toolbar_panel {
+    } else if !mobile_readonly && let Some(panel) = auth.toolbar_panel {
         let size = filter_sort_bar::measure_toolbar_panel_size(&ctx, active_view, panel);
         let placed = place_popover(
             anchor_screen,
@@ -187,6 +191,30 @@ pub fn layout_database_popover_overlay(
             &mut hits,
         );
         (placed.rect, input_rect)
+    } else if has_more_views {
+        if overflow_tabs.is_empty() {
+            return None;
+        }
+        let item_h = 30.0_f32;
+        let menu_w = 180.0_f32.min((ctx.width - 16.0).max(120.0));
+        let menu_h = overflow_tabs.len() as f32 * item_h + 8.0;
+        let placed = place_popover(
+            anchor_screen,
+            (menu_w, menu_h),
+            viewport,
+            Placement::BelowStart,
+            4.0,
+            8.0,
+        );
+        render_more_views_popover_at(
+            &ctx,
+            active_view,
+            overflow_tabs,
+            placed.rect,
+            &mut prims,
+            &mut hits,
+        );
+        (placed.rect, None)
     } else {
         return None;
     };
@@ -197,4 +225,69 @@ pub fn layout_database_popover_overlay(
         hits,
         text_input_rect,
     })
+}
+
+fn render_more_views_popover_at(
+    ctx: &DbRenderCtx<'_>,
+    active_view: &blocksuite_playground_doc::read::DatabaseView,
+    overflow: &[usize],
+    menu_rect: FlowRect,
+    prims: &mut Vec<DatabasePrim>,
+    hits: &mut Vec<DatabaseAuthoringHit>,
+) {
+    let item_h = 30.0_f32;
+    prims.push(DatabasePrim::Quad {
+        rect: menu_rect,
+        fill: Some(ctx.palette.panel),
+        border: Some(ctx.palette.border),
+        radius: 8.0,
+        dashed: false,
+    });
+    for (row_idx, &tab_idx) in overflow.iter().enumerate() {
+        let Some(view) = ctx.data.views.get(tab_idx) else {
+            continue;
+        };
+        let is_active = view.id == active_view.id;
+        let label = tab_label_for(view);
+        let item_rect = FlowRect::new(
+            menu_rect.x + 4.0,
+            menu_rect.y + 4.0 + row_idx as f32 * item_h,
+            (menu_rect.w - 8.0).max(1.0),
+            item_h,
+        );
+        if is_active {
+            prims.push(DatabasePrim::Quad {
+                rect: item_rect,
+                fill: Some(ctx.palette.hover),
+                border: None,
+                radius: 4.0,
+                dashed: false,
+            });
+        }
+        let row_style = InlineStyle::new(
+            FONT_SANS,
+            TYPOGRAPHY.font_xs_px + 1.0,
+            if is_active { 500.0 } else { 400.0 },
+            if is_active {
+                ctx.palette.text_primary
+            } else {
+                ctx.palette.text_secondary
+            },
+        );
+        let (_, row_layout) =
+            ctx.truncate_text(label, row_style, (item_rect.w - 16.0).max(1.0), item_h);
+        prims.push(DatabasePrim::Text {
+            x: item_rect.x + 8.0,
+            y: item_rect.y,
+            layout: row_layout,
+            clip: Some(item_rect),
+        });
+        hits.push(DatabaseAuthoringHit {
+            rect: item_rect,
+            kind: DatabaseAuthoringHitKind::SwitchView {
+                view_id: view.id.clone(),
+            },
+            scrolls_x: false,
+        });
+    }
 }

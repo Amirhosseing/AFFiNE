@@ -362,6 +362,11 @@ impl PlaygroundView {
         }
         let hits = self.flow.database_hits(block_id);
         if hits.is_empty() {
+            if self.flow.database_state.close_more_views(block_id) {
+                self.env_rev += 1;
+                cx.notify();
+                return true;
+            }
             return false;
         }
         let code_scroll = self
@@ -387,8 +392,16 @@ impl PlaygroundView {
             })
             .cloned();
         let Some(target) = target else {
+            if self.flow.database_state.close_more_views(block_id) {
+                self.env_rev += 1;
+                cx.notify();
+                return true;
+            }
             return false;
         };
+        if !matches!(target.kind, database::DatabaseHitKind::ToggleMoreViews) {
+            let _ = self.flow.database_state.close_more_views(block_id);
+        }
         match &target.kind {
             database::DatabaseHitKind::SwitchView { view_id } => {
                 self.set_database_active_view(block_id, view_id, cx);

@@ -501,6 +501,7 @@ fn main() -> Result<()> {
             );
             let mut prefix = "after".to_string();
             let mut include_phone = false;
+            let mut include_r19 = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--prefix" => {
@@ -509,10 +510,17 @@ fn main() -> Result<()> {
                     "--phone" => {
                         include_phone = true;
                     }
+                    "--r19" => {
+                        include_r19 = true;
+                    }
                     other => bail!("unknown render-db-visual-evidence argument {other:?}"),
                 }
             }
-            db_visual_evidence::render_db_visual_evidence(&dir, &prefix, include_phone)
+            if include_r19 {
+                db_visual_evidence::render_r19_visual_evidence(&dir, &prefix)
+            } else {
+                db_visual_evidence::render_db_visual_evidence(&dir, &prefix, include_phone)
+            }
         }
         "render-editor-media-evidence" => {
             media_evidence::render_editor_media_evidence(&PathBuf::from(

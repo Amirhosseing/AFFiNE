@@ -197,6 +197,11 @@ impl PlaygroundView {
     /// Block id of whichever `affine:database` block currently has an open authoring popover or
     /// active inline editor.
     pub(crate) fn active_database_authoring_block(&self) -> Option<String> {
+        for (block_id, st) in &self.flow.database_state.ui_states {
+            if st.more_views_open {
+                return Some(block_id.clone());
+            }
+        }
         if self.is_database_write_readonly() {
             return None;
         }

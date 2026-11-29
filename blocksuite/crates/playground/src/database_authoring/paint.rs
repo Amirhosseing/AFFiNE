@@ -165,9 +165,6 @@ impl PlaygroundView {
         layout: &FlowLayout,
         window: &Window,
     ) -> Option<(String, DatabasePopoverOverlay)> {
-        if self.is_database_write_readonly() {
-            return None;
-        }
         let block_id = self.active_database_authoring_block()?;
         let ui_state = self.flow.database_state.state_for(&block_id);
         let block = layout.block(&block_id)?;
@@ -188,13 +185,16 @@ impl PlaygroundView {
             .code_scroll
             .map_or(0.0, |cs| self.overlays.code_scroll_x_for(&block_id, cs));
         let anchor = self.flow.database_popover_anchor(&block_id);
+        let overflow_tabs = self.flow.database_overflow_tabs(&block_id);
         let offset_at = self.utc_offset_resolver();
         let overlay = layout_database_popover_overlay(
             data,
             &ui_state,
             block_screen_origin,
+            block.body.width,
             scroll_x,
             anchor,
+            overflow_tabs,
             self.window_size,
             TOPBAR_HEIGHT,
             self.theme,
@@ -351,11 +351,21 @@ impl PlaygroundView {
                     cell_world.w,
                     cell_world.h,
                 );
+                let (font_px, weight) = if cell_world.h <= 26.0 {
+                    (TYPOGRAPHY.font_xs_px, 500.0)
+                } else if matches!(
+                    session.target,
+                    super::inline::DatabaseInlineTarget::LiveRichCell { is_title: true, .. }
+                ) {
+                    (TYPOGRAPHY.font_sm_px, 500.0)
+                } else {
+                    (TYPOGRAPHY.font_sm_px, 400.0)
+                };
                 out.extend(paint_inline_box_elements(
                     &session.anchored.input,
                     page_local_rect,
-                    TYPOGRAPHY.font_sm_px,
-                    400.0,
+                    font_px,
+                    weight,
                     true,
                     palette,
                     caret_alpha,
@@ -551,6 +561,12 @@ impl PlaygroundView {
             self.editor_focus.focus(window, cx);
             return true;
         };
+
+        if let database::DatabaseAuthoringHitKind::SwitchView { view_id } = &hit.kind {
+            self.set_database_active_view(&block_id, view_id, cx);
+            self.editor_focus.focus(window, cx);
+            return true;
+        }
 
         let Some(db_data) = self.database_snapshot_data(&block_id) else {
             return true;
