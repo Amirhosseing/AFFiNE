@@ -42,66 +42,37 @@ fn column_name_for<'a>(view_cols: &'a [DatabaseColumn], col_id: &'a str) -> &'a 
         .map_or(col_id, |c| c.name.as_str())
 }
 
-/// Render ONLY the desktop view control bar (`Filter`, `Sort`, `Group by` buttons + active rule
-/// chips) inside the block flow. Open dropdown panels render in screen-space `Overlays` so opening
-/// a panel never changes the `affine:database` block height.
-///
-/// Returns `(next_y, active_panel_trigger_anchor)`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_view_toolbar(
-    ctx: &DbRenderCtx<'_>,
+fn toolbar_buttons<'a>(
+    ctx: &DbRenderCtx<'a>,
     view: &DatabaseView,
-    start_y: f32,
-    prims: &mut Vec<DatabasePrim>,
-    authoring_hits: &mut Vec<DatabaseAuthoringHit>,
-) -> (f32, Option<FlowRect>) {
-    if ctx.mobile_readonly {
-        return (start_y, None);
-    }
-
-    let filter_chips =
-        parse_filter_chips(view.filter.as_ref(), &ctx.data.columns, ctx.offset_at_ms);
-    let sort_rules = parse_sort_rules(view.sort.as_ref());
-    let active_panel = ctx.ui_state.authoring.toolbar_panel;
-
-    let strip_left = 8.0_f32;
-    let strip_right = (ctx.width - 8.0).max(strip_left + 1.0);
-    let axis = InlineAxis::new(ctx.direction, ctx.width);
-    let btn_h = 26.0_f32;
-    let gap = 6.0_f32;
-    let mut cursor = strip_left;
-    let mut y = start_y;
-    let mut panel_anchor = None;
-
-    let filter_label = if filter_chips.is_empty() {
+    filter_count: usize,
+    sort_count: usize,
+) -> [(ActiveToolbarPanel, String, bool, DatabaseAuthoringHitKind); 3] {
+    let filter_label = if filter_count == 0 {
         "Filter".to_string()
     } else {
-        format!("Filter ({})", filter_chips.len())
+        format!("Filter ({filter_count})")
     };
-    let sort_label = if sort_rules.is_empty() {
+    let sort_label = if sort_count == 0 {
         "Sort".to_string()
     } else {
-        format!("Sort ({})", sort_rules.len())
+        format!("Sort ({sort_count})")
     };
     let group_label = match &view.group_by {
-        Some(gb) => format!(
-            "Group: {}",
-            column_name_for(&ctx.data.columns, &gb.column_id)
-        ),
+        Some(gb) => format!("Group: {}", column_name_for(&ctx.data.columns, &gb.column_id)),
         None => "Group by".to_string(),
     };
-
-    let buttons = [
+    [
         (
             ActiveToolbarPanel::Filter,
             filter_label,
-            !filter_chips.is_empty(),
+            filter_count > 0,
             DatabaseAuthoringHitKind::ToolbarToggleFilter,
         ),
         (
             ActiveToolbarPanel::Sort,
             sort_label,
-            !sort_rules.is_empty(),
+            sort_count > 0,
             DatabaseAuthoringHitKind::ToolbarToggleSort,
         ),
         (
@@ -110,48 +81,82 @@ pub(super) fn render_view_toolbar(
             view.group_by.is_some(),
             DatabaseAuthoringHitKind::ToolbarToggleGroupBy,
         ),
-    ];
+    ]
+}
 
-    for (panel_kind, label, is_active_rule, hit_kind) in buttons {
+/// Render right-aligned borderless `Filter` / `Sort` / `Group by` triggers on the same horizontal
+/// toolbar row as the desktop view-switcher tabs (`databaseToolbarRowStyles`).
+///
+/// Returns `(total_width_used, active_panel_trigger_anchor)`.
+pub(super) fn render_inline_toolbar_triggers(
+    ctx: &DbRenderCtx<'_>,
+    view: &DatabaseView,
+    row_y: f32,
+    row_h: f32,
+    strip_right: f32,
+    prims: &mut Vec<DatabasePrim>,
+    authoring_hits: &mut Vec<DatabaseAuthoringHit>,
+) -> (f32, Option<FlowRect>) {
+    if ctx.mobile_readonly {
+        return (0.0, None);
+    }
+    let filter_chips =
+        parse_filter_chips(view.filter.as_ref(), &ctx.data.columns, ctx.offset_at_ms);
+    let sort_rules = parse_sort_rules(view.sort.as_ref());
+    let active_panel = ctx.ui_state.authoring.toolbar_panel;
+    let axis = InlineAxis::new(ctx.direction, ctx.width);
+    let btn_h = 26.0_f32.min(row_h);
+    let btn_y = row_y + (row_h - btn_h) * 0.5;
+    let gap = 4.0_f32;
+
+    let buttons = toolbar_buttons(ctx, view, filter_chips.len(), sort_rules.len());
+    let mut measured = Vec::with_capacity(buttons.len());
+    let mut total_w = 0.0_f32;
+    for (idx, (panel_kind, label, is_active_rule, hit_kind)) in buttons.into_iter().enumerate() {
         let is_open = active_panel == Some(panel_kind);
         let ink = if is_open || is_active_rule {
             ctx.palette.brand
         } else {
             ctx.palette.text_secondary
         };
-        let style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ink);
+        let style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px + 1.0, 500.0, ink);
         let (_, layout) = ctx.truncate_text(&label, style, 150.0, btn_h);
-        let btn_w = (layout.content_width().ceil() + 18.0).clamp(56.0, 170.0);
-        if cursor + btn_w > strip_right && cursor > strip_left {
-            cursor = strip_left;
-            y += btn_h + 4.0;
+        let btn_w = (layout.content_width().ceil() + 14.0).clamp(44.0, 160.0);
+        if idx > 0 {
+            total_w += gap;
         }
-        let rect = axis.map_rect(FlowRect::new(cursor, y, btn_w, btn_h));
-        prims.push(DatabasePrim::Quad {
-            rect,
-            fill: Some(if is_open {
-                ctx.palette.brand.opacity(0.14)
-            } else if is_active_rule {
-                ctx.palette.brand.opacity(0.08)
-            } else {
-                ctx.palette.background_secondary
-            }),
-            border: Some(if is_open || is_active_rule {
-                ctx.palette.brand.opacity(0.6)
-            } else {
-                ctx.palette.border
-            }),
-            radius: 5.0,
-            dashed: false,
-        });
+        total_w += btn_w;
+        measured.push((is_open, is_active_rule, hit_kind, layout, btn_w));
+    }
+
+    let mut cursor = (strip_right - total_w).max(8.0);
+    let mut panel_anchor = None;
+    for (is_open, is_active_rule, hit_kind, layout, btn_w) in measured {
+        let rect = axis.map_rect(FlowRect::new(cursor, btn_y, btn_w, btn_h));
+        let fill = if is_open {
+            Some(ctx.palette.brand.opacity(0.14))
+        } else if is_active_rule {
+            Some(ctx.palette.brand.opacity(0.08))
+        } else {
+            None
+        };
+        if fill.is_some() {
+            prims.push(DatabasePrim::Quad {
+                rect,
+                fill,
+                border: None,
+                radius: 4.0,
+                dashed: false,
+            });
+        }
         prims.push(DatabasePrim::Text {
-            x: rect.x + 9.0,
+            x: rect.x + 7.0,
             y: rect.y,
             layout,
             clip: Some(FlowRect::new(
-                rect.x + 4.0,
+                rect.x + 3.0,
                 rect.y,
-                (rect.w - 8.0).max(1.0),
+                (rect.w - 6.0).max(1.0),
                 btn_h,
             )),
         });
@@ -166,7 +171,40 @@ pub(super) fn render_view_toolbar(
         cursor += btn_w + gap;
     }
 
-    // Active filter chips (one click removes that exact top-level condition).
+    (total_w, panel_anchor)
+}
+
+/// Render active Filter / Sort rule chips below the toolbar row when at least one rule exists.
+/// Returns `start_y` unchanged when there are no active rules.
+pub(super) fn render_active_rule_chips(
+    ctx: &DbRenderCtx<'_>,
+    view: &DatabaseView,
+    start_y: f32,
+    prims: &mut Vec<DatabasePrim>,
+    authoring_hits: &mut Vec<DatabaseAuthoringHit>,
+) -> f32 {
+    if ctx.mobile_readonly {
+        return start_y;
+    }
+    let filter_chips =
+        parse_filter_chips(view.filter.as_ref(), &ctx.data.columns, ctx.offset_at_ms);
+    let sort_rules = parse_sort_rules(view.sort.as_ref());
+    if filter_chips.is_empty() && sort_rules.is_empty() {
+        return start_y;
+    }
+    let strip_left = 8.0_f32;
+    let strip_right = (ctx.width - 8.0).max(strip_left + 1.0);
+    let axis = InlineAxis::new(ctx.direction, ctx.width);
+    let btn_h = 24.0_f32;
+    let gap = 6.0_f32;
+    let mut cursor = strip_left;
+    let mut y = start_y;
+    let chip_bg = ctx
+        .theme
+        .css_var("--affine-hover-color-filled")
+        .unwrap_or(ctx.palette.hover);
+    let chip_border = ctx.palette.border.opacity(0.65);
+
     for chip in &filter_chips {
         let label = format!("{} ×", chip.label);
         let style = InlineStyle::new(
@@ -184,9 +222,9 @@ pub(super) fn render_view_toolbar(
         let rect = axis.map_rect(FlowRect::new(cursor, y, chip_w, btn_h));
         prims.push(DatabasePrim::Quad {
             rect,
-            fill: Some(ctx.palette.hover),
-            border: Some(ctx.palette.border),
-            radius: 5.0,
+            fill: Some(chip_bg),
+            border: Some(chip_border),
+            radius: 4.0,
             dashed: false,
         });
         prims.push(DatabasePrim::Text {
@@ -210,7 +248,6 @@ pub(super) fn render_view_toolbar(
         cursor += chip_w + gap;
     }
 
-    // Active sort chips (click body flips direction, click right × removes).
     for (idx, rule) in sort_rules.iter().enumerate() {
         let col_name = column_name_for(&ctx.data.columns, &rule.column_id);
         let arrow = if rule.desc { "↓" } else { "↑" };
@@ -230,9 +267,9 @@ pub(super) fn render_view_toolbar(
         let rect = axis.map_rect(FlowRect::new(cursor, y, chip_w, btn_h));
         prims.push(DatabasePrim::Quad {
             rect,
-            fill: Some(ctx.palette.hover),
-            border: Some(ctx.palette.border),
-            radius: 5.0,
+            fill: Some(chip_bg),
+            border: Some(chip_border),
+            radius: 4.0,
             dashed: false,
         });
         prims.push(DatabasePrim::Text {
@@ -246,7 +283,7 @@ pub(super) fn render_view_toolbar(
                 btn_h,
             )),
         });
-        let rm_rect = FlowRect::new(rect.right() - 20.0, rect.y + 3.0, 18.0, 20.0);
+        let rm_rect = FlowRect::new(rect.right() - 20.0, rect.y + 2.0, 18.0, 20.0);
         prims.push(ctx.single_line_clipped(
             "×",
             InlineStyle::new(
@@ -274,7 +311,95 @@ pub(super) fn render_view_toolbar(
         cursor += chip_w + gap;
     }
 
-    (y + btn_h + 6.0, panel_anchor)
+    y + btn_h + 6.0
+}
+
+/// Render the touch/narrow-viewport view control bar (`Filter`, `Sort`, `Group by` + active chips)
+/// on its own wrapping row below the horizontally scrollable view-switcher tab strip.
+///
+/// Returns `(next_y, active_panel_trigger_anchor)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_view_toolbar(
+    ctx: &DbRenderCtx<'_>,
+    view: &DatabaseView,
+    start_y: f32,
+    prims: &mut Vec<DatabasePrim>,
+    authoring_hits: &mut Vec<DatabaseAuthoringHit>,
+) -> (f32, Option<FlowRect>) {
+    if ctx.mobile_readonly {
+        return (start_y, None);
+    }
+
+    let filter_chips =
+        parse_filter_chips(view.filter.as_ref(), &ctx.data.columns, ctx.offset_at_ms);
+    let sort_rules = parse_sort_rules(view.sort.as_ref());
+    let active_panel = ctx.ui_state.authoring.toolbar_panel;
+
+    let strip_left = 8.0_f32;
+    let strip_right = (ctx.width - 8.0).max(strip_left + 1.0);
+    let axis = InlineAxis::new(ctx.direction, ctx.width);
+    let btn_h = 26.0_f32;
+    let gap = 4.0_f32;
+    let mut cursor = strip_left;
+    let mut y = start_y;
+    let mut panel_anchor = None;
+
+    let buttons = toolbar_buttons(ctx, view, filter_chips.len(), sort_rules.len());
+    for (panel_kind, label, is_active_rule, hit_kind) in buttons {
+        let is_open = active_panel == Some(panel_kind);
+        let ink = if is_open || is_active_rule {
+            ctx.palette.brand
+        } else {
+            ctx.palette.text_secondary
+        };
+        let style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ink);
+        let (_, layout) = ctx.truncate_text(&label, style, 150.0, btn_h);
+        let btn_w = (layout.content_width().ceil() + 14.0).clamp(44.0, 160.0);
+        if cursor + btn_w > strip_right && cursor > strip_left {
+            cursor = strip_left;
+            y += btn_h + 4.0;
+        }
+        let rect = axis.map_rect(FlowRect::new(cursor, y, btn_w, btn_h));
+        let fill = if is_open {
+            Some(ctx.palette.brand.opacity(0.14))
+        } else if is_active_rule {
+            Some(ctx.palette.brand.opacity(0.08))
+        } else {
+            None
+        };
+        if fill.is_some() {
+            prims.push(DatabasePrim::Quad {
+                rect,
+                fill,
+                border: None,
+                radius: 4.0,
+                dashed: false,
+            });
+        }
+        prims.push(DatabasePrim::Text {
+            x: rect.x + 7.0,
+            y: rect.y,
+            layout,
+            clip: Some(FlowRect::new(
+                rect.x + 3.0,
+                rect.y,
+                (rect.w - 6.0).max(1.0),
+                btn_h,
+            )),
+        });
+        authoring_hits.push(DatabaseAuthoringHit {
+            rect,
+            kind: hit_kind,
+            scrolls_x: false,
+        });
+        if is_open {
+            panel_anchor = Some(rect);
+        }
+        cursor += btn_w + gap;
+    }
+
+    let next_y = render_active_rule_chips(ctx, view, y + btn_h + 6.0, prims, authoring_hits);
+    (next_y, panel_anchor)
 }
 
 /// Compute the screen-space `(width, height)` for an open toolbar popover (`Filter` / `Sort` /

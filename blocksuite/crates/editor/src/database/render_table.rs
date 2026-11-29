@@ -68,9 +68,14 @@ pub(super) fn render_table_view(
     let mut active_cell_rect = None;
     let mut y = top_y;
 
-    // 1. Table header row.
+    let border_col = ctx.inside_border();
+    // 1. Table header row (`table/pc/header/styles.ts`: primary bg + 1px top/bottom hairlines).
+    prims.push(DbRenderCtx::hairline(
+        FlowRect::new(start_x, y, total_table_w, 1.0),
+        border_col,
+    ));
     let mut col_x = start_x;
-    for &c_idx in &ordered_col_indices {
+    for (slot_idx, &c_idx) in ordered_col_indices.iter().enumerate() {
         let col = &cols[c_idx];
         let cell_rect = FlowRect::new(col_x, y, col.width, HEADER_HEIGHT);
         let menu_open = ctx
@@ -79,29 +84,30 @@ pub(super) fn render_table_view(
             .column_menu
             .as_ref()
             .is_some_and(|m| m.column_id == col.id);
-        prims.push(DatabasePrim::Quad {
-            rect: cell_rect,
-            fill: Some(if menu_open {
-                ctx.palette.hover
-            } else {
-                ctx.palette.background_secondary
-            }),
-            border: Some(if menu_open {
-                ctx.palette.brand
-            } else {
-                ctx.palette.border
-            }),
-            radius: 0.0,
-            dashed: false,
-        });
+        if menu_open {
+            prims.push(DatabasePrim::Quad {
+                rect: cell_rect,
+                fill: Some(ctx.palette.hover),
+                border: Some(ctx.palette.brand),
+                radius: 0.0,
+                dashed: false,
+            });
+        }
+        let is_last = slot_idx + 1 == ordered_col_indices.len();
+        if !is_last || !ctx.mobile_readonly {
+            prims.push(DbRenderCtx::hairline(
+                FlowRect::new(cell_rect.right() - 1.0, cell_rect.y, 1.0, HEADER_HEIGHT),
+                border_col,
+            ));
+        }
         let (icon_x, text_x, align) = if ctx.direction.is_rtl() {
             (
-                cell_rect.right() - 22.0,
-                cell_rect.x + 8.0,
+                cell_rect.right() - 20.0,
+                cell_rect.x + 6.0,
                 InlineAlign::Right,
             )
         } else {
-            (cell_rect.x + 8.0, cell_rect.x + 26.0, InlineAlign::Left)
+            (cell_rect.x + 6.0, cell_rect.x + 24.0, InlineAlign::Left)
         };
         prims.push(DatabasePrim::Icon {
             rect: FlowRect::new(icon_x, cell_rect.y + 10.0, 14.0, 14.0),
@@ -122,7 +128,7 @@ pub(super) fn render_table_view(
             InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px + 1.0, 500.0, ink),
             text_x,
             cell_rect.y,
-            (cell_rect.w - 34.0).max(1.0),
+            (cell_rect.w - 30.0).max(1.0),
             HEADER_HEIGHT,
             align,
         ));
@@ -158,13 +164,6 @@ pub(super) fn render_table_view(
     }
     if !ctx.mobile_readonly {
         let add_col_rect = FlowRect::new(col_x, y, add_col_w, HEADER_HEIGHT);
-        prims.push(DatabasePrim::Quad {
-            rect: add_col_rect,
-            fill: Some(ctx.palette.background_secondary),
-            border: Some(ctx.palette.border),
-            radius: 0.0,
-            dashed: false,
-        });
         prims.push(DatabasePrim::Icon {
             rect: FlowRect::new(add_col_rect.x + 10.0, add_col_rect.y + 10.0, 14.0, 14.0),
             icon: IconPaint::named("PlusIcon"),
@@ -176,6 +175,10 @@ pub(super) fn render_table_view(
             scrolls_x: true,
         });
     }
+    prims.push(DbRenderCtx::hairline(
+        FlowRect::new(start_x, y + HEADER_HEIGHT - 1.0, total_table_w, 1.0),
+        border_col,
+    ));
     y += HEADER_HEIGHT;
 
     // 2. Rows (optionally grouped by `view.group_by`).
@@ -192,13 +195,10 @@ pub(super) fn render_table_view(
         for bucket in buckets {
             let collapsed = ctx.ui_state.collapsed_groups.contains(&bucket.key);
             let group_rect = FlowRect::new(start_x, y, total_table_w, GROUP_HEADER_HEIGHT);
-            prims.push(DatabasePrim::Quad {
-                rect: group_rect,
-                fill: Some(ctx.palette.background_secondary.opacity(0.6)),
-                border: Some(ctx.palette.border),
-                radius: 0.0,
-                dashed: false,
-            });
+            prims.push(DbRenderCtx::hairline(
+                FlowRect::new(group_rect.x, group_rect.bottom() - 1.0, group_rect.w, 1.0),
+                border_col,
+            ));
             let chev_x = if ctx.direction.is_rtl() {
                 group_rect.right() - 22.0
             } else {
@@ -278,13 +278,10 @@ pub(super) fn render_table_view(
         }
     } else if ctx.rows.is_empty() {
         let empty_rect = FlowRect::new(start_x, y, total_table_w, ROW_HEIGHT);
-        prims.push(DatabasePrim::Quad {
-            rect: empty_rect,
-            fill: Some(ctx.palette.background),
-            border: Some(ctx.palette.border),
-            radius: 0.0,
-            dashed: false,
-        });
+        prims.push(DbRenderCtx::hairline(
+            FlowRect::new(empty_rect.x, empty_rect.bottom() - 1.0, empty_rect.w, 1.0),
+            border_col,
+        ));
         prims.push(ctx.single_line_clipped(
             "No records",
             InlineStyle::new(
@@ -318,16 +315,13 @@ pub(super) fn render_table_view(
         }
     }
 
-    // 3. Desktop "+ New record" footer row (hidden in mobile read-only mode).
+    // 3. Desktop "+ New record" footer row (`table/pc/group.ts`: borderless sides, 1px bottom line).
     if !ctx.mobile_readonly {
         let add_rect = FlowRect::new(start_x, y, total_table_w, 30.0);
-        prims.push(DatabasePrim::Quad {
-            rect: add_rect,
-            fill: Some(ctx.palette.background),
-            border: Some(ctx.palette.border),
-            radius: 0.0,
-            dashed: false,
-        });
+        prims.push(DbRenderCtx::hairline(
+            FlowRect::new(add_rect.x, add_rect.bottom() - 1.0, add_rect.w, 1.0),
+            border_col,
+        ));
         let add_align = if ctx.direction.is_rtl() {
             InlineAlign::Right
         } else {
@@ -388,6 +382,7 @@ fn render_table_row(
     };
     let (rich_layouts, row_h) =
         prelayout_table_row_rich_cells(ctx, cols, ordered_col_indices, row, ROW_HEIGHT, align);
+    let border_col = ctx.inside_border();
     let mut cell_x = start_x;
     for (slot_idx, &c_idx) in ordered_col_indices.iter().enumerate() {
         let col = &cols[c_idx];
@@ -404,15 +399,22 @@ fn render_table_row(
                 .css_var("--affine-v2-status-error")
                 .unwrap_or(ctx.palette.brand),
             Some(_) => ctx.palette.brand,
-            None => ctx.palette.border,
+            None => border_col,
         };
-        prims.push(DatabasePrim::Quad {
-            rect: cell_rect,
-            fill: Some(ctx.palette.background),
-            border: Some(border_color),
-            radius: 0.0,
-            dashed: false,
-        });
+        if active_ed.is_some() {
+            prims.push(DatabasePrim::Quad {
+                rect: cell_rect,
+                fill: None,
+                border: Some(border_color),
+                radius: 0.0,
+                dashed: false,
+            });
+        } else {
+            if slot_idx + 1 < ordered_col_indices.len() || !ctx.mobile_readonly {
+                prims.push(DbRenderCtx::hairline(FlowRect::new(cell_rect.right() - 1.0, cell_rect.y, 1.0, cell_rect.h), border_col));
+            }
+            prims.push(DbRenderCtx::hairline(FlowRect::new(cell_rect.x, cell_rect.bottom() - 1.0, cell_rect.w, 1.0), border_col));
+        }
         let inner_x = cell_rect.x + 8.0;
         let inner_w = (cell_rect.w - 16.0).max(1.0);
         if let Some(ed) = active_ed {

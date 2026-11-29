@@ -10,7 +10,10 @@ use ui::{
 
 use crate::{PlaygroundMode, PlaygroundOptions, PlaygroundTheme};
 
-use super::tests_inline_and_popovers::open_authoring_window;
+use super::{
+    tests::build_e2e_database_doc,
+    tests_inline_and_popovers::{open_authoring_window, seed_authoring_doc},
+};
 
 #[test]
 fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calendar_hover_plus() {
@@ -107,10 +110,12 @@ fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calend
 
     // 2. Desktop Calendar month view: pointer hover over a non-today day cell sets
     //    `calendar_hovered_day`, and clicking an empty day cell sets `calendar_selected_day`.
+    let (cal_state, db_id) = build_e2e_database_doc();
     app.update(|cx| {
         win.update(cx, |v, _, cx| {
             v.dismiss_all_database_authoring(None, cx);
-            v.set_database_active_view(db_id, "view-calendar", cx);
+            v.set_document(cal_state, cx);
+            v.set_database_active_view(&db_id, "v-cal", cx);
         })
         .unwrap();
     });
@@ -284,5 +289,134 @@ fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calend
                 );
             })
             .unwrap();
+    });
+}
+
+#[test]
+fn database_three_view_visual_layout_toolbar_kanban_hover_pills_and_table_header() {
+    use blocksuite_editor::database::{
+        DatabaseHitKind, DatabasePrim, DatabaseUiState, layout_database_block,
+    };
+
+    let (state, db_id) = seed_authoring_doc(false);
+    let snap = state
+        .workspace
+        .page(crate::HOME_PAGE_ID)
+        .unwrap()
+        .read_page_snapshot()
+        .unwrap();
+    let db_data = match &snap.block(&db_id).expect("database block").content {
+        blocksuite_playground_doc::read::BlockContent::Database(d) => d.clone(),
+        _ => panic!("expected database block"),
+    };
+
+    let (_platform, app, win, _headless) = open_authoring_window(
+        1280,
+        860,
+        PlaygroundOptions {
+            theme: PlaygroundTheme::Light,
+            ..Default::default()
+        },
+        state,
+    );
+    app.update(|cx| {
+        win.update(cx, |_v, window, _cx| {
+            let zero_offset = |_: i64| 0_i32;
+            let titles = std::collections::BTreeMap::new();
+
+            // 1. Desktop Table: single-row toolbar (Filter/Sort share y-band with view tabs)
+            //    and outer database container has no grey border.
+            let table_ui = DatabaseUiState {
+                active_view_id: Some("v-table".into()),
+                ..Default::default()
+            };
+            let table_out = layout_database_block(
+                &db_data,
+                &table_ui,
+                752.0,
+                PlaygroundTheme::Light,
+                ui::Direction::Ltr,
+                crate::FormFactor::Desktop,
+                false,
+                1_773_014_400_000,
+                &zero_offset,
+                &titles,
+                window,
+            );
+            assert!(
+                matches!(table_out.prims.first(), Some(DatabasePrim::Quad { border: None, .. })),
+                "outer database container must have border: None"
+            );
+            let tab_y = table_out
+                .hits
+                .iter()
+                .find_map(|h| matches!(h.kind, DatabaseHitKind::SwitchView { .. }).then_some(h.rect.y))
+                .expect("view tab hit");
+            let filter_y = table_out
+                .authoring_hits
+                .iter()
+                .find_map(|h| {
+                    matches!(h.kind, DatabaseAuthoringHitKind::ToolbarToggleFilter)
+                        .then_some(h.rect.y)
+                })
+                .expect("Filter toolbar hit");
+            assert!(
+                (tab_y - filter_y).abs() <= 4.0,
+                "Desktop Filter trigger must sit on the same horizontal row as view tabs (tab_y={tab_y}, filter_y={filter_y})"
+            );
+
+            // 2. Desktop Kanban: lane footer "+ Add" hidden when unhovered, shown on hover,
+            //    with invariant total block height; multi-select tags wrap horizontally on 1 row.
+            let mut kanban_idle = DatabaseUiState {
+                active_view_id: Some("v-kanban".into()),
+                ..Default::default()
+            };
+            let idle_out = layout_database_block(
+                &db_data,
+                &kanban_idle,
+                752.0,
+                PlaygroundTheme::Light,
+                ui::Direction::Ltr,
+                crate::FormFactor::Desktop,
+                false,
+                1_773_014_400_000,
+                &zero_offset,
+                &titles,
+                window,
+            );
+            let first_bucket = idle_out
+                .authoring_hits
+                .iter()
+                .find_map(|h| match &h.kind {
+                    DatabaseAuthoringHitKind::KanbanLaneDropTarget { bucket_key, .. } => {
+                        Some(bucket_key.clone())
+                    }
+                    _ => None,
+                })
+                .expect("Kanban lane drop target");
+            kanban_idle.kanban_hovered_lane = Some(first_bucket);
+            let hovered_out = layout_database_block(
+                &db_data,
+                &kanban_idle,
+                752.0,
+                PlaygroundTheme::Light,
+                ui::Direction::Ltr,
+                crate::FormFactor::Desktop,
+                false,
+                1_773_014_400_000,
+                &zero_offset,
+                &titles,
+                window,
+            );
+            assert_eq!(
+                idle_out.height, hovered_out.height,
+                "hovering a Kanban lane must keep block height invariant"
+            );
+            assert!(
+                hovered_out.prims.len() > idle_out.prims.len(),
+                "hovering a Kanban lane must paint the lane header ops and footer Add button"
+            );
+        })
+        .unwrap();
     });
 }

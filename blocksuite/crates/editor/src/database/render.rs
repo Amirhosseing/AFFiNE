@@ -108,11 +108,14 @@ pub fn layout_database_block(
     };
     let is_touch = form_factor.is_touch_form_factor();
     let tab_h = if is_touch { 34.0_f32 } else { 28.0_f32 };
-    let tab_gap = 6.0_f32;
+    let tab_gap = 4.0_f32;
     let strip_left = 8.0_f32;
     let strip_right = (width - 8.0).max(strip_left + 1.0);
     let strip_w = (strip_right - strip_left).max(1.0);
     let max_tab_w = (width - 16.0).clamp(64.0, 180.0);
+    let hover_filled = theme
+        .css_var("--affine-hover-color-filled")
+        .unwrap_or(palette.hover);
 
     fn tab_label_for(view: &DatabaseView) -> &str {
         if view.name.is_empty() {
@@ -213,21 +216,15 @@ pub fn layout_database_block(
             } else {
                 visual_rect
             };
-            prims.push(DatabasePrim::Quad {
-                rect: draw_rect,
-                fill: Some(if tab.is_active {
-                    palette.hover
-                } else {
-                    palette.background_secondary
-                }),
-                border: Some(if tab.is_active {
-                    palette.brand.opacity(0.6)
-                } else {
-                    palette.border
-                }),
-                radius: 6.0,
-                dashed: false,
-            });
+            if tab.is_active {
+                prims.push(DatabasePrim::Quad {
+                    rect: draw_rect,
+                    fill: Some(hover_filled),
+                    border: None,
+                    radius: 4.0,
+                    dashed: false,
+                });
+            }
             let icon_x = if direction.is_rtl() {
                 visual_rect.right() - 22.0
             } else {
@@ -240,7 +237,7 @@ pub fn layout_database_block(
                     rect: FlowRect::new(icon_x, visual_rect.y + (tab_h - 14.0) * 0.5, 14.0, 14.0),
                     icon: IconPaint::named(icon_for(&tab.view.mode)),
                     color: if tab.is_active {
-                        palette.brand
+                        palette.text_primary
                     } else {
                         palette.icon
                     },
@@ -277,6 +274,8 @@ pub fn layout_database_block(
             });
         };
 
+    let mut authoring_hits = Vec::new();
+    let mut inline_toolbar_anchor: Option<FlowRect> = None;
     let mut overflow_tabs: Vec<usize> = Vec::new();
     let mut view_tabs_scroll_px = 0_i32;
     let mut view_tabs_max_scroll_px = 0_i32;
@@ -315,15 +314,48 @@ pub fn layout_database_block(
             cursor += tab.w + tab_gap;
         }
     } else {
-        // Desktop: inline tabs that fit; overflow collapses into `"N More"` button + dropdown.
-        let more_reserve = 78.0_f32;
+        // Desktop: single horizontal toolbar row (`databaseToolbarRowStyles`):
+        // view tabs on the left, borderless Filter / Sort / Group triggers on the right.
+        let inline_ctx = DbRenderCtx {
+            data,
+            view: active_view,
+            rows: &[],
+            ui_state,
+            theme,
+            palette,
+            direction,
+            form_factor,
+            width,
+            mobile_readonly,
+            now_ms,
+            offset_at_ms,
+            page_titles,
+            window,
+        };
+        let mut inline_tool_prims = Vec::new();
+        let (tools_w, anchor) = filter_sort_bar::render_inline_toolbar_triggers(
+            &inline_ctx,
+            active_view,
+            y,
+            tab_h,
+            strip_right,
+            &mut inline_tool_prims,
+            &mut authoring_hits,
+        );
+        inline_toolbar_anchor = anchor;
+        let tabs_right = if tools_w > 0.0 {
+            (strip_right - tools_w - 12.0).max(strip_left + 72.0)
+        } else {
+            strip_right
+        };
+        let more_reserve = 72.0_f32;
         let mut cursor = strip_left;
         for (idx, tab) in measured_tabs.iter().enumerate() {
             let remaining = measured_tabs.len() - idx - 1;
             let limit = if remaining > 0 {
-                strip_right - more_reserve - tab_gap
+                tabs_right - more_reserve - tab_gap
             } else {
-                strip_right
+                tabs_right
             };
             if cursor + tab.w <= limit || idx == 0 {
                 emit_tab(tab, cursor, y, None);
@@ -332,21 +364,20 @@ pub fn layout_database_block(
                 overflow_tabs.push(idx);
             }
         }
+        prims.extend(inline_tool_prims);
         if !overflow_tabs.is_empty() {
             let more_label = format!("{} More", overflow_tabs.len());
-            let more_w = 72.0_f32.min((strip_right - cursor).max(52.0));
+            let more_w = 68.0_f32.min((tabs_right - cursor).max(52.0));
             let more_rect = axis.map_rect(FlowRect::new(cursor, y, more_w, tab_h));
-            prims.push(DatabasePrim::Quad {
-                rect: more_rect,
-                fill: Some(if ui_state.more_views_open {
-                    palette.hover
-                } else {
-                    palette.background_secondary
-                }),
-                border: Some(palette.border),
-                radius: 6.0,
-                dashed: false,
-            });
+            if ui_state.more_views_open {
+                prims.push(DatabasePrim::Quad {
+                    rect: more_rect,
+                    fill: Some(hover_filled),
+                    border: None,
+                    radius: 4.0,
+                    dashed: false,
+                });
+            }
             let more_style = InlineStyle::new(
                 FONT_SANS,
                 TYPOGRAPHY.font_xs_px + 1.0,
@@ -375,7 +406,7 @@ pub fn layout_database_block(
             });
         }
     }
-    y += tab_h + 10.0;
+    y += tab_h + 8.0;
 
     if !is_touch && ui_state.more_views_open && !overflow_tabs.is_empty() {
         let menu_w = 180.0_f32.min(strip_w);
@@ -531,12 +562,21 @@ pub fn layout_database_block(
         window,
     };
 
-    // 4b. Desktop/writable view control bar (Filter / Sort / Group by + active chips).
-    // Open dropdown panels render in screen-space `Overlays` so opening a panel never changes
-    // the `affine:database` block height.
-    let mut authoring_hits = Vec::new();
-    let (y, toolbar_anchor) =
-        filter_sort_bar::render_view_toolbar(&ctx, active_view, y, &mut prims, &mut authoring_hits);
+    // 4b. Active Filter/Sort chips on Desktop (triggers already sit inline on the tab row) or
+    //     compact wrapping toolbar on Touch. Open dropdown panels render in screen-space `Overlays`
+    //     so opening a panel never changes the `affine:database` block height.
+    let (y, toolbar_anchor) = if is_touch {
+        filter_sort_bar::render_view_toolbar(&ctx, active_view, y, &mut prims, &mut authoring_hits)
+    } else {
+        let next_y = filter_sort_bar::render_active_rule_chips(
+            &ctx,
+            active_view,
+            y,
+            &mut prims,
+            &mut authoring_hits,
+        );
+        (next_y, inline_toolbar_anchor)
+    };
 
     // 5. Render active view content starting at `y`.
     let content_top = y;
@@ -591,13 +631,13 @@ pub fn layout_database_block(
     };
 
     let total_height = (content_top + content_h + 10.0).ceil();
-    // Outer database container card (`databaseBlockStyles`).
+    // Outer database container (`databaseBlockStyles`: primary background, zero outer grey frame).
     prims.insert(
         0,
         DatabasePrim::Quad {
             rect: FlowRect::new(0.0, 0.0, width, total_height),
             fill: Some(palette.background),
-            border: Some(palette.border),
+            border: None,
             radius: 8.0,
             dashed: false,
         },

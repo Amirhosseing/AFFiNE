@@ -23,7 +23,16 @@ use super::{
 /// Default widths for resolved Table view columns.
 pub(super) const DEFAULT_COLUMN_WIDTH: f32 = 180.0;
 pub(super) const TITLE_DEFAULT_WIDTH: f32 = 220.0;
+pub(super) const CHECKBOX_DEFAULT_WIDTH: f32 = 100.0;
 pub(super) const MIN_COLUMN_WIDTH: f32 = 65.0;
+
+fn default_width_for_type(col_type: &str) -> f32 {
+    match col_type {
+        "title" => TITLE_DEFAULT_WIDTH,
+        "checkbox" => CHECKBOX_DEFAULT_WIDTH,
+        _ => DEFAULT_COLUMN_WIDTH,
+    }
+}
 
 /// One visible Table column resolved from `view.columns` and schema fallback.
 pub(super) struct ResolvedTableCol<'a> {
@@ -105,7 +114,7 @@ pub(super) fn resolve_visible_columns<'a>(
         };
         let w = vc
             .width
-            .map_or(DEFAULT_COLUMN_WIDTH, |w| (w as f32).max(MIN_COLUMN_WIDTH));
+            .map_or_else(|| default_width_for_type(&schema.column_type), |w| (w as f32).max(MIN_COLUMN_WIDTH));
         result.push(ResolvedTableCol {
             id: schema.id.clone(),
             name: schema.name.clone(),
@@ -123,7 +132,7 @@ pub(super) fn resolve_visible_columns<'a>(
             id: schema.id.clone(),
             name: schema.name.clone(),
             col_type: schema.column_type.clone(),
-            width: DEFAULT_COLUMN_WIDTH,
+            width: default_width_for_type(&schema.column_type),
             schema: Some(schema),
         });
     }

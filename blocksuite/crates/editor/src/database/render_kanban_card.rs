@@ -19,7 +19,17 @@ use super::{
     resolve_rich_text_plain, resolve_tag_color,
 };
 
-const CARD_PAD: f32 = 10.0;
+const CARD_PAD: f32 = 8.0;
+const PILL_H: f32 = 20.0;
+const PILL_GAP_X: f32 = 4.0;
+const PILL_GAP_Y: f32 = 4.0;
+const PROP_GAP: f32 = 4.0;
+
+struct PillItem {
+    label: String,
+    bg: ui::Hsla,
+    ink: ui::Hsla,
+}
 
 enum KanbanProp {
     Text {
@@ -27,12 +37,10 @@ enum KanbanProp {
         col_type: String,
         text: String,
     },
-    Pill {
+    Pills {
         col_id: String,
         col_type: String,
-        label: String,
-        bg: ui::Hsla,
-        ink: ui::Hsla,
+        items: Vec<PillItem>,
     },
     Checkbox {
         col_id: String,
@@ -44,6 +52,48 @@ enum KanbanProp {
         ratio: f32,
         label: String,
     },
+}
+
+struct PlacedPill {
+    x_offset: f32,
+    y_offset: f32,
+    w: f32,
+    bg: ui::Hsla,
+    layout: std::rc::Rc<crate::block_flow::InlineLayout>,
+}
+
+/// Lay out a row of Select / Multi-select pills horizontally with wrapping (`gap: 4px`).
+fn layout_wrapped_pills(
+    ctx: &DbRenderCtx<'_>,
+    items: &[PillItem],
+    inner_w: f32,
+) -> (Vec<PlacedPill>, f32) {
+    let mut placed = Vec::with_capacity(items.len());
+    let mut cur_x = 0.0_f32;
+    let mut cur_y = 0.0_f32;
+    for item in items {
+        let style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, item.ink);
+        let (_, layout) = ctx.truncate_text(&item.label, style, (inner_w - 12.0).max(1.0), PILL_H);
+        let pw = (layout.content_width().ceil() + 12.0).min(inner_w);
+        if cur_x > 0.0 && cur_x + pw > inner_w + 0.5 {
+            cur_x = 0.0;
+            cur_y += PILL_H + PILL_GAP_Y;
+        }
+        placed.push(PlacedPill {
+            x_offset: cur_x,
+            y_offset: cur_y,
+            w: pw,
+            bg: item.bg,
+            layout,
+        });
+        cur_x += pw + PILL_GAP_X;
+    }
+    let total_h = if placed.is_empty() {
+        PILL_H
+    } else {
+        cur_y + PILL_H
+    };
+    (placed, total_h)
 }
 
 fn collect_kanban_card_props(
@@ -73,6 +123,7 @@ fn collect_kanban_card_props(
         match col.column_type.as_str() {
             "select" | "multi-select" => {
                 let opts = col.select_options();
+                let mut items = Vec::new();
                 for id in val.as_string_list() {
                     let (lbl, clr) = opts
                         .iter()
@@ -81,12 +132,17 @@ fn collect_kanban_card_props(
                             (o.value.clone(), o.color.as_str())
                         });
                     let (bg, ink) = resolve_tag_color(clr, ctx.theme);
-                    prop_lines.push(KanbanProp::Pill {
-                        col_id: col.id.clone(),
-                        col_type: col.column_type.clone(),
+                    items.push(PillItem {
                         label: lbl,
                         bg,
                         ink,
+                    });
+                }
+                if !items.is_empty() {
+                    prop_lines.push(KanbanProp::Pills {
+                        col_id: col.id.clone(),
+                        col_type: col.column_type.clone(),
+                        items,
                     });
                 }
             }
@@ -203,7 +259,6 @@ pub(super) fn render_kanban_card(
     );
     let title_lines = title_laid.as_ref().map_or(1, |l| l.lines().len().max(1));
     let title_h = (title_lines as f32 * 20.0 + 4.0).max(24.0);
-    let extra_title_h = title_h - 24.0;
 
     let inner_x = card_x + CARD_PAD;
     let inner_w = (card_w - 2.0 * CARD_PAD).max(1.0);
@@ -242,13 +297,65 @@ pub(super) fn render_kanban_card(
         ((l.lines().len().max(1) as f32 * 18.0 + 2.0).max(20.0)) - 20.0
     });
 
-    let card_h = 34.0 + extra_title_h + extra_prop_h + (prop_lines.len() as f32 * 22.0);
+    // Pre-compute each property row's exact height (including horizontally wrapped multi-select pills).
+    let mut wrapped_pills: Vec<Option<Vec<PlacedPill>>> = Vec::with_capacity(prop_lines.len());
+    let mut prop_heights: Vec<f32> = Vec::with_capacity(prop_lines.len());
+    for prop in &prop_lines {
+        match prop {
+            KanbanProp::Pills { items, .. } => {
+                let (placed, h) = layout_wrapped_pills(ctx, items, inner_w);
+                wrapped_pills.push(Some(placed));
+                prop_heights.push(h);
+            }
+            KanbanProp::Text {
+                col_id, col_type, ..
+            } if col_type == "rich-text"
+                && active_rich_prop_laid
+                    .as_ref()
+                    .is_some_and(|(cid, _)| cid == col_id) =>
+            {
+                wrapped_pills.push(None);
+                prop_heights.push(20.0 + extra_prop_h);
+            }
+            _ => {
+                wrapped_pills.push(None);
+                prop_heights.push(20.0);
+            }
+        }
+    }
+
+    let header_h = CARD_PAD + title_h + CARD_PAD;
+    let body_h = if prop_lines.is_empty() {
+        0.0
+    } else {
+        CARD_PAD
+            + prop_heights.iter().sum::<f32>()
+            + prop_lines.len().saturating_sub(1) as f32 * PROP_GAP
+            + CARD_PAD
+    };
+    let card_h = header_h + body_h;
     let card_rect = FlowRect::new(card_x, cy, card_w, card_h);
+    let card_bg = match ctx.theme {
+        crate::theme::PlaygroundTheme::Light => ctx.palette.background,
+        crate::theme::PlaygroundTheme::Dark => ctx.palette.panel,
+    };
+    let shadow_alpha = match ctx.theme {
+        crate::theme::PlaygroundTheme::Light => 0.05,
+        crate::theme::PlaygroundTheme::Dark => 0.22,
+    };
+    // Subtle 2px drop-shadow layer (`kanban/pc/card.ts`: `box-shadow: 0px 2px 3px 0px rgba(0,0,0,0.05)`).
+    prims.push(DatabasePrim::Quad {
+        rect: FlowRect::new(card_rect.x + 2.0, card_rect.bottom(), (card_rect.w - 4.0).max(1.0), 2.0),
+        fill: Some(ui::Hsla::black().opacity(shadow_alpha)),
+        border: None,
+        radius: 2.0,
+        dashed: false,
+    });
     prims.push(DatabasePrim::Quad {
         rect: card_rect,
-        fill: Some(ctx.palette.background),
-        border: Some(ctx.palette.border),
-        radius: 6.0,
+        fill: Some(card_bg),
+        border: Some(ctx.inside_border()),
+        radius: 8.0,
         dashed: false,
     });
     if !ctx.mobile_readonly {
@@ -264,7 +371,7 @@ pub(super) fn render_kanban_card(
     }
     let title_rect = FlowRect::new(
         card_rect.x + CARD_PAD - 2.0,
-        card_rect.y + 4.0,
+        card_rect.y + CARD_PAD - 2.0,
         (card_w - 2.0 * CARD_PAD + 4.0).max(1.0),
         title_h,
     );
@@ -325,37 +432,25 @@ pub(super) fn render_kanban_card(
         });
     }
 
-    let mut py = card_rect.y + 30.0 + extra_title_h;
-    for prop in prop_lines {
-        let this_prop_h = match &prop {
-            KanbanProp::Text {
-                col_id, col_type, ..
-            } if col_type == "rich-text"
-                && active_rich_prop_laid
-                    .as_ref()
-                    .is_some_and(|(cid, _)| cid == col_id) =>
-            {
-                20.0 + extra_prop_h
-            }
-            _ => 20.0,
-        };
+    if !prop_lines.is_empty() {
+        // `.card-header.has-divider`: subtle hairline between header and property body.
+        prims.push(DbRenderCtx::hairline(
+            FlowRect::new(card_rect.x + 1.0, card_rect.y + header_h, (card_rect.w - 2.0).max(1.0), 1.0),
+            ctx.inside_border().opacity(0.75),
+        ));
+    }
+
+    let mut py = card_rect.y + header_h + CARD_PAD;
+    for ((prop, this_prop_h), placed_pills) in prop_lines
+        .into_iter()
+        .zip(prop_heights)
+        .zip(wrapped_pills)
+    {
         let prop_rect = FlowRect::new(inner_x, py, inner_w, this_prop_h);
         match prop {
-            KanbanProp::Pill {
-                col_id,
-                col_type,
-                label,
-                bg,
-                ink,
+            KanbanProp::Pills {
+                col_id, col_type, ..
             } => {
-                let style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ink);
-                let (_, layout) = ctx.truncate_text(&label, style, (inner_w - 10.0).max(1.0), 18.0);
-                let pw = (layout.content_width().ceil() + 10.0).min(inner_w);
-                let px_pos = if ctx.direction.is_rtl() {
-                    card_rect.right() - CARD_PAD - pw
-                } else {
-                    inner_x
-                };
                 let is_editing = ctx
                     .ui_state
                     .authoring
@@ -364,23 +459,38 @@ pub(super) fn render_kanban_card(
                     .is_some_and(|e| e.row_id == row.row_id && e.column_id == col_id);
                 if is_editing {
                     *popover_anchor = Some(DatabasePopoverAnchor {
-                        rect: FlowRect::new(px_pos, py, pw, 18.0),
+                        rect: prop_rect,
                         scrolls_x: true,
                     });
                 }
-                prims.push(DatabasePrim::Quad {
-                    rect: FlowRect::new(px_pos, py, pw, 18.0),
-                    fill: Some(bg),
-                    border: is_editing.then_some(ctx.palette.brand),
-                    radius: 4.0,
-                    dashed: false,
-                });
-                prims.push(DatabasePrim::Text {
-                    x: px_pos + 5.0,
-                    y: py,
-                    layout,
-                    clip: Some(FlowRect::new(px_pos + 3.0, py, (pw - 6.0).max(1.0), 18.0)),
-                });
+                if let Some(pills) = placed_pills {
+                    for pill in pills {
+                        let px_pos = if ctx.direction.is_rtl() {
+                            card_rect.right() - CARD_PAD - pill.x_offset - pill.w
+                        } else {
+                            inner_x + pill.x_offset
+                        };
+                        let pill_y = py + pill.y_offset;
+                        prims.push(DatabasePrim::Quad {
+                            rect: FlowRect::new(px_pos, pill_y, pill.w, PILL_H),
+                            fill: Some(pill.bg),
+                            border: is_editing.then_some(ctx.palette.brand),
+                            radius: 4.0,
+                            dashed: false,
+                        });
+                        prims.push(DatabasePrim::Text {
+                            x: px_pos + 6.0,
+                            y: pill_y,
+                            layout: pill.layout,
+                            clip: Some(FlowRect::new(
+                                px_pos + 3.0,
+                                pill_y,
+                                (pill.w - 6.0).max(1.0),
+                                PILL_H,
+                            )),
+                        });
+                    }
+                }
                 if !ctx.mobile_readonly {
                     authoring_hits.push(DatabaseAuthoringHit {
                         rect: prop_rect,
@@ -611,7 +721,7 @@ pub(super) fn render_kanban_card(
                 }
             }
         }
-        py += this_prop_h + 2.0;
+        py += this_prop_h + PROP_GAP;
     }
 
     if ctx.mobile_readonly {

@@ -551,6 +551,7 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         let mut hit_target: Option<(String, i64)> = None;
+        let mut kanban_target: Option<(String, String)> = None;
         if pos_y >= crate::TOPBAR_HEIGHT
             && let Some(layout) = self.flow_layout()
         {
@@ -563,20 +564,24 @@ impl PlaygroundView {
                 {
                     let lx = world_x - block.x;
                     let ly = world_y - block.y;
-                    if let Some(day_idx) = self
-                        .flow
-                        .database_authoring_hits(&block.block_id)
-                        .iter()
-                        .find_map(|h| match h.kind {
-                            DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index }
-                                if h.rect.contains(lx, ly) =>
-                            {
-                                Some(day_index)
+                    let sx = block
+                        .body
+                        .code_scroll
+                        .map_or(0.0, |cs| self.overlays.code_scroll_x_for(&block.block_id, cs));
+                    for h in self.flow.database_authoring_hits(&block.block_id) {
+                        let hx = if h.scrolls_x { lx + sx } else { lx };
+                        if !h.rect.contains(hx, ly) {
+                            continue;
+                        }
+                        match &h.kind {
+                            DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index } => {
+                                hit_target = Some((block.block_id.clone(), *day_index));
                             }
-                            _ => None,
-                        })
-                    {
-                        hit_target = Some((block.block_id.clone(), day_idx));
+                            DatabaseAuthoringHitKind::KanbanLaneDropTarget { bucket_key, .. } => {
+                                kanban_target = Some((block.block_id.clone(), bucket_key.clone()));
+                            }
+                            _ => {}
+                        }
                     }
                     break;
                 }
@@ -584,21 +589,26 @@ impl PlaygroundView {
         }
         let mut changed = false;
         for (bid, st) in &mut self.flow.database_state.ui_states {
-            let desired = hit_target
+            let desired_day = hit_target
                 .as_ref()
                 .and_then(|(hb, d)| (hb == bid).then_some(*d));
-            if st.calendar_hovered_day != desired {
-                st.calendar_hovered_day = desired;
+            if st.calendar_hovered_day != desired_day {
+                st.calendar_hovered_day = desired_day;
+                changed = true;
+            }
+            let desired_lane = kanban_target
+                .as_ref()
+                .and_then(|(hb, k)| (hb == bid).then(|| k.clone()));
+            if st.kanban_hovered_lane != desired_lane {
+                st.kanban_hovered_lane = desired_lane;
                 changed = true;
             }
         }
-        if let Some((hb, d)) = hit_target
-            && self
-                .flow
-                .database_state
-                .set_calendar_hovered_day(&hb, Some(d))
-        {
-            changed = true;
+        if let Some((hb, d)) = hit_target {
+            changed |= self.flow.database_state.set_calendar_hovered_day(&hb, Some(d));
+        }
+        if let Some((hb, k)) = kanban_target {
+            changed |= self.flow.database_state.set_kanban_hovered_lane(&hb, Some(k));
         }
         if changed {
             self.env_rev += 1;

@@ -21,7 +21,7 @@ use crate::{
     room_client::DocState,
 };
 
-fn build_e2e_database_doc() -> (DocState, String) {
+pub(super) fn build_e2e_database_doc() -> (DocState, String) {
     let mut doc = DocState::new("e2e-db-auth", 77).expect("doc");
     doc.workspace.initialize_meta().unwrap();
     doc.workspace

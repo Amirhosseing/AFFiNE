@@ -12,17 +12,37 @@ use super::{
     CalendarEntry, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitKind,
     DatabaseHitTarget, InlineAxis, create_calendar_month_layout, isolate_ltr, local_day_index,
     render::{DatabasePrim, DbRenderCtx},
-    resolve_rich_text_plain, resolve_tag_accent, resolve_tag_color,
+    resolve_rich_text_plain, resolve_tag_accent,
 };
 
 const PAD_X: f32 = 8.0;
-const NAV_HEIGHT: f32 = 30.0;
-const WEEKDAY_HEADER_HEIGHT: f32 = 24.0;
-const DAY_NUMBER_HEIGHT: f32 = 22.0;
-const EVENT_CHIP_HEIGHT: f32 = 18.0;
+const NAV_HEIGHT: f32 = 36.0;
+const WEEKDAY_HEADER_HEIGHT: f32 = 26.0;
+const DAY_NUMBER_HEIGHT: f32 = 24.0;
+const EVENT_CHIP_HEIGHT: f32 = 22.0;
 const EVENT_CHIP_GAP: f32 = 3.0;
-const MIN_WEEK_HEIGHT: f32 = 64.0;
+const MIN_WEEK_HEIGHT: f32 = 80.0;
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Format Calendar toolbar month title matching `calendar/pc/view.ts` (`month: 'long', year: 'numeric'`).
+pub(crate) fn format_calendar_month_title(year: i32, month: u32) -> String {
+    let idx = month.saturating_sub(1).min(11) as usize;
+    format!("{} {year}", MONTH_NAMES[idx])
+}
 
 pub use super::calendar_edit::resolve_calendar_display_month;
 
@@ -139,11 +159,11 @@ pub(super) fn render_calendar_view(
     let actual_grid_w = col_w * 7.0;
     let axis = InlineAxis::new(ctx.direction, actual_grid_w);
 
-    // 1. Month navigation bar: `YYYY-MM` + `< | Today | >` (mirrored in RTL; >= 44pt on Phone).
+    // 1. Month navigation bar: `"March 2026"` + `< | Today | >` (`calendar/pc/styles.ts`).
     let mut y = top_y;
     let nav_h = if is_phone { 44.0 } else { NAV_HEIGHT };
-    let btn_h = if is_phone { 44.0 } else { 26.0 };
-    let (step_w, today_w) = if is_phone { (44.0, 62.0) } else { (28.0, 54.0) };
+    let btn_h = if is_phone { 44.0 } else { 28.0 };
+    let (step_w, today_w) = if is_phone { (44.0, 62.0) } else { (28.0, 56.0) };
     let nav_buttons: [(&str, f32, DatabaseHitKind); 3] = if ctx.direction.is_rtl() {
         [
             (">", step_w, DatabaseHitKind::CalendarNextMonth),
@@ -157,9 +177,10 @@ pub(super) fn render_calendar_view(
             (">", step_w, DatabaseHitKind::CalendarNextMonth),
         ]
     };
-    let month_label = isolate_ltr(&format!("{year:04}-{month:02}"));
+    let month_label = isolate_ltr(&format_calendar_month_title(year, month));
+    let month_w = (actual_grid_w - 140.0).clamp(140.0, 220.0);
     let (month_x, month_align) = if ctx.direction.is_rtl() {
-        (PAD_X + (actual_grid_w - 140.0).max(0.0), InlineAlign::Right)
+        (PAD_X + (actual_grid_w - month_w).max(0.0), InlineAlign::Right)
     } else {
         (PAD_X, InlineAlign::Left)
     };
@@ -173,7 +194,7 @@ pub(super) fn render_calendar_view(
         ),
         month_x,
         y,
-        140.0,
+        month_w,
         nav_h,
         month_align,
     ));
@@ -189,9 +210,9 @@ pub(super) fn render_calendar_view(
         let rect = FlowRect::new(bx, btn_y, bw, btn_h);
         prims.push(DatabasePrim::Quad {
             rect,
-            fill: Some(ctx.palette.background_secondary),
+            fill: Some(ctx.palette.background),
             border: Some(ctx.palette.border),
-            radius: if is_phone { 8.0 } else { 5.0 },
+            radius: if is_phone { 8.0 } else { 6.0 },
             dashed: false,
         });
         if label == "<" || label == ">" {
@@ -210,7 +231,7 @@ pub(super) fn render_calendar_view(
             prims.push(DatabasePrim::Icon {
                 rect: icon_rect,
                 icon,
-                color: ctx.palette.text_primary,
+                color: ctx.palette.icon,
             });
         } else {
             prims.push(ctx.single_line_clipped(
@@ -219,7 +240,7 @@ pub(super) fn render_calendar_view(
                     FONT_SANS,
                     TYPOGRAPHY.font_xs_px + 1.0,
                     500.0,
-                    ctx.palette.text_primary,
+                    ctx.palette.brand,
                 ),
                 rect.x,
                 rect.y,
@@ -235,9 +256,16 @@ pub(super) fn render_calendar_view(
         });
         bx += bw + 6.0;
     }
-    y += nav_h + 6.0;
+    y += nav_h + 8.0;
 
-    // 2. Weekday header row (mirrored in RTL via `InlineAxis::map_col_span`).
+    // 2. Weekday header row (`calendar/pc/styles.ts`: transparent borderless labels).
+    let weekday_align = if is_phone {
+        InlineAlign::Center
+    } else if ctx.direction.is_rtl() {
+        InlineAlign::Right
+    } else {
+        InlineAlign::Left
+    };
     for (col_idx, name) in WEEKDAYS.iter().enumerate() {
         let visual_col = axis.map_col_span(7, col_idx, 1);
         let rect = FlowRect::new(
@@ -246,13 +274,6 @@ pub(super) fn render_calendar_view(
             col_w,
             WEEKDAY_HEADER_HEIGHT,
         );
-        prims.push(DatabasePrim::Quad {
-            rect,
-            fill: Some(ctx.palette.background_secondary),
-            border: Some(ctx.palette.border),
-            radius: 0.0,
-            dashed: false,
-        });
         prims.push(ctx.single_line_clipped(
             name,
             InlineStyle::new(
@@ -261,11 +282,11 @@ pub(super) fn render_calendar_view(
                 500.0,
                 ctx.palette.text_secondary,
             ),
-            rect.x + 4.0,
+            rect.x + 6.0,
             rect.y,
-            (rect.w - 8.0).max(1.0),
+            (rect.w - 12.0).max(1.0),
             WEEKDAY_HEADER_HEIGHT,
-            InlineAlign::Center,
+            weekday_align,
         ));
     }
     y += WEEKDAY_HEADER_HEIGHT;
@@ -511,6 +532,16 @@ pub(super) fn render_calendar_view(
     }
 
     // 3b. Desktop / Tablet full week rows, multi-day range segments, and single-day entries.
+    let grid_border = ctx.palette.border.opacity(0.58);
+    let chip_tint_alpha = match ctx.theme {
+        crate::theme::PlaygroundTheme::Light => 0.12,
+        crate::theme::PlaygroundTheme::Dark => 0.22,
+    };
+    let grid_top_y = y;
+    prims.push(DbRenderCtx::hairline(
+        FlowRect::new(PAD_X, grid_top_y, actual_grid_w, 1.0),
+        grid_border,
+    ));
     for (week_index, week) in layout.weeks.iter().enumerate() {
         let max_slots = week
             .iter()
@@ -518,7 +549,7 @@ pub(super) fn render_calendar_view(
             .max()
             .unwrap_or(0);
         let week_h =
-            (DAY_NUMBER_HEIGHT + max_slots as f32 * (EVENT_CHIP_HEIGHT + EVENT_CHIP_GAP) + 8.0)
+            (DAY_NUMBER_HEIGHT + max_slots as f32 * (EVENT_CHIP_HEIGHT + EVENT_CHIP_GAP) + 10.0)
                 .max(MIN_WEEK_HEIGHT);
 
         // Day cells.
@@ -532,23 +563,32 @@ pub(super) fn render_calendar_view(
                 .calendar_drag
                 .as_ref()
                 .is_some_and(|d| d.target_day == day.day_index);
-            prims.push(DatabasePrim::Quad {
-                rect: cell_rect,
-                fill: Some(if is_drag_target {
-                    ctx.palette.brand.opacity(0.14)
-                } else if day.in_month {
-                    ctx.palette.background
-                } else {
-                    ctx.palette.background_secondary.opacity(0.45)
-                }),
-                border: Some(if is_drag_target {
-                    ctx.palette.brand
-                } else {
-                    ctx.palette.border
-                }),
-                radius: 0.0,
-                dashed: false,
-            });
+            let cell_fill = if is_drag_target {
+                Some(ctx.palette.brand.opacity(0.10))
+            } else if is_today {
+                Some(ctx.palette.brand.opacity(0.06))
+            } else if !day.in_month {
+                Some(ctx.palette.background_secondary.opacity(0.45))
+            } else {
+                None
+            };
+            if cell_fill.is_some() || is_drag_target {
+                prims.push(DatabasePrim::Quad {
+                    rect: cell_rect,
+                    fill: cell_fill,
+                    border: is_drag_target.then_some(ctx.palette.brand),
+                    radius: 0.0,
+                    dashed: false,
+                });
+            }
+            prims.push(DbRenderCtx::hairline(
+                FlowRect::new(cell_rect.right() - 1.0, cell_rect.y, 1.0, cell_rect.h),
+                grid_border,
+            ));
+            prims.push(DbRenderCtx::hairline(
+                FlowRect::new(cell_rect.x, cell_rect.bottom() - 1.0, cell_rect.w, 1.0),
+                grid_border,
+            ));
             let show_plus = is_today
                 || is_drag_target
                 || ctx.ui_state.calendar_selected_day == Some(day.day_index)
@@ -570,71 +610,64 @@ pub(super) fn render_calendar_view(
             });
             let day_label = isolate_ltr(&day.day.to_string());
             let day_ink = if is_today {
-                ctx.palette.on_accent
+                ctx.palette.brand
             } else if day.in_month {
                 ctx.palette.text_primary
             } else {
-                ctx.palette.text_secondary
+                ctx.palette.text_secondary.opacity(0.6)
             };
-            if is_today {
-                let badge_x = if ctx.direction.is_rtl() {
-                    cell_rect.x + 4.0
-                } else {
-                    cell_rect.right() - 24.0
-                };
-                prims.push(DatabasePrim::Quad {
-                    rect: FlowRect::new(badge_x, cell_rect.y + 3.0, 20.0, 18.0),
-                    fill: Some(ctx.palette.brand),
-                    border: None,
-                    radius: 9.0,
-                    dashed: false,
-                });
-                prims.push(ctx.single_line_clipped(
-                    &day_label,
-                    InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 600.0, day_ink),
-                    badge_x,
-                    cell_rect.y + 3.0,
-                    20.0,
-                    18.0,
-                    InlineAlign::Center,
-                ));
+            let day_align = if ctx.direction.is_rtl() {
+                InlineAlign::Left
             } else {
-                let day_align = if ctx.direction.is_rtl() {
-                    InlineAlign::Left
-                } else {
-                    InlineAlign::Right
-                };
-                prims.push(ctx.single_line_clipped(
-                    &day_label,
-                    InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, day_ink),
-                    cell_rect.x + 5.0,
-                    cell_rect.y + 2.0,
-                    (cell_rect.w - 10.0).max(1.0),
-                    DAY_NUMBER_HEIGHT,
-                    day_align,
-                ));
-            }
+                InlineAlign::Right
+            };
+            prims.push(ctx.single_line_clipped(
+                &day_label,
+                InlineStyle::new(
+                    FONT_SANS,
+                    TYPOGRAPHY.font_xs_px,
+                    if is_today { 600.0 } else { 500.0 },
+                    day_ink,
+                ),
+                cell_rect.x + 6.0,
+                cell_rect.y + 3.0,
+                (cell_rect.w - 12.0).max(1.0),
+                DAY_NUMBER_HEIGHT,
+                day_align,
+            ));
 
             // Single-day event chips stacked below any range segments in this day.
             let mut chip_y = y
                 + DAY_NUMBER_HEIGHT
                 + day.segment_slots as f32 * (EVENT_CHIP_HEIGHT + EVENT_CHIP_GAP);
             for entry in &day.entries {
-                let (bg, ink) = entry.color.as_deref().map_or(
-                    (ctx.palette.brand.opacity(0.18), ctx.palette.text_primary),
-                    |c| resolve_tag_color(c, ctx.theme),
-                );
+                let accent = entry
+                    .color
+                    .as_deref()
+                    .map_or(ctx.palette.brand, |c| resolve_tag_accent(c, ctx.theme));
                 let chip_rect = FlowRect::new(
-                    cell_rect.x + 3.0,
+                    cell_rect.x + 4.0,
                     chip_y,
-                    (cell_rect.w - 6.0).max(1.0),
+                    (cell_rect.w - 8.0).max(1.0),
                     EVENT_CHIP_HEIGHT,
                 );
                 prims.push(DatabasePrim::Quad {
                     rect: chip_rect,
-                    fill: Some(bg),
+                    fill: Some(accent.opacity(chip_tint_alpha)),
                     border: None,
                     radius: 4.0,
+                    dashed: false,
+                });
+                let bar_x = if ctx.direction.is_rtl() {
+                    chip_rect.right() - 3.0
+                } else {
+                    chip_rect.x
+                };
+                prims.push(DatabasePrim::Quad {
+                    rect: FlowRect::new(bar_x, chip_rect.y + 2.0, 3.0, EVENT_CHIP_HEIGHT - 4.0),
+                    fill: Some(accent),
+                    border: None,
+                    radius: 1.5,
                     dashed: false,
                 });
                 let event_align = if ctx.direction.is_rtl() {
@@ -644,10 +677,10 @@ pub(super) fn render_calendar_view(
                 };
                 prims.push(ctx.single_line_clipped(
                     &entry.title,
-                    InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px - 1.0, 500.0, ink),
-                    chip_rect.x + 4.0,
+                    InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ctx.palette.text_primary),
+                    chip_rect.x + 6.0,
                     chip_rect.y,
-                    (chip_rect.w - 8.0).max(1.0),
+                    (chip_rect.w - 10.0).max(1.0),
                     EVENT_CHIP_HEIGHT,
                     event_align,
                 ));
@@ -689,23 +722,24 @@ pub(super) fn render_calendar_view(
             let visual_start = axis.map_col_span(7, seg.start_index, seg.span);
             let seg_x = PAD_X
                 + visual_start as f32 * col_w
-                + if seg.starts_before_week { 0.0 } else { 3.0 };
-            let seg_right_trim = if seg.ends_after_week { 0.0 } else { 3.0 };
+                + if seg.starts_before_week { 0.0 } else { 4.0 };
+            let seg_right_trim = if seg.ends_after_week { 0.0 } else { 4.0 };
             let seg_w = (seg.span as f32 * col_w
-                - if seg.starts_before_week { 0.0 } else { 3.0 }
+                - if seg.starts_before_week { 0.0 } else { 4.0 }
                 - seg_right_trim)
                 .max(8.0);
             let seg_y =
                 y + DAY_NUMBER_HEIGHT + seg.slot as f32 * (EVENT_CHIP_HEIGHT + EVENT_CHIP_GAP);
-            let (bg, ink) = seg.entry.color.as_deref().map_or(
-                (ctx.palette.brand.opacity(0.24), ctx.palette.text_primary),
-                |c| resolve_tag_color(c, ctx.theme),
-            );
+            let accent = seg
+                .entry
+                .color
+                .as_deref()
+                .map_or(ctx.palette.brand, |c| resolve_tag_accent(c, ctx.theme));
             let seg_rect = FlowRect::new(seg_x, seg_y, seg_w, EVENT_CHIP_HEIGHT);
             prims.push(DatabasePrim::Quad {
                 rect: seg_rect,
-                fill: Some(bg),
-                border: Some(ctx.palette.brand.opacity(0.4)),
+                fill: Some(accent.opacity(chip_tint_alpha)),
+                border: None,
                 radius: if seg.starts_before_week && seg.ends_after_week {
                     0.0
                 } else {
@@ -713,6 +747,20 @@ pub(super) fn render_calendar_view(
                 },
                 dashed: false,
             });
+            if !seg.starts_before_week {
+                let bar_x = if ctx.direction.is_rtl() {
+                    seg_rect.right() - 3.0
+                } else {
+                    seg_rect.x
+                };
+                prims.push(DatabasePrim::Quad {
+                    rect: FlowRect::new(bar_x, seg_rect.y + 2.0, 3.0, EVENT_CHIP_HEIGHT - 4.0),
+                    fill: Some(accent),
+                    border: None,
+                    radius: 1.5,
+                    dashed: false,
+                });
+            }
             let seg_align = if ctx.direction.is_rtl() {
                 InlineAlign::Right
             } else {
@@ -720,10 +768,10 @@ pub(super) fn render_calendar_view(
             };
             prims.push(ctx.single_line_clipped(
                 &seg.entry.title,
-                InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px - 1.0, 500.0, ink),
-                seg_rect.x + 5.0,
+                InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ctx.palette.text_primary),
+                seg_rect.x + 7.0,
                 seg_rect.y,
-                (seg_rect.w - 10.0).max(1.0),
+                (seg_rect.w - 12.0).max(1.0),
                 EVENT_CHIP_HEIGHT,
                 seg_align,
             ));
@@ -740,7 +788,28 @@ pub(super) fn render_calendar_view(
 
         y += week_h;
     }
+    prims.push(DbRenderCtx::hairline(
+        FlowRect::new(PAD_X, grid_top_y, 1.0, (y - grid_top_y).max(1.0)),
+        grid_border,
+    ));
 
     let max_scroll_x = (actual_grid_w + 2.0 * PAD_X - ctx.width).max(0.0).ceil();
     (y - top_y, max_scroll_x, prims, hits, authoring_hits, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_calendar_month_title;
+
+    #[test]
+    fn calendar_month_title_uses_natural_english_month_names() {
+        for (year, month, expected) in [
+            (2026, 1, "January 2026"),
+            (2026, 3, "March 2026"),
+            (2026, 9, "September 2026"),
+            (2026, 12, "December 2026"),
+        ] {
+            assert_eq!(format_calendar_month_title(year, month), expected);
+        }
+    }
 }

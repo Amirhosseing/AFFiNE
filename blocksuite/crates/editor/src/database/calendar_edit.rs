@@ -72,15 +72,15 @@ pub(super) fn render_calendar_day_controls(
     if show_plus {
         prims.push(DatabasePrim::Quad {
             rect: plus_rect,
-            fill: Some(ctx.palette.background_secondary),
-            border: Some(ctx.palette.border),
+            fill: Some(ctx.palette.brand.opacity(0.12)),
+            border: None,
             radius: 4.0,
             dashed: false,
         });
         prims.push(DatabasePrim::Icon {
             rect: FlowRect::new(plus_rect.x + 3.0, plus_rect.y + 3.0, 12.0, 12.0),
             icon: crate::theme::IconPaint::named("PlusIcon"),
-            color: ctx.palette.icon,
+            color: ctx.palette.brand,
         });
     }
     authoring_hits.push(DatabaseAuthoringHit {

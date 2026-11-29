@@ -144,6 +144,8 @@ pub struct DatabaseUiState {
     pub calendar_selected_day: Option<i64>,
     /// Hovered local day index in Desktop Calendar month view (reveals day `+` button).
     pub calendar_hovered_day: Option<i64>,
+    /// Hovered bucket key in Desktop Kanban view (reveals lane footer `+ Add` button).
+    pub kanban_hovered_lane: Option<String>,
     /// Horizontal scroll offset (whole px) for the touch database view tab strip.
     pub view_tabs_scroll_px: i32,
     /// One-shot hint set when switching `active_view_id` so the next layout pass brings the newly
@@ -203,6 +205,20 @@ impl DatabaseFlowState {
             return false;
         }
         entry.calendar_hovered_day = day_index;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn set_kanban_hovered_lane(
+        &mut self,
+        block_id: &str,
+        bucket_key: Option<String>,
+    ) -> bool {
+        let entry = self.ui_states.entry(block_id.to_string()).or_default();
+        if entry.kanban_hovered_lane == bucket_key {
+            return false;
+        }
+        entry.kanban_hovered_lane = bucket_key;
         self.revision = self.revision.wrapping_add(1);
         true
     }

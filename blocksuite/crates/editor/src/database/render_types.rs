@@ -92,6 +92,22 @@ pub(super) struct DbRenderCtx<'a> {
 }
 
 impl DbRenderCtx<'_> {
+    pub(super) fn inside_border(&self) -> Hsla {
+        self.theme
+            .css_var("--affine-v2-layer-insideBorder-border")
+            .unwrap_or(self.palette.border)
+    }
+
+    pub(super) fn hairline(rect: FlowRect, color: Hsla) -> DatabasePrim {
+        DatabasePrim::Quad {
+            rect,
+            fill: Some(color),
+            border: None,
+            radius: 0.0,
+            dashed: false,
+        }
+    }
+
     pub(super) fn inline(
         &self,
         text: &str,

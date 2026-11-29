@@ -1,5 +1,6 @@
 mod bench;
 mod database_authoring_evidence;
+mod db_visual_evidence;
 mod demo;
 mod edgeless_evidence;
 mod edgeless_selection_evidence;
@@ -491,6 +492,26 @@ fn main() -> Result<()> {
                 args.next()
                     .context("render-db-authoring-evidence requires an output directory")?,
             ))
+        }
+        "render-db-visual-evidence" => {
+            let dir = PathBuf::from(
+                args.next()
+                    .context("render-db-visual-evidence requires an output directory")?,
+            );
+            let mut prefix = "after".to_string();
+            let mut include_phone = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--prefix" => {
+                        prefix = args.next().context("--prefix requires a value")?;
+                    }
+                    "--phone" => {
+                        include_phone = true;
+                    }
+                    other => bail!("unknown render-db-visual-evidence argument {other:?}"),
+                }
+            }
+            db_visual_evidence::render_db_visual_evidence(&dir, &prefix, include_phone)
         }
         "render-editor-media-evidence" => {
             media_evidence::render_editor_media_evidence(&PathBuf::from(

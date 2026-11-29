@@ -4,7 +4,7 @@ use blocksuite_playground_doc::read::{DatabaseColumn, DatabaseGroupBy};
 
 use crate::{
     block_flow::{FlowRect, InlineAlign, InlineStyle},
-    theme::{FONT_SANS, TYPOGRAPHY},
+    theme::{FONT_SANS, IconPaint, TYPOGRAPHY},
 };
 
 use super::{
@@ -15,10 +15,10 @@ use super::{
     resolve_tag_color,
 };
 
-const LANE_WIDTH: f32 = 240.0;
+const LANE_WIDTH: f32 = 260.0;
 const LANE_GAP: f32 = 12.0;
-const LANE_PAD: f32 = 10.0;
-const CARD_GAP: f32 = 8.0;
+const LANE_PAD: f32 = 4.0;
+const CARD_GAP: f32 = 12.0;
 const PAD_X: f32 = 8.0;
 
 #[allow(clippy::type_complexity)]
@@ -127,35 +127,43 @@ pub(super) fn render_kanban_view(
 
     for &b_idx in &ordered_lanes {
         let bucket = &buckets[b_idx];
-        let lane_start_idx = prims.len();
         let is_drag_target = ctx
             .ui_state
             .authoring
             .kanban_drag
             .as_ref()
             .is_some_and(|d| d.target_bucket_key == bucket.key);
-        prims.push(DatabasePrim::Quad {
-            rect: FlowRect::new(lane_x, top_y, LANE_WIDTH, 110.0),
-            fill: Some(ctx.palette.background_secondary),
-            border: Some(if is_drag_target {
-                ctx.palette.brand
-            } else {
-                ctx.palette.border
-            }),
-            radius: 8.0,
-            dashed: false,
+        let is_hovered_lane = ctx
+            .ui_state
+            .kanban_hovered_lane
+            .as_deref()
+            .is_some_and(|k| k == bucket.key);
+        let show_lane_ops =
+            ctx.form_factor.is_touch_form_factor() || is_hovered_lane || is_drag_target;
+
+        // Reserve optional drag-target highlight slot (`kanban/pc/group.ts`: borderless transparent lane).
+        let lane_highlight_idx = is_drag_target.then(|| {
+            let idx = prims.len();
+            prims.push(DatabasePrim::Quad {
+                rect: FlowRect::new(lane_x, top_y, LANE_WIDTH, 110.0),
+                fill: Some(ctx.palette.brand.opacity(0.06)),
+                border: Some(ctx.palette.brand),
+                radius: 8.0,
+                dashed: false,
+            });
+            idx
         });
 
-        let mut cy = top_y + LANE_PAD;
-        // Lane header: colored tag pill + card count.
+        let mut cy = top_y + 6.0;
+        // Lane header (`group-header`: 32px, colored tag pill + 20x20 count badge + hover `+`/`⋯`).
         let (pill_bg, pill_ink) = bucket
             .color
             .as_deref()
             .map_or((ctx.palette.hover, ctx.palette.text_primary), |c| {
                 resolve_tag_color(c, ctx.theme)
             });
-        let pill_style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 600.0, pill_ink);
-        let max_pill_w = (LANE_WIDTH - 56.0).max(24.0);
+        let pill_style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px + 1.0, 500.0, pill_ink);
+        let max_pill_w = (LANE_WIDTH - 92.0).max(24.0);
         let (_, pill_layout) = ctx.truncate_text(
             &bucket.label,
             pill_style,
@@ -187,26 +195,64 @@ pub(super) fn render_kanban_view(
             )),
         });
 
-        let count_str = bucket.rows.len().to_string();
-        let count_x = if ctx.direction.is_rtl() {
-            lane_x + LANE_PAD
-        } else {
-            pill_x + pill_w + 8.0
-        };
-        prims.push(ctx.single_line_clipped(
-            &count_str,
-            InlineStyle::new(
-                FONT_SANS,
-                TYPOGRAPHY.font_xs_px,
-                500.0,
-                ctx.palette.text_secondary,
-            ),
-            count_x,
-            cy,
-            28.0,
-            22.0,
-            InlineAlign::Left,
-        ));
+        if !bucket.rows.is_empty() {
+            let count_str = bucket.rows.len().to_string();
+            let count_x = if ctx.direction.is_rtl() {
+                pill_x - 28.0
+            } else {
+                pill_x + pill_w + 8.0
+            };
+            let count_rect = FlowRect::new(count_x, cy + 1.0, 20.0, 20.0);
+            prims.push(DatabasePrim::Quad {
+                rect: count_rect,
+                fill: Some(ctx.palette.background_secondary),
+                border: None,
+                radius: 4.0,
+                dashed: false,
+            });
+            prims.push(ctx.single_line_clipped(
+                &count_str,
+                InlineStyle::new(
+                    FONT_SANS,
+                    TYPOGRAPHY.font_xs_px,
+                    500.0,
+                    ctx.palette.text_secondary,
+                ),
+                count_rect.x,
+                count_rect.y,
+                count_rect.w,
+                count_rect.h,
+                InlineAlign::Center,
+            ));
+        }
+
+        if !ctx.mobile_readonly && show_lane_ops {
+            let ops_x = if ctx.direction.is_rtl() {
+                lane_x + LANE_PAD
+            } else {
+                lane_x + LANE_WIDTH - LANE_PAD - 44.0
+            };
+            let plus_rect = FlowRect::new(ops_x, cy + 1.0, 20.0, 20.0);
+            let more_rect = FlowRect::new(ops_x + 22.0, cy + 1.0, 20.0, 20.0);
+            prims.push(DatabasePrim::Icon {
+                rect: FlowRect::new(plus_rect.x + 3.0, plus_rect.y + 3.0, 14.0, 14.0),
+                icon: IconPaint::named("PlusIcon"),
+                color: ctx.palette.icon,
+            });
+            prims.push(DatabasePrim::Icon {
+                rect: FlowRect::new(more_rect.x + 3.0, more_rect.y + 3.0, 14.0, 14.0),
+                icon: IconPaint::named("MoreHorizontalIcon"),
+                color: ctx.palette.icon,
+            });
+            authoring_hits.push(DatabaseAuthoringHit {
+                rect: plus_rect,
+                kind: DatabaseAuthoringHitKind::KanbanAddRowInGroup {
+                    column_id: group_by.column_id.clone(),
+                    seed_value: bucket.seed_value.clone(),
+                },
+                scrolls_x: true,
+            });
+        }
         cy += 30.0;
 
         // Cards inside this lane.
@@ -231,30 +277,49 @@ pub(super) fn render_kanban_view(
             cy += card_h + CARD_GAP;
         }
 
-        // Desktop "+ New record" footer button inside each Kanban lane.
+        // Lane footer `+ Add` trigger (`kanban/pc/group.ts`: always reserves 28px height so
+        // hovering never shifts document flow; painted only on lane hover or touch form factors).
         if !ctx.mobile_readonly {
-            let add_rect = FlowRect::new(lane_x + LANE_PAD, cy, card_w, 26.0);
-            prims.push(DatabasePrim::Quad {
-                rect: add_rect,
-                fill: Some(ctx.palette.background.opacity(0.6)),
-                border: Some(ctx.palette.border),
-                radius: 5.0,
-                dashed: false,
-            });
-            prims.push(ctx.single_line_clipped(
-                "+ New record",
-                InlineStyle::new(
-                    FONT_SANS,
-                    TYPOGRAPHY.font_xs_px,
-                    500.0,
-                    ctx.palette.text_secondary,
-                ),
-                add_rect.x + 8.0,
-                add_rect.y,
-                (add_rect.w - 16.0).max(1.0),
-                26.0,
-                align,
-            ));
+            let add_h = 28.0_f32;
+            let add_rect = FlowRect::new(lane_x + LANE_PAD, cy, card_w, add_h);
+            if show_lane_ops {
+                prims.push(DatabasePrim::Quad {
+                    rect: add_rect,
+                    fill: Some(ctx.palette.hover),
+                    border: None,
+                    radius: 4.0,
+                    dashed: false,
+                });
+                let icon_x = if ctx.direction.is_rtl() {
+                    add_rect.right() - 20.0
+                } else {
+                    add_rect.x + 6.0
+                };
+                prims.push(DatabasePrim::Icon {
+                    rect: FlowRect::new(icon_x, add_rect.y + 7.0, 14.0, 14.0),
+                    icon: IconPaint::named("PlusIcon"),
+                    color: ctx.palette.icon,
+                });
+                let text_x = if ctx.direction.is_rtl() {
+                    add_rect.x + 6.0
+                } else {
+                    add_rect.x + 24.0
+                };
+                prims.push(ctx.single_line_clipped(
+                    "Add",
+                    InlineStyle::new(
+                        FONT_SANS,
+                        TYPOGRAPHY.font_xs_px + 1.0,
+                        400.0,
+                        ctx.palette.text_secondary,
+                    ),
+                    text_x,
+                    add_rect.y,
+                    (add_rect.w - 30.0).max(1.0),
+                    add_h,
+                    align,
+                ));
+            }
             authoring_hits.push(DatabaseAuthoringHit {
                 rect: add_rect,
                 kind: DatabaseAuthoringHitKind::KanbanAddRowInGroup {
@@ -263,11 +328,13 @@ pub(super) fn render_kanban_view(
                 },
                 scrolls_x: true,
             });
-            cy += 26.0 + CARD_GAP;
+            cy += add_h + CARD_GAP;
         }
 
         let lane_h = (cy - top_y + LANE_PAD - CARD_GAP).max(110.0);
-        if let Some(DatabasePrim::Quad { rect, .. }) = prims.get_mut(lane_start_idx) {
+        if let Some(idx) = lane_highlight_idx
+            && let Some(DatabasePrim::Quad { rect, .. }) = prims.get_mut(idx)
+        {
             rect.h = lane_h;
         }
         if !ctx.mobile_readonly {

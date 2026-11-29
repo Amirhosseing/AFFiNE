@@ -608,10 +608,11 @@ fn kanban_nonselect_seed_and_cross_lane_drag_work_in_single_undo_step() {
 
 #[test]
 fn kanban_long_card_title_wraps_in_box_and_places_end_caret_on_second_line() {
+    const LONG_TITLE: &str = "Column Schema & Type Switcher Implementation";
     let (mut state, db_id) = seed_authoring_doc(false);
     {
         let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
-        page.set_database_row_title(&db_id, "row-1", "Column Schema & Type Switcher", 18)
+        page.set_database_row_title(&db_id, "row-1", LONG_TITLE, 18)
             .unwrap();
         page.add_database_row_with_cells(
             &db_id,
@@ -732,7 +733,7 @@ fn kanban_long_card_title_wraps_in_box_and_places_end_caret_on_second_line() {
                 w,
                 cx,
             );
-            let end = "Column Schema & Type Switcher".encode_utf16().count();
+            let end = LONG_TITLE.encode_utf16().count();
             v.set_selected_text_range(end..end, w, cx);
         })
         .unwrap();
@@ -752,11 +753,11 @@ fn kanban_long_card_title_wraps_in_box_and_places_end_caret_on_second_line() {
                 "display and edit modes must share identical multi-line title height"
             );
             let rich_hit = v.flow.database_active_cell_rich(&db_id).expect("rich_hit");
-            let end_u16 = "Column Schema & Type Switcher".encode_utf16().count();
+            let end_u16 = LONG_TITLE.encode_utf16().count();
             let (_cx_off, caret_line) = rich_hit.text.caret(end_u16);
             assert_eq!(
                 caret_line, 1,
-                "end of 'Column Schema & Type Switcher' must sit on wrapped line 1 (second line)"
+                "end of LONG_TITLE must sit on wrapped line 1 (second line)"
             );
             let ime_bounds = v
                 .database_authoring_input_bounds(end_u16..end_u16, w)
