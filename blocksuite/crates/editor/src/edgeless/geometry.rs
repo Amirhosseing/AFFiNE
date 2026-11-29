@@ -1,6 +1,78 @@
 //! Pure geometry, rotated resize, Shift constraints, and connector port snapping for Edgeless.
 
+use ui::CursorStyle;
+
 use super::{HandleKind, SpatialItemInfo, SpatialItemKind, WorldRect};
+
+/// Allowed resize handles for the active Edgeless selection box, matching BlockSuite `ResizeMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeMode {
+    /// Only left and right edges (e.g. `Note`).
+    Edge,
+    /// All four corners and all four edges (e.g. `Shape`, `Frame`).
+    All,
+    /// No rectangular resize handles (e.g. `Connector`).
+    None,
+    /// Only the four corners (e.g. `SurfaceBlock`, `Group`, `Brush`, multi-selection).
+    Corner,
+    /// Left and right edges plus the four corners (e.g. `EdgelessText`, `SurfaceText`).
+    EdgeAndCorner,
+}
+
+impl ResizeMode {
+    pub fn allows_handle(self, handle: HandleKind) -> bool {
+        match self {
+            Self::Edge => matches!(handle, HandleKind::E | HandleKind::W),
+            Self::All => matches!(
+                handle,
+                HandleKind::NW
+                    | HandleKind::N
+                    | HandleKind::NE
+                    | HandleKind::E
+                    | HandleKind::SE
+                    | HandleKind::S
+                    | HandleKind::SW
+                    | HandleKind::W
+            ),
+            Self::None => false,
+            Self::Corner => matches!(
+                handle,
+                HandleKind::NW | HandleKind::NE | HandleKind::SE | HandleKind::SW
+            ),
+            Self::EdgeAndCorner => matches!(
+                handle,
+                HandleKind::NW
+                    | HandleKind::NE
+                    | HandleKind::SE
+                    | HandleKind::SW
+                    | HandleKind::E
+                    | HandleKind::W
+            ),
+        }
+    }
+}
+
+/// Map a selection handle and element rotation angle (degrees) to the rotated cursor style,
+/// matching BlockSuite's `getRotatedResizeCursor` 45-degree sector mapping.
+pub fn edgeless_handle_cursor(handle: HandleKind, rotate_deg: f32) -> CursorStyle {
+    let base = match handle {
+        HandleKind::E | HandleKind::W => 0.0_f32,
+        HandleKind::NW | HandleKind::SE => 45.0_f32,
+        HandleKind::N | HandleKind::S => 90.0_f32,
+        HandleKind::NE | HandleKind::SW => 135.0_f32,
+        HandleKind::Rotate | HandleKind::DragHandle => return CursorStyle::OpenHand,
+        HandleKind::ConnectorStart | HandleKind::ConnectorEnd => return CursorStyle::Crosshair,
+    };
+    let norm = rotate_deg.rem_euclid(360.0);
+    let sector = ((((base + norm) / 45.0).round() as i32).rem_euclid(4)) * 45;
+    match sector {
+        0 => CursorStyle::ResizeLeftRight,
+        45 => CursorStyle::ResizeUpLeftDownRight,
+        90 => CursorStyle::ResizeUpDown,
+        135 => CursorStyle::ResizeUpRightDownLeft,
+        _ => CursorStyle::Arrow,
+    }
+}
 
 pub fn rotate_point_around(x: f32, y: f32, cx: f32, cy: f32, deg: f32) -> (f32, f32) {
     if deg.abs() < 1e-4 {
@@ -451,5 +523,58 @@ mod tests {
         // Frame border snaps when outside inner items.
         let (id_f, _, _) = snap_connector_port_on_items(&items, 4.0, 200.0, 1.0, None).unwrap();
         assert_eq!(id_f, "frame1");
+    }
+
+    #[test]
+    fn rotated_resize_and_handle_cursor_table() {
+        use ui::CursorStyle as C;
+
+        let table: &[(f32, HandleKind, CursorStyle)] = &[
+            // 0 deg
+            (0.0, HandleKind::N, C::ResizeUpDown),
+            (0.0, HandleKind::S, C::ResizeUpDown),
+            (0.0, HandleKind::E, C::ResizeLeftRight),
+            (0.0, HandleKind::W, C::ResizeLeftRight),
+            (0.0, HandleKind::NW, C::ResizeUpLeftDownRight),
+            (0.0, HandleKind::SE, C::ResizeUpLeftDownRight),
+            (0.0, HandleKind::NE, C::ResizeUpRightDownLeft),
+            (0.0, HandleKind::SW, C::ResizeUpRightDownLeft),
+            // 45 deg
+            (45.0, HandleKind::E, C::ResizeUpLeftDownRight),
+            (45.0, HandleKind::W, C::ResizeUpLeftDownRight),
+            (45.0, HandleKind::NW, C::ResizeUpDown),
+            (45.0, HandleKind::SE, C::ResizeUpDown),
+            (45.0, HandleKind::N, C::ResizeUpRightDownLeft),
+            (45.0, HandleKind::S, C::ResizeUpRightDownLeft),
+            (45.0, HandleKind::NE, C::ResizeLeftRight),
+            (45.0, HandleKind::SW, C::ResizeLeftRight),
+            // 90 deg
+            (90.0, HandleKind::E, C::ResizeUpDown),
+            (90.0, HandleKind::W, C::ResizeUpDown),
+            (90.0, HandleKind::N, C::ResizeLeftRight),
+            (90.0, HandleKind::S, C::ResizeLeftRight),
+            (90.0, HandleKind::NW, C::ResizeUpRightDownLeft),
+            (90.0, HandleKind::SE, C::ResizeUpRightDownLeft),
+            (90.0, HandleKind::NE, C::ResizeUpLeftDownRight),
+            (90.0, HandleKind::SW, C::ResizeUpLeftDownRight),
+            // -14 deg (within +/-22.5 deg sector of 0 deg)
+            (-14.0, HandleKind::E, C::ResizeLeftRight),
+            (-14.0, HandleKind::N, C::ResizeUpDown),
+            (-14.0, HandleKind::NW, C::ResizeUpLeftDownRight),
+            (-14.0, HandleKind::NE, C::ResizeUpRightDownLeft),
+            // Non-resize handles
+            (0.0, HandleKind::Rotate, C::OpenHand),
+            (45.0, HandleKind::Rotate, C::OpenHand),
+            (0.0, HandleKind::DragHandle, C::OpenHand),
+            (0.0, HandleKind::ConnectorStart, C::Crosshair),
+            (0.0, HandleKind::ConnectorEnd, C::Crosshair),
+        ];
+        for &(deg, handle, expected) in table {
+            assert_eq!(
+                edgeless_handle_cursor(handle, deg),
+                expected,
+                "deg={deg}, handle={handle:?}"
+            );
+        }
     }
 }

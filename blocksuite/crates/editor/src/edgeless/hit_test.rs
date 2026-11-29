@@ -6,12 +6,13 @@ use std::{
 };
 
 use blocksuite_playground_doc::read::ConnectorMode;
-use ui::{Pixels, Point, point, px};
+use ui::{CursorStyle, Pixels, Point, point, px};
 
 use super::{
-    EdgelessCamera, EdgelessInlineEdit, EdgelessLabelEditor, EdgelessTool, ShapePreset, WorldRect,
-    constrain_shift_drag, distance_to_polyline, point_in_rotated_rect, resized_rect_constrained,
-    rotate_point_around, snap_connector_port_on_items,
+    EdgelessCamera, EdgelessInlineEdit, EdgelessLabelEditor, EdgelessTool, ResizeMode, ShapePreset,
+    WorldRect, constrain_shift_drag, distance_to_polyline, edgeless_handle_cursor,
+    point_in_rotated_rect, resized_rect_constrained, rotate_point_around,
+    snap_connector_port_on_items,
 };
 
 /// Interactive handle on the current Edgeless selection box.
@@ -85,7 +86,33 @@ impl SpatialItemKind {
     }
 
     pub fn is_rotatable(self) -> bool {
-        matches!(self, Self::Shape | Self::EdgelessText | Self::SurfaceBlock)
+        matches!(
+            self,
+            Self::Shape | Self::EdgelessText | Self::SurfaceText | Self::SurfaceBlock
+        )
+    }
+
+    pub fn resize_mode(self) -> ResizeMode {
+        match self {
+            Self::Note => ResizeMode::Edge,
+            Self::EdgelessText | Self::SurfaceText => ResizeMode::EdgeAndCorner,
+            Self::Shape | Self::Frame => ResizeMode::All,
+            Self::SurfaceBlock | Self::Group | Self::Brush | Self::Highlighter => {
+                ResizeMode::Corner
+            }
+            Self::Connector => ResizeMode::None,
+        }
+    }
+
+    pub fn locks_ratio_on_handle(self, handle: HandleKind) -> bool {
+        match self {
+            Self::SurfaceBlock | Self::Group => true,
+            Self::EdgelessText | Self::SurfaceText => matches!(
+                handle,
+                HandleKind::NW | HandleKind::NE | HandleKind::SE | HandleKind::SW
+            ),
+            _ => false,
+        }
     }
 
     pub fn has_gfx_drag_handle(self) -> bool {
@@ -232,6 +259,7 @@ pub struct EdgelessAuthoringState {
     pub gesture: Option<EdgelessGesture>,
     pub inline_edit: Option<EdgelessInlineEdit>,
     pub space_pan: bool,
+    pub hover_cursor: Option<CursorStyle>,
     pub next_id_seq: u64,
     /// Items in exact paint order from the most recent rendered frame.
     pub painted_items: Rc<[SpatialItemInfo]>,
@@ -248,6 +276,7 @@ impl Default for EdgelessAuthoringState {
             gesture: None,
             inline_edit: None,
             space_pan: false,
+            hover_cursor: None,
             next_id_seq: 0,
             painted_items: Rc::from([]),
         }
@@ -258,6 +287,7 @@ impl EdgelessAuthoringState {
     pub fn reset_transient(&mut self) {
         self.gesture = None;
         self.space_pan = false;
+        self.hover_cursor = None;
     }
 
     pub fn active_shape_type(&self) -> ShapePreset {
@@ -348,7 +378,9 @@ impl EdgelessAuthoringState {
                 } else {
                     24.0
                 };
-                let lock_ratio = *shift || initial.len() > 1;
+                let lock_ratio = *shift
+                    || initial.len() > 1
+                    || (initial.len() == 1 && initial[0].kind.locks_ratio_on_handle(*handle));
                 let new_box = resized_rect_constrained(
                     *initial_box,
                     *handle,
@@ -466,6 +498,69 @@ impl EdgelessAuthoringState {
         self.painted_items.iter().find(|i| i.id == *id)
     }
 
+    /// Active resize mode for the current selection.
+    pub fn selection_resize_mode(&self) -> ResizeMode {
+        if self.selection.is_empty() {
+            return ResizeMode::None;
+        }
+        if let Some(single) = self.single_selected() {
+            return single.kind.resize_mode();
+        }
+        if self.selection_has_non_connector() {
+            ResizeMode::Corner
+        } else {
+            ResizeMode::None
+        }
+    }
+
+    /// Resolve the active hover or gesture cursor for the Edgeless canvas at `screen_pt`.
+    pub fn cursor_for_pointer(
+        &self,
+        screen_pt: Point<Pixels>,
+        vp_origin: Point<Pixels>,
+        viewport_width: f32,
+        viewport_height: f32,
+        camera: EdgelessCamera,
+        readonly: bool,
+    ) -> Option<CursorStyle> {
+        if let Some(gesture) = &self.gesture {
+            return match gesture {
+                EdgelessGesture::ResizeSelection {
+                    handle, rotate_deg, ..
+                } => Some(edgeless_handle_cursor(*handle, *rotate_deg)),
+                EdgelessGesture::RotateSelection { .. }
+                | EdgelessGesture::Pan { .. }
+                | EdgelessGesture::DragSelection { .. } => Some(CursorStyle::ClosedHand),
+                EdgelessGesture::CreateShape { .. }
+                | EdgelessGesture::CreateFrame { .. }
+                | EdgelessGesture::CreateNote { .. }
+                | EdgelessGesture::CreateConnector { .. }
+                | EdgelessGesture::DragConnectorEndpoint { .. }
+                | EdgelessGesture::DrawStroke { .. } => Some(CursorStyle::Crosshair),
+                EdgelessGesture::Marquee { .. } | EdgelessGesture::SelectLabelText { .. } => None,
+            };
+        }
+        if readonly || self.tool == EdgelessTool::Hand || self.space_pan {
+            return Some(CursorStyle::OpenHand);
+        }
+        if self.tool == EdgelessTool::Select && self.inline_edit.is_none() {
+            if let Some(handle) = self.hit_test_handles(
+                screen_pt,
+                vp_origin,
+                viewport_width,
+                viewport_height,
+                camera,
+            ) {
+                let rot_deg = self
+                    .single_selected()
+                    .filter(|s| s.kind.is_rotatable())
+                    .map_or(0.0, |s| s.rotate_deg);
+                return Some(edgeless_handle_cursor(handle, rot_deg));
+            }
+        }
+        None
+    }
+
     /// Hit-test active selection handles in screen space (`vp_origin`-relative).
     pub fn hit_test_handles(
         &self,
@@ -547,23 +642,67 @@ impl EdgelessAuthoringState {
             }
         }
 
-        if !self.selection_has_non_connector() {
+        let resize_mode = self.selection_resize_mode();
+        let rotatable = single.is_some_and(|s| s.kind.is_rotatable());
+        if resize_mode == ResizeMode::None && !rotatable {
             return None;
         }
 
-        let coords = [
-            (HandleKind::NW, x0, y0),
-            (HandleKind::N, mx, y0),
-            (HandleKind::NE, x1, y0),
-            (HandleKind::E, x1, my),
-            (HandleKind::SE, x1, y1),
-            (HandleKind::S, mx, y1),
-            (HandleKind::SW, x0, y1),
-            (HandleKind::W, x0, my),
+        // Corner handles (14x14px) have higher priority than full-edge bands and outer rotation zones.
+        let corners = [
+            (HandleKind::NW, x0, y0, -1.0_f32, -1.0_f32),
+            (HandleKind::NE, x1, y0, 1.0_f32, -1.0_f32),
+            (HandleKind::SE, x1, y1, 1.0_f32, 1.0_f32),
+            (HandleKind::SW, x0, y1, -1.0_f32, 1.0_f32),
         ];
-        for (kind, hx, hy) in coords {
-            if (rx_pt - hx).abs() <= 7.0 && (ry_pt - hy).abs() <= 7.0 {
+        for (kind, hx, hy, _, _) in corners {
+            if resize_mode.allows_handle(kind)
+                && (rx_pt - hx).abs() <= 7.0
+                && (ry_pt - hy).abs() <= 7.0
+            {
                 return Some(kind);
+            }
+        }
+
+        // Full-length 8px edge resize bands (+/-4px perpendicular to each allowed edge).
+        const EDGE_HALF: f32 = 4.0;
+        if resize_mode.allows_handle(HandleKind::N)
+            && (ry_pt - y0).abs() <= EDGE_HALF
+            && rx_pt >= x0
+            && rx_pt <= x1
+        {
+            return Some(HandleKind::N);
+        }
+        if resize_mode.allows_handle(HandleKind::S)
+            && (ry_pt - y1).abs() <= EDGE_HALF
+            && rx_pt >= x0
+            && rx_pt <= x1
+        {
+            return Some(HandleKind::S);
+        }
+        if resize_mode.allows_handle(HandleKind::W)
+            && (rx_pt - x0).abs() <= EDGE_HALF
+            && ry_pt >= y0
+            && ry_pt <= y1
+        {
+            return Some(HandleKind::W);
+        }
+        if resize_mode.allows_handle(HandleKind::E)
+            && (rx_pt - x1).abs() <= EDGE_HALF
+            && ry_pt >= y0
+            && ry_pt <= y1
+        {
+            return Some(HandleKind::E);
+        }
+
+        // Invisible outer-corner rotation hot zones (18px outward quadrant, non-overlapping with corners/edges).
+        if rotatable {
+            for (_, cx, cy, sx, sy) in corners {
+                let ox = (rx_pt - cx) * sx;
+                let oy = (ry_pt - cy) * sy;
+                if (0.0..=18.0).contains(&ox) && (0.0..=18.0).contains(&oy) {
+                    return Some(HandleKind::Rotate);
+                }
             }
         }
         None
@@ -885,6 +1024,214 @@ mod tests {
                 ("review_shape", Some("review".to_string())),
                 ("empty_canvas", None),
             ]
+        );
+    }
+
+    #[test]
+    fn selection_handles_full_edge_corner_priority_outer_rotate_and_resize_mode_matrix() {
+        let mk_item =
+            |id: &str, kind: SpatialItemKind, rect: WorldRect, rotate_deg: f32| SpatialItemInfo {
+                id: id.into(),
+                kind,
+                shape_type: (kind == SpatialItemKind::Shape)
+                    .then_some(blocksuite_playground_doc::read::ShapeType::Rect),
+                surface_id: (!kind.is_block()).then(|| "surf".into()),
+                rect,
+                rotate_deg,
+                index: "a0".into(),
+                scale: 1.0,
+                stroke_width: 2.0,
+                polyline: if kind == SpatialItemKind::Connector {
+                    vec![(rect.x, rect.y), (rect.right(), rect.bottom())]
+                } else {
+                    Vec::new()
+                },
+                frame_children: Vec::new(),
+                group_children: Vec::new(),
+                parent_group_id: None,
+                title_pill_rect: None,
+            };
+
+        let rect = WorldRect::new(100.0, 100.0, 200.0, 120.0);
+        let cam = EdgelessCamera {
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom: 1.0,
+        };
+        let vp_origin = point(px(0.0), px(0.0));
+
+        // 1. Full-edge hits at 30% from corner + corner priority + outer-corner rotation on Shape.
+        let mut st = EdgelessAuthoringState::default();
+        st.painted_items = vec![mk_item("s1", SpatialItemKind::Shape, rect, 0.0)].into();
+        st.selection.insert("s1".into());
+        let shape_cases: &[(&str, (f32, f32), Option<HandleKind>)] = &[
+            ("north_30pct", (160.0, 100.0), Some(HandleKind::N)),
+            ("south_30pct", (160.0, 220.0), Some(HandleKind::S)),
+            ("west_30pct", (100.0, 136.0), Some(HandleKind::W)),
+            ("east_30pct", (300.0, 136.0), Some(HandleKind::E)),
+            (
+                "nw_priority_over_edge",
+                (103.0, 102.0),
+                Some(HandleKind::NW),
+            ),
+            (
+                "ne_priority_over_edge",
+                (297.0, 102.0),
+                Some(HandleKind::NE),
+            ),
+            (
+                "se_priority_over_edge",
+                (297.0, 218.0),
+                Some(HandleKind::SE),
+            ),
+            (
+                "sw_priority_over_edge",
+                (103.0, 218.0),
+                Some(HandleKind::SW),
+            ),
+            (
+                "outer_nw_rotate_8px",
+                (92.0, 92.0),
+                Some(HandleKind::Rotate),
+            ),
+            (
+                "outer_ne_rotate_8px",
+                (308.0, 92.0),
+                Some(HandleKind::Rotate),
+            ),
+            (
+                "outer_se_rotate_8px",
+                (308.0, 228.0),
+                Some(HandleKind::Rotate),
+            ),
+            (
+                "outer_sw_rotate_8px",
+                (92.0, 228.0),
+                Some(HandleKind::Rotate),
+            ),
+            ("interior_miss", (200.0, 160.0), None),
+        ];
+        for &(label, (x, y), expected) in shape_cases {
+            let got = st.hit_test_handles(point(px(x), px(y)), vp_origin, 1280.0, 800.0, cam);
+            assert_eq!(got, expected, "shape case {label}");
+        }
+
+        // 2. ResizeMode matrix across Note, Shape, EdgelessText, Image(SurfaceBlock), Frame, Connector.
+        let mode_cases: &[(
+            SpatialItemKind,
+            ResizeMode,
+            Option<HandleKind>, // NW corner
+            Option<HandleKind>, // N edge 30%
+            Option<HandleKind>, // E edge 30%
+            Option<HandleKind>, // outer NW 8px rotate
+        )] = &[
+            (
+                SpatialItemKind::Note,
+                ResizeMode::Edge,
+                Some(HandleKind::W),
+                None,
+                Some(HandleKind::E),
+                None,
+            ),
+            (
+                SpatialItemKind::Shape,
+                ResizeMode::All,
+                Some(HandleKind::NW),
+                Some(HandleKind::N),
+                Some(HandleKind::E),
+                Some(HandleKind::Rotate),
+            ),
+            (
+                SpatialItemKind::Frame,
+                ResizeMode::All,
+                Some(HandleKind::NW),
+                Some(HandleKind::N),
+                Some(HandleKind::E),
+                None,
+            ),
+            (
+                SpatialItemKind::EdgelessText,
+                ResizeMode::EdgeAndCorner,
+                Some(HandleKind::NW),
+                None,
+                Some(HandleKind::E),
+                Some(HandleKind::Rotate),
+            ),
+            (
+                SpatialItemKind::SurfaceBlock,
+                ResizeMode::Corner,
+                Some(HandleKind::NW),
+                None,
+                None,
+                Some(HandleKind::Rotate),
+            ),
+            (
+                SpatialItemKind::Connector,
+                ResizeMode::None,
+                Some(HandleKind::ConnectorStart),
+                None,
+                None,
+                None,
+            ),
+        ];
+        for &(kind, exp_mode, exp_nw, exp_n, exp_e, exp_rot) in mode_cases {
+            let mut m = EdgelessAuthoringState::default();
+            m.painted_items = vec![mk_item("item", kind, rect, 0.0)].into();
+            m.selection.insert("item".into());
+            assert_eq!(m.selection_resize_mode(), exp_mode, "mode for {kind:?}");
+            assert_eq!(
+                m.hit_test_handles(point(px(100.0), px(100.0)), vp_origin, 1280.0, 800.0, cam),
+                exp_nw,
+                "nw for {kind:?}"
+            );
+            assert_eq!(
+                m.hit_test_handles(point(px(160.0), px(100.0)), vp_origin, 1280.0, 800.0, cam),
+                exp_n,
+                "n edge for {kind:?}"
+            );
+            assert_eq!(
+                m.hit_test_handles(point(px(300.0), px(136.0)), vp_origin, 1280.0, 800.0, cam),
+                exp_e,
+                "e edge for {kind:?}"
+            );
+            assert_eq!(
+                m.hit_test_handles(point(px(92.0), px(92.0)), vp_origin, 1280.0, 800.0, cam),
+                exp_rot,
+                "outer rotate for {kind:?}"
+            );
+        }
+
+        // 3. Multi-selection uses ResizeMode::Corner (no edges, no outer rotate).
+        let mut multi = EdgelessAuthoringState::default();
+        multi.painted_items = vec![
+            mk_item(
+                "a",
+                SpatialItemKind::Shape,
+                WorldRect::new(100.0, 100.0, 80.0, 80.0),
+                0.0,
+            ),
+            mk_item(
+                "b",
+                SpatialItemKind::Note,
+                WorldRect::new(220.0, 120.0, 80.0, 100.0),
+                0.0,
+            ),
+        ]
+        .into();
+        multi.selection.insert("a".into());
+        multi.selection.insert("b".into());
+        assert_eq!(multi.selection_resize_mode(), ResizeMode::Corner);
+        assert_eq!(
+            multi.hit_test_handles(point(px(100.0), px(100.0)), vp_origin, 1280.0, 800.0, cam),
+            Some(HandleKind::NW)
+        );
+        assert_eq!(
+            multi.hit_test_handles(point(px(160.0), px(100.0)), vp_origin, 1280.0, 800.0, cam),
+            None
+        );
+        assert_eq!(
+            multi.hit_test_handles(point(px(92.0), px(92.0)), vp_origin, 1280.0, 800.0, cam),
+            None
         );
     }
 }

@@ -30,6 +30,7 @@ impl PlaygroundView {
         let Some(gesture) = self.edgeless.authoring.gesture.take() else {
             return;
         };
+        self.edgeless.authoring.hover_cursor = None;
         let now_ms = self.now_ms(cx) as u64;
         match gesture {
             EdgelessGesture::Pan { moved, .. } => {
@@ -181,7 +182,9 @@ impl PlaygroundView {
                 } else {
                     24.0
                 };
-                let lock_ratio = shift || initial.len() > 1;
+                let lock_ratio = shift
+                    || initial.len() > 1
+                    || (initial.len() == 1 && initial[0].kind.locks_ratio_on_handle(handle));
                 let new_box = resized_rect_constrained(
                     initial_box,
                     handle,

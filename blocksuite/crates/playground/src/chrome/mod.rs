@@ -358,6 +358,7 @@ impl PlaygroundView {
             .min_h_0()
             .flex()
             .flex_col()
+            .when_some(self.edgeless.authoring.hover_cursor, |el, c| el.cursor(c))
             .track_focus(&self.editor_focus)
             .on_key_down(cx.listener(Self::editor_key_down))
             .on_key_up(cx.listener(|this, event: &ui::KeyUpEvent, _, _| {

@@ -35,9 +35,10 @@ pub use frame_membership::{
     compute_frame_membership_updates, find_frame_containing_point, hovered_frame_for_drag,
 };
 pub use geometry::{
-    constrain_shift_drag, constrain_shift_square, distance_to_polyline, distance_to_segment,
-    normalized_rect, point_in_rotated_rect, resized_rect, resized_rect_constrained,
-    resized_rect_with_min, rotate_point_around, snap_connector_port_on_items,
+    ResizeMode, constrain_shift_drag, constrain_shift_square, distance_to_polyline,
+    distance_to_segment, edgeless_handle_cursor, normalized_rect, point_in_rotated_rect,
+    resized_rect, resized_rect_constrained, resized_rect_with_min, rotate_point_around,
+    snap_connector_port_on_items,
 };
 pub use hit_test::{
     DragItemInitial, EdgelessAuthoringState, EdgelessGesture, HandleKind, SpatialItemInfo,

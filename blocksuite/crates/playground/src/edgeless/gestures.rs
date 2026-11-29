@@ -593,6 +593,21 @@ impl PlaygroundView {
             }
             Some(EdgelessGesture::SelectLabelText { .. }) | None => {}
         }
+
+        let vp_w = self.window_size.0.max(1.0);
+        let vp_h = (self.window_size.1 - TOPBAR_HEIGHT).max(1.0);
+        let next_cursor = self.edgeless.authoring.cursor_for_pointer(
+            event.position,
+            vp_origin,
+            vp_w,
+            vp_h,
+            self.edgeless.camera,
+            self.edgeless_readonly,
+        );
+        if self.edgeless.authoring.hover_cursor != next_cursor {
+            self.edgeless.authoring.hover_cursor = next_cursor;
+            cx.notify();
+        }
     }
 
     pub(super) fn collect_drag_initials(&self) -> Vec<DragItemInitial> {

@@ -2,6 +2,7 @@ mod bench;
 mod database_authoring_evidence;
 mod demo;
 mod edgeless_evidence;
+mod edgeless_selection_evidence;
 mod embed_preview_evidence;
 mod fps;
 mod media_evidence;
@@ -496,6 +497,14 @@ fn main() -> Result<()> {
                 args.next()
                     .context("render-editor-media-evidence requires an output directory")?,
             ))
+        }
+        "render-edgeless-selection-evidence" => {
+            let out_dir = PathBuf::from(
+                args.next()
+                    .context("render-edgeless-selection-evidence requires an output directory")?,
+            );
+            let prefix = args.next().unwrap_or_else(|| "after".to_string());
+            edgeless_selection_evidence::render_edgeless_selection_evidence(&out_dir, &prefix)
         }
         "record-edgeless-demo" => record_edgeless_demo(
             args.next()

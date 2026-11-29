@@ -10,7 +10,7 @@ use crate::theme::{Palette, PlaygroundTheme};
 
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessCamera, EdgelessGesture, HandleKind,
-    SpatialItemKind, constrain_shift_square, normalized_rect,
+    ResizeMode, SpatialItemKind, constrain_shift_square, normalized_rect,
     overlay_label::build_inline_label_editor_overlay, rotate_point_around,
 };
 
@@ -59,9 +59,13 @@ pub fn build_edgeless_authoring_overlay(
             .filter(|r| r.abs() > 1e-3)
             .unwrap_or(0.0);
 
-        let hide_selection_box = authoring
-            .label_editor()
-            .is_some_and(|ed| matches!(ed.target, super::LabelTarget::Connector { .. }));
+        let is_single_connector = authoring
+            .single_selected()
+            .is_some_and(|s| s.kind == SpatialItemKind::Connector);
+        let hide_selection_box = is_single_connector
+            || authoring
+                .label_editor()
+                .is_some_and(|ed| matches!(ed.target, super::LabelTarget::Connector { .. }));
         let visible_box =
             x0 >= 0.0 && y0 >= 0.0 && x0 + w <= viewport_width && y0 + h <= viewport_height;
         if hide_selection_box {
@@ -154,35 +158,66 @@ pub fn build_edgeless_authoring_overlay(
                 }
             }
 
-            if authoring.selection_has_non_connector() {
-                let handle_coords = [
-                    (HandleKind::NW, x0, y0),
-                    (HandleKind::N, mx, y0),
-                    (HandleKind::NE, x1, y0),
-                    (HandleKind::E, x1, my),
-                    (HandleKind::SE, x1, y1),
-                    (HandleKind::S, mx, y1),
-                    (HandleKind::SW, x0, y1),
-                    (HandleKind::W, x0, my),
-                ];
-                for (kind, hx, hy) in handle_coords {
+            let handle_fill = if theme.mode() == ui_tokens::ThemeMode::Dark {
+                palette.panel
+            } else {
+                white
+            };
+            let resize_mode = authoring.selection_resize_mode();
+            let corner_coords = [
+                (HandleKind::NW, x0, y0),
+                (HandleKind::NE, x1, y0),
+                (HandleKind::SE, x1, y1),
+                (HandleKind::SW, x0, y1),
+            ];
+            for (kind, hx, hy) in corner_coords {
+                if !resize_mode.allows_handle(kind) {
+                    continue;
+                }
+                let (hx, hy) = rotate_point_around(hx, hy, mx, my, rot_deg);
+                let lx = (hx - 6.0).round();
+                let ty = (hy - 6.0).round();
+                let mut h_el = div()
+                    .absolute()
+                    .left(px(lx))
+                    .top(px(ty))
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .rounded(px(6.0))
+                    .bg(handle_fill)
+                    .border_2()
+                    .border_color(brand);
+                if lx >= 0.0
+                    && ty >= 0.0
+                    && lx + 12.0 <= viewport_width
+                    && ty + 12.0 <= viewport_height
+                {
+                    h_el = h_el.snapshot(kind.snapshot_id(), Some(EDGELESS_VIEWPORT_ID));
+                }
+                elements.push(h_el.into_any_element());
+            }
+
+            // Edge-only mode (Note): subtle vertical pill handles on left/right midpoints;
+            // other modes keep full-edge hit zones transparent to match BlockSuite `.transparent-handle`.
+            if resize_mode == ResizeMode::Edge {
+                for (kind, hx, hy) in [(HandleKind::W, x0, my), (HandleKind::E, x1, my)] {
                     let (hx, hy) = rotate_point_around(hx, hy, mx, my, rot_deg);
-                    let lx = (hx - 4.0).round();
-                    let ty = (hy - 4.0).round();
+                    let lx = (hx - 3.0).round();
+                    let ty = (hy - 11.0).round();
                     let mut h_el = div()
                         .absolute()
                         .left(px(lx))
                         .top(px(ty))
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded(px(2.0))
-                        .bg(white)
-                        .border_1()
+                        .w(px(6.0))
+                        .h(px(22.0))
+                        .rounded(px(3.0))
+                        .bg(handle_fill)
+                        .border_2()
                         .border_color(brand);
                     if lx >= 0.0
                         && ty >= 0.0
-                        && lx + 8.0 <= viewport_width
-                        && ty + 8.0 <= viewport_height
+                        && lx + 6.0 <= viewport_width
+                        && ty + 22.0 <= viewport_height
                     {
                         h_el = h_el.snapshot(kind.snapshot_id(), Some(EDGELESS_VIEWPORT_ID));
                     }
@@ -190,7 +225,7 @@ pub fn build_edgeless_authoring_overlay(
                 }
             }
 
-            // Top rotation handle for rotatable items (Shape / EdgelessText).
+            // Top rotation handle for rotatable items (Shape / EdgelessText / SurfaceText / Image).
             if single_rotatable.is_some() {
                 let stem_a = rotate_point_around(mx, y0, mx, my, rot_deg);
                 let stem_b = rotate_point_around(mx, y0 - 20.0, mx, my, rot_deg);
@@ -222,8 +257,8 @@ pub fn build_edgeless_authoring_overlay(
                     .w(px(10.0))
                     .h(px(10.0))
                     .rounded(px(5.0))
-                    .bg(white)
-                    .border_1()
+                    .bg(handle_fill)
+                    .border_2()
                     .border_color(brand);
                 if rx >= 0.0
                     && ry >= 0.0

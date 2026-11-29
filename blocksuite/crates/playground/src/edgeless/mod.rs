@@ -90,4 +90,132 @@ mod tests {
             "chrome.edgeless_toolbar must be mounted on Frame 1"
         );
     }
+
+    #[test]
+    fn edgeless_edge_resize_outer_corner_rotate_and_hover_cursor() {
+        use ui::{
+            CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+            point, px,
+        };
+
+        let platform = ui::HeadlessPlatform::new(1280, 800, 1.0);
+        let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        let win = app
+            .update(|cx| {
+                cx.open_window(ui::WindowOptions::default(), |_window, cx| {
+                    cx.new(|cx| {
+                        crate::PlaygroundView::with_options(
+                            crate::PlaygroundOptions {
+                                mode: crate::PlaygroundMode::Edgeless,
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                    })
+                })
+            })
+            .unwrap();
+        let hw = platform.windows().into_iter().next().unwrap();
+        // Set a deterministic 1.0x camera with pan (0, 0) and select shape "collect" [818, 522, 150, 82].
+        app.update(|cx| {
+            win.update(cx, |v, _w, cx| {
+                v.set_edgeless_camera(0.0, 0.0, 1.0, cx);
+                v.edgeless_set_selection(["collect".to_string()], cx);
+            })
+        })
+        .unwrap();
+        hw.request_frame();
+
+        let topbar = crate::TOPBAR_HEIGHT;
+        // Hover at 30% along the top edge of "collect": x = 818 + 45 = 863, y = topbar + 522.
+        hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(863.0), px(topbar + 522.0)),
+            pressed_button: None,
+            modifiers: ui::Modifiers::default(),
+        }));
+        platform.run_until_parked();
+        let hover_top = app
+            .update(|cx| win.update(cx, |v, _, _| v.edgeless.authoring.hover_cursor))
+            .unwrap();
+        assert_eq!(hover_top, Some(CursorStyle::ResizeUpDown));
+
+        // Drag east edge at 30% from top (x = 968, y = topbar + 546) rightward by +40px -> width grows 150 -> 190.
+        hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(968.0), px(topbar + 546.0)),
+            modifiers: ui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }));
+        hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(1008.0), px(topbar + 546.0)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: ui::Modifiers::default(),
+        }));
+        hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(px(1008.0), px(topbar + 546.0)),
+            modifiers: ui::Modifiers::default(),
+            click_count: 1,
+        }));
+        platform.run_until_parked();
+        hw.request_frame();
+        let resized_w = app
+            .update(|cx| {
+                win.update(cx, |v, _, _| {
+                    v.edgeless.authoring.single_selected().unwrap().rect.w
+                })
+            })
+            .unwrap();
+        assert!(
+            (resized_w - 190.0).abs() < 1.0,
+            "expected width ~190, got {resized_w}"
+        );
+
+        // Hover 8px outside NW corner (810, topbar + 514) -> OpenHand rotation cursor, then drag to rotate.
+        hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(810.0), px(topbar + 514.0)),
+            pressed_button: None,
+            modifiers: ui::Modifiers::default(),
+        }));
+        platform.run_until_parked();
+        let hover_rot = app
+            .update(|cx| win.update(cx, |v, _, _| v.edgeless.authoring.hover_cursor))
+            .unwrap();
+        assert_eq!(hover_rot, Some(CursorStyle::OpenHand));
+
+        hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(810.0), px(topbar + 514.0)),
+            modifiers: ui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }));
+        hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(913.0), px(topbar + 460.0)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: ui::Modifiers::default(),
+        }));
+        hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(px(913.0), px(topbar + 460.0)),
+            modifiers: ui::Modifiers::default(),
+            click_count: 1,
+        }));
+        platform.run_until_parked();
+        hw.request_frame();
+        let rotated_deg = app
+            .update(|cx| {
+                win.update(cx, |v, _, _| {
+                    v.edgeless.authoring.single_selected().unwrap().rotate_deg
+                })
+            })
+            .unwrap();
+        assert!(
+            rotated_deg.abs() > 10.0,
+            "expected outer-corner drag to rotate, got {rotated_deg}"
+        );
+    }
 }
