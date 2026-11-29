@@ -551,7 +551,8 @@ pub(super) fn render_calendar_view(
             });
             let show_plus = is_today
                 || is_drag_target
-                || ctx.ui_state.calendar_selected_day == Some(day.day_index);
+                || ctx.ui_state.calendar_selected_day == Some(day.day_index)
+                || ctx.ui_state.calendar_hovered_day == Some(day.day_index);
             super::calendar_edit::render_calendar_day_controls(
                 ctx,
                 cell_rect,
@@ -560,6 +561,13 @@ pub(super) fn render_calendar_view(
                 &mut prims,
                 &mut authoring_hits,
             );
+            hits.push(DatabaseHitTarget {
+                rect: cell_rect,
+                kind: DatabaseHitKind::CalendarSelectDay {
+                    day_index: day.day_index,
+                },
+                scrolls_x: false,
+            });
             let day_label = isolate_ltr(&day.day.to_string());
             let day_ink = if is_today {
                 ctx.palette.on_accent

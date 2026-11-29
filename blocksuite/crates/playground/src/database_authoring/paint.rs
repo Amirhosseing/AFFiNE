@@ -60,13 +60,20 @@ fn paint_inline_box_elements(
         out.push(
             canvas(
                 move |_, _, _| {},
-                move |_, _, window, cx| {
+                move |bounds, _, window, cx| {
                     window.with_local_paint_mask(
                         ui::ContentMask {
-                            bounds: clip_rect.bounds(point(px(0.0), px(0.0))),
+                            bounds: clip_rect.bounds(bounds.origin),
                         },
                         |window| {
-                            laid_paint.paint(point(px(inner_x), px(text_top_y)), window, cx);
+                            laid_paint.paint(
+                                point(
+                                    bounds.origin.x + px(inner_x),
+                                    bounds.origin.y + px(text_top_y),
+                                ),
+                                window,
+                                cx,
+                            );
                         },
                     );
                 },

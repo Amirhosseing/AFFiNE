@@ -401,10 +401,8 @@ impl BlockBody {
             let scroll = state.code_scroll_x.clamp(0.0, scroll_cfg.max_x);
             let shifted = point(origin.x - px(scroll), origin.y);
             let bounds = scroll_cfg.area.bounds(origin);
-            window.with_content_mask(Some(ui::ContentMask { bounds }), |window| {
-                window.with_local_paint_mask(ui::ContentMask { bounds }, |window| {
-                    self.paint_prims(shifted, state, window, cx);
-                })
+            window.with_local_paint_mask(ui::ContentMask { bounds }, |window| {
+                self.paint_prims(shifted, state, window, cx);
             });
             return;
         }
@@ -423,12 +421,10 @@ impl BlockBody {
                 self.paint_single_prim(prim, origin, state, window, cx);
             }
             let bounds = scroll_cfg.area.bounds(origin);
-            window.with_content_mask(Some(ui::ContentMask { bounds }), |window| {
-                window.with_local_paint_mask(ui::ContentMask { bounds }, |window| {
-                    for (_, prim) in scrolled {
-                        self.paint_single_prim(prim, shifted, state, window, cx);
-                    }
-                })
+            window.with_local_paint_mask(ui::ContentMask { bounds }, |window| {
+                for (_, prim) in scrolled {
+                    self.paint_single_prim(prim, shifted, state, window, cx);
+                }
             });
             return;
         }

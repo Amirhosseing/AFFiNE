@@ -187,6 +187,26 @@ impl EdgelessCamera {
         self.pan_y -= dy / z;
     }
 
+    /// Normalize a DOM-convention wheel `deltaY` (negative = zoom in, positive = zoom out) into
+    /// the next Edgeless zoom factor, matching `@blocksuite/affine-block-surface`
+    /// `normalizeWheelDeltaY` (`ZOOM_WHEEL_STEP = 0.1`, `maxStep = 10`).
+    pub fn normalize_wheel_delta_y(delta: f32, zoom: f32) -> f32 {
+        if delta == 0.0 || !delta.is_finite() {
+            return zoom;
+        }
+        const MAX_STEP: f32 = 10.0;
+        let sign = delta.signum();
+        let abs = delta.abs();
+        let clamped = if abs > MAX_STEP {
+            MAX_STEP * sign
+        } else {
+            delta
+        };
+        let mut new_zoom = zoom - clamped / 100.0;
+        new_zoom += zoom.max(1.0).log10() * (-sign) * (abs / 20.0).min(1.0);
+        new_zoom
+    }
+
     /// Change zoom to `new_zoom` while keeping the world point under `anchor_screen` fixed.
     pub fn zoom_at(
         &mut self,
@@ -532,5 +552,24 @@ mod tests {
         assert!(p.closing);
         assert!(p.progress(415.0) < 0.5);
         assert!(p.gone(300.0 + SHAPE_PICKER_MOTION_MS));
+    }
+
+    #[test]
+    fn normalize_wheel_delta_y_matches_blocksuite_surface_across_trackpad_and_mouse_wheel() {
+        // Trackpad small pinch-out (`dom_delta_y = -5.0`) at low (0.25x), 1.0x, and high (3.0x) zoom:
+        assert!((EdgelessCamera::normalize_wheel_delta_y(-5.0, 0.25) - 0.30).abs() < 1e-5);
+        assert!((EdgelessCamera::normalize_wheel_delta_y(-5.0, 1.0) - 1.05).abs() < 1e-5);
+        let expected_3x = 3.05 + 3.0_f32.log10() * 0.25;
+        assert!((EdgelessCamera::normalize_wheel_delta_y(-5.0, 3.0) - expected_3x).abs() < 1e-5);
+
+        // Discrete mouse Ctrl+Wheel notch (`dom_delta_y = ±120.0`) clamps linear step to `±0.10`:
+        assert!((EdgelessCamera::normalize_wheel_delta_y(-120.0, 0.25) - 0.35).abs() < 1e-5);
+        assert!((EdgelessCamera::normalize_wheel_delta_y(-120.0, 1.0) - 1.10).abs() < 1e-5);
+        assert!((EdgelessCamera::normalize_wheel_delta_y(120.0, 1.0) - 0.90).abs() < 1e-5);
+        let expected_wheel_3x = 3.10 + 3.0_f32.log10();
+        assert!(
+            (EdgelessCamera::normalize_wheel_delta_y(-120.0, 3.0) - expected_wheel_3x).abs() < 1e-5
+        );
+        assert_eq!(EdgelessCamera::normalize_wheel_delta_y(0.0, 2.0), 2.0);
     }
 }

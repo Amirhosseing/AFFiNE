@@ -607,8 +607,10 @@ impl PlaygroundView {
         let delta = event.delta.pixel_delta(px(SCROLL_LINE));
         let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
         if event.modifiers.control || event.modifiers.platform {
-            let factor = (f32::from(delta.y) * 0.002).exp();
-            let target_zoom = self.edgeless.camera.zoom * factor;
+            let target_zoom = blocksuite_editor::edgeless::EdgelessCamera::normalize_wheel_delta_y(
+                -f32::from(delta.y),
+                self.edgeless.camera.zoom,
+            );
             self.edgeless
                 .camera
                 .zoom_at(target_zoom, event.position, vp_origin);
@@ -636,7 +638,10 @@ impl PlaygroundView {
         }
         self.edgeless_camera_transition = None;
         let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
-        let target_zoom = self.edgeless.camera.zoom * (1.0 + event.delta).max(0.05);
+        let target_zoom = blocksuite_editor::edgeless::EdgelessCamera::normalize_wheel_delta_y(
+            -event.delta * 100.0,
+            self.edgeless.camera.zoom,
+        );
         self.edgeless
             .camera
             .zoom_at(target_zoom, event.position, vp_origin);

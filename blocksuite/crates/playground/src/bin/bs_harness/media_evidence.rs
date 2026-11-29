@@ -122,7 +122,7 @@ pub(super) fn render_editor_media_evidence(out_dir: &Path) -> Result<()> {
             utf16_offset: 0,
             anchor: None,
         })?;
-        session.overlay(OverlayEvent::SlashScroll(-560.0))?;
+        session.overlay(OverlayEvent::SlashHover(15))?;
         session.settle(250);
         save_session_png(
             &session,
@@ -153,25 +153,116 @@ pub(super) fn render_editor_media_evidence(out_dir: &Path) -> Result<()> {
         )?;
     }
 
-    // 4. Dark Edgeless Frame title pill contrast (`palette.panel` over `"frame-overview"`).
+    // 4. Dark Edgeless Frame title pill contrast + 0.25x zoomed wide Database/Table Note (unclipped).
     {
-        let state = new_doc_state("Dark Edgeless Frame Contrast")?;
         let session = start_headless_session(
-            1280,
-            760,
+            390,
+            844,
             PlaygroundOptions {
                 theme: PlaygroundTheme::Dark,
                 mode: PlaygroundMode::Edgeless,
+                form_factor: playground::FormFactor::Phone,
                 ..Default::default()
             },
         )?;
-        session.view(|v, cx| v.set_document(state, cx))?;
         session.frame()?;
         session.settle(200);
         save_session_png(
             &session,
             &out_dir.join("after-edgeless-frame-pill-dark.png"),
             "after-edgeless-frame-pill-dark",
+        )?;
+    }
+
+    // 5. Page `ScalarCell` (`Due` date) in-place editor aligned inside `TOPBAR_HEIGHT = 54px` surface,
+    //    and Desktop Calendar month view hovered non-today day cell showing `+` button.
+    {
+        let session = start_headless_session(
+            1280,
+            900,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.scroll_block_to("showcase-database", 40.0)?;
+        let snap = session.frame()?;
+        let db_bounds = snap
+            .elements
+            .get("page.block.showcase-database")
+            .expect("showcase-database visible")
+            .bounds;
+        // Click row 1 `Start` date cell (`col-start`, visible at `scroll_x = 0`) to open `ScalarCell` editor.
+        let due_hit = session
+            .view(|v, _| {
+                v.database_authoring_hits("showcase-database")
+                    .iter()
+                    .find_map(|h| match &h.kind {
+                        blocksuite_editor::database::DatabaseAuthoringHitKind::EditCell {
+                            row_id,
+                            column_id,
+                            ..
+                        } if row_id == "showcase-db-row-1" && column_id == "col-start" => {
+                            Some(h.rect)
+                        }
+                        _ => None,
+                    })
+            })?
+            .expect("showcase-db-row-1 col-start EditCell hit");
+        session.pointer_down(
+            db_bounds.x + due_hit.x + 20.0,
+            db_bounds.y + due_hit.y + 12.0,
+        );
+        session.pointer_up(
+            db_bounds.x + due_hit.x + 20.0,
+            db_bounds.y + due_hit.y + 12.0,
+        );
+        session.settle(100);
+        let snap_due = session.frame()?;
+        anyhow::ensure!(
+            snap_due.elements.contains_key("page.database_cell_focus"),
+            "expected page.database_cell_focus when editing showcase-db-row-1 col-start"
+        );
+        save_session_png(
+            &session,
+            &out_dir.join("after-scalar-date-editor-aligned-light.png"),
+            "after-scalar-date-editor-aligned-light",
+        )?;
+
+        // Switch showcase-database to Calendar View and hover an empty March 2026 day cell (`Mar 18`).
+        session.view(|v, cx| {
+            v.set_database_active_view("showcase-database", "view-calendar", cx);
+        })?;
+        session.frame()?;
+        let snap_cal = session.scroll_block_to("showcase-database", 24.0)?;
+        let cal_bounds = snap_cal
+            .elements
+            .get("page.block.showcase-database")
+            .expect("calendar visible")
+            .bounds;
+        let hover_day_rect = session
+            .view(|v, _| {
+                v.database_authoring_hits("showcase-database")
+                    .iter()
+                    .filter_map(|h| match h.kind {
+                        blocksuite_editor::database::DatabaseAuthoringHitKind::CalendarDayDropTarget {
+                            ..
+                        } => Some(h.rect),
+                        _ => None,
+                    })
+                    .nth(17)
+            })?
+            .expect("calendar day drop target");
+        session.pointer_move(
+            cal_bounds.x + hover_day_rect.x + 24.0,
+            cal_bounds.y + hover_day_rect.y + 24.0,
+            false,
+        );
+        session.settle(100);
+        save_session_png(
+            &session,
+            &out_dir.join("after-calendar-hover-plus-light.png"),
+            "after-calendar-hover-plus-light",
         )?;
     }
 

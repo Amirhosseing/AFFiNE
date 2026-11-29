@@ -140,8 +140,10 @@ pub struct DatabaseUiState {
     pub active_view_id: Option<String>,
     /// Currently displayed Calendar `(year, month 1..=12)`.
     pub calendar_month: Option<(i32, u32)>,
-    /// Selected local day index in Phone Calendar agenda view.
+    /// Selected local day index in Phone Calendar agenda or Desktop month view.
     pub calendar_selected_day: Option<i64>,
+    /// Hovered local day index in Desktop Calendar month view (reveals day `+` button).
+    pub calendar_hovered_day: Option<i64>,
     /// Horizontal scroll offset (whole px) for the touch database view tab strip.
     pub view_tabs_scroll_px: i32,
     /// One-shot hint set when switching `active_view_id` so the next layout pass brings the newly
@@ -193,6 +195,16 @@ impl DatabaseFlowState {
             .or_default()
             .calendar_selected_day = day_index;
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn set_calendar_hovered_day(&mut self, block_id: &str, day_index: Option<i64>) -> bool {
+        let entry = self.ui_states.entry(block_id.to_string()).or_default();
+        if entry.calendar_hovered_day == day_index {
+            return false;
+        }
+        entry.calendar_hovered_day = day_index;
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     pub fn toggle_more_views(&mut self, block_id: &str) {

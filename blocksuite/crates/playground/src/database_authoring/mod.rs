@@ -13,6 +13,8 @@ mod tests_authoring_lifecycle;
 mod tests_inline_and_popovers;
 #[cfg(test)]
 mod tests_kanban_and_richtext;
+#[cfg(test)]
+mod tests_scalar_edgeless_calendar;
 
 pub(crate) use inline::DatabaseInlineSession;
 
@@ -385,7 +387,8 @@ impl PlaygroundView {
         }
     }
 
-    /// Continue an active database column resize, progress scrub, or calendar reschedule drag.
+    /// Continue an active database column resize, progress scrub, or calendar reschedule drag,
+    /// or update desktop Calendar day-cell hover (`+` button visibility) when idle.
     pub(crate) fn database_authoring_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -396,14 +399,15 @@ impl PlaygroundView {
             self.database_drag = None;
             return false;
         }
+        let pos_x = f32::from(event.position.x);
+        let pos_y = f32::from(event.position.y);
         let Some(drag) = self.database_drag.clone() else {
+            self.update_calendar_hover(pos_x, pos_y, window, cx);
             return false;
         };
         if event.pressed_button != Some(MouseButton::Left) {
             return self.database_authoring_mouse_up(window, cx);
         }
-        let pos_x = f32::from(event.position.x);
-        let pos_y = f32::from(event.position.y);
         match drag {
             DatabaseDragState::ColumnResize {
                 block_id,
@@ -536,6 +540,74 @@ impl PlaygroundView {
                 window,
                 cx,
             ),
+        }
+    }
+
+    fn update_calendar_hover(
+        &mut self,
+        pos_x: f32,
+        pos_y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut hit_target: Option<(String, i64)> = None;
+        if pos_y >= crate::TOPBAR_HEIGHT
+            && let Some(layout) = self.flow_layout()
+        {
+            let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+            let world_x = pos_x - geom.column_x;
+            let world_y = pos_y - crate::TOPBAR_HEIGHT + self.scroll_y;
+            for block in &layout.blocks {
+                if block.body.kind == crate::block_flow::FlowKind::Database
+                    && block.rect().contains(world_x, world_y)
+                {
+                    let lx = world_x - block.x;
+                    let ly = world_y - block.y;
+                    if let Some(day_idx) = self
+                        .flow
+                        .database_authoring_hits(&block.block_id)
+                        .iter()
+                        .find_map(|h| match h.kind {
+                            DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index }
+                                if h.rect.contains(lx, ly) =>
+                            {
+                                Some(day_index)
+                            }
+                            _ => None,
+                        })
+                    {
+                        hit_target = Some((block.block_id.clone(), day_idx));
+                    }
+                    break;
+                }
+            }
+        }
+        let mut changed = false;
+        let existing_ids: Vec<String> =
+            self.flow.database_state.ui_states.keys().cloned().collect();
+        for bid in existing_ids {
+            let desired = hit_target
+                .as_ref()
+                .and_then(|(hb, d)| (hb == &bid).then_some(*d));
+            if self
+                .flow
+                .database_state
+                .set_calendar_hovered_day(&bid, desired)
+            {
+                changed = true;
+            }
+        }
+        if let Some((hb, d)) = hit_target
+            && self
+                .flow
+                .database_state
+                .set_calendar_hovered_day(&hb, Some(d))
+        {
+            changed = true;
+        }
+        if changed {
+            self.env_rev += 1;
+            cx.notify();
         }
     }
 

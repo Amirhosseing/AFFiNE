@@ -323,6 +323,11 @@ impl PlaygroundView {
         self.flow.database_hits(block_id)
     }
 
+    /// Writable authoring hit targets of a laid-out `affine:database` block from the latest pass.
+    pub fn database_authoring_hits(&self, block_id: &str) -> &[database::DatabaseAuthoringHit] {
+        self.flow.database_authoring_hits(block_id)
+    }
+
     pub(crate) fn apply_database_commit(
         &mut self,
         commit: Option<
