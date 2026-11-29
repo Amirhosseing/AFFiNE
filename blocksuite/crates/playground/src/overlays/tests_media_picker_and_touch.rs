@@ -330,6 +330,7 @@ fn multi_file_picker_ordering_cancel_readonly_and_capability_gating() {
                 .len();
             v.insert_picked_attachment_for_request(
                 Some(req_page_a),
+                false,
                 b"late-from-page-a",
                 "late.txt",
                 "text/plain",
@@ -339,6 +340,7 @@ fn multi_file_picker_ordering_cancel_readonly_and_capability_gating() {
             .unwrap();
             v.insert_picked_image_for_request(
                 Some(req_page_a),
+                false,
                 &encode_test_png(18, 12),
                 "",
                 w,
@@ -375,6 +377,7 @@ fn multi_file_picker_ordering_cancel_readonly_and_capability_gating() {
             };
             v.insert_picked_attachment_for_request(
                 Some(req_del),
+                false,
                 b"orphan-after-anchor-deleted",
                 "orphan.txt",
                 "text/plain",
@@ -406,6 +409,7 @@ fn multi_file_picker_ordering_cancel_readonly_and_capability_gating() {
             );
             v.insert_picked_attachment_for_request(
                 Some(req_1),
+                false,
                 b"stale-req-1",
                 "stale.txt",
                 "text/plain",
@@ -414,8 +418,23 @@ fn multi_file_picker_ordering_cancel_readonly_and_capability_gating() {
             )
             .unwrap();
             assert_eq!(v.state.blobs.len(), blobs_before_interleave);
+
+            // Programmatic `insert_picked_pdf_bytes` inserts independently without borrowing or
+            // advancing `pending_media_pick` (`req_2`'s anchor remains `("p-end", false)`).
+            let anchor_before_pdf = v.pending_media_pick.as_ref().unwrap().anchor.clone();
+            v.insert_picked_pdf_bytes(b"%PDF-1.4\n%%EOF\n", "direct.pdf", w, cx)
+                .unwrap();
+            assert_eq!(
+                v.pending_media_pick
+                    .as_ref()
+                    .map(|p| (p.request_id, p.anchor.clone())),
+                Some((req_2, anchor_before_pdf)),
+                "programmatic PDF insertion must never consume or advance an open picker anchor"
+            );
+
             v.insert_picked_attachment_for_request(
                 Some(req_2),
+                false,
                 b"fresh-req-2",
                 "fresh.txt",
                 "text/plain",
@@ -433,12 +452,51 @@ fn multi_file_picker_ordering_cancel_readonly_and_capability_gating() {
                     "P:",
                     "P:End",
                     "ATT:fresh.txt",
+                    "ATT:direct.pdf",
                     "IMG:20"
                 ]
             );
         })
         .unwrap();
     });
+
+    // (c) Multi-view process-global `AtomicU64` allocation: two distinct `PlaygroundView`
+    //     instances never allocate colliding `request_id` tokens.
+    let state2 = build_multi_media_doc();
+    let win2 = app.update(|cx| {
+        cx.open_window(ui::WindowOptions::default(), |_, cx| {
+            cx.new(|cx| {
+                let mut v = PlaygroundView::with_options(PlaygroundOptions::default(), cx);
+                v.set_document(state2, cx);
+                v.set_image_picker(Some(Rc::new(|| {})));
+                v
+            })
+        })
+        .unwrap()
+    });
+    let (id_view_a, id_view_b) = app.update(|cx| {
+        let a = win
+            .update(cx, |v, w, cx| {
+                v.select_document_range(DocumentSelection::caret(DocPoint::new("p-top", 0)), w, cx);
+                v.run_slash_command("p-top", SlashCommand::Image, false, w, cx)
+                    .unwrap();
+                v.pending_media_pick.as_ref().unwrap().request_id
+            })
+            .unwrap();
+        let b = win2
+            .update(cx, |v, w, cx| {
+                v.select_document_range(DocumentSelection::caret(DocPoint::new("p-top", 0)), w, cx);
+                v.run_slash_command("p-top", SlashCommand::Image, false, w, cx)
+                    .unwrap();
+                v.pending_media_pick.as_ref().unwrap().request_id
+            })
+            .unwrap();
+        (a, b)
+    });
+    assert!(
+        id_view_b > id_view_a,
+        "process-global request_id must advance monotonically across views ({id_view_a} vs {id_view_b})"
+    );
 
     // 3. `register_platform_file_pickers` never double-borrows `AppCell` when invoked inside `win.update`,
     //    and `read_picked_file_bounded` rejects oversized files via `metadata().len()` before reading.

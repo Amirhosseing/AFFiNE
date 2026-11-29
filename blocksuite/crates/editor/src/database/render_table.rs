@@ -1,6 +1,6 @@
 //! Table view renderer for `affine:database` (`0.27.5` `table/consts.ts` & `table-view-manager.ts`).
 
-use blocksuite_playground_doc::read::{DatabaseCellValue, DatabaseColumn, DatabaseRow};
+use blocksuite_playground_doc::read::{DatabaseCellValue, DatabaseRow};
 
 use crate::{
     block_flow::{FlowRect, InlineAlign, InlineStyle},
@@ -15,7 +15,9 @@ use super::{
         rich_cell_prim_with_hit,
     },
     column_icon_name,
-    column_ops::{MIN_COLUMN_WIDTH, ResolvedTableCol, resolve_visible_columns},
+    column_ops::{
+        MIN_COLUMN_WIDTH, ResolvedTableCol, render_table_select_pills, resolve_visible_columns,
+    },
     format_database_created_time, format_database_date, format_database_number,
     format_database_progress, group_database_rows_with_titles, isolate_ltr,
     render::{DatabasePrim, DbRenderCtx},
@@ -520,50 +522,7 @@ fn render_table_row(
                 }
             }
             "select" | "multi-select" => {
-                let ids = cell_val
-                    .map(DatabaseCellValue::as_string_list)
-                    .unwrap_or_default();
-                let options = col
-                    .schema
-                    .map(DatabaseColumn::select_options)
-                    .unwrap_or_default();
-                let mut px_cursor = inner_x;
-                for opt_id in ids {
-                    let (label, color) = options
-                        .iter()
-                        .find(|o| o.id == opt_id || o.value == opt_id)
-                        .map_or((opt_id.as_str(), "var(--affine-tag-gray)"), |o| {
-                            (o.value.as_str(), o.color.as_str())
-                        });
-                    let (bg, ink) = resolve_tag_color(color, ctx.theme);
-                    let style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ink);
-                    let max_text_w = (inner_w - 12.0).max(1.0);
-                    let (_, measured) = ctx.truncate_text(label, style, max_text_w, 20.0);
-                    let pill_w = (measured.content_width().ceil() + 12.0).min(inner_w);
-                    if px_cursor + pill_w > cell_rect.right() - 6.0 && px_cursor > inner_x {
-                        break;
-                    }
-                    let pill_rect = FlowRect::new(px_cursor, cell_rect.y + 7.0, pill_w, 20.0);
-                    prims.push(DatabasePrim::Quad {
-                        rect: pill_rect,
-                        fill: Some(bg),
-                        border: None,
-                        radius: 4.0,
-                        dashed: false,
-                    });
-                    prims.push(DatabasePrim::Text {
-                        x: pill_rect.x + 6.0,
-                        y: pill_rect.y,
-                        layout: measured,
-                        clip: Some(FlowRect::new(
-                            pill_rect.x + 4.0,
-                            pill_rect.y,
-                            (pill_rect.w - 8.0).max(1.0),
-                            20.0,
-                        )),
-                    });
-                    px_cursor += pill_w + 4.0;
-                }
+                render_table_select_pills(ctx, col, cell_val, cell_rect, inner_x, inner_w, prims);
             }
             "checkbox" => {
                 let checked = cell_val
@@ -574,31 +533,31 @@ fn render_table_row(
                 } else {
                     inner_x
                 };
-                let icon_name = if checked {
-                    "CheckBoxCheckSolidIcon"
-                } else {
-                    "CheckBoxUnIcon"
-                };
                 prims.push(DatabasePrim::Icon {
                     rect: FlowRect::new(box_x, cell_rect.y + 8.0, 18.0, 18.0),
-                    icon: IconPaint::named(icon_name),
+                    icon: IconPaint::named(if checked {
+                        "CheckBoxCheckSolidIcon"
+                    } else {
+                        "CheckBoxUnIcon"
+                    }),
                     color: if checked {
                         ctx.palette.brand
                     } else {
                         ctx.palette.icon
                     },
                 });
+                let kind = if ctx.mobile_readonly {
+                    DatabaseHitKind::CellReadOnly
+                } else {
+                    DatabaseHitKind::ToggleCheckbox {
+                        row_id: row.row_id.clone(),
+                        column_id: col.id.clone(),
+                        current: checked,
+                    }
+                };
                 hits.push(DatabaseHitTarget {
                     rect: cell_rect,
-                    kind: if ctx.mobile_readonly {
-                        DatabaseHitKind::CellReadOnly
-                    } else {
-                        DatabaseHitKind::ToggleCheckbox {
-                            row_id: row.row_id.clone(),
-                            column_id: col.id.clone(),
-                            current: checked,
-                        }
-                    },
+                    kind,
                     scrolls_x: true,
                 });
             }

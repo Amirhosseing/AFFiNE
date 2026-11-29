@@ -659,18 +659,20 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
-        self.insert_picked_image_for_request(None, bytes, caption, window, cx)
+        self.insert_picked_image_for_request(None, false, bytes, caption, window, cx)
     }
 
     pub(crate) fn insert_picked_image_for_request(
         &mut self,
         request_id: Option<u64>,
+        ignore_pending: bool,
         bytes: &[u8],
         caption: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
-        if !self.validate_media_pick_delivery(request_id, false) || bytes.is_empty() {
+        if !self.validate_media_pick_delivery(request_id, ignore_pending, false) || bytes.is_empty()
+        {
             return Ok(());
         }
         if bytes.len() > Self::MAX_PICKED_IMAGE_BYTES {
@@ -704,7 +706,7 @@ impl PlaygroundView {
         );
         self.queue_blob_upload(source_id.clone(), shared_bytes, cx);
         self.env_rev += 1;
-        self.commit_picked_media_block(spec, false, window, cx)
+        self.commit_picked_media_block(spec, ignore_pending, false, window, cx)
     }
 
     pub(crate) fn insert_bookmark_after_block_with(

@@ -23,28 +23,87 @@ const EVENT_CHIP_HEIGHT: f32 = 22.0;
 const EVENT_CHIP_GAP: f32 = 3.0;
 const MIN_WEEK_HEIGHT: f32 = 80.0;
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTH_NAMES: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
 
-/// Format Calendar toolbar month title matching `calendar/pc/view.ts` (`month: 'long', year: 'numeric'`).
-pub(crate) fn format_calendar_month_title(year: i32, month: u32) -> String {
-    let idx = month.saturating_sub(1).min(11) as usize;
-    format!("{} {year}", MONTH_NAMES[idx])
-}
-
+pub(crate) use super::calendar_edit::format_calendar_month_title;
 pub use super::calendar_edit::resolve_calendar_display_month;
+
+#[allow(clippy::too_many_arguments)]
+fn push_calendar_event_chip(
+    ctx: &DbRenderCtx<'_>,
+    rect: FlowRect,
+    entry: &CalendarEntry,
+    chip_tint_alpha: f32,
+    radius: f32,
+    draw_stripe: bool,
+    text_pad_x: f32,
+    drag_start_day: Option<i64>,
+    prims: &mut Vec<DatabasePrim>,
+    hits: &mut Vec<DatabaseHitTarget>,
+    authoring_hits: &mut Vec<DatabaseAuthoringHit>,
+) {
+    let accent = entry
+        .color
+        .as_deref()
+        .map_or(ctx.palette.brand, |c| resolve_tag_accent(c, ctx.theme));
+    prims.push(DatabasePrim::Quad {
+        rect,
+        fill: Some(accent.opacity(chip_tint_alpha)),
+        border: None,
+        radius,
+        dashed: false,
+    });
+    if draw_stripe {
+        let bar_x = if ctx.direction.is_rtl() {
+            rect.right() - 3.0
+        } else {
+            rect.x
+        };
+        prims.push(DatabasePrim::Quad {
+            rect: FlowRect::new(bar_x, rect.y + 2.0, 3.0, EVENT_CHIP_HEIGHT - 4.0),
+            fill: Some(accent),
+            border: None,
+            radius: 1.5,
+            dashed: false,
+        });
+    }
+    let align = if ctx.direction.is_rtl() {
+        InlineAlign::Right
+    } else {
+        InlineAlign::Left
+    };
+    prims.push(ctx.single_line_clipped(
+        &entry.title,
+        InlineStyle::new(
+            FONT_SANS,
+            TYPOGRAPHY.font_xs_px,
+            500.0,
+            ctx.palette.text_primary,
+        ),
+        rect.x + text_pad_x,
+        rect.y,
+        (rect.w - text_pad_x - 4.0).max(1.0),
+        EVENT_CHIP_HEIGHT,
+        align,
+    ));
+    if ctx.mobile_readonly {
+        hits.push(DatabaseHitTarget {
+            rect,
+            kind: DatabaseHitKind::OpenRecord {
+                row_id: entry.row_id.clone(),
+            },
+            scrolls_x: false,
+        });
+    } else if let Some(day_index) = drag_start_day {
+        authoring_hits.push(DatabaseAuthoringHit {
+            rect,
+            kind: DatabaseAuthoringHitKind::CalendarDragEventStart {
+                row_id: entry.row_id.clone(),
+                day_index,
+            },
+            scrolls_x: false,
+        });
+    }
+}
 
 pub(super) fn render_calendar_view(
     ctx: &DbRenderCtx<'_>,
@@ -644,72 +703,25 @@ pub(super) fn render_calendar_view(
                 + DAY_NUMBER_HEIGHT
                 + day.segment_slots as f32 * (EVENT_CHIP_HEIGHT + EVENT_CHIP_GAP);
             for entry in &day.entries {
-                let accent = entry
-                    .color
-                    .as_deref()
-                    .map_or(ctx.palette.brand, |c| resolve_tag_accent(c, ctx.theme));
                 let chip_rect = FlowRect::new(
                     cell_rect.x + 4.0,
                     chip_y,
                     (cell_rect.w - 8.0).max(1.0),
                     EVENT_CHIP_HEIGHT,
                 );
-                prims.push(DatabasePrim::Quad {
-                    rect: chip_rect,
-                    fill: Some(accent.opacity(chip_tint_alpha)),
-                    border: None,
-                    radius: 4.0,
-                    dashed: false,
-                });
-                let bar_x = if ctx.direction.is_rtl() {
-                    chip_rect.right() - 3.0
-                } else {
-                    chip_rect.x
-                };
-                prims.push(DatabasePrim::Quad {
-                    rect: FlowRect::new(bar_x, chip_rect.y + 2.0, 3.0, EVENT_CHIP_HEIGHT - 4.0),
-                    fill: Some(accent),
-                    border: None,
-                    radius: 1.5,
-                    dashed: false,
-                });
-                let event_align = if ctx.direction.is_rtl() {
-                    InlineAlign::Right
-                } else {
-                    InlineAlign::Left
-                };
-                prims.push(ctx.single_line_clipped(
-                    &entry.title,
-                    InlineStyle::new(
-                        FONT_SANS,
-                        TYPOGRAPHY.font_xs_px,
-                        500.0,
-                        ctx.palette.text_primary,
-                    ),
-                    chip_rect.x + 6.0,
-                    chip_rect.y,
-                    (chip_rect.w - 10.0).max(1.0),
-                    EVENT_CHIP_HEIGHT,
-                    event_align,
-                ));
-                if ctx.mobile_readonly {
-                    hits.push(DatabaseHitTarget {
-                        rect: chip_rect,
-                        kind: DatabaseHitKind::OpenRecord {
-                            row_id: entry.row_id.clone(),
-                        },
-                        scrolls_x: false,
-                    });
-                } else {
-                    authoring_hits.push(DatabaseAuthoringHit {
-                        rect: chip_rect,
-                        kind: DatabaseAuthoringHitKind::CalendarDragEventStart {
-                            row_id: entry.row_id.clone(),
-                            day_index: day.day_index,
-                        },
-                        scrolls_x: false,
-                    });
-                }
+                push_calendar_event_chip(
+                    ctx,
+                    chip_rect,
+                    entry,
+                    chip_tint_alpha,
+                    4.0,
+                    true,
+                    6.0,
+                    Some(day.day_index),
+                    &mut prims,
+                    &mut hits,
+                    &mut authoring_hits,
+                );
                 chip_y += EVENT_CHIP_HEIGHT + EVENT_CHIP_GAP;
             }
             if ctx.mobile_readonly {
@@ -738,74 +750,25 @@ pub(super) fn render_calendar_view(
                 .max(8.0);
             let seg_y =
                 y + DAY_NUMBER_HEIGHT + seg.slot as f32 * (EVENT_CHIP_HEIGHT + EVENT_CHIP_GAP);
-            let accent = seg
-                .entry
-                .color
-                .as_deref()
-                .map_or(ctx.palette.brand, |c| resolve_tag_accent(c, ctx.theme));
             let seg_rect = FlowRect::new(seg_x, seg_y, seg_w, EVENT_CHIP_HEIGHT);
-            prims.push(DatabasePrim::Quad {
-                rect: seg_rect,
-                fill: Some(accent.opacity(chip_tint_alpha)),
-                border: None,
-                radius: if seg.starts_before_week && seg.ends_after_week {
-                    0.0
-                } else {
-                    4.0
-                },
-                dashed: false,
-            });
-            if !seg.starts_before_week {
-                let bar_x = if ctx.direction.is_rtl() {
-                    seg_rect.right() - 3.0
-                } else {
-                    seg_rect.x
-                };
-                prims.push(DatabasePrim::Quad {
-                    rect: FlowRect::new(bar_x, seg_rect.y + 2.0, 3.0, EVENT_CHIP_HEIGHT - 4.0),
-                    fill: Some(accent),
-                    border: None,
-                    radius: 1.5,
-                    dashed: false,
-                });
-            }
-            let seg_align = if ctx.direction.is_rtl() {
-                InlineAlign::Right
+            let radius = if seg.starts_before_week && seg.ends_after_week {
+                0.0
             } else {
-                InlineAlign::Left
+                4.0
             };
-            prims.push(ctx.single_line_clipped(
-                &seg.entry.title,
-                InlineStyle::new(
-                    FONT_SANS,
-                    TYPOGRAPHY.font_xs_px,
-                    500.0,
-                    ctx.palette.text_primary,
-                ),
-                seg_rect.x + 7.0,
-                seg_rect.y,
-                (seg_rect.w - 12.0).max(1.0),
-                EVENT_CHIP_HEIGHT,
-                seg_align,
-            ));
-            if ctx.mobile_readonly {
-                hits.push(DatabaseHitTarget {
-                    rect: seg_rect,
-                    kind: DatabaseHitKind::OpenRecord {
-                        row_id: seg.entry.row_id.clone(),
-                    },
-                    scrolls_x: false,
-                });
-            } else if let Some(start_day) = week.get(seg.start_index).map(|d| d.day_index) {
-                authoring_hits.push(DatabaseAuthoringHit {
-                    rect: seg_rect,
-                    kind: DatabaseAuthoringHitKind::CalendarDragEventStart {
-                        row_id: seg.entry.row_id.clone(),
-                        day_index: start_day,
-                    },
-                    scrolls_x: false,
-                });
-            }
+            push_calendar_event_chip(
+                ctx,
+                seg_rect,
+                &seg.entry,
+                chip_tint_alpha,
+                radius,
+                !seg.starts_before_week,
+                7.0,
+                week.get(seg.start_index).map(|d| d.day_index),
+                &mut prims,
+                &mut hits,
+                &mut authoring_hits,
+            );
         }
 
         y += week_h;
@@ -817,21 +780,4 @@ pub(super) fn render_calendar_view(
 
     let max_scroll_x = (actual_grid_w + 2.0 * PAD_X - ctx.width).max(0.0).ceil();
     (y - top_y, max_scroll_x, prims, hits, authoring_hits, None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::format_calendar_month_title;
-
-    #[test]
-    fn calendar_month_title_uses_natural_english_month_names() {
-        for (year, month, expected) in [
-            (2026, 1, "January 2026"),
-            (2026, 3, "March 2026"),
-            (2026, 9, "September 2026"),
-            (2026, 12, "December 2026"),
-        ] {
-            assert_eq!(format_calendar_month_title(year, month), expected);
-        }
-    }
 }

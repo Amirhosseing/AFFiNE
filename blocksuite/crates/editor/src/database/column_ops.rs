@@ -3,7 +3,7 @@
 //! move left/right, hide, insert left/right, delete), and column resize/reorder helpers.
 
 use blocksuite_playground_doc::{
-    read::{DatabaseColumn, DatabaseData, DatabaseView},
+    read::{DatabaseCellValue, DatabaseColumn, DatabaseData, DatabaseView},
     schema::DatabaseColumnSpec,
     session::PageDocSession,
 };
@@ -18,6 +18,7 @@ use super::{
     authoring::{ColumnMenuState, DatabaseAuthoringHit, DatabaseAuthoringHitKind},
     column_icon_name,
     render::{DatabasePrim, DbRenderCtx},
+    resolve_tag_color,
 };
 
 /// Default widths for resolved Table view columns.
@@ -543,4 +544,60 @@ pub(super) fn render_column_menu_at(
     }
 
     input_rect
+}
+
+/// Paint horizontal select / multi-select tag pills inside a Table view cell.
+pub(super) fn render_table_select_pills(
+    ctx: &DbRenderCtx<'_>,
+    col: &ResolvedTableCol<'_>,
+    cell_val: Option<&DatabaseCellValue>,
+    cell_rect: FlowRect,
+    inner_x: f32,
+    inner_w: f32,
+    prims: &mut Vec<DatabasePrim>,
+) {
+    let ids = cell_val
+        .map(DatabaseCellValue::as_string_list)
+        .unwrap_or_default();
+    let options = col
+        .schema
+        .map(DatabaseColumn::select_options)
+        .unwrap_or_default();
+    let mut px_cursor = inner_x;
+    for opt_id in ids {
+        let (label, color) = options
+            .iter()
+            .find(|o| o.id == opt_id || o.value == opt_id)
+            .map_or((opt_id.as_str(), "var(--affine-tag-gray)"), |o| {
+                (o.value.as_str(), o.color.as_str())
+            });
+        let (bg, ink) = resolve_tag_color(color, ctx.theme);
+        let style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, ink);
+        let max_text_w = (inner_w - 12.0).max(1.0);
+        let (_, measured) = ctx.truncate_text(label, style, max_text_w, 20.0);
+        let pill_w = (measured.content_width().ceil() + 12.0).min(inner_w);
+        if px_cursor + pill_w > cell_rect.right() - 6.0 && px_cursor > inner_x {
+            break;
+        }
+        let pill_rect = FlowRect::new(px_cursor, cell_rect.y + 7.0, pill_w, 20.0);
+        prims.push(DatabasePrim::Quad {
+            rect: pill_rect,
+            fill: Some(bg),
+            border: None,
+            radius: 4.0,
+            dashed: false,
+        });
+        prims.push(DatabasePrim::Text {
+            x: pill_rect.x + 6.0,
+            y: pill_rect.y,
+            layout: measured,
+            clip: Some(FlowRect::new(
+                pill_rect.x + 4.0,
+                pill_rect.y,
+                (pill_rect.w - 8.0).max(1.0),
+                20.0,
+            )),
+        });
+        px_cursor += pill_w + 4.0;
+    }
 }

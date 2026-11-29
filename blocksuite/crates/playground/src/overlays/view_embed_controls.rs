@@ -288,10 +288,13 @@ impl PlaygroundView {
     pub(super) fn validate_media_pick_delivery(
         &mut self,
         request_id: Option<u64>,
+        ignore_pending: bool,
         allow_note_fallback: bool,
     ) -> bool {
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
-            self.pending_media_pick = None;
+            if !ignore_pending {
+                self.pending_media_pick = None;
+            }
             return false;
         }
         if let Some(req_id) = request_id {
@@ -313,7 +316,7 @@ impl PlaygroundView {
             }
             return true;
         }
-        if let Some(ref pending) = self.pending_media_pick {
+        if !ignore_pending && let Some(ref pending) = self.pending_media_pick {
             if pending.page_id != self.page_id
                 || self
                     .snapshot
@@ -344,15 +347,16 @@ impl PlaygroundView {
     /// Insert a picked `affine:image` or `affine:attachment` block at the active `pending_media_pick`
     /// anchor (chaining `anchor -> fresh` under the same `request_id` so multi-file selections
     /// preserve exact order `[f1, f2, ...]`), or at the current caret / first note block for
-    /// untagged programmatic deliveries without an open picker.
+    /// untagged programmatic deliveries (`ignore_pending = true` leaves `pending_media_pick` untouched).
     pub(super) fn commit_picked_media_block(
         &mut self,
         spec: blocksuite_playground_doc::schema::BlockSpec,
+        ignore_pending: bool,
         allow_note_fallback: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> blocksuite_playground_doc::DocResult {
-        if let Some(pending) = self.pending_media_pick.clone() {
+        if !ignore_pending && let Some(pending) = self.pending_media_pick.clone() {
             let (anchor_id, remove_empty) = pending.anchor;
             if self
                 .snapshot
@@ -401,12 +405,14 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> blocksuite_playground_doc::DocResult {
-        self.insert_picked_attachment_for_request(None, bytes, name, mime_type, window, cx)
+        self.insert_picked_attachment_for_request(None, false, bytes, name, mime_type, window, cx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_picked_attachment_for_request(
         &mut self,
         request_id: Option<u64>,
+        ignore_pending: bool,
         bytes: &[u8],
         name: &str,
         mime_type: &str,
@@ -415,7 +421,8 @@ impl PlaygroundView {
     ) -> blocksuite_playground_doc::DocResult {
         use blocksuite_playground_doc::schema::BlockSpec;
 
-        if !self.validate_media_pick_delivery(request_id, true) || bytes.is_empty() {
+        if !self.validate_media_pick_delivery(request_id, ignore_pending, true) || bytes.is_empty()
+        {
             return Ok(());
         }
         if bytes.len() > 64 * 1024 * 1024 {
@@ -458,7 +465,7 @@ impl PlaygroundView {
             embed: is_pdf,
             caption: String::new(),
         };
-        self.commit_picked_media_block(spec, true, window, cx)
+        self.commit_picked_media_block(spec, ignore_pending, true, window, cx)
     }
 
     /// Stores and uploads a PDF blob under its base64url SHA-256 `sourceId` and inserts an
@@ -478,7 +485,15 @@ impl PlaygroundView {
         } else {
             name.trim()
         };
-        self.insert_picked_attachment_bytes(bytes, pdf_name, "application/pdf", window, cx)
+        self.insert_picked_attachment_for_request(
+            None,
+            true,
+            bytes,
+            pdf_name,
+            "application/pdf",
+            window,
+            cx,
+        )
     }
 
     /// Handle code-block preview toggling, image selection/resize/toolbar, and external embed

@@ -1,8 +1,15 @@
 //! Host file-picker wiring, monotonic request tokens, and pre-read size guards.
 
+use std::{
+    io::Read,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 use ui::Context;
 
 use crate::PlaygroundView;
+
+static NEXT_MEDIA_PICK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Origin request token, page, and block anchor captured when an async host media picker opens.
 #[derive(Clone, Debug)]
@@ -18,19 +25,24 @@ pub(crate) enum PickedFileError {
     Io,
 }
 
-/// Stat `path` and reject files exceeding `max_bytes` before reading into memory.
+/// Open `path` once and reject files exceeding `max_bytes` both via `metadata` and `take(max_bytes + 1)`.
 pub(crate) fn read_picked_file_bounded(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> Result<Vec<u8>, PickedFileError> {
-    let meta = std::fs::metadata(path).map_err(|_| PickedFileError::Io)?;
+    let file = std::fs::File::open(path).map_err(|_| PickedFileError::Io)?;
+    let meta = file.metadata().map_err(|_| PickedFileError::Io)?;
     if !meta.is_file() {
         return Err(PickedFileError::Io);
     }
     if meta.len() > max_bytes {
         return Err(PickedFileError::TooLarge);
     }
-    let bytes = std::fs::read(path).map_err(|_| PickedFileError::Io)?;
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| PickedFileError::Io)?;
     if (bytes.len() as u64) > max_bytes {
         return Err(PickedFileError::TooLarge);
     }
@@ -62,166 +74,124 @@ fn infer_attachment_mime(name: &str) -> &'static str {
     }
 }
 
-/// Wire native desktop `PathPromptOptions` file pickers onto `win` (`native-playground` on macOS).
-pub fn register_platform_file_pickers(win: ui::WindowHandle<PlaygroundView>, cx: &mut ui::App) {
-    const MAX_IMG: u64 = 32 * 1024 * 1024;
-    const MAX_ATT: u64 = 64 * 1024 * 1024;
-    let win_img = win;
-    let win_att = win;
-    let _ = win.update(cx, |v, _, cx| {
-        let req_img = v.last_media_pick_request_id.clone();
-        let app_img = cx.to_async();
-        v.set_image_picker(Some(std::rc::Rc::new(move || {
-            let req_id = req_img.get();
-            if req_id == 0 {
-                return;
-            }
-            let app = app_img.clone();
-            let app2 = app_img.clone();
-            app.spawn(async move |_| {
-                let rx = app2.update(|cx| {
-                    cx.prompt_for_paths(ui::PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: true,
-                        prompt: None,
-                    })
-                });
-                let Ok(Ok(Some(paths))) = rx.await else {
-                    app2.update(|cx| {
-                        let _ = win_img.update(cx, |view, _, _| view.finish_media_pick(req_id));
-                    });
-                    return;
-                };
-                for path in paths {
-                    let valid = app2.update(|cx| {
-                        win_img
-                            .read_with(cx, |view, _| view.is_media_pick_request_valid(req_id))
-                            .unwrap_or(false)
-                    });
-                    if !valid {
-                        break;
-                    }
-                    let bg = app2.background_executor().clone();
-                    let p = path.clone();
-                    let res = bg
-                        .spawn(async move { read_picked_file_bounded(&p, MAX_IMG) })
-                        .await;
-                    match res {
-                        Ok(bytes) => {
-                            app2.update(|cx| {
-                                let _ = win_img.update(cx, |view, window, cx| {
-                                    let _ = view.insert_picked_image_for_request(
-                                        Some(req_id),
-                                        &bytes,
-                                        "",
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            });
-                        }
-                        Err(PickedFileError::TooLarge) => {
-                            app2.update(|cx| {
-                                let _ = win_img.update(cx, |view, _, cx| {
-                                    if view.is_media_pick_request_valid(req_id) {
-                                        view.show_timed_context_toast(
-                                            "Image exceeds 32 MB limit",
-                                            cx,
-                                        );
-                                    }
-                                });
-                            });
-                        }
-                        Err(PickedFileError::Io) => {}
-                    }
-                }
+fn make_platform_picker_callback(
+    win: ui::WindowHandle<PlaygroundView>,
+    req_cell: std::rc::Rc<std::cell::Cell<u64>>,
+    app_handle: ui::AsyncApp,
+    max_bytes: u64,
+    is_attachment: bool,
+) -> std::rc::Rc<dyn Fn()> {
+    std::rc::Rc::new(move || {
+        let req_id = req_cell.get();
+        if req_id == 0 {
+            return;
+        }
+        let app = app_handle.clone();
+        let app2 = app_handle.clone();
+        app.spawn(async move |_| {
+            let rx = app2.update(|cx| {
+                cx.prompt_for_paths(ui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: None,
+                })
+            });
+            let Ok(Ok(Some(paths))) = rx.await else {
                 app2.update(|cx| {
-                    let _ = win_img.update(cx, |view, _, _| view.finish_media_pick(req_id));
+                    let _ = win.update(cx, |view, _, _| view.finish_media_pick(req_id));
                 });
-            })
-            .detach();
-        })));
-        let req_att = v.last_media_pick_request_id.clone();
-        let app_att = cx.to_async();
-        v.set_attachment_picker(Some(std::rc::Rc::new(move || {
-            let req_id = req_att.get();
-            if req_id == 0 {
                 return;
-            }
-            let app = app_att.clone();
-            let app2 = app_att.clone();
-            app.spawn(async move |_| {
-                let rx = app2.update(|cx| {
-                    cx.prompt_for_paths(ui::PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: true,
-                        prompt: None,
-                    })
+            };
+            for path in paths {
+                let valid = app2.update(|cx| {
+                    win.read_with(cx, |view, _| view.is_media_pick_request_valid(req_id))
+                        .unwrap_or(false)
                 });
-                let Ok(Ok(Some(paths))) = rx.await else {
-                    app2.update(|cx| {
-                        let _ = win_att.update(cx, |view, _, _| view.finish_media_pick(req_id));
-                    });
-                    return;
-                };
-                for path in paths {
-                    let valid = app2.update(|cx| {
-                        win_att
-                            .read_with(cx, |view, _| view.is_media_pick_request_valid(req_id))
-                            .unwrap_or(false)
-                    });
-                    if !valid {
-                        break;
-                    }
-                    let bg = app2.background_executor().clone();
-                    let p = path.clone();
-                    let res = bg
-                        .spawn(async move { read_picked_file_bounded(&p, MAX_ATT) })
-                        .await;
-                    match res {
-                        Ok(bytes) => {
-                            let name = path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("attachment")
-                                .to_string();
-                            let mime_type = infer_attachment_mime(&name).to_string();
-                            app2.update(|cx| {
-                                let _ = win_att.update(cx, |view, window, cx| {
+                if !valid {
+                    break;
+                }
+                let bg = app2.background_executor().clone();
+                let p = path.clone();
+                let res = bg
+                    .spawn(async move { read_picked_file_bounded(&p, max_bytes) })
+                    .await;
+                match res {
+                    Ok(bytes) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("attachment")
+                            .to_string();
+                        let mime_type = infer_attachment_mime(&name).to_string();
+                        app2.update(|cx| {
+                            let _ = win.update(cx, |view, window, cx| {
+                                if is_attachment {
                                     let _ = view.insert_picked_attachment_for_request(
                                         Some(req_id),
+                                        false,
                                         &bytes,
                                         &name,
                                         &mime_type,
                                         window,
                                         cx,
                                     );
-                                });
+                                } else {
+                                    let _ = view.insert_picked_image_for_request(
+                                        Some(req_id),
+                                        false,
+                                        &bytes,
+                                        "",
+                                        window,
+                                        cx,
+                                    );
+                                }
                             });
-                        }
-                        Err(PickedFileError::TooLarge) => {
-                            app2.update(|cx| {
-                                let _ = win_att.update(cx, |view, _, cx| {
-                                    if view.is_media_pick_request_valid(req_id) {
-                                        view.show_timed_context_toast(
-                                            "Attachment exceeds 64 MB limit",
-                                            cx,
-                                        );
-                                    }
-                                });
-                            });
-                        }
-                        Err(PickedFileError::Io) => {}
+                        });
                     }
+                    Err(PickedFileError::TooLarge) => {
+                        let msg = if is_attachment {
+                            "Attachment exceeds 64 MB limit"
+                        } else {
+                            "Image exceeds 32 MB limit"
+                        };
+                        app2.update(|cx| {
+                            let _ = win.update(cx, |view, _, cx| {
+                                if view.is_media_pick_request_valid(req_id) {
+                                    view.show_timed_context_toast(msg, cx);
+                                }
+                            });
+                        });
+                    }
+                    Err(PickedFileError::Io) => {}
                 }
-                app2.update(|cx| {
-                    let _ = win_att.update(cx, |view, _, _| view.finish_media_pick(req_id));
-                });
-            })
-            .detach();
-        })));
+            }
+            app2.update(|cx| {
+                let _ = win.update(cx, |view, _, _| view.finish_media_pick(req_id));
+            });
+        })
+        .detach();
+    })
+}
+
+/// Wire native desktop `PathPromptOptions` file pickers onto `win` (`native-playground` on macOS).
+pub fn register_platform_file_pickers(win: ui::WindowHandle<PlaygroundView>, cx: &mut ui::App) {
+    const MAX_IMG: u64 = 32 * 1024 * 1024;
+    const MAX_ATT: u64 = 64 * 1024 * 1024;
+    let _ = win.update(cx, |v, _, cx| {
+        let req_img = v.last_media_pick_request_id.clone();
+        let req_att = v.last_media_pick_request_id.clone();
+        let app = cx.to_async();
+        v.set_image_picker(Some(make_platform_picker_callback(
+            win,
+            req_img,
+            app.clone(),
+            MAX_IMG,
+            false,
+        )));
+        v.set_attachment_picker(Some(make_platform_picker_callback(
+            win, req_att, app, MAX_ATT, true,
+        )));
     });
 }
 
@@ -246,8 +216,8 @@ impl PlaygroundView {
         } else {
             return None;
         };
-        self.next_media_pick_id = self.next_media_pick_id.wrapping_add(1).max(1);
-        let request_id = self.next_media_pick_id;
+        let request_id = NEXT_MEDIA_PICK_ID.fetch_add(1, Ordering::Relaxed);
+        self.next_media_pick_id = request_id;
         self.last_media_pick_request_id.set(request_id);
         self.pending_media_pick = Some(PendingMediaPick {
             request_id,

@@ -762,41 +762,4 @@ impl PlaygroundView {
             .unwrap_or_else(|| (ed.input.text.encode_utf16().count(), false));
         Some(res)
     }
-
-    /// Transform window coordinates `(x, y)` into an inline-edited Edgeless Note/EdgelessText
-    /// block's local flow coordinates `(flow_x, flow_y)` when `(x, y)` lies inside the card.
-    pub(crate) fn edgeless_screen_to_spatial_flow(
-        &self,
-        x: f32,
-        y: f32,
-        editing_id: &str,
-        is_note: bool,
-    ) -> Option<(f32, f32)> {
-        let info = self
-            .edgeless
-            .authoring
-            .painted_items
-            .iter()
-            .find(|i| i.id == editing_id)?;
-        let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
-        let world_pt = self
-            .edgeless
-            .camera
-            .screen_to_world(point(px(x), px(y)), vp_origin);
-        let wx = f32::from(world_pt.x);
-        let wy = f32::from(world_pt.y);
-        if !point_in_rotated_rect(wx, wy, info.rect, info.rotate_deg) {
-            return None;
-        }
-        let (cx_w, cy_w) = info.rect.center();
-        let (lx, ly) = rotate_point_around(wx, wy, cx_w, cy_w, -info.rotate_deg);
-        let pad = if is_note {
-            super::NOTE_CARD_PADDING
-        } else {
-            0.0
-        };
-        let flow_x = (lx - info.rect.x) / info.scale - pad;
-        let flow_y = (ly - info.rect.y) / info.scale - pad;
-        Some((flow_x, flow_y))
-    }
 }

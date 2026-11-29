@@ -410,6 +410,43 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     return typstWorker;
   }
 
+  function openFilePicker(requestId, accept, maxBytes, isAttachment, deliverFile) {
+    if (!(requestId > 0)) return;
+    const doc = globalThis.document;
+    if (!doc || typeof doc.createElement !== 'function') return;
+    const input = doc.createElement('input');
+    input.type = 'file';
+    if (accept) {
+      input.accept = accept;
+    }
+    input.multiple = true;
+    input.style.display = 'none';
+    const finish = () => {
+      wasmExports.finish_picked_media(requestId);
+      input.remove();
+    };
+    input.addEventListener('change', async () => {
+      try {
+        const files = Array.from(input.files || []);
+        for (const file of files) {
+          if (typeof file.size === 'number' && file.size > maxBytes) {
+            wasmExports.report_oversized_picked_media(requestId, isAttachment);
+            continue;
+          }
+          const buf = await file.arrayBuffer();
+          if (buf.byteLength > 0) {
+            deliverFile(file, new Uint8Array(buf));
+          }
+        }
+      } finally {
+        finish();
+      }
+    });
+    input.addEventListener('cancel', finish);
+    doc.body?.append(input);
+    input.click();
+  }
+
   window.__playgroundPreview = {
     registerFont(bytes) {
       const copy = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
@@ -469,95 +506,17 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         }
       }
     },
-    pickImages(requestId = 0) {
-      const doc = globalThis.document;
-      if (!doc || typeof doc.createElement !== 'function') return;
-      const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
-      const input = doc.createElement('input');
-      input.type = 'file';
-      input.accept = 'image/*';
-      input.multiple = true;
-      input.style.display = 'none';
-      const finish = () => {
-        if (requestId > 0 && typeof wasmExports.finish_picked_media === 'function') {
-          wasmExports.finish_picked_media(requestId);
-        } else {
-          wasmExports.cancel_picked_media?.();
-        }
-        input.remove();
-      };
-      input.addEventListener('change', async () => {
-        try {
-          const files = Array.from(input.files || []);
-          for (const file of files) {
-            if (typeof file.size === 'number' && file.size > MAX_IMAGE_BYTES) {
-              wasmExports.report_oversized_picked_media?.(requestId, false);
-              continue;
-            }
-            const buf = await file.arrayBuffer();
-            if (buf.byteLength > 0) {
-              const bytes = new Uint8Array(buf);
-              if (requestId > 0 && typeof wasmExports.deliver_picked_image_for === 'function') {
-                wasmExports.deliver_picked_image_for(requestId, bytes);
-              } else if (typeof wasmExports.deliver_picked_image === 'function') {
-                wasmExports.deliver_picked_image(bytes);
-              }
-            }
-          }
-        } finally {
-          finish();
-        }
+    pickImages(requestId) {
+      openFilePicker(requestId, 'image/*', 32 * 1024 * 1024, false, (_file, bytes) => {
+        wasmExports.deliver_picked_image_for(requestId, bytes);
       });
-      input.addEventListener('cancel', finish);
-      doc.body?.append(input);
-      input.click();
     },
-    pickAttachments(requestId = 0) {
-      const doc = globalThis.document;
-      if (!doc || typeof doc.createElement !== 'function') return;
-      const MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024;
-      const input = doc.createElement('input');
-      input.type = 'file';
-      input.multiple = true;
-      input.style.display = 'none';
-      const finish = () => {
-        if (requestId > 0 && typeof wasmExports.finish_picked_media === 'function') {
-          wasmExports.finish_picked_media(requestId);
-        } else {
-          wasmExports.cancel_picked_media?.();
-        }
-        input.remove();
-      };
-      input.addEventListener('change', async () => {
-        try {
-          const files = Array.from(input.files || []);
-          for (const file of files) {
-            if (typeof file.size === 'number' && file.size > MAX_ATTACHMENT_BYTES) {
-              wasmExports.report_oversized_picked_media?.(requestId, true);
-              continue;
-            }
-            const buf = await file.arrayBuffer();
-            if (buf.byteLength > 0) {
-              const bytes = new Uint8Array(buf);
-              const name = String(file.name || 'attachment');
-              const mime = String(file.type || 'application/octet-stream');
-              if (
-                requestId > 0 &&
-                typeof wasmExports.deliver_picked_attachment_for === 'function'
-              ) {
-                wasmExports.deliver_picked_attachment_for(requestId, bytes, name, mime);
-              } else if (typeof wasmExports.deliver_picked_attachment === 'function') {
-                wasmExports.deliver_picked_attachment(bytes, name, mime);
-              }
-            }
-          }
-        } finally {
-          finish();
-        }
+    pickAttachments(requestId) {
+      openFilePicker(requestId, '', 64 * 1024 * 1024, true, (file, bytes) => {
+        const name = String(file.name || 'attachment');
+        const mime = String(file.type || 'application/octet-stream');
+        wasmExports.deliver_picked_attachment_for(requestId, bytes, name, mime);
       });
-      input.addEventListener('cancel', finish);
-      doc.body?.append(input);
-      input.click();
     },
     deliverPdfAttachment(bytes, name = 'document.pdf') {
       if (typeof wasmExports.deliver_picked_pdf === 'function') {

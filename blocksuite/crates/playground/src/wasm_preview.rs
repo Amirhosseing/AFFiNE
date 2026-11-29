@@ -652,7 +652,7 @@ pub fn deliver_picked_image_for(request_id: f64, bytes: &[u8]) {
     }
     let payload = bytes.to_vec();
     with_media_target(Some(req_id), move |view, win, cx| {
-        let _ = view.insert_picked_image_for_request(Some(req_id), &payload, "", win, cx);
+        let _ = view.insert_picked_image_for_request(Some(req_id), false, &payload, "", win, cx);
     });
 }
 
@@ -672,6 +672,7 @@ pub fn deliver_picked_attachment_for(
     with_media_target(Some(req_id), move |view, win, cx| {
         let _ = view.insert_picked_attachment_for_request(
             Some(req_id),
+            false,
             &payload,
             &name,
             &mime_type,
@@ -685,16 +686,15 @@ pub fn deliver_picked_attachment_for(
 #[wasm_bindgen]
 pub fn report_oversized_picked_media(request_id: f64, is_attachment: bool) {
     let req_id = request_id as u64;
-    let target = if req_id > 0 {
-        PENDING_MEDIA_TARGETS.with(|slot| slot.borrow().get(&req_id).cloned())
-    } else {
-        ACTIVE_VIEW.with(|slot| slot.borrow().clone())
-    };
+    if req_id == 0 {
+        return;
+    }
+    let target = PENDING_MEDIA_TARGETS.with(|slot| slot.borrow().get(&req_id).cloned());
     if let Some((weak, app)) = target {
         let _ = app.update(|cx| {
             if let Some(entity) = weak.upgrade() {
                 entity.update(cx, |view, cx| {
-                    if req_id == 0 || view.is_media_pick_request_valid(req_id) {
+                    if view.is_media_pick_request_valid(req_id) {
                         let msg = if is_attachment {
                             "Attachment exceeds 64 MB limit"
                         } else {
@@ -722,46 +722,22 @@ pub fn finish_picked_media(request_id: f64) {
     }
 }
 
-/// Programmatic image delivery targeting the active view directly.
-#[wasm_bindgen]
-pub fn deliver_picked_image(bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    let payload = bytes.to_vec();
-    with_media_target(None, move |view, win, cx| {
-        let _ = view.insert_picked_image_for_request(None, &payload, "", win, cx);
-    });
-}
-
 /// Callback invoked by the Web host to insert an embedded PDF attachment block into the active view.
 #[wasm_bindgen]
 pub fn deliver_picked_pdf(bytes: &[u8], name: String) {
-    deliver_picked_attachment(bytes, name, "application/pdf".to_string());
-}
-
-/// Cancel all pending Web media picker requests on the active view.
-#[wasm_bindgen]
-pub fn cancel_picked_media() {
-    let all: Vec<_> = PENDING_MEDIA_TARGETS.with(|slot| slot.borrow_mut().drain().collect());
-    for (req_id, (weak, app)) in all {
-        let _ = app.update(|cx| {
-            if let Some(entity) = weak.upgrade() {
-                entity.update(cx, |view, _| view.finish_media_pick(req_id));
-            }
-        });
-    }
-}
-
-/// Programmatic attachment delivery targeting the active view directly.
-#[wasm_bindgen]
-pub fn deliver_picked_attachment(bytes: &[u8], name: String, mime_type: String) {
     if bytes.is_empty() {
         return;
     }
     let payload = bytes.to_vec();
     with_media_target(None, move |view, win, cx| {
-        let _ =
-            view.insert_picked_attachment_for_request(None, &payload, &name, &mime_type, win, cx);
+        let _ = view.insert_picked_attachment_for_request(
+            None,
+            true,
+            &payload,
+            &name,
+            "application/pdf",
+            win,
+            cx,
+        );
     });
 }

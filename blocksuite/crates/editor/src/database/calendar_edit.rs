@@ -202,3 +202,41 @@ pub fn reschedule_calendar_row_to_day(
     )?;
     Ok(commit.is_some())
 }
+
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Format Calendar toolbar month title matching `calendar/pc/view.ts` (`month: 'long', year: 'numeric'`).
+pub(crate) fn format_calendar_month_title(year: i32, month: u32) -> String {
+    let idx = month.saturating_sub(1).min(11) as usize;
+    format!("{} {year}", MONTH_NAMES[idx])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_calendar_month_title;
+
+    #[test]
+    fn calendar_month_title_uses_natural_english_month_names() {
+        for (year, month, expected) in [
+            (2026, 1, "January 2026"),
+            (2026, 3, "March 2026"),
+            (2026, 9, "September 2026"),
+            (2026, 12, "December 2026"),
+        ] {
+            assert_eq!(format_calendar_month_title(year, month), expected);
+        }
+    }
+}

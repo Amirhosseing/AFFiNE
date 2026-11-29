@@ -499,6 +499,61 @@ fn table_row_and_column_drag_reorder_with_single_undo() {
             .unwrap_or_default()
     });
     assert_eq!(cols_after, vec!["title", "col-start", "col-status"]);
+
+    // 3. Hidden column (`col-end` hidden between `title` and `col-start`) does not shift column
+    //    drop target indices: dragging `col-start` past `col-status` lands after `col-status`.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let page = v.state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.set_database_view_column_hidden(&db_id, "v-table", "col-end", true, 100)
+                .unwrap();
+            page.reorder_database_view_column(&db_id, "v-table", "col-end", 1, 101)
+                .unwrap();
+            let snap = std::rc::Rc::new(page.read_page_snapshot().unwrap());
+            v.snapshot = Some(snap);
+            v.env_rev += 1;
+            cx.notify();
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    let col_start_vis = hit_center(
+        &|k| matches!(k, DatabaseAuthoringHitKind::OpenColumnMenu { column_id } if column_id == "col-start"),
+    );
+    let col_status_vis = hit_center(
+        &|k| matches!(k, DatabaseAuthoringHitKind::OpenColumnMenu { column_id } if column_id == "col-status"),
+    );
+    mouse_down(&hw, col_start_vis.0, col_start_vis.1);
+    mouse_move(&hw, col_status_vis.0 + 45.0, col_status_vis.1, true);
+    hw.request_frame();
+    mouse_up(&hw, col_status_vis.0 + 45.0, col_status_vis.1);
+    hw.request_frame();
+    let cols_hidden_safe: Vec<(String, bool)> = app.update(|cx| {
+        win.read(cx)
+            .unwrap()
+            .page_snapshot()
+            .and_then(|s| s.block(&db_id))
+            .and_then(|n| match &n.content {
+                BlockContent::Database(db) => Some(
+                    db.views[0]
+                        .columns
+                        .iter()
+                        .map(|c| (c.id.clone(), c.hide.unwrap_or(false)))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    });
+    assert_eq!(
+        cols_hidden_safe,
+        vec![
+            ("title".into(), false),
+            ("col-end".into(), true),
+            ("col-status".into(), false),
+            ("col-start".into(), false),
+        ]
+    );
 }
 
 #[test]
