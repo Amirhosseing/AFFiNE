@@ -282,17 +282,25 @@ impl PlaygroundView {
         let (target_before_row_id, drop_line_local) = match insert_pos {
             Some(idx) => {
                 let (ref rid, rect) = rows[idx];
-                let prev_is_self = same_group && idx > 0 && rows[idx - 1].0 == row_id;
-                if same_group && (rid == &row_id || prev_is_self) {
-                    (Some(row_id.clone()), None)
+                let prev_is_self = idx > 0 && rows[idx - 1].0 == row_id;
+                if rid == &row_id || prev_is_self {
+                    (
+                        Some(row_id.clone()),
+                        (!same_group).then_some((rect.x, rect.y - 1.0, rect.w)),
+                    )
                 } else {
                     (Some(rid.clone()), Some((rect.x, rect.y - 1.0, rect.w)))
                 }
             }
             None => {
-                let last_is_self = same_group && rows.last().is_some_and(|(id, _)| id == &row_id);
+                let last_is_self = rows.last().is_some_and(|(id, _)| id == &row_id);
                 if last_is_self {
-                    (Some(row_id.clone()), None)
+                    (
+                        Some(row_id.clone()),
+                        (!same_group)
+                            .then(|| rows.last().map(|(_, lr)| (lr.x, lr.bottom() - 1.0, lr.w)))
+                            .flatten(),
+                    )
                 } else if let Some((_, last_r)) = rows.last() {
                     (None, Some((last_r.x, last_r.bottom() - 1.0, last_r.w)))
                 } else if let Some((_, gr)) = next_bucket

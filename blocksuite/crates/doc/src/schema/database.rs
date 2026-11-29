@@ -102,6 +102,14 @@ impl DatabaseSpec {
                         entries.push((k, json_to_session_value(&v)));
                     }
                 }
+                if (view.mode == "kanban" || entries.iter().any(|(k, _)| k == "groupBy"))
+                    && !entries.iter().any(|(k, _)| k == "groupProperties")
+                {
+                    entries.push((
+                        "groupProperties".to_string(),
+                        SessionValue::Array(Vec::new()),
+                    ));
+                }
                 entries.insert(
                     0,
                     ("id".to_string(), SessionValue::Any(Any::String(view.id))),

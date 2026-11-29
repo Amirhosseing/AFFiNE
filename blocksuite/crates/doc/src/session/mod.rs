@@ -458,15 +458,12 @@ impl PageDocSession {
                 .session
                 .get_map_value(&parent_target, "sys:children")
                 .map_err(|_| DocError::BlockNotFound(pid.to_string()))?;
-            let Some(SessionReadValue::Array(children_id)) = children_val else {
+            let Some(SessionReadValue::Array(_)) = children_val else {
                 return Err(DocError::BlockNotFound(pid.to_string()));
             };
             if let Some(idx) = index {
-                let len = self
-                    .session
-                    .read_array(&TypeTarget::Identity(children_id))?
-                    .len() as u64;
-                if idx > len {
+                let unique_len = self.unique_children(pid)?.len() as u64;
+                if idx > unique_len {
                     return Err(DocError::Codec(y_octo::JwstCodecError::IndexOutOfBound(
                         idx,
                     )));
@@ -488,10 +485,12 @@ impl PageDocSession {
             let child_val = vec![SessionValue::Any(Any::String(block_id))];
             match index {
                 Some(idx) => {
+                    self.dedup_children_in_tx(pid)?;
                     self.session
                         .array_insert(&children_target, idx, child_val)?;
                 }
                 None => {
+                    self.dedup_children_in_tx(pid)?;
                     self.session.array_push(&children_target, child_val)?;
                 }
             }
@@ -508,17 +507,19 @@ impl PageDocSession {
         new_index: u64,
         now_ms: u64,
     ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
+        let unique = self.unique_children(parent_id)?;
+        let old_pos = unique
+            .iter()
+            .position(|s| s == child_id)
+            .ok_or_else(|| DocError::BlockNotFound(child_id.to_string()))?;
+        let clamped_index = new_index.min((unique.len().saturating_sub(1)) as u64);
+
         self.advance_time(now_ms);
         let children_target =
             TypeTarget::Path(TypePath::root("blocks").key(parent_id).key("sys:children"));
-        let items = self.session.read_array(&children_target)?;
-        let old_pos = items
-            .iter()
-            .position(|v| matches!(v, SessionReadValue::Any(Any::String(s)) if s == child_id))
-            .ok_or_else(|| DocError::BlockNotFound(child_id.to_string()))?;
-        let clamped_index = new_index.min((items.len().saturating_sub(1)) as u64);
 
         self.session.begin_tx(SessionTxOrigin::Tracked)?;
+        self.dedup_children_in_tx(parent_id)?;
         self.session
             .array_remove(&children_target, old_pos as u64, 1)?;
         self.session.array_insert(

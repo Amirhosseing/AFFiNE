@@ -1,6 +1,6 @@
 //! Kanban view renderer for `affine:database` (`0.27.5` `kanban/kanban-view-manager.ts`).
 
-use blocksuite_playground_doc::read::{DatabaseColumn, DatabaseGroupBy};
+use blocksuite_playground_doc::read::DatabaseColumn;
 
 use crate::{
     block_flow::{FlowRect, InlineAlign, InlineStyle},
@@ -9,10 +9,10 @@ use crate::{
 
 use super::{
     DatabaseActiveCellLayout, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitTarget,
-    DatabasePopoverAnchor, InlineAxis, group_database_rows_with_titles,
+    DatabasePopoverAnchor, InlineAxis, group_view_rows_with_titles,
     render::{DatabasePrim, DbRenderCtx},
     render_kanban_card::render_kanban_card,
-    resolve_tag_color,
+    resolve_effective_group_by, resolve_tag_color,
 };
 
 const LANE_WIDTH: f32 = 260.0;
@@ -40,25 +40,8 @@ pub(super) fn render_kanban_view(
     let mut popover_anchor = None;
     let mut active_cell_rect = None;
 
-    // Resolve groupBy column (fallback to first `select` / `multi-select` / `checkbox` column).
-    let fallback_group = ctx
-        .data
-        .columns
-        .iter()
-        .find(|c| {
-            matches!(
-                c.column_type.as_str(),
-                "select" | "multi-select" | "checkbox"
-            )
-        })
-        .map(|c| DatabaseGroupBy {
-            kind: "groupBy".to_string(),
-            column_id: c.id.clone(),
-            name: c.column_type.clone(),
-            sort: None,
-            hide_empty: None,
-        });
-    let Some(group_by) = ctx.view.group_by.as_ref().or(fallback_group.as_ref()) else {
+    // Resolve groupBy column via shared canonical helper.
+    let Some(group_by) = resolve_effective_group_by(ctx.view, ctx.data) else {
         let empty_rect = FlowRect::new(PAD_X, top_y, (ctx.width - 2.0 * PAD_X).max(1.0), 64.0);
         prims.push(DatabasePrim::Quad {
             rect: empty_rect,
@@ -92,29 +75,10 @@ pub(super) fn render_kanban_view(
         );
     };
 
-    let has_active_sort = !super::parse_sort_rules(ctx.view.sort.as_ref()).is_empty();
-    let sort_stripped_props;
-    let effective_group_props = if has_active_sort {
-        sort_stripped_props = ctx
-            .view
-            .group_properties
-            .iter()
-            .map(
-                |gp| blocksuite_playground_doc::read::DatabaseGroupProperty {
-                    key: gp.key.clone(),
-                    hide: gp.hide,
-                    manually_card_sort: Vec::new(),
-                },
-            )
-            .collect::<Vec<_>>();
-        sort_stripped_props.as_slice()
-    } else {
-        ctx.view.group_properties.as_slice()
-    };
-    let buckets = group_database_rows_with_titles(
+    let buckets = group_view_rows_with_titles(
         ctx.rows,
-        group_by,
-        effective_group_props,
+        ctx.view,
+        &group_by,
         ctx.data,
         ctx.now_ms,
         ctx.offset_at_ms,

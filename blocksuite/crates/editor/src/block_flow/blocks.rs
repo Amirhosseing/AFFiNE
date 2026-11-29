@@ -234,29 +234,19 @@ impl FlowPass<'_> {
         }
     }
 
-    /// Append a centered caption below a block body, if there is one.
+    /// Append a centered caption across the full block width (matching `0.27.5`
+    /// `captioned-block-component.ts:47-62` + `block-caption.ts:30,37`).
     pub(super) fn push_caption(&self, body: &mut BlockBody, caption: &str) {
-        self.push_caption_in_span(body, caption, 0.0, body.width);
-    }
-
-    /// Append a centered caption within `(span_x, span_width)` (used by left/right-aligned images).
-    pub(super) fn push_caption_in_span(
-        &self,
-        body: &mut BlockBody,
-        caption: &str,
-        span_x: f32,
-        span_width: f32,
-    ) {
         if caption.is_empty() {
             return;
         }
-        let w = span_width.max(1.0);
+        let w = body.width.max(1.0);
         let style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_sm_px, 400.0, self.palette.icon);
         let layout = self.plain_inline(caption, style, w, 22.0, InlineAlign::Center);
         let y = body.height + 4.0;
         body.height = y + layout.height();
         body.prims.push(Prim::Text {
-            x: span_x,
+            x: 0.0,
             y,
             layout,
             clip: None,
@@ -479,7 +469,7 @@ impl FlowPass<'_> {
         };
         let mut prims = Vec::new();
         let plain;
-        let (img_x, w, h);
+        let (w, h);
         match slot {
             Some(ImageSlot::Ready(image)) => {
                 let (mut rw, mut rh) = match (image_width, image_height, natural) {
@@ -495,7 +485,6 @@ impl FlowPass<'_> {
                 w = rw.round().max(1.0);
                 h = rh.round().max(1.0);
                 let x = align_x(w);
-                img_x = x;
                 plain = caption.to_string();
                 prims.push(Prim::Image {
                     rect: FlowRect::new(x, 0.0, w, h),
@@ -505,7 +494,6 @@ impl FlowPass<'_> {
             Some(ImageSlot::Unavailable) => {
                 // Match Web `image-block-fallback.ts`: full-width compact error card (78px tall),
                 // no raw `sourceId` hash exposed.
-                img_x = 0.0;
                 w = width;
                 h = 78.0;
                 let msg = "Image loading failed.";
@@ -562,7 +550,6 @@ impl FlowPass<'_> {
                 w = rw.round().max(1.0);
                 h = rh.round().max(1.0);
                 let x = align_x(w);
-                img_x = x;
                 let wordings: &[&str] = &["Loading image", "Loading"];
                 let status = wordings[0];
                 plain = status.to_string();
@@ -620,7 +607,7 @@ impl FlowPass<'_> {
             pdf_controls: None,
             table_cells: Vec::new(),
         };
-        self.push_caption_in_span(&mut body, caption, img_x, w);
+        self.push_caption(&mut body, caption);
         body
     }
 

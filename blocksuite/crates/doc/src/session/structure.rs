@@ -10,12 +10,45 @@ use super::{
 };
 
 impl PageDocSession {
+    pub(super) fn unique_children(&self, block_id: &str) -> DocResult<Vec<String>> {
+        let mut out = Vec::new();
+        for s in self.read_unknown_block(block_id)?.children {
+            if !out.iter().any(|existing| existing == &s) {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Collapse any duplicate child references in `parent_id`'s raw `sys:children` `Y.Array`
+    /// (retaining first occurrence) inside an open transaction so logical `child_graph` /
+    /// `PageSnapshot` indices match raw `Y.Array` slots 1-to-1. Emits zero ops when clean.
+    pub(super) fn dedup_children_in_tx(&mut self, parent_id: &str) -> DocResult<()> {
+        let target = children_target(parent_id);
+        let items = self.session.read_array(&target)?;
+        let mut seen: Vec<String> = Vec::with_capacity(items.len());
+        let mut dup_slots: Vec<u64> = Vec::new();
+        for (idx, item) in items.into_iter().enumerate() {
+            if let SessionReadValue::Any(Any::String(s)) = item {
+                if seen.iter().any(|existing| existing == &s) {
+                    dup_slots.push(idx as u64);
+                } else {
+                    seen.push(s);
+                }
+            }
+        }
+        for slot in dup_slots.into_iter().rev() {
+            self.session.array_remove(&target, slot, 1)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn child_graph(&self) -> DocResult<ChildGraph> {
         self.session
             .read_map(&self.blocks_target)?
             .into_iter()
             .map(|(id, _)| {
-                let children = self.read_unknown_block(&id)?.children;
+                let children = self.unique_children(&id)?;
                 Ok((id, children))
             })
             .collect()
@@ -76,16 +109,6 @@ impl PageDocSession {
         let mut graph = self.child_graph()?;
         let index = Self::child_slot(&graph, parent_id, block_id)?;
         graph.get_mut(parent_id).unwrap().remove(index as usize);
-        let raw_slots: Vec<u64> = self
-            .session
-            .read_array(&children_target(parent_id))?
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, item)| match item {
-                SessionReadValue::Any(Any::String(s)) if s == block_id => Some(i as u64),
-                _ => None,
-            })
-            .collect();
         let candidates = descendants(&graph, [block_id.to_owned()]);
         let external = graph
             .iter()
@@ -99,10 +122,9 @@ impl PageDocSession {
         let retained = descendants(&graph, external);
         let was_numbered = self.numbered_order(block_id)?.is_some();
         self.structural_edit(now_ms, move |page| {
-            for &slot in raw_slots.iter().rev() {
-                page.session
-                    .array_remove(&children_target(parent_id), slot, 1)?;
-            }
+            page.dedup_children_in_tx(parent_id)?;
+            page.session
+                .array_remove(&children_target(parent_id), index, 1)?;
             for id in candidates.difference(&retained) {
                 page.session.map_remove(&page.blocks_target, id)?;
             }
@@ -161,7 +183,7 @@ impl PageDocSession {
         slot: usize,
         initial: i32,
     ) -> DocResult {
-        let children = self.read_unknown_block(parent)?.children;
+        let children = self.unique_children(parent)?;
         let Some(first) = children.get(slot) else {
             return Ok(());
         };
@@ -198,7 +220,7 @@ impl PageDocSession {
     }
 
     pub(super) fn numbered_child_order(&self, parent: &str, slot: usize) -> DocResult<Option<i32>> {
-        let children = self.read_unknown_block(parent)?.children;
+        let children = self.unique_children(parent)?;
         match children.get(slot) {
             Some(id) => self.numbered_order(id),
             None => Ok(None),
@@ -207,16 +229,19 @@ impl PageDocSession {
 
     pub fn dedent_block(&mut self, id: &str, now_ms: u64) -> DocResult<PageCommit> {
         let (parent, slot) = self.parent_slot(id)?;
-        let p = self.read_unknown_block(&parent)?;
-        if !matches!(p.flavour.as_str(), "affine:paragraph" | "affine:list") {
+        let p_flavour = self.read_unknown_block(&parent)?.flavour;
+        if !matches!(p_flavour.as_str(), "affine:paragraph" | "affine:list") {
             return Err(DocError::InvalidState(
                 "cannot outdent from this parent".into(),
             ));
         }
-        let p_child_count = self.read_unknown_block(id)?.children.len();
+        let p_children = self.unique_children(&parent)?;
+        let p_child_count = self.unique_children(id)?.len();
         let (grandparent, parent_slot) = self.parent_slot(&parent)?;
         self.structural_edit(now_ms, |page| {
-            let tail = &p.children[slot as usize + 1..];
+            page.dedup_children_in_tx(&parent)?;
+            page.dedup_children_in_tx(id)?;
+            let tail = &p_children[slot as usize + 1..];
             if !tail.is_empty() {
                 page.session.array_remove(
                     &children_target(&parent),
@@ -234,9 +259,10 @@ impl PageDocSession {
 
     pub fn remove_lifting_children(&mut self, id: &str, now_ms: u64) -> DocResult<PageCommit> {
         let (parent, index) = self.parent_slot(id)?;
-        let children = self.read_unknown_block(id)?.children;
+        let children = self.unique_children(id)?;
         let was_numbered = self.numbered_order(id)?.is_some();
         self.structural_edit(now_ms, |page| {
+            page.dedup_children_in_tx(&parent)?;
             page.session
                 .array_remove(&children_target(&parent), index, 1)?;
             if !children.is_empty() {
@@ -281,6 +307,10 @@ impl PageDocSession {
         };
         self.structural_edit(now_ms, |page| {
             let is_numbered = page.numbered_order(block_id)?.is_some();
+            page.dedup_children_in_tx(old_parent_id)?;
+            if new_parent_id != old_parent_id {
+                page.dedup_children_in_tx(new_parent_id)?;
+            }
             page.session
                 .array_remove(&children_target(old_parent_id), index, 1)?;
             page.session.array_insert(
@@ -436,12 +466,14 @@ impl PageDocSession {
                 new_block_id.to_owned(),
                 SessionValue::Map(entries),
             )?;
+            page.dedup_children_in_tx(parent)?;
             page.session.array_insert(
                 &children_target(parent),
                 index as u64,
                 vec![SessionValue::Any(Any::String(new_block_id.into()))],
             )?;
             if split_utf16 == 0 && !is_page && !children.is_empty() {
+                page.dedup_children_in_tx(block_id)?;
                 page.session
                     .array_remove(&children_target(block_id), 0, children.len() as u64)?;
                 page.session
@@ -570,28 +602,35 @@ impl PageDocSession {
         self.structural_edit(now_ms, |page| {
             page.session.text_apply_delta(&target, &delta)?;
             for (id, children) in graph.iter().filter(|(id, _)| !ids.contains(id.as_str())) {
-                for (index, _) in children
+                let to_remove: Vec<u64> = children
                     .iter()
                     .enumerate()
                     .rev()
-                    .filter(|(_, id)| ids.contains(id.as_str()))
-                {
-                    page.session
-                        .array_remove(&children_target(id), index as u64, 1)?;
+                    .filter(|(_, cid)| ids.contains(cid.as_str()))
+                    .map(|(index, _)| index as u64)
+                    .collect();
+                if !to_remove.is_empty() {
+                    page.dedup_children_in_tx(id)?;
+                    for index in to_remove {
+                        page.session.array_remove(&children_target(id), index, 1)?;
+                    }
                 }
             }
             if !moved.is_empty() {
                 if title {
+                    page.dedup_children_in_tx(&dest)?;
                     page.session
                         .array_insert(&children_target(&dest), 0, child_values(moved))?;
                 } else if crate::schema::is_leaf_flavour(&flavour) {
                     let (parent, slot) = page.parent_slot(start)?;
+                    page.dedup_children_in_tx(&parent)?;
                     page.session.array_insert(
                         &children_target(&parent),
                         slot + 1,
                         child_values(moved),
                     )?;
                 } else {
+                    page.dedup_children_in_tx(&dest)?;
                     page.session
                         .array_push(&children_target(&dest), child_values(moved))?;
                 }
@@ -653,9 +692,10 @@ impl PageDocSession {
                 ..
             }
         );
-        let old = self.read_unknown_block(id)?;
+        let old_flavour = self.read_unknown_block(id)?.flavour;
+        let old_children = self.unique_children(id)?;
         let (parent, slot) = self.parent_slot(id)?;
-        let same = old.flavour == spec.flavour();
+        let same = old_flavour == spec.flavour();
         if !same
             && self
                 .session
@@ -691,6 +731,7 @@ impl PageDocSession {
                 let align = page
                     .session
                     .get_map_value(&block_target(id), "prop:textAlign")?;
+                page.dedup_children_in_tx(&parent)?;
                 page.add_block(replacement_id, spec, Some(&parent), Some(slot), now_ms)?;
                 if !delta.is_empty() {
                     page.apply_text_delta(replacement_id, "prop:text", &delta, now_ms)?;
@@ -706,17 +747,17 @@ impl PageDocSession {
                 page.session
                     .array_remove(&children_target(&parent), slot + 1, 1)?;
                 page.session.map_remove(&page.blocks_target, id)?;
-                if !old.children.is_empty() {
+                if !old_children.is_empty() {
                     if accepts_children {
                         page.session.array_push(
                             &children_target(replacement_id),
-                            child_values(&old.children),
+                            child_values(&old_children),
                         )?;
                     } else {
                         page.session.array_insert(
                             &children_target(&parent),
                             slot + 1,
-                            child_values(&old.children),
+                            child_values(&old_children),
                         )?;
                     }
                 }

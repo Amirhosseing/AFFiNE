@@ -145,9 +145,7 @@ impl PageDocSession {
                     if let SessionReadValue::Array(arr_id) = v {
                         let arr = self.session.read_array(&TypeTarget::Identity(arr_id))?;
                         for item in arr {
-                            if let SessionReadValue::Any(Any::String(s)) = item
-                                && !children.iter().any(|existing| existing == &s)
-                            {
+                            if let SessionReadValue::Any(Any::String(s)) = item {
                                 children.push(s);
                             }
                         }

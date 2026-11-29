@@ -461,6 +461,7 @@ impl PlaygroundView {
             .collect();
         lane_cards.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
 
+        let same_lane = next_key == origin_bucket_key;
         let insert_pos = lane_cards
             .iter()
             .position(|(_, r)| (r.y + r.bottom()) * 0.5 > local_y);
@@ -469,7 +470,10 @@ impl PlaygroundView {
                 let (ref card_id, card_rect) = lane_cards[idx];
                 let prev_is_self = idx > 0 && lane_cards[idx - 1].0 == row_id;
                 if card_id == &row_id || prev_is_self {
-                    (Some(row_id.clone()), None)
+                    (
+                        Some(row_id.clone()),
+                        (!same_lane).then_some((card_rect.x, card_rect.y - 4.0, card_rect.w)),
+                    )
                 } else {
                     (
                         Some(card_id.clone()),
@@ -480,7 +484,16 @@ impl PlaygroundView {
             None => {
                 let last_is_self = lane_cards.last().is_some_and(|(id, _)| id == &row_id);
                 if last_is_self {
-                    (Some(row_id.clone()), None)
+                    (
+                        Some(row_id.clone()),
+                        (!same_lane)
+                            .then(|| {
+                                lane_cards
+                                    .last()
+                                    .map(|(_, lr)| (lr.x, lr.bottom() + 4.0, lr.w))
+                            })
+                            .flatten(),
+                    )
                 } else if let Some((_, last_rect)) = lane_cards.last() {
                     (
                         None,

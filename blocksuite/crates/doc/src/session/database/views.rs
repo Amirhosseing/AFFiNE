@@ -442,6 +442,17 @@ impl PageDocSession {
                     let val = json_to_session_value(&group_by_to_json(gb));
                     page.inner_mut()
                         .map_set(&view_target, "groupBy".to_string(), val)?;
+                    if !matches!(
+                        page.inner()
+                            .get_map_value(&view_target, "groupProperties")?,
+                        Some(SessionReadValue::Array(_))
+                    ) {
+                        page.inner_mut().map_set(
+                            &view_target,
+                            "groupProperties".to_string(),
+                            SessionValue::Array(Vec::new()),
+                        )?;
+                    }
                 }
                 None => {
                     if page
@@ -545,15 +556,54 @@ impl PageDocSession {
         let block_id = block_id.to_string();
         let view_id = view_id.to_string();
         let row_id = row_id.to_string();
+        let ordered_keys = ordered_group_keys.to_vec();
+        let orig_key_owned = origin_group_key.map(str::to_string);
+        let target_key_owned = target_group_key.to_string();
+        let next_target_owned = next_target_row_ids.to_vec();
         self.structural_edit(now_ms, move |page| {
             let Some(view_target) = find_view_target_in_tx(page, &block_id, &view_id)? else {
                 return Ok(());
             };
-            page.inner_mut().map_set(
-                &view_target,
-                "groupProperties".to_string(),
-                json_to_session_value(&JsonValue::Array(props_json)),
-            )?;
+            match page
+                .inner()
+                .get_map_value(&view_target, "groupProperties")?
+            {
+                Some(SessionReadValue::Array(arr_id)) => {
+                    let arr_target = TypeTarget::Identity(arr_id);
+                    if cross_group
+                        && let Some(ref orig_key) = orig_key_owned
+                        && let Some(orig_sort) =
+                            read_group_card_sort_in_array_tx(page, &arr_target, orig_key)?
+                        && orig_sort.iter().any(|id| id == &row_id)
+                    {
+                        let cleaned: Vec<String> =
+                            orig_sort.into_iter().filter(|id| id != &row_id).collect();
+                        upsert_group_card_sort_in_array_tx(
+                            page,
+                            &arr_target,
+                            &ordered_keys,
+                            orig_key,
+                            &cleaned,
+                            false,
+                        )?;
+                    }
+                    upsert_group_card_sort_in_array_tx(
+                        page,
+                        &arr_target,
+                        &ordered_keys,
+                        &target_key_owned,
+                        &next_target_owned,
+                        true,
+                    )?;
+                }
+                _ => {
+                    page.inner_mut().map_set(
+                        &view_target,
+                        "groupProperties".to_string(),
+                        json_to_session_value(&JsonValue::Array(props_json)),
+                    )?;
+                }
+            }
             match group_update {
                 super::DatabaseRowGroupUpdate::None => {}
                 super::DatabaseRowGroupUpdate::SetCell { column_id, value } => {
@@ -583,4 +633,153 @@ impl PageDocSession {
             Ok(())
         })
     }
+}
+
+fn read_group_card_sort_in_array_tx(
+    page: &PageDocSession,
+    arr_target: &TypeTarget,
+    group_key: &str,
+) -> DocResult<Option<Vec<String>>> {
+    for item in page.inner().read_array(arr_target)? {
+        match item {
+            SessionReadValue::Map(gp_map_id) => {
+                let gp_target = TypeTarget::Identity(gp_map_id);
+                if matches!(
+                    page.inner().get_map_value(&gp_target, "key")?,
+                    Some(SessionReadValue::Any(Any::String(ref k))) if k == group_key
+                ) {
+                    let sort = match page.inner().get_map_value(&gp_target, "manuallyCardSort")? {
+                        Some(SessionReadValue::Array(s_id)) => page
+                            .inner()
+                            .read_array(&TypeTarget::Identity(s_id))?
+                            .into_iter()
+                            .filter_map(|v| match v {
+                                SessionReadValue::Any(Any::String(s)) => Some(s),
+                                _ => None,
+                            })
+                            .collect(),
+                        Some(SessionReadValue::Any(Any::Array(arr))) => arr
+                            .into_iter()
+                            .filter_map(|v| match v {
+                                Any::String(s) => Some(s),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    return Ok(Some(sort));
+                }
+            }
+            SessionReadValue::Any(Any::Object(obj)) => {
+                if matches!(obj.get("key"), Some(Any::String(k)) if k == group_key) {
+                    let sort = match obj.get("manuallyCardSort") {
+                        Some(Any::Array(arr)) => arr
+                            .iter()
+                            .filter_map(|v| match v {
+                                Any::String(s) => Some(s.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    return Ok(Some(sort));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn upsert_group_card_sort_in_array_tx(
+    page: &mut PageDocSession,
+    arr_target: &TypeTarget,
+    ordered_group_keys: &[String],
+    group_key: &str,
+    sort_ids: &[String],
+    create_if_missing: bool,
+) -> DocResult<()> {
+    let sort_val = SessionValue::Array(
+        sort_ids
+            .iter()
+            .map(|id| SessionValue::Any(Any::String(id.clone())))
+            .collect(),
+    );
+    let items = page.inner().read_array(arr_target)?;
+    let mut existing_keys: Vec<Option<String>> = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        match item {
+            SessionReadValue::Map(gp_map_id) => {
+                let gp_target = TypeTarget::Identity(gp_map_id);
+                let item_key = match page.inner().get_map_value(&gp_target, "key")? {
+                    Some(SessionReadValue::Any(Any::String(k))) => Some(k),
+                    _ => None,
+                };
+                if item_key.as_deref() == Some(group_key) {
+                    page.inner_mut().map_set(
+                        &gp_target,
+                        "manuallyCardSort".to_string(),
+                        sort_val,
+                    )?;
+                    return Ok(());
+                }
+                existing_keys.push(item_key);
+            }
+            SessionReadValue::Any(Any::Object(mut obj)) => {
+                let item_key = match obj.get("key") {
+                    Some(Any::String(k)) => Some(k.clone()),
+                    _ => None,
+                };
+                if item_key.as_deref() == Some(group_key) {
+                    obj.remove("manuallyCardSort");
+                    let mut entries: Vec<(String, SessionValue)> = obj
+                        .into_iter()
+                        .map(|(k, v)| (k, any_to_session_value(v)))
+                        .collect();
+                    entries.push(("manuallyCardSort".to_string(), sort_val));
+                    page.inner_mut().array_remove(arr_target, idx as u64, 1)?;
+                    page.inner_mut().array_insert(
+                        arr_target,
+                        idx as u64,
+                        vec![SessionValue::Map(entries)],
+                    )?;
+                    return Ok(());
+                }
+                existing_keys.push(item_key);
+            }
+            _ => existing_keys.push(None),
+        }
+    }
+    if !create_if_missing {
+        return Ok(());
+    }
+    let mut insert_pos = 0_u64;
+    if ordered_group_keys.iter().any(|k| k == group_key) {
+        for k in ordered_group_keys {
+            if k == group_key {
+                break;
+            }
+            if existing_keys
+                .iter()
+                .any(|ek| ek.as_deref() == Some(k.as_str()))
+            {
+                insert_pos += 1;
+            }
+        }
+    } else {
+        insert_pos = existing_keys.len() as u64;
+    }
+    page.inner_mut().array_insert(
+        arr_target,
+        insert_pos,
+        vec![SessionValue::Map(vec![
+            (
+                "key".to_string(),
+                SessionValue::Any(Any::String(group_key.to_string())),
+            ),
+            ("hide".to_string(), SessionValue::Any(Any::False)),
+            ("manuallyCardSort".to_string(), sort_val),
+        ])],
+    )?;
+    Ok(())
 }

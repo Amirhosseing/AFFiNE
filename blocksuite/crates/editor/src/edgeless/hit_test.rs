@@ -333,8 +333,9 @@ impl EdgelessAuthoringState {
                     24.0
                 };
                 let lock_ratio = *shift
-                    || initial.len() > 1
-                    || (initial.len() == 1 && initial[0].kind.locks_ratio_on_handle(*handle));
+                    || initial
+                        .iter()
+                        .any(|it| it.kind.locks_ratio_on_handle(*handle));
                 let new_box = resized_rect_constrained(
                     *initial_box,
                     *handle,

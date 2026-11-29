@@ -3,7 +3,7 @@
 
 use blocksuite_editor::database;
 use blocksuite_playground_doc::{
-    read::{DatabaseData, DatabaseGroupBy, DatabaseGroupProperty, DatabaseRow, DatabaseViewMode},
+    read::{DatabaseData, DatabaseGroupBy},
     schema::DatabaseCellSpec,
     session::DatabaseRowGroupUpdate,
 };
@@ -24,37 +24,55 @@ impl PlaygroundView {
         let Some(db_data) = self.database_snapshot_data(block_id) else {
             return (None, false);
         };
-        let Some((view_id, group_by, buckets)) = self.resolve_grouped_buckets(block_id, &db_data)
+        let Some((view_id, group_by, visible_buckets, full_buckets)) =
+            self.resolve_grouped_buckets(block_id, &db_data)
         else {
             return (None, false);
         };
-        let ordered_group_keys: Vec<String> = buckets.iter().map(|b| b.key.clone()).collect();
-        let current_target_row_ids: Vec<String> = buckets
+        let ordered_group_keys: Vec<String> = full_buckets.iter().map(|b| b.key.clone()).collect();
+        let current_target_row_ids: Vec<String> = full_buckets
             .iter()
             .find(|b| b.key == target_bucket_key)
             .map(|b| b.rows.iter().map(|r| r.row_id.clone()).collect())
             .unwrap_or_default();
-        let next_target_row_ids: Vec<String> =
-            if target_bucket_key == origin_bucket_key && target_before_row_id == Some(row_id) {
-                current_target_row_ids.clone()
-            } else {
-                let mut rem: Vec<String> = current_target_row_ids
+        let last_visible_other: Option<String> = visible_buckets
+            .iter()
+            .find(|b| b.key == target_bucket_key)
+            .and_then(|b| {
+                b.rows
                     .iter()
-                    .filter(|id| id.as_str() != row_id)
-                    .cloned()
-                    .collect();
-                match target_before_row_id {
-                    Some(tid) => {
-                        if let Some(pos) = rem.iter().position(|id| id == tid) {
-                            rem.insert(pos, row_id.to_string());
-                        } else {
-                            return (None, false);
-                        }
+                    .rev()
+                    .find(|r| r.row_id != row_id)
+                    .map(|r| r.row_id.clone())
+            });
+        let next_target_row_ids: Vec<String> = if target_before_row_id == Some(row_id)
+            && current_target_row_ids.iter().any(|id| id == row_id)
+        {
+            current_target_row_ids.clone()
+        } else {
+            let mut rem: Vec<String> = current_target_row_ids
+                .iter()
+                .filter(|id| id.as_str() != row_id)
+                .cloned()
+                .collect();
+            match target_before_row_id {
+                Some(tid) => {
+                    if let Some(pos) = rem.iter().position(|id| id == tid) {
+                        rem.insert(pos, row_id.to_string());
+                    } else {
+                        return (None, false);
                     }
-                    None => rem.push(row_id.to_string()),
                 }
-                rem
-            };
+                None => match last_visible_other
+                    .as_deref()
+                    .and_then(|lv| rem.iter().position(|id| id == lv))
+                {
+                    Some(pos) => rem.insert(pos + 1, row_id.to_string()),
+                    None => rem.push(row_id.to_string()),
+                },
+            }
+            rem
+        };
         let group_update = if target_bucket_key != origin_bucket_key {
             let is_multi_select = db_data
                 .columns
@@ -72,7 +90,7 @@ impl PlaygroundView {
                 let seed = if target_bucket_key == "Ungroups" {
                     Some(DatabaseCellSpec::Null)
                 } else {
-                    buckets
+                    full_buckets
                         .iter()
                         .find(|b| b.key == target_bucket_key)
                         .and_then(|b| b.seed_value.clone())
@@ -115,81 +133,32 @@ impl PlaygroundView {
         (before_sv, mutated)
     }
 
+    #[allow(clippy::type_complexity)]
     fn resolve_grouped_buckets(
         &self,
         block_id: &str,
         db_data: &DatabaseData,
-    ) -> Option<(String, DatabaseGroupBy, Vec<database::DatabaseGroupBucket>)> {
+    ) -> Option<(
+        String,
+        DatabaseGroupBy,
+        Vec<database::DatabaseGroupBucket>,
+        Vec<database::DatabaseGroupBucket>,
+    )> {
         let ui_state = self.flow.database_state.state_for(block_id);
         let view = ui_state
             .active_view_id
             .as_deref()
             .and_then(|id| db_data.views.iter().find(|v| v.id == id))
             .or_else(|| db_data.views.first())?;
-        let fallback_group = (view.mode == DatabaseViewMode::Kanban)
-            .then(|| {
-                db_data
-                    .columns
-                    .iter()
-                    .find(|c| {
-                        matches!(
-                            c.column_type.as_str(),
-                            "select" | "multi-select" | "checkbox"
-                        )
-                    })
-                    .map(|c| DatabaseGroupBy {
-                        kind: "groupBy".to_string(),
-                        column_id: c.id.clone(),
-                        name: c.column_type.clone(),
-                        sort: None,
-                        hide_empty: None,
-                    })
-            })
-            .flatten();
-        let group_by = view.group_by.clone().or(fallback_group)?;
-        let filtered: Vec<DatabaseRow> = db_data
-            .rows
-            .iter()
-            .filter(|row| {
-                view.filter.as_ref().is_none_or(|f| {
-                    database::eval_database_filter_with_titles(f, db_data, row, &self.page_titles)
-                })
-            })
-            .cloned()
-            .collect();
-        let ordered = database::sort_database_rows_with_titles(
-            &filtered,
-            view.sort.as_ref(),
-            db_data,
-            &self.page_titles,
-        );
-        let has_sort = !database::parse_sort_rules(view.sort.as_ref()).is_empty();
-        let sort_stripped: Vec<DatabaseGroupProperty>;
-        let props = if has_sort {
-            sort_stripped = view
-                .group_properties
-                .iter()
-                .map(|gp| DatabaseGroupProperty {
-                    key: gp.key.clone(),
-                    hide: gp.hide,
-                    manually_card_sort: Vec::new(),
-                })
-                .collect();
-            sort_stripped.as_slice()
-        } else {
-            view.group_properties.as_slice()
-        };
         let offset_at = self.utc_offset_resolver();
-        let buckets = database::group_database_rows_with_titles(
-            &ordered,
-            &group_by,
-            props,
+        let (group_by, visible_buckets, full_buckets) = database::resolve_grouped_view_buckets(
+            view,
             db_data,
             self.flow.database_state.clock_ms,
             &offset_at,
             &self.page_titles,
-        );
-        Some((view.id.clone(), group_by, buckets))
+        )?;
+        Some((view.id.clone(), group_by, visible_buckets, full_buckets))
     }
 
     pub(super) fn commit_column_resize_drag(

@@ -1582,8 +1582,13 @@ fn move_database_row_two_replica_concurrent_moves_dedup_subsequent_move_undo_and
             "row {expected} must have exactly one position after concurrent moves: {rows_a:?}"
         );
     }
-    assert_eq!(peer_a.read_unknown_block(&db)?.children, rows_a);
-    assert_eq!(peer_b.read_unknown_block(&db)?.children, rows_b);
+    // `read_unknown_block` exposes the raw Y.Array (`["r2", "r1", "r3", "r2"]` before any healing
+    // write, matching Yjs 13.6), while `read_page_snapshot` deduplicates first-occurrence.
+    assert_eq!(
+        peer_a.read_unknown_block(&db)?.children,
+        peer_b.read_unknown_block(&db)?.children
+    );
+    assert_eq!(peer_a.read_unknown_block(&db)?.children.len(), 4);
 
     // 2. Local undo on `peer_a` after concurrent merge + sync to `peer_b`:
     //    both replicas remain converged with each row ID in strictly one position, and redo restores `rows_a`.
@@ -1962,5 +1967,175 @@ fn move_database_grouped_card_manually_card_sort_all_js_cases_and_single_undo() 
             .manually_card_sort,
         vec!["r3", "r2", "r1"]
     );
+
+    // Case 4: Concurrent two-replica reorders of DIFFERENT groups (`s-todo` vs `s-done`) both
+    // survive CRDT sync without overwriting each other's `manuallyCardSort`.
+    let base_bytes = page.encode_update_v1()?;
+    let mut peer_b = PageDocSession::new("page-db-auth", 202)?;
+    peer_b.apply_remote_update_v1(&base_bytes)?;
+
+    let commit_a = page
+        .move_database_grouped_card(
+            &db,
+            "v-table",
+            "r1",
+            &group_keys,
+            Some("s-todo"),
+            "s-todo",
+            &["r3".into(), "r2".into(), "r1".into()],
+            &["r1".into(), "r2".into(), "r3".into()],
+            DatabaseRowGroupUpdate::None,
+            40,
+        )?
+        .expect("replica A todo reorder");
+    let commit_b = peer_b
+        .move_database_grouped_card(
+            &db,
+            "v-table",
+            "r4",
+            &group_keys,
+            Some("s-done"),
+            "s-done",
+            &["r5".into(), "r4".into()],
+            &["r4".into(), "r5".into()],
+            DatabaseRowGroupUpdate::None,
+            41,
+        )?
+        .expect("replica B done reorder");
+
+    page.apply_remote_update_v1(&commit_b.update)?;
+    peer_b.apply_remote_update_v1(&commit_a.update)?;
+
+    for (label, replica) in [("A", &page), ("B", &peer_b)] {
+        let db_r = read_db(replica, &db);
+        let vr = db_r.views.iter().find(|v| v.id == "v-table").unwrap();
+        assert_eq!(
+            vr.group_properties
+                .iter()
+                .find(|g| g.key == "s-todo")
+                .unwrap()
+                .manually_card_sort,
+            vec!["r1", "r2", "r3"],
+            "replica {label} must keep concurrent s-todo reorder"
+        );
+        assert_eq!(
+            vr.group_properties
+                .iter()
+                .find(|g| g.key == "s-done")
+                .unwrap()
+                .manually_card_sort,
+            vec!["r4", "r5"],
+            "replica {label} must keep concurrent s-done reorder"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_edits_under_parent_with_duplicated_child_id_heal_raw_array_accurately()
+-> DocResult<()> {
+    use blocksuite_playground_doc::session::DatabaseRowGroupUpdate;
+
+    let (mut a, db) = seed_authoring_database()?;
+    for (i, id) in ["r2", "r3", "r4", "r5"].iter().enumerate() {
+        a.add_database_row_with_cells(&db, id, &format!("Row {id}"), Vec::new(), 2 + i as u64)?;
+    }
+    a.stop_capturing()?;
+    let mut b = PageDocSession::new("page-db-auth", 202)?;
+    b.apply_remote_update_v1(&a.encode_update_v1()?)?;
+    let (sa, sb) = (a.encode_state_vector_v1()?, b.encode_state_vector_v1()?);
+    a.move_database_row(&db, "r4", Some("r1"), DatabaseRowGroupUpdate::None, 10)?;
+    b.move_database_row(&db, "r4", Some("r3"), DatabaseRowGroupUpdate::None, 11)?;
+    let (da, dbb) = (a.encode_diff_v1(&sa)?, b.encode_diff_v1(&sb)?);
+    a.apply_remote_update_v1(&dbb)?;
+    b.apply_remote_update_v1(&da)?;
+
+    // Raw `sys:children` holds `r4` twice (`["r4", "r1", "r2", "r4", "r3", "r5"]`), while
+    // `read_page_snapshot` (`read_db`) exposes `["r4", "r1", "r2", "r3", "r5"]`.
+    assert_eq!(
+        a.read_unknown_block(&db)?.children,
+        vec!["r4", "r1", "r2", "r4", "r3", "r5"]
+    );
+    assert_eq!(
+        read_db(&a, &db)
+            .rows
+            .into_iter()
+            .map(|r| r.row_id)
+            .collect::<Vec<_>>(),
+        vec!["r4", "r1", "r2", "r3", "r5"]
+    );
+    let merged = a.encode_update_v1()?;
+
+    // 1. `remove_lifting_children("r5")`: removes `r5` (never `r3`!) and heals raw `r4` duplicate.
+    {
+        let mut p = PageDocSession::new("page-db-auth", 301)?;
+        p.apply_remote_update_v1(&merged)?;
+        assert!(p.remove_lifting_children("r5", 50)?.is_some());
+        assert_eq!(
+            p.read_unknown_block(&db)?.children,
+            vec!["r4", "r1", "r2", "r3"]
+        );
+        assert!(p.read_unknown_block("r5").is_err());
+        assert!(p.read_unknown_block("r3").is_ok());
+        assert!(p.undo()?.is_some());
+        assert_eq!(
+            p.read_unknown_block(&db)?.children,
+            vec!["r4", "r1", "r2", "r4", "r3", "r5"]
+        );
+    }
+
+    // 2. `reparent_block("r5" -> index 0)`: moves `r5` to front (never orphaning `r3`!) and heals `r4`.
+    {
+        let mut p = PageDocSession::new("page-db-auth", 302)?;
+        p.apply_remote_update_v1(&merged)?;
+        assert!(p.reparent_block("r5", &db, &db, 0, 50)?.is_some());
+        assert_eq!(
+            p.read_unknown_block(&db)?.children,
+            vec!["r5", "r4", "r1", "r2", "r3"]
+        );
+        assert!(p.read_unknown_block("r3").is_ok());
+    }
+
+    // 3. `delete_block_subtree(&db, "r5")` & `move_database_row("r5" before "r1")`.
+    {
+        let mut p = PageDocSession::new("page-db-auth", 303)?;
+        p.apply_remote_update_v1(&merged)?;
+        assert!(p.delete_block_subtree(&db, "r5", 50)?.is_some());
+        assert_eq!(
+            p.read_unknown_block(&db)?.children,
+            vec!["r4", "r1", "r2", "r3"]
+        );
+
+        let mut p2 = PageDocSession::new("page-db-auth", 304)?;
+        p2.apply_remote_update_v1(&merged)?;
+        assert!(
+            p2.move_database_row(&db, "r5", Some("r1"), DatabaseRowGroupUpdate::None, 50)?
+                .is_some()
+        );
+        assert_eq!(
+            p2.read_unknown_block(&db)?.children,
+            vec!["r4", "r5", "r1", "r2", "r3"]
+        );
+    }
+
+    // 4. Acting on the duplicated `r4` itself (`remove_lifting_children("r4")` & `reparent_block("r4" -> end)`):
+    //    leaves 0 dangling `r4` entries in raw `sys:children`.
+    {
+        let mut p = PageDocSession::new("page-db-auth", 305)?;
+        p.apply_remote_update_v1(&merged)?;
+        assert!(p.remove_lifting_children("r4", 50)?.is_some());
+        assert_eq!(
+            p.read_unknown_block(&db)?.children,
+            vec!["r1", "r2", "r3", "r5"]
+        );
+
+        let mut p2 = PageDocSession::new("page-db-auth", 306)?;
+        p2.apply_remote_update_v1(&merged)?;
+        assert!(p2.reparent_block("r4", &db, &db, 4, 50)?.is_some());
+        assert_eq!(
+            p2.read_unknown_block(&db)?.children,
+            vec!["r1", "r2", "r3", "r5", "r4"]
+        );
+    }
     Ok(())
 }

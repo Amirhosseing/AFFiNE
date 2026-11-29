@@ -345,6 +345,130 @@ pub struct DatabaseHitTarget {
 pub const MOBILE_DATABASE_READONLY_NOTICE: &str =
     "Mobile database editing is not supported yet. Edit it in desktop mode.";
 
+/// Resolve the effective [`blocksuite_playground_doc::read::DatabaseGroupBy`] for `view`,
+/// falling back to the first `select` / `multi-select` / `checkbox` schema column in Kanban mode.
+pub fn resolve_effective_group_by(
+    view: &blocksuite_playground_doc::read::DatabaseView,
+    data: &blocksuite_playground_doc::read::DatabaseData,
+) -> Option<blocksuite_playground_doc::read::DatabaseGroupBy> {
+    if let Some(gb) = &view.group_by {
+        return Some(gb.clone());
+    }
+    (view.mode == blocksuite_playground_doc::read::DatabaseViewMode::Kanban)
+        .then(|| {
+            data.columns
+                .iter()
+                .find(|c| {
+                    matches!(
+                        c.column_type.as_str(),
+                        "select" | "multi-select" | "checkbox"
+                    )
+                })
+                .map(|c| blocksuite_playground_doc::read::DatabaseGroupBy {
+                    kind: "groupBy".to_string(),
+                    column_id: c.id.clone(),
+                    name: c.column_type.clone(),
+                    sort: None,
+                    hide_empty: None,
+                })
+        })
+        .flatten()
+}
+
+/// Canonical single-source row grouping for `view` (shared by `render_kanban`, `render_table`,
+/// and `PlaygroundView` grouped drag commit), ignoring `manuallyCardSort` when explicit view sort
+/// rules are active (`0.27.5` `sortRow`: `if (hasSort) return rows`).
+pub fn group_view_rows_with_titles(
+    rows: &[blocksuite_playground_doc::read::DatabaseRow],
+    view: &blocksuite_playground_doc::read::DatabaseView,
+    group_by: &blocksuite_playground_doc::read::DatabaseGroupBy,
+    data: &blocksuite_playground_doc::read::DatabaseData,
+    now_ms: i64,
+    offset_at_ms: &dyn Fn(i64) -> i32,
+    page_titles: &std::collections::BTreeMap<String, String>,
+) -> Vec<DatabaseGroupBucket> {
+    let has_active_sort = !parse_sort_rules(view.sort.as_ref()).is_empty();
+    let sort_stripped_props;
+    let effective_group_props = if has_active_sort {
+        sort_stripped_props = view
+            .group_properties
+            .iter()
+            .map(
+                |gp| blocksuite_playground_doc::read::DatabaseGroupProperty {
+                    key: gp.key.clone(),
+                    hide: gp.hide,
+                    manually_card_sort: Vec::new(),
+                },
+            )
+            .collect::<Vec<_>>();
+        sort_stripped_props.as_slice()
+    } else {
+        view.group_properties.as_slice()
+    };
+    group_database_rows_with_titles(
+        rows,
+        group_by,
+        effective_group_props,
+        data,
+        now_ms,
+        offset_at_ms,
+        page_titles,
+    )
+}
+
+/// Resolve `(group_by, visible_buckets, full_unfiltered_buckets)` for `view` from the single
+/// canonical filter -> sort -> group pipeline so rendering and grouped drag commit never diverge.
+#[allow(clippy::type_complexity)]
+pub fn resolve_grouped_view_buckets(
+    view: &blocksuite_playground_doc::read::DatabaseView,
+    data: &blocksuite_playground_doc::read::DatabaseData,
+    now_ms: i64,
+    offset_at_ms: &dyn Fn(i64) -> i32,
+    page_titles: &std::collections::BTreeMap<String, String>,
+) -> Option<(
+    blocksuite_playground_doc::read::DatabaseGroupBy,
+    Vec<DatabaseGroupBucket>,
+    Vec<DatabaseGroupBucket>,
+)> {
+    let group_by = resolve_effective_group_by(view, data)?;
+    let filtered: Vec<blocksuite_playground_doc::read::DatabaseRow> = data
+        .rows
+        .iter()
+        .filter(|row| {
+            view.filter
+                .as_ref()
+                .is_none_or(|f| eval_database_filter_with_titles(f, data, row, page_titles))
+        })
+        .cloned()
+        .collect();
+    let ordered = sort_database_rows_with_titles(&filtered, view.sort.as_ref(), data, page_titles);
+    let visible_buckets = group_view_rows_with_titles(
+        &ordered,
+        view,
+        &group_by,
+        data,
+        now_ms,
+        offset_at_ms,
+        page_titles,
+    );
+    let full_buckets = if view.filter.is_some() {
+        let full_ordered =
+            sort_database_rows_with_titles(&data.rows, view.sort.as_ref(), data, page_titles);
+        group_view_rows_with_titles(
+            &full_ordered,
+            view,
+            &group_by,
+            data,
+            now_ms,
+            offset_at_ms,
+            page_titles,
+        )
+    } else {
+        visible_buckets.clone()
+    };
+    Some((group_by, visible_buckets, full_buckets))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

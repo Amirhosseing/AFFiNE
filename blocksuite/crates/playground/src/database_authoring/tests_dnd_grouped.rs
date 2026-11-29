@@ -137,6 +137,65 @@ fn kanban_and_grouped_table_drag_write_manually_card_sort_and_zero_popover_flash
     assert_eq!(lane_cards("opt-doing"), vec!["r5", "r4"]);
     assert_eq!(lane_cards("opt-todo"), vec!["r1", "r3", "r2"]);
 
+    // Filtered Kanban drag: hide `r3` via view filter (`title != "Card Three"`), drag `r2` above
+    // `r1`, then clear filter -> `r3` preserves its relative manual sort position (`[r2, r1, r3]`)!
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let page = v.state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.set_database_view_filter(
+                &db_id,
+                "v-kanban",
+                Some(serde_json::json!({
+                    "type": "group",
+                    "op": "and",
+                    "conditions": [{
+                        "type": "filter",
+                        "left": { "type": "ref", "name": "title" },
+                        "function": "isNot",
+                        "args": [{ "type": "literal", "value": "Card Three" }]
+                    }]
+                })),
+                60,
+            )
+            .unwrap();
+            page.stop_capturing().unwrap();
+            v.snapshot = Some(std::rc::Rc::new(page.read_page_snapshot().unwrap()));
+            v.env_rev += 1;
+            cx.notify();
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    assert_eq!(lane_cards("opt-todo"), vec!["r1", "r2"]);
+
+    let r2_vis = hit_center(
+        &|k| matches!(k, DatabaseAuthoringHitKind::KanbanCardDragRegion { row_id, .. } if row_id == "r2"),
+    );
+    let r1_vis = hit_center(
+        &|k| matches!(k, DatabaseAuthoringHitKind::KanbanCardDragRegion { row_id, .. } if row_id == "r1"),
+    );
+    mouse_down(&hw, r2_vis.0, r2_vis.1);
+    mouse_move(&hw, r1_vis.0, r1_vis.1 - 20.0, true);
+    hw.request_frame();
+    mouse_up(&hw, r1_vis.0, r1_vis.1 - 20.0);
+    hw.request_frame();
+    assert_eq!(lane_cards("opt-todo"), vec!["r2", "r1"]);
+
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let page = v.state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.set_database_view_filter(&db_id, "v-kanban", None, 62)
+                .unwrap();
+            page.stop_capturing().unwrap();
+            v.snapshot = Some(std::rc::Rc::new(page.read_page_snapshot().unwrap()));
+            v.env_rev += 1;
+            cx.notify();
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    assert_eq!(lane_cards("opt-todo"), vec!["r2", "r1", "r3"]);
+
     // Plain click (MouseDown + MouseUp with 0 drag) on Kanban card cell DOES open `active_cell`!
     let r3_edit = hit_center(
         &|k| matches!(k, DatabaseAuthoringHitKind::EditCell { row_id, column_id, .. } if row_id == "r3" && column_id == "title"),
@@ -396,4 +455,249 @@ fn kanban_and_page_edge_auto_scroll_triggers() {
         "expected Kanban edge auto-scroll, got {scrolled_x}"
     );
     mouse_up(&hw, 748.0, c1.1);
+}
+
+#[test]
+fn multi_select_kanban_cross_lane_drop_onto_own_twin_updates_tags_and_preserves_slot() {
+    use blocksuite_playground_doc::schema::{
+        BlockSpec, DatabaseCellSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec,
+        ParagraphType,
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let mut state = crate::room_client::DocState::new("dnd-ms-twin", 77).unwrap();
+    state
+        .workspace
+        .create_page(HOME_PAGE_ID, "MultiSelect Twin", 1)
+        .unwrap();
+    let db_id = "db-ms".to_string();
+    {
+        let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        page.add_block(
+            "p-root",
+            BlockSpec::Page {
+                title: "MultiSelect Twin".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block(
+            "p-note",
+            BlockSpec::Note { xywh: None },
+            Some("p-root"),
+            None,
+            2,
+        )
+        .unwrap();
+        let cells = BTreeMap::from([
+            (
+                "row-1".into(),
+                BTreeMap::from([(
+                    "col-tags".into(),
+                    DatabaseCellSpec::MultiSelect(vec!["opt-todo".into(), "opt-done".into()]),
+                )]),
+            ),
+            (
+                "row-2".into(),
+                BTreeMap::from([(
+                    "col-tags".into(),
+                    DatabaseCellSpec::MultiSelect(vec!["opt-todo".into()]),
+                )]),
+            ),
+        ]);
+        page.add_block(
+            &db_id,
+            BlockSpec::Database(DatabaseSpec {
+                title: "MS Board".into(),
+                columns: vec![
+                    DatabaseColumnSpec {
+                        id: "title".into(),
+                        column_type: "title".into(),
+                        name: "Title".into(),
+                        data: json!({}),
+                    },
+                    DatabaseColumnSpec {
+                        id: "col-tags".into(),
+                        column_type: "multi-select".into(),
+                        name: "Tags".into(),
+                        data: json!({
+                            "options": [
+                                { "id": "opt-todo", "value": "Todo", "color": "var(--affine-tag-blue)" },
+                                { "id": "opt-done", "value": "Done", "color": "var(--affine-tag-green)" }
+                            ]
+                        }),
+                    },
+                ],
+                views: vec![DatabaseViewSpec {
+                    id: "v-ms".into(),
+                    name: "Board".into(),
+                    mode: "kanban".into(),
+                    raw: json!({
+                        "groupBy": { "type": "groupBy", "columnId": "col-tags", "name": "multi-select" },
+                        "columns": [{ "id": "title" }]
+                    }),
+                }],
+                cells,
+            }),
+            Some("p-note"),
+            None,
+            3,
+        )
+        .unwrap();
+        for (idx, (rid, title)) in [("row-1", "Twin Card"), ("row-2", "Second Todo")]
+            .into_iter()
+            .enumerate()
+        {
+            page.add_block(
+                rid,
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: title.into(),
+                },
+                Some(&db_id),
+                None,
+                10 + idx as u64,
+            )
+            .unwrap();
+        }
+        page.stop_capturing().unwrap();
+    }
+
+    let (_platform, app, win, hw) = spawn_view(1280, 800, PlaygroundMode::Page, state);
+    let card_in_lane = |rid: &str, bucket: &str| -> (f32, f32) {
+        app.update(|cx| {
+            win.update(cx, |v, w, _| {
+                v.database_authoring_hit_screen_center(&db_id, w, |k| {
+                    matches!(
+                        k,
+                        DatabaseAuthoringHitKind::KanbanCardDragRegion {
+                            row_id,
+                            origin_bucket_key,
+                            ..
+                        } if row_id == rid && origin_bucket_key == bucket
+                    )
+                })
+            })
+        })
+        .unwrap()
+        .expect("card in lane")
+    };
+
+    let done_twin = card_in_lane("row-1", "opt-done");
+    let todo_twin = card_in_lane("row-1", "opt-todo");
+
+    mouse_down(&hw, done_twin.0, done_twin.1);
+    mouse_move(&hw, todo_twin.0, todo_twin.1, true);
+    hw.request_frame();
+    mouse_up(&hw, todo_twin.0, todo_twin.1);
+    hw.request_frame();
+
+    let tags_after = app.update(|cx| {
+        win.read(cx)
+            .unwrap()
+            .page_snapshot()
+            .and_then(|s| s.block(&db_id))
+            .and_then(|n| match &n.content {
+                BlockContent::Database(db) => db
+                    .cells
+                    .get(&("row-1".into(), "col-tags".into()))
+                    .map(|v| v.as_string_list()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    });
+    assert_eq!(tags_after, vec!["opt-todo".to_string()]);
+}
+
+#[test]
+fn edgeless_multi_selected_shapes_resize_east_edge_without_locking_aspect_ratio() {
+    use blocksuite_playground_doc::schema::{BlockSpec, SurfaceElementSpec};
+
+    let mut ed_doc = crate::room_client::DocState::new("edgeless-ms-ratio", 101).unwrap();
+    ed_doc
+        .workspace
+        .create_page(HOME_PAGE_ID, "Edgeless Multi Ratio", 1)
+        .unwrap();
+    {
+        let page = ed_doc.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        page.add_block(
+            "p-root",
+            BlockSpec::Page {
+                title: "Edgeless Multi Ratio".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block("p-surface", BlockSpec::Surface, Some("p-root"), None, 2)
+            .unwrap();
+        for (sid, idx, xywh, ts) in [
+            ("s-1", "a1", "[120,120,120,80]", 3_u64),
+            ("s-2", "a2", "[300,140,120,80]", 4_u64),
+        ] {
+            page.add_surface_element(
+                "p-surface",
+                sid,
+                idx,
+                SurfaceElementSpec::Shape {
+                    shape_type: "rect".into(),
+                    xywh: xywh.into(),
+                    seed: 1,
+                    filled: true,
+                    text: Some(sid.into()),
+                },
+                ts,
+            )
+            .unwrap();
+        }
+    }
+    let (_p, app, win, hw) = spawn_view(1280, 800, PlaygroundMode::Edgeless, ed_doc);
+    mouse_down(&hw, 80.0, 90.0);
+    mouse_move(&hw, 600.0, 400.0, true);
+    hw.request_frame();
+    mouse_up(&hw, 600.0, 400.0);
+    hw.request_frame();
+
+    let snap_before = app
+        .update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+        .unwrap();
+    let box_before = snap_before.elements["edgeless.selection_box"].bounds;
+    let eh = (
+        box_before.x + box_before.width,
+        box_before.y + box_before.height * 0.5,
+    );
+    mouse_down(&hw, eh.0, eh.1);
+    mouse_move(&hw, eh.0 + 60.0, eh.1, true);
+    hw.request_frame();
+    mouse_up(&hw, eh.0 + 60.0, eh.1);
+    hw.request_frame();
+
+    let snap_mid = app
+        .update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+        .unwrap();
+    let box_mid = snap_mid.elements["edgeless.selection_box"].bounds;
+    assert!(box_mid.width > box_before.width + 50.0);
+    assert!((box_mid.height - box_before.height).abs() < 2.0);
+
+    let se_mid = snap_mid.elements["edgeless.handle.se"].bounds;
+    let seh = (
+        se_mid.x + se_mid.width * 0.5,
+        se_mid.y + se_mid.height * 0.5,
+    );
+    mouse_down(&hw, seh.0, seh.1);
+    mouse_move(&hw, seh.0 + 50.0, seh.1 + 10.0, true);
+    hw.request_frame();
+    mouse_up(&hw, seh.0 + 50.0, seh.1 + 10.0);
+    hw.request_frame();
+
+    let snap_after = app
+        .update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+        .unwrap();
+    let box_after = snap_after.elements["edgeless.selection_box"].bounds;
+    assert!(box_after.width > box_mid.width + 40.0);
+    assert!((box_after.height - (box_mid.height + 10.0)).abs() < 3.0);
 }

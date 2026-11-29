@@ -9,13 +9,13 @@ use super::{HandleKind, SpatialItemInfo, SpatialItemKind, WorldRect};
 pub enum ResizeMode {
     /// Only left and right edges (e.g. `Note`).
     Edge,
-    /// All four corners and all four edges (e.g. `Shape`, `Frame`).
+    /// All four corners and all four edges (e.g. `Shape`, `Frame`, `SurfaceBlock`, `Group`, `Brush`).
     All,
     /// No rectangular resize handles (e.g. `Connector`).
     None,
-    /// Only the four corners (e.g. `SurfaceBlock`, `Group`, `Brush`, multi-selection).
+    /// Only the four corners (intersected multi-selection constraint).
     Corner,
-    /// Left and right edges plus the four corners (e.g. `EdgelessText`, `SurfaceText`).
+    /// Left and right edges plus the four corners (e.g. `EdgelessText`).
     EdgeAndCorner,
 }
 
