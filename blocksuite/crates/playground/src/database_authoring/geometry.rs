@@ -573,20 +573,53 @@ impl PlaygroundView {
             .authoring_mut(&block_id)
             .kanban_drag = None;
         if target_bucket_key != origin_bucket_key {
+            let is_multi_select = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.block(&block_id))
+                .and_then(|n| match &n.content {
+                    blocksuite_playground_doc::read::BlockContent::Database(db) => {
+                        db.columns.iter().find(|c| c.id == column_id)
+                    }
+                    _ => None,
+                })
+                .is_some_and(|c| c.column_type == "multi-select");
             let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-            let spec =
-                target_seed.unwrap_or(blocksuite_playground_doc::schema::DatabaseCellSpec::Null);
-            let mutated = if let Ok(page) = self.page_mut() {
-                let _ = page.stop_capturing();
-                let ok = page
-                    .set_database_cell_value(&block_id, &row_id, &column_id, spec, now_ms)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                let _ = page.stop_capturing();
-                ok
+            let mutated = if is_multi_select {
+                let rem = (origin_bucket_key != "Ungroups").then_some(origin_bucket_key.as_str());
+                let add = (target_bucket_key != "Ungroups").then_some(target_bucket_key.as_str());
+                if let Ok(page) = self.page_mut() {
+                    let _ = page.stop_capturing();
+                    let ok = page
+                        .move_database_multi_select_group(
+                            &block_id, &row_id, &column_id, rem, add, now_ms,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    let _ = page.stop_capturing();
+                    ok
+                } else {
+                    false
+                }
             } else {
-                false
+                let spec_opt = if target_bucket_key == "Ungroups" {
+                    Some(blocksuite_playground_doc::schema::DatabaseCellSpec::Null)
+                } else {
+                    target_seed
+                };
+                if let (Some(spec), Ok(page)) = (spec_opt, self.page_mut()) {
+                    let _ = page.stop_capturing();
+                    let ok = page
+                        .set_database_cell_value(&block_id, &row_id, &column_id, spec, now_ms)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    let _ = page.stop_capturing();
+                    ok
+                } else {
+                    false
+                }
             };
             if mutated {
                 self.sync_after_database_mutation(before_sv, cx);

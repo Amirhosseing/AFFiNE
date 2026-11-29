@@ -11,7 +11,8 @@ use super::{
     DatabaseActiveCellLayout, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitKind,
     DatabaseHitTarget, DatabasePopoverAnchor,
     cell_editor::{
-        is_editable_column_type, kanban_active_rich_cell, layout_rich_cell_sized, rich_cell_prim,
+        is_editable_column_type, kanban_active_rich_cell_from_laid, layout_rich_cell_sized,
+        rich_cell_prim,
     },
     format_database_date, format_database_number, format_database_progress,
     render::{DatabasePrim, DbRenderCtx},
@@ -175,11 +176,73 @@ pub(super) fn render_kanban_card(
     active_cell: &mut Option<DatabaseActiveCellLayout>,
 ) -> f32 {
     let prop_lines = collect_kanban_card_props(ctx, row, visible_prop_ids);
-    let card_h = if prop_lines.is_empty() {
-        36.0
-    } else {
-        40.0 + (prop_lines.len() as f32 * 22.0)
-    };
+    let title_col_id = ctx
+        .data
+        .columns
+        .iter()
+        .find(|c| c.column_type == "title")
+        .map_or("title", |c| c.id.as_str());
+    let title_inner_x = card_x + CARD_PAD;
+    let title_inner_w = (card_w - 2.0 * CARD_PAD).max(1.0);
+    let title_editing = ctx
+        .ui_state
+        .authoring
+        .active_cell
+        .as_ref()
+        .is_some_and(|e| e.row_id == row.row_id && e.column_id == title_col_id);
+    let title_laid = layout_rich_cell_sized(
+        ctx,
+        &row.title,
+        TYPOGRAPHY.font_sm_px,
+        20.0,
+        500.0,
+        ctx.palette.text_primary,
+        title_inner_w,
+        title_editing,
+        align,
+    );
+    let title_lines = title_laid.as_ref().map_or(1, |l| l.lines().len().max(1));
+    let title_h = (title_lines as f32 * 20.0 + 4.0).max(24.0);
+    let extra_title_h = title_h - 24.0;
+
+    let inner_x = card_x + CARD_PAD;
+    let inner_w = (card_w - 2.0 * CARD_PAD).max(1.0);
+    let empty_rt = blocksuite_playground_doc::read::RichText::default();
+    let active_rich_prop_laid: Option<(String, std::sync::Arc<crate::rich_text::LaidOutRichParagraph>)> =
+        ctx.ui_state
+            .authoring
+            .active_cell
+            .as_ref()
+            .filter(|ed| ed.row_id == row.row_id && ed.error.is_none() && ed.col_type == "rich-text")
+            .and_then(|ed| {
+                let is_visible = prop_lines.iter().any(|p| {
+                    matches!(p, KanbanProp::Text { col_id, col_type, .. } if col_id == &ed.column_id && col_type == "rich-text")
+                });
+                if !is_visible {
+                    return None;
+                }
+                let rt = match ctx.data.cells.get(&(row.row_id.clone(), ed.column_id.clone())) {
+                    Some(blocksuite_playground_doc::read::DatabaseCellValue::RichText(rt)) => rt,
+                    _ => &empty_rt,
+                };
+                let laid = layout_rich_cell_sized(
+                    ctx,
+                    rt,
+                    TYPOGRAPHY.font_xs_px,
+                    18.0,
+                    400.0,
+                    ctx.palette.text_primary,
+                    (inner_w - 4.0).max(1.0),
+                    true,
+                    align,
+                )?;
+                Some((ed.column_id.clone(), laid))
+            });
+    let extra_prop_h = active_rich_prop_laid.as_ref().map_or(0.0, |(_, l)| {
+        ((l.lines().len().max(1) as f32 * 18.0 + 2.0).max(20.0)) - 20.0
+    });
+
+    let card_h = 34.0 + extra_title_h + extra_prop_h + (prop_lines.len() as f32 * 22.0);
     let card_rect = FlowRect::new(card_x, cy, card_w, card_h);
     prims.push(DatabasePrim::Quad {
         rect: card_rect,
@@ -199,26 +262,12 @@ pub(super) fn render_kanban_card(
             scrolls_x: true,
         });
     }
-    let title_col_id = ctx
-        .data
-        .columns
-        .iter()
-        .find(|c| c.column_type == "title")
-        .map_or("title", |c| c.id.as_str());
     let title_rect = FlowRect::new(
         card_rect.x + CARD_PAD - 2.0,
-        card_rect.y + 5.0,
+        card_rect.y + 4.0,
         (card_w - 2.0 * CARD_PAD + 4.0).max(1.0),
-        24.0,
+        title_h,
     );
-    let title_inner_x = card_rect.x + CARD_PAD;
-    let title_inner_w = (card_w - 2.0 * CARD_PAD).max(1.0);
-    let title_editing = ctx
-        .ui_state
-        .authoring
-        .active_cell
-        .as_ref()
-        .is_some_and(|e| e.row_id == row.row_id && e.column_id == title_col_id);
     if title_editing {
         prims.push(DatabasePrim::Quad {
             rect: title_rect,
@@ -227,34 +276,20 @@ pub(super) fn render_kanban_card(
             radius: 4.0,
             dashed: false,
         });
-        if let Some((prim, active)) = kanban_active_rich_cell(
-            ctx,
-            &row.row_id,
-            title_col_id,
-            &row.title,
-            TYPOGRAPHY.font_sm_px,
-            20.0,
-            500.0,
-            title_inner_x,
-            title_inner_w,
-            title_rect,
-            24.0,
-            align,
-        ) {
+        if let Some(laid) = title_laid {
+            let (prim, active) = kanban_active_rich_cell_from_laid(
+                &row.row_id,
+                title_col_id,
+                laid,
+                title_inner_x,
+                title_inner_w,
+                title_rect,
+                24.0,
+            );
             prims.push(prim);
             *active_cell = Some(active);
         }
-    } else if let Some(laid) = layout_rich_cell_sized(
-        ctx,
-        &row.title,
-        TYPOGRAPHY.font_sm_px,
-        20.0,
-        500.0,
-        ctx.palette.text_primary,
-        title_inner_w,
-        false,
-        align,
-    ) {
+    } else if let Some(laid) = title_laid {
         prims.push(rich_cell_prim(
             laid,
             title_inner_x,
@@ -290,11 +325,21 @@ pub(super) fn render_kanban_card(
         });
     }
 
-    let mut py = card_rect.y + 30.0;
-    let inner_x = card_rect.x + CARD_PAD;
-    let inner_w = (card_w - 2.0 * CARD_PAD).max(1.0);
+    let mut py = card_rect.y + 30.0 + extra_title_h;
     for prop in prop_lines {
-        let prop_rect = FlowRect::new(inner_x, py, inner_w, 20.0);
+        let this_prop_h = match &prop {
+            KanbanProp::Text {
+                col_id, col_type, ..
+            } if col_type == "rich-text"
+                && active_rich_prop_laid
+                    .as_ref()
+                    .is_some_and(|(cid, _)| cid == col_id) =>
+            {
+                20.0 + extra_prop_h
+            }
+            _ => 20.0,
+        };
+        let prop_rect = FlowRect::new(inner_x, py, inner_w, this_prop_h);
         match prop {
             KanbanProp::Pill {
                 col_id,
@@ -508,30 +553,19 @@ pub(super) fn render_kanban_card(
                                 ),
                             );
                         } else if col_type == "rich-text" {
-                            let empty_rt = blocksuite_playground_doc::read::RichText::default();
-                            let rt = match ctx.data.cells.get(&(row.row_id.clone(), col_id.clone()))
+                            if let Some((_, laid)) = active_rich_prop_laid
+                                .as_ref()
+                                .filter(|(cid, _)| cid == &col_id)
                             {
-                                Some(
-                                    blocksuite_playground_doc::read::DatabaseCellValue::RichText(
-                                        rt,
-                                    ),
-                                ) => rt,
-                                _ => &empty_rt,
-                            };
-                            if let Some((prim, active)) = kanban_active_rich_cell(
-                                ctx,
-                                &row.row_id,
-                                &col_id,
-                                rt,
-                                TYPOGRAPHY.font_xs_px,
-                                18.0,
-                                400.0,
-                                inner_x + 2.0,
-                                (inner_w - 4.0).max(1.0),
-                                prop_rect,
-                                18.0,
-                                align,
-                            ) {
+                                let (prim, active) = kanban_active_rich_cell_from_laid(
+                                    &row.row_id,
+                                    &col_id,
+                                    laid.clone(),
+                                    inner_x + 2.0,
+                                    (inner_w - 4.0).max(1.0),
+                                    prop_rect,
+                                    20.0,
+                                );
                                 prims.push(prim);
                                 *active_cell = Some(active);
                             }
@@ -577,7 +611,7 @@ pub(super) fn render_kanban_card(
                 }
             }
         }
-        py += 22.0;
+        py += this_prop_h + 2.0;
     }
 
     if ctx.mobile_readonly {

@@ -1,6 +1,6 @@
-//! R14 deep pre-merge regression suite (Part 2: Table `+ New record` 1-step Undo/Redo,
-//! deleted `@reference` `"Deleted page"` + reference-title filtering, and `set_mode` /
-//! outside-click `ColumnRename` / `set_document` lifecycle closures).
+//! Regression suite for Table `+ New record` 1-step Undo/Redo, deleted `@reference`
+//! resolution and reference-title filtering, `set_mode` / outside-click `ColumnRename` /
+//! `set_document` lifecycle closures, and Kanban `multi-select` cross-lane card drag.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -25,11 +25,11 @@ use crate::{
 
 use super::{
     tests_inline_and_popovers::{open_authoring_window, seed_authoring_doc},
-    tests_r14::{linked_page_attrs, undo_key_event},
+    tests_kanban_and_richtext::{linked_page_attrs, undo_key_event},
 };
 
 #[test]
-fn r14_p1_2_and_3_4_table_undo_deleted_ref_filter_and_lifecycle_closures() {
+fn table_undo_deleted_ref_filter_and_lifecycle_closures() {
     let (mut state, db_id) = seed_authoring_doc(false);
     state
         .workspace
@@ -377,4 +377,183 @@ fn r14_p1_2_and_3_4_table_undo_deleted_ref_filter_and_lifecycle_closures() {
         Some(2500.0),
         "set_document must cancel IME preedit '99' while preserving committed scalar '2500'"
     );
+}
+
+#[test]
+fn kanban_multi_select_card_drag_preserves_unrelated_tags_and_undoes_in_one_step() {
+    use blocksuite_playground_doc::read::DatabaseGroupBy;
+    use ui::{MouseMoveEvent, MouseUpEvent};
+
+    for (target, expected_after) in [
+        ("opt-done", vec!["opt-x", "opt-done"]),
+        ("Ungroups", vec!["opt-x"]),
+    ] {
+        let (mut state, db_id) = seed_authoring_doc(false);
+        {
+            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            page.change_database_column_type(&db_id, "col-status", "multi-select", 20)
+                .unwrap();
+            page.upsert_database_select_option_and_add_multi(
+                &db_id,
+                "col-status",
+                "opt-x",
+                "Extra",
+                "var(--affine-tag-red)",
+                "row-1",
+                21,
+            )
+            .unwrap();
+            page.set_database_view_group_by(
+                &db_id,
+                "v-kanban",
+                Some(DatabaseGroupBy {
+                    kind: "groupBy".into(),
+                    column_id: "col-status".into(),
+                    name: "multi-select".into(),
+                    sort: None,
+                    hide_empty: None,
+                }),
+                25,
+            )
+            .unwrap();
+            let _ = page.stop_capturing();
+        }
+        let (platform, app, win, headless) = open_authoring_window(
+            1280,
+            760,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+            state,
+        );
+        let tick = || {
+            platform.run_until_parked();
+            headless.request_frame();
+            platform.run_until_parked();
+        };
+        app.update(|cx| {
+            win.update(cx, |v, _, cx| {
+                v.set_database_active_view(&db_id, "v-kanban", cx)
+            })
+            .unwrap();
+        });
+        tick();
+
+        let (from, to) = app.update(|cx| {
+            win.update(cx, |v, w, _| {
+                let layout = v.flow_layout().unwrap();
+                let b = layout.block(&db_id).unwrap().rect();
+                let gx = v
+                    .current_page_geometry(f32::from(w.viewport_size().width))
+                    .column_x;
+                let hits = v.flow.database_authoring_hits(&db_id);
+                let card = hits
+                    .iter()
+                    .find(|h| {
+                        matches!(
+                            &h.kind,
+                            DatabaseAuthoringHitKind::KanbanCardDragRegion {
+                                row_id,
+                                origin_bucket_key,
+                                ..
+                            } if row_id == "row-1" && origin_bucket_key == "opt-todo"
+                        )
+                    })
+                    .expect("row-1 card in opt-todo lane");
+                let lane = hits
+                    .iter()
+                    .find(|h| {
+                        matches!(
+                            &h.kind,
+                            DatabaseAuthoringHitKind::KanbanLaneDropTarget { bucket_key, .. }
+                                if bucket_key == target
+                        )
+                    })
+                    .expect("target lane");
+                (
+                    point(
+                        px(gx + b.x + card.rect.x + 30.0),
+                        px(crate::TOPBAR_HEIGHT - v.scroll_y + b.y + card.rect.y + 14.0),
+                    ),
+                    point(
+                        px(gx + b.x + lane.rect.x + 80.0),
+                        px(crate::TOPBAR_HEIGHT - v.scroll_y + b.y + lane.rect.y + 60.0),
+                    ),
+                )
+            })
+            .unwrap()
+        });
+
+        app.update(|cx| {
+            win.update(cx, |v, w, cx| {
+                v.page_mouse_down(
+                    &MouseDownEvent {
+                        position: from,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    w,
+                    cx,
+                );
+                v.root_mouse_move(
+                    &MouseMoveEvent {
+                        position: to,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    },
+                    w,
+                    cx,
+                );
+                v.root_mouse_up(
+                    &MouseUpEvent {
+                        position: to,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        });
+        tick();
+
+        let after_drag: Vec<String> = app.update(|cx| {
+            win.update(cx, |v, _, _| {
+                let BlockContent::Database(db) =
+                    &v.snapshot.as_ref().unwrap().block(&db_id).unwrap().content
+                else {
+                    panic!("expected db");
+                };
+                db.cells[&("row-1".into(), "col-status".into())].as_string_list()
+            })
+            .unwrap()
+        });
+        assert_eq!(after_drag, expected_after, "target={target}");
+
+        app.update(|cx| {
+            win.update(cx, |v, w, cx| {
+                v.editor_key_down(&undo_key_event(false), w, cx)
+            })
+            .unwrap();
+        });
+        tick();
+
+        let after_undo: Vec<String> = app.update(|cx| {
+            win.update(cx, |v, _, _| {
+                let BlockContent::Database(db) =
+                    &v.snapshot.as_ref().unwrap().block(&db_id).unwrap().content
+                else {
+                    panic!("expected db");
+                };
+                db.cells[&("row-1".into(), "col-status".into())].as_string_list()
+            })
+            .unwrap()
+        });
+        assert_eq!(after_undo, vec!["opt-todo", "opt-x"], "target={target}");
+    }
 }

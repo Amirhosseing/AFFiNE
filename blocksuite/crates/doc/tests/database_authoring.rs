@@ -1256,3 +1256,157 @@ fn concurrent_multi_select_toggle_and_legacy_any_object_cells_preserve_data() ->
     );
     Ok(())
 }
+
+#[test]
+fn legacy_sibling_upgrade_preserves_rich_text_and_blank_multi_select_conversion_merges()
+-> DocResult<()> {
+    // 1. Upgrading a legacy `Any::Object` `prop:cells` row by toggling `col-tags` FIRST must not
+    //    corrupt an untouched sibling `col-note` delta (`{"$blocksuite:internal:text$": true,
+    //    "delta": [...]}`): subsequent `splice_database_cell_text` at offset 11 (`"!"`) must keep
+    //    both the text `"Legacy note!"` AND the bold mark on `"Legacy"`, and survive Undo/Redo.
+    let (mut page, db) = seed_authoring_database()?;
+    for (key, label) in [("t-a", "Alpha"), ("t-b", "Beta")] {
+        page.upsert_database_select_option(&db, "col-tags", key, label, "red", 80)?;
+    }
+    let cells = serde_json::from_value(json!({
+        "r1": {
+            "col-tags": {"columnId": "col-tags", "value": ["tag-ui"]},
+            "col-note": {"columnId": "col-note", "value": {
+                "$blocksuite:internal:text$": true,
+                "delta": [
+                    {"insert": "Legacy", "attributes": {"bold": true}},
+                    {"insert": " note"}
+                ]
+            }}
+        }
+    }))
+    .unwrap();
+    page.set_block_prop(&db, "prop:cells", y_octo::SessionValue::Any(cells), 91)?;
+    page.stop_capturing()?;
+
+    let note_key = ("r1".to_string(), "col-note".to_string());
+    page.toggle_database_multi_select_option(&db, "r1", "col-tags", "t-a", 101)?;
+    page.stop_capturing()?;
+    assert_eq!(
+        read_db(&page, &db).cells[&note_key].as_str(),
+        Some("Legacy note")
+    );
+
+    page.splice_database_cell_text(&db, "r1", "col-note", 11, 0, "!", 115)?;
+    page.stop_capturing()?;
+    let assert_bold_note = |p: &PageDocSession, expected: &str| {
+        let cell = &read_db(p, &db).cells[&note_key];
+        let blocksuite_playground_doc::read::DatabaseCellValue::RichText(rt) = cell else {
+            panic!("expected RichText cell, got {cell:?}");
+        };
+        assert_eq!(rt.plain, expected);
+        assert!(
+            rt.delta.iter().any(|op| matches!(
+                op,
+                y_octo::TextDeltaOp::Insert {
+                    insert: y_octo::TextInsert::Text(t),
+                    format: Some(f),
+                } if t == "Legacy" && f.get("bold") == Some(&y_octo::Any::True)
+            )),
+            "bold mark on 'Legacy' must survive sibling upgrade + edit/undo/redo, got {:?}",
+            rt.delta
+        );
+    };
+    assert_bold_note(&page, "Legacy note!");
+    assert!(page.undo()?.is_some());
+    assert_bold_note(&page, "Legacy note");
+    assert!(page.redo()?.is_some());
+    assert_bold_note(&page, "Legacy note!");
+
+    // Also verify a cell whose `value` was stored as a nested `Y.Map({"delta": ...})` decodes
+    // identically via `SnapshotReader` on first `splice_database_cell_text`.
+    let nested_map_val = blocksuite_playground_doc::schema::json_to_session_value(&json!({
+        "$blocksuite:internal:text$": true,
+        "delta": [
+            {"insert": "Mapped", "attributes": {"italic": true}},
+            {"insert": " cell"}
+        ]
+    }));
+    let r1_note_target = y_octo::TypeTarget::Path(
+        y_octo::TypePath::root("blocks")
+            .key(&db)
+            .key("prop:cells")
+            .key("r1")
+            .key("col-note"),
+    );
+    page.inner_mut()
+        .begin_tx(y_octo::SessionTxOrigin::Untracked)?;
+    page.inner_mut()
+        .map_set(&r1_note_target, "value".into(), nested_map_val)?;
+    page.inner_mut().commit_tx()?;
+    page.stop_capturing()?;
+    assert_eq!(
+        read_db(&page, &db).cells[&note_key].as_str(),
+        Some("Mapped cell")
+    );
+    page.splice_database_cell_text(&db, "r1", "col-note", 11, 0, "?", 130)?;
+    assert_eq!(
+        read_db(&page, &db).cells[&note_key].as_str(),
+        Some("Mapped cell?")
+    );
+
+    // 2. Converting a `rich-text` column with BOTH a filled row (`r1`) and a blank row (`r2`) to
+    //    `multi-select` pre-initializes shared `Y.Array` containers on every row so concurrent
+    //    toggles merge losslessly on `r2` as well.
+    let (mut a, db2) = seed_authoring_database()?;
+    a.add_database_row_with_cells(
+        &db2,
+        "r2",
+        "Blank note row",
+        vec![("col-note".into(), DatabaseCellSpec::RichText(String::new()))],
+        10,
+    )?;
+    a.change_database_column_type(&db2, "col-note", "multi-select", 20)?;
+    a.stop_capturing()?;
+    let mut b = PageDocSession::new("page-db-auth", 22)?;
+    b.apply_remote_update_v1(&a.encode_update_v1()?)?;
+    let (sva, svb) = (a.encode_state_vector_v1()?, b.encode_state_vector_v1()?);
+    a.toggle_database_multi_select_option(&db2, "r2", "col-note", "t-a", 30)?;
+    b.toggle_database_multi_select_option(&db2, "r2", "col-note", "t-b", 31)?;
+    let (da, dbb) = (a.encode_diff_v1(&svb)?, b.encode_diff_v1(&sva)?);
+    a.apply_remote_update_v1(&dbb)?;
+    b.apply_remote_update_v1(&da)?;
+    let mut r2_tags_a = read_db(&a, &db2).cells[&("r2".into(), "col-note".into())].as_string_list();
+    let mut r2_tags_b = read_db(&b, &db2).cells[&("r2".into(), "col-note".into())].as_string_list();
+    r2_tags_a.sort();
+    r2_tags_b.sort();
+    assert_eq!(r2_tags_a, vec!["t-a", "t-b"]);
+    assert_eq!(r2_tags_b, vec!["t-a", "t-b"]);
+
+    // 3. Side-by-side Yjs V1 baseline verification:
+    //    - Atomic `ContentAny` `prop:cells`: concurrent offline replacements resolve deterministically
+    //      by `ClientId` (`client 229` wins over lower `client`, matching upstream `yjs@13.6.21`);
+    //    - Synced `Y.Array` cell: concurrent offline toggles preserve both `t-a` and `t-b`.
+    let (mut left_any, db_any) = seed_authoring_database()?;
+    let raw_any = serde_json::from_value(json!({
+        "r1": { "col-tags": { "columnId": "col-tags", "value": ["tag-ui"] } }
+    }))
+    .unwrap();
+    left_any.set_block_prop(
+        &db_any,
+        "prop:cells",
+        y_octo::SessionValue::Any(raw_any),
+        40,
+    )?;
+    let mut right_any = PageDocSession::new("page-db-auth", 229)?;
+    right_any.apply_remote_update_v1(&left_any.encode_update_v1()?)?;
+    let base_any = left_any.encode_state_vector_v1()?;
+    left_any.toggle_database_multi_select_option(&db_any, "r1", "col-tags", "t-a", 41)?;
+    right_any.toggle_database_multi_select_option(&db_any, "r1", "col-tags", "t-b", 41)?;
+    let (u_l, u_r) = (
+        left_any.encode_diff_v1(&base_any)?,
+        right_any.encode_diff_v1(&base_any)?,
+    );
+    left_any.apply_remote_update_v1(&u_r)?;
+    right_any.apply_remote_update_v1(&u_l)?;
+    assert_eq!(
+        read_db(&left_any, &db_any).cells[&("r1".into(), "col-tags".into())].as_string_list(),
+        read_db(&right_any, &db_any).cells[&("r1".into(), "col-tags".into())].as_string_list()
+    );
+    Ok(())
+}

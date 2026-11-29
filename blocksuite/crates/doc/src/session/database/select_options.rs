@@ -1,7 +1,7 @@
 //! Select / multi-select option CRUD operations for `affine:database` columns.
 
 use serde_json::{Value as JsonValue, json};
-use y_octo::{Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
+use y_octo::{Any, SessionReadValue, SessionValue, TypeTarget};
 
 use crate::{
     DocError, DocResult,
@@ -11,7 +11,8 @@ use crate::{
 
 use super::{
     PageCommit, PageDocSession, columns::update_column_fields_in_tx, database_row_exists,
-    ensure_database_block_exists, write_cell_in_tx, write_multi_row_cells_in_tx,
+    ensure_database_block_exists, read_raw_database_cell_value, write_cell_in_tx,
+    write_multi_row_cells_in_tx,
 };
 
 #[derive(Clone, Copy)]
@@ -35,31 +36,10 @@ fn find_live_multi_select_array_in_tx(
     row_id: &str,
     column_id: &str,
 ) -> DocResult<Option<TypeTarget>> {
-    let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
-    let Some(SessionReadValue::Map(cells_id)) =
-        page.inner().get_map_value(&db_target, "prop:cells")?
-    else {
-        return Ok(None);
-    };
-    let cells_target = TypeTarget::Identity(cells_id);
-    let Some(SessionReadValue::Map(row_id_map)) =
-        page.inner().get_map_value(&cells_target, row_id)?
-    else {
-        return Ok(None);
-    };
-    let row_target = TypeTarget::Identity(row_id_map);
-    let Some(SessionReadValue::Map(cell_id_map)) =
-        page.inner().get_map_value(&row_target, column_id)?
-    else {
-        return Ok(None);
-    };
-    let cell_target = TypeTarget::Identity(cell_id_map);
-    let Some(SessionReadValue::Array(arr_id)) =
-        page.inner().get_map_value(&cell_target, "value")?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(TypeTarget::Identity(arr_id)))
+    match read_raw_database_cell_value(page, block_id, row_id, column_id)? {
+        Some(SessionReadValue::Array(arr_id)) => Ok(Some(TypeTarget::Identity(arr_id))),
+        _ => Ok(None),
+    }
 }
 
 fn read_existing_multi_select_strings(
@@ -68,63 +48,10 @@ fn read_existing_multi_select_strings(
     row_id: &str,
     column_id: &str,
 ) -> DocResult<Vec<String>> {
-    let extract_any_list = |any: &Any| -> Vec<String> {
-        let arr_opt = match any {
-            Any::Array(arr) => Some(arr),
-            Any::Object(obj) => match obj.get("value") {
-                Some(Any::Array(arr)) => Some(arr),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some(arr) = arr_opt else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for item in arr {
-            if let Any::String(s) = item
-                && !out.contains(s)
-            {
-                out.push(s.clone());
-            }
-        }
-        out
+    let Some(raw) = read_raw_database_cell_value(page, block_id, row_id, column_id)? else {
+        return Ok(Vec::new());
     };
-    let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
-    match page.inner().get_map_value(&db_target, "prop:cells")? {
-        Some(SessionReadValue::Map(cells_id)) => {
-            let cells_target = TypeTarget::Identity(cells_id);
-            match page.inner().get_map_value(&cells_target, row_id)? {
-                Some(SessionReadValue::Map(row_map_id)) => {
-                    let row_target = TypeTarget::Identity(row_map_id);
-                    match page.inner().get_map_value(&row_target, column_id)? {
-                        Some(SessionReadValue::Map(cell_map_id)) => {
-                            let cell_target = TypeTarget::Identity(cell_map_id);
-                            match page.inner().get_map_value(&cell_target, "value")? {
-                                Some(SessionReadValue::Any(any)) => Ok(extract_any_list(&any)),
-                                _ => Ok(Vec::new()),
-                            }
-                        }
-                        Some(SessionReadValue::Any(any)) => Ok(extract_any_list(&any)),
-                        _ => Ok(Vec::new()),
-                    }
-                }
-                Some(SessionReadValue::Any(Any::Object(row_obj))) => Ok(row_obj
-                    .get(column_id)
-                    .map(extract_any_list)
-                    .unwrap_or_default()),
-                _ => Ok(Vec::new()),
-            }
-        }
-        Some(SessionReadValue::Any(Any::Object(cells_obj))) => Ok(cells_obj
-            .get(row_id)
-            .and_then(|r| match r {
-                Any::Object(ro) => ro.get(column_id).map(extract_any_list),
-                _ => None,
-            })
-            .unwrap_or_default()),
-        _ => Ok(Vec::new()),
-    }
+    Ok(page.decode_database_cell_read_value(&raw)?.as_string_list())
 }
 
 fn apply_multi_select_op_to_vec(mut items: Vec<String>, op: MultiSelectOp<'_>) -> Vec<String> {
@@ -245,6 +172,69 @@ impl PageDocSession {
                 &row_id,
                 &column_id,
                 MultiSelectOp::Toggle(&option_id),
+            )
+        })
+    }
+
+    /// Move a row between `multi-select` Kanban group lanes (`remove_option_id` -> `add_option_id`)
+    /// in place on its `Y.Array` (or single-step upgrade if legacy), preserving all unrelated tags
+    /// on the row (`0.27.5` `group-by/define.ts` `removeFromGroup` + `addToGroup`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_database_multi_select_group(
+        &mut self,
+        block_id: &str,
+        row_id: &str,
+        column_id: &str,
+        remove_option_id: Option<&str>,
+        add_option_id: Option<&str>,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        ensure_database_block_exists(self, block_id)?;
+        if !database_row_exists(self, block_id, row_id) {
+            return Ok(None);
+        }
+        if remove_option_id == add_option_id {
+            return Ok(None);
+        }
+        let block_id = block_id.to_string();
+        let row_id = row_id.to_string();
+        let column_id = column_id.to_string();
+        let rem = remove_option_id.map(str::to_string);
+        let add = add_option_id.map(str::to_string);
+        self.structural_edit(now_ms, move |page| {
+            if let Some(arr_target) =
+                find_live_multi_select_array_in_tx(page, &block_id, &row_id, &column_id)?
+            {
+                if let Some(ref r) = rem {
+                    mutate_multi_select_array_in_place(
+                        page,
+                        &arr_target,
+                        MultiSelectOp::RemoveIfPresent(r),
+                    )?;
+                }
+                if let Some(ref a) = add {
+                    mutate_multi_select_array_in_place(
+                        page,
+                        &arr_target,
+                        MultiSelectOp::AddIfAbsent(a),
+                    )?;
+                }
+                return Ok(());
+            }
+            let mut next =
+                read_existing_multi_select_strings(page, &block_id, &row_id, &column_id)?;
+            if let Some(ref r) = rem {
+                next = apply_multi_select_op_to_vec(next, MultiSelectOp::RemoveIfPresent(r));
+            }
+            if let Some(ref a) = add {
+                next = apply_multi_select_op_to_vec(next, MultiSelectOp::AddIfAbsent(a));
+            }
+            write_cell_in_tx(
+                page,
+                &block_id,
+                &row_id,
+                &column_id,
+                DatabaseCellSpec::MultiSelect(next).into_session_value(),
             )
         })
     }

@@ -226,10 +226,8 @@ fn number_group_key_and_label(v: f64) -> (String, String) {
     (key, label)
 }
 
-/// Group rows into ordered buckets matching `0.27.5` `GroupTrait`, `define.ts`, and
-/// `kanban/group-by-utils.ts`: honors `"Ungroups"` default-first ordering, `groupProperties`
-/// manual order / `hide` / `manuallyCardSort`, `hideEmpty`, and date/number bucket titles.
-pub fn group_database_rows(
+#[cfg(test)]
+pub(crate) fn group_database_rows(
     rows: &[DatabaseRow],
     group_by: &DatabaseGroupBy,
     group_properties: &[DatabaseGroupProperty],
@@ -444,16 +442,40 @@ pub fn group_database_rows_with_titles(
                 "select" => Some(DatabaseCellSpec::Text(key.clone())),
                 "multi-select" => Some(DatabaseCellSpec::MultiSelect(vec![key.clone()])),
                 "checkbox" => Some(DatabaseCellSpec::Bool(key == "true")),
-                _ if is_date => match key.as_str() {
-                    "today" => Some(DatabaseCellSpec::Integer(now_ms)),
-                    "tomorrow" => {
-                        Some(DatabaseCellSpec::Integer(now_ms.saturating_add(86_400_000)))
+                _ if is_date => {
+                    let today_idx = local_day_index(now_ms, offset_at_ms);
+                    match key.as_str() {
+                        "today" => Some(DatabaseCellSpec::Integer(local_midnight_utc_ms(
+                            today_idx,
+                            offset_at_ms,
+                        ))),
+                        "tomorrow" => Some(DatabaseCellSpec::Integer(local_midnight_utc_ms(
+                            today_idx + 1,
+                            offset_at_ms,
+                        ))),
+                        "yesterday" => Some(DatabaseCellSpec::Integer(local_midnight_utc_ms(
+                            today_idx - 1,
+                            offset_at_ms,
+                        ))),
+                        "next7" => Some(DatabaseCellSpec::Integer(local_midnight_utc_ms(
+                            today_idx + 2,
+                            offset_at_ms,
+                        ))),
+                        "next30" => Some(DatabaseCellSpec::Integer(local_midnight_utc_ms(
+                            today_idx + 8,
+                            offset_at_ms,
+                        ))),
+                        "last7" => Some(DatabaseCellSpec::Integer(local_midnight_utc_ms(
+                            today_idx - 2,
+                            offset_at_ms,
+                        ))),
+                        "last30" => Some(DatabaseCellSpec::Integer(local_midnight_utc_ms(
+                            today_idx - 8,
+                            offset_at_ms,
+                        ))),
+                        _ => key.parse::<i64>().ok().map(DatabaseCellSpec::Integer),
                     }
-                    "yesterday" => {
-                        Some(DatabaseCellSpec::Integer(now_ms.saturating_sub(86_400_000)))
-                    }
-                    _ => key.parse::<i64>().ok().map(DatabaseCellSpec::Integer),
-                },
+                }
                 _ if is_number => key
                     .strip_prefix("g:")
                     .and_then(|s| s.parse::<i64>().ok())
@@ -723,6 +745,36 @@ mod tests {
             "Web hidden `next7` must stay hidden: {rel_keys:?}"
         );
         assert!(rel_keys.contains(&"today"));
+
+        let rel_all_buckets = group_database_rows(
+            &nyc_rows,
+            &DatabaseGroupBy {
+                kind: "groupBy".into(),
+                column_id: "col-date".into(),
+                name: "date-relative".into(),
+                hide_empty: Some(true),
+                sort: None,
+            },
+            &[],
+            &nyc_data,
+            1_767_625_200_000,
+            &nyc_tz,
+        );
+        let next7 = rel_all_buckets
+            .iter()
+            .find(|b| b.key == "next7")
+            .expect("next7 bucket must exist");
+        let Some(DatabaseCellSpec::Integer(next7_seed)) = next7.seed_value else {
+            panic!(
+                "next7 must carry an Integer seed_value, got {:?}",
+                next7.seed_value
+            );
+        };
+        assert_eq!(
+            date_group_key_and_label(next7_seed, "date-relative", 1_767_625_200_000, &nyc_tz).0,
+            "next7",
+            "next7 seed_value must classify back into the next7 bucket"
+        );
 
         // Midnight spring-forward DST jump (`America/Havana` 2026-03-08 00:00 -> 01:00 at
         // `1772946000000` UTC): key must match Web `startOfDay` (`"1772946000000"`), not 23:00 CST.

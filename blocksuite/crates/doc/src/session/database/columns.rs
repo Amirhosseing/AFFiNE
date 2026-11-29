@@ -502,6 +502,11 @@ impl PageDocSession {
         let (new_data, mut coerced_cells) =
             coerce_column_cells(db, &old_col, column_id, target_type, self.client_id());
         if target_type == "multi-select" {
+            for (_, spec) in &mut coerced_cells {
+                if *spec == DatabaseCellSpec::Null {
+                    *spec = DatabaseCellSpec::MultiSelect(Vec::new());
+                }
+            }
             for row in &db.rows {
                 if !coerced_cells.iter().any(|(rid, _)| rid == &row.row_id) {
                     coerced_cells.push((

@@ -669,11 +669,7 @@ pub(super) fn rich_cell_prim_with_hit(
     min_row_h: f32,
 ) -> (DatabasePrim, crate::block_flow::TableCellHit) {
     let lh = f32::from(laid.line_height());
-    let text_y = if laid.lines().len() <= 1 {
-        cell_rect.y + ((min_row_h - lh) * 0.5).floor().max(2.0)
-    } else {
-        cell_rect.y + 6.0
-    };
+    let text_y = cell_rect.y + ((min_row_h - lh) * 0.5).floor().max(1.0);
     let prim = DatabasePrim::Rich {
         x: inner_x,
         y: text_y,
@@ -695,42 +691,25 @@ pub(super) fn rich_cell_prim_with_hit(
     (prim, hit)
 }
 
-/// Lay out and build `(DatabasePrim::Rich, DatabaseActiveCellLayout)` for an active Kanban card
-/// title or `rich-text` property cell.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn kanban_active_rich_cell(
-    ctx: &DbRenderCtx<'_>,
+/// Build `(DatabasePrim::Rich, DatabaseActiveCellLayout)` from an already laid-out Kanban card
+/// title or `rich-text` property paragraph so card height and edit bounds share one layout pass.
+pub(super) fn kanban_active_rich_cell_from_laid(
     row_id: &str,
     column_id: &str,
-    rt: &blocksuite_playground_doc::read::RichText,
-    font_size: f32,
-    line_height: f32,
-    weight: f32,
+    laid: std::sync::Arc<crate::rich_text::LaidOutRichParagraph>,
     inner_x: f32,
     inner_w: f32,
     cell_rect: FlowRect,
     min_h: f32,
-    align: InlineAlign,
-) -> Option<(DatabasePrim, super::DatabaseActiveCellLayout)> {
-    let laid = layout_rich_cell_sized(
-        ctx,
-        rt,
-        font_size,
-        line_height,
-        weight,
-        ctx.palette.text_primary,
-        inner_w,
-        true,
-        align,
-    )?;
+) -> (DatabasePrim, super::DatabaseActiveCellLayout) {
     let (prim, hit) =
         rich_cell_prim_with_hit(row_id, column_id, laid, inner_x, inner_w, cell_rect, min_h);
-    Some((
+    (
         prim,
         super::DatabaseActiveCellLayout {
             rect: cell_rect,
             scrolls_x: true,
             rich_hit: Some(hit),
         },
-    ))
+    )
 }

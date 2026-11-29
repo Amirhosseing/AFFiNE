@@ -20,6 +20,9 @@ use crate::{
 use super::{PageCommit, PageDocSession};
 
 pub(super) fn any_to_session_value(any: Any) -> SessionValue {
+    if let Some(ops) = parse_legacy_delta_any(&any) {
+        return SessionValue::Text(ops);
+    }
     match any {
         Any::Object(obj) => SessionValue::Map(
             obj.into_iter()
@@ -30,6 +33,82 @@ pub(super) fn any_to_session_value(any: Any) -> SessionValue {
             SessionValue::Array(items.into_iter().map(any_to_session_value).collect())
         }
         scalar => SessionValue::Any(scalar),
+    }
+}
+
+/// Single authoritative `prop:cells -> row_id -> column_id -> value` lookup across both live
+/// `Y.Map` hierarchies and legacy `Any::Object` envelopes (with zero mutation).
+pub(super) fn read_raw_database_cell_value(
+    page: &PageDocSession,
+    block_id: &str,
+    row_id: &str,
+    column_id: &str,
+) -> DocResult<Option<SessionReadValue>> {
+    let extract_cell_obj = |cell_any: Any| -> Option<SessionReadValue> {
+        match cell_any {
+            Any::Object(mut cell_obj) => match cell_obj.remove("value") {
+                Some(v) => Some(SessionReadValue::Any(v)),
+                None => Some(SessionReadValue::Any(Any::Object(cell_obj))),
+            },
+            other => Some(SessionReadValue::Any(other)),
+        }
+    };
+    let extract_from_row_obj = |mut row_obj: AHashMap<String, Any>| -> Option<SessionReadValue> {
+        if let Some(entry) = row_obj.remove(column_id) {
+            return extract_cell_obj(entry);
+        }
+        for (_, entry) in row_obj {
+            if let Any::Object(ref cell_obj) = entry
+                && cell_obj.get("columnId") == Some(&Any::String(column_id.to_string()))
+            {
+                return extract_cell_obj(entry);
+            }
+        }
+        None
+    };
+
+    let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
+    match page.inner().get_map_value(&db_target, "prop:cells")? {
+        Some(SessionReadValue::Map(cells_id)) => {
+            let cells_target = TypeTarget::Identity(cells_id);
+            match page.inner().get_map_value(&cells_target, row_id)? {
+                Some(SessionReadValue::Map(row_map_id)) => {
+                    let row_target = TypeTarget::Identity(row_map_id);
+                    match page.inner().get_map_value(&row_target, column_id)? {
+                        Some(SessionReadValue::Map(cell_map_id)) => {
+                            let cell_target = TypeTarget::Identity(cell_map_id);
+                            Ok(page.inner().get_map_value(&cell_target, "value")?)
+                        }
+                        Some(SessionReadValue::Any(any)) => Ok(extract_cell_obj(any)),
+                        None => {
+                            for (_, v) in page.inner().read_map(&row_target)? {
+                                if let SessionReadValue::Map(cid_map) = v {
+                                    let ct = TypeTarget::Identity(cid_map);
+                                    if page.inner().get_map_value(&ct, "columnId")?
+                                        == Some(SessionReadValue::Any(Any::String(
+                                            column_id.to_string(),
+                                        )))
+                                    {
+                                        return Ok(page.inner().get_map_value(&ct, "value")?);
+                                    }
+                                }
+                            }
+                            Ok(None)
+                        }
+                        other => Ok(other),
+                    }
+                }
+                Some(SessionReadValue::Any(Any::Object(row_obj))) => {
+                    Ok(extract_from_row_obj(*row_obj))
+                }
+                _ => Ok(None),
+            }
+        }
+        Some(SessionReadValue::Any(Any::Object(mut cells_obj))) => match cells_obj.remove(row_id) {
+            Some(Any::Object(row_obj)) => Ok(extract_from_row_obj(*row_obj)),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
     }
 }
 
@@ -530,17 +609,7 @@ impl PageDocSession {
             )?;
             Ok(())
         };
-        if close_capture_after {
-            self.structural_edit(now_ms, apply)
-        } else {
-            self.stop_capturing()?;
-            self.advance_time(now_ms);
-            self.session.begin_tx(y_octo::SessionTxOrigin::Tracked)?;
-            let res = apply(self);
-            let commit = self.session.commit_tx();
-            res?;
-            Ok(self.record_commit(commit?))
-        }
+        self.structural_edit_with_capture(now_ms, close_capture_after, apply)
     }
 
     /// Reschedule a Calendar row by shifting its `start_column_id` (and preserving duration by

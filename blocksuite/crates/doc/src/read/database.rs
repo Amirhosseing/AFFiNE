@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value as JsonValue;
 use y_octo::{Any, SessionReadValue, TypeTarget};
 
-use crate::DocResult;
+use crate::{DocResult, session::PageDocSession};
 
 use super::{BlockContent, BlockNode, RawBlock, RichText, SnapshotReader, any_as_f64};
 
@@ -430,7 +430,10 @@ impl SnapshotReader<'_> {
         }
     }
 
-    fn decode_cell_value(&self, value: &SessionReadValue) -> DocResult<DatabaseCellValue> {
+    pub(super) fn decode_cell_value(
+        &self,
+        value: &SessionReadValue,
+    ) -> DocResult<DatabaseCellValue> {
         match value {
             SessionReadValue::Text(_) => {
                 Ok(DatabaseCellValue::RichText(self.rich_text(Some(value))?))
@@ -735,26 +738,25 @@ fn parse_views(value: Option<&JsonValue>) -> Vec<DatabaseView> {
                             .unwrap_or_default(),
                     });
             let ui = obj.get("ui").cloned();
-
-            let mut extra = BTreeMap::new();
-            for (k, v) in obj {
-                if !matches!(
-                    k.as_str(),
-                    "id" | "name"
-                        | "mode"
-                        | "columns"
-                        | "filter"
-                        | "sort"
-                        | "groupBy"
-                        | "groupProperties"
-                        | "header"
-                        | "date"
-                        | "card"
-                        | "ui"
-                ) {
-                    extra.insert(k.clone(), v.clone());
-                }
-            }
+            const KNOWN_VIEW_KEYS: &[&str] = &[
+                "id",
+                "name",
+                "mode",
+                "columns",
+                "filter",
+                "sort",
+                "groupBy",
+                "groupProperties",
+                "header",
+                "date",
+                "card",
+                "ui",
+            ];
+            let extra: BTreeMap<String, JsonValue> = obj
+                .iter()
+                .filter(|(k, _)| !KNOWN_VIEW_KEYS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
 
             Some(DatabaseView {
                 id,
@@ -779,4 +781,20 @@ fn json_as_i64(value: &JsonValue) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
+}
+
+impl PageDocSession {
+    /// Decode a single database cell `SessionReadValue` (`Text`, `Array`, `Map`, or `Any`) via the
+    /// single authoritative [`SnapshotReader::decode_cell_value`] path.
+    pub(crate) fn decode_database_cell_read_value(
+        &self,
+        value: &SessionReadValue,
+    ) -> DocResult<DatabaseCellValue> {
+        let reader = SnapshotReader {
+            page: self,
+            raw: BTreeMap::new(),
+            visited: BTreeSet::new(),
+        };
+        reader.decode_cell_value(value)
+    }
 }

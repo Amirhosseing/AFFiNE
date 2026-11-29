@@ -1,6 +1,8 @@
 //! Unified authoring state types, floating popover dispatcher, keyboard handler, and drag
 //! commit helpers for `affine:database`.
 
+use std::collections::BTreeMap;
+
 use blocksuite_playground_doc::{
     DocResult,
     read::{DatabaseData, DatabaseView},
@@ -15,7 +17,7 @@ use super::{
     cell_editor::{
         ParsedCellInput, initial_cell_draft, next_editable_cell, next_tag_color, parse_cell_draft,
     },
-    column_ops, eval_database_filter, sort_database_rows,
+    column_ops, eval_database_filter_with_titles, sort_database_rows_with_titles,
 };
 
 /// Block-local anchor rectangle for an open floating database popover, translated into screen
@@ -279,6 +281,7 @@ pub fn handle_authoring_key(
     flow_state: &mut DatabaseFlowState,
     block_id: &str,
     data: &DatabaseData,
+    page_titles: &BTreeMap<String, String>,
     key: DatabaseAuthoringKey,
     offset_at_ms: &dyn Fn(i64) -> i32,
     now_ms: u64,
@@ -477,15 +480,17 @@ pub fn handle_authoring_key(
                         .rows
                         .iter()
                         .filter(|r| {
-                            view.and_then(|v| v.filter.as_ref())
-                                .is_none_or(|f| eval_database_filter(f, data, r))
+                            view.and_then(|v| v.filter.as_ref()).is_none_or(|f| {
+                                eval_database_filter_with_titles(f, data, r, page_titles)
+                            })
                         })
                         .cloned()
                         .collect();
-                    let ordered_rows = sort_database_rows(
+                    let ordered_rows = sort_database_rows_with_titles(
                         &filtered_rows,
                         view.and_then(|v| v.sort.as_ref()),
                         data,
+                        page_titles,
                     );
                     let cols: Vec<(String, String)> = match view {
                         Some(v) => column_ops::resolve_visible_columns(v, data)
@@ -637,7 +642,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::database::group_database_rows;
+    use crate::database::group::group_database_rows;
+    use crate::database::query::eval_database_filter;
 
     fn seed_editor_db() -> (PageDocSession, String) {
         let mut page = PageDocSession::new("page-ed-auth", 7).expect("page");
@@ -868,6 +874,7 @@ mod tests {
             &mut flow_state,
             &db_id,
             &db,
+            &BTreeMap::new(),
             DatabaseAuthoringKey::Tab,
             &utc,
             101,

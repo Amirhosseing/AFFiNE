@@ -8,10 +8,13 @@ use y_octo::{
 
 use crate::{
     DocResult,
+    read::DatabaseCellValue,
     session::{insertion_marks_at, split_delta},
 };
 
-use super::{PageCommit, PageDocSession, database_row_exists, write_cell_in_tx};
+use super::{
+    PageCommit, PageDocSession, database_row_exists, read_raw_database_cell_value, write_cell_in_tx,
+};
 
 enum ResolvedDbCellText {
     LiveText(TypeIdentity),
@@ -82,89 +85,28 @@ impl PageDocSession {
         if !database_row_exists(self, block_id, row_id) {
             return Ok(None);
         }
+        let from_decoded = |decoded: DatabaseCellValue| -> ResolvedDbCellText {
+            match decoded {
+                DatabaseCellValue::RichText(rt) => ResolvedDbCellText::LegacyDelta(rt.delta),
+                DatabaseCellValue::Text(s) => ResolvedDbCellText::PlainString(s),
+                _ => ResolvedDbCellText::Empty,
+            }
+        };
         if is_title {
             let row_target = TypeTarget::Path(TypePath::root("blocks").key(row_id));
             return Ok(Some(
                 match self.inner().get_map_value(&row_target, "prop:text")? {
                     Some(SessionReadValue::Text(id)) => ResolvedDbCellText::LiveText(id),
-                    Some(SessionReadValue::Any(Any::String(s))) => {
-                        ResolvedDbCellText::PlainString(s)
-                    }
-                    Some(SessionReadValue::Any(any)) => match parse_legacy_delta_any(&any) {
-                        Some(ops) => ResolvedDbCellText::LegacyDelta(ops),
-                        None => ResolvedDbCellText::Empty,
-                    },
-                    _ => ResolvedDbCellText::Empty,
+                    Some(raw) => from_decoded(self.decode_database_cell_read_value(&raw)?),
+                    None => ResolvedDbCellText::Empty,
                 },
             ));
         }
 
-        let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
-        let decode_cell_any = |cell_any: &Any| -> ResolvedDbCellText {
-            match cell_any {
-                Any::String(s) => ResolvedDbCellText::PlainString(s.clone()),
-                Any::Object(cell_obj) => match cell_obj.get("value") {
-                    Some(Any::String(s)) => ResolvedDbCellText::PlainString(s.clone()),
-                    Some(other) => match parse_legacy_delta_any(other) {
-                        Some(ops) => ResolvedDbCellText::LegacyDelta(ops),
-                        None => ResolvedDbCellText::Empty,
-                    },
-                    None => match parse_legacy_delta_any(cell_any) {
-                        Some(ops) => ResolvedDbCellText::LegacyDelta(ops),
-                        None => ResolvedDbCellText::Empty,
-                    },
-                },
-                other => match parse_legacy_delta_any(other) {
-                    Some(ops) => ResolvedDbCellText::LegacyDelta(ops),
-                    None => ResolvedDbCellText::Empty,
-                },
-            }
-        };
-        let lookup_row_obj = |row_obj: &y_octo::AHashMap<String, Any>| -> ResolvedDbCellText {
-            if let Some(entry) = row_obj.get(column_id) {
-                return decode_cell_any(entry);
-            }
-            for entry in row_obj.values() {
-                if let Any::Object(cell_obj) = entry
-                    && let Some(Any::String(cid)) = cell_obj.get("columnId")
-                    && cid == column_id
-                {
-                    return decode_cell_any(entry);
-                }
-            }
-            ResolvedDbCellText::Empty
-        };
-
-        let resolved = match self.inner().get_map_value(&db_target, "prop:cells")? {
-            Some(SessionReadValue::Map(cells_map_id)) => {
-                let cells_target = TypeTarget::Identity(cells_map_id);
-                match self.inner().get_map_value(&cells_target, row_id)? {
-                    Some(SessionReadValue::Map(row_map_id)) => {
-                        let row_target = TypeTarget::Identity(row_map_id);
-                        match self.inner().get_map_value(&row_target, column_id)? {
-                            Some(SessionReadValue::Map(cell_map_id)) => {
-                                let cell_target = TypeTarget::Identity(cell_map_id);
-                                match self.inner().get_map_value(&cell_target, "value")? {
-                                    Some(SessionReadValue::Text(id)) => {
-                                        ResolvedDbCellText::LiveText(id)
-                                    }
-                                    Some(SessionReadValue::Any(any)) => decode_cell_any(&any),
-                                    _ => ResolvedDbCellText::Empty,
-                                }
-                            }
-                            Some(SessionReadValue::Any(any)) => decode_cell_any(&any),
-                            _ => ResolvedDbCellText::Empty,
-                        }
-                    }
-                    Some(SessionReadValue::Any(Any::Object(row_obj))) => lookup_row_obj(&row_obj),
-                    _ => ResolvedDbCellText::Empty,
-                }
-            }
-            Some(SessionReadValue::Any(Any::Object(cells_obj))) => match cells_obj.get(row_id) {
-                Some(Any::Object(row_obj)) => lookup_row_obj(row_obj),
-                _ => ResolvedDbCellText::Empty,
-            },
-            _ => ResolvedDbCellText::Empty,
+        let resolved = match read_raw_database_cell_value(self, block_id, row_id, column_id)? {
+            Some(SessionReadValue::Text(id)) => ResolvedDbCellText::LiveText(id),
+            Some(raw) => from_decoded(self.decode_database_cell_read_value(&raw)?),
+            None => ResolvedDbCellText::Empty,
         };
         Ok(Some(resolved))
     }

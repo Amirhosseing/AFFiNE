@@ -38,6 +38,15 @@ impl PageDocSession {
         now_ms: u64,
         apply: impl FnOnce(&mut Self) -> DocResult + Clone,
     ) -> DocResult<PageCommit> {
+        self.structural_edit_with_capture(now_ms, true, apply)
+    }
+
+    pub(crate) fn structural_edit_with_capture(
+        &mut self,
+        now_ms: u64,
+        close_capture_after: bool,
+        apply: impl FnOnce(&mut Self) -> DocResult + Clone,
+    ) -> DocResult<PageCommit> {
         if self.session.tx_depth() == 0 {
             let mut validation = Self::new(self.guid(), self.client_id())?;
             validation.apply_remote_update_v1(&self.encode_update_v1()?)?;
@@ -51,7 +60,9 @@ impl PageDocSession {
         self.session.begin_tx(SessionTxOrigin::Tracked)?;
         let result = apply(self);
         let commit = self.session.commit_tx();
-        self.stop_capturing()?;
+        if close_capture_after {
+            self.stop_capturing()?;
+        }
         result?;
         Ok(self.record_commit(commit?))
     }

@@ -35,8 +35,11 @@ impl RichText {
 /// `prop:displayMode` of an `affine:note`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteDisplayMode {
+    /// Shown in both Page and Edgeless modes (`"both"`).
     Both,
+    /// Shown only in Page mode (`"doc"`).
     DocOnly,
+    /// Shown only in Edgeless mode (`"edgeless"`).
     EdgelessOnly,
 }
 
@@ -48,8 +51,10 @@ impl NoteDisplayMode {
             Self::EdgelessOnly => "edgeless",
         }
     }
+
     fn parse(value: Option<&str>) -> Self {
         match value {
+            // BlockSuite writes `"doc"`; `"page"` is read as the same mode.
             Some("doc" | "page") => Self::DocOnly,
             Some("edgeless") => Self::EdgelessOnly,
             _ => Self::Both,
@@ -57,7 +62,8 @@ impl NoteDisplayMode {
     }
 }
 
-/// `prop:textAlign` of a paragraph or list item (inherited from nearest ancestor if unset).
+/// `prop:textAlign` of a paragraph or list item. Children without a value of their own
+/// inherit the alignment of the nearest ancestor that has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     Left,
@@ -73,6 +79,7 @@ impl TextAlign {
             Self::Right => "right",
         }
     }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "left" => Some(Self::Left),
@@ -342,9 +349,9 @@ struct RawBlock {
 }
 
 struct SnapshotReader<'a> {
-    page: &'a PageDocSession,
-    raw: BTreeMap<String, RawBlock>,
-    visited: BTreeSet<String>,
+    pub(super) page: &'a PageDocSession,
+    pub(super) raw: BTreeMap<String, RawBlock>,
+    pub(super) visited: BTreeSet<String>,
 }
 
 impl PageDocSession {

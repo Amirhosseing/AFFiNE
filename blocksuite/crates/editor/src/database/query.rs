@@ -6,10 +6,14 @@ use std::{cmp::Ordering, collections::BTreeMap};
 use blocksuite_playground_doc::read::{DatabaseCellValue, DatabaseData, DatabaseRow};
 use serde_json::Value as JsonValue;
 
-use super::resolve_rich_text_plain;
+use super::resolve_rich_text_query;
 
-/// Evaluate a BlockSuite `FilterGroup` / `Filter` tree against one database row.
-pub fn eval_database_filter(filter: &JsonValue, data: &DatabaseData, row: &DatabaseRow) -> bool {
+#[cfg(test)]
+pub(crate) fn eval_database_filter(
+    filter: &JsonValue,
+    data: &DatabaseData,
+    row: &DatabaseRow,
+) -> bool {
     eval_database_filter_with_titles(filter, data, row, &BTreeMap::new())
 }
 
@@ -241,10 +245,8 @@ fn eval_single_filter(
     }
 }
 
-/// Sort filtered database rows according to `0.27.5` `view.sort`
-/// (`{ sortBy: [{ ref: { name }, desc }] }`).
-/// Empty/null values always sort last regardless of `desc`.
-pub fn sort_database_rows(
+#[cfg(test)]
+pub(crate) fn sort_database_rows(
     rows: &[DatabaseRow],
     sort: Option<&JsonValue>,
     data: &DatabaseData,
@@ -554,11 +556,11 @@ pub(super) fn row_cell_text_with_titles(
             .find(|c| c.id == col_id)
             .is_some_and(|c| c.column_type == "title")
     {
-        return resolve_rich_text_plain(&row.title, page_titles);
+        return resolve_rich_text_query(&row.title, page_titles);
     }
     match data.cells.get(&(row.row_id.clone(), col_id.to_string())) {
         Some(DatabaseCellValue::Text(s)) => s.clone(),
-        Some(DatabaseCellValue::RichText(rt)) => resolve_rich_text_plain(rt, page_titles),
+        Some(DatabaseCellValue::RichText(rt)) => resolve_rich_text_query(rt, page_titles),
         Some(DatabaseCellValue::Bool(b)) => b.to_string(),
         Some(DatabaseCellValue::Integer(n)) => n.to_string(),
         Some(DatabaseCellValue::Number(n)) => n.to_string(),
@@ -1086,5 +1088,81 @@ mod tests {
             let sorted = sort_database_rows(&many_rows, Some(&rule), &many_data);
             assert_eq!(sorted.len(), 80);
         }
+
+        // Reference resolution in filter/sort matches BlockSuite `0.27.5` `title-doc.ts`
+        // (`getTextWithResolvedReferences`: no `@` prefix, `"Deleted doc"` for missing pages,
+        // and inline `reference.title` alias support).
+        let ref_op = |pid: &str, alias: Option<&str>| {
+            let mut m = y_octo::AHashMap::default();
+            m.insert("type".to_string(), y_octo::Any::String("LinkedPage".into()));
+            m.insert("pageId".to_string(), y_octo::Any::String(pid.into()));
+            if let Some(a) = alias {
+                m.insert("title".to_string(), y_octo::Any::String(a.into()));
+            }
+            let mut fmt = BTreeMap::new();
+            fmt.insert("reference".to_string(), y_octo::Any::Object(Box::new(m)));
+            y_octo::TextDeltaOp::Insert {
+                insert: y_octo::TextInsert::Text(" ".into()),
+                format: Some(fmt),
+            }
+        };
+        let row_live = DatabaseRow {
+            row_id: "rl".into(),
+            title: RichText {
+                plain: " ".into(),
+                delta: vec![ref_op("doc-road", None)],
+            },
+            created_at: None,
+        };
+        let row_del = DatabaseRow {
+            row_id: "rd".into(),
+            title: RichText {
+                plain: " ".into(),
+                delta: vec![ref_op("doc-gone", None)],
+            },
+            created_at: None,
+        };
+        let row_alias = DatabaseRow {
+            row_id: "ra".into(),
+            title: RichText {
+                plain: " ".into(),
+                delta: vec![ref_op("doc-road", Some("Custom Alias"))],
+            },
+            created_at: None,
+        };
+        let titles = BTreeMap::from([("doc-road".to_string(), "Roadmap".to_string())]);
+        let is_roadmap = json!({
+            "type": "filter",
+            "left": { "type": "ref", "name": "title" },
+            "function": "is",
+            "args": [{ "type": "literal", "value": "Roadmap" }]
+        });
+        let is_deleted = json!({
+            "type": "filter",
+            "left": { "type": "ref", "name": "title" },
+            "function": "is",
+            "args": [{ "type": "literal", "value": "Deleted doc" }]
+        });
+        let is_alias = json!({
+            "type": "filter",
+            "left": { "type": "ref", "name": "title" },
+            "function": "is",
+            "args": [{ "type": "literal", "value": "Custom Alias" }]
+        });
+        assert!(eval_database_filter_with_titles(
+            &is_roadmap,
+            &many_data,
+            &row_live,
+            &titles
+        ));
+        assert!(eval_database_filter_with_titles(
+            &is_deleted,
+            &many_data,
+            &row_del,
+            &titles
+        ));
+        assert!(eval_database_filter_with_titles(
+            &is_alias, &many_data, &row_alias, &titles
+        ));
     }
 }

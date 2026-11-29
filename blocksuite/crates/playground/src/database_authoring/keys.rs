@@ -138,6 +138,7 @@ impl PlaygroundView {
                 &mut self.flow.database_state,
                 block_id,
                 &db_data,
+                &self.page_titles,
                 key,
                 &offset_at,
                 now_ms,

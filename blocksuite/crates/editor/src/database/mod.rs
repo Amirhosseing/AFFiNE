@@ -59,14 +59,11 @@ pub use filter_sort_bar::{
 pub use format::{
     BidiIsolation, column_icon_name, format_database_created_time, format_database_date,
     format_database_number, format_database_progress, isolate_bidi, isolate_ltr,
-    resolve_rich_text_plain, resolve_tag_accent, resolve_tag_color,
+    resolve_rich_text_plain, resolve_rich_text_query, resolve_tag_accent, resolve_tag_color,
 };
-pub use group::{DatabaseGroupBucket, group_database_rows, group_database_rows_with_titles};
+pub use group::{DatabaseGroupBucket, group_database_rows_with_titles};
 pub use popover_overlay::{DatabasePopoverOverlay, layout_database_popover_overlay};
-pub use query::{
-    eval_database_filter, eval_database_filter_with_titles, sort_database_rows,
-    sort_database_rows_with_titles,
-};
+pub use query::{eval_database_filter_with_titles, sort_database_rows_with_titles};
 pub use render::{DatabaseLayoutOutput, DatabasePrim, layout_database_block};
 pub use render_calendar::resolve_calendar_display_month;
 pub use render_types::DatabaseActiveCellLayout;

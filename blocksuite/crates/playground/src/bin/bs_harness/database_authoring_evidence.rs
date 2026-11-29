@@ -504,7 +504,7 @@ pub(super) fn render_db_authoring_evidence(out_dir: &Path) -> Result<()> {
                         row_id: "row-1".into(),
                         column_id: "title".into(),
                         col_type: "title".into(),
-                        draft: "Ship Table & Kanban Authoring".into(),
+                        draft: "Column Schema & Type Switcher".into(),
                         error: None,
                         select_filter: String::new(),
                     });
@@ -577,7 +577,7 @@ pub(super) fn render_db_authoring_evidence(out_dir: &Path) -> Result<()> {
                         row_id: "row-1".into(),
                         column_id: "title".into(),
                         col_type: "title".into(),
-                        draft: "Ship Table & Kanban Authoring".into(),
+                        draft: "Column Schema & Type Switcher".into(),
                         error: None,
                         select_filter: String::new(),
                     });

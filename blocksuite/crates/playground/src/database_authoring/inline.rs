@@ -139,6 +139,7 @@ pub(crate) struct DatabaseInlineSession {
     pub(crate) target: DatabaseInlineTarget,
     pub(crate) anchored: AnchoredInlineInput,
     pub(crate) dirty: bool,
+    pub(crate) last_edit_ms: u64,
 }
 
 impl PlaygroundView {
@@ -347,10 +348,12 @@ impl PlaygroundView {
                         .flatten()
                     });
                 }
+                let opened_ms = (self.now_ms(cx) as u64).max(1);
                 self.database_input = Some(DatabaseInlineSession {
                     target,
                     anchored,
                     dirty: false,
+                    last_edit_ms: opened_ms,
                 });
                 true
             }
@@ -382,9 +385,11 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut AnchoredInlineInput) -> Option<TextSplice>,
     ) -> bool {
+        let edit_ms = (self.now_ms(cx) as u64).max(1);
         let Some(session) = self.database_input.as_mut() else {
             return false;
         };
+        session.last_edit_ms = edit_ms;
         let splice = f(&mut session.anchored);
         let display = session.anchored.input.display_text();
         let committed = session.anchored.input.text.clone();
@@ -502,9 +507,10 @@ impl PlaygroundView {
     /// Exit any active database inline editing target cleanly (called from
     /// `PlaygroundView::finish_inline_targets`).
     ///
-    /// - `CommitPreedit`: commits any in-flight IME preedit; commits dirty `ScalarCell` drafts
-    ///   (writing 0 CRDT updates when `!dirty`); closes `active_cell` and popover fields.
-    /// - `DiscardPreedit`: cancels preedit and closes without writing any CRDT updates.
+    /// - `CommitPreedit`: commits any in-flight IME preedit (splicing `LiveRichCell` if present).
+    /// - `DiscardPreedit`: cancels any uncommitted IME preedit without splicing `LiveRichCell`.
+    /// - Both modes persist already-committed `ScalarCell` / `ColumnRename` draft text when dirty
+    ///   and writable, then close `active_cell` and popover fields.
     pub(crate) fn finish_database_inline_session(
         &mut self,
         end: InlineTargetEnd,
@@ -514,76 +520,25 @@ impl PlaygroundView {
             return false;
         };
         let block_id = session.target.block_id().to_string();
-        if end == InlineTargetEnd::DiscardPreedit {
-            session.anchored.input.cancel_preedit();
-            if !self.is_database_write_readonly() {
-                let now_ms = cx.as_ref().map(|c| self.now_ms(c) as u64).unwrap_or(0);
-                let offset_at = self.utc_offset_resolver();
-                match &session.target {
-                    DatabaseInlineTarget::ScalarCell {
-                        block_id,
-                        row_id,
-                        column_id,
-                        col_type,
-                        initial,
-                    } => {
-                        let final_text = session.anchored.input.text();
-                        if final_text != initial.as_str()
-                            && let Ok(ParsedCellInput::Cell(spec)) =
-                                parse_cell_draft(col_type, final_text, &offset_at)
-                        {
-                            let before_sv =
-                                self.page().and_then(|p| p.encode_state_vector_v1().ok());
-                            let mutated = if let Ok(page) = self.page_mut() {
-                                page.set_database_cell_value(
-                                    block_id, row_id, column_id, spec, now_ms,
-                                )
-                                .ok()
-                                .flatten()
-                                .is_some()
-                            } else {
-                                false
-                            };
-                            if mutated && let Some(cx_ref) = cx {
-                                self.sync_after_database_mutation(before_sv, cx_ref);
-                            } else if mutated {
-                                self.refresh_document();
-                            }
-                        }
-                    }
-                    DatabaseInlineTarget::ColumnRename {
-                        block_id,
-                        column_id,
-                        initial,
-                    } => {
-                        let trimmed = session.anchored.input.text().trim();
-                        if !trimmed.is_empty() && trimmed != initial.as_str() {
-                            let before_sv =
-                                self.page().and_then(|p| p.encode_state_vector_v1().ok());
-                            let mutated = if let Ok(page) = self.page_mut() {
-                                page.rename_database_column(block_id, column_id, trimmed, now_ms)
-                                    .ok()
-                                    .flatten()
-                                    .is_some()
-                            } else {
-                                false
-                            };
-                            if mutated && let Some(cx_ref) = cx {
-                                self.sync_after_database_mutation(before_sv, cx_ref);
-                            } else if mutated {
-                                self.refresh_document();
-                            }
-                        }
-                    }
-                    _ => {}
+        let unmark_splice = match end {
+            InlineTargetEnd::DiscardPreedit => {
+                session.anchored.input.cancel_preedit();
+                None
+            }
+            InlineTargetEnd::CommitPreedit => {
+                let s = session.anchored.input.unmark();
+                if s.is_some() {
+                    session.dirty = true;
                 }
+                s
             }
-        } else if end == InlineTargetEnd::CommitPreedit {
-            let unmark_splice = session.anchored.input.unmark();
-            if unmark_splice.is_some() {
-                session.dirty = true;
-            }
-            let now_ms = cx.as_ref().map(|c| self.now_ms(c) as u64).unwrap_or(0);
+        };
+        if !self.is_database_write_readonly() {
+            let now_ms = cx
+                .as_ref()
+                .map(|c| self.now_ms(c) as u64)
+                .unwrap_or(session.last_edit_ms)
+                .max(1);
             let offset_at = self.utc_offset_resolver();
             match &session.target {
                 DatabaseInlineTarget::LiveRichCell {
@@ -660,10 +615,7 @@ impl PlaygroundView {
                     initial,
                 } => {
                     let trimmed = session.anchored.input.text().trim();
-                    if !self.is_database_write_readonly()
-                        && !trimmed.is_empty()
-                        && trimmed != initial.as_str()
-                    {
+                    if !trimmed.is_empty() && trimmed != initial.as_str() {
                         let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
                         let mutated = if let Ok(page) = self.page_mut() {
                             page.rename_database_column(block_id, column_id, trimmed, now_ms)
@@ -680,7 +632,8 @@ impl PlaygroundView {
                         }
                     }
                 }
-                _ => {}
+                DatabaseInlineTarget::SelectFilter { .. }
+                | DatabaseInlineTarget::FilterValue { .. } => {}
             }
         }
         self.flow

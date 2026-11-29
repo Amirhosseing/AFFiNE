@@ -8,11 +8,11 @@ mod paint;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_authoring_lifecycle;
+#[cfg(test)]
 mod tests_inline_and_popovers;
 #[cfg(test)]
-mod tests_r14;
-#[cfg(test)]
-mod tests_r14_lifecycle;
+mod tests_kanban_and_richtext;
 
 pub(crate) use inline::DatabaseInlineSession;
 

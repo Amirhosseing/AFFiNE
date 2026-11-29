@@ -1,10 +1,10 @@
-//! R14 deep pre-merge regression suite (Part 1: Kanban live ink, `@reference` chip geometry,
-//! Kanban non-select typed `seed_value`, and cross-lane card drag).
+//! Regression suite for Kanban live rich-text property editing, `@reference` chip geometry,
+//! Kanban non-select typed `seed_value`, and cross-lane card drag.
 
 use blocksuite_editor::database::DatabaseAuthoringHitKind;
 use blocksuite_playground_doc::{
     read::{BlockContent, DatabaseGroupBy},
-    schema::BlockSpec,
+    schema::{BlockSpec, DatabaseCellSpec},
 };
 use serde_json::json;
 use ui::{
@@ -53,7 +53,7 @@ pub(super) fn linked_page_attrs(page_id: &str) -> TextAttributes {
 }
 
 #[test]
-fn r14_p0_2_kanban_rich_text_property_active_edit_paints_live_text_and_rich_hit() {
+fn kanban_rich_text_property_active_edit_paints_live_text_and_rich_hit() {
     let (state, db_id) = seed_authoring_doc(false);
     let (platform, app, win, headless) = open_authoring_window(
         1280,
@@ -159,7 +159,7 @@ fn r14_p0_2_kanban_rich_text_property_active_edit_paints_live_text_and_rich_hit(
             if let Ok(dir) = std::env::var("AFFINE_DB_EVIDENCE_DIR") {
                 let p = std::path::Path::new(&dir);
                 let _ = std::fs::create_dir_all(p);
-                let _ = img.save(p.join("r14-after-kanban-richtext-edit.png"));
+                let _ = img.save(p.join("after-kanban-richtext-edit.png"));
             }
             let mut dark = 0_usize;
             for py in sy0..sy1 {
@@ -185,7 +185,7 @@ fn r14_p0_2_kanban_rich_text_property_active_edit_paints_live_text_and_rich_hit(
 }
 
 #[test]
-fn r14_p0_3_table_rich_cell_with_reference_chip_aligns_caret_and_hit_test() {
+fn table_rich_cell_with_reference_chip_aligns_caret_and_hit_test() {
     let (mut state, db_id) = seed_authoring_doc(false);
     state
         .workspace
@@ -316,7 +316,7 @@ fn r14_p0_3_table_rich_cell_with_reference_chip_aligns_caret_and_hit_test() {
             {
                 let p = std::path::Path::new(&dir);
                 let _ = std::fs::create_dir_all(p);
-                let _ = img.save(p.join("r14-after-table-ref-caret.png"));
+                let _ = img.save(p.join("after-table-ref-caret.png"));
             }
             (mid_idx, f32::from(bounds.origin.x))
         })
@@ -334,7 +334,7 @@ fn r14_p0_3_table_rich_cell_with_reference_chip_aligns_caret_and_hit_test() {
 }
 
 #[test]
-fn r14_p1_1_kanban_nonselect_seed_and_cross_lane_drag_work_in_single_undo_step() {
+fn kanban_nonselect_seed_and_cross_lane_drag_work_in_single_undo_step() {
     let (mut state, db_id) = seed_authoring_doc(false);
     {
         let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
@@ -604,4 +604,173 @@ fn r14_p1_1_kanban_nonselect_seed_and_cross_lane_drag_work_in_single_undo_step()
         .unwrap()
     });
     assert_eq!(status_after_drag, "opt-done");
+}
+
+#[test]
+fn kanban_long_card_title_wraps_in_box_and_places_end_caret_on_second_line() {
+    let (mut state, db_id) = seed_authoring_doc(false);
+    {
+        let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+        page.set_database_row_title(&db_id, "row-1", "Column Schema & Type Switcher", 18)
+            .unwrap();
+        page.add_database_row_with_cells(
+            &db_id,
+            "row-short",
+            "Short Task",
+            vec![
+                (
+                    "col-status".into(),
+                    DatabaseCellSpec::Text("opt-todo".into()),
+                ),
+                ("col-budget".into(), DatabaseCellSpec::Number(1200.0)),
+            ],
+            19,
+        )
+        .unwrap();
+        let _ = page.stop_capturing();
+    }
+    let (platform, app, win, headless) = open_authoring_window(
+        1280,
+        760,
+        PlaygroundOptions {
+            theme: PlaygroundTheme::Light,
+            ..Default::default()
+        },
+        state,
+    );
+    let tick = || {
+        platform.run_until_parked();
+        headless.request_frame();
+        platform.run_until_parked();
+    };
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.set_database_active_view(&db_id, "v-kanban", cx);
+        })
+        .unwrap();
+    });
+    tick();
+
+    let (display_title_rect, long_card_h, short_card_h, title_click) = app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let layout = v.flow_layout().unwrap();
+            let block = layout.block(&db_id).unwrap();
+            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
+            let hits = v.flow.database_authoring_hits(&db_id);
+            let title_hit = hits
+                .iter()
+                .find(|h| {
+                    matches!(
+                        &h.kind,
+                        DatabaseAuthoringHitKind::EditCell { row_id, col_type, .. }
+                            if row_id == "row-1" && col_type == "title"
+                    )
+                })
+                .expect("long card title hit");
+            let long_card = hits
+                .iter()
+                .find(|h| {
+                    matches!(
+                        &h.kind,
+                        DatabaseAuthoringHitKind::KanbanCardDragRegion { row_id, .. }
+                            if row_id == "row-1"
+                    )
+                })
+                .expect("long card drag region");
+            let short_card = hits
+                .iter()
+                .find(|h| {
+                    matches!(
+                        &h.kind,
+                        DatabaseAuthoringHitKind::KanbanCardDragRegion { row_id, .. }
+                            if row_id == "row-short"
+                    )
+                })
+                .expect("short card drag region");
+            (
+                title_hit.rect,
+                long_card.rect.h,
+                short_card.rect.h,
+                point(
+                    px(geom.column_x + block.rect().x + title_hit.rect.x + 12.0),
+                    px(crate::TOPBAR_HEIGHT - v.scroll_y + block.rect().y + title_hit.rect.y + 8.0),
+                ),
+            )
+        })
+        .unwrap()
+    });
+    assert!(
+        display_title_rect.h >= 44.0,
+        "two-line Kanban card title box must grow to fit wrapped lines: {display_title_rect:?}"
+    );
+    assert!(
+        long_card_h > short_card_h,
+        "wrapped Kanban card must grow taller than single-line card ({long_card_h} vs {short_card_h})"
+    );
+
+    // Click the long card title to enter live editing with caret at end-of-title ("Switcher").
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            v.page_mouse_down(
+                &MouseDownEvent {
+                    position: title_click,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                },
+                w,
+                cx,
+            );
+            v.root_mouse_up(
+                &MouseUpEvent {
+                    position: title_click,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                },
+                w,
+                cx,
+            );
+            let end = "Column Schema & Type Switcher".encode_utf16().count();
+            v.set_selected_text_range(end..end, w, cx);
+        })
+        .unwrap();
+    });
+    tick();
+
+    app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let layout = v.flow_layout().unwrap();
+            let block = layout.block(&db_id).unwrap();
+            let (active_rect, _) = v
+                .flow
+                .database_active_cell_rect(&db_id)
+                .expect("active Kanban title rect");
+            assert_eq!(
+                active_rect.h, display_title_rect.h,
+                "display and edit modes must share identical multi-line title height"
+            );
+            let rich_hit = v.flow.database_active_cell_rich(&db_id).expect("rich_hit");
+            let end_u16 = "Column Schema & Type Switcher".encode_utf16().count();
+            let (_cx_off, caret_line) = rich_hit.text.caret(end_u16);
+            assert_eq!(
+                caret_line, 1,
+                "end of 'Column Schema & Type Switcher' must sit on wrapped line 1 (second line)"
+            );
+            let ime_bounds = v
+                .database_authoring_input_bounds(end_u16..end_u16, w)
+                .expect("IME bounds at end of wrapped Kanban title");
+            let title_screen_top =
+                crate::TOPBAR_HEIGHT - v.scroll_y + block.rect().y + active_rect.y;
+            let title_screen_bottom = title_screen_top + active_rect.h;
+            let caret_top = f32::from(ime_bounds.origin.y);
+            let caret_bottom = caret_top + f32::from(ime_bounds.size.height);
+            assert!(
+                caret_top >= title_screen_top + 20.0 && caret_bottom <= title_screen_bottom,
+                "second-line caret [{caret_top}..{caret_bottom}] must lie on line 2 inside title_rect [{title_screen_top}..{title_screen_bottom}] without vertical clamping"
+            );
+        })
+        .unwrap();
+    });
 }

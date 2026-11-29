@@ -201,11 +201,10 @@ pub fn column_icon_name(col_type: &str) -> &'static str {
     }
 }
 
-/// Resolve a `RichText` value to display text, expanding `@reference` (`LinkedPage`) embeds
-/// against `page_titles` (`@<Title>`, or `@Untitled` when the referenced page has no title).
-pub fn resolve_rich_text_plain(
+fn resolve_rich_text_inner(
     rt: &blocksuite_playground_doc::read::RichText,
     page_titles: &std::collections::BTreeMap<String, String>,
+    display_mode: bool,
 ) -> String {
     if rt.delta.is_empty() {
         return rt.plain.clone();
@@ -213,25 +212,40 @@ pub fn resolve_rich_text_plain(
     let mut out = String::new();
     for op in &rt.delta {
         if let y_octo::TextDeltaOp::Insert { insert, format } = op {
-            let ref_page_id =
-                format
-                    .as_ref()
-                    .and_then(|f| f.get("reference"))
-                    .and_then(|r| match r {
-                        y_octo::Any::Object(m) => match m.get("pageId") {
+            let ref_info = format
+                .as_ref()
+                .and_then(|f| f.get("reference"))
+                .and_then(|r| match r {
+                    y_octo::Any::Object(m) => {
+                        let pid = match m.get("pageId") {
                             Some(y_octo::Any::String(s)) => Some(s.as_str()),
                             _ => None,
-                        },
-                        _ => None,
-                    });
-            if let Some(pid) = ref_page_id {
-                let title = match page_titles.get(pid) {
-                    Some(s) if !s.is_empty() => s.as_str(),
-                    Some(_) => "Untitled",
-                    None if !page_titles.is_empty() => "Deleted page",
-                    None => "Untitled",
+                        }?;
+                        let alias = match m.get("title") {
+                            Some(y_octo::Any::String(s)) if !s.is_empty() => Some(s.as_str()),
+                            _ => None,
+                        };
+                        Some((pid, alias))
+                    }
+                    _ => None,
+                });
+            if let Some((pid, alias)) = ref_info {
+                let deleted_label = if display_mode {
+                    "Deleted page"
+                } else {
+                    "Deleted doc"
                 };
-                out.push('@');
+                let title = match (alias, page_titles.get(pid)) {
+                    (Some(a), Some(_)) => a,
+                    (Some(a), None) if page_titles.is_empty() => a,
+                    (None, Some(s)) if !s.is_empty() => s.as_str(),
+                    (_, Some(_)) => "Untitled",
+                    (_, None) if !page_titles.is_empty() => deleted_label,
+                    (_, None) => "Untitled",
+                };
+                if display_mode {
+                    out.push('@');
+                }
                 out.push_str(title);
             } else if let y_octo::TextInsert::Text(s) = insert {
                 out.push_str(s);
@@ -243,6 +257,25 @@ pub fn resolve_rich_text_plain(
     } else {
         out
     }
+}
+
+/// Resolve a `RichText` value to display text, expanding `@reference` (`LinkedPage`) embeds
+/// against `page_titles` (`@<Title>`, `@Deleted page`, or `@Untitled`).
+pub fn resolve_rich_text_plain(
+    rt: &blocksuite_playground_doc::read::RichText,
+    page_titles: &std::collections::BTreeMap<String, String>,
+) -> String {
+    resolve_rich_text_inner(rt, page_titles, true)
+}
+
+/// Resolve a `RichText` value for Filter / Sort / Group evaluation matching BlockSuite `0.27.5`
+/// `blocks/database/src/utils/title-doc.ts` (`getTextWithResolvedReferences`, no `@` prefix,
+/// `"Deleted doc"` for missing pages, honoring inline `reference.title` aliases).
+pub fn resolve_rich_text_query(
+    rt: &blocksuite_playground_doc::read::RichText,
+    page_titles: &std::collections::BTreeMap<String, String>,
+) -> String {
+    resolve_rich_text_inner(rt, page_titles, false)
 }
 
 #[cfg(test)]
