@@ -610,10 +610,14 @@ pub(super) fn render_calendar_view(
                 radius: 0.0,
                 dashed: false,
             });
+            let show_plus = is_today
+                || is_drag_target
+                || ctx.ui_state.calendar_selected_day == Some(day.day_index);
             super::calendar_edit::render_calendar_day_controls(
                 ctx,
                 cell_rect,
                 day.day_index,
+                show_plus,
                 &mut prims,
                 &mut authoring_hits,
             );

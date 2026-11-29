@@ -335,7 +335,11 @@ pub(super) fn render_kanban_view(
                 }
             }
 
-            let card_h = 34.0 + (prop_lines.len() as f32 * 22.0);
+            let card_h = if prop_lines.is_empty() {
+                36.0
+            } else {
+                40.0 + (prop_lines.len() as f32 * 22.0)
+            };
             let card_rect = FlowRect::new(lane_x + LANE_PAD, cy, card_w, card_h);
             prims.push(DatabasePrim::Quad {
                 rect: card_rect,

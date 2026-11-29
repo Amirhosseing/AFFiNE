@@ -40,40 +40,74 @@ impl PageDocSession {
             ));
         }
 
-        let db_path = TypePath::root("blocks").key(block_id);
-        let cells_target = TypeTarget::Path(db_path.clone().key("prop:cells"));
-        let existing_row = match self.inner().get_map_value(&cells_target, row_id) {
-            Ok(v) => v,
-            Err(_) => return Ok(Some(ResolvedDbCellText::Empty)),
-        };
-        let resolved = match existing_row {
-            Some(SessionReadValue::Map(row_map_id)) => {
-                let row_target = TypeTarget::Identity(row_map_id);
-                match self.inner().get_map_value(&row_target, column_id)? {
-                    Some(SessionReadValue::Map(cell_map_id)) => {
-                        let cell_target = TypeTarget::Identity(cell_map_id);
-                        match self.inner().get_map_value(&cell_target, "value")? {
-                            Some(SessionReadValue::Text(id)) => ResolvedDbCellText::LiveText(id),
-                            Some(SessionReadValue::Any(Any::String(s))) => {
-                                ResolvedDbCellText::PlainString(s)
+        let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
+        let decode_cell_any = |cell_any: &Any| -> ResolvedDbCellText {
+            match cell_any {
+                Any::String(s) => ResolvedDbCellText::PlainString(s.clone()),
+                Any::Object(cell_obj) => match cell_obj.get("value") {
+                    Some(Any::String(s)) => ResolvedDbCellText::PlainString(s.clone()),
+                    Some(Any::Object(val_obj)) => {
+                        if let Some(Any::Array(delta)) = val_obj.get("delta") {
+                            let mut out = String::new();
+                            for op in delta {
+                                if let Any::Object(op_obj) = op
+                                    && let Some(Any::String(ins)) = op_obj.get("insert")
+                                {
+                                    out.push_str(ins);
+                                }
                             }
+                            ResolvedDbCellText::PlainString(out)
+                        } else {
+                            ResolvedDbCellText::Empty
+                        }
+                    }
+                    _ => ResolvedDbCellText::Empty,
+                },
+                _ => ResolvedDbCellText::Empty,
+            }
+        };
+        let lookup_row_obj = |row_obj: &y_octo::AHashMap<String, Any>| -> ResolvedDbCellText {
+            if let Some(entry) = row_obj.get(column_id) {
+                return decode_cell_any(entry);
+            }
+            for entry in row_obj.values() {
+                if let Any::Object(cell_obj) = entry
+                    && let Some(Any::String(cid)) = cell_obj.get("columnId")
+                    && cid == column_id
+                {
+                    return decode_cell_any(entry);
+                }
+            }
+            ResolvedDbCellText::Empty
+        };
+
+        let resolved = match self.inner().get_map_value(&db_target, "prop:cells")? {
+            Some(SessionReadValue::Map(cells_map_id)) => {
+                let cells_target = TypeTarget::Identity(cells_map_id);
+                match self.inner().get_map_value(&cells_target, row_id)? {
+                    Some(SessionReadValue::Map(row_map_id)) => {
+                        let row_target = TypeTarget::Identity(row_map_id);
+                        match self.inner().get_map_value(&row_target, column_id)? {
+                            Some(SessionReadValue::Map(cell_map_id)) => {
+                                let cell_target = TypeTarget::Identity(cell_map_id);
+                                match self.inner().get_map_value(&cell_target, "value")? {
+                                    Some(SessionReadValue::Text(id)) => {
+                                        ResolvedDbCellText::LiveText(id)
+                                    }
+                                    Some(SessionReadValue::Any(any)) => decode_cell_any(&any),
+                                    _ => ResolvedDbCellText::Empty,
+                                }
+                            }
+                            Some(SessionReadValue::Any(any)) => decode_cell_any(&any),
                             _ => ResolvedDbCellText::Empty,
                         }
                     }
-                    Some(SessionReadValue::Any(Any::Object(cell_obj))) => {
-                        match cell_obj.get("value") {
-                            Some(Any::String(s)) => ResolvedDbCellText::PlainString(s.clone()),
-                            _ => ResolvedDbCellText::Empty,
-                        }
-                    }
+                    Some(SessionReadValue::Any(Any::Object(row_obj))) => lookup_row_obj(&row_obj),
                     _ => ResolvedDbCellText::Empty,
                 }
             }
-            Some(SessionReadValue::Any(Any::Object(row_obj))) => match row_obj.get(column_id) {
-                Some(Any::Object(cell_obj)) => match cell_obj.get("value") {
-                    Some(Any::String(s)) => ResolvedDbCellText::PlainString(s.clone()),
-                    _ => ResolvedDbCellText::Empty,
-                },
+            Some(SessionReadValue::Any(Any::Object(cells_obj))) => match cells_obj.get(row_id) {
+                Some(Any::Object(row_obj)) => lookup_row_obj(row_obj),
                 _ => ResolvedDbCellText::Empty,
             },
             _ => ResolvedDbCellText::Empty,

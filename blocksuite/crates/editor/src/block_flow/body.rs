@@ -379,12 +379,12 @@ impl BlockBody {
         {
             let scroll = state.code_scroll_x.clamp(0.0, scroll_cfg.max_x);
             let shifted = point(origin.x - px(scroll), origin.y);
-            window.with_local_paint_mask(
-                ui::ContentMask {
-                    bounds: scroll_cfg.area.bounds(origin),
-                },
-                |window| self.paint_prims(shifted, state, window, cx),
-            );
+            let bounds = scroll_cfg.area.bounds(origin);
+            window.with_content_mask(Some(ui::ContentMask { bounds }), |window| {
+                window.with_local_paint_mask(ui::ContentMask { bounds }, |window| {
+                    self.paint_prims(shifted, state, window, cx);
+                })
+            });
             return;
         }
         if self.kind == FlowKind::Database
@@ -401,16 +401,14 @@ impl BlockBody {
             for (_, prim) in fixed {
                 self.paint_single_prim(prim, origin, state, window, cx);
             }
-            window.with_local_paint_mask(
-                ui::ContentMask {
-                    bounds: scroll_cfg.area.bounds(origin),
-                },
-                |window| {
+            let bounds = scroll_cfg.area.bounds(origin);
+            window.with_content_mask(Some(ui::ContentMask { bounds }), |window| {
+                window.with_local_paint_mask(ui::ContentMask { bounds }, |window| {
                     for (_, prim) in scrolled {
                         self.paint_single_prim(prim, shifted, state, window, cx);
                     }
-                },
-            );
+                })
+            });
             return;
         }
         self.paint_prims(origin, state, window, cx);

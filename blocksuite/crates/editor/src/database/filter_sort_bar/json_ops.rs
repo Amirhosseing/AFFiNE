@@ -31,7 +31,8 @@ pub struct SortRuleItem {
     pub desc: bool,
 }
 
-/// Per-column-type `0.27.5` wire filter operators (`(function_name, display_label)`).
+/// Per-column-type `0.27.5` wire filter operators (`(function_name, display_label)`),
+/// aligned 1:1 with `blocksuite/affine/data-view/src/core/filter/filter-fn/*.ts`.
 pub fn operators_for_column_type(col_type: &str) -> &'static [(&'static str, &'static str)] {
     match col_type {
         "number" | "progress" => &[
@@ -44,7 +45,7 @@ pub fn operators_for_column_type(col_type: &str) -> &'static [(&'static str, &'s
         ],
         "checkbox" => &[
             ("isChecked", "is checked"),
-            ("isNotChecked", "is not checked"),
+            ("isUnchecked", "is not checked"),
         ],
         "date" => &[
             ("before", "before"),
@@ -52,9 +53,17 @@ pub fn operators_for_column_type(col_type: &str) -> &'static [(&'static str, &'s
             ("isEmpty", "is empty"),
             ("isNotEmpty", "is not empty"),
         ],
-        "select" | "multi-select" => &[
+        "select" => &[
             ("isOneOf", "is one of"),
             ("isNotOneOf", "is not one of"),
+            ("isEmpty", "is empty"),
+            ("isNotEmpty", "is not empty"),
+        ],
+        "multi-select" => &[
+            ("containsOneOf", "contains one of"),
+            ("doesNotContainOneOf", "does not contain one of"),
+            ("containsAll", "contains all"),
+            ("doesNotContainAll", "does not contain all"),
             ("isEmpty", "is empty"),
             ("isNotEmpty", "is not empty"),
         ],
@@ -62,7 +71,9 @@ pub fn operators_for_column_type(col_type: &str) -> &'static [(&'static str, &'s
             ("is", "is"),
             ("isNot", "is not"),
             ("contains", "contains"),
-            ("doesNotContain", "does not contain"),
+            ("doesNoContains", "does not contain"),
+            ("startsWith", "starts with"),
+            ("endsWith", "ends with"),
             ("isEmpty", "is empty"),
             ("isNotEmpty", "is not empty"),
         ],
@@ -127,12 +138,12 @@ pub fn normalize_operator_for_column_type(col_type: &str, func: &str, raw_value:
             _ => default_operator_for_column_type(col_type),
         },
         "checkbox" => match func {
-            "isUnchecked" | "false" => "isNotChecked",
+            "isUnchecked" | "isNotChecked" | "false" => "isUnchecked",
             "true" => "isChecked",
             _ => {
                 let low = raw_value.trim().to_ascii_lowercase();
                 if matches!(low.as_str(), "false" | "0" | "no" | "unchecked") {
-                    "isNotChecked"
+                    "isUnchecked"
                 } else {
                     "isChecked"
                 }
@@ -143,14 +154,24 @@ pub fn normalize_operator_for_column_type(col_type: &str, func: &str, raw_value:
             "greatThan" | "greaterThan" => "after",
             _ => default_operator_for_column_type(col_type),
         },
-        "select" | "multi-select" => match func {
-            "is" | "contains" | "containsOneOf" => "isOneOf",
-            "isNot" | "doesNotContain" | "doesNotContainOneOf" => "isNotOneOf",
+        "select" => match func {
+            "is" | "contains" | "containsOneOf" | "containsAll" => "isOneOf",
+            "isNot"
+            | "doesNotContain"
+            | "doesNoContains"
+            | "doesNotContainOneOf"
+            | "doesNotContainAll" => "isNotOneOf",
+            _ => default_operator_for_column_type(col_type),
+        },
+        "multi-select" => match func {
+            "is" | "contains" | "isOneOf" => "containsOneOf",
+            "isNot" | "doesNotContain" | "doesNoContains" | "isNotOneOf" => "doesNotContainOneOf",
             _ => default_operator_for_column_type(col_type),
         },
         _ => match func {
             "equal" => "is",
             "notEqual" => "isNot",
+            "doesNotContain" => "doesNoContains",
             _ => default_operator_for_column_type(col_type),
         },
     }
@@ -246,8 +267,10 @@ pub(super) fn parse_filter_chips(
                 .and_then(|v| v.get("value"))
                 .map(|v| format_condition_arg(v, col, offset_at_ms))
                 .unwrap_or_default();
-            let label = if arg_text.is_empty() || filter_op_takes_no_arg(func) {
+            let label = if filter_op_takes_no_arg(func) {
                 format!("{col_name} {op_lbl}")
+            } else if arg_text.is_empty() {
+                format!("{col_name} {op_lbl} <empty>")
             } else {
                 format!("{col_name} {op_lbl} {arg_text}")
             };
@@ -255,49 +278,6 @@ pub(super) fn parse_filter_chips(
                 condition_index: idx,
                 label,
             }
-        })
-        .collect()
-}
-
-/// Parse flat filter rules from `view.filter` (skips nested sub-groups; used by tests and legacy
-/// callers).
-pub fn parse_filter_rules(filter: Option<&JsonValue>) -> Vec<FilterRuleItem> {
-    let Some(conditions) = filter
-        .and_then(|f| f.get("conditions"))
-        .and_then(JsonValue::as_array)
-    else {
-        return Vec::new();
-    };
-    conditions
-        .iter()
-        .filter_map(|c| {
-            if c.get("type").and_then(JsonValue::as_str) == Some("group") {
-                return None;
-            }
-            let col_id = c.get("left")?.get("name")?.as_str()?.to_string();
-            let func = c.get("function")?.as_str()?.to_string();
-            let value = c
-                .get("args")
-                .and_then(JsonValue::as_array)
-                .and_then(|a| a.first())
-                .and_then(|v| v.get("value"))
-                .map(|v| match v {
-                    JsonValue::String(s) => s.clone(),
-                    JsonValue::Number(n) => n.to_string(),
-                    JsonValue::Bool(b) => b.to_string(),
-                    JsonValue::Array(items) => items
-                        .iter()
-                        .filter_map(JsonValue::as_str)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    _ => String::new(),
-                })
-                .unwrap_or_default();
-            Some(FilterRuleItem {
-                column_id: col_id,
-                function: func,
-                value,
-            })
         })
         .collect()
 }
@@ -355,19 +335,6 @@ pub fn rule_to_condition_json(
     })
 }
 
-/// Serialize `FilterRuleItem` list into BlockSuite `0.27.5` `FilterGroup` JSON.
-pub fn build_filter_json(rules: &[FilterRuleItem], columns: &[DatabaseColumn]) -> JsonValue {
-    let conditions: Vec<JsonValue> = rules
-        .iter()
-        .map(|r| rule_to_condition_json(r, columns, &|_| 0))
-        .collect();
-    json!({
-        "type": "group",
-        "op": "and",
-        "conditions": conditions,
-    })
-}
-
 /// Losslessly append a new filter condition to `existing` `view.filter`:
 /// - If `existing` is empty or an `"and"` group, appends directly to its `conditions` while
 ///   preserving every existing condition (nested groups, multi-select arrays, numeric dates) intact.
@@ -418,7 +385,9 @@ pub fn append_filter_rule_json(
 }
 
 /// Losslessly remove `conditions[condition_index]` from `existing` `view.filter`, preserving
-/// `op` (`"and"` / `"or"`), nested sub-groups, and all other fields intact.
+/// `op` (`"and"` / `"or"`), nested sub-groups, and all other fields intact. When removing from a
+/// pure `"and"` wrapper leaves a single nested `"group"`, unwraps that inner group so `OR` + add
+/// + remove roundtrips byte-for-byte identically.
 pub fn remove_filter_condition_json(
     existing: Option<&JsonValue>,
     condition_index: usize,
@@ -431,6 +400,15 @@ pub fn remove_filter_condition_json(
         return None;
     }
     conds.remove(condition_index);
+    if conds.len() == 1
+        && map.get("op").and_then(JsonValue::as_str).unwrap_or("and") == "and"
+        && map
+            .keys()
+            .all(|k| matches!(k.as_str(), "type" | "op" | "conditions"))
+        && conds[0].get("type").and_then(JsonValue::as_str) == Some("group")
+    {
+        return conds.into_iter().next();
+    }
     let mut next = map.clone();
     next.insert("conditions".to_string(), JsonValue::Array(conds));
     Some(JsonValue::Object(next))
@@ -454,20 +432,6 @@ pub fn parse_sort_rules(sort: Option<&JsonValue>) -> Vec<SortRuleItem> {
             })
         })
         .collect()
-}
-
-/// Serialize `SortRuleItem` list into BlockSuite `0.27.5` `view.sort` JSON.
-pub fn build_sort_json(rules: &[SortRuleItem]) -> JsonValue {
-    let sort_by: Vec<JsonValue> = rules
-        .iter()
-        .map(|r| {
-            json!({
-                "ref": { "type": "ref", "name": r.column_id },
-                "desc": r.desc,
-            })
-        })
-        .collect();
-    json!({ "sortBy": sort_by })
 }
 
 fn clone_sort_map_and_array(
@@ -625,7 +589,7 @@ mod tests {
             &cols,
             &|_| 0,
         );
-        assert_eq!(cb_cond["function"], "isNotChecked");
+        assert_eq!(cb_cond["function"], "isUnchecked");
         assert!(cb_cond["args"].as_array().unwrap().is_empty());
 
         let tag_cond = rule_to_condition_json(
@@ -637,9 +601,53 @@ mod tests {
             &cols,
             &|_| 0,
         );
-        assert_eq!(tag_cond["function"], "isOneOf");
+        assert_eq!(tag_cond["function"], "containsOneOf");
         assert_eq!(tag_cond["args"][0]["type"], "literal");
         assert_eq!(tag_cond["args"][0]["value"], json!(["opt-a", "opt-b"]));
+
+        // Exhaustively verify every `(col_type, operator)` emitted by `operators_for_column_type`
+        // + `rule_to_condition_json` belongs to BlockSuite JS `filter-fn/*.ts` for that type.
+        let str_ops = "is isNot contains doesNoContains startsWith endsWith isEmpty isNotEmpty";
+        let num_ops =
+            "equal notEqual greatThan lessThan greatThanOrEqual lessThanOrEqual isEmpty isNotEmpty";
+        let multi_ops =
+            "containsOneOf doesNotContainOneOf containsAll doesNotContainAll isEmpty isNotEmpty";
+        let js_allowed: &[(&str, &str)] = &[
+            ("title", str_ops),
+            ("rich-text", str_ops),
+            ("link", str_ops),
+            ("number", num_ops),
+            ("progress", num_ops),
+            ("checkbox", "isChecked isUnchecked"),
+            ("date", "before after isEmpty isNotEmpty"),
+            ("select", "isOneOf isNotOneOf isEmpty isNotEmpty"),
+            ("multi-select", multi_ops),
+        ];
+        for (col_type, allowed_ws) in js_allowed {
+            let allowed: Vec<&str> = allowed_ws.split_whitespace().collect();
+            let probe_cols = vec![DatabaseColumn {
+                id: "c-probe".into(),
+                column_type: (*col_type).into(),
+                name: "Probe".into(),
+                data: json!({}),
+            }];
+            for (op_id, _) in operators_for_column_type(col_type) {
+                let cond = rule_to_condition_json(
+                    &FilterRuleItem {
+                        column_id: "c-probe".into(),
+                        function: (*op_id).into(),
+                        value: "1".into(),
+                    },
+                    &probe_cols,
+                    &|_| 0,
+                );
+                let emitted = cond["function"].as_str().unwrap();
+                assert!(
+                    allowed.contains(&emitted),
+                    "col_type={col_type} op={op_id} emitted {emitted:?} outside {allowed:?}"
+                );
+            }
+        }
 
         let date_cond = rule_to_condition_json(
             &FilterRuleItem {
@@ -708,7 +716,7 @@ mod tests {
         assert!(conds[1]["args"][0]["value"].is_i64());
 
         let after_rm = remove_filter_condition_json(Some(&next), 1).unwrap();
-        assert_eq!(after_rm["conditions"].as_array().unwrap(), &[web_filter]);
+        assert_eq!(after_rm, web_filter);
     }
 
     #[test]

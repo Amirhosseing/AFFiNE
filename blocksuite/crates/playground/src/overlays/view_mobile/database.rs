@@ -273,6 +273,9 @@ impl PlaygroundView {
     pub fn set_database_mobile_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
         self.database_readonly = readonly;
         self.overlays.set_database_readonly(readonly);
+        if readonly {
+            self.dismiss_all_database_authoring(None, cx);
+        }
         if self.flow.database_state.mobile_readonly != readonly {
             self.flow.database_state.mobile_readonly = readonly;
             if !readonly {

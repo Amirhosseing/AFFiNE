@@ -22,11 +22,11 @@ use super::{
 
 use json_ops::parse_filter_chips;
 pub use json_ops::{
-    FilterRuleItem, SortRuleItem, append_filter_rule_json, build_filter_json,
-    build_group_by_for_column, build_sort_json, default_operator_for_column_type, filter_op_label,
-    filter_op_takes_no_arg, normalize_operator_for_column_type, operators_for_column_type,
-    parse_filter_rules, parse_sort_rules, remove_filter_condition_json, remove_sort_rule_json,
-    rule_to_condition_json, toggle_sort_rule_dir_json, upsert_sort_rule_json,
+    FilterRuleItem, SortRuleItem, append_filter_rule_json, build_group_by_for_column,
+    default_operator_for_column_type, filter_op_label, filter_op_takes_no_arg,
+    normalize_operator_for_column_type, operators_for_column_type, parse_sort_rules,
+    remove_filter_condition_json, remove_sort_rule_json, rule_to_condition_json,
+    toggle_sort_rule_dir_json, upsert_sort_rule_json,
 };
 
 fn column_name_for<'a>(view_cols: &'a [DatabaseColumn], col_id: &'a str) -> &'a str {
@@ -528,9 +528,9 @@ fn render_filter_panel_at(
             let placeholder = if col_type == "date" {
                 "YYYY-MM-DD..."
             } else if is_select {
-                "Pick option or type..."
+                "Pick option..."
             } else {
-                "Value..."
+                "Enter value..."
             };
             prims.push(ctx.single_line_clipped(
                 placeholder,
@@ -538,7 +538,7 @@ fn render_filter_panel_at(
                     FONT_SANS,
                     TYPOGRAPHY.font_xs_px,
                     400.0,
-                    ctx.palette.text_secondary,
+                    ctx.palette.placeholder,
                 ),
                 val_rect.x + 7.0,
                 val_rect.y,

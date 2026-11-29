@@ -143,7 +143,8 @@ impl PlaygroundView {
             .map(str::to_owned)
     }
     pub(crate) fn preedit_snapshot(&self) -> Option<PageSnapshot> {
-        if let Some(mut snap) = self.page_snapshot().cloned()
+        if self.has_inline_preedit()
+            && let Some(mut snap) = self.page_snapshot().cloned()
             && self.apply_inline_preedit_to_snapshot(&mut snap)
         {
             return Some(snap);

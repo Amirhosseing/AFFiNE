@@ -16,11 +16,13 @@ use super::{
     render::{DatabasePrim, DbRenderCtx},
 };
 
-/// Render the desktop writable Calendar day-cell `+` button and drop-target hit regions.
+/// Render the desktop writable Calendar day-cell `+` button (shown visually on active/selected/today
+/// day cells rather than cluttering all 35 cells) and drop-target hit regions.
 pub(super) fn render_calendar_day_controls(
     ctx: &DbRenderCtx<'_>,
     cell_rect: FlowRect,
     day_index: i64,
+    show_plus: bool,
     prims: &mut Vec<DatabasePrim>,
     authoring_hits: &mut Vec<DatabaseAuthoringHit>,
 ) {
@@ -33,18 +35,20 @@ pub(super) fn render_calendar_day_controls(
         cell_rect.x + 4.0
     };
     let plus_rect = FlowRect::new(plus_x, cell_rect.y + 3.0, 18.0, 18.0);
-    prims.push(DatabasePrim::Quad {
-        rect: plus_rect,
-        fill: Some(ctx.palette.background_secondary),
-        border: Some(ctx.palette.border),
-        radius: 4.0,
-        dashed: false,
-    });
-    prims.push(DatabasePrim::Icon {
-        rect: FlowRect::new(plus_rect.x + 3.0, plus_rect.y + 3.0, 12.0, 12.0),
-        icon: crate::theme::IconPaint::named("PlusIcon"),
-        color: ctx.palette.icon,
-    });
+    if show_plus {
+        prims.push(DatabasePrim::Quad {
+            rect: plus_rect,
+            fill: Some(ctx.palette.background_secondary),
+            border: Some(ctx.palette.border),
+            radius: 4.0,
+            dashed: false,
+        });
+        prims.push(DatabasePrim::Icon {
+            rect: FlowRect::new(plus_rect.x + 3.0, plus_rect.y + 3.0, 12.0, 12.0),
+            icon: crate::theme::IconPaint::named("PlusIcon"),
+            color: ctx.palette.icon,
+        });
+    }
     authoring_hits.push(DatabaseAuthoringHit {
         rect: cell_rect,
         kind: DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index },

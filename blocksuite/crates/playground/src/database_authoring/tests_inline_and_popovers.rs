@@ -538,3 +538,186 @@ fn mobile_390x844_record_sheet_has_zero_parent_clip_faults() {
         "390x844 RecordSheet must have 0 audit violations, got: {violations:#?}"
     );
 }
+
+#[test]
+fn selection_move_tracks_remote_insert_and_remote_col_type_change_invalidates_editor() {
+    let (state, db_id) = seed_authoring_doc(false);
+    let init_v1 = state
+        .workspace
+        .page(HOME_PAGE_ID)
+        .unwrap()
+        .encode_update_v1()
+        .unwrap();
+    let mut remote =
+        blocksuite_playground_doc::session::PageDocSession::new(HOME_PAGE_ID, 77).unwrap();
+    remote.apply_remote_update_v1(&init_v1).unwrap();
+
+    let (platform, app, win, headless) = open_authoring_window(
+        1100,
+        720,
+        PlaygroundOptions {
+            theme: PlaygroundTheme::Light,
+            ..Default::default()
+        },
+        state,
+    );
+    let tick = || {
+        platform.run_until_parked();
+        headless.request_frame();
+        platform.run_until_parked();
+    };
+
+    // 1. Focus `"Keep formatted note"`, move caret to UTF-16 offset 4 (selection-only, no edit),
+    //    then apply remote `"Z"` insert at offset 0 -> caret must shift to 5 so typing `"!"`
+    //    produces `"ZKeep! formatted note"` (never jumping to offset 20 at the end).
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            v.update_database_authoring(
+                &db_id,
+                |a| {
+                    a.active_cell = Some(ActiveCellEditor {
+                        row_id: "row-1".into(),
+                        column_id: "col-note".into(),
+                        col_type: "rich-text".into(),
+                        draft: "Keep formatted note".into(),
+                        error: None,
+                        select_filter: String::new(),
+                    });
+                },
+                cx,
+            );
+            v.sync_database_authoring_input(Some(w), cx);
+            assert!(v.database_authoring_input_edit(w, cx, |a| {
+                a.input.select(4..4);
+                None
+            }));
+        })
+        .unwrap();
+    });
+    tick();
+
+    let sv_before_z = remote.encode_state_vector_v1().unwrap();
+    remote
+        .splice_database_cell_text(&db_id, "row-1", "col-note", 0, 0, "Z", 500)
+        .unwrap();
+    let delta_z = remote.encode_diff_v1(&sv_before_z).unwrap();
+
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            v.state
+                .workspace
+                .page_mut(HOME_PAGE_ID)
+                .unwrap()
+                .apply_remote_update_v1(&delta_z)
+                .unwrap();
+            v.refresh_document();
+            let sel = v
+                .database_input
+                .as_ref()
+                .unwrap()
+                .anchored
+                .input
+                .selection
+                .clone();
+            assert_eq!(
+                sel,
+                5..5,
+                "selection-only caret at 4 must shift to 5 after remote prefix insert"
+            );
+            v.replace_text_in_range(None, "!", w, cx);
+        })
+        .unwrap();
+    });
+    tick();
+
+    let after_insert_and_sync = app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let page = v.state.workspace.page(HOME_PAGE_ID).unwrap();
+            let v1 = page.encode_update_v1().unwrap();
+            let snap = v.snapshot.as_ref().unwrap();
+            let BlockContent::Database(db) = &snap.block(&db_id).unwrap().content else {
+                panic!("expected db");
+            };
+            (
+                db.cells[&("row-1".into(), "col-note".into())]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                v1,
+            )
+        })
+        .unwrap()
+    });
+    assert_eq!(after_insert_and_sync.0, "ZKeep! formatted note");
+    remote
+        .apply_remote_update_v1(&after_insert_and_sync.1)
+        .unwrap();
+
+    // 2. Remote collaborator converts `col-note` from `"rich-text"` to `"number"` and writes `42`
+    //    while local `rich-text` cell editor is still open -> refresh must invalidate stale
+    //    `active_cell` and `database_input` so typing `"!"` never clobbers `42`.
+    let sv_before_col = remote.encode_state_vector_v1().unwrap();
+    remote
+        .change_database_column_type(&db_id, "col-note", "number", 510)
+        .unwrap();
+    remote
+        .set_database_cell_value(
+            &db_id,
+            "row-1",
+            "col-note",
+            blocksuite_playground_doc::schema::DatabaseCellSpec::Integer(42),
+            511,
+        )
+        .unwrap();
+    let delta_col = remote.encode_diff_v1(&sv_before_col).unwrap();
+
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            v.state
+                .workspace
+                .page_mut(HOME_PAGE_ID)
+                .unwrap()
+                .apply_remote_update_v1(&delta_col)
+                .unwrap();
+            v.refresh_document();
+            assert!(
+                v.database_input.is_none()
+                    && v.flow
+                        .database_state
+                        .state_for(&db_id)
+                        .authoring
+                        .active_cell
+                        .is_none(),
+                "remote column-type change must invalidate stale rich-text cell editor"
+            );
+            v.replace_text_in_range(None, "!", w, cx);
+        })
+        .unwrap();
+    });
+    tick();
+
+    let (col_type, val_num) = app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let snap = v.snapshot.as_ref().unwrap();
+            let BlockContent::Database(db) = &snap.block(&db_id).unwrap().content else {
+                panic!("expected db");
+            };
+            let ct = db
+                .columns
+                .iter()
+                .find(|c| c.id == "col-note")
+                .unwrap()
+                .column_type
+                .clone();
+            let num = db.cells[&("row-1".into(), "col-note".into())].as_i64();
+            (ct, num)
+        })
+        .unwrap()
+    });
+    assert_eq!(col_type, "number");
+    assert_eq!(
+        val_num,
+        Some(42),
+        "stale rich-text editor must not overwrite collaborator's numeric cell value 42"
+    );
+}

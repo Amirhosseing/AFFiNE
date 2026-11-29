@@ -481,8 +481,11 @@ fn database_view_filter_sort_group_and_calendar_row_create_reschedule() -> DocRe
             .any(|r| r.row_id == "r-cal-new" && r.title.plain == "Release Review")
     );
     assert_eq!(
-        db_cal.cells.get(&("r-cal-new".into(), "col-due".into())),
-        Some(&DatabaseCellValue::Integer(day1))
+        db_cal
+            .cells
+            .get(&("r-cal-new".into(), "col-due".into()))
+            .and_then(DatabaseCellValue::as_i64),
+        Some(day1)
     );
 
     let shifted_start = 1_773_360_000_000_i64;
@@ -757,7 +760,7 @@ fn select_create_option_and_set_cell_undoes_atomically_in_one_step() -> DocResul
 }
 
 #[test]
-fn multi_select_real_yjs_decode_roundtrip_0_1_2_tags() -> DocResult<()> {
+fn multi_select_and_numeric_cells_real_yjs_decode_roundtrip() -> DocResult<()> {
     let (mut page, db_id) = seed_authoring_database()?;
     page.add_database_row(&db_id, "r0", 800)?;
     page.add_database_row(&db_id, "r2", 801)?;
@@ -783,6 +786,30 @@ fn multi_select_real_yjs_decode_roundtrip_0_1_2_tags() -> DocResult<()> {
         "col-tags",
         DatabaseCellSpec::MultiSelect(vec!["tag-ui".into(), "tag-core".into()]),
         804,
+    )?;
+    page.set_database_cell_value(
+        &db_id,
+        "r2",
+        "col-due",
+        DatabaseCellSpec::Integer(1_773_964_800_000),
+        805,
+    )?;
+    page.set_database_cell_value(
+        &db_id,
+        "r2",
+        "col-progress",
+        DatabaseCellSpec::Integer(89),
+        806,
+    )?;
+    page.add_database_row_with_cells(
+        &db_id,
+        "r-cal",
+        "Calendar Item",
+        vec![(
+            "col-due".to_string(),
+            DatabaseCellSpec::Integer(1_773_360_000_000),
+        )],
+        807,
     )?;
 
     let update = page.encode_update_v1()?;
@@ -831,6 +858,20 @@ for (const [rowId, expected] of [['r0', []], ['r1', ['tag-ui']], ['r2', ['tag-ui
   }
   if (JSON.stringify(val) !== JSON.stringify(expected)) {
     console.error(`FAIL ${rowId}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(val)}`);
+    process.exit(1);
+  }
+}
+for (const [rowId, colId, expectedNum] of [
+  ['r1', 'col-due', 1773014400000],
+  ['r1', 'col-progress', 40],
+  ['r1', 'col-budget', 1200.5],
+  ['r2', 'col-due', 1773964800000],
+  ['r2', 'col-progress', 89],
+  ['r-cal', 'col-due', 1773360000000],
+]) {
+  const v = cells.get(rowId).get(colId).get('value');
+  if (typeof v !== 'number' || v !== expectedNum) {
+    console.error(`FAIL ${rowId}/${colId}: expected JS number ${expectedNum}, got typeof=${typeof v} (${String(v)})`);
     process.exit(1);
   }
 }
@@ -940,6 +981,83 @@ fn incremental_rich_text_splice_preserves_marks_and_cascade_delete_cleans_views(
     assert!(
         table_view.group_by.is_none(),
         "deleted column must clear view.groupBy"
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_multi_select_toggle_and_legacy_any_object_cells_preserve_data() -> DocResult<()> {
+    // 1. Two independent Yjs replicas start from `["t-ui"]` on `col-tags`, concurrently toggle
+    //    `"t-a"` and `"t-b"` via `toggle_database_multi_select_option`, exchange V1 updates, and
+    //    converge to the full 3-tag set without losing either collaborator's tag.
+    let (mut peer_a, db_id) = seed_authoring_database()?;
+    peer_a.set_database_cell_value(
+        &db_id,
+        "r1",
+        "col-tags",
+        DatabaseCellSpec::MultiSelect(vec!["t-ui".into()]),
+        950,
+    )?;
+    let init_v1 = peer_a.encode_update_v1()?;
+
+    let mut peer_b = PageDocSession::new("page-db-auth", 22)?;
+    peer_b.apply_remote_update_v1(&init_v1)?;
+
+    let sv_a = peer_a.encode_state_vector_v1()?;
+    let sv_b = peer_b.encode_state_vector_v1()?;
+
+    peer_a.toggle_database_multi_select_option(&db_id, "r1", "col-tags", "t-a", 951)?;
+    peer_b.toggle_database_multi_select_option(&db_id, "r1", "col-tags", "t-b", 952)?;
+
+    let delta_a = peer_a.encode_diff_v1(&sv_b)?;
+    let delta_b = peer_b.encode_diff_v1(&sv_a)?;
+    peer_a.apply_remote_update_v1(&delta_b)?;
+    peer_b.apply_remote_update_v1(&delta_a)?;
+
+    let mut tags_a =
+        read_db(&peer_a, &db_id).cells[&("r1".into(), "col-tags".into())].as_string_list();
+    let mut tags_b =
+        read_db(&peer_b, &db_id).cells[&("r1".into(), "col-tags".into())].as_string_list();
+    assert_eq!(
+        tags_a, tags_b,
+        "replicas must converge to identical tag order"
+    );
+    tags_a.sort();
+    tags_b.sort();
+    assert_eq!(tags_a, vec!["t-a", "t-b", "t-ui"]);
+
+    // 2. Legacy `prop:cells` stored as a plain `Any::Object` (`{"r1": {"col-note": {"columnId":
+    //    "col-note", "value": "Legacy note"}}}`): first incremental splice at UTF-16 offset 11
+    //    must preserve `"Legacy note"` and produce `"Legacy note!"` rather than `"!"`.
+    let db_target = y_octo::TypeTarget::Path(y_octo::TypePath::root("blocks").key(&db_id));
+    let legacy_cells: y_octo::Any = serde_json::from_value(json!({
+        "r1": {
+            "col-note": {
+                "columnId": "col-note",
+                "value": "Legacy note"
+            }
+        }
+    }))
+    .expect("legacy prop:cells Any::Object");
+    peer_a
+        .inner_mut()
+        .begin_tx(y_octo::SessionTxOrigin::Untracked)?;
+    peer_a.inner_mut().map_set(
+        &db_target,
+        "prop:cells".to_string(),
+        y_octo::SessionValue::Any(legacy_cells),
+    )?;
+    peer_a.inner_mut().commit_tx()?;
+
+    assert_eq!(
+        read_db(&peer_a, &db_id).cells[&("r1".into(), "col-note".into())].as_str(),
+        Some("Legacy note")
+    );
+    peer_a.splice_database_cell_text(&db_id, "r1", "col-note", 11, 0, "!", 960)?;
+    assert_eq!(
+        read_db(&peer_a, &db_id).cells[&("r1".into(), "col-note".into())].as_str(),
+        Some("Legacy note!"),
+        "first edit on legacy Any::Object prop:cells must preserve existing text"
     );
     Ok(())
 }

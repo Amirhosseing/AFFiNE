@@ -604,7 +604,7 @@ pub fn layout_database_block(
         0.0
     };
     let code_scroll = (content_max_x > 0.0).then(|| CodeScroll {
-        area: FlowRect::new(8.0, content_top, (width - 16.0).max(1.0), content_h),
+        area: FlowRect::new(12.0, content_top, (width - 24.0).max(1.0), content_h),
         max_x: content_max_x,
         initial_x,
     });

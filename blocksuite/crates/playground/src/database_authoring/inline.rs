@@ -163,6 +163,18 @@ impl PlaygroundView {
         cx.notify();
     }
 
+    /// Whether any active inline target (`table_cell` or `database_input`) is currently in an
+    /// active IME composition preedit.
+    pub(crate) fn has_inline_preedit(&self) -> bool {
+        self.table_cell
+            .as_ref()
+            .is_some_and(|c| c.input.composing())
+            || self
+                .database_input
+                .as_ref()
+                .is_some_and(|d| d.anchored.input.composing())
+    }
+
     /// Whether any active inline target (`table_cell` or `database_input`) has a live IME preedit
     /// patched into `snapshot`.
     pub(crate) fn apply_inline_preedit_to_snapshot(
@@ -386,6 +398,7 @@ impl PlaygroundView {
                 column_id,
                 is_title,
             } => {
+                let mut pending_sync: Option<Option<Vec<u8>>> = None;
                 if let Some((start, del, insert)) = splice {
                     let now_ms = self.now_ms(cx) as u64;
                     let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
@@ -414,23 +427,26 @@ impl PlaygroundView {
                     } else {
                         false
                     };
-                    if let Some(session) = self.database_input.as_mut()
-                        && let Some(page) = self
-                            .page_id
-                            .as_deref()
-                            .and_then(|id| self.state.workspace.page(id))
-                    {
-                        session.anchored.update_anchors(|off| {
-                            page.encode_database_cell_relative_position(
-                                block_id, row_id, column_id, *is_title, off as u64,
-                            )
-                            .ok()
-                            .flatten()
-                        });
-                    }
                     if mutated {
-                        self.sync_after_database_mutation(before_sv, cx);
+                        pending_sync = Some(before_sv);
                     }
+                }
+                if let Some(session) = self.database_input.as_mut()
+                    && let Some(page) = self
+                        .page_id
+                        .as_deref()
+                        .and_then(|id| self.state.workspace.page(id))
+                {
+                    session.anchored.update_anchors(|off| {
+                        page.encode_database_cell_relative_position(
+                            block_id, row_id, column_id, *is_title, off as u64,
+                        )
+                        .ok()
+                        .flatten()
+                    });
+                }
+                if let Some(before_sv) = pending_sync {
+                    self.sync_after_database_mutation(before_sv, cx);
                 }
                 let auth = self.flow.database_state.authoring_mut(block_id);
                 if let Some(ed) = auth.active_cell.as_mut() {
@@ -553,24 +569,15 @@ impl PlaygroundView {
                 } => {
                     let final_text = session.anchored.input.text();
                     if (session.dirty || final_text != initial.as_str())
-                        && let Ok(parsed) = parse_cell_draft(col_type, final_text, &offset_at)
+                        && let Ok(ParsedCellInput::Cell(spec)) =
+                            parse_cell_draft(col_type, final_text, &offset_at)
                     {
                         let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
                         let mutated = if let Ok(page) = self.page_mut() {
-                            match parsed {
-                                ParsedCellInput::RowTitle(t) => page
-                                    .set_database_row_title(block_id, row_id, &t, now_ms)
-                                    .ok()
-                                    .flatten()
-                                    .is_some(),
-                                ParsedCellInput::Cell(spec) => page
-                                    .set_database_cell_value(
-                                        block_id, row_id, column_id, spec, now_ms,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .is_some(),
-                            }
+                            page.set_database_cell_value(block_id, row_id, column_id, spec, now_ms)
+                                .ok()
+                                .flatten()
+                                .is_some()
                         } else {
                             false
                         };
@@ -622,8 +629,11 @@ impl PlaygroundView {
             }
             if let Some(ed) = &a.active_cell {
                 let row_ok = db.rows.iter().any(|r| r.row_id == ed.row_id);
-                let col_ok =
-                    ed.col_type == "title" || db.columns.iter().any(|c| c.id == ed.column_id);
+                let col_ok = ed.col_type == "title"
+                    || db
+                        .columns
+                        .iter()
+                        .any(|c| c.id == ed.column_id && c.column_type == ed.col_type);
                 if !row_ok || !col_ok {
                     a.active_cell = None;
                 }

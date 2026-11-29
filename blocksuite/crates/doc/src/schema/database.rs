@@ -40,7 +40,10 @@ impl DatabaseCellSpec {
                     .collect(),
             ),
             Self::Number(n) => SessionValue::Any(Any::Float64(n.into())),
-            Self::Integer(n) => SessionValue::Any(Any::BigInt64(n)),
+            Self::Integer(n) => match i32::try_from(n) {
+                Ok(i32_val) => SessionValue::Any(Any::Integer(i32_val)),
+                Err(_) => SessionValue::Any(Any::Float64((n as f64).into())),
+            },
             Self::Bool(b) => SessionValue::Any(if b { Any::True } else { Any::False }),
             Self::Null => SessionValue::Any(Any::Null),
             Self::Json(v) => json_to_session_value(&v),
@@ -165,7 +168,7 @@ pub fn json_to_session_value(value: &JsonValue) -> SessionValue {
                 if let Ok(i32_val) = i32::try_from(i) {
                     SessionValue::Any(Any::Integer(i32_val))
                 } else {
-                    SessionValue::Any(Any::BigInt64(i))
+                    SessionValue::Any(Any::Float64((i as f64).into()))
                 }
             } else {
                 SessionValue::Any(Any::Float64(n.as_f64().unwrap_or(0.0).into()))

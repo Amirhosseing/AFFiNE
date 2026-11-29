@@ -320,11 +320,6 @@ jobs:
           CARGO_INCREMENTAL: '0'
         run: |
           IOS_OPT0_PKGS=(
-            merman merman-analysis merman-ascii merman-core merman-editor-core
-            merman-elk-layered merman-layout-elk merman-markup merman-model
-            merman-render merman-theme-contract
-            typst typst-eval typst-html typst-layout typst-library
-            typst-realize typst-svg typst-syntax typst-utils comemo
             wgpu-core wgpu-hal naga
             hayro hayro-interpret hayro-syntax hayro-font hayro-svg
             resvg usvg tiny-skia cosmic-text swash skrifa

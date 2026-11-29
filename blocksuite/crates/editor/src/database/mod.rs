@@ -49,11 +49,11 @@ pub use column_ops::{
     make_new_column_spec,
 };
 pub use filter_sort_bar::{
-    FilterRuleItem, SortRuleItem, append_filter_rule_json, build_filter_json,
-    build_group_by_for_column, build_sort_json, default_operator_for_column_type, filter_op_label,
-    filter_op_takes_no_arg, normalize_operator_for_column_type, operators_for_column_type,
-    parse_filter_rules, parse_sort_rules, remove_filter_condition_json, remove_sort_rule_json,
-    rule_to_condition_json, toggle_sort_rule_dir_json, upsert_sort_rule_json,
+    FilterRuleItem, SortRuleItem, append_filter_rule_json, build_group_by_for_column,
+    default_operator_for_column_type, filter_op_label, filter_op_takes_no_arg,
+    normalize_operator_for_column_type, operators_for_column_type, parse_sort_rules,
+    remove_filter_condition_json, remove_sort_rule_json, rule_to_condition_json,
+    toggle_sort_rule_dir_json, upsert_sort_rule_json,
 };
 pub use format::{
     BidiIsolation, column_icon_name, format_database_created_time, format_database_date,

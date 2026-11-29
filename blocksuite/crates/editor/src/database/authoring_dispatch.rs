@@ -313,29 +313,26 @@ pub fn handle_authoring_hit(
                 .iter()
                 .find(|c| c.id == *column_id)
                 .is_some_and(|c| c.column_type == "multi-select");
-            let current = data
-                .cells
-                .get(&(row_id.clone(), column_id.clone()))
-                .map(DatabaseCellValue::as_string_list)
-                .unwrap_or_default();
-            let next_spec = if is_multi {
-                let mut list = current;
-                if let Some(pos) = list.iter().position(|id| id == option_id) {
-                    list.remove(pos);
-                } else {
-                    list.push(option_id.clone());
-                }
-                DatabaseCellSpec::MultiSelect(list)
-            } else if current.first().is_some_and(|id| id == option_id) {
-                DatabaseCellSpec::Null
+            let commit = if is_multi {
+                page.toggle_database_multi_select_option(
+                    block_id, row_id, column_id, option_id, now_ms,
+                )?
             } else {
-                DatabaseCellSpec::Text(option_id.clone())
-            };
-            let commit =
-                page.set_database_cell_value(block_id, row_id, column_id, next_spec, now_ms)?;
-            if !is_multi {
+                let current = data
+                    .cells
+                    .get(&(row_id.clone(), column_id.clone()))
+                    .map(DatabaseCellValue::as_string_list)
+                    .unwrap_or_default();
+                let next_spec = if current.first().is_some_and(|id| id == option_id) {
+                    DatabaseCellSpec::Null
+                } else {
+                    DatabaseCellSpec::Text(option_id.clone())
+                };
+                let commit =
+                    page.set_database_cell_value(block_id, row_id, column_id, next_spec, now_ms)?;
                 flow_state.authoring_mut(block_id).active_cell = None;
-            }
+                commit
+            };
             Ok(AuthoringActionResult {
                 handled: true,
                 doc_mutated: commit.is_some(),
@@ -353,20 +350,22 @@ pub fn handle_authoring_hit(
                 .iter()
                 .find(|c| c.id == *column_id)
                 .is_some_and(|c| c.column_type == "multi-select");
-            let next_spec = if is_multi {
-                let mut list = data
-                    .cells
-                    .get(&(row_id.clone(), column_id.clone()))
-                    .map(DatabaseCellValue::as_string_list)
-                    .unwrap_or_default();
-                list.push(opt_id.clone());
-                DatabaseCellSpec::MultiSelect(list)
+            let commit = if is_multi {
+                page.upsert_database_select_option_and_add_multi(
+                    block_id, column_id, &opt_id, label, color, row_id, now_ms,
+                )?
             } else {
-                DatabaseCellSpec::Text(opt_id.clone())
+                page.upsert_database_select_option_and_set_cell(
+                    block_id,
+                    column_id,
+                    &opt_id,
+                    label,
+                    color,
+                    row_id,
+                    DatabaseCellSpec::Text(opt_id.clone()),
+                    now_ms,
+                )?
             };
-            let commit = page.upsert_database_select_option_and_set_cell(
-                block_id, column_id, &opt_id, label, color, row_id, next_spec, now_ms,
-            )?;
             let auth = flow_state.authoring_mut(block_id);
             if is_multi {
                 if let Some(ed) = auth.active_cell.as_mut() {
@@ -510,6 +509,20 @@ pub fn handle_authoring_hit(
             } else {
                 draft.column_id
             };
+            let col_type = data
+                .columns
+                .iter()
+                .find(|c| c.id == col_id)
+                .map_or("title", |c| c.column_type.as_str());
+            let norm_op =
+                super::normalize_operator_for_column_type(col_type, &draft.function, &draft.value);
+            if !super::filter_op_takes_no_arg(&norm_op) && draft.value.trim().is_empty() {
+                flow_state.authoring_mut(block_id).toolbar_panel = None;
+                return Ok(AuthoringActionResult {
+                    handled: true,
+                    doc_mutated: false,
+                });
+            }
             let json = append_filter_rule_json(
                 view.filter.as_ref(),
                 &FilterRuleItem {
