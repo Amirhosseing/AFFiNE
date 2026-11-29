@@ -443,26 +443,12 @@ impl PageDocSession {
                     match row_val {
                         SessionReadValue::Map(row_map_id) => {
                             let row_target = TypeTarget::Identity(row_map_id);
-                            for (phys_key, _) in super::find_row_map_column_entries(
-                                page,
-                                &row_target,
-                                &column_id,
-                            )? {
-                                page.inner_mut().map_remove(&row_target, &phys_key)?;
+                            if page.inner().get_map_value(&row_target, &column_id)?.is_some() {
+                                page.inner_mut().map_remove(&row_target, &column_id)?;
                             }
                         }
                         SessionReadValue::Any(Any::Object(mut row_obj)) => {
-                            let matching_keys: Vec<String> = row_obj
-                                .iter()
-                                .filter(|(k, v)| {
-                                    super::effective_any_entry_column_id(k, v) == column_id
-                                })
-                                .map(|(k, _)| k.clone())
-                                .collect();
-                            if !matching_keys.is_empty() {
-                                for k in matching_keys {
-                                    row_obj.remove(&k);
-                                }
+                            if row_obj.remove(&column_id).is_some() {
                                 let upgraded = SessionValue::Map(
                                     row_obj
                                         .into_iter()

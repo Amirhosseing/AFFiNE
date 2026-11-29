@@ -1412,7 +1412,8 @@ fn legacy_sibling_upgrade_preserves_rich_text_and_blank_multi_select_conversion_
 }
 
 #[test]
-fn direct_first_edit_preserves_bare_delta_array_and_aliased_row_map_object_cell() -> DocResult<()> {
+fn direct_first_edit_preserves_bare_delta_array_and_upgrades_row_map_object_cell() -> DocResult<()>
+{
     // Case 1: Cell `value` stored directly as a bare Delta array `[{"insert":"Legacy","attributes":{"bold":true}},{"insert":" note"}]`
     // edited FIRST via `splice_database_cell_text` (no prior sibling edit) preserves `"Legacy note!"` and bold mark.
     let (mut page, db) = seed_authoring_database()?;
@@ -1465,9 +1466,8 @@ fn direct_first_edit_preserves_bare_delta_array_and_aliased_row_map_object_cell(
         );
     }
 
-    // Case 2: Shared `Y.Map` row storing `Any::Object({columnId: "col-note", value: "Legacy note"})`
-    // under physical key `"old-key"`: direct first edit appends `"!"`, removes `"old-key"`, and
-    // leaves a single logical cell `"Legacy note!"` both in memory and after V1 reopen.
+    // Case 2: Shared `Y.Map` row storing `Any::Object({columnId: "col-note", value: "Legacy note", extraMeta: 42})`
+    // under canonical key `"col-note"` upgrades cleanly in place without cross-column squatting.
     let (mut page2, db2) = seed_authoring_database()?;
     let row_target = y_octo::TypeTarget::Path(
         y_octo::TypePath::root("blocks")
@@ -1475,7 +1475,7 @@ fn direct_first_edit_preserves_bare_delta_array_and_aliased_row_map_object_cell(
             .key("prop:cells")
             .key("r1"),
     );
-    let aliased_obj: y_octo::Any = serde_json::from_value(json!({
+    let legacy_cell_obj: y_octo::Any = serde_json::from_value(json!({
         "columnId": "col-note",
         "value": "Legacy note",
         "extraMeta": 42
@@ -1484,11 +1484,10 @@ fn direct_first_edit_preserves_bare_delta_array_and_aliased_row_map_object_cell(
     page2
         .inner_mut()
         .begin_tx(y_octo::SessionTxOrigin::Untracked)?;
-    let _ = page2.inner_mut().map_remove(&row_target, "col-note");
     page2.inner_mut().map_set(
         &row_target,
-        "old-key".into(),
-        y_octo::SessionValue::Any(aliased_obj),
+        "col-note".into(),
+        y_octo::SessionValue::Any(legacy_cell_obj),
     )?;
     page2.inner_mut().commit_tx()?;
     page2.stop_capturing()?;
@@ -1507,30 +1506,15 @@ fn direct_first_edit_preserves_bare_delta_array_and_aliased_row_map_object_cell(
             read_db(p, &db2).cells[&note_key].as_str(),
             Some("Legacy note!")
         );
-        let r1_entries = p.inner().read_map(&row_target)?;
-        let note_entries: Vec<&String> = r1_entries
-            .iter()
-            .filter(|(k, v)| match v {
-                y_octo::SessionReadValue::Map(cid) => p
-                    .inner()
-                    .get_map_value(&y_octo::TypeTarget::Identity(cid.clone()), "columnId")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|cv| {
-                        cv == y_octo::SessionReadValue::Any(y_octo::Any::String("col-note".into()))
-                    }),
-                y_octo::SessionReadValue::Any(y_octo::Any::Object(o)) => {
-                    o.get("columnId") == Some(&y_octo::Any::String("col-note".into()))
-                        || k.as_str() == "col-note"
-                }
-                _ => k.as_str() == "col-note",
-            })
-            .map(|(k, _)| k)
-            .collect();
+        let Some(y_octo::SessionReadValue::Map(cid)) =
+            p.inner().get_map_value(&row_target, "col-note")?
+        else {
+            panic!("expected upgraded Y.Map cell under col-note");
+        };
         assert_eq!(
-            note_entries,
-            vec![&"col-note".to_string()],
-            "row Y.Map must retain exactly one physical entry for col-note (old-key removed)"
+            p.inner()
+                .get_map_value(&y_octo::TypeTarget::Identity(cid), "extraMeta")?,
+            Some(y_octo::SessionReadValue::Any(y_octo::Any::Integer(42)))
         );
     }
     Ok(())

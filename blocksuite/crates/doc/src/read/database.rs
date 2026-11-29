@@ -347,18 +347,15 @@ impl SnapshotReader<'_> {
                         for (col_key, cell_val) in
                             session.read_map(&TypeTarget::Identity(row_map_id))?
                         {
-                            let (col_id, value) =
-                                self.decode_database_cell_entry(col_key, cell_val)?;
-                            cells.insert((row_id.clone(), col_id), value);
+                            let value = self.decode_database_cell_entry(cell_val)?;
+                            cells.insert((row_id.clone(), col_key), value);
                         }
                     }
                     SessionReadValue::Any(Any::Object(row_obj)) => {
                         for (col_key, cell_any) in *row_obj {
-                            let (col_id, value) = self.decode_database_cell_entry(
-                                col_key,
-                                SessionReadValue::Any(cell_any),
-                            )?;
-                            cells.insert((row_id.clone(), col_id), value);
+                            let value =
+                                self.decode_database_cell_entry(SessionReadValue::Any(cell_any))?;
+                            cells.insert((row_id.clone(), col_key), value);
                         }
                     }
                     _ => {}
@@ -373,17 +370,11 @@ impl SnapshotReader<'_> {
                     continue;
                 };
                 for (col_key, cell_val) in cols {
-                    let col_id = cell_val
-                        .get("columnId")
-                        .and_then(JsonValue::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(col_key.as_str())
-                        .to_string();
                     let val = cell_val
                         .get("value")
                         .map(decode_json_cell_value)
                         .unwrap_or(DatabaseCellValue::Null);
-                    cells.insert((row_id.clone(), col_id), val);
+                    cells.insert((row_id.clone(), col_key.clone()), val);
                 }
             }
         }
@@ -392,41 +383,22 @@ impl SnapshotReader<'_> {
 
     fn decode_database_cell_entry(
         &self,
-        col_key: String,
         cell_val: SessionReadValue,
-    ) -> DocResult<(String, DatabaseCellValue)> {
+    ) -> DocResult<DatabaseCellValue> {
         let session = self.page.inner();
         match cell_val {
             SessionReadValue::Map(cell_map_id) => {
                 let target = TypeTarget::Identity(cell_map_id);
-                let col_id = session
-                    .get_map_value(&target, "columnId")?
-                    .and_then(|v| match v {
-                        SessionReadValue::Any(Any::String(s)) if !s.is_empty() => Some(s),
-                        _ => None,
-                    })
-                    .unwrap_or(col_key);
-                let value = match session.get_map_value(&target, "value")? {
-                    Some(v) => self.decode_cell_value(&v)?,
-                    None => DatabaseCellValue::Null,
-                };
-                Ok((col_id, value))
+                match session.get_map_value(&target, "value")? {
+                    Some(v) => self.decode_cell_value(&v),
+                    None => Ok(DatabaseCellValue::Null),
+                }
             }
-            SessionReadValue::Any(Any::Object(cell_obj)) => {
-                let col_id = cell_obj
-                    .get("columnId")
-                    .and_then(|v| match v {
-                        Any::String(s) if !s.is_empty() => Some(s.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or(col_key);
-                let value = cell_obj
-                    .get("value")
-                    .map(decode_any_cell_value)
-                    .unwrap_or(DatabaseCellValue::Null);
-                Ok((col_id, value))
-            }
-            other => Ok((col_key, self.decode_cell_value(&other)?)),
+            SessionReadValue::Any(Any::Object(cell_obj)) => Ok(cell_obj
+                .get("value")
+                .map(decode_any_cell_value)
+                .unwrap_or(DatabaseCellValue::Null)),
+            other => self.decode_cell_value(&other),
         }
     }
 

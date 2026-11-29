@@ -36,57 +36,9 @@ pub(super) fn any_to_session_value(any: Any) -> SessionValue {
     }
 }
 
-pub(super) fn effective_any_entry_column_id<'a>(phys_key: &'a str, entry: &'a Any) -> &'a str {
-    if let Any::Object(cell_obj) = entry
-        && let Some(Any::String(s)) = cell_obj.get("columnId")
-        && !s.is_empty()
-    {
-        return s.as_str();
-    }
-    phys_key
-}
-
-/// Effective logical `columnId` of a cell entry stored under `phys_key` in a `Y.Map` row,
-/// matching `SnapshotReader::decode_database_cell_entry` 1:1.
-pub(super) fn effective_row_entry_column_id(
-    page: &PageDocSession,
-    phys_key: &str,
-    entry: &SessionReadValue,
-) -> DocResult<String> {
-    match entry {
-        SessionReadValue::Map(cell_map_id) => {
-            let ct = TypeTarget::Identity(cell_map_id.clone());
-            if let Some(SessionReadValue::Any(Any::String(s))) =
-                page.inner().get_map_value(&ct, "columnId")?
-                && !s.is_empty()
-            {
-                return Ok(s);
-            }
-            Ok(phys_key.to_string())
-        }
-        SessionReadValue::Any(any) => Ok(effective_any_entry_column_id(phys_key, any).to_string()),
-        _ => Ok(phys_key.to_string()),
-    }
-}
-
-/// Locate all physical entries `(phys_key, entry)` inside a shared `Y.Map` row whose effective
-/// logical column id equals `column_id` (in `read_map` order, so `.last()` matches `SnapshotReader`).
-pub(super) fn find_row_map_column_entries(
-    page: &PageDocSession,
-    row_target: &TypeTarget,
-    column_id: &str,
-) -> DocResult<Vec<(String, SessionReadValue)>> {
-    let mut matches = Vec::new();
-    for (phys_key, val) in page.inner().read_map(row_target)? {
-        if effective_row_entry_column_id(page, &phys_key, &val)? == column_id {
-            matches.push((phys_key, val));
-        }
-    }
-    Ok(matches)
-}
-
 /// Single authoritative `prop:cells -> row_id -> column_id -> value` lookup across both live
-/// `Y.Map` hierarchies and legacy `Any::Object` envelopes (with zero mutation).
+/// `Y.Map` hierarchies and legacy `Any::Object` envelopes (matching BlockSuite `0.27.5`
+/// `data-source.ts:142` `props.cells[rowId]?.[propertyId]` with zero mutation).
 pub(super) fn read_raw_database_cell_value(
     page: &PageDocSession,
     block_id: &str,
@@ -102,19 +54,6 @@ pub(super) fn read_raw_database_cell_value(
             other => Some(SessionReadValue::Any(other)),
         }
     };
-    let extract_from_row_obj = |mut row_obj: AHashMap<String, Any>| -> Option<SessionReadValue> {
-        if let Some(entry) = row_obj.get(column_id)
-            && effective_any_entry_column_id(column_id, entry) == column_id
-        {
-            return row_obj.remove(column_id).and_then(extract_cell_obj);
-        }
-        let alt_key = row_obj
-            .iter()
-            .filter(|(k, entry)| effective_any_entry_column_id(k, entry) == column_id)
-            .map(|(k, _)| k.clone())
-            .last()?;
-        row_obj.remove(&alt_key).and_then(extract_cell_obj)
-    };
 
     let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
     match page.inner().get_map_value(&db_target, "prop:cells")? {
@@ -123,28 +62,26 @@ pub(super) fn read_raw_database_cell_value(
             match page.inner().get_map_value(&cells_target, row_id)? {
                 Some(SessionReadValue::Map(row_map_id)) => {
                     let row_target = TypeTarget::Identity(row_map_id);
-                    let Some((_, cell_entry)) =
-                        find_row_map_column_entries(page, &row_target, column_id)?.pop()
-                    else {
-                        return Ok(None);
-                    };
-                    match cell_entry {
-                        SessionReadValue::Map(cell_map_id) => {
+                    match page.inner().get_map_value(&row_target, column_id)? {
+                        Some(SessionReadValue::Map(cell_map_id)) => {
                             let cell_target = TypeTarget::Identity(cell_map_id);
                             Ok(page.inner().get_map_value(&cell_target, "value")?)
                         }
-                        SessionReadValue::Any(any) => Ok(extract_cell_obj(any)),
-                        other => Ok(Some(other)),
+                        Some(SessionReadValue::Any(any)) => Ok(extract_cell_obj(any)),
+                        Some(other) => Ok(Some(other)),
+                        None => Ok(None),
                     }
                 }
-                Some(SessionReadValue::Any(Any::Object(row_obj))) => {
-                    Ok(extract_from_row_obj(*row_obj))
+                Some(SessionReadValue::Any(Any::Object(mut row_obj))) => {
+                    Ok(row_obj.remove(column_id).and_then(extract_cell_obj))
                 }
                 _ => Ok(None),
             }
         }
         Some(SessionReadValue::Any(Any::Object(mut cells_obj))) => match cells_obj.remove(row_id) {
-            Some(Any::Object(row_obj)) => Ok(extract_from_row_obj(*row_obj)),
+            Some(Any::Object(mut row_obj)) => {
+                Ok(row_obj.remove(column_id).and_then(extract_cell_obj))
+            }
             _ => Ok(None),
         },
         _ => Ok(None),
@@ -188,20 +125,7 @@ fn fold_updates_into_row_object(
 ) -> SessionValue {
     let mut updated_entries: Vec<(String, SessionValue)> = Vec::with_capacity(cell_updates.len());
     for (col_id, val) in cell_updates {
-        let matched_keys: Vec<String> = row_obj
-            .iter()
-            .filter(|(k, v)| effective_any_entry_column_id(k, v) == col_id)
-            .map(|(k, _)| k.clone())
-            .collect();
-        let mut removed = None;
-        for k in matched_keys {
-            if let Some(v) = row_obj.remove(&k)
-                && (removed.is_none() || k == col_id)
-            {
-                removed = Some(v);
-            }
-        }
-        let cell_map = match removed {
+        let cell_map = match row_obj.remove(&col_id) {
             Some(Any::Object(cell_obj)) => upgrade_cell_object_to_map(*cell_obj, &col_id, val),
             _ => new_cell_map(&col_id, val),
         };
@@ -244,43 +168,36 @@ pub(super) fn write_multi_row_cells_in_tx(
                         let row_target = TypeTarget::Path(row_path.clone());
                         let row_id_target = TypeTarget::Identity(row_map_id);
                         for (col_id, val) in cell_updates {
-                            let mut matched =
-                                find_row_map_column_entries(page, &row_id_target, &col_id)?;
-                            let chosen = matched.pop();
-                            for (dup_key, _) in matched {
-                                page.inner_mut().map_remove(&row_target, &dup_key)?;
-                            }
-                            match chosen {
-                                Some((phys_key, SessionReadValue::Map(_))) => {
+                            match page.inner().get_map_value(&row_id_target, &col_id)? {
+                                Some(SessionReadValue::Map(cell_map_id)) => {
                                     let cell_target =
-                                        TypeTarget::Path(row_path.clone().key(&phys_key));
-                                    page.inner_mut().map_set(
-                                        &cell_target,
-                                        "columnId".to_string(),
-                                        SessionValue::Any(Any::String(col_id)),
-                                    )?;
+                                        TypeTarget::Path(row_path.clone().key(&col_id));
+                                    let has_col_id = page
+                                        .inner()
+                                        .get_map_value(
+                                            &TypeTarget::Identity(cell_map_id),
+                                            "columnId",
+                                        )?
+                                        .is_some();
+                                    if !has_col_id {
+                                        page.inner_mut().map_set(
+                                            &cell_target,
+                                            "columnId".to_string(),
+                                            SessionValue::Any(Any::String(col_id)),
+                                        )?;
+                                    }
                                     page.inner_mut().map_set(
                                         &cell_target,
                                         "value".to_string(),
                                         val,
                                     )?;
                                 }
-                                Some((phys_key, SessionReadValue::Any(Any::Object(cell_obj)))) => {
-                                    if phys_key != col_id {
-                                        page.inner_mut().map_remove(&row_target, &phys_key)?;
-                                    }
+                                Some(SessionReadValue::Any(Any::Object(cell_obj))) => {
                                     let upgraded =
                                         upgrade_cell_object_to_map(*cell_obj, &col_id, val);
                                     page.inner_mut().map_set(&row_target, col_id, upgraded)?;
                                 }
-                                Some((phys_key, _)) => {
-                                    if phys_key != col_id {
-                                        page.inner_mut().map_remove(&row_target, &phys_key)?;
-                                    }
-                                    let cell_val = new_cell_map(&col_id, val);
-                                    page.inner_mut().map_set(&row_target, col_id, cell_val)?;
-                                }
-                                None => {
+                                Some(_) | None => {
                                     let cell_val = new_cell_map(&col_id, val);
                                     page.inner_mut().map_set(&row_target, col_id, cell_val)?;
                                 }

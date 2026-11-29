@@ -236,12 +236,11 @@ fn resolve_rich_text_inner(
                     "Deleted doc"
                 };
                 let title = match (alias, page_titles.get(pid)) {
-                    (Some(a), Some(_)) => a,
-                    (Some(a), None) if page_titles.is_empty() => a,
+                    (Some(a), _) => a,
                     (None, Some(s)) if !s.is_empty() => s.as_str(),
-                    (_, Some(_)) => "Untitled",
-                    (_, None) if !page_titles.is_empty() => deleted_label,
-                    (_, None) => "Untitled",
+                    (None, Some(_)) => "Untitled",
+                    (None, None) if !page_titles.is_empty() => deleted_label,
+                    (None, None) => "Untitled",
                 };
                 if display_mode {
                     out.push('@');
@@ -302,5 +301,30 @@ mod tests {
         let titles = BTreeMap::from([("doc-arch".to_string(), "Architecture Spec".to_string())]);
         assert_eq!(resolve_rich_text_plain(&rt, &titles), "@Architecture Spec");
         assert_eq!(resolve_rich_text_plain(&rt, &BTreeMap::new()), "@Untitled");
+        let other_titles = BTreeMap::from([("doc-other".to_string(), "Other".to_string())]);
+        assert_eq!(resolve_rich_text_plain(&rt, &other_titles), "@Deleted page");
+        assert_eq!(resolve_rich_text_query(&rt, &other_titles), "Deleted doc");
+
+        let mut aliased = AHashMap::default();
+        aliased.insert("type".to_string(), Any::String("LinkedPage".to_string()));
+        aliased.insert("pageId".to_string(), Any::String("doc-gone".to_string()));
+        aliased.insert("title".to_string(), Any::String("Pinned Alias".to_string()));
+        let mut aliased_fmt = BTreeMap::new();
+        aliased_fmt.insert("reference".to_string(), Any::Object(Box::new(aliased)));
+        let aliased_rt = RichText {
+            plain: " ".into(),
+            delta: vec![TextDeltaOp::Insert {
+                insert: TextInsert::Text(" ".into()),
+                format: Some(aliased_fmt),
+            }],
+        };
+        assert_eq!(
+            resolve_rich_text_plain(&aliased_rt, &other_titles),
+            "@Pinned Alias"
+        );
+        assert_eq!(
+            resolve_rich_text_query(&aliased_rt, &other_titles),
+            "Pinned Alias"
+        );
     }
 }
