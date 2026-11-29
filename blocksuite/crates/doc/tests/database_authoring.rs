@@ -1410,3 +1410,128 @@ fn legacy_sibling_upgrade_preserves_rich_text_and_blank_multi_select_conversion_
     );
     Ok(())
 }
+
+#[test]
+fn direct_first_edit_preserves_bare_delta_array_and_aliased_row_map_object_cell() -> DocResult<()> {
+    // Case 1: Cell `value` stored directly as a bare Delta array `[{"insert":"Legacy","attributes":{"bold":true}},{"insert":" note"}]`
+    // edited FIRST via `splice_database_cell_text` (no prior sibling edit) preserves `"Legacy note!"` and bold mark.
+    let (mut page, db) = seed_authoring_database()?;
+    let bare_delta_cells = serde_json::from_value(json!({
+        "r1": {
+            "col-note": {
+                "columnId": "col-note",
+                "value": [
+                    {"insert": "Legacy", "attributes": {"bold": true}},
+                    {"insert": " note"}
+                ]
+            }
+        }
+    }))
+    .unwrap();
+    page.set_block_prop(
+        &db,
+        "prop:cells",
+        y_octo::SessionValue::Any(bare_delta_cells),
+        50,
+    )?;
+    page.stop_capturing()?;
+
+    let note_key = ("r1".to_string(), "col-note".to_string());
+    assert_eq!(
+        read_db(&page, &db).cells[&note_key].as_str(),
+        Some("Legacy note")
+    );
+    page.splice_database_cell_text(&db, "r1", "col-note", 11, 0, "!", 60)?;
+    page.stop_capturing()?;
+
+    let mut reopened = PageDocSession::new("page-db-auth", 77)?;
+    reopened.apply_remote_update_v1(&page.encode_update_v1()?)?;
+    for p in [&page, &reopened] {
+        let cell = &read_db(p, &db).cells[&note_key];
+        let blocksuite_playground_doc::read::DatabaseCellValue::RichText(rt) = cell else {
+            panic!("expected RichText cell, got {cell:?}");
+        };
+        assert_eq!(rt.plain, "Legacy note!");
+        assert!(
+            rt.delta.iter().any(|op| matches!(
+                op,
+                y_octo::TextDeltaOp::Insert {
+                    insert: y_octo::TextInsert::Text(t),
+                    format: Some(f),
+                } if t == "Legacy" && f.get("bold") == Some(&y_octo::Any::True)
+            )),
+            "bare Delta array first-edit must keep bold mark on 'Legacy', got {:?}",
+            rt.delta
+        );
+    }
+
+    // Case 2: Shared `Y.Map` row storing `Any::Object({columnId: "col-note", value: "Legacy note"})`
+    // under physical key `"old-key"`: direct first edit appends `"!"`, removes `"old-key"`, and
+    // leaves a single logical cell `"Legacy note!"` both in memory and after V1 reopen.
+    let (mut page2, db2) = seed_authoring_database()?;
+    let row_target = y_octo::TypeTarget::Path(
+        y_octo::TypePath::root("blocks")
+            .key(&db2)
+            .key("prop:cells")
+            .key("r1"),
+    );
+    let aliased_obj: y_octo::Any = serde_json::from_value(json!({
+        "columnId": "col-note",
+        "value": "Legacy note",
+        "extraMeta": 42
+    }))
+    .unwrap();
+    page2
+        .inner_mut()
+        .begin_tx(y_octo::SessionTxOrigin::Untracked)?;
+    let _ = page2.inner_mut().map_remove(&row_target, "col-note");
+    page2.inner_mut().map_set(
+        &row_target,
+        "old-key".into(),
+        y_octo::SessionValue::Any(aliased_obj),
+    )?;
+    page2.inner_mut().commit_tx()?;
+    page2.stop_capturing()?;
+
+    assert_eq!(
+        read_db(&page2, &db2).cells[&note_key].as_str(),
+        Some("Legacy note")
+    );
+    page2.splice_database_cell_text(&db2, "r1", "col-note", 11, 0, "!", 90)?;
+    page2.stop_capturing()?;
+
+    let mut reopened2 = PageDocSession::new("page-db-auth", 78)?;
+    reopened2.apply_remote_update_v1(&page2.encode_update_v1()?)?;
+    for p in [&page2, &reopened2] {
+        assert_eq!(
+            read_db(p, &db2).cells[&note_key].as_str(),
+            Some("Legacy note!")
+        );
+        let r1_entries = p.inner().read_map(&row_target)?;
+        let note_entries: Vec<&String> = r1_entries
+            .iter()
+            .filter(|(k, v)| match v {
+                y_octo::SessionReadValue::Map(cid) => p
+                    .inner()
+                    .get_map_value(&y_octo::TypeTarget::Identity(cid.clone()), "columnId")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cv| {
+                        cv == y_octo::SessionReadValue::Any(y_octo::Any::String("col-note".into()))
+                    }),
+                y_octo::SessionReadValue::Any(y_octo::Any::Object(o)) => {
+                    o.get("columnId") == Some(&y_octo::Any::String("col-note".into()))
+                        || k.as_str() == "col-note"
+                }
+                _ => k.as_str() == "col-note",
+            })
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            note_entries,
+            vec![&"col-note".to_string()],
+            "row Y.Map must retain exactly one physical entry for col-note (old-key removed)"
+        );
+    }
+    Ok(())
+}
