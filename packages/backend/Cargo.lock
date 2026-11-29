@@ -5796,9 +5796,9 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "y-octo"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ca83593de45d6f6bd0118d8199ccb2a13ec9a3b572b962c2b9a6149c443443d"
+checksum = "39f545545da7703535ab0fdce22d6006c91a1e4b159ba863f2f5d3edb90d4d98"
 dependencies = [
  "ahash",
  "arbitrary",
@@ -5820,9 +5820,9 @@ dependencies = [
 
 [[package]]
 name = "y-octo-core"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca7f2eed556822e81c35f76c8a27855daca946bf1818707ddcd5b9d4434dc6f"
+checksum = "3f33df5bbde25f7e99f2fee94a7e94b5207f3837485a8562655368d24437d1da"
 
 [[package]]
 name = "yoke"

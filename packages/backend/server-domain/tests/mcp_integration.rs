@@ -1003,3 +1003,427 @@ fn mcp_cyclic_and_deep_block_graphs_never_overflow_2mb_stack() {
     .expect("spawn 2mb stack thread");
   handle.join().expect("2mb stack thread must not overflow");
 }
+
+fn build_simple_page_snapshot(client_id: u64, title: &str, paragraph: &str) -> Vec<u8> {
+  let doc = y_octo::DocOptions::new().with_client_id(client_id).build();
+  let mut blocks = doc.get_or_create_map("blocks").unwrap();
+
+  let mut page = doc.create_map().unwrap();
+  page
+    .insert("sys:id".to_owned(), y_octo::Any::String("page:0".into()))
+    .unwrap();
+  page
+    .insert("sys:flavour".to_owned(), y_octo::Any::String("affine:page".into()))
+    .unwrap();
+  let mut title_text = doc.create_text().unwrap();
+  title_text.insert(0, title).unwrap();
+  page.insert("prop:title".to_owned(), title_text).unwrap();
+  let mut page_children = doc.create_array().unwrap();
+  page_children.push(y_octo::Any::String("note:0".into())).unwrap();
+  page.insert("sys:children".to_owned(), page_children).unwrap();
+  blocks.insert("page:0".to_owned(), page).unwrap();
+
+  let mut note = doc.create_map().unwrap();
+  note
+    .insert("sys:id".to_owned(), y_octo::Any::String("note:0".into()))
+    .unwrap();
+  note
+    .insert("sys:flavour".to_owned(), y_octo::Any::String("affine:note".into()))
+    .unwrap();
+  let mut note_children = doc.create_array().unwrap();
+  note_children.push(y_octo::Any::String("para:0".into())).unwrap();
+  note.insert("sys:children".to_owned(), note_children).unwrap();
+  blocks.insert("note:0".to_owned(), note).unwrap();
+
+  let mut para = doc.create_map().unwrap();
+  para
+    .insert("sys:id".to_owned(), y_octo::Any::String("para:0".into()))
+    .unwrap();
+  para
+    .insert("sys:flavour".to_owned(), y_octo::Any::String("affine:paragraph".into()))
+    .unwrap();
+  para
+    .insert("prop:type".to_owned(), y_octo::Any::String("text".into()))
+    .unwrap();
+  let mut para_text = doc.create_text().unwrap();
+  para_text.insert(0, paragraph).unwrap();
+  para.insert("prop:text".to_owned(), para_text).unwrap();
+  para
+    .insert("sys:children".to_owned(), doc.create_array().unwrap())
+    .unwrap();
+  blocks.insert("para:0".to_owned(), para).unwrap();
+
+  doc.encode_update_v1().unwrap()
+}
+
+#[test]
+fn read_document_markdown_recovers_multipart_incomplete_snapshot() {
+  let cluster = PgCluster::from_env_or_docker().expect("pg cluster");
+  let lease = lease_test_db(&cluster);
+  let db_url = lease.url().to_owned();
+  let rt = test_runtime();
+  rt.block_on(async {
+    let db = connect_test_db(&db_url, 4).await;
+    let user_id = insert_user(&db, "mcp-incomplete@example.com").await;
+    let ws = insert_workspace(&db, &user_id).await;
+    let svc = McpCredentialService::new(db.clone(), Arc::new(NoopEventPublisher::default()));
+
+    let base_snap = build_simple_page_snapshot(101, "Ready Snapshot Title", "Ready snapshot body");
+
+    // Client 102 writes clock 0 then clock 1; encode only clock 1 so merging with base_snap produces a client clock gap.
+    let gap_doc = y_octo::DocOptions::new().with_client_id(102).build();
+    let mut scratch = gap_doc.get_or_create_map("scratch").unwrap();
+    scratch
+      .insert("a".to_owned(), y_octo::Any::String("skipped".into()))
+      .unwrap();
+    let sv = gap_doc.get_state_vector();
+    scratch
+      .insert("b".to_owned(), y_octo::Any::String("gap-tail".into()))
+      .unwrap();
+    let gap_update = gap_doc.encode_state_as_update_v1(&sv).unwrap();
+
+    let merged_check = y_octo::merge_updates_v1([base_snap.clone(), gap_update.clone()])
+      .and_then(|u| u.encode_v1())
+      .unwrap();
+    assert!(matches!(
+      y_octo::ReadDoc::from_full_update_v1(merged_check),
+      Err(y_octo::ReadError::IncompleteSnapshot(_))
+    ));
+
+    let doc_id = Uuid::new_v4().to_string();
+    sqlx::query(
+      "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at, created_by, updated_by)
+       VALUES ($1, $2, $3, octet_length($3), clock_timestamp(), clock_timestamp(), $4, $4)",
+    )
+    .bind(&ws)
+    .bind(&doc_id)
+    .bind(&base_snap)
+    .bind(&user_id)
+    .execute(db.pool())
+    .await
+    .expect("insert base snapshot");
+
+    sqlx::query(
+      "INSERT INTO updates (workspace_id, guid, blob, created_at, created_by)
+       VALUES ($1, $2, $3, clock_timestamp(), $4)",
+    )
+    .bind(&ws)
+    .bind(&doc_id)
+    .bind(&gap_update)
+    .bind(&user_id)
+    .execute(db.pool())
+    .await
+    .expect("insert gap update");
+
+    let md = svc
+      .read_document_markdown(&ws, &doc_id)
+      .await
+      .expect("read multipart incomplete doc")
+      .expect("markdown present");
+    assert_eq!(md, "# Ready Snapshot Title\n\nReady snapshot body");
+
+    db.pool().close().await;
+  });
+}
+
+#[test]
+fn recover_document_aborts_without_writes_when_decode_permits_busy_and_preserves_snapshot_meta() {
+  let cluster = PgCluster::from_env_or_docker().expect("pg cluster");
+  let lease = lease_test_db(&cluster);
+  let db_url = lease.url().to_owned();
+  let rt = test_runtime();
+  rt.block_on(async {
+    let db = connect_test_db(&db_url, 4).await;
+    let user_id = insert_user(&db, "mcp-recover-busy@example.com").await;
+    let ws = insert_workspace(&db, &user_id).await;
+    let sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let svc = McpCredentialService::new(db.clone(), Arc::new(NoopEventPublisher::default()))
+      .with_decode_semaphore(Arc::clone(&sem));
+
+    let doc_id = Uuid::new_v4().to_string();
+    let snap_blob = build_simple_page_snapshot(201, "Original Snapshot Title", "Original snapshot summary body");
+    sqlx::query(
+      "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at, created_by, updated_by)
+       VALUES ($1, $2, $3, octet_length($3), clock_timestamp(), clock_timestamp(), $4, $4)",
+    )
+    .bind(&ws)
+    .bind(&doc_id)
+    .bind(&snap_blob)
+    .bind(&user_id)
+    .execute(db.pool())
+    .await
+    .expect("insert target snapshot");
+
+    // Exhaust all injected decode permits so try_run_with_decode_semaphore returns None
+    // without interfering with the process-wide semaphore used by parallel tests.
+    let busy_guard = sem
+      .clone()
+      .acquire_many_owned(2)
+      .await
+      .expect("acquire all decode permits");
+
+    let err = svc
+      .create_document(&ws, "Caller Fallback Title", "Ignored Body", &user_id, Some(&doc_id))
+      .await
+      .expect_err("recover must abort with Unavailable when decode permits are busy");
+    assert!(
+      matches!(err, server_types::DomainError::Unavailable(_)),
+      "expected DomainError::Unavailable, got: {err:?}"
+    );
+
+    // Verify zero writes occurred while permits were exhausted.
+    let page_rows: i64 =
+      sqlx::query_scalar("SELECT COUNT(*)::bigint FROM workspace_pages WHERE workspace_id = $1 AND page_id = $2")
+        .bind(&ws)
+        .bind(&doc_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(page_rows, 0, "workspace_pages must remain untouched on busy abort");
+
+    let root_snaps: i64 =
+      sqlx::query_scalar("SELECT COUNT(*)::bigint FROM snapshots WHERE workspace_id = $1 AND guid = $1")
+        .bind(&ws)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let root_upds: i64 =
+      sqlx::query_scalar("SELECT COUNT(*)::bigint FROM updates WHERE workspace_id = $1 AND guid = $1")
+        .bind(&ws)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(root_snaps, 0, "root snapshot must remain untouched on busy abort");
+    assert_eq!(root_upds, 0, "root updates must remain untouched on busy abort");
+
+    let target_snap: Vec<u8> = sqlx::query_scalar("SELECT blob FROM snapshots WHERE workspace_id = $1 AND guid = $2")
+      .bind(&ws)
+      .bind(&doc_id)
+      .fetch_one(db.pool())
+      .await
+      .unwrap();
+    let target_upds: i64 =
+      sqlx::query_scalar("SELECT COUNT(*)::bigint FROM updates WHERE workspace_id = $1 AND guid = $2")
+        .bind(&ws)
+        .bind(&doc_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(target_snap, snap_blob, "target snapshot must remain untouched");
+    assert_eq!(target_upds, 0, "target updates must remain untouched");
+
+    // Release permits and retry recovery with the same caller fallback title.
+    drop(busy_guard);
+    let recovered_id = svc
+      .create_document(&ws, "Caller Fallback Title", "Ignored Body", &user_id, Some(&doc_id))
+      .await
+      .expect("recover must succeed once decode permits are free");
+    assert_eq!(recovered_id, doc_id);
+
+    let (stored_title, stored_summary): (Option<String>, Option<String>) =
+      sqlx::query_as("SELECT title, summary FROM workspace_pages WHERE workspace_id = $1 AND page_id = $2")
+        .bind(&ws)
+        .bind(&doc_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("workspace_pages row after recover");
+    assert_eq!(stored_title.as_deref(), Some("Original Snapshot Title"));
+    assert_eq!(stored_summary.as_deref(), Some("Original snapshot summary body"));
+
+    let root_snap: Vec<u8> = sqlx::query_scalar("SELECT blob FROM snapshots WHERE workspace_id = $1 AND guid = $1")
+      .bind(&ws)
+      .fetch_one(db.pool())
+      .await
+      .expect("root doc snapshot after recover");
+    let root_read = y_octo::ReadDoc::from_update_v1(Arc::<[u8]>::from(root_snap)).expect("decode root doc");
+    let root_pages = root_read
+      .map("meta")
+      .and_then(|m| m.get("pages"))
+      .and_then(y_octo::ReadValue::as_array)
+      .expect("meta.pages array");
+    let mut found_root_title = None;
+    for entry in root_pages.iter() {
+      if let Some(page) = entry.as_map()
+        && page.get("id").and_then(|v| v.as_any()).and_then(|a| a.as_str()) == Some(doc_id.as_str())
+      {
+        found_root_title = page
+          .get("title")
+          .and_then(|v| v.as_any())
+          .and_then(|a| a.as_str())
+          .map(str::to_owned);
+      }
+    }
+    assert_eq!(found_root_title.as_deref(), Some("Original Snapshot Title"));
+
+    db.pool().close().await;
+  });
+}
+
+#[test]
+fn mcp_writes_succeed_when_lifecycle_active_and_doc_properties_exceeds_16_mib() {
+  let cluster = PgCluster::from_env_or_docker().expect("pg cluster");
+  let lease = lease_test_db(&cluster);
+  let db_url = lease.url().to_owned();
+  let rt = test_runtime();
+  rt.block_on(async {
+    let db = connect_test_db(&db_url, 4).await;
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+      .execute(db.pool())
+      .await
+      .expect("reset schema");
+    db.ensure_schema_ready().await.expect("ensure schema ready");
+    let user_id = insert_user(&db, "mcp-large-props@example.com").await;
+    let ws = insert_workspace(&db, &user_id).await;
+    let svc = McpCredentialService::new(db.clone(), Arc::new(NoopEventPublisher::default()));
+
+    // Activate workspace_doc_lifecycle globally.
+    sqlx::query(
+      "INSERT INTO storage_reconciliation_checkpoints (kind, scope, status, updated_at)
+       VALUES ('workspace_doc_lifecycle_activation', 'global', 'active', now())
+       ON CONFLICT (kind, scope) DO UPDATE SET status = 'active', updated_at = now()",
+    )
+    .execute(db.pool())
+    .await
+    .expect("activate workspace_doc_lifecycle");
+
+    // Seed a valid >16 MiB (~17 MiB) db$<ws>$docProperties snapshot.
+    let props_doc_id = format!("db${ws}$docProperties");
+    let props_doc = y_octo::Doc::with_client(301);
+    let mut existing = props_doc.get_or_create_map("existing-large-entry").unwrap();
+    existing
+      .insert("id".to_owned(), y_octo::Any::String("existing-large-entry".into()))
+      .unwrap();
+    existing
+      .insert("pad".to_owned(), y_octo::Any::String("x".repeat(17 * 1024 * 1024)))
+      .unwrap();
+    let props_bin = props_doc.encode_update_v1().unwrap();
+    assert!(
+      props_bin.len() > 16 * 1024 * 1024,
+      "docProperties snapshot must exceed 16 MiB, got {} bytes",
+      props_bin.len()
+    );
+    sqlx::query(
+      "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at, created_by, updated_by)
+       VALUES ($1, $2, $3, octet_length($3), clock_timestamp(), clock_timestamp(), $4, $4)",
+    )
+    .bind(&ws)
+    .bind(&props_doc_id)
+    .bind(&props_bin)
+    .bind(&user_id)
+    .execute(db.pool())
+    .await
+    .expect("insert >16 MiB docProperties snapshot");
+
+    // 1. Create a small ordinary document.
+    let created_id = svc
+      .create_document(&ws, "Small Page", "Initial body", &user_id, None)
+      .await
+      .expect("create_document must succeed with >16 MiB docProperties");
+
+    // 2. Update its body and title.
+    let updated_body = svc
+      .update_document(&ws, &created_id, "Updated body content", &user_id)
+      .await
+      .expect("update_document must succeed with >16 MiB docProperties");
+    assert!(updated_body);
+    let updated_title = svc
+      .update_document_title(&ws, &created_id, "Updated Small Page", &user_id)
+      .await
+      .expect("update_document_title must succeed with >16 MiB docProperties");
+    assert!(updated_title);
+
+    // 3. Recover an existing snapshot into the same workspace.
+    let recover_id = Uuid::new_v4().to_string();
+    let recover_blob = build_simple_page_snapshot(302, "Recovered Page", "Recovered body");
+    sqlx::query(
+      "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at, created_by, updated_by)
+       VALUES ($1, $2, $3, octet_length($3), clock_timestamp(), clock_timestamp(), $4, $4)",
+    )
+    .bind(&ws)
+    .bind(&recover_id)
+    .bind(&recover_blob)
+    .bind(&user_id)
+    .execute(db.pool())
+    .await
+    .expect("insert recover snapshot");
+    let recovered = svc
+      .create_document(&ws, "Fallback", "Ignored", &user_id, Some(&recover_id))
+      .await
+      .expect("recover create_document must succeed with >16 MiB docProperties");
+    assert_eq!(recovered, recover_id);
+
+    // Verify docProperties now contains both created_id and recover_id updates alongside the existing entry.
+    let upd_count: i64 =
+      sqlx::query_scalar("SELECT COUNT(*)::bigint FROM updates WHERE workspace_id = $1 AND guid = $2")
+        .bind(&ws)
+        .bind(&props_doc_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(
+      upd_count >= 2,
+      "expected docProperties updates for created and recovered docs"
+    );
+
+    db.pool().close().await;
+  });
+}
+
+#[test]
+fn recover_document_rejects_corrupt_snapshot_without_overwriting_existing_page_meta() {
+  let cluster = PgCluster::from_env_or_docker().expect("pg cluster");
+  let lease = lease_test_db(&cluster);
+  let db_url = lease.url().to_owned();
+  let rt = test_runtime();
+  rt.block_on(async {
+    let db = connect_test_db(&db_url, 4).await;
+    let user_id = insert_user(&db, "mcp-recover-corrupt@example.com").await;
+    let ws = insert_workspace(&db, &user_id).await;
+    let svc = McpCredentialService::new(db.clone(), Arc::new(NoopEventPublisher::default()));
+
+    let doc_id = Uuid::new_v4().to_string();
+    sqlx::query(
+      "INSERT INTO workspace_pages (workspace_id, page_id, title, summary)
+       VALUES ($1, $2, 'Existing Good Title', 'Existing Good Summary')",
+    )
+    .bind(&ws)
+    .bind(&doc_id)
+    .execute(db.pool())
+    .await
+    .expect("insert existing page metadata");
+
+    let corrupt_blob: Vec<u8> = vec![0xff, 0xff, 0xff];
+    sqlx::query(
+      "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at, created_by, updated_by)
+       VALUES ($1, $2, $3, octet_length($3), clock_timestamp(), clock_timestamp(), $4, $4)",
+    )
+    .bind(&ws)
+    .bind(&doc_id)
+    .bind(&corrupt_blob)
+    .bind(&user_id)
+    .execute(db.pool())
+    .await
+    .expect("insert corrupt snapshot");
+
+    let err = svc
+      .create_document(&ws, "Caller Wrong Title", "Body", &user_id, Some(&doc_id))
+      .await
+      .expect_err("corrupt snapshot recovery must fail with Validation error");
+    assert!(
+      matches!(err, server_types::DomainError::Validation(_)),
+      "expected DomainError::Validation, got: {err:?}"
+    );
+
+    let (title, summary): (Option<String>, Option<String>) =
+      sqlx::query_as("SELECT title, summary FROM workspace_pages WHERE workspace_id = $1 AND page_id = $2")
+        .bind(&ws)
+        .bind(&doc_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("workspace_pages row must remain intact");
+    assert_eq!(title.as_deref(), Some("Existing Good Title"));
+    assert_eq!(summary.as_deref(), Some("Existing Good Summary"));
+
+    db.pool().close().await;
+  });
+}

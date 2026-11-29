@@ -129,6 +129,7 @@ pub struct McpCredentialService {
   event_bus: Arc<dyn EventBusPublisher>,
   quota_gate: Option<Arc<dyn QuotaGate>>,
   invalidation: Option<Arc<dyn InvalidationPublisher>>,
+  decode_semaphore: Arc<tokio::sync::Semaphore>,
 }
 impl McpCredentialService {
   pub fn new(db: ServerDb, event_bus: Arc<dyn EventBusPublisher>) -> Self {
@@ -137,6 +138,7 @@ impl McpCredentialService {
       event_bus,
       quota_gate: None,
       invalidation: None,
+      decode_semaphore: Arc::clone(crate::yjs_read::doc_decode_semaphore()),
     }
   }
   pub fn with_quota_gate(mut self, quota_gate: Arc<dyn QuotaGate>) -> Self {
@@ -145,6 +147,10 @@ impl McpCredentialService {
   }
   pub fn with_invalidation(mut self, invalidation: Arc<dyn InvalidationPublisher>) -> Self {
     self.invalidation = Some(invalidation);
+    self
+  }
+  pub fn with_decode_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+    self.decode_semaphore = semaphore;
     self
   }
   pub async fn list(&self, user_id: &str, workspace_id: &str) -> Result<Vec<McpCredentialView>, DomainError> {
@@ -403,16 +409,48 @@ impl McpCredentialService {
         "Reserved document cannot be accessed.".to_owned(),
       ));
     }
-    let mut conn = self
+    let mut tx = self
       .db
-      .acquire_tiered(WorkloadTier::InteractiveRead)
+      .begin_tiered(WorkloadTier::InteractiveRead)
       .await
-      .map_err(int_err("acquire read_doc"))?;
-    Ok(
-      load_and_merge_doc_exec(&mut conn, workspace_id, doc_id)
-        .await?
-        .map(|m| extract_title_and_markdown_from_yjs(&m)),
+      .map_err(int_err("begin read_doc"))?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+      .execute(&mut **tx.tx_mut())
+      .await
+      .map_err(int_err("set repeatable read for read_doc"))?;
+    let parts = match crate::doc_sharing::DocSharingService::load_doc_parts_bounded_in(
+      tx.tx_mut(),
+      workspace_id,
+      doc_id,
+      MAX_MCP_DOC_BYTES,
     )
+    .await
+    {
+      Ok(parts) => parts,
+      Err(ref err) if crate::doc_sharing::is_doc_parts_too_large(err) => {
+        let _ = tx.rollback().await;
+        return Err(DomainError::Validation(
+          "Document exceeds the 32 MiB read size limit.".to_owned(),
+        ));
+      }
+      Err(err) => {
+        let _ = tx.rollback().await;
+        return Err(err);
+      }
+    };
+    let _ = tx.rollback().await;
+    let Some(parts) = parts else {
+      return Ok(None);
+    };
+    crate::yjs_read::run_with_decode_semaphore(&self.decode_semaphore, move || {
+      let Some(merged) = crate::yjs_read::merge_update_parts_bounded(parts, MAX_MCP_DOC_BYTES).map_err(y_err)? else {
+        return Err(DomainError::Validation(
+          "Document exceeds the 32 MiB read size limit.".to_owned(),
+        ));
+      };
+      Ok(Some(extract_title_and_markdown_from_yjs(&merged)))
+    })
+    .await
   }
   pub async fn read_document_markdown(&self, workspace_id: &str, doc_id: &str) -> Result<Option<String>, DomainError> {
     Ok(
@@ -505,13 +543,28 @@ impl McpCredentialService {
       None => Uuid::new_v4().to_string(),
     };
     let is_recover = explicit_doc_id.is_some();
-    let new_blob = if !is_recover {
+    let new_doc_prepared = if !is_recover {
       let (t, b) = (title.to_owned(), strip_leading_h1(body_markdown).to_owned());
-      Some(
-        tokio::task::spawn_blocking(move || build_yjs_doc_binary(&t, &b))
-          .await
-          .map_err(int_err("join build doc"))??,
-      )
+      let ws_id = workspace_id.to_owned();
+      let d_id = doc_id.clone();
+      let (blob, parsed) = crate::yjs_read::run_with_decode_semaphore(&self.decode_semaphore, move || {
+        let blob = build_yjs_doc_binary(&t, &b)?;
+        let parsed = match crate::doc_meta::parse_page_doc_content(&blob, crate::doc_meta::DEFAULT_MAX_SUMMARY_LENGTH) {
+          Ok(meta) => meta,
+          Err(err) => {
+            tracing::warn!(
+              workspace_id = %ws_id,
+              doc_id = %d_id,
+              error = %err,
+              "skipping document metadata projection due to decode error"
+            );
+            None
+          }
+        };
+        Ok((blob, parsed))
+      })
+      .await?;
+      Some((blob, parsed))
     } else {
       None
     };
@@ -524,17 +577,80 @@ impl McpCredentialService {
     self.assert_workspace_writable_in(tx.tx_mut(), workspace_id).await?;
     lock_workspace_docs_ordered(tx.tx_mut(), workspace_id, &[&doc_id, workspace_id, &props_doc_id]).await?;
     let mut pushed = Vec::new();
-    let (effective_title, prop_creator, prop_editor) = if is_recover {
-      let Some(existing) = load_and_merge_doc_exec(tx.tx_mut(), workspace_id, &doc_id).await? else {
-        return Err(DomainError::NotFound(format!("Doc with id {doc_id} not found.")));
+    let (effective_title, page_meta, prop_creator, prop_editor) = if is_recover {
+      let parts = match crate::doc_sharing::DocSharingService::load_doc_parts_bounded_in(
+        tx.tx_mut(),
+        workspace_id,
+        &doc_id,
+        MAX_MCP_DOC_BYTES,
+      )
+      .await
+      {
+        Ok(Some(parts)) => parts,
+        Ok(None) => return Err(DomainError::NotFound(format!("Doc with id {doc_id} not found."))),
+        Err(ref err) if crate::doc_sharing::is_doc_parts_too_large(err) => {
+          return Err(DomainError::Validation(
+            "Document exceeds the 32 MiB recovery size limit.".to_owned(),
+          ));
+        }
+        Err(e) => return Err(e),
       };
       let (creator, editor) = resolve_recover_authors_in(tx.tx_mut(), workspace_id, &doc_id).await?;
-      let t = extract_title_from_yjs(&existing)
+      let ws_id = workspace_id.to_owned();
+      let d_id = doc_id.clone();
+      let parsed = match crate::yjs_read::try_run_with_decode_semaphore(&self.decode_semaphore, move || {
+        let Some(merged) = crate::yjs_read::merge_update_parts_bounded(parts, MAX_MCP_DOC_BYTES)
+          .map_err(int_err("merge mcp recover doc"))?
+        else {
+          return Err(DomainError::Validation(
+            "Document exceeds the 32 MiB recovery size limit.".to_owned(),
+          ));
+        };
+        match crate::doc_meta::parse_page_doc_content(&merged, crate::doc_meta::DEFAULT_MAX_SUMMARY_LENGTH) {
+          Ok(meta) => Ok(meta),
+          Err(err) => {
+            tracing::warn!(
+              workspace_id = %ws_id,
+              doc_id = %d_id,
+              error = %err,
+              "aborting recover document due to decode error"
+            );
+            Err(DomainError::Validation(format!(
+              "Failed to decode document for recovery: {err}"
+            )))
+          }
+        }
+      })
+      .await?
+      {
+        Some(meta) => meta,
+        None => {
+          tracing::warn!(
+            workspace_id = %workspace_id,
+            doc_id = %doc_id,
+            "aborting recover document because decode permits are busy"
+          );
+          return Err(DomainError::Unavailable(
+            "Document decode permits are busy; please retry.".to_owned(),
+          ));
+        }
+      };
+      let t = parsed
+        .as_ref()
+        .map(|m| m.title.clone())
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| title.to_owned());
-      (t, creator, editor)
+        .unwrap_or_else(|| crate::doc_meta::sanitize_pg_text(title.to_owned()));
+      let meta = crate::doc_meta::PageDocMeta {
+        title: t.clone(),
+        summary: parsed.map(|m| m.summary).unwrap_or_default(),
+      };
+      (t, meta, creator, editor)
     } else {
-      let blob = new_blob.unwrap_or_default();
+      let (blob, parsed) = new_doc_prepared.unwrap_or_default();
+      let meta = crate::doc_meta::PageDocMeta {
+        title: crate::doc_meta::sanitize_pg_text(title.to_owned()),
+        summary: parsed.map(|m| m.summary).unwrap_or_default(),
+      };
       sqlx::query(
         r#"INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at, created_by, updated_by)
            VALUES ($1, $2, $3, octet_length($3), clock_timestamp(), clock_timestamp(), $4, $4)"#,
@@ -547,7 +663,12 @@ impl McpCredentialService {
       .await
       .map_err(int_err("insert mcp document snapshot"))?;
       pushed.push((doc_id.clone(), blob));
-      (title.to_owned(), Some(user_id.to_owned()), Some(user_id.to_owned()))
+      (
+        title.to_owned(),
+        meta,
+        Some(user_id.to_owned()),
+        Some(user_id.to_owned()),
+      )
     };
     let now_ms = Utc::now().timestamp_millis();
     if !is_doc_lifecycle_active_in(tx.tx_mut()).await?
@@ -579,7 +700,9 @@ impl McpCredentialService {
     {
       pushed.push((props_doc_id, pd));
     }
-    upsert_workspace_page_in(tx.tx_mut(), workspace_id, &doc_id, &effective_title).await?;
+    crate::doc_meta::upsert_page_metadata_in(tx.tx_mut(), workspace_id, &doc_id, &page_meta)
+      .await
+      .map_err(db_err)?;
     tx.commit().await.map_err(int_err("commit create_document"))?;
     self.notify_doc_updates(workspace_id, user_id, pushed).await;
     Ok(doc_id)
@@ -610,12 +733,33 @@ impl McpCredentialService {
       vec![doc_id, &props_doc_id]
     };
     lock_workspace_docs_ordered(tx.tx_mut(), workspace_id, &lock_ids).await?;
-    let Some(merged) = load_and_merge_doc_exec(tx.tx_mut(), workspace_id, doc_id).await? else {
-      return Ok(false);
+    let parts = match crate::doc_sharing::DocSharingService::load_doc_parts_bounded_in(
+      tx.tx_mut(),
+      workspace_id,
+      doc_id,
+      MAX_MCP_DOC_BYTES,
+    )
+    .await
+    {
+      Ok(Some(parts)) => parts,
+      Ok(None) => return Ok(false),
+      Err(ref err) if crate::doc_sharing::is_doc_parts_too_large(err) => {
+        return Err(DomainError::Validation(
+          "Document exceeds the 32 MiB update size limit.".to_owned(),
+        ));
+      }
+      Err(err) => return Err(err),
     };
-    let delta = tokio::task::spawn_blocking(move || mutate(merged))
-      .await
-      .map_err(int_err("join mutate doc"))??;
+    let delta = tokio::task::spawn_blocking(move || {
+      let Some(merged) = crate::yjs_read::merge_update_parts_bounded(parts, MAX_MCP_DOC_BYTES).map_err(y_err)? else {
+        return Err(DomainError::Validation(
+          "Document exceeds the 32 MiB update size limit.".to_owned(),
+        ));
+      };
+      mutate(merged)
+    })
+    .await
+    .map_err(int_err("join mutate doc"))??;
     let mut pushed = Vec::new();
     if !delta.is_empty() {
       append_doc_update_in(tx.tx_mut(), workspace_id, doc_id, &delta, user_id).await?;
@@ -629,7 +773,9 @@ impl McpCredentialService {
       {
         pushed.push((workspace_id.to_owned(), rd));
       }
-      upsert_workspace_page_in(tx.tx_mut(), workspace_id, doc_id, title).await?;
+      crate::doc_meta::upsert_page_title_in(tx.tx_mut(), workspace_id, doc_id, title)
+        .await
+        .map_err(db_err)?;
     }
     if let Some(pd) = upsert_doc_properties_in(
       tx.tx_mut(),
@@ -778,32 +924,9 @@ async fn lock_workspace_docs_ordered(
   }
   Ok(())
 }
-fn merge_snapshot_and_updates(snap: Option<Vec<u8>>, upds: Vec<Vec<u8>>) -> Result<Option<Vec<u8>>, DomainError> {
-  if snap.is_none() && upds.is_empty() {
-    return Ok(None);
-  }
-  let mut parts: Vec<Vec<u8>> = snap.into_iter().chain(upds).filter(|b| !b.is_empty()).collect();
-  match parts.len() {
-    0 => Ok(Some(Vec::new())),
-    1 => Ok(Some(parts.pop().unwrap_or_default())),
-    _ => Ok(Some(
-      y_octo::merge_updates_v1(&parts)
-        .and_then(|u| u.encode_v1())
-        .map_err(y_err)?,
-    )),
-  }
-}
-async fn load_and_merge_doc_exec(
-  conn: &mut sqlx::PgConnection,
-  ws: &str,
-  doc: &str,
-) -> Result<Option<Vec<u8>>, DomainError> {
-  let sq = sqlx::query_scalar("SELECT blob FROM snapshots WHERE workspace_id = $1 AND guid = $2");
-  let snapshot: Option<Vec<u8>> = sq.bind(ws).bind(doc).fetch_optional(&mut *conn).await.map_err(db_err)?;
-  let uq = sqlx::query_scalar("SELECT blob FROM updates WHERE workspace_id = $1 AND guid = $2 ORDER BY created_at ASC");
-  let updates: Vec<Vec<u8>> = uq.bind(ws).bind(doc).fetch_all(&mut *conn).await.map_err(db_err)?;
-  merge_snapshot_and_updates(snapshot, updates)
-}
+const MAX_MCP_DOC_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MCP_SYSTEM_DOC_BYTES: usize = 64 * 1024 * 1024;
+
 async fn append_doc_update_in(
   tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
   ws: &str,
@@ -828,14 +951,41 @@ async fn open_system_doc_in(
   workspace_id: &str,
   doc_id: &str,
 ) -> Result<(bool, y_octo::Doc, Option<Vec<u8>>), DomainError> {
-  let existing = load_and_merge_doc_exec(tx, workspace_id, doc_id).await?;
-  let existed = existing.is_some();
-  let (doc, sv) = match existing {
-    Some(ref b) if !b.is_empty() => (
-      y_octo::Doc::try_from_binary_v1(b).map_err(y_err)?,
-      Some(y_octo::encode_state_vector_from_update_v1(b).map_err(y_err)?),
-    ),
-    _ => (y_octo::Doc::new(), None),
+  let parts = match crate::doc_sharing::DocSharingService::load_doc_parts_bounded_in(
+    tx,
+    workspace_id,
+    doc_id,
+    MAX_MCP_SYSTEM_DOC_BYTES,
+  )
+  .await
+  {
+    Ok(parts) => parts,
+    Err(ref err) if crate::doc_sharing::is_doc_parts_too_large(err) => {
+      return Err(DomainError::Validation(
+        "Workspace system document exceeds the 64 MiB size limit.".to_owned(),
+      ));
+    }
+    Err(err) => return Err(err),
+  };
+  let existed = parts.is_some();
+  let (doc, sv) = match parts {
+    Some(parts) => tokio::task::spawn_blocking(move || {
+      let Some(merged) = crate::yjs_read::merge_update_parts_bounded(parts, MAX_MCP_SYSTEM_DOC_BYTES).map_err(y_err)?
+      else {
+        return Err(DomainError::Validation(
+          "Workspace system document exceeds the 64 MiB size limit.".to_owned(),
+        ));
+      };
+      if merged.is_empty() {
+        return Ok((y_octo::Doc::new(), None));
+      }
+      let doc = y_octo::Doc::try_from_binary_v1(&merged).map_err(y_err)?;
+      let sv = y_octo::encode_state_vector_from_update_v1(&merged).map_err(y_err)?;
+      Ok((doc, Some(sv)))
+    })
+    .await
+    .map_err(int_err("join open system doc"))??,
+    None => (y_octo::Doc::new(), None),
   };
   Ok((existed, doc, sv))
 }
@@ -991,18 +1141,6 @@ async fn upsert_doc_properties_in(
     return Ok(None);
   }
   finish_system_doc_in(tx, ws, props_id, existed, &doc, before_sv.as_deref(), actor).await
-}
-async fn upsert_workspace_page_in(
-  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-  ws: &str,
-  doc_id: &str,
-  title: &str,
-) -> Result<(), DomainError> {
-  sqlx::query(
-    "INSERT INTO workspace_pages (workspace_id, page_id, mode, blocked, title) VALUES ($1, $2, 0, false, $3) ON CONFLICT (workspace_id, page_id) DO UPDATE SET title = EXCLUDED.title",
-  )
-  .bind(ws).bind(doc_id).bind(title).execute(&mut **tx).await.map_err(db_err)?;
-  Ok(())
 }
 fn row_to_view(row: sqlx::postgres::PgRow, now: DateTime<Utc>) -> McpCredentialView {
   let access_mode_str: String = row.get("access_mode");
@@ -1697,22 +1835,129 @@ fn mutate_doc_body_delta(merged_existing: &[u8], body_markdown: &str) -> Result<
   let full_after = doc.encode_update_v1().map_err(int_err("encode doc after body"))?;
   diff_yjs_v1(&full_after, &before_sv, "diff doc body")
 }
-fn extract_title_from_blocks(blocks: &y_octo::Map, page_id: &str) -> Option<String> {
-  let y_octo::Value::Map(page) = blocks.get(page_id)? else {
-    return None;
+fn read_map_str(map: y_octo::ReadMap<'_>, key: &str) -> Option<String> {
+  map
+    .get(key)
+    .and_then(y_octo::ReadValue::as_any)
+    .and_then(|a| a.as_str())
+    .map(str::to_owned)
+}
+fn read_map_bool(map: y_octo::ReadMap<'_>, key: &str) -> bool {
+  map
+    .get(key)
+    .and_then(y_octo::ReadValue::as_any)
+    .and_then(|a| a.as_bool())
+    == Some(true)
+}
+fn read_ytext_str(map: y_octo::ReadMap<'_>, key: &str) -> String {
+  match map.get(key) {
+    Some(y_octo::ReadValue::Text(t)) => t.to_string(),
+    _ => String::new(),
+  }
+}
+fn read_array_child_ids(map: y_octo::ReadMap<'_>) -> Vec<String> {
+  let Some(arr) = map.get("sys:children").and_then(y_octo::ReadValue::as_array) else {
+    return Vec::new();
   };
-  let y_octo::Value::Text(t) = page.get("prop:title")? else {
+  arr
+    .iter()
+    .filter_map(|v| v.as_any().and_then(|a| a.as_str()).map(str::to_owned))
+    .collect()
+}
+fn find_single_page_id_read(blocks: y_octo::ReadMap<'_>) -> Option<String> {
+  let mut pages = Vec::new();
+  for (k, v) in blocks.iter() {
+    if let Some(m) = v.as_map()
+      && read_map_str(m, "sys:flavour").as_deref() == Some("affine:page")
+    {
+      pages.push(k.to_owned());
+    }
+  }
+  if pages.len() != 1 {
+    return None;
+  }
+  Some(pages.remove(0))
+}
+fn find_primary_note_id_read(blocks: y_octo::ReadMap<'_>, page_id: &str) -> Option<String> {
+  let page = blocks.get(page_id).and_then(y_octo::ReadValue::as_map)?;
+  let mut first_note = None;
+  for cid in read_array_child_ids(page) {
+    if let Some(m) = blocks.get(&cid).and_then(y_octo::ReadValue::as_map)
+      && read_map_str(m, "sys:flavour").as_deref() == Some("affine:note")
+    {
+      if first_note.is_none() {
+        first_note = Some(cid.clone());
+      }
+      if read_map_str(m, "prop:displayMode").as_deref() != Some("edgeless") {
+        return Some(cid);
+      }
+    }
+  }
+  first_note
+}
+fn reversible_image_source_read(blocks: y_octo::ReadMap<'_>, block_id: &str) -> Option<String> {
+  let m = blocks.get(block_id).and_then(y_octo::ReadValue::as_map)?;
+  (read_map_str(m, "sys:flavour").as_deref() == Some("affine:image") && read_array_child_ids(m).is_empty())
+    .then(|| read_map_str(m, "prop:sourceId").filter(|s| !s.is_empty()))
+    .flatten()
+}
+fn is_editable_subtree_read_inner(
+  blocks: y_octo::ReadMap<'_>,
+  block_id: &str,
+  depth: usize,
+  visited: &mut HashSet<String>,
+  require_list: bool,
+) -> bool {
+  if depth > 32 || !visited.insert(block_id.to_owned()) {
+    return false;
+  }
+  let Some(m) = blocks.get(block_id).and_then(y_octo::ReadValue::as_map) else {
+    return false;
+  };
+  let flavour = read_map_str(m, "sys:flavour");
+  if require_list && flavour.as_deref() != Some("affine:list") {
+    return false;
+  }
+  let cids = read_array_child_ids(m);
+  let text = read_ytext_str(m, "prop:text");
+  match flavour.as_deref() {
+    Some("affine:paragraph") => {
+      let ptype = read_map_str(m, "prop:type").unwrap_or_else(|| "text".to_owned());
+      cids.is_empty()
+        && matches!(
+          ptype.as_str(),
+          "text" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "quote"
+        )
+        && !text.is_empty()
+        && !text.contains("\n\n")
+        && (ptype == "text" || !text.contains('\n'))
+    }
+    Some("affine:list") => {
+      matches!(
+        read_map_str(m, "prop:type").as_deref().unwrap_or("bulleted"),
+        "bulleted" | "numbered" | "todo"
+      ) && !text.contains('\n')
+        && cids
+          .iter()
+          .all(|cid| is_editable_subtree_read_inner(blocks, cid, depth + 1, visited, true))
+    }
+    Some("affine:code") => cids.is_empty() && !text.lines().any(|l| l.trim().starts_with("```")),
+    Some("affine:divider") => cids.is_empty(),
+    _ => false,
+  }
+}
+fn is_editable_subtree_read(blocks: y_octo::ReadMap<'_>, block_id: &str) -> bool {
+  is_editable_subtree_read_inner(blocks, block_id, 0, &mut HashSet::new(), false)
+}
+fn extract_title_from_read_blocks(blocks: y_octo::ReadMap<'_>, page_id: &str) -> Option<String> {
+  let page = blocks.get(page_id).and_then(y_octo::ReadValue::as_map)?;
+  let y_octo::ReadValue::Text(t) = page.get("prop:title")? else {
     return None;
   };
   Some(t.to_string())
 }
-fn extract_title_from_yjs(blob: &[u8]) -> Option<String> {
-  let doc = y_octo::Doc::try_from_binary_v1(blob).ok()?;
-  let blocks = doc.get_or_create_map("blocks").ok()?;
-  extract_title_from_blocks(&blocks, &find_single_page_id(&blocks).ok()?)
-}
-fn render_list_lines(
-  blocks: &y_octo::Map,
+fn render_list_lines_read(
+  blocks: y_octo::ReadMap<'_>,
   block_id: &str,
   list_depth: usize,
   depth: usize,
@@ -1722,41 +1967,46 @@ fn render_list_lines(
   if depth > 64 || !visited.insert(block_id.to_owned()) {
     return;
   }
-  let Some(y_octo::Value::Map(m)) = blocks.get(block_id) else {
+  let Some(m) = blocks.get(block_id).and_then(y_octo::ReadValue::as_map) else {
     return;
   };
-  if map_str(&m, "sys:flavour").as_deref() != Some("affine:list") {
+  if read_map_str(m, "sys:flavour").as_deref() != Some("affine:list") {
     return;
   }
-  let prefix = match map_str(&m, "prop:type").as_deref() {
+  let prefix = match read_map_str(m, "prop:type").as_deref() {
     Some("numbered") => "1. ",
-    Some("todo") if map_bool(&m, "prop:checked") => "- [x] ",
+    Some("todo") if read_map_bool(m, "prop:checked") => "- [x] ",
     Some("todo") => "- [ ] ",
     _ => "- ",
   };
   lines.push(format!(
     "{}{prefix}{}",
     "  ".repeat(list_depth),
-    ytext_str(&m, "prop:text")
+    read_ytext_str(m, "prop:text")
   ));
-  for cid in array_child_ids(&m) {
-    render_list_lines(blocks, &cid, list_depth + 1, depth + 1, visited, lines);
+  for cid in read_array_child_ids(m) {
+    render_list_lines_read(blocks, &cid, list_depth + 1, depth + 1, visited, lines);
   }
 }
-fn render_block_tree(blocks: &y_octo::Map, block_id: &str, visited: &mut HashSet<String>, out: &mut Vec<String>) {
-  let Some(y_octo::Value::Map(m)) = blocks.get(block_id) else {
+fn render_block_tree_read(
+  blocks: y_octo::ReadMap<'_>,
+  block_id: &str,
+  visited: &mut HashSet<String>,
+  out: &mut Vec<String>,
+) {
+  let Some(m) = blocks.get(block_id).and_then(y_octo::ReadValue::as_map) else {
     return;
   };
-  match map_str(&m, "sys:flavour").as_deref() {
+  match read_map_str(m, "sys:flavour").as_deref() {
     Some("affine:list") => {
       let mut lines = Vec::new();
-      render_list_lines(blocks, block_id, 0, 0, visited, &mut lines);
+      render_list_lines_read(blocks, block_id, 0, 0, visited, &mut lines);
       if !lines.is_empty() {
         out.push(lines.join("\n"));
       }
     }
     Some("affine:paragraph") if visited.insert(block_id.to_owned()) => {
-      let prefix = match map_str(&m, "prop:type").as_deref() {
+      let prefix = match read_map_str(m, "prop:type").as_deref() {
         Some("h1") => "# ",
         Some("h2") => "## ",
         Some("h3") => "### ",
@@ -1766,7 +2016,7 @@ fn render_block_tree(blocks: &y_octo::Map, block_id: &str, visited: &mut HashSet
         Some("quote") => "> ",
         _ => "",
       };
-      let text = ytext_str(&m, "prop:text");
+      let text = read_ytext_str(m, "prop:text");
       let line = if prefix.is_empty() {
         text
           .split('\n')
@@ -1789,41 +2039,42 @@ fn render_block_tree(blocks: &y_octo::Map, block_id: &str, visited: &mut HashSet
     }
     Some("affine:code") if visited.insert(block_id.to_owned()) => out.push(format!(
       "```{}\n{}\n```",
-      map_str(&m, "prop:language").unwrap_or_default(),
-      ytext_str(&m, "prop:text")
+      read_map_str(m, "prop:language").unwrap_or_default(),
+      read_ytext_str(m, "prop:text")
     )),
     Some("affine:divider") if visited.insert(block_id.to_owned()) => out.push("---".to_owned()),
     Some("affine:image") if visited.insert(block_id.to_owned()) => {
-      if let Some(src) = map_str(&m, "prop:sourceId") {
-        out.push(format!("![{}]({src})", map_str(&m, "prop:caption").unwrap_or_default()));
+      if let Some(src) = read_map_str(m, "prop:sourceId") {
+        out.push(format!(
+          "![{}]({src})",
+          read_map_str(m, "prop:caption").unwrap_or_default()
+        ));
       }
     }
     _ => {}
   }
 }
 fn extract_title_and_markdown_from_yjs(blob: &[u8]) -> (Option<String>, String) {
-  let Some(doc) = y_octo::Doc::try_from_binary_v1(blob).ok() else {
+  let Ok(doc) = crate::yjs_read::load_yjs_doc(Arc::<[u8]>::from(blob)) else {
     return (None, String::new());
   };
-  let Ok(blocks) = doc.get_or_create_map("blocks") else {
+  let Some(blocks) = doc.map("blocks") else {
     return (None, String::new());
   };
-  let Ok(page_id) = find_single_page_id(&blocks) else {
+  let Some(page_id) = find_single_page_id_read(blocks) else {
     return (None, String::new());
   };
-  let title_opt = extract_title_from_blocks(&blocks, &page_id);
-  let body = find_primary_note_id(&blocks, &page_id)
-    .and_then(|nid| match blocks.get(&nid)? {
-      y_octo::Value::Map(note) => {
-        let (mut parts, mut visited) = (Vec::new(), HashSet::new());
-        for cid in array_child_ids(&note) {
-          if is_editable_subtree(&blocks, &cid) || reversible_image_source(&blocks, &cid).is_some() {
-            render_block_tree(&blocks, &cid, &mut visited, &mut parts);
-          }
+  let title_opt = extract_title_from_read_blocks(blocks, &page_id);
+  let body = find_primary_note_id_read(blocks, &page_id)
+    .and_then(|nid| {
+      let note = blocks.get(&nid).and_then(y_octo::ReadValue::as_map)?;
+      let (mut parts, mut visited) = (Vec::new(), HashSet::new());
+      for cid in read_array_child_ids(note) {
+        if is_editable_subtree_read(blocks, &cid) || reversible_image_source_read(blocks, &cid).is_some() {
+          render_block_tree_read(blocks, &cid, &mut visited, &mut parts);
         }
-        Some(parts.join("\n\n"))
       }
-      _ => None,
+      Some(parts.join("\n\n"))
     })
     .unwrap_or_default();
   let title = title_opt.as_deref().unwrap_or("");
@@ -1834,4 +2085,240 @@ fn extract_title_and_markdown_from_yjs(blob: &[u8]) -> (Option<String>, String) 
     (false, false) => format!("# {title}\n\n{body}"),
   };
   (title_opt, md)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn read_map_and_mutable_map_block_predicates_match_1_to_1() {
+    use y_octo::{Any, Doc};
+
+    let doc = Doc::with_client(901);
+    let mut blocks = doc.get_or_create_map("blocks").unwrap();
+
+    let add_children = |doc: &Doc, m: &mut y_octo::Map, ids: &[&str]| {
+      let mut arr = doc.create_array().unwrap();
+      for id in ids {
+        arr.push(Any::String((*id).into())).unwrap();
+      }
+      m.insert("sys:children".to_owned(), arr).unwrap();
+    };
+    let add_text = |doc: &Doc, m: &mut y_octo::Map, key: &str, val: &str| {
+      let mut t = doc.create_text().unwrap();
+      if !val.is_empty() {
+        t.insert(0, val).unwrap();
+      }
+      m.insert(key.to_owned(), t).unwrap();
+    };
+
+    // Page + two notes (first edgeless, second primary page note).
+    let mut page = doc.create_map().unwrap();
+    page
+      .insert("sys:flavour".to_owned(), Any::String("affine:page".into()))
+      .unwrap();
+    add_text(&doc, &mut page, "prop:title", "Parity Page");
+    add_children(&doc, &mut page, &["note-edgeless", "note-primary"]);
+    blocks.insert("page-1".to_owned(), page).unwrap();
+
+    let mut note_edgeless = doc.create_map().unwrap();
+    note_edgeless
+      .insert("sys:flavour".to_owned(), Any::String("affine:note".into()))
+      .unwrap();
+    note_edgeless
+      .insert("prop:displayMode".to_owned(), Any::String("edgeless".into()))
+      .unwrap();
+    add_children(&doc, &mut note_edgeless, &[]);
+    blocks.insert("note-edgeless".to_owned(), note_edgeless).unwrap();
+
+    let all_block_ids = [
+      "p-text",
+      "p-h1",
+      "p-h2",
+      "p-h3",
+      "p-h4",
+      "p-h5",
+      "p-h6",
+      "p-quote",
+      "p-double-nl",
+      "p-heading-nl",
+      "list-bullet",
+      "list-num",
+      "list-todo",
+      "code-ok",
+      "code-fence",
+      "divider-ok",
+      "img-rev",
+      "img-children",
+      "img-child-para",
+      "unknown-block",
+    ];
+
+    let mut note_primary = doc.create_map().unwrap();
+    note_primary
+      .insert("sys:flavour".to_owned(), Any::String("affine:note".into()))
+      .unwrap();
+    note_primary
+      .insert("prop:displayMode".to_owned(), Any::String("both".into()))
+      .unwrap();
+    add_children(&doc, &mut note_primary, &all_block_ids);
+    blocks.insert("note-primary".to_owned(), note_primary).unwrap();
+
+    // Paragraphs: text, h1..h6, quote, double newline (non-editable), heading with newline (non-editable).
+    for (id, ptype, body) in [
+      ("p-text", "text", "plain paragraph\nwith single break"),
+      ("p-h1", "h1", "Heading 1"),
+      ("p-h2", "h2", "Heading 2"),
+      ("p-h3", "h3", "Heading 3"),
+      ("p-h4", "h4", "Heading 4"),
+      ("p-h5", "h5", "Heading 5"),
+      ("p-h6", "h6", "Heading 6"),
+      ("p-quote", "quote", "Quoted line"),
+      ("p-double-nl", "text", "para one\n\npara two"),
+      ("p-heading-nl", "h2", "Heading\nwith break"),
+    ] {
+      let mut p = doc.create_map().unwrap();
+      p.insert("sys:flavour".to_owned(), Any::String("affine:paragraph".into()))
+        .unwrap();
+      p.insert("prop:type".to_owned(), Any::String(ptype.into())).unwrap();
+      add_text(&doc, &mut p, "prop:text", body);
+      add_children(&doc, &mut p, &[]);
+      blocks.insert(id.to_owned(), p).unwrap();
+    }
+
+    // Nested lists: bulleted -> numbered -> todo.
+    let mut l_todo = doc.create_map().unwrap();
+    l_todo
+      .insert("sys:flavour".to_owned(), Any::String("affine:list".into()))
+      .unwrap();
+    l_todo
+      .insert("prop:type".to_owned(), Any::String("todo".into()))
+      .unwrap();
+    l_todo.insert("prop:checked".to_owned(), Any::True).unwrap();
+    add_text(&doc, &mut l_todo, "prop:text", "todo leaf");
+    add_children(&doc, &mut l_todo, &[]);
+    blocks.insert("list-todo".to_owned(), l_todo).unwrap();
+
+    let mut l_num = doc.create_map().unwrap();
+    l_num
+      .insert("sys:flavour".to_owned(), Any::String("affine:list".into()))
+      .unwrap();
+    l_num
+      .insert("prop:type".to_owned(), Any::String("numbered".into()))
+      .unwrap();
+    add_text(&doc, &mut l_num, "prop:text", "numbered mid");
+    add_children(&doc, &mut l_num, &["list-todo"]);
+    blocks.insert("list-num".to_owned(), l_num).unwrap();
+
+    let mut l_bullet = doc.create_map().unwrap();
+    l_bullet
+      .insert("sys:flavour".to_owned(), Any::String("affine:list".into()))
+      .unwrap();
+    l_bullet
+      .insert("prop:type".to_owned(), Any::String("bulleted".into()))
+      .unwrap();
+    add_text(&doc, &mut l_bullet, "prop:text", "bullet root");
+    add_children(&doc, &mut l_bullet, &["list-num"]);
+    blocks.insert("list-bullet".to_owned(), l_bullet).unwrap();
+
+    // Code blocks: editable vs containing backtick fence.
+    for (id, body) in [("code-ok", "fn main() {}"), ("code-fence", "let x = 1;\n```rust\n")] {
+      let mut c = doc.create_map().unwrap();
+      c.insert("sys:flavour".to_owned(), Any::String("affine:code".into()))
+        .unwrap();
+      add_text(&doc, &mut c, "prop:text", body);
+      add_children(&doc, &mut c, &[]);
+      blocks.insert(id.to_owned(), c).unwrap();
+    }
+
+    // Divider.
+    let mut div = doc.create_map().unwrap();
+    div
+      .insert("sys:flavour".to_owned(), Any::String("affine:divider".into()))
+      .unwrap();
+    add_children(&doc, &mut div, &[]);
+    blocks.insert("divider-ok".to_owned(), div).unwrap();
+
+    // Images: reversible (no children) vs non-reversible (with child).
+    let mut img_rev = doc.create_map().unwrap();
+    img_rev
+      .insert("sys:flavour".to_owned(), Any::String("affine:image".into()))
+      .unwrap();
+    img_rev
+      .insert("prop:sourceId".to_owned(), Any::String("blob-rev-1".into()))
+      .unwrap();
+    add_children(&doc, &mut img_rev, &[]);
+    blocks.insert("img-rev".to_owned(), img_rev).unwrap();
+
+    let mut img_child_para = doc.create_map().unwrap();
+    img_child_para
+      .insert("sys:flavour".to_owned(), Any::String("affine:paragraph".into()))
+      .unwrap();
+    add_text(&doc, &mut img_child_para, "prop:text", "nested");
+    add_children(&doc, &mut img_child_para, &[]);
+    blocks.insert("img-child-para".to_owned(), img_child_para).unwrap();
+
+    let mut img_children = doc.create_map().unwrap();
+    img_children
+      .insert("sys:flavour".to_owned(), Any::String("affine:image".into()))
+      .unwrap();
+    img_children
+      .insert("prop:sourceId".to_owned(), Any::String("blob-nonrev".into()))
+      .unwrap();
+    add_children(&doc, &mut img_children, &["img-child-para"]);
+    blocks.insert("img-children".to_owned(), img_children).unwrap();
+
+    // Unknown flavour block.
+    let mut unk = doc.create_map().unwrap();
+    unk
+      .insert("sys:flavour".to_owned(), Any::String("affine:database".into()))
+      .unwrap();
+    add_children(&doc, &mut unk, &[]);
+    blocks.insert("unknown-block".to_owned(), unk).unwrap();
+
+    let bin = doc.encode_update_v1().unwrap();
+    let read_doc = crate::yjs_read::load_yjs_doc(Arc::<[u8]>::from(bin)).expect("decode ReadDoc");
+    let read_blocks = read_doc.map("blocks").expect("blocks ReadMap");
+
+    assert_eq!(find_single_page_id_read(read_blocks), find_single_page_id(&blocks).ok());
+    let page_id = find_single_page_id_read(read_blocks).expect("single page");
+    assert_eq!(
+      find_primary_note_id_read(read_blocks, &page_id),
+      find_primary_note_id(&blocks, &page_id)
+    );
+    assert_eq!(
+      find_primary_note_id_read(read_blocks, &page_id).as_deref(),
+      Some("note-primary")
+    );
+
+    for block_id in all_block_ids {
+      assert_eq!(
+        is_editable_subtree_read(read_blocks, block_id),
+        is_editable_subtree(&blocks, block_id),
+        "is_editable_subtree mismatch for {block_id}"
+      );
+      assert_eq!(
+        reversible_image_source_read(read_blocks, block_id),
+        reversible_image_source(&blocks, block_id),
+        "reversible_image_source mismatch for {block_id}"
+      );
+    }
+
+    // Spot-check key expected truths so both sides can't silently agree on wrong values.
+    assert!(is_editable_subtree_read(read_blocks, "p-text"));
+    assert!(is_editable_subtree_read(read_blocks, "p-h6"));
+    assert!(!is_editable_subtree_read(read_blocks, "p-double-nl"));
+    assert!(!is_editable_subtree_read(read_blocks, "p-heading-nl"));
+    assert!(is_editable_subtree_read(read_blocks, "list-bullet"));
+    assert!(is_editable_subtree_read(read_blocks, "code-ok"));
+    assert!(!is_editable_subtree_read(read_blocks, "code-fence"));
+    assert!(is_editable_subtree_read(read_blocks, "divider-ok"));
+    assert!(!is_editable_subtree_read(read_blocks, "unknown-block"));
+    assert_eq!(
+      reversible_image_source_read(read_blocks, "img-rev").as_deref(),
+      Some("blob-rev-1")
+    );
+    assert_eq!(reversible_image_source_read(read_blocks, "img-children"), None);
+  }
 }

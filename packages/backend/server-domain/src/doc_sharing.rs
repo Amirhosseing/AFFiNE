@@ -112,6 +112,17 @@ pub fn is_empty_doc_bin(bin: &[u8]) -> bool {
   bin.is_empty() || (bin.len() == 1 && bin[0] == 0) || (bin.len() == 2 && bin[0] == 0 && bin[1] == 0)
 }
 
+pub const MAX_PUBLIC_ROOT_DOC_BYTES: usize = 16 * 1024 * 1024;
+pub const DOC_PARTS_TOO_LARGE_MSG: &str = "root_doc_too_large";
+
+pub fn doc_parts_too_large_err() -> DomainError {
+  DomainError::Internal(DOC_PARTS_TOO_LARGE_MSG.to_owned())
+}
+
+pub fn is_doc_parts_too_large(err: &DomainError) -> bool {
+  matches!(err, DomainError::Internal(msg) if msg == DOC_PARTS_TOO_LARGE_MSG)
+}
+
 /// Extracts logical `pageId -> subdoc guid` aliases from a workspace root doc.
 pub fn extract_root_doc_id_aliases(root_doc_bin: &[u8]) -> Result<HashMap<String, String>, DomainError> {
   extract_root_doc_id_aliases_with_limits(root_doc_bin, y_octo::ReadLimits::default())
@@ -124,65 +135,80 @@ fn extract_root_doc_id_aliases_with_limits(
   if is_empty_doc_bin(root_doc_bin) {
     return Ok(HashMap::new());
   }
-  match y_octo::ReadDoc::from_full_update_v1_with_limits(root_doc_bin.to_vec(), limits) {
-    Ok(doc) => Ok(extract_aliases_from_read_doc(&doc)),
-    Err(y_octo::ReadError::IncompleteSnapshot(_)) => {
-      let doc = y_octo::Doc::try_from_binary_v1(root_doc_bin)
-        .map_err(|e| DomainError::Internal(format!("decode root doc for aliases: {e}")))?;
-      Ok(extract_aliases_from_doc(&doc))
+  let doc =
+    crate::yjs_read::load_yjs_doc_with_limits(Arc::<[u8]>::from(root_doc_bin), limits).map_err(|err| match err {
+      y_octo::ReadError::ResourceLimit(limit_err) => {
+        DomainError::Internal(format!("[affine-doc:resource_limit] {limit_err}"))
+      }
+      other => DomainError::Internal(format!("read root doc for aliases: {other}")),
+    })?;
+  Ok(extract_aliases(&doc))
+}
+
+fn merge_parts_bounded(
+  workspace_id: &str,
+  doc_id: &str,
+  parts: Vec<Vec<u8>>,
+  max_bytes: usize,
+) -> Result<Vec<u8>, DomainError> {
+  let total_input = parts
+    .iter()
+    .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
+    .unwrap_or(usize::MAX);
+  match crate::yjs_read::merge_update_parts_bounded(parts, max_bytes)
+    .map_err(|e| DomainError::Internal(format!("merge doc updates: {e}")))?
+  {
+    Some(merged) => Ok(merged),
+    None => {
+      tracing::warn!(
+        workspace_id = %workspace_id,
+        doc_id = %doc_id,
+        total_bytes = total_input,
+        max_bytes,
+        "rejecting merged document binary exceeding byte limit"
+      );
+      Err(doc_parts_too_large_err())
     }
-    Err(err @ y_octo::ReadError::ResourceLimit(_)) => {
-      Err(DomainError::Internal(format!("[affine-doc:resource_limit] {err}")))
-    }
-    Err(e) => Err(DomainError::Internal(format!("read root doc for aliases: {e}"))),
   }
 }
 
-fn extract_aliases_from_read_doc(doc: &y_octo::ReadDoc) -> HashMap<String, String> {
+async fn merge_and_extract_root_doc_id_aliases(
+  workspace_id: &str,
+  parts: Vec<Vec<u8>>,
+  max_bytes: usize,
+) -> Result<HashMap<String, String>, DomainError> {
+  let ws_id = workspace_id.to_owned();
+  crate::yjs_read::run_with_doc_decode_permit(move || {
+    let merged = merge_parts_bounded(&ws_id, &ws_id, parts, max_bytes)?;
+    extract_root_doc_id_aliases(&merged)
+  })
+  .await
+}
+
+fn extract_aliases(doc: &y_octo::ReadDoc) -> HashMap<String, String> {
   let mut aliases = HashMap::new();
   let Some(meta) = doc.map("meta") else {
     return aliases;
   };
-  let Some(y_octo::ReadValue::Array(pages)) = meta.get("pages") else {
+  let Some(pages) = meta.get("pages").and_then(y_octo::ReadValue::as_array) else {
     return aliases;
   };
   let Some(spaces) = doc.map("spaces") else {
     return aliases;
   };
   for entry in pages.iter() {
-    let y_octo::ReadValue::Map(page) = entry else {
+    let Some(page) = entry.as_map() else {
       continue;
     };
-    let Some(id) = page.get("id").and_then(|v| v.as_any()).and_then(|a| a.as_str()) else {
+    let Some(id) = page
+      .get("id")
+      .and_then(y_octo::ReadValue::as_any)
+      .and_then(|a| a.as_str())
+    else {
       continue;
     };
     if let Some(y_octo::ReadValue::Doc { guid, .. }) = spaces.get(id) {
-      aliases.insert(id.to_string(), guid.to_string());
-    }
-  }
-  aliases
-}
-
-fn extract_aliases_from_doc(doc: &y_octo::Doc) -> HashMap<String, String> {
-  let mut aliases = HashMap::new();
-  let Ok(meta) = doc.get_map("meta") else {
-    return aliases;
-  };
-  let Some(y_octo::Value::Array(pages)) = meta.get("pages") else {
-    return aliases;
-  };
-  let Ok(spaces) = doc.get_map("spaces") else {
-    return aliases;
-  };
-  for entry in pages.iter() {
-    let y_octo::Value::Map(page) = entry else {
-      continue;
-    };
-    let Some(y_octo::Value::Any(y_octo::Any::String(id))) = page.get("id") else {
-      continue;
-    };
-    if let Some(y_octo::Value::Doc(subdoc)) = spaces.get(&id) {
-      aliases.insert(id, subdoc.guid().to_string());
+      aliases.insert(id.to_owned(), guid.to_owned());
     }
   }
   aliases
@@ -261,60 +287,98 @@ mod doc_cursor_tests {
   }
 }
 
-fn build_public_root_doc(
-  root_doc_bin: &[u8],
-  public_docs: &[(String, Option<String>)],
-) -> Result<Vec<u8>, DomainError> {
-  let src = if is_empty_doc_bin(root_doc_bin) {
-    y_octo::Doc::default()
-  } else {
-    y_octo::Doc::try_from_binary_v1(root_doc_bin)
-      .map_err(|e| DomainError::Internal(format!("decode workspace root doc: {e}")))?
+#[derive(Default)]
+struct PublicRootDocSource {
+  aliases: HashMap<String, String>,
+  scalars: Vec<(&'static str, y_octo::Any)>,
+  block_versions_any: Option<y_octo::Any>,
+  block_versions_map: Option<Vec<(String, y_octo::Any)>>,
+  existing_pages: HashMap<String, (Option<String>, Option<i64>)>,
+}
+
+fn parse_public_root_source(root_doc_bin: &[u8]) -> Result<PublicRootDocSource, DomainError> {
+  if is_empty_doc_bin(root_doc_bin) {
+    return Ok(PublicRootDocSource::default());
+  }
+  let src = crate::yjs_read::load_yjs_doc(Arc::<[u8]>::from(root_doc_bin)).map_err(|err| match err {
+    y_octo::ReadError::ResourceLimit(limit_err) => {
+      DomainError::Internal(format!("[affine-doc:resource_limit] {limit_err}"))
+    }
+    other => DomainError::Internal(format!("decode workspace root doc: {other}")),
+  })?;
+
+  let mut out = PublicRootDocSource {
+    aliases: extract_aliases(&src),
+    ..PublicRootDocSource::default()
   };
 
+  if let Some(src_meta) = src.map("meta") {
+    for key in ["name", "avatar", "workspaceVersion"] {
+      if let Some(val) = src_meta.get(key).and_then(y_octo::ReadValue::as_any) {
+        out.scalars.push((key, val.to_owned()));
+      }
+    }
+    if let Some(val) = src_meta.get("blockVersions").and_then(y_octo::ReadValue::as_any) {
+      out.block_versions_any = Some(val.to_owned());
+    } else if let Some(bv) = src_meta.get("blockVersions").and_then(y_octo::ReadValue::as_map) {
+      let mut entries = Vec::new();
+      for (k, v) in bv.iter() {
+        if let Some(any) = v.as_any() {
+          entries.push((k.to_owned(), any.to_owned()));
+        }
+      }
+      out.block_versions_map = Some(entries);
+    }
+    if let Some(pages) = src_meta.get("pages").and_then(y_octo::ReadValue::as_array) {
+      for entry in pages.iter() {
+        let Some(page) = entry.as_map() else {
+          continue;
+        };
+        let Some(id) = page
+          .get("id")
+          .and_then(y_octo::ReadValue::as_any)
+          .and_then(|a| a.as_str())
+        else {
+          continue;
+        };
+        let title = page
+          .get("title")
+          .and_then(y_octo::ReadValue::as_any)
+          .and_then(|a| a.as_str())
+          .map(str::to_owned);
+        let create_date = page
+          .get("createDate")
+          .and_then(y_octo::ReadValue::as_any)
+          .and_then(|a| a.as_i64().or_else(|| a.as_f64().map(|f| f as i64)));
+        out.existing_pages.insert(id.to_owned(), (title, create_date));
+      }
+    }
+  }
+
+  Ok(out)
+}
+
+fn build_public_root_doc_from_source(
+  source: &PublicRootDocSource,
+  public_docs: &[(String, Option<String>)],
+) -> Result<Vec<u8>, DomainError> {
   let out = y_octo::Doc::default();
   let mut out_meta = out
     .get_or_create_map("meta")
     .map_err(|e| DomainError::Internal(format!("create public root meta map: {e}")))?;
 
-  let mut existing_pages: HashMap<String, (Option<String>, Option<i64>)> = HashMap::new();
-  if let Ok(src_meta) = src.get_map("meta") {
-    for key in ["name", "avatar", "workspaceVersion", "blockVersions"] {
-      if let Some(y_octo::Value::Any(val)) = src_meta.get(key) {
-        let _ = out_meta.insert(key.to_owned(), val);
-      } else if key == "blockVersions"
-        && let Some(y_octo::Value::Map(bv)) = src_meta.get(key)
-        && let Ok(mut bv_map) = out.create_map()
-      {
-        for (k, v) in bv.iter() {
-          if let y_octo::Value::Any(any) = v {
-            let _ = bv_map.insert(k, any);
-          }
-        }
-        let _ = out_meta.insert("blockVersions".to_owned(), bv_map);
-      }
+  for (key, val) in &source.scalars {
+    let _ = out_meta.insert((*key).to_owned(), val.clone());
+  }
+  if let Some(val) = &source.block_versions_any {
+    let _ = out_meta.insert("blockVersions".to_owned(), val.clone());
+  } else if let Some(entries) = &source.block_versions_map
+    && let Ok(mut bv_map) = out.create_map()
+  {
+    for (k, v) in entries {
+      let _ = bv_map.insert(k.clone(), v.clone());
     }
-    if let Some(y_octo::Value::Array(pages)) = src_meta.get("pages") {
-      for entry in pages.iter() {
-        let y_octo::Value::Map(page) = entry else {
-          continue;
-        };
-        let Some(y_octo::Value::Any(y_octo::Any::String(id))) = page.get("id") else {
-          continue;
-        };
-        let title = match page.get("title") {
-          Some(y_octo::Value::Any(y_octo::Any::String(s))) => Some(s),
-          _ => None,
-        };
-        let create_date = match page.get("createDate") {
-          Some(y_octo::Value::Any(y_octo::Any::Integer(n))) => Some(i64::from(n)),
-          Some(y_octo::Value::Any(y_octo::Any::BigInt64(n))) => Some(n),
-          Some(y_octo::Value::Any(y_octo::Any::Float64(f))) => Some(f.0 as i64),
-          _ => None,
-        };
-        existing_pages.insert(id, (title, create_date));
-      }
-    }
+    let _ = out_meta.insert("blockVersions".to_owned(), bv_map);
   }
 
   let mut out_pages = out
@@ -329,7 +393,7 @@ fn build_public_root_doc(
       .create_map()
       .map_err(|e| DomainError::Internal(format!("create public page map: {e}")))?;
     let _ = page_map.insert("id".to_owned(), y_octo::Any::String(doc_id.clone()));
-    let (existing_title, create_date) = existing_pages.get(doc_id).cloned().unwrap_or((None, None));
+    let (existing_title, create_date) = source.existing_pages.get(doc_id).cloned().unwrap_or((None, None));
     let title = override_title
       .as_deref()
       .filter(|s| !s.is_empty())
@@ -427,13 +491,39 @@ impl DocSharingService {
     Ok(used_storage > grant.limits.storage_quota_bytes)
   }
 
-  /// Loads merged Yjs document bytes (`snapshots` + `updates`) inside an
-  /// existing transaction.
-  pub(crate) async fn load_merged_doc_binary_in(
+  /// Checks total stored byte size before reading `snapshots.blob` and
+  /// `updates.blob`, rejecting oversized documents with `root_doc_too_large`
+  /// before any blob I/O or Yjs merge occurs.
+  pub async fn load_doc_parts_bounded_in(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: &str,
     doc_id: &str,
-  ) -> Result<Option<Vec<u8>>, DomainError> {
+    max_bytes: usize,
+  ) -> Result<Option<Vec<Vec<u8>>>, DomainError> {
+    let total_bytes: i64 = sqlx::query_scalar(
+      r#"SELECT COALESCE((SELECT octet_length(blob)::bigint FROM snapshots WHERE workspace_id = $1 AND guid = $2), 0)
+              + COALESCE((SELECT COALESCE(SUM(octet_length(blob)), 0)::bigint FROM updates WHERE workspace_id = $1 AND guid = $2), 0)"#,
+    )
+    .bind(workspace_id)
+    .bind(doc_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| DomainError::Internal(format!("measure doc binary size: {e}")))?;
+
+    if total_bytes as usize > max_bytes {
+      tracing::warn!(
+        workspace_id = %workspace_id,
+        doc_id = %doc_id,
+        total_bytes,
+        max_bytes,
+        "rejecting document parts read exceeding byte limit"
+      );
+      return Err(doc_parts_too_large_err());
+    }
+    if total_bytes == 0 {
+      return Ok(None);
+    }
+
     let snapshot: Option<Vec<u8>> =
       sqlx::query_scalar("SELECT blob FROM snapshots WHERE workspace_id = $1 AND guid = $2")
         .bind(workspace_id)
@@ -450,31 +540,48 @@ impl DocSharingService {
         .map_err(|e| DomainError::Internal(format!("load doc updates: {e}")))?;
 
     let mut parts = Vec::with_capacity(updates.len() + usize::from(snapshot.is_some()));
-    if let Some(snap) = snapshot {
+    if let Some(snap) = snapshot
+      && !snap.is_empty()
+    {
       parts.push(snap);
     }
-    parts.extend(updates);
+    for upd in updates {
+      if !upd.is_empty() {
+        parts.push(upd);
+      }
+    }
     if parts.is_empty() {
       return Ok(None);
     }
-    if parts.len() == 1 {
-      return Ok(Some(parts.remove(0)));
-    }
-    let merged = y_octo::merge_updates_v1(parts)
-      .and_then(|u| u.encode_v1())
-      .map_err(|e| DomainError::Internal(format!("merge doc updates: {e}")))?;
-    Ok(Some(merged))
+    Ok(Some(parts))
   }
 
   pub async fn get_doc_id_aliases(&self, workspace_id: &str) -> Result<HashMap<String, String>, DomainError> {
+    tracing::debug!(
+      target: "affine::doc_sharing::alias",
+      workspace_id = %workspace_id,
+      "resolving legacy workspace root doc aliases"
+    );
     let mut tx = self
       .db
       .begin_tiered(WorkloadTier::InteractiveRead)
       .await
       .map_err(|e| DomainError::Unavailable(format!("begin get_doc_id_aliases: {e}")))?;
-    let aliases = self.get_doc_id_aliases_in(tx.tx_mut(), workspace_id).await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+      .execute(&mut **tx.tx_mut())
+      .await
+      .map_err(|e| DomainError::Internal(format!("set repeatable read for get_doc_id_aliases: {e}")))?;
+    if Self::is_doc_lifecycle_active_in(tx.tx_mut()).await? {
+      let _ = tx.rollback().await;
+      return Ok(HashMap::new());
+    }
+    let parts =
+      Self::load_doc_parts_bounded_in(tx.tx_mut(), workspace_id, workspace_id, MAX_PUBLIC_ROOT_DOC_BYTES).await?;
     let _ = tx.rollback().await;
-    Ok(aliases)
+    let Some(parts) = parts else {
+      return Ok(HashMap::new());
+    };
+    merge_and_extract_root_doc_id_aliases(workspace_id, parts, MAX_PUBLIC_ROOT_DOC_BYTES).await
   }
 
   async fn is_doc_lifecycle_active_in(tx: &mut Transaction<'_, Postgres>) -> Result<bool, DomainError> {
@@ -496,20 +603,6 @@ impl DocSharingService {
     .fetch_one(&mut **tx)
     .await
     .map_err(|e| DomainError::Internal(format!("query workspace_doc_lifecycle_activation: {e}")))
-  }
-
-  pub(crate) async fn get_doc_id_aliases_in(
-    &self,
-    tx: &mut Transaction<'_, Postgres>,
-    workspace_id: &str,
-  ) -> Result<HashMap<String, String>, DomainError> {
-    if Self::is_doc_lifecycle_active_in(tx).await? {
-      return Ok(HashMap::new());
-    }
-    let Some(root_bin) = Self::load_merged_doc_binary_in(tx, workspace_id, workspace_id).await? else {
-      return Ok(HashMap::new());
-    };
-    extract_root_doc_id_aliases(&root_bin)
   }
 
   /// Resolves a logical `doc_id` to its physical storage doc ID when the
@@ -1158,15 +1251,14 @@ impl DocSharingService {
     Ok(info)
   }
 
-  /// Resolves effective document permissions for internal authorization checks
-  /// (e.g. realtime topic subscriptions) without leaking document metadata.
-  pub async fn get_doc_permissions(
+  /// Resolves effective document permissions for an already-resolved physical
+  /// `storage_doc_id` without re-running legacy root-doc alias resolution.
+  pub async fn get_resolved_doc_permissions(
     &self,
     workspace_id: &str,
     actor_user_id: Option<&str>,
-    raw_doc_id: &str,
+    storage_doc_id: &str,
   ) -> Result<Option<DocPermissionsView>, DomainError> {
-    let doc_id = self.resolve_storage_doc_id(workspace_id, raw_doc_id).await?;
     let mut tx = self
       .db
       .begin_tiered(WorkloadTier::InteractiveRead)
@@ -1176,6 +1268,7 @@ impl DocSharingService {
       .fetch_one(&mut **tx.tx_mut())
       .await
       .map_err(|e| DomainError::Internal(format!("get_doc_permissions clock: {e}")))?;
+    let doc_id = storage_doc_id.to_owned();
     let access = match load_workspace_docs_access_in(
       tx.tx_mut(),
       self.quota_gate.as_ref(),
@@ -1196,6 +1289,20 @@ impl DocSharingService {
     let perms = access.docs.get(&doc_id).map(|e| e.permissions);
     let _ = tx.rollback().await;
     Ok(perms)
+  }
+
+  /// Resolves effective document permissions for internal authorization checks
+  /// (e.g. realtime topic subscriptions) without leaking document metadata.
+  pub async fn get_doc_permissions(
+    &self,
+    workspace_id: &str,
+    actor_user_id: Option<&str>,
+    raw_doc_id: &str,
+  ) -> Result<Option<DocPermissionsView>, DomainError> {
+    let doc_id = self.resolve_storage_doc_id(workspace_id, raw_doc_id).await?;
+    self
+      .get_resolved_doc_permissions(workspace_id, actor_user_id, &doc_id)
+      .await
   }
 
   async fn load_doc_info_in(
@@ -1812,49 +1919,21 @@ impl DocSharingService {
     Ok((publish_mode, doc_id))
   }
 
-  /// Reads a public doc binary inside a single `REPEATABLE READ READ ONLY`
-  /// transaction so alias resolution, `Doc.Read` / `publish_mode` authorization,
-  /// and `snapshots` + `updates` merge observe one consistent MVCC snapshot
-  /// (preventing torn reads against concurrent compaction or revocation).
-  pub async fn get_public_doc_binary(
+  async fn authorize_public_doc_read_in(
     &self,
+    tx: &mut Transaction<'_, Postgres>,
     workspace_id: &str,
     actor_user_id: Option<&str>,
-    raw_doc_id: &str,
-  ) -> Result<(Vec<u8>, &'static str, String), DomainError> {
-    let mut tx = self
-      .db
-      .begin_tiered(WorkloadTier::InteractiveRead)
-      .await
-      .map_err(|e| DomainError::Unavailable(format!("begin get_public_doc_binary: {e}")))?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-      .execute(&mut **tx.tx_mut())
-      .await
-      .map_err(|e| DomainError::Internal(format!("set repeatable read for get_public_doc_binary: {e}")))?;
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-      .fetch_one(&mut **tx.tx_mut())
-      .await
-      .map_err(|e| DomainError::Internal(format!("get_public_doc_binary clock: {e}")))?;
-
-    let doc_id = if Self::is_doc_lifecycle_active_in(tx.tx_mut()).await? {
-      raw_doc_id.to_owned()
-    } else {
-      let root_bin = Self::load_merged_doc_binary_in(tx.tx_mut(), workspace_id, workspace_id).await?;
-      match root_bin.as_deref() {
-        Some(bin) => extract_root_doc_id_aliases(bin)?
-          .get(raw_doc_id)
-          .cloned()
-          .unwrap_or_else(|| raw_doc_id.to_owned()),
-        None => raw_doc_id.to_owned(),
-      }
-    };
-
+    doc_id: &str,
+    now: DateTime<Utc>,
+  ) -> Result<&'static str, DomainError> {
+    let doc_id_owned = doc_id.to_owned();
     let access = match load_workspace_docs_access_in(
-      tx.tx_mut(),
+      tx,
       self.quota_gate.as_ref(),
       workspace_id,
       actor_user_id,
-      std::slice::from_ref(&doc_id),
+      std::slice::from_ref(&doc_id_owned),
       now,
     )
     .await
@@ -1867,7 +1946,7 @@ impl DocSharingService {
       }
       Err(e) => return Err(e),
     };
-    let Some(entry) = access.docs.get(&doc_id) else {
+    let Some(entry) = access.docs.get(doc_id) else {
       return Err(DomainError::Forbidden(format!(
         "doc_action_denied:{workspace_id}:{doc_id}:Doc.Read"
       )));
@@ -1877,12 +1956,121 @@ impl DocSharingService {
         "doc_action_denied:{workspace_id}:{doc_id}:Doc.Read"
       )));
     }
-    let publish_mode = entry.publish_mode;
+    Ok(entry.publish_mode)
+  }
 
-    let bin = Self::load_merged_doc_binary_in(tx.tx_mut(), workspace_id, &doc_id)
-      .await?
-      .ok_or_else(|| DomainError::NotFound(format!("doc_not_found:{workspace_id}:{doc_id}")))?;
-    let _ = tx.rollback().await;
+  /// Reads a public doc binary inside `REPEATABLE READ READ ONLY` transactions
+  /// so `Doc.Read` / `publish_mode` authorization and `snapshots` + `updates`
+  /// reads observe one consistent MVCC snapshot without ever holding a DB
+  /// transaction across Yjs decode permits.
+  pub async fn get_public_doc_binary(
+    &self,
+    workspace_id: &str,
+    actor_user_id: Option<&str>,
+    raw_doc_id: &str,
+  ) -> Result<(Vec<u8>, &'static str, String), DomainError> {
+    let mut tx1 = self
+      .db
+      .begin_tiered(WorkloadTier::InteractiveRead)
+      .await
+      .map_err(|e| DomainError::Unavailable(format!("begin get_public_doc_binary: {e}")))?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+      .execute(&mut **tx1.tx_mut())
+      .await
+      .map_err(|e| DomainError::Internal(format!("set repeatable read for get_public_doc_binary: {e}")))?;
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+      .fetch_one(&mut **tx1.tx_mut())
+      .await
+      .map_err(|e| DomainError::Internal(format!("get_public_doc_binary clock: {e}")))?;
+
+    let lifecycle_active = Self::is_doc_lifecycle_active_in(tx1.tx_mut()).await?;
+    let is_direct = lifecycle_active
+      || raw_doc_id == workspace_id
+      || raw_doc_id.starts_with("db$")
+      || raw_doc_id.starts_with("userdata$");
+
+    let (doc_id, publish_mode, parts) = if is_direct {
+      let doc_id = raw_doc_id.to_owned();
+      let publish_mode = self
+        .authorize_public_doc_read_in(tx1.tx_mut(), workspace_id, actor_user_id, &doc_id, now)
+        .await?;
+      let max_bytes = if doc_id == workspace_id {
+        MAX_PUBLIC_ROOT_DOC_BYTES
+      } else {
+        usize::MAX
+      };
+      let parts = Self::load_doc_parts_bounded_in(tx1.tx_mut(), workspace_id, &doc_id, max_bytes)
+        .await?
+        .ok_or_else(|| DomainError::NotFound(format!("doc_not_found:{workspace_id}:{doc_id}")))?;
+      let _ = tx1.rollback().await;
+      (doc_id, publish_mode, parts)
+    } else {
+      let root_parts =
+        Self::load_doc_parts_bounded_in(tx1.tx_mut(), workspace_id, workspace_id, MAX_PUBLIC_ROOT_DOC_BYTES).await?;
+      let _ = tx1.rollback().await;
+
+      let resolved_id = match root_parts {
+        Some(parts) => merge_and_extract_root_doc_id_aliases(workspace_id, parts, MAX_PUBLIC_ROOT_DOC_BYTES)
+          .await?
+          .get(raw_doc_id)
+          .cloned()
+          .unwrap_or_else(|| raw_doc_id.to_owned()),
+        None => raw_doc_id.to_owned(),
+      };
+
+      let mut tx2 = self
+        .db
+        .begin_tiered(WorkloadTier::InteractiveRead)
+        .await
+        .map_err(|e| DomainError::Unavailable(format!("begin get_public_doc_binary read: {e}")))?;
+      sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut **tx2.tx_mut())
+        .await
+        .map_err(|e| DomainError::Internal(format!("set repeatable read for get_public_doc_binary read: {e}")))?;
+      let now2: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx2.tx_mut())
+        .await
+        .map_err(|e| DomainError::Internal(format!("get_public_doc_binary read clock: {e}")))?;
+      let doc_id = if Self::is_doc_lifecycle_active_in(tx2.tx_mut()).await? {
+        raw_doc_id.to_owned()
+      } else {
+        resolved_id
+      };
+      let publish_mode = self
+        .authorize_public_doc_read_in(tx2.tx_mut(), workspace_id, actor_user_id, &doc_id, now2)
+        .await?;
+      let max_bytes = if doc_id == workspace_id {
+        MAX_PUBLIC_ROOT_DOC_BYTES
+      } else {
+        usize::MAX
+      };
+      let parts = Self::load_doc_parts_bounded_in(tx2.tx_mut(), workspace_id, &doc_id, max_bytes)
+        .await?
+        .ok_or_else(|| DomainError::NotFound(format!("doc_not_found:{workspace_id}:{doc_id}")))?;
+      let _ = tx2.rollback().await;
+      (doc_id, publish_mode, parts)
+    };
+
+    let is_root = doc_id == workspace_id;
+    let bin = if parts.len() == 1 {
+      let single = parts.into_iter().next().unwrap_or_default();
+      if is_root && single.len() > MAX_PUBLIC_ROOT_DOC_BYTES {
+        tracing::warn!(
+          workspace_id = %workspace_id,
+          doc_id = %doc_id,
+          total_bytes = single.len(),
+          max_bytes = MAX_PUBLIC_ROOT_DOC_BYTES,
+          "rejecting root document binary exceeding byte limit"
+        );
+        return Err(doc_parts_too_large_err());
+      }
+      single
+    } else {
+      let ws = workspace_id.to_owned();
+      let d = doc_id.clone();
+      let max_bytes = if is_root { MAX_PUBLIC_ROOT_DOC_BYTES } else { usize::MAX };
+      crate::yjs_read::run_with_doc_decode_permit(move || merge_parts_bounded(&ws, &d, parts, max_bytes)).await?
+    };
     Ok((bin, publish_mode, doc_id))
   }
 
@@ -1892,65 +2080,110 @@ impl DocSharingService {
     actor_user_id: Option<&str>,
     requested_doc_id: &str,
   ) -> Result<Vec<u8>, DomainError> {
-    let mut tx = self
+    let mut tx1 = self
       .db
       .begin_tiered(WorkloadTier::InteractiveRead)
       .await
       .map_err(|e| DomainError::Unavailable(format!("begin get_public_root_doc: {e}")))?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-      .execute(&mut **tx.tx_mut())
+      .execute(&mut **tx1.tx_mut())
       .await
       .map_err(|e| DomainError::Internal(format!("set repeatable read for get_public_root_doc: {e}")))?;
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-      .fetch_one(&mut **tx.tx_mut())
+      .fetch_one(&mut **tx1.tx_mut())
       .await
       .map_err(|e| DomainError::Internal(format!("get_public_root_doc clock: {e}")))?;
 
-    let root_bin = Self::load_merged_doc_binary_in(tx.tx_mut(), workspace_id, workspace_id).await?;
-    let aliases = if Self::is_doc_lifecycle_active_in(tx.tx_mut()).await? {
-      HashMap::new()
-    } else {
-      match root_bin.as_deref() {
-        Some(bin) => extract_root_doc_id_aliases(bin)?,
-        None => HashMap::new(),
-      }
-    };
-    let storage_doc_id = aliases
-      .get(requested_doc_id)
-      .cloned()
-      .unwrap_or_else(|| requested_doc_id.to_owned());
-
-    let access = match load_workspace_docs_access_in(
-      tx.tx_mut(),
-      self.quota_gate.as_ref(),
-      workspace_id,
-      actor_user_id,
-      std::slice::from_ref(&storage_doc_id),
-      now,
-    )
-    .await
-    {
-      Ok(a) => a,
-      Err(DomainError::NotFound(_)) => {
-        return Err(DomainError::Forbidden(format!(
-          "doc_action_denied:{workspace_id}:{storage_doc_id}:Doc.Read"
+    let lifecycle_active = Self::is_doc_lifecycle_active_in(tx1.tx_mut()).await?;
+    if lifecycle_active {
+      let storage_doc_id = requested_doc_id.to_owned();
+      let _ = self
+        .authorize_public_doc_read_in(tx1.tx_mut(), workspace_id, actor_user_id, &storage_doc_id, now)
+        .await?;
+      let Some(root_parts) =
+        Self::load_doc_parts_bounded_in(tx1.tx_mut(), workspace_id, workspace_id, MAX_PUBLIC_ROOT_DOC_BYTES).await?
+      else {
+        return Err(DomainError::NotFound(format!(
+          "doc_not_found:{workspace_id}:{storage_doc_id}"
         )));
-      }
-      Err(e) => return Err(e),
-    };
-    if !access.docs.get(&storage_doc_id).is_some_and(|e| e.permissions.doc_read) {
-      return Err(DomainError::Forbidden(format!(
-        "doc_action_denied:{workspace_id}:{storage_doc_id}:Doc.Read"
-      )));
+      };
+      let public_rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        r#"SELECT wp.page_id, wp.title
+           FROM workspace_pages wp
+           JOIN doc_access_policies dap
+             ON dap.workspace_id = wp.workspace_id AND dap.doc_id = wp.page_id
+           WHERE wp.workspace_id = $1
+             AND wp.published_at IS NOT NULL
+             AND dap.visibility = 'public'
+             AND dap.public_role = 'external'
+             AND dap.published_at IS NOT NULL
+             AND COALESCE(wp.lifecycle_state::text <> 'deleted', true)
+           ORDER BY wp.published_at ASC, wp.page_id ASC"#,
+      )
+      .bind(workspace_id)
+      .fetch_all(&mut **tx1.tx_mut())
+      .await
+      .map_err(|e| DomainError::Internal(format!("load public docs for root doc: {e}")))?;
+      let _ = tx1.rollback().await;
+
+      let ws = workspace_id.to_owned();
+      return crate::yjs_read::run_with_doc_decode_permit(move || {
+        let root_bin = merge_parts_bounded(&ws, &ws, root_parts, MAX_PUBLIC_ROOT_DOC_BYTES)?;
+        let source = parse_public_root_source(&root_bin)?;
+        build_public_root_doc_from_source(&source, &public_rows)
+      })
+      .await;
     }
 
-    let Some(root_bin) = root_bin else {
+    let root_parts =
+      Self::load_doc_parts_bounded_in(tx1.tx_mut(), workspace_id, workspace_id, MAX_PUBLIC_ROOT_DOC_BYTES).await?;
+    let Some(root_parts) = root_parts else {
+      let storage_doc_id = requested_doc_id.to_owned();
+      let _ = self
+        .authorize_public_doc_read_in(tx1.tx_mut(), workspace_id, actor_user_id, &storage_doc_id, now)
+        .await?;
+      let _ = tx1.rollback().await;
       return Err(DomainError::NotFound(format!(
         "doc_not_found:{workspace_id}:{storage_doc_id}"
       )));
     };
+    let _ = tx1.rollback().await;
 
-    let display_ids: HashMap<String, String> = aliases.into_iter().map(|(k, v)| (v, k)).collect();
+    let ws = workspace_id.to_owned();
+    let source = crate::yjs_read::run_with_doc_decode_permit(move || {
+      let root_bin = merge_parts_bounded(&ws, &ws, root_parts, MAX_PUBLIC_ROOT_DOC_BYTES)?;
+      parse_public_root_source(&root_bin)
+    })
+    .await?;
+
+    let mut tx2 = self
+      .db
+      .begin_tiered(WorkloadTier::InteractiveRead)
+      .await
+      .map_err(|e| DomainError::Unavailable(format!("begin get_public_root_doc access: {e}")))?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+      .execute(&mut **tx2.tx_mut())
+      .await
+      .map_err(|e| DomainError::Internal(format!("set repeatable read for get_public_root_doc access: {e}")))?;
+    let now2: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+      .fetch_one(&mut **tx2.tx_mut())
+      .await
+      .map_err(|e| DomainError::Internal(format!("get_public_root_doc access clock: {e}")))?;
+    let lifecycle_active_now = Self::is_doc_lifecycle_active_in(tx2.tx_mut()).await?;
+    let storage_doc_id = if lifecycle_active_now {
+      requested_doc_id.to_owned()
+    } else {
+      source
+        .aliases
+        .get(requested_doc_id)
+        .cloned()
+        .unwrap_or_else(|| requested_doc_id.to_owned())
+    };
+
+    let _ = self
+      .authorize_public_doc_read_in(tx2.tx_mut(), workspace_id, actor_user_id, &storage_doc_id, now2)
+      .await?;
+
     let public_rows: Vec<(String, Option<String>)> = sqlx::query_as(
       r#"SELECT wp.page_id, wp.title
          FROM workspace_pages wp
@@ -1965,11 +2198,16 @@ impl DocSharingService {
          ORDER BY wp.published_at ASC, wp.page_id ASC"#,
     )
     .bind(workspace_id)
-    .fetch_all(&mut **tx.tx_mut())
+    .fetch_all(&mut **tx2.tx_mut())
     .await
     .map_err(|e| DomainError::Internal(format!("load public docs for root doc: {e}")))?;
-    let _ = tx.rollback().await;
+    let _ = tx2.rollback().await;
 
+    let display_ids: HashMap<String, String> = if lifecycle_active_now {
+      HashMap::new()
+    } else {
+      source.aliases.iter().map(|(k, v)| (v.clone(), k.clone())).collect()
+    };
     let metas: Vec<(String, Option<String>)> = public_rows
       .into_iter()
       .map(|(doc_id, title)| {
@@ -1982,7 +2220,9 @@ impl DocSharingService {
       })
       .collect();
 
-    build_public_root_doc(&root_bin, &metas)
+    tokio::task::spawn_blocking(move || build_public_root_doc_from_source(&source, &metas))
+      .await
+      .map_err(|e| DomainError::Internal(format!("join build public root doc: {e}")))?
   }
 
   /// Best-effort daily view counter upsert into `workspace_doc_view_daily`
@@ -2579,7 +2819,8 @@ mod tests {
     meta.insert("pages".to_owned(), pages).unwrap();
     let root_bin = root.encode_update_v1().unwrap();
 
-    let public_bin = build_public_root_doc(&root_bin, &[("pub-1".to_owned(), None)]).unwrap();
+    let source = parse_public_root_source(&root_bin).unwrap();
+    let public_bin = build_public_root_doc_from_source(&source, &[("pub-1".to_owned(), None)]).unwrap();
     let decoded = y_octo::Doc::try_from_binary_v1(&public_bin).unwrap();
     let out_meta = decoded.get_map("meta").unwrap();
     assert_eq!(
@@ -2783,5 +3024,274 @@ mod tests {
       matches!(corrupt_err, DomainError::Internal(ref msg) if !msg.contains("[affine-doc:resource_limit]")),
       "corrupt input must not emit [affine-doc:resource_limit] marker, got: {corrupt_err:?}"
     );
+  }
+
+  #[test]
+  fn legacy_root_doc_over_16mib_rejected_across_all_routes_and_under_16mib_resolves() {
+    let cluster = test_db_harness::pg::PgCluster::from_env_or_docker().expect("test postgres cluster");
+    let migrations_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../server/migrations");
+    let migrations = test_db_harness::migrations::MigrationSet::load(&migrations_dir).expect("load migrations");
+    let template = cluster.ensure_template(&migrations).expect("ensure template");
+    let lease = cluster
+      .lease(&template, test_db_harness::pg::DEFAULT_LEASE_TTL)
+      .expect("lease test db");
+    let db_url = lease.url().to_owned();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .expect("runtime");
+    rt.block_on(async move {
+      let db = ServerDb::connect(server_db::DbConfig {
+        database_url: db_url,
+        channel: "canary".into(),
+        role: server_types::ServerRole::Allinone,
+        selfhosted: true,
+        max_connections: 4,
+        statement_timeout_ms: 5_000,
+        tier_permits: [8, 4, 2, 2],
+      })
+      .await
+      .expect("connect db");
+      sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .execute(db.pool())
+        .await
+        .expect("reset schema");
+      db.ensure_schema_ready().await.expect("ensure schema");
+
+      let ws_id = format!("ws-bigroot-{}", uuid::Uuid::new_v4().simple());
+      sqlx::query("INSERT INTO workspaces (id) VALUES ($1)")
+        .bind(&ws_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+      // Build a synthetic legacy root doc > 16 MiB (16.5 MiB padding + logical-big -> storage-big).
+      let root = y_octo::Doc::with_client(501);
+      let mut meta = root.get_or_create_map("meta").unwrap();
+      meta
+        .insert(
+          "pad".to_owned(),
+          y_octo::Any::String("x".repeat(16 * 1024 * 1024 + 512 * 1024)),
+        )
+        .unwrap();
+      let mut pages = root.create_array().unwrap();
+      let mut p = root.create_map().unwrap();
+      p.insert("id".to_owned(), y_octo::Any::String("logical-big".into()))
+        .unwrap();
+      pages.push(p).unwrap();
+      meta.insert("pages".to_owned(), pages).unwrap();
+
+      let mut spaces = root.get_or_create_map("spaces").unwrap();
+      let sub = y_octo::Doc::with_options(y_octo::DocOptions::new().with_guid("storage-big".to_owned()));
+      spaces.insert("logical-big".to_owned(), sub).unwrap();
+      let root_bin = root.encode_update_v1().unwrap();
+      assert!(root_bin.len() > MAX_PUBLIC_ROOT_DOC_BYTES);
+
+      sqlx::query(
+        "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at)
+         VALUES ($1, $1, $2, $3, now(), now())",
+      )
+      .bind(&ws_id)
+      .bind(&root_bin)
+      .bind(root_bin.len() as i64)
+      .execute(db.pool())
+      .await
+      .unwrap();
+
+      let noop = Arc::new(crate::events::NoopEventPublisher::default());
+      let svc = DocSharingService::new(
+        db.clone(),
+        Arc::new(server_spi::CommunityQuotaGate::new()),
+        noop.clone(),
+        noop,
+      );
+
+      let pub_bin_err = svc
+        .get_public_doc_binary(&ws_id, None, "logical-big")
+        .await
+        .expect_err("public doc binary must reject >16 MiB legacy root before loading blob");
+      assert!(
+        matches!(pub_bin_err, DomainError::Internal(ref msg) if msg == "root_doc_too_large"),
+        "expected root_doc_too_large from get_public_doc_binary, got: {pub_bin_err:?}"
+      );
+
+      let pub_root_err = svc
+        .get_public_root_doc(&ws_id, None, "logical-big")
+        .await
+        .expect_err("public root doc must reject >16 MiB legacy root before loading blob");
+      assert!(
+        matches!(pub_root_err, DomainError::Internal(ref msg) if msg == "root_doc_too_large"),
+        "expected root_doc_too_large from get_public_root_doc, got: {pub_root_err:?}"
+      );
+
+      let head_err = svc
+        .head_public_doc(&ws_id, None, "logical-big")
+        .await
+        .expect_err("head_public_doc must reject >16 MiB legacy root before loading blob");
+      assert!(
+        matches!(head_err, DomainError::Internal(ref msg) if msg == "root_doc_too_large"),
+        "expected root_doc_too_large from head_public_doc, got: {head_err:?}"
+      );
+
+      let aliases_err = svc
+        .get_doc_id_aliases(&ws_id)
+        .await
+        .expect_err("get_doc_id_aliases must reject >16 MiB legacy root before loading blob");
+      assert!(
+        matches!(aliases_err, DomainError::Internal(ref msg) if msg == "root_doc_too_large"),
+        "expected root_doc_too_large from get_doc_id_aliases, got: {aliases_err:?}"
+      );
+
+      let resolve_err = svc
+        .resolve_storage_doc_id(&ws_id, "logical-big")
+        .await
+        .expect_err("resolve_storage_doc_id must reject >16 MiB legacy root before loading blob");
+      assert!(
+        matches!(resolve_err, DomainError::Internal(ref msg) if msg == "root_doc_too_large"),
+        "expected root_doc_too_large from resolve_storage_doc_id, got: {resolve_err:?}"
+      );
+
+      // Build a synthetic legacy root doc < 16 MiB and verify normal alias resolution succeeds.
+      let small_ws_id = format!("ws-smallroot-{}", uuid::Uuid::new_v4().simple());
+      sqlx::query("INSERT INTO workspaces (id) VALUES ($1)")
+        .bind(&small_ws_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+      let small_root = y_octo::Doc::with_client(502);
+      let mut small_meta = small_root.get_or_create_map("meta").unwrap();
+      let mut small_pages = small_root.create_array().unwrap();
+      let mut sp = small_root.create_map().unwrap();
+      sp.insert("id".to_owned(), y_octo::Any::String("logical-small".into()))
+        .unwrap();
+      small_pages.push(sp).unwrap();
+      small_meta.insert("pages".to_owned(), small_pages).unwrap();
+
+      let mut small_spaces = small_root.get_or_create_map("spaces").unwrap();
+      let small_sub = y_octo::Doc::with_options(y_octo::DocOptions::new().with_guid("storage-small".to_owned()));
+      small_spaces.insert("logical-small".to_owned(), small_sub).unwrap();
+      let small_root_bin = small_root.encode_update_v1().unwrap();
+      assert!(small_root_bin.len() < MAX_PUBLIC_ROOT_DOC_BYTES);
+
+      sqlx::query(
+        "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at)
+         VALUES ($1, $1, $2, $3, now(), now())",
+      )
+      .bind(&small_ws_id)
+      .bind(&small_root_bin)
+      .bind(small_root_bin.len() as i64)
+      .execute(db.pool())
+      .await
+      .unwrap();
+
+      let small_aliases = svc
+        .get_doc_id_aliases(&small_ws_id)
+        .await
+        .expect("get_doc_id_aliases must decode <16 MiB legacy root");
+      assert_eq!(
+        small_aliases.get("logical-small").map(String::as_str),
+        Some("storage-small")
+      );
+
+      let small_resolved = svc
+        .resolve_storage_doc_id(&small_ws_id, "logical-small")
+        .await
+        .expect("resolve_storage_doc_id must resolve alias from <16 MiB legacy root");
+      assert_eq!(small_resolved, "storage-small");
+
+      // Direct member request for the root doc itself (`doc_id == workspace_id`) must also enforce
+      // the 16 MiB cap before reading blobs (single snapshot > 16 MiB, snapshot + updates > 16 MiB,
+      // and < 16 MiB succeeds).
+      let member_id = format!("member-bigroot-{}", uuid::Uuid::new_v4().simple());
+      sqlx::query(
+        "INSERT INTO users (id, name, email, registered, disabled, email_verified, created_at)
+         VALUES ($1, 'BigRoot Member', $2, true, false, now(), now())",
+      )
+      .bind(&member_id)
+      .bind(format!("{member_id}@example.com"))
+      .execute(db.pool())
+      .await
+      .unwrap();
+      for target_ws in [&ws_id, &small_ws_id] {
+        sqlx::query(
+          "INSERT INTO workspace_members (id, workspace_id, user_id, role, state, source, created_at, updated_at)
+           VALUES ($1, $2, $3, 'owner', 'active', 'legacy', now(), now())",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(target_ws)
+        .bind(&member_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+      }
+
+      // (i) Direct root request with single snapshot > 16 MiB is rejected before blob load.
+      let direct_big_err = svc
+        .get_public_doc_binary(&ws_id, Some(&member_id), &ws_id)
+        .await
+        .expect_err("direct root request must reject >16 MiB snapshot before loading blob");
+      assert!(
+        is_doc_parts_too_large(&direct_big_err),
+        "expected root_doc_too_large on direct root request, got: {direct_big_err:?}"
+      );
+
+      // (ii) Direct root request with snapshot (10 MiB) + update (7 MiB) > 16 MiB is rejected before blob load.
+      let split_ws_id = format!("ws-splitroot-{}", uuid::Uuid::new_v4().simple());
+      sqlx::query("INSERT INTO workspaces (id) VALUES ($1)")
+        .bind(&split_ws_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+      sqlx::query(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role, state, source, created_at, updated_at)
+         VALUES ($1, $2, $3, 'owner', 'active', 'legacy', now(), now())",
+      )
+      .bind(uuid::Uuid::new_v4().to_string())
+      .bind(&split_ws_id)
+      .bind(&member_id)
+      .execute(db.pool())
+      .await
+      .unwrap();
+      let snap_10m = vec![0u8; 10 * 1024 * 1024];
+      let upd_7m = vec![0u8; 7 * 1024 * 1024];
+      sqlx::query(
+        "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at)
+         VALUES ($1, $1, $2, $3, now(), now())",
+      )
+      .bind(&split_ws_id)
+      .bind(&snap_10m)
+      .bind(snap_10m.len() as i64)
+      .execute(db.pool())
+      .await
+      .unwrap();
+      sqlx::query(
+        "INSERT INTO updates (workspace_id, guid, blob, created_at)
+         VALUES ($1, $1, $2, now())",
+      )
+      .bind(&split_ws_id)
+      .bind(&upd_7m)
+      .execute(db.pool())
+      .await
+      .unwrap();
+      let direct_split_err = svc
+        .get_public_doc_binary(&split_ws_id, Some(&member_id), &split_ws_id)
+        .await
+        .expect_err("direct root request must reject snapshot + updates > 16 MiB before loading blob");
+      assert!(
+        is_doc_parts_too_large(&direct_split_err),
+        "expected root_doc_too_large on split root request, got: {direct_split_err:?}"
+      );
+
+      // (iii) Direct root request with < 16 MiB root doc returns the binary.
+      let (small_bin, _, resolved_small_id) = svc
+        .get_public_doc_binary(&small_ws_id, Some(&member_id), &small_ws_id)
+        .await
+        .expect("direct root request < 16 MiB must succeed for member");
+      assert_eq!(resolved_small_id, small_ws_id);
+      assert_eq!(small_bin, small_root_bin);
+    });
+    drop(lease);
   }
 }

@@ -322,7 +322,8 @@ impl WorkspaceService {
     init_bytes: Option<&[u8]>,
   ) -> Result<WorkspaceRecord, DomainError> {
     if let Some(bytes) = init_bytes {
-      validate_workspace_init_update(bytes)?;
+      let owned = bytes.to_vec();
+      crate::yjs_read::run_with_doc_decode_permit(move || validate_workspace_init_update(&owned)).await?;
     }
 
     let mut tx = self
@@ -3149,6 +3150,10 @@ impl WorkspaceService {
       .begin_tiered(WorkloadTier::InteractiveRead)
       .await
       .map_err(|e| DomainError::Internal(format!("begin get_invite_info details: {e}")))?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+      .execute(&mut **tx.tx_mut())
+      .await
+      .map_err(|e| DomainError::Internal(format!("set repeatable read for get_invite_info: {e}")))?;
     let ws_row = sqlx::query("SELECT name, avatar_key FROM workspaces WHERE id = $1")
       .bind(&workspace_id)
       .fetch_optional(&mut **tx.tx_mut())
@@ -3164,16 +3169,43 @@ impl WorkspaceService {
       .map(|s| s.trim().to_owned())
       .filter(|s| !s.is_empty());
 
-    let (yjs_name, yjs_avatar) = load_workspace_root_meta_in_tx(tx.tx_mut(), &workspace_id).await?;
+    let invitee = crate::users::load_current_user_in_tx(tx.tx_mut(), &invitee_user_id)
+      .await?
+      .ok_or_else(|| DomainError::NotFound("user not found".to_owned()))?;
+    let root_parts = match crate::doc_sharing::DocSharingService::load_doc_parts_bounded_in(
+      tx.tx_mut(),
+      &workspace_id,
+      &workspace_id,
+      crate::doc_sharing::MAX_PUBLIC_ROOT_DOC_BYTES,
+    )
+    .await
+    {
+      Ok(parts) => parts,
+      Err(ref err) if crate::doc_sharing::is_doc_parts_too_large(err) => {
+        tracing::warn!(
+          workspace_id = %workspace_id,
+          "skipping oversized workspace root metadata read for invite info"
+        );
+        None
+      }
+      Err(e) => return Err(e),
+    };
+    let _ = tx.rollback().await;
+
+    let (yjs_name, yjs_avatar) = if let Some(parts) = root_parts {
+      let ws_id_for_meta = workspace_id.clone();
+      crate::yjs_read::run_with_doc_decode_permit(move || {
+        let merged = crate::yjs_read::merge_update_parts(parts).ok();
+        Ok(extract_trimmed_workspace_root_meta(&ws_id_for_meta, merged.as_deref()))
+      })
+      .await?
+    } else {
+      (None, None)
+    };
     let workspace_name = yjs_name
       .or(db_workspace_name)
       .unwrap_or_else(|| "Untitled Workspace".to_owned());
     let workspace_avatar_key = yjs_avatar.or(db_avatar_key);
-
-    let invitee = crate::users::load_current_user_in_tx(tx.tx_mut(), &invitee_user_id)
-      .await?
-      .ok_or_else(|| DomainError::NotFound("user not found".to_owned()))?;
-    let _ = tx.rollback().await;
     let owner = self.get_workspace_owner(&workspace_id).await?;
 
     Ok(InviteInfoView {
@@ -3228,7 +3260,7 @@ pub struct DeletedWorkspaceCleanup {
   pub comment_attachments: Vec<(String, String)>,
 }
 
-async fn load_workspace_display_name_for_mail(
+pub(crate) async fn load_workspace_display_name_for_mail(
   tx: &mut Transaction<'_, Postgres>,
   workspace_id: &str,
 ) -> Result<String, DomainError> {
@@ -3241,7 +3273,40 @@ async fn load_workspace_display_name_for_mail(
   if let Some(name) = db_name {
     return Ok(name);
   }
-  let (yjs_name, _) = load_workspace_root_meta_in_tx(tx, workspace_id).await?;
+  let root_parts = match crate::doc_sharing::DocSharingService::load_doc_parts_bounded_in(
+    tx,
+    workspace_id,
+    workspace_id,
+    crate::doc_sharing::MAX_PUBLIC_ROOT_DOC_BYTES,
+  )
+  .await
+  {
+    Ok(parts) => parts,
+    Err(ref err) if crate::doc_sharing::is_doc_parts_too_large(err) => {
+      tracing::warn!(
+        workspace_id = %workspace_id,
+        "skipping oversized workspace root display name read"
+      );
+      return Ok("Untitled Workspace".to_owned());
+    }
+    Err(e) => return Err(e),
+  };
+  let Some(parts) = root_parts else {
+    return Ok("Untitled Workspace".to_owned());
+  };
+  let ws_id = workspace_id.to_owned();
+  let decoded = crate::yjs_read::try_run_with_doc_decode_permit(move || {
+    let merged = crate::yjs_read::merge_update_parts(parts).ok();
+    Ok(extract_trimmed_workspace_root_meta(&ws_id, merged.as_deref()))
+  })
+  .await?;
+  let Some((yjs_name, _)) = decoded else {
+    tracing::warn!(
+      workspace_id = %workspace_id,
+      "skipping workspace display name decode because decode permits are busy"
+    );
+    return Ok("Untitled Workspace".to_owned());
+  };
   Ok(yjs_name.unwrap_or_else(|| "Untitled Workspace".to_owned()))
 }
 
@@ -3253,59 +3318,53 @@ pub async fn load_workspace_root_meta_from_pool(
   pool: &sqlx::PgPool,
   workspace_id: &str,
 ) -> Result<Option<(Option<String>, Option<String>)>, DomainError> {
+  let mut tx = pool
+    .begin()
+    .await
+    .map_err(|e| DomainError::Internal(format!("begin load_workspace_root_meta_from_pool: {e}")))?;
+  sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| DomainError::Internal(format!("set repeatable read for workspace meta from pool: {e}")))?;
   let ws_row = sqlx::query("SELECT name, avatar_key FROM workspaces WHERE id = $1")
     .bind(workspace_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| DomainError::Internal(format!("load workspace meta from pool: {e}")))?;
 
-  let mut parts: Vec<Vec<u8>> = Vec::new();
-  if let Some(snap) =
-    sqlx::query_scalar::<_, Vec<u8>>("SELECT blob FROM snapshots WHERE workspace_id = $1 AND guid = $1")
-      .bind(workspace_id)
-      .fetch_optional(pool)
-      .await
-      .map_err(|e| DomainError::Internal(format!("load workspace root snapshot from pool: {e}")))?
-    && !snap.is_empty()
+  let root_parts = match crate::doc_sharing::DocSharingService::load_doc_parts_bounded_in(
+    &mut tx,
+    workspace_id,
+    workspace_id,
+    crate::doc_sharing::MAX_PUBLIC_ROOT_DOC_BYTES,
+  )
+  .await
   {
-    parts.push(snap);
-  }
-  let updates: Vec<Vec<u8>> =
-    sqlx::query_scalar("SELECT blob FROM updates WHERE workspace_id = $1 AND guid = $1 ORDER BY created_at ASC")
-      .bind(workspace_id)
-      .fetch_all(pool)
-      .await
-      .map_err(|e| DomainError::Internal(format!("load workspace root updates from pool: {e}")))?;
-  parts.extend(updates.into_iter().filter(|b| !b.is_empty()));
+    Ok(parts) => parts,
+    Err(ref err) if crate::doc_sharing::is_doc_parts_too_large(err) => {
+      tracing::warn!(
+        workspace_id = %workspace_id,
+        "skipping oversized workspace root metadata read from pool"
+      );
+      None
+    }
+    Err(e) => return Err(e),
+  };
+  let _ = tx.rollback().await;
 
-  if ws_row.is_none() && parts.is_empty() {
+  if ws_row.is_none() && root_parts.is_none() {
     return Ok(None);
   }
 
-  let (yjs_name, yjs_avatar) = if parts.is_empty() {
-    (None, None)
+  let (yjs_name, yjs_avatar) = if let Some(parts) = root_parts {
+    let ws_id = workspace_id.to_owned();
+    crate::yjs_read::run_with_doc_decode_permit(move || {
+      let merged = crate::yjs_read::merge_update_parts(parts).ok();
+      Ok(extract_trimmed_workspace_root_meta(&ws_id, merged.as_deref()))
+    })
+    .await?
   } else {
-    let merged = if parts.len() == 1 {
-      Some(parts.remove(0))
-    } else {
-      y_octo::merge_updates_v1(&parts).and_then(|u| u.encode_v1()).ok()
-    };
-    merged
-      .and_then(|bin| y_octo::Doc::try_from_binary_v1(&bin).ok())
-      .and_then(|doc| doc.get_or_create_map("meta").ok())
-      .map(|meta| {
-        let extract = |key: &str| -> Option<String> {
-          match meta.get(key) {
-            Some(y_octo::Value::Any(y_octo::Any::String(raw))) => {
-              let trimmed = raw.trim();
-              (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            }
-            _ => None,
-          }
-        };
-        (extract("name"), extract("avatar"))
-      })
-      .unwrap_or((None, None))
+    (None, None)
   };
 
   let db_name = ws_row
@@ -3322,59 +3381,31 @@ pub async fn load_workspace_root_meta_from_pool(
   Ok(Some((yjs_name.or(db_name), yjs_avatar.or(db_avatar))))
 }
 
-async fn load_workspace_root_meta_in_tx(
-  tx: &mut Transaction<'_, Postgres>,
-  workspace_id: &str,
-) -> Result<(Option<String>, Option<String>), DomainError> {
-  let mut parts: Vec<Vec<u8>> = Vec::new();
-  if let Some(snap) =
-    sqlx::query_scalar::<_, Vec<u8>>("SELECT blob FROM snapshots WHERE workspace_id = $1 AND guid = $1")
-      .bind(workspace_id)
-      .fetch_optional(&mut **tx)
-      .await
-      .map_err(|e| DomainError::Internal(format!("load workspace root snapshot for meta: {e}")))?
-    && !snap.is_empty()
-  {
-    parts.push(snap);
-  }
-  let updates: Vec<Vec<u8>> =
-    sqlx::query_scalar("SELECT blob FROM updates WHERE workspace_id = $1 AND guid = $1 ORDER BY created_at ASC")
-      .bind(workspace_id)
-      .fetch_all(&mut **tx)
-      .await
-      .map_err(|e| DomainError::Internal(format!("load workspace root updates for meta: {e}")))?;
-  parts.extend(updates.into_iter().filter(|b| !b.is_empty()));
-  if parts.is_empty() {
-    return Ok((None, None));
-  }
-  let merged = if parts.len() == 1 {
-    Some(parts.remove(0))
-  } else {
-    y_octo::merge_updates_v1(&parts).and_then(|u| u.encode_v1()).ok()
+fn extract_trimmed_workspace_root_meta(workspace_id: &str, bin: Option<&[u8]>) -> (Option<String>, Option<String>) {
+  let Some(bin) = bin else {
+    return (None, None);
   };
-  let Some(bin) = merged else {
-    return Ok((None, None));
-  };
-  let Ok(doc) = y_octo::Doc::try_from_binary_v1(&bin) else {
-    return Ok((None, None));
-  };
-  let Ok(meta) = doc.get_or_create_map("meta") else {
-    return Ok((None, None));
-  };
-  let extract_str = |key: &str| -> Option<String> {
-    match meta.get(key) {
-      Some(y_octo::Value::Any(y_octo::Any::String(raw))) => {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-          None
-        } else {
-          Some(trimmed.to_owned())
-        }
-      }
-      _ => None,
+  match crate::doc_meta::parse_workspace_doc_content(bin) {
+    Ok(Some(meta)) => {
+      let trim = |value: Option<String>| {
+        value.and_then(|raw| {
+          let trimmed = raw.trim();
+          (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+      };
+      (trim(meta.name), trim(meta.avatar_key))
     }
-  };
-  Ok((extract_str("name"), extract_str("avatar")))
+    Ok(None) => (None, None),
+    Err(err) => {
+      tracing::warn!(
+        workspace_id = %workspace_id,
+        doc_id = %workspace_id,
+        error = %err,
+        "skipping workspace root metadata read due to decode error"
+      );
+      (None, None)
+    }
+  }
 }
 
 /// Computes effective storage usage (in bytes) for `workspace_id` under `grant`.
@@ -3710,7 +3741,7 @@ fn validate_workspace_init_update(bytes: &[u8]) -> Result<(), DomainError> {
   if bytes.len() > MAX_INIT_BYTES {
     return Err(DomainError::Validation("workspace init document is too large".into()));
   }
-  y_octo::ReadDoc::from_full_update_v1(bytes.to_vec())
+  y_octo::ReadDoc::from_full_update_v1(Arc::<[u8]>::from(bytes))
     .map_err(|err| DomainError::Validation(format!("invalid Yjs document update: {err}")))?;
 
   let mut sink = RejectZeroLengthSink::default();
@@ -3815,7 +3846,7 @@ mod tests {
   }
 
   #[test]
-  fn validate_workspace_init_update_rejects_zero_length_struct_frames() {
+  fn validate_workspace_init_update_rejects_zero_length_and_incomplete_updates() {
     let doc = y_octo::Doc::with_client(1);
     let mut meta = doc.get_or_create_map("meta").unwrap();
     meta
@@ -3851,5 +3882,58 @@ mod tests {
         "expected step-2 write-boundary zero-length struct rejection, got: {err:?}"
       );
     }
+
+    // Step 3: Workspace init strictly rejects incomplete snapshots (missing base delta).
+    let base_doc = y_octo::Doc::with_client(2);
+    let mut base_meta = base_doc.get_or_create_map("meta").unwrap();
+    base_meta
+      .insert("name".to_owned(), y_octo::Any::String("base".into()))
+      .unwrap();
+    let sv = base_doc.get_state_vector();
+    base_meta
+      .insert("avatar".to_owned(), y_octo::Any::String("av".into()))
+      .unwrap();
+    let incomplete_delta = base_doc.encode_state_as_update_v1(&sv).unwrap();
+    assert!(matches!(
+      y_octo::ReadDoc::from_full_update_v1(incomplete_delta.clone()),
+      Err(y_octo::ReadError::IncompleteSnapshot(_))
+    ));
+    let incomplete_err = validate_workspace_init_update(&incomplete_delta).unwrap_err();
+    assert!(
+      matches!(incomplete_err, DomainError::Validation(_)),
+      "workspace init must reject incomplete snapshots, got: {incomplete_err:?}"
+    );
+
+    // Step 4: Same-client `[Item, Skip]` trailing Skip update: tolerant ReadDoc::from_update_v1
+    // succeeds with `!is_incomplete()`, while strict validate_workspace_init_update (from_full_update_v1)
+    // rejects it as IncompleteSnapshot.
+    let mut trailing_skip = Vec::new();
+    push_varuint(&mut trailing_skip, 1); // 1 client
+    push_varuint(&mut trailing_skip, 2); // 2 structs: Item + trailing Skip
+    push_varuint(&mut trailing_skip, 900_003); // client id
+    push_varuint(&mut trailing_skip, 0); // start clock 0
+    trailing_skip.push(0x04); // Content::String, no origin/right_origin, has parent
+    trailing_skip.push(0x01); // named root parent
+    push_varstring(&mut trailing_skip, "text");
+    push_varstring(&mut trailing_skip, "a");
+    trailing_skip.push(10); // Skip struct tag
+    push_varuint(&mut trailing_skip, 1); // skip length 1
+    push_varuint(&mut trailing_skip, 0); // empty delete set
+
+    let tolerant = y_octo::ReadDoc::from_update_v1(trailing_skip.clone())
+      .expect("tolerant ReadDoc::from_update_v1 must accept trailing Skip");
+    assert!(
+      !tolerant.is_incomplete(),
+      "trailing Skip alone leaves no pending structs"
+    );
+    assert!(matches!(
+      y_octo::ReadDoc::from_full_update_v1(trailing_skip.clone()),
+      Err(y_octo::ReadError::IncompleteSnapshot(_))
+    ));
+    let trailing_skip_err = validate_workspace_init_update(&trailing_skip).unwrap_err();
+    assert!(
+      matches!(trailing_skip_err, DomainError::Validation(_)),
+      "workspace init must reject trailing Skip update, got: {trailing_skip_err:?}"
+    );
   }
 }

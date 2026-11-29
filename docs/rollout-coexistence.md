@@ -35,7 +35,7 @@ Never edit an existing SQL migration file. Add a new versioned file instead.
 
 1. Serialize blob writes and deletes with per-object advisory locks outside the pooled connection.
 2. Keep local and S3 object key layouts identical to `v0.27.5`.
-3. Keep `v0.27.5` workspace storage reconciliation active during mixed rollout until `affine-server` owns orphan object sweeps.
+3. Run only one maintenance worker stack against a database at a time (`server-blob` includes `reconcile_storage_orphans`). Before you cut over or run mixed `front` or `graphql` instances, stop Node `SERVER_FLAVOR=worker` and start `affine-server --role worker` first.
 4. `provider: "assetpack"` enables `config.precomp2 = true` by default (writing `PCF2 v2` recipes while decoding `v0.27.5` `PCF2 v1`, `PCF2 v2`, and raw FastCDC chunks). Set `config.precomp2 = false` during mixed rollout with `v0.27.5` or while keeping a rollback window to `v0.27.5` so newly written objects remain readable by `v0.27.5`.
 5. `AssetpackBlobStorage` bounds total decoded transform output per read to `512 MiB` (`DECODE_MAX_TOTAL_OUTPUT_BYTES`, 4x the `128 MiB` `FileTransformConfig::fast()` write transform cap). Legacy `v0.27.5` `PCF2 v1` PNG objects whose uncompressed pixel stream exceeds `512 MiB` (for example RGB images above roughly `13,000 x 13,000` or RGBA images above roughly `11,500 x 11,500`) remain intact on disk, and reading them returns a `decode output exceeds budget` error instead of allocating unbounded memory.
 
@@ -61,10 +61,19 @@ Trigger and fence rules:
 2. Multi-workspace permission updates lock workspace keys in `LEAST` then `GREATEST` order to prevent deadlocks.
 3. The two-step `fenceXid` discovery fence requires writers to use `READ COMMITTED` isolation.
 4. In steady state, ordinary document snapshot writes skip redundant updates to `search_projection.workspace_states`.
-5. Generation creation and activation take only `search-projection-lifecycle`.
+5. Generation creation and activation take `search-projection-generation` to serialize with `v0.27.5`.
 
 Orphan GC takes only `search-projection-ws:<workspace_id>` with a `source_version <= H` bound.
 If all `server-search` workers stop, triggers revert to the global shared lock after 90 seconds.
 Set `idle_in_transaction_session_timeout` to `>= 60s` on the legacy database role.
 `v0.27.5` lazy compaction can wait up to 60 seconds for a Redis lock.
 This timeout still bounds idle transactions that stall `pg_snapshot_xmin`.
+
+## 7. Mixed-Stack Runtime Constraints
+
+These rules apply when `affine-server` runs beside the current `beta` or `stable` release from `canary`.
+
+1. Socket.IO clients must use the `websocket` transport during mixed runs and cutover. The `affine-server` process keeps Engine.IO HTTP `polling` sessions in local memory. Cross-instance `polling` requests without stickiness return HTTP `400`.
+2. Run only one maintenance worker stack at a time. Before you route write traffic to `affine-server` `front` or `graphql` instances, stop Node `SERVER_FLAVOR=worker` and start `affine-server --role worker` first. `affine-server --role worker` works with `canary` Node `front` and `graphql` instances. This prevents delayed Node `DocJobRunner` events from overwriting newer metadata from `affine-server` writes.
+3. Do not run `AFFINE_INDEXER_PROVIDER=embedded` on both Node and `affine-server` against the same PostgreSQL database. Use shared external `elasticsearch` or `manticoresearch`, or enable search on one stack only.
+4. During mixed runs, the Prometheus metric `sync_active_users_minutely` reports active connections on the local server stack only. Counts converge after full traffic cutover.

@@ -158,7 +158,7 @@ fn cross_workspace_writes_do_not_block_on_generation_or_gc() {
       .unwrap();
     assert!(matches!(orphan_hw, OrphanGcFence::Ready(_)));
 
-    // 2) Generation ensure (search-projection-lifecycle) succeeds immediately.
+    // 2) Generation ensure (search-projection-generation) succeeds immediately under lockless_v2.
     tokio::time::timeout(Duration::from_secs(2), runtime.initialize())
       .await
       .expect("generation ensure must not block on workspace A write")
@@ -2196,6 +2196,161 @@ fn bridge_window_defers_deleted_workspace_gc_until_lease_recovers() {
       "deleted workspace_states row must converge and be removed"
     );
 
+    db.pool().close().await;
+  });
+}
+
+#[test]
+fn generation_ensure_steady_state_is_lock_free_and_lifecycle_lock_is_non_queueing() {
+  let _xmin_guard = PRIVATE_CLUSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+  let cluster = private_cluster();
+  let empty = EmptyDbGuard::create(&cluster, "s_genlock");
+
+  test_runtime().block_on(async {
+    let db = setup_db(&empty.url).await;
+    let pool = db.pool().clone();
+    let config = enabled_search_config();
+
+    // 1. Contention + non-queueing check: when tx_shared_1 holds shared lock on
+    //    'search-projection-generation', cold-start ensure_with_lock_timeout returns IndexNotReady
+    //    without queueing behind PG's exclusive lock waiter queue, so tx_shared_2 acquires the
+    //    shared lock immediately.
+    let mut tx_shared_1 = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+      .bind("search-projection-generation")
+      .execute(&mut *tx_shared_1)
+      .await
+      .unwrap();
+
+    // First verify deterministically that ensure_with_lock_timeout fails with IndexNotReady
+    // under shared lock contention.
+    let quick_err =
+      server_search::generation::ensure_with_lock_timeout(&pool, &config, None, false, Duration::from_millis(80))
+        .await
+        .expect_err("ensure must return IndexNotReady while shared lock is held");
+    assert!(
+      matches!(quick_err, SearchError::IndexNotReady),
+      "expected IndexNotReady, got: {quick_err:?}"
+    );
+
+    // Then run ensure_with_lock_timeout concurrently with a second shared lock acquisition
+    // and verify tx_shared_2 is never blocked behind an exclusive lock waiter.
+    let ensure_pool = pool.clone();
+    let ensure_cfg = config.clone();
+    let ensure_handle = tokio::spawn(async move {
+      server_search::generation::ensure_with_lock_timeout(
+        &ensure_pool,
+        &ensure_cfg,
+        None,
+        false,
+        Duration::from_millis(300),
+      )
+      .await
+    });
+    tokio::task::yield_now().await;
+
+    let mut tx_shared_2 = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '100ms'")
+      .execute(&mut *tx_shared_2)
+      .await
+      .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+      .bind("search-projection-generation")
+      .execute(&mut *tx_shared_2)
+      .await
+      .expect("second shared writer must never be blocked by non-queueing generation ensure");
+
+    let ensure_err = ensure_handle
+      .await
+      .expect("join ensure")
+      .expect_err("ensure must return IndexNotReady while shared lock is held");
+    assert!(
+      matches!(ensure_err, SearchError::IndexNotReady),
+      "expected IndexNotReady, got: {ensure_err:?}"
+    );
+
+    tx_shared_2.rollback().await.unwrap();
+    tx_shared_1.rollback().await.unwrap();
+
+    // After releasing shared locks, ensure creates the generation immediately.
+    let building_gen = server_search::generation::ensure(&pool, &config, None, false)
+      .await
+      .expect("ensure must succeed after shared locks release");
+
+    // 2. Mark generation scan complete; verify activate_with_lock_timeout returns IndexNotReady
+    //    when exclusive lock is held, and activates immediately once released.
+    sqlx::query(
+      "UPDATE search_projection.generations
+       SET scan_high_water_sid = 0, scan_cursor_sid = 0
+       WHERE id = $1",
+    )
+    .bind(building_gen.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut tx_excl = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+      .bind("search-projection-generation")
+      .execute(&mut *tx_excl)
+      .await
+      .unwrap();
+
+    let act_err =
+      server_search::generation::activate_with_lock_timeout(&pool, &building_gen, &config, Duration::from_millis(150))
+        .await
+        .expect_err("activate must return IndexNotReady while exclusive lock is held");
+    assert!(
+      matches!(act_err, SearchError::IndexNotReady),
+      "expected IndexNotReady on activate, got: {act_err:?}"
+    );
+
+    tx_excl.rollback().await.unwrap();
+
+    server_search::generation::activate(&pool, &building_gen, &config)
+      .await
+      .expect("activate must succeed after lock release");
+    let state: String = sqlx::query_scalar("SELECT state FROM search_projection.generations WHERE id = $1")
+      .bind(building_gen.id)
+      .fetch_one(&pool)
+      .await
+      .unwrap();
+    assert_eq!(state, "active");
+
+    // 3. Steady-state lock-free check: initialize runtime so embedded index has the active
+    //    generation, hold an EXCLUSIVE lock on 'search-projection-generation' on another
+    //    connection, and assert runtime.reconcile_pending(50) finishes in < 1s via fast path.
+    let runtime =
+      SearchRuntime::new(pool.clone(), Arc::new(CommunityQuotaGate::new()), config).expect("build search runtime");
+    runtime.initialize().await.expect("initialize runtime");
+    // Beat 1 records fenceXid, beat 2 latches scan_high_water_sid, beat 3 activates the empty generation.
+    runtime.reconcile_pending(50).await.unwrap();
+    runtime.reconcile_pending(50).await.unwrap();
+    runtime.reconcile_pending(50).await.unwrap();
+    runtime
+      .active_generation()
+      .await
+      .expect("embedded generation must be active after 3 deterministic reconcile beats");
+
+    let mut tx_steady_lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+      .bind("search-projection-generation")
+      .execute(&mut *tx_steady_lock)
+      .await
+      .unwrap();
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), runtime.reconcile_pending(50))
+      .await
+      .expect("steady-state reconcile_pending must not wait on search-projection-generation")
+      .expect("steady-state reconcile_pending must succeed");
+    assert!(
+      started.elapsed() < Duration::from_secs(1),
+      "steady-state reconcile_pending took {:?}",
+      started.elapsed()
+    );
+
+    tx_steady_lock.rollback().await.unwrap();
     db.pool().close().await;
   });
 }

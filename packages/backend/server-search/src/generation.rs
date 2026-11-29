@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
@@ -10,7 +12,40 @@ use crate::provider::SearchProvider;
 use crate::types::SearchTable;
 use crate::{DOCUMENT_PROJECTION_FAILED, EMBEDDED_GENERATION_LOST, SCHEMA_FINGERPRINT, WORKSPACE_RECONCILE_FAILED};
 
-pub const LIFECYCLE_LOCK_KEY: &str = "search-projection-lifecycle";
+pub const LIFECYCLE_LOCK_KEY: &str = "search-projection-generation";
+const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+async fn begin_generation_write(
+  pool: &PgPool,
+  timeout: Duration,
+  context: &'static str,
+) -> SearchResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+  let deadline = Instant::now() + timeout;
+  loop {
+    let mut transaction = pool
+      .begin()
+      .await
+      .map_err(|error| SearchError::database(context, error))?;
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+      .bind(LIFECYCLE_LOCK_KEY)
+      .fetch_one(&mut *transaction)
+      .await
+      .map_err(|error| SearchError::database(context, error))?;
+    if acquired {
+      return Ok(transaction);
+    }
+    transaction
+      .rollback()
+      .await
+      .map_err(|error| SearchError::database(context, error))?;
+    let now = Instant::now();
+    if now >= deadline {
+      return Err(SearchError::IndexNotReady);
+    }
+    tokio::time::sleep(LOCK_POLL_INTERVAL.min(deadline - now)).await;
+  }
+}
 
 #[derive(Clone, Debug)]
 pub struct ActiveGeneration {
@@ -34,72 +69,123 @@ pub async fn ensure(
   remote: Option<&SearchProvider>,
   rebuild_embedded: bool,
 ) -> SearchResult<ActiveGeneration> {
+  ensure_with_lock_timeout(pool, config, remote, rebuild_embedded, DEFAULT_LOCK_TIMEOUT).await
+}
+
+pub async fn ensure_with_lock_timeout(
+  pool: &PgPool,
+  config: &SearchConfig,
+  remote: Option<&SearchProvider>,
+  rebuild_embedded: bool,
+  lock_timeout: Duration,
+) -> SearchResult<ActiveGeneration> {
   let expected_config_hash = config_hash(config);
   let expected_provider_identity = provider_identity(config);
-  let mut transaction = pool
-    .begin()
-    .await
-    .map_err(|error| SearchError::database("begin search generation", error))?;
-  sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-    .bind(LIFECYCLE_LOCK_KEY)
-    .execute(&mut *transaction)
-    .await
-    .map_err(|error| SearchError::database("lock search generation lifecycle", error))?;
 
-  sqlx::query(
-    r#"UPDATE search_projection.generations
+  let steady_generation = if !rebuild_embedded {
+    let steady = sqlx::query(
+      r#"SELECT id, provider, config_hash, schema_version, manifest,
+                EXISTS(SELECT 1 FROM search_projection.generations WHERE state = 'building') AS has_building
+         FROM search_projection.generations
+         WHERE state = 'active'
+         ORDER BY activated_at DESC NULLS LAST
+         LIMIT 1"#,
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| SearchError::database("load steady-state active search generation", error))?;
+    if let Some(row) = steady {
+      let has_building: bool = row
+        .try_get("has_building")
+        .map_err(|error| SearchError::database("decode building generation existence", error))?;
+      let provider: String = row
+        .try_get("provider")
+        .map_err(|error| SearchError::database("decode steady-state search provider", error))?;
+      let existing_config_hash: Vec<u8> = row
+        .try_get("config_hash")
+        .map_err(|error| SearchError::database("decode steady-state search config hash", error))?;
+      let schema_version: i32 = row
+        .try_get("schema_version")
+        .map_err(|error| SearchError::database("decode steady-state search schema version", error))?;
+      let manifest: Value = row
+        .try_get("manifest")
+        .map_err(|error| SearchError::database("decode steady-state search manifest", error))?;
+      if !has_building
+        && provider == config.provider
+        && existing_config_hash == expected_config_hash
+        && schema_version == SCHEMA_FINGERPRINT
+        && manifest.get("providerIdentity").and_then(Value::as_str) == Some(expected_provider_identity.as_str())
+      {
+        Some(decode(row)?)
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+  } else {
+    None
+  };
+
+  let generation = if let Some(generation) = steady_generation {
+    generation
+  } else {
+    let mut transaction = begin_generation_write(pool, lock_timeout, "lock search generation lifecycle").await?;
+
+    sqlx::query(
+      r#"UPDATE search_projection.generations
        SET manifest = jsonb_set(manifest, '{providerIdentity}', to_jsonb($1::text), true)
        WHERE provider = $2 AND config_hash = $3 AND state IN ('building', 'active', 'draining')
          AND NOT manifest ? 'providerIdentity'"#,
-  )
-  .bind(&expected_provider_identity)
-  .bind(&config.provider)
-  .bind(&expected_config_hash)
-  .execute(&mut *transaction)
-  .await
-  .map_err(|error| SearchError::database("backfill search provider identity", error))?;
+    )
+    .bind(&expected_provider_identity)
+    .bind(&config.provider)
+    .bind(&expected_config_hash)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| SearchError::database("backfill search provider identity", error))?;
 
-  let existing = sqlx::query(
-    r#"SELECT id, provider, config_hash, schema_version, manifest, state
+    let existing = sqlx::query(
+      r#"SELECT id, provider, config_hash, schema_version, manifest, state
        FROM search_projection.generations
        WHERE state = 'building'
        ORDER BY created_at DESC
        LIMIT 1"#,
-  )
-  .fetch_optional(&mut *transaction)
-  .await
-  .map_err(|error| SearchError::database("load search generation", error))?;
+    )
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| SearchError::database("load search generation", error))?;
 
-  let generation = if let Some(row) = existing {
-    let provider: String = row
-      .try_get("provider")
-      .map_err(|error| SearchError::database("decode search generation provider", error))?;
-    let existing_config_hash: Vec<u8> = row
-      .try_get("config_hash")
-      .map_err(|error| SearchError::database("decode search generation config hash", error))?;
-    let schema_version: i32 = row
-      .try_get("schema_version")
-      .map_err(|error| SearchError::database("decode search generation schema version", error))?;
-    if provider != config.provider
-      || existing_config_hash != expected_config_hash
-      || schema_version != SCHEMA_FINGERPRINT
-    {
-      let id: Uuid = row
-        .try_get("id")
-        .map_err(|error| SearchError::database("decode superseded search generation id", error))?;
-      sqlx::query(
+    let generation = if let Some(row) = existing {
+      let provider: String = row
+        .try_get("provider")
+        .map_err(|error| SearchError::database("decode search generation provider", error))?;
+      let existing_config_hash: Vec<u8> = row
+        .try_get("config_hash")
+        .map_err(|error| SearchError::database("decode search generation config hash", error))?;
+      let schema_version: i32 = row
+        .try_get("schema_version")
+        .map_err(|error| SearchError::database("decode search generation schema version", error))?;
+      if provider != config.provider
+        || existing_config_hash != expected_config_hash
+        || schema_version != SCHEMA_FINGERPRINT
+      {
+        let id: Uuid = row
+          .try_get("id")
+          .map_err(|error| SearchError::database("decode superseded search generation id", error))?;
+        sqlx::query(
         "UPDATE search_projection.generations SET state = 'failed', last_error = 'search generation superseded by configuration' WHERE id = $1 AND state = 'building'",
       )
       .bind(id)
       .execute(&mut *transaction)
       .await
       .map_err(|error| SearchError::database("fail superseded search generation", error))?;
-      create_generation(&mut transaction, config, expected_config_hash.clone()).await?
-    } else if rebuild_embedded {
-      let id: Uuid = row
-        .try_get("id")
-        .map_err(|error| SearchError::database("decode search generation id", error))?;
-      sqlx::query(
+        create_generation(&mut transaction, config, expected_config_hash.clone()).await?
+      } else if rebuild_embedded {
+        let id: Uuid = row
+          .try_get("id")
+          .map_err(|error| SearchError::database("decode search generation id", error))?;
+        sqlx::query(
         "UPDATE search_projection.generations SET state = 'failed', last_error = $2 WHERE id = $1 AND state = 'building'",
       )
       .bind(id)
@@ -107,47 +193,49 @@ pub async fn ensure(
       .execute(&mut *transaction)
       .await
       .map_err(|error| SearchError::database("fail stale embedded generation", error))?;
-      create_generation(&mut transaction, config, expected_config_hash.clone()).await?
+        create_generation(&mut transaction, config, expected_config_hash.clone()).await?
+      } else {
+        decode(row)?
+      }
     } else {
-      decode(row)?
-    }
-  } else {
-    let active = sqlx::query(
-      r#"SELECT id, provider, config_hash, schema_version, manifest
+      let active = sqlx::query(
+        r#"SELECT id, provider, config_hash, schema_version, manifest
          FROM search_projection.generations
          WHERE state = 'active'
          ORDER BY activated_at DESC NULLS LAST LIMIT 1"#,
-    )
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(|error| SearchError::database("load active search generation", error))?;
-    if let Some(row) = active {
-      let provider: String = row
-        .try_get("provider")
-        .map_err(|error| SearchError::database("decode active search provider", error))?;
-      let existing_config_hash: Vec<u8> = row
-        .try_get("config_hash")
-        .map_err(|error| SearchError::database("decode active search config hash", error))?;
-      let schema_version: i32 = row
-        .try_get("schema_version")
-        .map_err(|error| SearchError::database("decode active search schema version", error))?;
-      if !rebuild_embedded
-        && provider == config.provider
-        && existing_config_hash == expected_config_hash
-        && schema_version == SCHEMA_FINGERPRINT
-      {
-        decode(row)?
+      )
+      .fetch_optional(&mut *transaction)
+      .await
+      .map_err(|error| SearchError::database("load active search generation", error))?;
+      if let Some(row) = active {
+        let provider: String = row
+          .try_get("provider")
+          .map_err(|error| SearchError::database("decode active search provider", error))?;
+        let existing_config_hash: Vec<u8> = row
+          .try_get("config_hash")
+          .map_err(|error| SearchError::database("decode active search config hash", error))?;
+        let schema_version: i32 = row
+          .try_get("schema_version")
+          .map_err(|error| SearchError::database("decode active search schema version", error))?;
+        if !rebuild_embedded
+          && provider == config.provider
+          && existing_config_hash == expected_config_hash
+          && schema_version == SCHEMA_FINGERPRINT
+        {
+          decode(row)?
+        } else {
+          create_or_reject_failed(&mut transaction, config, expected_config_hash.clone()).await?
+        }
       } else {
         create_or_reject_failed(&mut transaction, config, expected_config_hash.clone()).await?
       }
-    } else {
-      create_or_reject_failed(&mut transaction, config, expected_config_hash.clone()).await?
-    }
+    };
+    transaction
+      .commit()
+      .await
+      .map_err(|error| SearchError::database("commit search generation", error))?;
+    generation
   };
-  transaction
-    .commit()
-    .await
-    .map_err(|error| SearchError::database("commit search generation", error))?;
 
   for table in [SearchTable::Doc, SearchTable::Block] {
     let physical_table = match generation.physical_table(table) {
@@ -305,16 +393,17 @@ async fn create_or_reject_failed(
 }
 
 pub async fn activate(pool: &PgPool, generation: &ActiveGeneration, config: &SearchConfig) -> SearchResult<()> {
+  activate_with_lock_timeout(pool, generation, config, DEFAULT_LOCK_TIMEOUT).await
+}
+
+pub async fn activate_with_lock_timeout(
+  pool: &PgPool,
+  generation: &ActiveGeneration,
+  config: &SearchConfig,
+  lock_timeout: Duration,
+) -> SearchResult<()> {
   let expected_config_hash = config_hash(config);
-  let mut transaction = pool
-    .begin()
-    .await
-    .map_err(|error| SearchError::database("begin search generation activation", error))?;
-  sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-    .bind(LIFECYCLE_LOCK_KEY)
-    .execute(&mut *transaction)
-    .await
-    .map_err(|error| SearchError::database("lock search generation activation", error))?;
+  let mut transaction = begin_generation_write(pool, lock_timeout, "lock search generation activation").await?;
 
   let row = sqlx::query(
     r#"SELECT generation.state, generation.provider, generation.config_hash, generation.schema_version,

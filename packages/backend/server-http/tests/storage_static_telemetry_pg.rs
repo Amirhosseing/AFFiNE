@@ -1347,3 +1347,200 @@ fn rest_r2_proxy_upload_and_multipart_end_to_end() {
     db.pool().close().await;
   });
 }
+
+#[test]
+fn doc_renderer_resolves_legacy_alias_once_per_request() {
+  let lease = leased_0275_database();
+  let db_url = lease.url().to_owned();
+  let rt = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_all()
+    .build()
+    .unwrap();
+  rt.block_on(async move {
+    let db = connect_db(&db_url).await;
+    let ws_id = "ws-alias-once";
+    sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, 'Alias Once WS')")
+      .bind(ws_id)
+      .execute(db.pool())
+      .await
+      .unwrap();
+    sqlx::query(
+      "INSERT INTO workspace_access_policies (workspace_id, visibility, sharing_enabled, url_preview_enabled)
+       VALUES ($1, 'public', true, true)
+       ON CONFLICT (workspace_id) DO UPDATE SET visibility = 'public', sharing_enabled = true, url_preview_enabled = true",
+    )
+    .bind(ws_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+      "INSERT INTO workspace_pages (workspace_id, page_id, published_at)
+       VALUES ($1, 'phys-doc-1', now())",
+    )
+    .bind(ws_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+      "INSERT INTO doc_access_policies (workspace_id, doc_id, visibility, public_role, published_at)
+       VALUES ($1, 'phys-doc-1', 'public', 'external', now())",
+    )
+    .bind(ws_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // Legacy workspace root doc mapping logical-doc-1 -> phys-doc-1 (lifecycle not active).
+    let root = Doc::with_client(601);
+    let mut meta = root.get_or_create_map("meta").unwrap();
+    let mut pages = root.create_array().unwrap();
+    let mut p = root.create_map().unwrap();
+    p.insert("id".to_owned(), Any::String("logical-doc-1".into())).unwrap();
+    pages.push(p).unwrap();
+    meta.insert("pages".to_owned(), pages).unwrap();
+    let mut spaces = root.get_or_create_map("spaces").unwrap();
+    let sub = Doc::with_options(y_octo::DocOptions::new().with_guid("phys-doc-1".to_owned()));
+    spaces.insert("logical-doc-1".to_owned(), sub).unwrap();
+    let root_bin = root.encode_update_v1().unwrap();
+    sqlx::query(
+      "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at)
+       VALUES ($1, $1, $2, $3, now(), now())",
+    )
+    .bind(ws_id)
+    .bind(&root_bin)
+    .bind(root_bin.len() as i64)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // Target physical page doc with title + paragraph.
+    let doc = Doc::with_client(602);
+    let mut blocks = doc.get_or_create_map("blocks").unwrap();
+    let mut page = doc.create_map().unwrap();
+    page
+      .insert("sys:flavour".to_owned(), Any::String("affine:page".into()))
+      .unwrap();
+    let mut title = doc.create_text().unwrap();
+    title.insert(0, "Aliased Render Title").unwrap();
+    page.insert("prop:title".to_owned(), title).unwrap();
+    let mut ch = doc.create_array().unwrap();
+    ch.push(Any::String("p1".into())).unwrap();
+    page.insert("sys:children".to_owned(), ch).unwrap();
+    blocks.insert("page".to_owned(), page).unwrap();
+
+    let mut para = doc.create_map().unwrap();
+    para
+      .insert("sys:flavour".to_owned(), Any::String("affine:paragraph".into()))
+      .unwrap();
+    let mut text = doc.create_text().unwrap();
+    text.insert(0, "Aliased render body").unwrap();
+    para.insert("prop:text".to_owned(), text).unwrap();
+    blocks.insert("p1".to_owned(), para).unwrap();
+    let doc_bin = doc.encode_update_v1().unwrap();
+    sqlx::query(
+      "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at)
+       VALUES ($1, 'phys-doc-1', $2, $3, now(), now())",
+    )
+    .bind(ws_id)
+    .bind(&doc_bin)
+    .bind(doc_bin.len() as i64)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let ext = Arc::new(CommunityExtension::new());
+    let state = AppState::new(
+      db.clone(),
+      None,
+      RuntimeConfig {
+        external_url: "http://affine.local".into(),
+        ..RuntimeConfig::default()
+      },
+      ext,
+    );
+    let app = build_router(Arc::clone(&state));
+
+    struct AliasResolveSubscriber(Arc<std::sync::atomic::AtomicUsize>);
+    impl tracing::Subscriber for AliasResolveSubscriber {
+      fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::DEBUG
+      }
+      fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+      }
+      fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+      fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+      fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() == "affine::doc_sharing::alias" {
+          self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+      }
+      fn enter(&self, _span: &tracing::span::Id) {}
+      fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    use tracing::instrument::WithSubscriber as _;
+
+    // Markdown request: must resolve alias exactly once.
+    let md_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let md_resp = app
+      .clone()
+      .oneshot(
+        Request::builder()
+          .uri(format!("/workspace/{ws_id}/logical-doc-1"))
+          .header(header::ACCEPT, "text/markdown")
+          .body(Body::empty())
+          .unwrap(),
+      )
+      .with_subscriber(AliasResolveSubscriber(Arc::clone(&md_count)))
+      .await
+      .unwrap();
+    assert_eq!(md_resp.status(), StatusCode::OK);
+    let md_body = String::from_utf8(
+      axum::body::to_bytes(md_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(md_body.contains("Aliased Render Title"));
+    assert!(md_body.contains("Aliased render body"));
+    assert_eq!(
+      md_count.load(std::sync::atomic::Ordering::Relaxed),
+      1,
+      "markdown doc_renderer request must resolve legacy alias only once"
+    );
+
+    // HTML OG request: must also resolve alias exactly once.
+    let html_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let html_resp = app
+      .clone()
+      .oneshot(
+        Request::builder()
+          .uri(format!("/workspace/{ws_id}/logical-doc-1"))
+          .header(header::ACCEPT, "text/html")
+          .body(Body::empty())
+          .unwrap(),
+      )
+      .with_subscriber(AliasResolveSubscriber(Arc::clone(&html_count)))
+      .await
+      .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let html_body = String::from_utf8(
+      axum::body::to_bytes(html_resp.into_body(), 32 * 1024)
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(html_body.contains("Aliased Render Title"));
+    assert_eq!(
+      html_count.load(std::sync::atomic::Ordering::Relaxed),
+      1,
+      "HTML doc_renderer request must resolve legacy alias only once"
+    );
+
+    db.pool().close().await;
+  });
+}

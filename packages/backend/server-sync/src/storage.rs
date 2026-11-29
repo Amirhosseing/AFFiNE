@@ -82,10 +82,6 @@ pub struct LegacyRootPage {
   pub trashed: bool,
 }
 
-fn is_empty_doc_bin(bin: &[u8]) -> bool {
-  bin.is_empty() || (bin.len() == 1 && bin[0] == 0) || (bin.len() == 2 && bin[0] == 0 && bin[1] == 0)
-}
-
 /// Pure `y-octo` helper: merges ordered updates and computes `(missing, state)`
 /// matching `packages/backend/server/src/core/doc/reader.ts` and
 /// `packages/backend/native/src/runtime/storage_runtime/current_doc.rs` 1:1.
@@ -106,16 +102,7 @@ pub fn merge_and_diff_doc(updates: &[&[u8]], state_vector: Option<&[u8]>) -> Res
   Ok((missing, state))
 }
 
-/// Dedicated read limits for workspace lifecycle migration, matching
-/// `packages/backend/native/src/doc/mod.rs`.
-pub const WORKSPACE_LIFECYCLE_MIGRATION_READ_LIMITS: y_octo::ReadLimits = y_octo::ReadLimits {
-  max_input_bytes: 256 * 1024 * 1024,
-  max_structs: 16_000_000,
-  max_clients: 200_000,
-  max_collection_entries: 32_000_000,
-  max_any_depth: y_octo::Any::DEFAULT_MAX_DEPTH,
-  max_content_bytes: 256 * 1024 * 1024,
-};
+pub use server_domain::doc_meta::WORKSPACE_LIFECYCLE_MIGRATION_READ_LIMITS;
 
 #[derive(Default)]
 struct RejectZeroLengthSink {
@@ -2604,25 +2591,44 @@ mod realtime_snapshot_tests {
         .await
         .unwrap();
 
-      let tiny_limits = y_octo::ReadLimits {
-        max_structs: 1,
-        ..y_octo::ReadLimits::default()
-      };
-      let err = storage
-        .ensure_workspace_lifecycle_with_limits(&ws_id, 2, tiny_limits)
-        .await
-        .unwrap_err();
-      assert!(matches!(err, SyncError::Internal(ref msg) if msg.contains("read limits")));
+      for (label, tight_limits) in [
+        (
+          "max_structs",
+          y_octo::ReadLimits {
+            max_structs: 1,
+            ..y_octo::ReadLimits::default()
+          },
+        ),
+        (
+          "max_input_bytes",
+          y_octo::ReadLimits {
+            max_input_bytes: 16,
+            ..y_octo::ReadLimits::default()
+          },
+        ),
+      ] {
+        let err = storage
+          .ensure_workspace_lifecycle_with_limits(&ws_id, 2, tight_limits)
+          .await
+          .unwrap_err();
+        assert!(
+          matches!(err, SyncError::Internal(ref msg) if msg.contains("read limits")),
+          "{label}: expected read limits error, got: {err:?}"
+        );
 
-      let completed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM storage_reconciliation_checkpoints \
-         WHERE kind = 'workspace_doc_lifecycle' AND scope = $1 AND status = 'completed')",
-      )
-      .bind(&ws_id)
-      .fetch_one(db.pool())
-      .await
-      .unwrap();
-      assert!(!completed, "ResourceLimit must roll back without writing completed checkpoint");
+        let completed: bool = sqlx::query_scalar(
+          "SELECT EXISTS(SELECT 1 FROM storage_reconciliation_checkpoints \
+           WHERE kind = 'workspace_doc_lifecycle' AND scope = $1 AND status = 'completed')",
+        )
+        .bind(&ws_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(
+          !completed,
+          "{label}: ResourceLimit must roll back without writing completed checkpoint"
+        );
+      }
 
       // Retrying the same workspace under normal migration limits succeeds, records completed,
       // and persists both active and trashed page lifecycle states.

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -12,9 +13,12 @@ use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use server_db::WorkloadTier;
 use server_domain::acl::{authorize_reserved_doc, load_workspace_docs_access_in};
+use server_domain::yjs_read::{
+  load_yjs_doc_with_limits, merge_update_parts, run_with_decode_semaphore, try_run_with_decode_semaphore,
+};
 use server_types::DomainError;
 use sqlx::{Postgres, Transaction};
-use y_octo::{ReadDoc, ReadMap, ReadValue};
+use y_octo::{ReadMap, ReadValue};
 
 use crate::{BlobRecord, BlobService};
 
@@ -132,29 +136,34 @@ pub fn live_blob_keys_from_updates(
   updates: Vec<Vec<u8>>,
   workspace_root: bool,
 ) -> Result<BTreeSet<String>, DomainError> {
+  live_blob_keys_from_updates_with_limits(updates, workspace_root, y_octo::ReadLimits::default())
+}
+
+fn live_blob_keys_from_updates_with_limits(
+  updates: Vec<Vec<u8>>,
+  workspace_root: bool,
+  limits: y_octo::ReadLimits,
+) -> Result<BTreeSet<String>, DomainError> {
   if updates.is_empty() {
     return Ok(BTreeSet::new());
   }
-  let merged = if updates.len() == 1 {
-    updates.into_iter().next().unwrap_or_default()
-  } else {
-    y_octo::merge_updates_v1(&updates)
-      .and_then(|u| u.encode_v1())
-      .map_err(|err| DomainError::Internal(format!("failed to merge document updates: {err}")))?
-  };
+  let merged = merge_update_parts(updates)
+    .map_err(|err| DomainError::Internal(format!("failed to merge document updates: {err}")))?;
   if merged.len() > MAX_SOURCE_BINARY_BYTES {
     return Err(DomainError::Internal("blob_ref_source_too_large".into()));
   }
-  let doc = ReadDoc::from_full_update_v1(merged)
+  let doc = load_yjs_doc_with_limits(Arc::<[u8]>::from(merged), limits)
     .map_err(|err| DomainError::Internal(format!("invalid document binary: {err}")))?;
 
   let mut keys = BTreeSet::new();
-  if workspace_root
-    && let Some(meta) = doc.map("meta")
-    && let Some(avatar) = string_value(meta, "avatar")
-    && !avatar.is_empty()
-  {
-    insert_key(&mut keys, avatar)?;
+  if workspace_root {
+    if let Some(meta) = doc.map("meta")
+      && let Some(avatar) = string_value(meta, "avatar")
+      && !avatar.is_empty()
+    {
+      insert_key(&mut keys, avatar)?;
+    }
+    return Ok(keys);
   }
 
   let Some(blocks) = doc.map("blocks") else {
@@ -183,7 +192,7 @@ pub fn live_blob_keys_from_updates(
   let mut queue = VecDeque::from([root.clone()]);
   let mut discovered = HashSet::from([root]);
   while let Some(block_id) = queue.pop_front() {
-    let Some(block) = blocks.get(&block_id).and_then(|value| value.as_map()) else {
+    let Some(block) = blocks.get(&block_id).and_then(ReadValue::as_map) else {
       continue;
     };
     if matches!(
@@ -194,7 +203,7 @@ pub fn live_blob_keys_from_updates(
     {
       insert_key(&mut keys, key)?;
     }
-    if let Some(children) = block.get("sys:children").and_then(|value| value.as_array()) {
+    if let Some(children) = block.get("sys:children").and_then(ReadValue::as_array) {
       if children.len() > MAX_CHILDREN_PER_BLOCK {
         return Err(DomainError::Internal("blob_ref_tree_fanout_too_large".into()));
       }
@@ -214,6 +223,14 @@ pub fn live_blob_keys_from_updates(
   Ok(keys)
 }
 
+fn string_value(map: ReadMap<'_>, key: &str) -> Option<String> {
+  match map.get(key)? {
+    ReadValue::Any(value) => value.as_str().map(str::to_owned),
+    ReadValue::Text(value) => Some(value.to_string()),
+    _ => None,
+  }
+}
+
 fn insert_key(keys: &mut BTreeSet<String>, key: String) -> Result<(), DomainError> {
   if key.len() > MAX_BLOB_KEY_BYTES {
     return Err(DomainError::Internal("blob_ref_key_too_large".into()));
@@ -223,14 +240,6 @@ fn insert_key(keys: &mut BTreeSet<String>, key: String) -> Result<(), DomainErro
     return Err(DomainError::Internal("blob_ref_count_too_large".into()));
   }
   Ok(())
-}
-
-fn string_value(map: ReadMap<'_>, key: &str) -> Option<String> {
-  match map.get(key)? {
-    ReadValue::Any(value) => value.as_str().map(str::to_owned),
-    ReadValue::Text(value) => Some(value.to_string()),
-    _ => None,
-  }
 }
 
 fn encode_cursor(doc_id: &str, key: &str) -> String {
@@ -261,7 +270,7 @@ impl BlobService {
       .await?;
     match loaded {
       None => Ok(None),
-      Some(src) => Ok(Some(self.extract_and_cache_source(src).await?)),
+      Some(src) => Ok(Some(self.extract_and_cache_source(src, true).await?)),
     }
   }
 
@@ -427,7 +436,11 @@ impl BlobService {
     }))
   }
 
-  async fn extract_and_cache_source(&self, source: LoadedRefSource) -> Result<BTreeSet<String>, DomainError> {
+  async fn extract_and_cache_source(
+    &self,
+    source: LoadedRefSource,
+    non_blocking_admission: bool,
+  ) -> Result<BTreeSet<String>, DomainError> {
     match source {
       LoadedRefSource::Cached(keys) => Ok(keys),
       LoadedRefSource::Buffers {
@@ -435,9 +448,18 @@ impl BlobService {
         buffers,
         is_root,
       } => {
-        let keys = tokio::task::spawn_blocking(move || live_blob_keys_from_updates(buffers, is_root))
-          .await
-          .map_err(|err| DomainError::Internal(format!("blob ref extraction task failed: {err}")))??;
+        let keys = if non_blocking_admission {
+          try_run_with_decode_semaphore(&self.decode_semaphore, move || {
+            live_blob_keys_from_updates(buffers, is_root)
+          })
+          .await?
+          .ok_or_else(|| DomainError::Unavailable("Document decode permits are busy; please retry.".to_owned()))?
+        } else {
+          run_with_decode_semaphore(&self.decode_semaphore, move || {
+            live_blob_keys_from_updates(buffers, is_root)
+          })
+          .await?
+        };
         if let Ok(mut cache) = self.ref_cache.lock() {
           cache.put(cache_key, keys.clone());
         }
@@ -547,7 +569,7 @@ impl BlobService {
     let _ = tx.rollback().await;
     match loaded {
       None => Ok(None),
-      Some(src) => Ok(Some(self.extract_and_cache_source(src).await?)),
+      Some(src) => Ok(Some(self.extract_and_cache_source(src, false).await?)),
     }
   }
 
@@ -634,117 +656,122 @@ impl BlobService {
       .begin_tiered(WorkloadTier::InteractiveRead)
       .await
       .map_err(|err| DomainError::Internal(err.to_string()))?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-      .execute(&mut **tx.tx_mut())
-      .await
-      .map_err(|err| DomainError::Internal(err.to_string()))?;
 
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-      .fetch_one(&mut **tx.tx_mut())
-      .await
-      .map_err(|err| DomainError::Internal(err.to_string()))?;
+    let result: Result<Vec<SourceBlobManifestEntry>, DomainError> = async {
+      sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut **tx.tx_mut())
+        .await
+        .map_err(|err| DomainError::Internal(err.to_string()))?;
 
-    let ws_acl = load_workspace_docs_access_in(
-      tx.tx_mut(),
-      self.quota.as_ref(),
-      workspace_id,
-      Some(actor_user_id),
-      &[],
-      now,
-    )
-    .await?;
-    if !ws_acl.workspace_permissions.sync {
-      let _ = tx.rollback().await;
-      return Err(DomainError::Forbidden("Workspace sync access denied".into()));
-    }
+      let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx.tx_mut())
+        .await
+        .map_err(|err| DomainError::Internal(err.to_string()))?;
 
-    let candidate_docs: Vec<String> = sqlx::query_scalar(
-      "SELECT d.guid
-       FROM (
-         SELECT guid FROM snapshots WHERE workspace_id = $1
-         UNION
-         SELECT guid FROM updates WHERE workspace_id = $1
-       ) d
-       WHERE ($2::text IS NULL OR d.guid >= $2)
-         AND NOT EXISTS (
-           SELECT 1 FROM workspace_pages wp
-           WHERE wp.workspace_id = $1
-             AND wp.page_id = d.guid
-             AND wp.lifecycle_state = 'deleted'
-         )
-       ORDER BY d.guid ASC",
-    )
-    .bind(workspace_id)
-    .bind(cursor_doc_id)
-    .fetch_all(&mut **tx.tx_mut())
-    .await
-    .map_err(|err| DomainError::Internal(err.to_string()))?;
-
-    let mut entries = Vec::with_capacity(page_limit + 1);
-
-    for chunk in candidate_docs.chunks(200) {
-      let filtered_reserved: Vec<String> = chunk
-        .iter()
-        .filter(|doc_id| authorize_reserved_doc(workspace_id, doc_id, Some(actor_user_id)))
-        .cloned()
-        .collect();
-      if filtered_reserved.is_empty() {
-        continue;
-      }
-
-      let chunk_acl = load_workspace_docs_access_in(
+      let ws_acl = load_workspace_docs_access_in(
         tx.tx_mut(),
         self.quota.as_ref(),
         workspace_id,
         Some(actor_user_id),
-        &filtered_reserved,
+        &[],
         now,
       )
       .await?;
+      if !ws_acl.workspace_permissions.sync {
+        return Err(DomainError::Forbidden("Workspace sync access denied".into()));
+      }
 
-      for doc_id in filtered_reserved {
-        let Some(entry) = chunk_acl.docs.get(&doc_id) else {
-          continue;
-        };
-        let is_root = entry.storage_doc_id == workspace_id;
-        let can_read = if is_root {
-          chunk_acl.workspace_permissions.read
-        } else {
-          !entry.deleted && entry.permissions.doc_read
-        };
-        if !can_read {
+      let candidate_docs: Vec<String> = sqlx::query_scalar(
+        "SELECT d.guid
+         FROM (
+           SELECT guid FROM snapshots WHERE workspace_id = $1
+           UNION
+           SELECT guid FROM updates WHERE workspace_id = $1
+         ) d
+         WHERE ($2::text IS NULL OR d.guid >= $2)
+           AND NOT EXISTS (
+             SELECT 1 FROM workspace_pages wp
+             WHERE wp.workspace_id = $1
+               AND wp.page_id = d.guid
+               AND wp.lifecycle_state = 'deleted'
+           )
+         ORDER BY d.guid ASC",
+      )
+      .bind(workspace_id)
+      .bind(cursor_doc_id)
+      .fetch_all(&mut **tx.tx_mut())
+      .await
+      .map_err(|err| DomainError::Internal(err.to_string()))?;
+
+      let mut entries = Vec::with_capacity(page_limit + 1);
+
+      for chunk in candidate_docs.chunks(200) {
+        let filtered_reserved: Vec<String> = chunk
+          .iter()
+          .filter(|doc_id| authorize_reserved_doc(workspace_id, doc_id, Some(actor_user_id)))
+          .cloned()
+          .collect();
+        if filtered_reserved.is_empty() {
           continue;
         }
 
-        let Some(keys) = self
-          .load_current_doc_keys_in_tx(tx.tx_mut(), workspace_id, &entry.storage_doc_id)
-          .await?
-        else {
-          continue;
-        };
-        if keys.is_empty() {
-          continue;
-        }
+        let chunk_acl = load_workspace_docs_access_in(
+          tx.tx_mut(),
+          self.quota.as_ref(),
+          workspace_id,
+          Some(actor_user_id),
+          &filtered_reserved,
+          now,
+        )
+        .await?;
 
-        let key_vec: Vec<String> = keys.into_iter().collect();
-        let after_key = match &decoded_cursor {
-          Some(cur) if doc_id == cur.doc_id => Some(cur.key.as_str()),
-          _ => None,
-        };
-        let remaining = (page_limit + 1).saturating_sub(entries.len()) as i64;
-        let blobs =
-          list_live_blobs_by_keys_in_tx(tx.tx_mut(), workspace_id, &key_vec, after_key, Some(remaining)).await?;
-        for b in blobs {
-          entries.push(SourceBlobManifestEntry {
-            key: b.key,
-            size: b.size,
-            mime: b.mime,
-            created_at: b.created_at,
-            source_type: "currentDoc".to_owned(),
-            workspace_id: workspace_id.to_owned(),
-            doc_id: doc_id.clone(),
-            timestamp_ms: None,
-          });
+        for doc_id in filtered_reserved {
+          let Some(entry) = chunk_acl.docs.get(&doc_id) else {
+            continue;
+          };
+          let is_root = entry.storage_doc_id == workspace_id;
+          let can_read = if is_root {
+            chunk_acl.workspace_permissions.read
+          } else {
+            !entry.deleted && entry.permissions.doc_read
+          };
+          if !can_read {
+            continue;
+          }
+
+          let Some(keys) = self
+            .load_current_doc_keys_in_tx(tx.tx_mut(), workspace_id, &entry.storage_doc_id)
+            .await?
+          else {
+            continue;
+          };
+          if keys.is_empty() {
+            continue;
+          }
+
+          let key_vec: Vec<String> = keys.into_iter().collect();
+          let after_key = match &decoded_cursor {
+            Some(cur) if doc_id == cur.doc_id => Some(cur.key.as_str()),
+            _ => None,
+          };
+          let remaining = (page_limit + 1).saturating_sub(entries.len()) as i64;
+          let blobs =
+            list_live_blobs_by_keys_in_tx(tx.tx_mut(), workspace_id, &key_vec, after_key, Some(remaining)).await?;
+          for b in blobs {
+            entries.push(SourceBlobManifestEntry {
+              key: b.key,
+              size: b.size,
+              mime: b.mime,
+              created_at: b.created_at,
+              source_type: "currentDoc".to_owned(),
+              workspace_id: workspace_id.to_owned(),
+              doc_id: doc_id.clone(),
+              timestamp_ms: None,
+            });
+            if entries.len() > page_limit {
+              break;
+            }
+          }
           if entries.len() > page_limit {
             break;
           }
@@ -753,12 +780,13 @@ impl BlobService {
           break;
         }
       }
-      if entries.len() > page_limit {
-        break;
-      }
+
+      Ok(entries)
     }
+    .await;
 
     let _ = tx.rollback().await;
+    let mut entries = result?;
 
     let next_cursor = if entries.len() > page_limit {
       entries.truncate(page_limit);
@@ -965,5 +993,100 @@ mod tests {
     )
     .expect("live_blob_keys_from_updates must succeed");
     assert_eq!(keys, BTreeSet::from(["blob-att-1".to_owned(), "blob-img-1".to_owned()]));
+  }
+
+  #[test]
+  fn live_blob_keys_enforces_resource_limit_without_unbounded_fallback() {
+    let doc = y_octo::Doc::with_client(202);
+    let mut meta = doc.get_or_create_map("meta").unwrap();
+    meta
+      .insert("avatar".to_owned(), y_octo::Any::String("avatar-1".into()))
+      .unwrap();
+    meta
+      .insert("name".to_owned(), y_octo::Any::String("workspace-1".into()))
+      .unwrap();
+    let bin = doc.encode_update_v1().unwrap();
+
+    let tiny_limits = y_octo::ReadLimits {
+      max_structs: 1,
+      ..y_octo::ReadLimits::default()
+    };
+    let err = live_blob_keys_from_updates_with_limits(vec![bin], true, tiny_limits)
+      .expect_err("exceeding ReadLimits must return error without unbounded fallback");
+    assert!(
+      matches!(err, DomainError::Internal(ref msg) if msg.contains("invalid document binary")),
+      "expected resource limit error, got {err:?}"
+    );
+  }
+
+  #[test]
+  fn live_blob_keys_recover_incomplete_snapshot_for_workspace_root_and_page_doc() {
+    // 1. Workspace root doc with client clock gap (IncompleteSnapshot).
+    let root_c1 = y_octo::DocOptions::new().with_client_id(501).build();
+    let mut meta = root_c1.get_or_create_map("meta").unwrap();
+    meta
+      .insert("avatar".to_owned(), y_octo::Any::String("avatar-gap-key".into()))
+      .unwrap();
+
+    let mut root_c2 = y_octo::DocOptions::new().with_client_id(502).build();
+    let mut other = root_c2.get_or_create_map("other").unwrap();
+    other.insert("a".to_owned(), y_octo::Any::String("1".into())).unwrap();
+    let sv_root = root_c2.get_state_vector();
+    other.insert("b".to_owned(), y_octo::Any::String("2".into())).unwrap();
+    root_c2
+      .apply_update_from_binary_v1(root_c1.encode_update_v1().unwrap())
+      .unwrap();
+    let root_delta = root_c2.encode_state_as_update_v1(&sv_root).unwrap();
+    assert!(matches!(
+      y_octo::ReadDoc::from_full_update_v1(root_delta.clone()),
+      Err(y_octo::ReadError::IncompleteSnapshot(_))
+    ));
+    let root_keys = live_blob_keys_from_updates(vec![root_delta], true)
+      .expect("incomplete snapshot workspace root must extract avatar key");
+    assert_eq!(root_keys, BTreeSet::from(["avatar-gap-key".to_owned()]));
+
+    // 2. Page doc with client clock gap (IncompleteSnapshot).
+    let page_c1 = y_octo::DocOptions::new().with_client_id(503).build();
+    let mut blocks = page_c1.get_or_create_map("blocks").unwrap();
+    let mut page = page_c1.create_map().unwrap();
+    page
+      .insert("sys:id".to_owned(), y_octo::Any::String("p-gap".into()))
+      .unwrap();
+    page
+      .insert("sys:flavour".to_owned(), y_octo::Any::String("affine:page".into()))
+      .unwrap();
+    let mut children = page_c1.create_array().unwrap();
+    children.push(y_octo::Any::String("img-gap".into())).unwrap();
+    page.insert("sys:children".to_owned(), children).unwrap();
+    blocks.insert("p-gap".to_owned(), page).unwrap();
+
+    let mut img = page_c1.create_map().unwrap();
+    img
+      .insert("sys:id".to_owned(), y_octo::Any::String("img-gap".into()))
+      .unwrap();
+    img
+      .insert("sys:flavour".to_owned(), y_octo::Any::String("affine:image".into()))
+      .unwrap();
+    img
+      .insert("prop:sourceId".to_owned(), y_octo::Any::String("blob-gap-img".into()))
+      .unwrap();
+    blocks.insert("img-gap".to_owned(), img).unwrap();
+
+    let mut page_c2 = y_octo::DocOptions::new().with_client_id(504).build();
+    let mut scratch = page_c2.get_or_create_map("scratch").unwrap();
+    scratch.insert("x".to_owned(), y_octo::Any::String("1".into())).unwrap();
+    let sv_page = page_c2.get_state_vector();
+    scratch.insert("y".to_owned(), y_octo::Any::String("2".into())).unwrap();
+    page_c2
+      .apply_update_from_binary_v1(page_c1.encode_update_v1().unwrap())
+      .unwrap();
+    let page_delta = page_c2.encode_state_as_update_v1(&sv_page).unwrap();
+    assert!(matches!(
+      y_octo::ReadDoc::from_full_update_v1(page_delta.clone()),
+      Err(y_octo::ReadError::IncompleteSnapshot(_))
+    ));
+    let page_keys = live_blob_keys_from_updates(vec![page_delta], false)
+      .expect("incomplete snapshot page doc must extract image key");
+    assert_eq!(page_keys, BTreeSet::from(["blob-gap-img".to_owned()]));
   }
 }

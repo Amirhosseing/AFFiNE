@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Router;
 use axum::extract::{Path as AxumPath, State};
@@ -16,7 +16,7 @@ use server_types::DeploymentMode;
 use sha2::{Digest as _, Sha256};
 use sqlx::Row as _;
 use v_htmlescape::escape as esc;
-use y_octo::{Any, Doc, Value as YValue};
+use y_octo::{ReadMap, ReadValue};
 
 use crate::RouterState;
 use crate::rest::resolve_request_principal_with_policy;
@@ -25,52 +25,60 @@ const STATIC_SUBPATHS: &[&str] = &["all", "home", "search", "collection", "tag",
 const MARKDOWN_TYPES: &[&str] = &["text/markdown", "application/markdown", "text/x-markdown"];
 const MAX_SUMMARY_CHARS: usize = 500;
 const MAX_VIEW_DEDUPE_ENTRIES: usize = 16_384;
+const MAX_RENDER_DOC_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) fn router() -> Router<RouterState> {
   Router::new().route("/workspace/{*path}", get(handle_render_workspace_path))
 }
 type AssetsManifest = (Vec<String>, Vec<String>, String, String, String);
-async fn load_merged_doc_snapshot(state: &RouterState, ws_id: &str, doc_id: &str) -> Option<Vec<u8>> {
-  let mut conn = state.app.db.acquire_tiered(WorkloadTier::InteractiveRead).await.ok()?;
-  let snap: Option<Vec<u8>> = sqlx::query_scalar("SELECT blob FROM snapshots WHERE workspace_id = $1 AND guid = $2")
-    .bind(ws_id)
-    .bind(doc_id)
-    .fetch_optional(conn.as_conn())
+async fn load_and_render_doc_markdown(
+  state: &RouterState,
+  ws_id: &str,
+  doc_id: &str,
+) -> Option<(String, String, String)> {
+  let mut tx = state.app.db.begin_tiered(WorkloadTier::InteractiveRead).await.ok()?;
+  sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    .execute(&mut **tx.tx_mut())
     .await
-    .ok()
-    .flatten();
-  let updates: Vec<Vec<u8>> =
-    sqlx::query_scalar("SELECT blob FROM updates WHERE workspace_id = $1 AND guid = $2 ORDER BY created_at ASC")
-      .bind(ws_id)
-      .bind(doc_id)
-      .fetch_all(conn.as_conn())
-      .await
-      .unwrap_or_default();
-  drop(conn);
-  if snap.is_none() && updates.is_empty() {
-    return None;
-  }
-  let mut doc = Doc::default();
-  for bin in snap.into_iter().chain(updates) {
-    if !bin.is_empty() {
-      let _ = doc.apply_update_from_binary_v1(&bin);
-    }
-  }
-  doc.encode_state_as_update_v1(&y_octo::StateVector::default()).ok()
+    .ok()?;
+  let parts = server_domain::doc_sharing::DocSharingService::load_doc_parts_bounded_in(
+    tx.tx_mut(),
+    ws_id,
+    doc_id,
+    MAX_RENDER_DOC_BYTES,
+  )
+  .await
+  .ok()
+  .flatten();
+  let _ = tx.rollback().await;
+  let parts = parts?;
+  server_domain::yjs_read::run_with_doc_decode_permit(move || {
+    let Ok(Some(merged)) = server_domain::yjs_read::merge_update_parts_bounded(parts, MAX_RENDER_DOC_BYTES) else {
+      return Ok(None);
+    };
+    Ok(render_doc_markdown_from_binary(&merged))
+  })
+  .await
+  .ok()
+  .flatten()
 }
-fn y_str(m: &y_octo::Map, k: &str) -> String {
-  match m.get(k) {
-    Some(YValue::Any(Any::String(s))) => s,
-    _ => String::new(),
-  }
+fn y_str(m: ReadMap<'_>, k: &str) -> String {
+  m.get(k)
+    .and_then(ReadValue::as_any)
+    .and_then(|a| a.as_str())
+    .map(str::to_owned)
+    .unwrap_or_default()
 }
 pub fn render_doc_markdown_from_binary(bin: &[u8]) -> Option<(String, String, String)> {
-  let mut doc = Doc::default();
-  doc.apply_update_from_binary_v1(bin).ok()?;
-  let blocks = doc.get_or_create_map("blocks").ok()?;
+  let doc = server_domain::yjs_read::load_yjs_doc(Arc::<[u8]>::from(bin)).ok()?;
+  let blocks = doc.map("blocks")?;
   let (mut title, mut lines, mut visited) = (String::new(), Vec::new(), HashSet::new());
   let mut roots: Vec<String> = blocks
     .iter()
-    .filter_map(|(id, v)| matches!(v, YValue::Map(b) if y_str(&b, "sys:flavour") == "affine:page").then_some(id))
+    .filter_map(|(id, v)| {
+      v.as_map()
+        .filter(|&b| y_str(b, "sys:flavour") == "affine:page")
+        .map(|_| id.to_owned())
+    })
     .collect();
   roots.sort();
   let mut stack: Vec<(String, usize, usize)> = roots.into_iter().rev().map(|id| (id, 0, 0)).collect();
@@ -78,25 +86,25 @@ pub fn render_doc_markdown_from_binary(bin: &[u8]) -> Option<(String, String, St
     if depth > 64 || !visited.insert(id.clone()) {
       continue;
     }
-    let Some(YValue::Map(block)) = blocks.get(&id) else {
+    let Some(block) = blocks.get(&id).and_then(ReadValue::as_map) else {
       continue;
     };
-    let flavour = y_str(&block, "sys:flavour");
-    if flavour == "affine:surface" || (flavour == "affine:note" && y_str(&block, "prop:displayMode") == "edgeless") {
+    let flavour = y_str(block, "sys:flavour");
+    if flavour == "affine:surface" || (flavour == "affine:note" && y_str(block, "prop:displayMode") == "edgeless") {
       continue;
     }
     if flavour == "affine:page" {
-      if let Some(YValue::Text(t)) = block.get("prop:title") {
+      if let Some(ReadValue::Text(t)) = block.get("prop:title") {
         let s = t.to_string();
         if !s.trim().is_empty() {
           title = s.trim().to_owned();
         }
       }
-    } else if let Some(YValue::Text(t)) = block.get("prop:text") {
+    } else if let Some(ReadValue::Text(t)) = block.get("prop:text") {
       let raw = t.to_string();
       let trimmed = raw.trim();
       if !trimmed.is_empty() {
-        let ptype = y_str(&block, "prop:type");
+        let ptype = y_str(block, "prop:type");
         let ind = "  ".repeat(list_depth);
         let line = match (flavour.as_str(), ptype.as_str()) {
           ("affine:paragraph", h @ ("h1" | "h2" | "h3" | "h4" | "h5" | "h6")) => {
@@ -105,9 +113,15 @@ pub fn render_doc_markdown_from_binary(bin: &[u8]) -> Option<(String, String, St
           ("affine:paragraph", "quote") => format!("> {trimmed}"),
           ("affine:list", "numbered") => format!("{ind}1. {trimmed}"),
           ("affine:list", "todo") => {
-            let chk = match block.get("prop:checked") {
-              Some(YValue::Any(Any::True)) => "x",
-              _ => " ",
+            let chk = if block
+              .get("prop:checked")
+              .and_then(ReadValue::as_any)
+              .and_then(|a| a.as_bool())
+              == Some(true)
+            {
+              "x"
+            } else {
+              " "
             };
             format!("{ind}- [{chk}] {trimmed}")
           }
@@ -119,15 +133,12 @@ pub fn render_doc_markdown_from_binary(bin: &[u8]) -> Option<(String, String, St
       }
     }
     if depth < 64
-      && let Some(YValue::Array(children)) = block.get("sys:children")
+      && let Some(children) = block.get("sys:children").and_then(ReadValue::as_array)
     {
       let next_ld = list_depth + usize::from(flavour == "affine:list");
       let cids: Vec<String> = children
         .iter()
-        .filter_map(|c| match c {
-          YValue::Any(Any::String(s)) => Some(s),
-          _ => None,
-        })
+        .filter_map(|c| c.as_any().and_then(|a| a.as_str()).map(str::to_owned))
         .collect();
       for cid in cids.into_iter().rev() {
         stack.push((cid, depth + 1, next_ld));
@@ -208,15 +219,12 @@ async fn handle_render_workspace_path(
     let can_read = state
       .app
       .doc_sharing
-      .get_doc_permissions(ws_id, uid, doc_id)
+      .get_resolved_doc_permissions(ws_id, uid, doc_id)
       .await
       .ok()
       .flatten()
       .is_some_and(|p| p.doc_read);
-    let mut resp = if can_read
-      && let Some(bin) = load_merged_doc_snapshot(&state, ws_id, doc_id).await
-      && let Some((_, _, md)) = render_doc_markdown_from_binary(&bin)
-    {
+    let mut resp = if can_read && let Some((_, _, md)) = load_and_render_doc_markdown(&state, ws_id, doc_id).await {
       (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
@@ -238,13 +246,15 @@ async fn handle_render_workspace_path(
     let ws_id = ws_opt.unwrap_or("");
     if let Some(doc_id) = resolved_doc_id.as_deref() {
       let raw_doc_id = sub_opt.unwrap_or("");
-      if let Ok(Some(perms)) = state.app.doc_sharing.get_doc_permissions(ws_id, None, doc_id).await
+      if let Ok(Some(perms)) = state
+        .app
+        .doc_sharing
+        .get_resolved_doc_permissions(ws_id, None, doc_id)
+        .await
         && perms.doc_preview
       {
         indexable = perms.doc_read;
-        if let Some(bin) = load_merged_doc_snapshot(&state, ws_id, doc_id).await
-          && let Some((title, summary, _)) = render_doc_markdown_from_binary(&bin)
-        {
+        if let Some((title, summary, _)) = load_and_render_doc_markdown(&state, ws_id, doc_id).await {
           meta = Some((title, summary, None));
         }
         if meta.is_some() {

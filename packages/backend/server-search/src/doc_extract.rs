@@ -1,12 +1,15 @@
 mod reference;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
 
 use reference::{References, collect_cell_references, collect_text_references};
 use serde::Serialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use server_domain::doc_sharing::is_empty_doc_bin;
+use server_domain::yjs_read::load_yjs_doc;
 use sha2::{Digest, Sha256};
-use y_octo::{Any, Doc, ReadDoc, ReadMap, ReadValue, Value};
+use y_octo::{ReadMap, ReadValue};
 
 use crate::error::{SearchError, SearchResult};
 
@@ -90,7 +93,7 @@ pub fn project_document_search(blob: Vec<u8>, doc_id: String) -> SearchResult<Do
     ));
   }
   let source_hash = hex_sha256(&blob);
-  let doc = ReadDoc::from_full_update_v1(blob)
+  let doc = load_yjs_doc(Arc::<[u8]>::from(blob))
     .map_err(|error| SearchError::SourceInvalid(format!("document decode failed: {error}")))?;
 
   let mut title = String::new();
@@ -134,7 +137,7 @@ pub fn project_document_search(blob: Vec<u8>, doc_id: String) -> SearchResult<Do
   }
 
   while let Some((block_id, parent_block_id, parent_flavour)) = queue.pop_front() {
-    let Some(block) = blocks.get(&block_id).and_then(|value| value.as_map()) else {
+    let Some(block) = blocks.get(&block_id).and_then(ReadValue::as_map) else {
       continue;
     };
     let flavour = read_text_field(block, "sys:flavour").unwrap_or_default();
@@ -219,7 +222,7 @@ pub fn project_document_search(blob: Vec<u8>, doc_id: String) -> SearchResult<Do
       }
     }
 
-    if let Some(children) = block.get("sys:children").and_then(|v| v.as_array()) {
+    if let Some(children) = block.get("sys:children").and_then(ReadValue::as_array) {
       if children.len() > MAX_CHILDREN_PER_BLOCK {
         return Err(SearchError::SourceInvalid(
           "block child fanout exceeds limit".to_owned(),
@@ -245,16 +248,16 @@ pub fn project_document_search(blob: Vec<u8>, doc_id: String) -> SearchResult<Do
 }
 
 fn extract_surface_elements(block: ReadMap<'_>, block_id: &str, units: &mut Vec<SearchUnit>) {
-  let Some(elements) = block.get("prop:elements").and_then(|v| v.as_map()) else {
+  let Some(elements) = block.get("prop:elements").and_then(ReadValue::as_map) else {
     return;
   };
-  let mut keys: Vec<String> = elements.keys().map(str::to_owned).collect();
-  keys.sort();
+  let mut keys: Vec<&str> = elements.keys().collect();
+  keys.sort_unstable();
   for key in keys {
-    let Some(elem) = elements.get(&key).and_then(|v| v.as_map()) else {
+    let Some(elem) = elements.get(key).and_then(ReadValue::as_map) else {
       continue;
     };
-    let elem_id = read_text_field(elem, "id").unwrap_or_else(|| key.clone());
+    let elem_id = read_text_field(elem, "id").unwrap_or_else(|| key.to_owned());
     let elem_type = read_text_field(elem, "type").unwrap_or_else(|| "surface-element".to_owned());
     let mut parts = Vec::new();
     for field in ["title", "text", "label"] {
@@ -401,10 +404,18 @@ fn collect_database_column_texts(block: ReadMap<'_>, texts: &mut Vec<String>) {
 
 /// Map values in key order. The decoded key order depends on the update
 /// encoding, so sort to keep the extracted order stable.
-fn sorted_values(map: ReadMap<'_>) -> Vec<ReadValue<'_>> {
-  let mut entries: Vec<_> = map.iter().collect();
+fn sorted_values<'a>(map: ReadMap<'a>) -> Vec<ReadValue<'a>> {
+  let mut entries: Vec<(&str, ReadValue<'a>)> = map.iter().collect();
   entries.sort_by_key(|(key, _)| *key);
   entries.into_iter().map(|(_, value)| value).collect()
+}
+
+fn value_string(value: ReadValue<'_>) -> Option<String> {
+  match value {
+    ReadValue::Any(any) => any.as_str().map(str::to_owned),
+    ReadValue::Text(text) => Some(text.to_string()),
+    _ => None,
+  }
 }
 
 fn extract_block_additional(block: ReadMap<'_>, flavour: &str, database_name: Option<String>) -> Option<String> {
@@ -424,14 +435,6 @@ fn extract_block_additional(block: ReadMap<'_>, flavour: &str, database_name: Op
     None
   } else {
     serde_json::to_string(&obj).ok()
-  }
-}
-
-fn value_string(value: ReadValue<'_>) -> Option<String> {
-  match value {
-    ReadValue::Text(text) => Some(text.to_string()),
-    ReadValue::Any(any) => any.as_str().map(str::to_owned),
-    _ => None,
   }
 }
 
@@ -520,38 +523,52 @@ pub fn extract_legacy_workspace(
       revision,
     });
   };
-  let mut doc = Doc::new();
-  doc
-    .apply_update_from_binary_v1(&blob)
+  if is_empty_doc_bin(&blob) {
+    return Ok(LegacyWorkspace {
+      documents: Vec::new(),
+      aliases: BTreeMap::new(),
+      revision,
+    });
+  }
+  if blob.len() > MAX_SOURCE_BINARY_BYTES {
+    return Err(SearchError::SourceInvalid(
+      "legacy workspace binary exceeds size limit".to_owned(),
+    ));
+  }
+  let doc = load_yjs_doc(Arc::<[u8]>::from(blob))
     .map_err(|error| SearchError::SourceInvalid(format!("legacy workspace root decode failed: {error}")))?;
 
   let mut documents = Vec::new();
-  if doc.keys().iter().any(|k| k == "meta")
-    && let Ok(meta) = doc.get_map("meta")
-    && let Some(Value::Array(pages)) = meta.get("pages")
+  if let Some(meta) = doc.map("meta")
+    && let Some(pages) = meta.get("pages").and_then(ReadValue::as_array)
   {
-    for idx in 0..pages.len() {
-      if let Some(Value::Map(page)) = pages.get(idx) {
-        let id = match page.get("id") {
-          Some(Value::Any(Any::String(s))) => s,
-          _ => continue,
+    for entry in pages.iter() {
+      if let Some(page) = entry.as_map() {
+        let Some(id) = page
+          .get("id")
+          .and_then(ReadValue::as_any)
+          .and_then(|any| any.as_str())
+          .map(str::to_owned)
+        else {
+          continue;
         };
-        let trash = matches!(page.get("trash"), Some(Value::Any(Any::True)));
+        let trash = page
+          .get("trash")
+          .and_then(ReadValue::as_any)
+          .and_then(|any| any.as_bool())
+          .unwrap_or(false);
         documents.push(LegacyRootDocument { id, trash });
       }
     }
   }
 
   let mut aliases = BTreeMap::new();
-  if doc.keys().iter().any(|k| k == "spaces")
-    && let Ok(spaces) = doc.get_map("spaces")
-  {
+  if let Some(spaces) = doc.map("spaces") {
     for document in &documents {
-      if let Some(Value::Doc(subdoc)) = spaces.get(&document.id) {
-        let guid = subdoc.guid();
-        if crate::is_ordinary_workspace_doc(workspace_id, guid) {
-          aliases.insert(document.id.clone(), guid.to_owned());
-        }
+      if let Some(ReadValue::Doc { guid, .. }) = spaces.get(&document.id)
+        && crate::is_ordinary_workspace_doc(workspace_id, guid)
+      {
+        aliases.insert(document.id.clone(), guid.to_owned());
       }
     }
   }
@@ -571,7 +588,7 @@ mod test_doc;
 mod tests {
   use std::time::{Duration, Instant};
 
-  use y_octo::{TextAttributes, TextDeltaOp, TextInsert};
+  use y_octo::{Any, Doc, TextAttributes, TextDeltaOp, TextInsert, Value};
 
   use super::test_doc::{TestDoc, TestValue, build_test_doc, object};
   use super::*;
@@ -624,6 +641,119 @@ mod tests {
     ref_doc_ids: &'static [&'static str],
     refs: &'static [&'static str],
     additional: Option<&'static str>,
+  }
+
+  #[test]
+  fn project_document_search_recovers_incomplete_snapshot_page_doc() {
+    let page_c1 = y_octo::DocOptions::new().with_client_id(701).build();
+    let mut blocks = page_c1.get_or_create_map("blocks").unwrap();
+    let mut page = page_c1.create_map().unwrap();
+    page
+      .insert("sys:id".to_owned(), Any::String("page-gap".into()))
+      .unwrap();
+    page
+      .insert("sys:flavour".to_owned(), Any::String("affine:page".into()))
+      .unwrap();
+    let mut title = page_c1.create_text().unwrap();
+    title.insert(0, "Gap Search Title").unwrap();
+    page.insert("prop:title".to_owned(), title).unwrap();
+    let mut children = page_c1.create_array().unwrap();
+    children.push(Any::String("para-gap".into())).unwrap();
+    page.insert("sys:children".to_owned(), children).unwrap();
+    blocks.insert("page-gap".to_owned(), page).unwrap();
+
+    let mut para = page_c1.create_map().unwrap();
+    para
+      .insert("sys:id".to_owned(), Any::String("para-gap".into()))
+      .unwrap();
+    para
+      .insert("sys:flavour".to_owned(), Any::String("affine:paragraph".into()))
+      .unwrap();
+    let mut text = page_c1.create_text().unwrap();
+    text.insert(0, "searchable gap body").unwrap();
+    para.insert("prop:text".to_owned(), text).unwrap();
+    blocks.insert("para-gap".to_owned(), para).unwrap();
+
+    let mut page_c2 = y_octo::DocOptions::new().with_client_id(702).build();
+    let mut scratch = page_c2.get_or_create_map("scratch").unwrap();
+    scratch.insert("a".to_owned(), Any::String("1".into())).unwrap();
+    let sv_c2 = page_c2.get_state_vector();
+    scratch.insert("b".to_owned(), Any::String("2".into())).unwrap();
+    page_c2
+      .apply_update_from_binary_v1(page_c1.encode_update_v1().unwrap())
+      .unwrap();
+    let delta_bin = page_c2.encode_state_as_update_v1(&sv_c2).unwrap();
+    assert!(matches!(
+      y_octo::ReadDoc::from_full_update_v1(delta_bin.clone()),
+      Err(y_octo::ReadError::IncompleteSnapshot(_))
+    ));
+
+    let projection = project_document_search(delta_bin, "doc-gap".to_owned())
+      .expect("incomplete snapshot page doc must extract search units");
+    assert_eq!(projection.title, "Gap Search Title");
+    let para_unit = unit(&projection, "para-gap").expect("paragraph unit");
+    assert_eq!(para_unit.text, "searchable gap body");
+
+    // Large inline reference attribute + alternating format toggles + incomplete snapshot:
+    // verifies ReadDoc::from_update_v1 preserves inline references without to_delta cloning.
+    let adv_c1 = y_octo::DocOptions::new().with_client_id(711).build();
+    let mut adv_blocks = adv_c1.get_or_create_map("blocks").unwrap();
+    let mut adv_page = adv_c1.create_map().unwrap();
+    adv_page
+      .insert("sys:id".to_owned(), Any::String("page-adv".into()))
+      .unwrap();
+    adv_page
+      .insert("sys:flavour".to_owned(), Any::String("affine:page".into()))
+      .unwrap();
+    let mut adv_children = adv_c1.create_array().unwrap();
+    adv_children.push(Any::String("para-adv".into())).unwrap();
+    adv_page.insert("sys:children".to_owned(), adv_children).unwrap();
+    adv_blocks.insert("page-adv".to_owned(), adv_page).unwrap();
+
+    let mut adv_para = adv_c1.create_map().unwrap();
+    adv_para
+      .insert("sys:id".to_owned(), Any::String("para-adv".into()))
+      .unwrap();
+    adv_para
+      .insert("sys:flavour".to_owned(), Any::String("affine:paragraph".into()))
+      .unwrap();
+    let mut adv_text = adv_c1.create_text().unwrap();
+    adv_text.insert(0, "a".repeat(1_000)).unwrap();
+    let ref_val = object(vec![
+      ("pageId", Any::String("target-adv-ref".into())),
+      ("pad", Any::String("z".repeat(100 * 1024))),
+    ]);
+    let mut ref_attrs = TextAttributes::new();
+    ref_attrs.insert("reference".to_owned(), ref_val);
+    adv_text.format(0, 1_000, ref_attrs).unwrap();
+    for i in (0..1_000u64).step_by(2) {
+      let mut bold = TextAttributes::new();
+      bold.insert("b".to_owned(), Any::True);
+      adv_text.format(i, 1, bold).unwrap();
+    }
+    adv_para.insert("prop:text".to_owned(), adv_text).unwrap();
+    adv_blocks.insert("para-adv".to_owned(), adv_para).unwrap();
+
+    let adv_c2 = y_octo::DocOptions::new().with_client_id(712).build();
+    let mut adv_scratch = adv_c2.get_or_create_map("scratch").unwrap();
+    adv_scratch.insert("x".to_owned(), Any::String("1".into())).unwrap();
+    let adv_sv = adv_c2.get_state_vector();
+    adv_scratch.insert("y".to_owned(), Any::String("2".into())).unwrap();
+    let adv_combined = y_octo::merge_updates_v1([
+      adv_c1.encode_update_v1().unwrap(),
+      adv_c2.encode_state_as_update_v1(&adv_sv).unwrap(),
+    ])
+    .and_then(|u| u.encode_v1())
+    .unwrap();
+    assert!(matches!(
+      y_octo::ReadDoc::from_full_update_v1(adv_combined.clone()),
+      Err(y_octo::ReadError::IncompleteSnapshot(_))
+    ));
+    let adv_proj = project_document_search(adv_combined, "doc-adv".to_owned())
+      .expect("adversarial incomplete snapshot page doc must extract inline references");
+    let adv_unit = unit(&adv_proj, "para-adv").expect("adversarial paragraph unit");
+    assert_eq!(adv_unit.text.len(), 1_000);
+    assert_eq!(adv_unit.ref_doc_ids, vec!["target-adv-ref".to_owned()]);
   }
 
   #[test]

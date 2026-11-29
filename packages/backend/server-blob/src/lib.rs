@@ -415,6 +415,7 @@ pub struct BlobService {
   quota: Arc<dyn QuotaGate>,
   pub(crate) invalidation: Option<Arc<dyn server_domain::events::InvalidationPublisher>>,
   pub(crate) lock_permits: Arc<Semaphore>,
+  pub(crate) decode_semaphore: Arc<Semaphore>,
   ref_cache: Arc<std::sync::Mutex<refs::BlobRefCache>>,
 }
 
@@ -431,8 +432,14 @@ impl BlobService {
       quota,
       invalidation: None,
       lock_permits: Arc::new(Semaphore::new(DEFAULT_STORAGE_LOCK_CONCURRENCY)),
+      decode_semaphore: Arc::clone(server_domain::yjs_read::doc_decode_semaphore()),
       ref_cache: Arc::new(std::sync::Mutex::new(refs::BlobRefCache::new())),
     }
+  }
+
+  pub fn with_decode_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
+    self.decode_semaphore = semaphore;
+    self
   }
 
   pub fn with_invalidation(mut self, invalidation: Arc<dyn server_domain::events::InvalidationPublisher>) -> Self {

@@ -514,8 +514,12 @@ fn lifecycle_root_pages_decode_empty_multi_increment_and_zero_len_deleted_frames
     }]
   );
 
-  // Dedicated workspace lifecycle migration budget matches the 16M struct contract.
+  // Workspace lifecycle migration budget matches native/src/doc/mod.rs (16M structs).
   assert_eq!(WORKSPACE_LIFECYCLE_MIGRATION_READ_LIMITS.max_structs, 16_000_000);
+  assert_ne!(
+    WORKSPACE_LIFECYCLE_MIGRATION_READ_LIMITS.max_structs,
+    y_octo::ReadLimits::default().max_structs
+  );
 }
 
 #[test]

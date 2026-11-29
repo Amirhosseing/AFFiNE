@@ -463,57 +463,6 @@ impl NotificationService {
   }
 }
 
-async fn load_workspace_display_name_in_tx(
-  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-  workspace_id: &str,
-) -> Result<String, DomainError> {
-  let db_name: Option<String> = sqlx::query_scalar("SELECT NULLIF(trim(name), '') FROM workspaces WHERE id = $1")
-    .bind(workspace_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| DomainError::Internal(format!("load invitation mail workspace name: {e}")))?
-    .flatten();
-  if let Some(name) = db_name {
-    return Ok(name);
-  }
-  let mut parts: Vec<Vec<u8>> = Vec::new();
-  if let Some(snap) =
-    sqlx::query_scalar::<_, Vec<u8>>("SELECT blob FROM snapshots WHERE workspace_id = $1 AND guid = $1")
-      .bind(workspace_id)
-      .fetch_optional(&mut **tx)
-      .await
-      .map_err(|e| DomainError::Internal(format!("load workspace root snapshot for name: {e}")))?
-    && !snap.is_empty()
-  {
-    parts.push(snap);
-  }
-  let updates: Vec<Vec<u8>> =
-    sqlx::query_scalar("SELECT blob FROM updates WHERE workspace_id = $1 AND guid = $1 ORDER BY created_at ASC")
-      .bind(workspace_id)
-      .fetch_all(&mut **tx)
-      .await
-      .map_err(|e| DomainError::Internal(format!("load workspace root updates for name: {e}")))?;
-  parts.extend(updates.into_iter().filter(|b| !b.is_empty()));
-  if !parts.is_empty() {
-    let merged = if parts.len() == 1 {
-      Some(parts.remove(0))
-    } else {
-      y_octo::merge_updates_v1(&parts).and_then(|u| u.encode_v1()).ok()
-    };
-    if let Some(bin) = merged
-      && let Ok(doc) = y_octo::Doc::try_from_binary_v1(&bin)
-      && let Ok(meta) = doc.get_or_create_map("meta")
-      && let Some(y_octo::Value::Any(y_octo::Any::String(raw))) = meta.get("name")
-    {
-      let trimmed = raw.trim();
-      if !trimmed.is_empty() {
-        return Ok(trimmed.to_owned());
-      }
-    }
-  }
-  Ok("Untitled Workspace".to_owned())
-}
-
 pub fn compute_recipient_hash(private_key: &str, email: &str) -> String {
   use hmac::{Hmac, Mac as _};
   use sha2::{Digest as _, Sha256};
@@ -736,7 +685,7 @@ pub async fn insert_invitation_notification_with_key_in_tx(
     _ => return Ok(notif_id),
   };
 
-  let workspace_name = load_workspace_display_name_in_tx(tx, workspace_id).await?;
+  let workspace_name = crate::workspaces::load_workspace_display_name_for_mail(tx, workspace_id).await?;
   let props = if has_user {
     let actor_email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
       .bind(created_by_user_id)

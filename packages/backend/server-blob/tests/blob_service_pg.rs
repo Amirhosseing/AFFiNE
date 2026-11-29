@@ -1037,3 +1037,319 @@ fn reconcile_cleans_only_ownerless_workspaces_older_than_24h_and_their_orphan_ro
     );
   });
 }
+
+#[test]
+fn blob_manifests_handle_large_workspace_root_doc() {
+  let lease = leased_0275_database();
+  runtime().block_on(async {
+    let db = ServerDb::connect(DbConfig::new(lease.url())).await.expect("connect db");
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+      .execute(db.pool())
+      .await
+      .expect("reset schema");
+    db.ensure_schema_ready().await.expect("ensure schema ready");
+
+    let dir = std::env::temp_dir().join(format!("server-blob-manifest-{}", uuid::Uuid::new_v4().simple()));
+    let _guard = TempDir(dir.clone());
+    let storage = Arc::new(LocalFsBlobStorage::new(dir.to_str().unwrap(), "blobs").unwrap());
+
+    let owner_id = format!("owner-{}", uuid::Uuid::new_v4().simple());
+    let ws_id = format!("ws-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO users (id, name, email) VALUES ($1, 'Owner', $2)")
+      .bind(&owner_id)
+      .bind(format!("{owner_id}@example.test"))
+      .execute(db.pool())
+      .await
+      .unwrap();
+    sqlx::query("INSERT INTO workspaces (id) VALUES ($1)")
+      .bind(&ws_id)
+      .execute(db.pool())
+      .await
+      .unwrap();
+    sqlx::query(
+      "INSERT INTO workspace_members (id, workspace_id, user_id, role, source, state, created_at, updated_at)
+       VALUES ($1, $2, $3, 'owner', 'legacy', 'active', now(), now())",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&ws_id)
+    .bind(&owner_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // Build a synthetic >1.5 MiB workspace root doc with 1,300 meta.pages entries, meta.avatar,
+    // and a client clock gap so ReadDoc::from_full_update_v1 returns IncompleteSnapshot.
+    let root_c1 = y_octo::DocOptions::new().with_client_id(301).build();
+    let mut meta = root_c1.get_or_create_map("meta").unwrap();
+    meta
+      .insert("avatar".to_owned(), y_octo::Any::String("avatar-large-root".into()))
+      .unwrap();
+    let mut pages = root_c1.create_array().unwrap();
+    let pad = "p".repeat(1_200);
+    for idx in 0..1_300 {
+      let mut entry = root_c1.create_map().unwrap();
+      entry
+        .insert("id".to_owned(), y_octo::Any::String(format!("synthetic-page-{idx:04}")))
+        .unwrap();
+      entry
+        .insert("title".to_owned(), y_octo::Any::String(format!("Title {idx:04} {pad}")))
+        .unwrap();
+      pages.push(entry).unwrap();
+    }
+    meta.insert("pages".to_owned(), pages).unwrap();
+
+    let mut root_c2 = y_octo::DocOptions::new().with_client_id(303).build();
+    let mut scratch = root_c2.get_or_create_map("scratch").unwrap();
+    scratch
+      .insert("a".to_owned(), y_octo::Any::String("before".into()))
+      .unwrap();
+    let sv_c2 = root_c2.get_state_vector();
+    scratch
+      .insert("b".to_owned(), y_octo::Any::String("after".into()))
+      .unwrap();
+    root_c2
+      .apply_update_from_binary_v1(root_c1.encode_update_v1().unwrap())
+      .unwrap();
+    let root_bin = root_c2.encode_state_as_update_v1(&sv_c2).unwrap();
+    assert!(
+      root_bin.len() > 1_500_000,
+      "synthetic root doc must exceed 1.5 MiB, got {} bytes",
+      root_bin.len()
+    );
+    assert!(
+      matches!(
+        y_octo::ReadDoc::from_full_update_v1(root_bin.clone()),
+        Err(y_octo::ReadError::IncompleteSnapshot(_))
+      ),
+      "synthetic large root doc must exercise IncompleteSnapshot client clock gap path"
+    );
+
+    // Build a valid page doc with one image blob reference.
+    let img_doc = y_octo::Doc::with_client(302);
+    let mut blocks = img_doc.get_or_create_map("blocks").unwrap();
+    let mut page = img_doc.create_map().unwrap();
+    page
+      .insert("sys:id".to_owned(), y_octo::Any::String("page-root".into()))
+      .unwrap();
+    page
+      .insert("sys:flavour".to_owned(), y_octo::Any::String("affine:page".into()))
+      .unwrap();
+    let mut children = img_doc.create_array().unwrap();
+    children.push(y_octo::Any::String("img-block".into())).unwrap();
+    page.insert("sys:children".to_owned(), children).unwrap();
+    blocks.insert("page-root".to_owned(), page).unwrap();
+
+    let mut img = img_doc.create_map().unwrap();
+    img
+      .insert("sys:id".to_owned(), y_octo::Any::String("img-block".into()))
+      .unwrap();
+    img
+      .insert("sys:flavour".to_owned(), y_octo::Any::String("affine:image".into()))
+      .unwrap();
+    img
+      .insert("prop:sourceId".to_owned(), y_octo::Any::String("blob-valid-img".into()))
+      .unwrap();
+    blocks.insert("img-block".to_owned(), img).unwrap();
+    let img_doc_bin = img_doc.encode_update_v1().unwrap();
+
+    for (guid, bin) in [
+      (ws_id.as_str(), root_bin.as_slice()),
+      ("doc-valid-img", img_doc_bin.as_slice()),
+    ] {
+      sqlx::query("INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at) VALUES ($1, $2, $3, $4, now(), now())")
+        .bind(&ws_id)
+        .bind(guid)
+        .bind(bin)
+        .bind(bin.len() as i64)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    let service = BlobService::new(
+      db.clone(),
+      storage,
+      Arc::new(FixedQuotaGate {
+        blob_limit: 1 << 20,
+        storage_quota: 1 << 30,
+        seat_limit: 10,
+      }),
+    );
+    service
+      .put_blob(&ws_id, "avatar-large-root", "image/png", b"png-avatar".to_vec())
+      .await
+      .unwrap();
+    service
+      .put_blob(&ws_id, "blob-valid-img", "image/png", b"png-image".to_vec())
+      .await
+      .unwrap();
+
+    let root_manifest = service
+      .get_doc_blob_manifest(&ws_id, "currentDoc", &ws_id, None, Some(&owner_id))
+      .await
+      .expect("large workspace root doc manifest must succeed");
+    assert_eq!(
+      root_manifest.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+      vec!["avatar-large-root"]
+    );
+
+    let readable = service
+      .get_readable_blob_manifest(&ws_id, &owner_id, None, 100)
+      .await
+      .expect("readable blob manifest with large workspace root doc must succeed");
+    let mut keys: Vec<&str> = readable.entries.iter().map(|e| e.key.as_str()).collect();
+    keys.sort();
+    assert_eq!(keys, vec!["avatar-large-root", "blob-valid-img"]);
+  });
+}
+
+#[test]
+fn readable_blob_manifest_fails_fast_when_decode_permits_busy_and_serves_cache_hits() {
+  let lease = leased_0275_database();
+  runtime().block_on(async {
+    let mut cfg = DbConfig::new(lease.url());
+    cfg.max_connections = 2;
+    let db = ServerDb::connect(cfg).await.expect("connect db");
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+      .execute(db.pool())
+      .await
+      .expect("reset schema");
+    db.ensure_schema_ready().await.expect("ensure schema ready");
+
+    let dir = std::env::temp_dir().join(format!("server-blob-manifest-sem-{}", uuid::Uuid::new_v4().simple()));
+    let _guard = TempDir(dir.clone());
+    let storage = Arc::new(LocalFsBlobStorage::new(dir.to_str().unwrap(), "blobs").unwrap());
+
+    let owner_id = format!("owner-{}", uuid::Uuid::new_v4().simple());
+    let ws_id = format!("ws-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO users (id, name, email) VALUES ($1, 'Owner', $2)")
+      .bind(&owner_id)
+      .bind(format!("{owner_id}@example.test"))
+      .execute(db.pool())
+      .await
+      .unwrap();
+    sqlx::query("INSERT INTO workspaces (id) VALUES ($1)")
+      .bind(&ws_id)
+      .execute(db.pool())
+      .await
+      .unwrap();
+    sqlx::query(
+      "INSERT INTO workspace_members (id, workspace_id, user_id, role, source, state, created_at, updated_at)
+       VALUES ($1, $2, $3, 'owner', 'legacy', 'active', now(), now())",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&ws_id)
+    .bind(&owner_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let build_img_doc = |client_id: u64, blob_key: &str| {
+      let doc = y_octo::Doc::with_client(client_id);
+      let mut blocks = doc.get_or_create_map("blocks").unwrap();
+      let mut page = doc.create_map().unwrap();
+      page
+        .insert("sys:id".to_owned(), y_octo::Any::String("page-root".into()))
+        .unwrap();
+      page
+        .insert("sys:flavour".to_owned(), y_octo::Any::String("affine:page".into()))
+        .unwrap();
+      let mut children = doc.create_array().unwrap();
+      children.push(y_octo::Any::String("img-block".into())).unwrap();
+      page.insert("sys:children".to_owned(), children).unwrap();
+      blocks.insert("page-root".to_owned(), page).unwrap();
+
+      let mut img = doc.create_map().unwrap();
+      img
+        .insert("sys:id".to_owned(), y_octo::Any::String("img-block".into()))
+        .unwrap();
+      img
+        .insert("sys:flavour".to_owned(), y_octo::Any::String("affine:image".into()))
+        .unwrap();
+      img
+        .insert("prop:sourceId".to_owned(), y_octo::Any::String(blob_key.into()))
+        .unwrap();
+      blocks.insert("img-block".to_owned(), img).unwrap();
+      doc.encode_update_v1().unwrap()
+    };
+
+    for (guid, client_id, blob_key) in [("doc-a", 401, "blob-a"), ("doc-b", 402, "blob-b")] {
+      let bin = build_img_doc(client_id, blob_key);
+      sqlx::query(
+        "INSERT INTO snapshots (workspace_id, guid, blob, size, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, now(), now())",
+      )
+      .bind(&ws_id)
+      .bind(guid)
+      .bind(&bin)
+      .bind(bin.len() as i64)
+      .execute(db.pool())
+      .await
+      .unwrap();
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let service = BlobService::new(
+      db.clone(),
+      storage,
+      Arc::new(FixedQuotaGate {
+        blob_limit: 1 << 20,
+        storage_quota: 1 << 30,
+        seat_limit: 10,
+      }),
+    )
+    .with_decode_semaphore(Arc::clone(&sem));
+
+    service
+      .put_blob(&ws_id, "blob-a", "image/png", b"png-a".to_vec())
+      .await
+      .unwrap();
+    service
+      .put_blob(&ws_id, "blob-b", "image/png", b"png-b".to_vec())
+      .await
+      .unwrap();
+
+    // 1. Exhaust all permits on a cold cache: manifest must fail fast with Unavailable
+    // and roll back its transaction immediately, releasing the DB pool connection.
+    let busy_guard = sem.clone().acquire_many_owned(2).await.unwrap();
+    let err = service
+      .get_readable_blob_manifest(&ws_id, &owner_id, None, 10)
+      .await
+      .expect_err("cold manifest must fail fast when decode permits are exhausted");
+    assert!(matches!(err, DomainError::Unavailable(_)), "got: {err:?}");
+    assert_eq!(sem.available_permits(), 0);
+
+    let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(db.pool()).await.unwrap();
+    assert_eq!(one, 1, "DB connection must be returned promptly after rollback");
+
+    // 2. Release permits and verify cursor pagination (limit = 1) returns all entries.
+    drop(busy_guard);
+    let page1 = service
+      .get_readable_blob_manifest(&ws_id, &owner_id, None, 1)
+      .await
+      .expect("page 1 must succeed once permits are free");
+    assert_eq!(page1.entries.len(), 1);
+    assert_eq!(page1.entries[0].key, "blob-a");
+    let cursor = page1.next_cursor.expect("page 1 must return next_cursor");
+
+    let page2 = service
+      .get_readable_blob_manifest(&ws_id, &owner_id, Some(&cursor), 1)
+      .await
+      .expect("page 2 must succeed");
+    assert_eq!(page2.entries.len(), 1);
+    assert_eq!(page2.entries[0].key, "blob-b");
+    assert!(page2.next_cursor.is_none());
+
+    // 3. Exhaust permits again: warm cache hits must succeed without needing any decode permit.
+    let busy_guard_again = sem.clone().acquire_many_owned(2).await.unwrap();
+    let warm = service
+      .get_readable_blob_manifest(&ws_id, &owner_id, None, 10)
+      .await
+      .expect("warm cache manifest must succeed even when decode permits are exhausted");
+    assert_eq!(
+      warm.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+      vec!["blob-a", "blob-b"]
+    );
+    drop(busy_guard_again);
+  });
+}

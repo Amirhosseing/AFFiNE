@@ -1,14 +1,18 @@
 //! Periodic public background maintenance workers.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde_json::json;
 use server_db::{ServerDb, TieredConn, TieredTx, WorkloadTier};
+use server_domain::doc_meta::{
+  LifecycleRootMigrationOutcome, WORKSPACE_LIFECYCLE_MIGRATION_READ_LIMITS, check_lifecycle_root_bytes_in,
+  merge_and_decode_lifecycle_root_pages,
+};
 use server_domain::events::{EventBusPublisher, InvalidationHintV1, InvalidationPublisher};
+use server_domain::yjs_read::run_with_doc_decode_permit;
 use server_types::DomainError;
 use sha2::{Digest as _, Sha256};
-use y_octo::{Any, Doc, Value as YValue};
 
 use crate::CancellationToken;
 
@@ -83,44 +87,6 @@ async fn load_root_doc_parts(tx: &mut PgTx<'_>, ws_id: &str) -> Result<(Option<V
     .map_err(db_err("load root updates"))?;
   Ok((snap, upds))
 }
-fn decode_root_pages(
-  ws_id: &str,
-  snapshot: &Option<Vec<u8>>,
-  updates: &[Vec<u8>],
-) -> (Vec<(String, bool)>, &'static str) {
-  if snapshot.is_none() && updates.is_empty() {
-    return (Vec::new(), "absent");
-  }
-  let mut doc = Doc::default();
-  for b in snapshot.iter().chain(updates.iter()) {
-    if !b.is_empty() && doc.apply_update_from_binary_v1(b).is_err() {
-      return (Vec::new(), "invalid_binary");
-    }
-  }
-  let Ok(meta) = doc.get_or_create_map("meta") else {
-    return (Vec::new(), "decoded");
-  };
-  let Some(YValue::Array(pages)) = meta.get("pages") else {
-    return (Vec::new(), "decoded");
-  };
-  let mut unique = BTreeMap::<String, Option<bool>>::new();
-  for item in pages.iter() {
-    if let YValue::Map(page) = item
-      && let Some(YValue::Any(Any::String(doc_id))) = page.get("id")
-      && !doc_id.is_empty()
-      && doc_id != ws_id
-      && !doc_id.starts_with("db$")
-      && !doc_id.starts_with("userdata$")
-    {
-      let trashed = matches!(page.get("trash"), Some(YValue::Any(Any::True)));
-      unique.entry(doc_id).and_modify(|s| *s = None).or_insert(Some(trashed));
-    }
-  }
-  (
-    unique.into_iter().filter_map(|(id, st)| st.map(|t| (id, t))).collect(),
-    "decoded",
-  )
-}
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LifecycleMigrationReport {
   pub migrated_workspaces: usize,
@@ -130,6 +96,22 @@ pub async fn advance_workspace_lifecycle_migrations(
   batch_limit: i64,
   invalidation: Option<&dyn InvalidationPublisher>,
   cancel: &CancellationToken,
+) -> Result<LifecycleMigrationReport, DomainError> {
+  advance_workspace_lifecycle_migrations_with_limits(
+    db,
+    batch_limit,
+    invalidation,
+    cancel,
+    WORKSPACE_LIFECYCLE_MIGRATION_READ_LIMITS,
+  )
+  .await
+}
+pub async fn advance_workspace_lifecycle_migrations_with_limits(
+  db: &ServerDb,
+  batch_limit: i64,
+  invalidation: Option<&dyn InvalidationPublisher>,
+  cancel: &CancellationToken,
+  limits: y_octo::ReadLimits,
 ) -> Result<LifecycleMigrationReport, DomainError> {
   let limit = batch_limit.clamp(1, 1000);
   let mut report = LifecycleMigrationReport::default();
@@ -176,10 +158,40 @@ pub async fn advance_workspace_lifecycle_migrations(
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
       )
       .await?;
+      if let Err(detail) = check_lifecycle_root_bytes_in(rtx.tx_mut(), ws_id, limits.max_input_bytes).await? {
+        tracing::warn!(
+          workspace_id = %ws_id,
+          error = %detail,
+          "skipping workspace root doc exceeding lifecycle read limits"
+        );
+        commit_tx(rtx).await?;
+        continue;
+      }
       let (snapshot, updates) = load_root_doc_parts(rtx.tx_mut(), ws_id).await?;
-      let source_rev = compute_source_revision(&snapshot, &updates);
-      let (docs, root_status) = decode_root_pages(ws_id, &snapshot, &updates);
       commit_tx(rtx).await?;
+      let source_rev = compute_source_revision(&snapshot, &updates);
+      let ws_id_owned = ws_id.clone();
+      let limits_for_decode = limits.clone();
+      let outcome = run_with_doc_decode_permit(move || {
+        Ok(merge_and_decode_lifecycle_root_pages(
+          &ws_id_owned,
+          snapshot,
+          updates,
+          limits_for_decode,
+        ))
+      })
+      .await?;
+      let (docs, root_status) = match outcome {
+        LifecycleRootMigrationOutcome::Completed { root_status, pages } => (pages, root_status),
+        LifecycleRootMigrationOutcome::ResourceLimit(detail) => {
+          tracing::warn!(
+            workspace_id = %ws_id,
+            error = %detail,
+            "skipping workspace root doc exceeding lifecycle read limits"
+          );
+          continue;
+        }
+      };
       let mut wtx = long_tx(db).await?;
       set_tx(wtx.tx_mut(), "SET LOCAL lock_timeout = '250ms'").await?;
       let k1 = format!("storage-workspace:{ws_id}");
@@ -207,6 +219,15 @@ pub async fn advance_workspace_lifecycle_migrations(
       }
       if !ws_pending {
         commit_tx(wtx).await?;
+        continue;
+      }
+      if let Err(detail) = check_lifecycle_root_bytes_in(wtx.tx_mut(), ws_id, limits.max_input_bytes).await? {
+        tracing::warn!(
+          workspace_id = %ws_id,
+          error = %detail,
+          "skipping workspace root doc exceeding lifecycle read limits during commit verification"
+        );
+        let _ = wtx.rollback().await;
         continue;
       }
       let (cur_snap, cur_upds) = load_root_doc_parts(wtx.tx_mut(), ws_id).await?;

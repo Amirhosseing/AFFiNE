@@ -14,8 +14,9 @@ use server_domain::events::{EventBusEnvelopeV1, EventBusPublisher};
 use server_types::{DomainError, ServerRole};
 use server_worker::CancellationToken;
 use server_worker::maintenance::{
-  advance_workspace_lifecycle_migrations, cleanup_expired_notifications, cleanup_expired_runtime_housekeeping,
-  cleanup_mail_deliveries_and_skip_disabled, recalibrate_workspace_stats, refresh_dirty_workspace_stats,
+  advance_workspace_lifecycle_migrations, advance_workspace_lifecycle_migrations_with_limits,
+  cleanup_expired_notifications, cleanup_expired_runtime_housekeeping, cleanup_mail_deliveries_and_skip_disabled,
+  recalibrate_workspace_stats, refresh_dirty_workspace_stats,
 };
 use test_db_harness::{
   migrations::MigrationSet,
@@ -274,6 +275,118 @@ fn background_maintenance_workers_are_correct_and_idempotent() {
     assert!(rec.locked);
     assert_eq!(rec.processed_workspaces, 1);
     assert!(rec.daily_snapshot_written);
+
+    db.pool().close().await;
+  });
+}
+
+#[test]
+fn lifecycle_migration_skips_resource_limit_without_completed_checkpoint_and_recovers() {
+  let lease = leased_0275_database();
+  let db_url = lease.url().to_owned();
+  let rt = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_all()
+    .build()
+    .unwrap();
+  rt.block_on(async move {
+    let db = connect_db(&db_url).await;
+    let cancel = CancellationToken::new();
+
+    sqlx::query("INSERT INTO workspaces (id, name) VALUES ('ws-limit', 'Limit WS')")
+      .execute(db.pool())
+      .await
+      .unwrap();
+    sqlx::query(
+      "INSERT INTO storage_reconciliation_checkpoints (kind, scope, status) \
+       VALUES ('workspace_doc_lifecycle_activation', 'global', 'active')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let root_bin = build_root_doc_with_trashed_page("doc-active", "doc-trashed");
+    sqlx::query(
+      "INSERT INTO snapshots (workspace_id, guid, blob, updated_at) VALUES ('ws-limit', 'ws-limit', $1, now())",
+    )
+    .bind(&root_bin)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // Both decode-phase (max_structs) and SQL-precheck (max_input_bytes) ResourceLimit failures
+    // must skip the workspace without writing a completed checkpoint or mutating workspace_pages.
+    for (label, tight_limits) in [
+      (
+        "max_structs",
+        y_octo::ReadLimits {
+          max_structs: 1,
+          ..y_octo::ReadLimits::default()
+        },
+      ),
+      (
+        "max_input_bytes",
+        y_octo::ReadLimits {
+          max_input_bytes: 16,
+          ..y_octo::ReadLimits::default()
+        },
+      ),
+    ] {
+      let rep = advance_workspace_lifecycle_migrations_with_limits(&db, 100, None, &cancel, tight_limits)
+        .await
+        .unwrap();
+      assert_eq!(
+        rep.migrated_workspaces, 0,
+        "{label}: ResourceLimit must not mark workspace migrated"
+      );
+
+      let completed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM storage_reconciliation_checkpoints \
+         WHERE kind='workspace_doc_lifecycle' AND scope='ws-limit' AND status='completed')",
+      )
+      .fetch_one(db.pool())
+      .await
+      .unwrap();
+      assert!(!completed, "{label}: ResourceLimit must not write completed checkpoint");
+
+      let page_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM workspace_pages WHERE workspace_id='ws-limit'")
+          .fetch_one(db.pool())
+          .await
+          .unwrap();
+      assert_eq!(page_rows, 0, "{label}: workspace_pages must remain untouched");
+    }
+
+    // Retrying under default WORKSPACE_LIFECYCLE_MIGRATION_READ_LIMITS completes cleanly and
+    // preserves both active doc identity and trashed page state.
+    let recovered = advance_workspace_lifecycle_migrations(&db, 100, None, &cancel)
+      .await
+      .unwrap();
+    assert_eq!(recovered.migrated_workspaces, 1);
+
+    let completed: bool = sqlx::query_scalar(
+      "SELECT EXISTS(SELECT 1 FROM storage_reconciliation_checkpoints \
+       WHERE kind='workspace_doc_lifecycle' AND scope='ws-limit' AND status='completed')",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(completed);
+
+    let retained_active: i64 =
+      sqlx::query_scalar("SELECT COUNT(*)::bigint FROM updates WHERE workspace_id='ws-limit' AND guid='doc-active'")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(retained_active, 1);
+
+    let trashed_state: String = sqlx::query_scalar(
+      "SELECT lifecycle_state::text FROM workspace_pages WHERE workspace_id='ws-limit' AND page_id='doc-trashed'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(trashed_state, "trashed");
 
     db.pool().close().await;
   });

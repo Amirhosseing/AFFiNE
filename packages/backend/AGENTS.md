@@ -46,6 +46,7 @@ It excludes `native/` and `server/` and does not join the root `Cargo.toml` work
   `CalendarService` manages Google Calendar OAuth (`SessionRedis` `CALENDAR_OAUTH_STATE:<UUID>`), CalDAV discovery/sync over `safe_fetch` + `xmlparser`, 12B IV + 12B tag AES-256-GCM credential encryption, and pool-safe polling without holding PostgreSQL connections across external HTTP requests.
   `McpCredentialService` manages `aff_mcp_v1.<id>.<secret>` workspace credentials with family-level `FOR UPDATE` rotation locking (24h grace), family-wide revocation, and `y-octo` document read/write operations under `workspace-doc-update` advisory locks.
   `acl` defines workspace and document permissions and classifies reserved documents.
+  `doc_sharing` bounds workspace root doc reads at `16 MiB` (`MAX_PUBLIC_ROOT_DOC_BYTES`). Legacy workspaces that have not completed `workspace_doc_lifecycle` and whose root doc snapshot plus updates exceed `16 MiB` fail closed on alias-resolution routes until lifecycle migration completes; direct public root-doc HTTP routes (`GET /public-docs/:workspaceId` and `GET /public-docs/:docId/root-doc`) permanently cap root-doc binaries at `16 MiB` regardless of lifecycle state (Socket.IO sync is unaffected).
   `server-domain` has no `legacy_compat`, `phase_a_compat`, `axum`, or `async-graphql` dependencies.
 
 - `server-mail` (library `server_mail`): 30 compiled `v0.27.5` HTML email templates, `SmtpMailer` (`lettre` + `rustls`), and `process_ready_mail_deliveries`.
@@ -65,8 +66,8 @@ It excludes `native/` and `server/` and does not join the root `Cargo.toml` work
   It isolates `legacy_compat::errors` and bridges Redis `affine:eventbus:v1` and invalidation events.
 
 - `server-search` (library `server_search`): pure-Rust search runtime (`embedded`, `elasticsearch`, and `manticoresearch`) with no `napi` or `affine_doc_loader` dependency.
-  It extracts document titles, blocks, and canvas elements directly with `y-octo`.
-  It renews the 90s `search_projection_lockless_v2` lease every 15s and serializes generations on `search-projection-lifecycle` with an `xid8` fence.
+  It extracts document titles, blocks, and canvas elements directly with `y-octo` under a `32 MiB` document binary cap.
+  It renews the 90s `search_projection_lockless_v2` lease every 15s without global locks. Generation creation and activation serialize on `search-projection-generation` with `v0.27.5` under an `xid8` fence.
   It fences orphan GC per workspace on `search-projection-ws:<workspace_id>`.
 
 - `server-http` (library `server_http`): `axum 0.8` and `async-graphql 7` transport layer with `/healthz`, `/readyz`, `/info`, and `/graphql` (including workspace `search`, `aggregate`, `searchDocs`, `workspaceRolePermissions`, `DocType.{analytics, lastAccessedMembers}`, multipart blob upload mutations `createBlobUpload`, `completeBlobUpload`, `abortBlobUpload`, `WorkspaceType.blobUploadPartUrl`, admin console user, workspace, dashboard, shared-link, mail-delivery, and app-config metadata/validation queries and mutations, auth security challenges, signing key rotation, `UserType.token`, and `Query.error`).
