@@ -16,6 +16,7 @@ pub mod editor_session;
 #[cfg(test)]
 mod embed_preview_tests;
 mod layout_cache;
+mod media_picker;
 pub mod overlays;
 pub mod room_client;
 
@@ -199,6 +200,7 @@ pub(crate) struct ImageResizeDrag {
     pub preview_w: f32,
     pub preview_h: f32,
     pub moved: bool,
+    pub via_touch: bool,
 }
 
 pub(crate) use touch_interaction::{TouchScrollAxis, TouchStrokeOwner};
@@ -304,6 +306,8 @@ pub struct PlaygroundView {
     pub(crate) calendar_offset_at: Option<CalendarOffsetAtFn>,
     pub(crate) image_picker: Option<ImagePickerFn>,
     pub(crate) attachment_picker: Option<ImagePickerFn>,
+    pub(crate) next_media_pick_id: u64,
+    pub(crate) last_media_pick_request_id: Rc<std::cell::Cell<u64>>,
     pub(crate) pending_media_pick: Option<view_room::PendingMediaPick>,
     pub(crate) image_resize_drag: Option<ImageResizeDrag>,
     /// Timer that ends a code block's `Copied` label; a newer copy replaces it.
@@ -471,6 +475,8 @@ impl PlaygroundView {
             calendar_offset_at: None,
             image_picker: None,
             attachment_picker: None,
+            next_media_pick_id: 0,
+            last_media_pick_request_id: Rc::new(std::cell::Cell::new(0)),
             pending_media_pick: None,
             image_resize_drag: None,
             copied_timer: None,

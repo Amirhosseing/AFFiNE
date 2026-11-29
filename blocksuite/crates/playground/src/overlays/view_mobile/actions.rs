@@ -659,7 +659,18 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
-        if !self.can_accept_picked_media() || bytes.is_empty() {
+        self.insert_picked_image_for_request(None, bytes, caption, window, cx)
+    }
+
+    pub(crate) fn insert_picked_image_for_request(
+        &mut self,
+        request_id: Option<u64>,
+        bytes: &[u8],
+        caption: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult {
+        if !self.validate_media_pick_delivery(request_id, false) || bytes.is_empty() {
             return Ok(());
         }
         if bytes.len() > Self::MAX_PICKED_IMAGE_BYTES {
@@ -683,9 +694,6 @@ impl PlaygroundView {
         let BlockSpec::Image { ref source_id, .. } = spec else {
             unreachable!();
         };
-        if !self.has_media_insertion_target(false) {
-            return Ok(());
-        }
         let shared_bytes = std::sync::Arc::new(bytes.to_vec());
         self.state
             .blobs

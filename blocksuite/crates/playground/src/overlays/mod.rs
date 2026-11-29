@@ -21,9 +21,12 @@ mod tests_e2_treednd_edgeless;
 mod tests_image_and_slash_media;
 #[cfg(test)]
 mod tests_media_picker_and_touch;
+#[cfg(test)]
+mod tests_mouse_and_touch_resize;
 mod view_scrollbar;
 mod view_slash_blocks;
 mod view_table_cell;
+mod wasm_html_embeds;
 
 pub use blocksuite_editor::overlays::*;
 pub(crate) use view_context_menu::{ContextTargetKind, ContextTargetSnapshot};

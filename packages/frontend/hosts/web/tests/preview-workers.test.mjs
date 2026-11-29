@@ -116,6 +116,7 @@ function createFakeDom() {
           const idx = children.indexOf(el);
           if (idx >= 0) children.splice(idx, 1);
         },
+        click() {},
       };
       return el;
     },
@@ -321,6 +322,101 @@ void test('mermaid and typst worker errors fail pending requests instead of stal
     assert.equal(env.workers[3].posted.length, 2);
     assert.equal(env.workers[3].posted[0].op, 'register_font');
     assert.ok(env.workers[3].posted[1].source.endsWith('= Retry'));
+  } finally {
+    env.restore();
+  }
+});
+
+void test('pickImages and pickAttachments bind requestId, finish on change/cancel, reject oversized files before arrayBuffer, and keep deliverPdfAttachment independent', async () => {
+  const env = createFakeDom();
+  const createdInputs = [];
+  globalThis.document.body = {
+    append(el) {
+      createdInputs.push(el);
+    },
+  };
+  try {
+    const events = [];
+    installPlaygroundPreviewBridge({
+      deliver_picked_image_for(reqId, bytes) {
+        events.push({ op: 'img', reqId, len: bytes.byteLength });
+      },
+      deliver_picked_attachment_for(reqId, bytes, name, mime) {
+        events.push({ op: 'att', reqId, len: bytes.byteLength, name, mime });
+      },
+      report_oversized_picked_media(reqId, isAttachment) {
+        events.push({ op: 'oversize', reqId, isAttachment });
+      },
+      finish_picked_media(reqId) {
+        events.push({ op: 'finish', reqId });
+      },
+      deliver_picked_pdf(bytes, name) {
+        events.push({ op: 'pdf', len: bytes.byteLength, name });
+      },
+    });
+    const bridge = globalThis.window.__playgroundPreview;
+
+    // 1. Interleaved pickImages(101) and pickImages(102): change on 101 finishes 101 in `finally`,
+    //    oversized file skips `arrayBuffer()`, and cancel on 102 finishes 102 independently.
+    bridge.pickImages(101);
+    bridge.pickImages(102);
+    assert.equal(createdInputs.length, 2);
+    let oversizedRead = false;
+    createdInputs[0].files = [
+      {
+        size: 33 * 1024 * 1024,
+        async arrayBuffer() {
+          oversizedRead = true;
+          return new ArrayBuffer(8);
+        },
+      },
+      {
+        size: 4,
+        async arrayBuffer() {
+          return new Uint8Array([1, 2, 3, 4]).buffer;
+        },
+      },
+    ];
+    createdInputs[0].emit('change', {});
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(oversizedRead, false, 'oversized file must not allocate arrayBuffer');
+    createdInputs[1].emit('cancel', {});
+
+    // 2. pickAttachments(201) delivers in order and calls finish_picked_media(201),
+    //    after which deliverPdfAttachment still works on Page B without stale target state.
+    bridge.pickAttachments(201);
+    createdInputs[2].files = [
+      {
+        name: 'a.txt',
+        type: 'text/plain',
+        size: 3,
+        async arrayBuffer() {
+          return new Uint8Array([65, 66, 67]).buffer;
+        },
+      },
+      {
+        name: 'b.txt',
+        type: 'text/plain',
+        size: 2,
+        async arrayBuffer() {
+          return new Uint8Array([68, 69]).buffer;
+        },
+      },
+    ];
+    createdInputs[2].emit('change', {});
+    await new Promise(resolve => setTimeout(resolve, 0));
+    bridge.deliverPdfAttachment(new Uint8Array([37, 80, 68, 70, 45]), 'report.pdf');
+
+    assert.deepEqual(events, [
+      { op: 'oversize', reqId: 101, isAttachment: false },
+      { op: 'img', reqId: 101, len: 4 },
+      { op: 'finish', reqId: 101 },
+      { op: 'finish', reqId: 102 },
+      { op: 'att', reqId: 201, len: 3, name: 'a.txt', mime: 'text/plain' },
+      { op: 'att', reqId: 201, len: 2, name: 'b.txt', mime: 'text/plain' },
+      { op: 'finish', reqId: 201 },
+      { op: 'pdf', len: 5, name: 'report.pdf' },
+    ]);
   } finally {
     env.restore();
   }

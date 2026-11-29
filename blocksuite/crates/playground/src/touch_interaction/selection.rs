@@ -158,37 +158,28 @@ impl PlaygroundView {
         Some(bar.into_any_element())
     }
 
-    /// Hit-tests a `44×44` touch halo around the active corner resize handles of a single selected
-    /// Page `affine:image` block and starts `ImageResizeDrag` when touched.
-    pub(crate) fn try_start_touch_image_resize(
-        &mut self,
+    /// Pure read-only `44×44` corner-handle hit-test for a single selected Page `affine:image`.
+    pub(crate) fn hits_touch_image_resize_handle(
+        &self,
         screen_x: f32,
         screen_y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        use crate::overlays::{ImageResizeSide, OverlayEvent};
+        window: &Window,
+    ) -> Option<(String, crate::overlays::ImageResizeSide)> {
+        use crate::overlays::ImageResizeSide;
         use blocksuite_playground_doc::read::{BlockContent, TextAlign};
 
         if self.mode != PlaygroundMode::Page
             || self.page_readonly
             || self.editor.block_selection.len() != 1
         {
-            return false;
+            return None;
         }
         let block_id = self.editor.block_selection[0].clone();
-        let Some(layout) = self.flow_layout() else {
-            return false;
-        };
-        let Some(flow_block) = layout
+        let layout = self.flow_layout()?;
+        let flow_block = layout
             .block(&block_id)
-            .filter(|b| b.body.is_resizable_image())
-        else {
-            return false;
-        };
-        let Some(img_local) = flow_block.body.image_box() else {
-            return false;
-        };
+            .filter(|b| b.body.is_resizable_image())?;
+        let img_local = flow_block.body.image_box()?;
         let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
         let wx = screen_x - geom.column_x;
         let wy = screen_y - TOPBAR_HEIGHT + self.scroll_y;
@@ -232,11 +223,24 @@ impl PlaygroundView {
                 }
             }
         }
-        let Some((_, side)) = best else {
+        best.map(|(_, side)| (block_id, side))
+    }
+
+    /// Starts a touch-owned `ImageResizeDrag` when `screen_x, screen_y` hits a `44×44` corner halo.
+    pub(crate) fn try_start_touch_image_resize(
+        &mut self,
+        screen_x: f32,
+        screen_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((block_id, side)) =
+            self.hits_touch_image_resize_handle(screen_x, screen_y, window)
+        else {
             return false;
         };
         self.dispatch_overlay(
-            OverlayEvent::ImageResizeStart {
+            crate::overlays::OverlayEvent::ImageResizeStart {
                 block_id,
                 side,
                 start_x: screen_x,
@@ -244,7 +248,12 @@ impl PlaygroundView {
             window,
             cx,
         );
-        self.image_resize_drag.is_some()
+        if let Some(drag) = self.image_resize_drag.as_mut() {
+            drag.via_touch = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn hit_inline_reference_in_layout(

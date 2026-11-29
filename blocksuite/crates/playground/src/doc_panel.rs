@@ -267,7 +267,7 @@ impl PlaygroundView {
         let snapshot = self.snapshot.as_ref()?;
         let panel_w = (viewport_width - 24.0).clamp(200.0, 268.0);
         let narrow_viewport = viewport_width < 600.0;
-        let left = if narrow_viewport || direction.is_rtl() {
+        let left = if direction.is_rtl() {
             12.0
         } else {
             (viewport_width - panel_w - 12.0).max(12.0)

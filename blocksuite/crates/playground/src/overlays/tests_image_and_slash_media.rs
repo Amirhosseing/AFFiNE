@@ -537,35 +537,41 @@ fn slash_media_commands_replace_empty_paragraph_and_cancel_writes_zero_blocks() 
 
 #[test]
 fn rtl_doc_panel_docks_left_on_narrow_viewport() {
-    // Narrow RTL viewport docks `overlay.doc_panel` on the logical inline-end (physical left = 12px).
-    let platform = HeadlessPlatform::new(390, 844, 1.0);
-    let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
-        crate::register_bundled_fonts(cx).unwrap();
-    });
-    let win = app.update(|cx| {
-        cx.open_window(ui::WindowOptions::default(), |w, cx| {
-            w.set_root_layout_direction(ui::Direction::Rtl);
-            cx.new(|cx| {
-                let mut v = PlaygroundView::with_options(PlaygroundOptions::default(), cx);
-                v.set_doc_panel_tab(Some(DocPanelTab::Outline), cx);
-                v
+    // Narrow LTR viewport keeps `overlay.doc_panel` anchored on the right (`390 - 268 - 12 = 110px`),
+    // while narrow RTL viewport docks `overlay.doc_panel` on the left (`12px`).
+    for (dir, expected_x) in [
+        (ui::Direction::Ltr, 110.0_f32),
+        (ui::Direction::Rtl, 12.0_f32),
+    ] {
+        let platform = HeadlessPlatform::new(390, 844, 1.0);
+        let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        let win = app.update(|cx| {
+            cx.open_window(ui::WindowOptions::default(), |w, cx| {
+                w.set_root_layout_direction(dir);
+                cx.new(|cx| {
+                    let mut v = PlaygroundView::with_options(PlaygroundOptions::default(), cx);
+                    v.set_doc_panel_tab(Some(DocPanelTab::Outline), cx);
+                    v
+                })
             })
-        })
-        .unwrap()
-    });
-    let hw = platform.windows().into_iter().next().unwrap();
-    hw.request_frame();
-    let snap = app.update(|cx| {
-        win.update(cx, |_, w, _| w.frame_snapshot().clone())
             .unwrap()
-    });
-    let panel = snap
-        .elements
-        .get("overlay.doc_panel")
-        .expect("overlay.doc_panel mounted");
-    assert_eq!(
-        panel.bounds.x, 12.0,
-        "RTL DocPanel must dock at left=12px instead of right=win_w-w-12, got {:?}",
-        panel.bounds
-    );
+        });
+        let hw = platform.windows().into_iter().next().unwrap();
+        hw.request_frame();
+        let snap = app.update(|cx| {
+            win.update(cx, |_, w, _| w.frame_snapshot().clone())
+                .unwrap()
+        });
+        let panel = snap
+            .elements
+            .get("overlay.doc_panel")
+            .expect("overlay.doc_panel mounted");
+        assert_eq!(
+            panel.bounds.x, expected_x,
+            "DocPanel direction={dir:?} must dock at x={expected_x}, got {:?}",
+            panel.bounds
+        );
+    }
 }

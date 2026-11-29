@@ -266,22 +266,71 @@ impl PlaygroundView {
         Ok(())
     }
 
-    /// Verify that the page is currently writable and matches any page-bound async media picker.
-    pub(super) fn can_accept_picked_media(&mut self) -> bool {
+    /// Non-mutating check that `request_id` still matches the active, writable origin page & anchor.
+    pub(crate) fn is_media_pick_request_valid(&self, request_id: u64) -> bool {
+        if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
+            return false;
+        }
+        self.pending_media_pick.as_ref().is_some_and(|p| {
+            p.request_id == request_id
+                && p.page_id == self.page_id
+                && self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.block(&p.anchor.0))
+                    .is_some()
+        })
+    }
+
+    /// Validate that `request_id` (or an untagged direct/programmatic delivery) is permitted to
+    /// store blobs and mutate the active document. Rejects stale/cross-page requests and deleted
+    /// origin anchors before any blob write or fallback to unrelated blocks.
+    pub(super) fn validate_media_pick_delivery(
+        &mut self,
+        request_id: Option<u64>,
+        allow_note_fallback: bool,
+    ) -> bool {
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
             self.pending_media_pick = None;
             return false;
         }
-        if let Some(ref pending) = self.pending_media_pick
-            && pending.page_id != self.page_id
-        {
-            self.pending_media_pick = None;
-            return false;
+        if let Some(req_id) = request_id {
+            let Some(ref pending) = self.pending_media_pick else {
+                return false;
+            };
+            if pending.request_id != req_id {
+                return false;
+            }
+            if pending.page_id != self.page_id
+                || self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.block(&pending.anchor.0))
+                    .is_none()
+            {
+                self.pending_media_pick = None;
+                return false;
+            }
+            return true;
         }
-        true
+        if let Some(ref pending) = self.pending_media_pick {
+            if pending.page_id != self.page_id
+                || self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.block(&pending.anchor.0))
+                    .is_none()
+            {
+                self.pending_media_pick = None;
+                return false;
+            }
+            return true;
+        }
+        self.editor.selection.is_some()
+            || (allow_note_fallback && self.first_note_child_id().is_some())
     }
 
-    pub(super) fn first_note_child_id(&self) -> Option<String> {
+    pub(crate) fn first_note_child_id(&self) -> Option<String> {
         let root = self.snapshot.as_ref()?.root.as_ref()?;
         let note = root.children.iter().find(|c| {
             matches!(
@@ -292,26 +341,10 @@ impl PlaygroundView {
         note.children.first().map(|c| c.id.clone())
     }
 
-    pub(super) fn has_media_insertion_target(&self, allow_note_fallback: bool) -> bool {
-        if let Some(anchor_id) = self
-            .pending_media_pick
-            .as_ref()
-            .and_then(|p| p.anchor.as_ref().map(|(id, _)| id.as_str()))
-            && self
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.block(anchor_id))
-                .is_some()
-        {
-            return true;
-        }
-        self.editor.selection.is_some()
-            || (allow_note_fallback && self.first_note_child_id().is_some())
-    }
-
     /// Insert a picked `affine:image` or `affine:attachment` block at the active `pending_media_pick`
-    /// anchor (chaining `anchor -> fresh` so multi-file selections preserve exact order `[f1, f2, ...]`),
-    /// falling back to the current text caret or first note block when `allow_note_fallback` is true.
+    /// anchor (chaining `anchor -> fresh` under the same `request_id` so multi-file selections
+    /// preserve exact order `[f1, f2, ...]`), or at the current caret / first note block for
+    /// untagged programmatic deliveries without an open picker.
     pub(super) fn commit_picked_media_block(
         &mut self,
         spec: blocksuite_playground_doc::schema::BlockSpec,
@@ -319,17 +352,17 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> blocksuite_playground_doc::DocResult {
-        let pending_anchor = self
-            .pending_media_pick
-            .as_ref()
-            .and_then(|p| p.anchor.clone());
-        if let Some((anchor_id, remove_empty)) = pending_anchor
-            && self
+        if let Some(pending) = self.pending_media_pick.clone() {
+            let (anchor_id, remove_empty) = pending.anchor;
+            if self
                 .snapshot
                 .as_ref()
                 .and_then(|s| s.block(&anchor_id))
-                .is_some()
-        {
+                .is_none()
+            {
+                self.pending_media_pick = None;
+                return Ok(());
+            }
             if let Some(fresh) =
                 self.insert_sibling_after_block(&anchor_id, spec, false, remove_empty, window, cx)?
             {
@@ -337,19 +370,15 @@ impl PlaygroundView {
                     self.set_block_selection(vec![fresh.clone()], false, window, cx);
                 }
                 self.pending_media_pick = Some(crate::view_room::PendingMediaPick {
+                    request_id: pending.request_id,
                     page_id: self.page_id.clone(),
-                    anchor: Some((fresh, false)),
+                    anchor: (fresh, false),
                 });
             }
             return Ok(());
         }
         if self.editor.selection.is_some() {
-            if let Some(fresh) = self.insert_sibling_block(spec, false, false, window, cx)? {
-                self.pending_media_pick = Some(crate::view_room::PendingMediaPick {
-                    page_id: self.page_id.clone(),
-                    anchor: Some((fresh, false)),
-                });
-            }
+            let _ = self.insert_sibling_block(spec, false, false, window, cx)?;
             return Ok(());
         }
         if !allow_note_fallback {
@@ -358,14 +387,7 @@ impl PlaygroundView {
         let Some(anchor_id) = self.first_note_child_id() else {
             return Ok(());
         };
-        if let Some(fresh) =
-            self.insert_sibling_after_block(&anchor_id, spec, false, false, window, cx)?
-        {
-            self.pending_media_pick = Some(crate::view_room::PendingMediaPick {
-                page_id: self.page_id.clone(),
-                anchor: Some((fresh, false)),
-            });
-        }
+        let _ = self.insert_sibling_after_block(&anchor_id, spec, false, false, window, cx)?;
         Ok(())
     }
 
@@ -379,12 +401,21 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> blocksuite_playground_doc::DocResult {
+        self.insert_picked_attachment_for_request(None, bytes, name, mime_type, window, cx)
+    }
+
+    pub(crate) fn insert_picked_attachment_for_request(
+        &mut self,
+        request_id: Option<u64>,
+        bytes: &[u8],
+        name: &str,
+        mime_type: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> blocksuite_playground_doc::DocResult {
         use blocksuite_playground_doc::schema::BlockSpec;
 
-        if !self.can_accept_picked_media()
-            || !self.has_media_insertion_target(true)
-            || bytes.is_empty()
-        {
+        if !self.validate_media_pick_delivery(request_id, true) || bytes.is_empty() {
             return Ok(());
         }
         if bytes.len() > 64 * 1024 * 1024 {
@@ -535,6 +566,7 @@ impl PlaygroundView {
                     preview_w: start_w,
                     preview_h: start_h,
                     moved: false,
+                    via_touch: false,
                 });
                 self.flow.image_resize_preview = Some((block_id.clone(), start_w, start_h));
                 self.env_rev += 1;

@@ -340,7 +340,7 @@ jobs:
           for pkg in "${IOS_OPT0_PKGS[@]}"; do
             IOS_DEV_CFG+=(--config "profile.dev.package.${pkg}.opt-level=0")
           done
-          cargo test --locked -p affine-ios-host --lib
+          cargo test --locked "${IOS_DEV_CFG[@]}" -p affine-ios-host --lib
           cargo check --locked "${IOS_DEV_CFG[@]}" -p ui -p affine-ios-host --target aarch64-apple-ios
           cargo build --locked "${IOS_DEV_CFG[@]}" -p affine-ios-host --target aarch64-apple-ios-sim
           test -s target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a
@@ -434,4 +434,6 @@ jobs:
 
       - name: Shutdown iOS Simulator
         if: always() && env.SIM_UDID != ''
+        timeout-minutes: 1
+        continue-on-error: true
         run: xcrun simctl shutdown "$SIM_UDID" || true

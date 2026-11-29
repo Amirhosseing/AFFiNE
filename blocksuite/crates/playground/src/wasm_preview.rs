@@ -65,10 +65,10 @@ extern "C" {
     ) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = pickImages, catch)]
-    fn js_pick_images() -> Result<(), JsValue>;
+    fn js_pick_images(request_id: f64) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = pickAttachments, catch)]
-    fn js_pick_attachments() -> Result<(), JsValue>;
+    fn js_pick_attachments(request_id: f64) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = reconcileHtmlEmbeds, catch)]
     fn js_reconcile_html_embeds(entries_json: &str) -> Result<(), JsValue>;
@@ -90,29 +90,37 @@ pub(crate) struct HtmlEmbedMount {
 }
 
 /// Opens the browser `<input type="file" accept="image/*">` picker via `preview-workers.js`,
-/// binding async delivery to `(view, page_id)`.
+/// binding async delivery to `(request_id, view)`.
 pub(crate) fn request_host_image_picker(
     view: WeakEntity<PlaygroundView>,
     app: ui::AsyncApp,
-    page_id: Option<String>,
+    request_id: u64,
 ) {
-    PENDING_MEDIA_TARGET.with(|slot| {
-        *slot.borrow_mut() = Some((view, app, page_id));
+    PENDING_MEDIA_TARGETS.with(|slot| {
+        slot.borrow_mut().insert(request_id, (view, app));
     });
-    let _ = js_pick_images();
+    if js_pick_images(request_id as f64).is_err() {
+        PENDING_MEDIA_TARGETS.with(|slot| {
+            slot.borrow_mut().remove(&request_id);
+        });
+    }
 }
 
 /// Opens the browser `<input type="file">` attachment picker via `preview-workers.js`,
-/// binding async delivery to `(view, page_id)`.
+/// binding async delivery to `(request_id, view)`.
 pub(crate) fn request_host_attachment_picker(
     view: WeakEntity<PlaygroundView>,
     app: ui::AsyncApp,
-    page_id: Option<String>,
+    request_id: u64,
 ) {
-    PENDING_MEDIA_TARGET.with(|slot| {
-        *slot.borrow_mut() = Some((view, app, page_id));
+    PENDING_MEDIA_TARGETS.with(|slot| {
+        slot.borrow_mut().insert(request_id, (view, app));
     });
-    let _ = js_pick_attachments();
+    if js_pick_attachments(request_id as f64).is_err() {
+        PENDING_MEDIA_TARGETS.with(|slot| {
+            slot.borrow_mut().remove(&request_id);
+        });
+    }
 }
 
 /// Reconciles active sandboxed HTML embed iframes in `#embed-layer` (mounts new, updates
@@ -244,9 +252,9 @@ impl CodePreviewProvider for WasmCodePreviewProvider {
 std::thread_local! {
     static ACTIVE_VIEW: RefCell<Option<(WeakEntity<PlaygroundView>, ui::AsyncApp)>> =
         const { RefCell::new(None) };
-    static PENDING_MEDIA_TARGET: RefCell<
-        Option<(WeakEntity<PlaygroundView>, ui::AsyncApp, Option<String>)>,
-    > = const { RefCell::new(None) };
+    static PENDING_MEDIA_TARGETS: RefCell<
+        HashMap<u64, (WeakEntity<PlaygroundView>, ui::AsyncApp)>,
+    > = RefCell::new(HashMap::new());
 }
 
 fn notify_active_view(refresh_pdf: bool) {
@@ -605,45 +613,124 @@ pub fn deliver_pdf_page(
     }
 }
 
-fn dispatch_picked_media_event(event: OverlayEvent) {
-    let bound = PENDING_MEDIA_TARGET.with(|slot| slot.borrow().clone());
-    let target = bound.or_else(|| {
-        ACTIVE_VIEW.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .map(|(weak, app)| (weak.clone(), app.clone(), None))
-        })
-    });
-    let Some((weak, app, expected_page)) = target else {
+fn with_media_target(
+    request_id: Option<u64>,
+    f: impl FnOnce(&mut PlaygroundView, &mut ui::Window, &mut ui::Context<PlaygroundView>) + 'static,
+) {
+    let target = if let Some(req_id) = request_id {
+        PENDING_MEDIA_TARGETS.with(|slot| slot.borrow().get(&req_id).cloned())
+    } else {
+        ACTIVE_VIEW.with(|slot| slot.borrow().clone())
+    };
+    let Some((weak, app)) = target else {
         return;
     };
     let _ = app.update(|cx| {
         let Some(entity) = weak.upgrade() else {
             return;
         };
+        let mut callback = Some(f);
         for window in cx.windows() {
+            if callback.is_none() {
+                break;
+            }
             let _ = window.update(cx, |_, win, cx| {
-                entity.update(cx, |view, cx| {
-                    if expected_page.is_some() && view.page_id != expected_page {
-                        view.pending_media_pick = None;
-                        return;
-                    }
-                    view.dispatch_overlay(event.clone(), win, cx);
-                });
+                if let Some(cb) = callback.take() {
+                    entity.update(cx, |view, cx| cb(view, win, cx));
+                }
             });
         }
     });
 }
 
-/// Callback invoked by `preview-workers.js` when the user selects an image file in the picker.
+/// Request-bound callback invoked by `preview-workers.js` for `<input type="file" accept="image/*">`.
+#[wasm_bindgen]
+pub fn deliver_picked_image_for(request_id: f64, bytes: &[u8]) {
+    let req_id = request_id as u64;
+    if req_id == 0 || bytes.is_empty() {
+        return;
+    }
+    let payload = bytes.to_vec();
+    with_media_target(Some(req_id), move |view, win, cx| {
+        let _ = view.insert_picked_image_for_request(Some(req_id), &payload, "", win, cx);
+    });
+}
+
+/// Request-bound callback invoked by `preview-workers.js` for `<input type="file">` attachments.
+#[wasm_bindgen]
+pub fn deliver_picked_attachment_for(
+    request_id: f64,
+    bytes: &[u8],
+    name: String,
+    mime_type: String,
+) {
+    let req_id = request_id as u64;
+    if req_id == 0 || bytes.is_empty() {
+        return;
+    }
+    let payload = bytes.to_vec();
+    with_media_target(Some(req_id), move |view, win, cx| {
+        let _ = view.insert_picked_attachment_for_request(
+            Some(req_id),
+            &payload,
+            &name,
+            &mime_type,
+            win,
+            cx,
+        );
+    });
+}
+
+/// Surface a size-limit toast without allocating a full `ArrayBuffer` when a picked file exceeds limits.
+#[wasm_bindgen]
+pub fn report_oversized_picked_media(request_id: f64, is_attachment: bool) {
+    let req_id = request_id as u64;
+    let target = if req_id > 0 {
+        PENDING_MEDIA_TARGETS.with(|slot| slot.borrow().get(&req_id).cloned())
+    } else {
+        ACTIVE_VIEW.with(|slot| slot.borrow().clone())
+    };
+    if let Some((weak, app)) = target {
+        let _ = app.update(|cx| {
+            if let Some(entity) = weak.upgrade() {
+                entity.update(cx, |view, cx| {
+                    if req_id == 0 || view.is_media_pick_request_valid(req_id) {
+                        let msg = if is_attachment {
+                            "Attachment exceeds 64 MB limit"
+                        } else {
+                            "Image exceeds 32 MB limit"
+                        };
+                        view.show_timed_context_toast(msg, cx);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Complete or cancel a specific `request_id` without disturbing newer in-flight picker requests.
+#[wasm_bindgen]
+pub fn finish_picked_media(request_id: f64) {
+    let req_id = request_id as u64;
+    let removed = PENDING_MEDIA_TARGETS.with(|slot| slot.borrow_mut().remove(&req_id));
+    if let Some((weak, app)) = removed {
+        let _ = app.update(|cx| {
+            if let Some(entity) = weak.upgrade() {
+                entity.update(cx, |view, _| view.finish_media_pick(req_id));
+            }
+        });
+    }
+}
+
+/// Programmatic image delivery targeting the active view directly.
 #[wasm_bindgen]
 pub fn deliver_picked_image(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    dispatch_picked_media_event(OverlayEvent::InsertImageBytes {
-        bytes: bytes.to_vec(),
-        caption: String::new(),
+    let payload = bytes.to_vec();
+    with_media_target(None, move |view, win, cx| {
+        let _ = view.insert_picked_image_for_request(None, &payload, "", win, cx);
     });
 }
 
@@ -653,30 +740,28 @@ pub fn deliver_picked_pdf(bytes: &[u8], name: String) {
     deliver_picked_attachment(bytes, name, "application/pdf".to_string());
 }
 
-/// Callback invoked by `preview-workers.js` when a file picker dialog closes without a selection.
+/// Cancel all pending Web media picker requests on the active view.
 #[wasm_bindgen]
 pub fn cancel_picked_media() {
-    let bound = PENDING_MEDIA_TARGET.with(|slot| slot.borrow_mut().take());
-    if let Some((weak, app, _)) = bound {
+    let all: Vec<_> = PENDING_MEDIA_TARGETS.with(|slot| slot.borrow_mut().drain().collect());
+    for (req_id, (weak, app)) in all {
         let _ = app.update(|cx| {
             if let Some(entity) = weak.upgrade() {
-                entity.update(cx, |view, _| {
-                    view.pending_media_pick = None;
-                });
+                entity.update(cx, |view, _| view.finish_media_pick(req_id));
             }
         });
     }
 }
 
-/// Callback invoked by `preview-workers.js` when the user selects any attachment file in the picker.
+/// Programmatic attachment delivery targeting the active view directly.
 #[wasm_bindgen]
 pub fn deliver_picked_attachment(bytes: &[u8], name: String, mime_type: String) {
     if bytes.is_empty() {
         return;
     }
-    dispatch_picked_media_event(OverlayEvent::InsertAttachmentBytes {
-        name,
-        mime_type,
-        bytes: bytes.to_vec(),
+    let payload = bytes.to_vec();
+    with_media_target(None, move |view, win, cx| {
+        let _ =
+            view.insert_picked_attachment_for_request(None, &payload, &name, &mime_type, win, cx);
     });
 }

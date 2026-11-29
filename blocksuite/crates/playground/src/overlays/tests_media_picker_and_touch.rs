@@ -4,23 +4,18 @@
 use std::rc::Rc;
 
 use blocksuite_playground_doc::{
-    read::{BlockContent, TextAlign as BlockAlign},
+    read::BlockContent,
     schema::{BlockSpec, ParagraphType},
 };
-use ui::{
-    AppContext, HeadlessPlatform, MouseButton, MouseMoveEvent, MouseUpEvent, PlatformInput,
-    TouchEvent, TouchId, TouchPhase, point, px,
-};
+use ui::{AppContext, HeadlessPlatform};
 
-use super::{
-    ImageToolbarAction, OverlayEvent, SlashCommand, tests_image_and_slash_media::open_showcase_view,
-};
+use super::{OverlayEvent, SlashCommand};
 use crate::{
-    DocState, FormFactor, HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundView,
+    DocState, HOME_PAGE_ID, PlaygroundOptions, PlaygroundView,
     editor_session::{DocPoint, DocumentSelection},
 };
 
-fn encode_test_png(width: u32, height: u32) -> Vec<u8> {
+pub(super) fn encode_test_png(width: u32, height: u32) -> Vec<u8> {
     let mut img = image::RgbaImage::new(width, height);
     for (x, y, p) in img.enumerate_pixels_mut() {
         *p = image::Rgba([(x * 17) as u8, (y * 29) as u8, (width * 7) as u8, 255]);
@@ -315,276 +310,162 @@ fn multi_file_picker_ordering_cancel_readonly_and_capability_gating() {
             );
             assert_eq!(v.state.blobs.len(), blobs_before);
 
-            // Cross-page navigation clears/rejects pending picker bound to HOME_PAGE_ID.
+            // Cross-page navigation clears/rejects pending picker bound to HOME_PAGE_ID, AND
+            // actually delivering late request-bound image/attachment bytes after switching to
+            // writable `page-other` writes 0 blocks and 0 blobs onto `page-other`.
             v.set_page_readonly(false, cx);
             v.select_document_range(DocumentSelection::caret(DocPoint::new("p-a", 0)), w, cx);
-            v.run_slash_command("p-a", SlashCommand::Image, false, w, cx)
+            v.run_slash_command("p-a", SlashCommand::Attachment, false, w, cx)
                 .unwrap();
+            let req_page_a = v.pending_media_pick.as_ref().unwrap().request_id;
             v.open_linked_doc("page-other", Some(w), cx);
             assert!(v.pending_media_pick.is_none());
-        })
-        .unwrap();
-    });
-}
-
-#[test]
-fn touch_image_toolbar_and_corner_handle_resize_plus_banner_and_bmp() {
-    // 1. Phone touch window (`390x844`): tap image mounts `overlay.image_toolbar` + corner handles,
-    //    and touch swipe on `resize_se` resizes the image without scrolling the page.
-    let platform = HeadlessPlatform::new(390, 844, 1.0);
-    let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
-        crate::register_bundled_fonts(cx).unwrap();
-    });
-    let win = app.update(|cx| {
-        cx.open_window(ui::WindowOptions::default(), |_, cx| {
-            let mut opts = PlaygroundOptions::for_form_factor(FormFactor::Phone);
-            opts.mode = PlaygroundMode::Page;
-            cx.new(|cx| PlaygroundView::with_options(opts, cx))
-        })
-        .unwrap()
-    });
-    let hw = platform.windows().into_iter().next().unwrap();
-    let tick = || {
-        platform.run_until_parked();
-        hw.request_frame();
-        platform.run_until_parked();
-    };
-    tick();
-    app.update(|cx| {
-        win.update(cx, |v, _, cx| {
-            let y = v
-                .flow_layout()
-                .unwrap()
-                .block("showcase-image")
-                .unwrap()
-                .rect()
-                .y
-                .max(0.0);
-            v.scroll_y = (y - 380.0).clamp(0.0, (v.max_scroll - 120.0).max(0.0));
-            cx.notify();
-        })
-        .unwrap();
-    });
-    tick();
-    let (scroll_before, orig_w, card) = app.update(|cx| {
-        win.update(cx, |v, w, _| {
-            let w0 = v
-                .flow_layout()
-                .unwrap()
-                .block("showcase-image")
-                .unwrap()
-                .body
-                .image_box()
-                .unwrap()
-                .w;
-            let b = w.frame_snapshot().elements["page.block.showcase-image.image_card"].bounds;
-            (v.scroll_y, w0, b)
-        })
-        .unwrap()
-    });
-    let tap_pt = point(
-        px(card.x + card.width * 0.5),
-        px(card.y + card.height * 0.5),
-    );
-    for phase in [TouchPhase::Started, TouchPhase::Ended] {
-        hw.dispatch_input(PlatformInput::Touch(TouchEvent {
-            id: TouchId(1),
-            phase,
-            position: tap_pt,
-            predicted_position: None,
-            force: None,
-        }));
-        tick();
-    }
-    let se = app.update(|cx| {
-        win.update(cx, |_, w, _| {
-            let snap = w.frame_snapshot();
-            assert!(
-                snap.elements.contains_key("overlay.image_toolbar"),
-                "mobile touch image selection must mount floating image_toolbar"
-            );
-            snap.elements["page.block.showcase-image.resize_se"].bounds
-        })
-        .unwrap()
-    });
-    let sx = se.x + se.width * 0.5;
-    let sy = se.y + se.height * 0.5;
-    for (phase, x, y) in [
-        (TouchPhase::Started, sx, sy),
-        (TouchPhase::Moved, sx - 20.0, sy + 6.0),
-        (TouchPhase::Moved, sx - 55.0, sy + 12.0),
-        (TouchPhase::Ended, sx - 55.0, sy + 12.0),
-    ] {
-        hw.dispatch_input(PlatformInput::Touch(TouchEvent {
-            id: TouchId(2),
-            phase,
-            position: point(px(x), px(y)),
-            predicted_position: None,
-            force: None,
-        }));
-        tick();
-    }
-    let (scroll_after, touch_w) = app.update(|cx| {
-        win.update(cx, |v, _, _| {
-            let w1 = match &v
+            let blobs_before_late = v.state.blobs.len();
+            let other_children_before = v
                 .page_snapshot()
                 .unwrap()
-                .block("showcase-image")
+                .block("other-note")
                 .unwrap()
-                .content
-            {
-                BlockContent::Image { width, .. } => width.unwrap(),
-                other => panic!("expected image, got {other:?}"),
-            };
-            (v.scroll_y, w1)
-        })
-        .unwrap()
-    });
-    assert_eq!(
-        scroll_before, scroll_after,
-        "touch corner resize must not scroll page"
-    );
-    assert!(
-        touch_w < f64::from(orig_w) - 40.0,
-        "touch drag on resize_se must shrink image from {orig_w}, got {touch_w}"
-    );
-
-    // 2. Ultra-wide `500x5` banner preserves exact `100:1` aspect (`500x5 -> 400x4`), missing-blob
-    //    `TurnIntoCardView` is a safe no-op, and BMP blob sniffs `"image/bmp"` + `"image.bmp"`.
-    let (_d_plat, d_app, d_win, d_hw) = open_showcase_view();
-    d_hw.request_frame();
-    d_app.update(|cx| {
-        d_win
-            .update(cx, |v, w, cx| {
-                v.select_document_range(
-                    DocumentSelection::caret(DocPoint::new("showcase-intro", 0)),
-                    w,
-                    cx,
-                );
-                v.dispatch_overlay(
-                    OverlayEvent::InsertImageBytes {
-                        bytes: encode_test_png(500, 5),
-                        caption: String::new(),
-                    },
-                    w,
-                    cx,
-                );
-            })
+                .children
+                .len();
+            v.insert_picked_attachment_for_request(
+                Some(req_page_a),
+                b"late-from-page-a",
+                "late.txt",
+                "text/plain",
+                w,
+                cx,
+            )
             .unwrap();
-    });
-    d_hw.request_frame();
-    d_app.update(|cx| {
-        d_win
-            .update(cx, |v, w, cx| {
-                let banner_id = v
-                    .page_snapshot()
+            v.insert_picked_image_for_request(
+                Some(req_page_a),
+                &encode_test_png(18, 12),
+                "",
+                w,
+                cx,
+            )
+            .unwrap();
+            assert_eq!(v.state.blobs.len(), blobs_before_late);
+            assert_eq!(
+                v.page_snapshot()
                     .unwrap()
-                    .block("showcase-note")
+                    .block("other-note")
                     .unwrap()
                     .children
-                    .iter()
-                    .find(|n| {
-                        matches!(
-                            n.content,
-                            BlockContent::Image {
-                                width: Some(500.0),
-                                ..
-                            }
-                        )
-                    })
-                    .unwrap()
-                    .id
-                    .clone();
-                v.dispatch_overlay(OverlayEvent::SelectImageBlock(banner_id.clone()), w, cx);
-                v.dispatch_overlay(
-                    OverlayEvent::ImageToolbarAction {
-                        block_id: banner_id.clone(),
-                        action: ImageToolbarAction::Align(BlockAlign::Left),
-                    },
-                    w,
-                    cx,
-                );
-                v.dispatch_overlay(
-                    OverlayEvent::ImageResizeStart {
-                        block_id: banner_id.clone(),
-                        side: super::ImageResizeSide::Right,
-                        start_x: 600.0,
-                    },
-                    w,
-                    cx,
-                );
-                v.root_mouse_move(
-                    &MouseMoveEvent {
-                        position: point(px(500.0), px(200.0)),
-                        pressed_button: Some(MouseButton::Left),
-                        modifiers: Default::default(),
-                    },
-                    w,
-                    cx,
-                );
-                v.root_mouse_up(
-                    &MouseUpEvent {
-                        button: MouseButton::Left,
-                        position: point(px(500.0), px(200.0)),
-                        modifiers: Default::default(),
-                        click_count: 1,
-                    },
-                    w,
-                    cx,
-                );
-                match &v
-                    .page_snapshot()
-                    .unwrap()
-                    .block(&banner_id)
-                    .unwrap()
-                    .content
-                {
-                    BlockContent::Image {
-                        width,
-                        height,
-                        source_id,
-                        ..
-                    } => {
-                        assert_eq!((*width, *height), (Some(400.0), Some(4.0)));
-                        let src = source_id.clone();
-                        v.state.blobs.remove(&src);
-                        v.dispatch_overlay(
-                            OverlayEvent::ImageToolbarAction {
-                                block_id: banner_id.clone(),
-                                action: ImageToolbarAction::TurnIntoCardView,
-                            },
-                            w,
-                            cx,
-                        );
-                        assert!(
-                            v.page_snapshot().unwrap().block(&banner_id).is_some(),
-                            "missing blob must leave affine:image intact"
-                        );
-                        v.state
-                            .blobs
-                            .insert(src, std::sync::Arc::new(b"BMfakebmpdata".to_vec()));
-                        v.dispatch_overlay(
-                            OverlayEvent::ImageToolbarAction {
-                                block_id: banner_id.clone(),
-                                action: ImageToolbarAction::TurnIntoCardView,
-                            },
-                            w,
-                            cx,
-                        );
-                    }
-                    other => panic!("expected banner image, got {other:?}"),
-                }
-                let att_id = v.block_selection()[0].clone();
-                match &v.page_snapshot().unwrap().block(&att_id).unwrap().content {
-                    BlockContent::Attachment {
-                        name, mime_type, ..
-                    } => {
-                        assert_eq!(name, "image.bmp");
-                        assert_eq!(mime_type, "image/bmp");
-                    }
-                    other => panic!("expected bmp attachment, got {other:?}"),
-                }
-            })
+                    .len(),
+                other_children_before,
+                "late picker delivery from Page A must never fall back into writable Page B"
+            );
+
+            // Switch back to HOME_PAGE_ID:
+            // (a) Collaboratively deleting origin anchor `p-a` while picker `req_del` is open
+            //     rejects both request-bound and untagged deliveries with 0 blob writes (no caret/Note fallback).
+            v.open_linked_doc(HOME_PAGE_ID, Some(w), cx);
+            v.select_document_range(DocumentSelection::caret(DocPoint::new("p-a", 0)), w, cx);
+            v.run_slash_command("p-a", SlashCommand::Attachment, false, w, cx)
+                .unwrap();
+            let req_del = v.pending_media_pick.as_ref().unwrap().request_id;
+            let blobs_before_del = v.state.blobs.len();
+            let summary_after_del = {
+                let page = v.state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+                page.delete_block_subtree("note", "p-a", 99).unwrap();
+                let snap = Rc::new(page.read_page_snapshot().unwrap());
+                v.snapshot = Some(snap);
+                note_summary(v)
+            };
+            v.insert_picked_attachment_for_request(
+                Some(req_del),
+                b"orphan-after-anchor-deleted",
+                "orphan.txt",
+                "text/plain",
+                w,
+                cx,
+            )
             .unwrap();
+            assert_eq!(v.state.blobs.len(), blobs_before_del);
+            assert_eq!(note_summary(v), summary_after_del);
+            assert!(v.pending_media_pick.is_none());
+
+            // (b) Interleaved picker requests: `req_1` on `p-b`, then `req_2` on `p-end`.
+            //     Stale `finish_media_pick(req_1)` and stale delivery for `req_1` leave `req_2`
+            //     intact with 0 blob writes; `req_2` then inserts cleanly after `p-end`.
+            v.select_document_range(DocumentSelection::caret(DocPoint::new("p-b", 0)), w, cx);
+            v.run_slash_command("p-b", SlashCommand::Attachment, false, w, cx)
+                .unwrap();
+            let req_1 = v.pending_media_pick.as_ref().unwrap().request_id;
+            v.select_document_range(DocumentSelection::caret(DocPoint::new("p-end", 3)), w, cx);
+            v.run_slash_command("p-end", SlashCommand::Attachment, false, w, cx)
+                .unwrap();
+            let req_2 = v.pending_media_pick.as_ref().unwrap().request_id;
+            assert_ne!(req_1, req_2);
+            let blobs_before_interleave = v.state.blobs.len();
+            v.finish_media_pick(req_1);
+            assert_eq!(
+                v.pending_media_pick.as_ref().map(|p| p.request_id),
+                Some(req_2)
+            );
+            v.insert_picked_attachment_for_request(
+                Some(req_1),
+                b"stale-req-1",
+                "stale.txt",
+                "text/plain",
+                w,
+                cx,
+            )
+            .unwrap();
+            assert_eq!(v.state.blobs.len(), blobs_before_interleave);
+            v.insert_picked_attachment_for_request(
+                Some(req_2),
+                b"fresh-req-2",
+                "fresh.txt",
+                "text/plain",
+                w,
+                cx,
+            )
+            .unwrap();
+            v.finish_media_pick(req_2);
+            assert!(v.pending_media_pick.is_none());
+            assert_eq!(
+                note_summary(v),
+                vec![
+                    "P:Top",
+                    "P:Middle",
+                    "P:",
+                    "P:End",
+                    "ATT:fresh.txt",
+                    "IMG:20"
+                ]
+            );
+        })
+        .unwrap();
     });
+
+    // 3. `register_platform_file_pickers` never double-borrows `AppCell` when invoked inside `win.update`,
+    //    and `read_picked_file_bounded` rejects oversized files via `metadata().len()` before reading.
+    app.update(|cx| crate::register_platform_file_pickers(win, cx));
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            v.select_document_range(DocumentSelection::caret(DocPoint::new("p-end", 3)), w, cx);
+            v.run_slash_command("p-end", SlashCommand::Image, false, w, cx)
+                .unwrap();
+            assert!(v.pending_media_pick.is_some());
+        })
+        .unwrap();
+    });
+    platform.run_until_parked();
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "affine-oversized-pick-test-{}.bin",
+        std::process::id()
+    ));
+    {
+        let f = std::fs::File::create(&tmp_path).unwrap();
+        f.set_len(33 * 1024 * 1024).unwrap();
+    }
+    let bounded_res = crate::view_room::read_picked_file_bounded(&tmp_path, 32 * 1024 * 1024);
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(
+        bounded_res,
+        Err(crate::view_room::PickedFileError::TooLarge)
+    );
 }

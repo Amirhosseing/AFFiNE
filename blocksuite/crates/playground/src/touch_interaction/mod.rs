@@ -168,6 +168,12 @@ impl PlaygroundView {
                 }
             }
             if window.active_touch_count() == 0 {
+                if self.active_touch_owner == TouchStrokeOwner::ImageResize
+                    && self.image_resize_drag.is_some()
+                {
+                    self.cancel_image_resize_drag();
+                    cx.notify();
+                }
                 self.touch_long_press_anchor = None;
                 self.touch_scroll_axis_lock = None;
                 self.active_touch_owner = TouchStrokeOwner::None;
@@ -181,7 +187,7 @@ impl PlaygroundView {
                     self.touch_scroll_axis_lock = None;
                     self.touch_selection_menu_open = false;
                     self.edgeless_readonly_selection_target = None;
-                    if self.active_touch_owner == TouchStrokeOwner::ImageResize
+                    if self.image_resize_drag.as_ref().is_some_and(|d| d.via_touch)
                         || self.try_start_touch_image_resize(
                             f32::from(origin.x),
                             f32::from(origin.y),
@@ -303,7 +309,9 @@ impl PlaygroundView {
                         .map(|s| (s.anchor.clone(), s.focus.clone()));
                 }
                 (PlaygroundMode::Page, TouchGesture::LongPressDrag { position }) => {
-                    if self.image_resize_drag.is_some() {
+                    if self.active_touch_owner == TouchStrokeOwner::ImageResize
+                        && self.image_resize_drag.is_some()
+                    {
                         let _ = self.update_image_resize_drag(f32::from(position.x), true, cx);
                         continue;
                     }
@@ -345,7 +353,9 @@ impl PlaygroundView {
                     }
                 }
                 (PlaygroundMode::Page, TouchGesture::LongPressEnd { .. }) => {
-                    if self.image_resize_drag.is_some() {
+                    if self.active_touch_owner == TouchStrokeOwner::ImageResize
+                        && self.image_resize_drag.is_some()
+                    {
                         self.finish_image_resize_drag(window, cx);
                         continue;
                     }
@@ -473,7 +483,9 @@ impl PlaygroundView {
             }
         }
         if window.active_touch_count() == 0 {
-            if self.image_resize_drag.is_some() {
+            if self.active_touch_owner == TouchStrokeOwner::ImageResize
+                && self.image_resize_drag.is_some()
+            {
                 self.cancel_image_resize_drag();
                 cx.notify();
             }
