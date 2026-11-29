@@ -416,6 +416,26 @@ pub fn group_view_rows_with_titles(
     )
 }
 
+/// Filter and sort `data.rows` according to `view.filter` and `view.sort` (`0.27.5` single source
+/// of truth shared by `render.rs` and `resolve_grouped_view_buckets`).
+pub fn filter_and_sort_view_rows(
+    view: &blocksuite_playground_doc::read::DatabaseView,
+    data: &blocksuite_playground_doc::read::DatabaseData,
+    page_titles: &std::collections::BTreeMap<String, String>,
+) -> Vec<blocksuite_playground_doc::read::DatabaseRow> {
+    let filtered: Vec<blocksuite_playground_doc::read::DatabaseRow> = data
+        .rows
+        .iter()
+        .filter(|row| {
+            view.filter
+                .as_ref()
+                .is_none_or(|f| eval_database_filter_with_titles(f, data, row, page_titles))
+        })
+        .cloned()
+        .collect();
+    sort_database_rows_with_titles(&filtered, view.sort.as_ref(), data, page_titles)
+}
+
 /// Resolve `(group_by, visible_buckets, full_unfiltered_buckets)` for `view` from the single
 /// canonical filter -> sort -> group pipeline so rendering and grouped drag commit never diverge.
 #[allow(clippy::type_complexity)]
@@ -431,17 +451,7 @@ pub fn resolve_grouped_view_buckets(
     Vec<DatabaseGroupBucket>,
 )> {
     let group_by = resolve_effective_group_by(view, data)?;
-    let filtered: Vec<blocksuite_playground_doc::read::DatabaseRow> = data
-        .rows
-        .iter()
-        .filter(|row| {
-            view.filter
-                .as_ref()
-                .is_none_or(|f| eval_database_filter_with_titles(f, data, row, page_titles))
-        })
-        .cloned()
-        .collect();
-    let ordered = sort_database_rows_with_titles(&filtered, view.sort.as_ref(), data, page_titles);
+    let ordered = filter_and_sort_view_rows(view, data, page_titles);
     let visible_buckets = group_view_rows_with_titles(
         &ordered,
         view,
@@ -451,13 +461,34 @@ pub fn resolve_grouped_view_buckets(
         offset_at_ms,
         page_titles,
     );
-    let full_buckets = if view.filter.is_some() {
+    let full_buckets = if view.filter.is_some()
+        || group_by.hide_empty == Some(true)
+        || view.group_properties.iter().any(|gp| gp.hide)
+    {
         let full_ordered =
             sort_database_rows_with_titles(&data.rows, view.sort.as_ref(), data, page_titles);
-        group_view_rows_with_titles(
+        let mut full_group_by = group_by.clone();
+        full_group_by.hide_empty = Some(false);
+        let has_active_sort = !parse_sort_rules(view.sort.as_ref()).is_empty();
+        let unhidden_props: Vec<blocksuite_playground_doc::read::DatabaseGroupProperty> = view
+            .group_properties
+            .iter()
+            .map(
+                |gp| blocksuite_playground_doc::read::DatabaseGroupProperty {
+                    key: gp.key.clone(),
+                    hide: false,
+                    manually_card_sort: if has_active_sort {
+                        Vec::new()
+                    } else {
+                        gp.manually_card_sort.clone()
+                    },
+                },
+            )
+            .collect();
+        group_database_rows_with_titles(
             &full_ordered,
-            view,
-            &group_by,
+            &full_group_by,
+            &unhidden_props,
             data,
             now_ms,
             offset_at_ms,

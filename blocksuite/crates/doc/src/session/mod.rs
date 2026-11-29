@@ -16,7 +16,7 @@ pub use workspace::WorkspaceSession;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
 };
 
 use serde::{Deserialize, Serialize};
@@ -452,6 +452,7 @@ impl PageDocSession {
         index: Option<u64>,
         now_ms: u64,
     ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
+        let mut index_had_dups = false;
         if let Some(pid) = parent_id {
             let parent_target = TypeTarget::Path(TypePath::root("blocks").key(pid));
             let children_val = self
@@ -462,8 +463,9 @@ impl PageDocSession {
                 return Err(DocError::BlockNotFound(pid.to_string()));
             };
             if let Some(idx) = index {
-                let unique_len = self.unique_children(pid)?.len() as u64;
-                if idx > unique_len {
+                let (unique, had_dups) = self.unique_children_with_dups(pid)?;
+                index_had_dups = had_dups;
+                if idx > unique.len() as u64 {
                     return Err(DocError::Codec(y_octo::JwstCodecError::IndexOutOfBound(
                         idx,
                     )));
@@ -485,12 +487,13 @@ impl PageDocSession {
             let child_val = vec![SessionValue::Any(Any::String(block_id))];
             match index {
                 Some(idx) => {
-                    self.dedup_children_in_tx(pid)?;
+                    if index_had_dups {
+                        self.dedup_children_in_tx(pid)?;
+                    }
                     self.session
                         .array_insert(&children_target, idx, child_val)?;
                 }
                 None => {
-                    self.dedup_children_in_tx(pid)?;
                     self.session.array_push(&children_target, child_val)?;
                 }
             }
@@ -507,7 +510,7 @@ impl PageDocSession {
         new_index: u64,
         now_ms: u64,
     ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
-        let unique = self.unique_children(parent_id)?;
+        let (unique, had_dups) = self.unique_children_with_dups(parent_id)?;
         let old_pos = unique
             .iter()
             .position(|s| s == child_id)
@@ -519,7 +522,9 @@ impl PageDocSession {
             TypeTarget::Path(TypePath::root("blocks").key(parent_id).key("sys:children"));
 
         self.session.begin_tx(SessionTxOrigin::Tracked)?;
-        self.dedup_children_in_tx(parent_id)?;
+        if had_dups {
+            self.dedup_children_in_tx(parent_id)?;
+        }
         self.session
             .array_remove(&children_target, old_pos as u64, 1)?;
         self.session.array_insert(
@@ -687,5 +692,74 @@ impl PageDocSession {
             SessionValue::Any(Any::String(caption.to_string()))
         };
         self.set_block_prop(block_id, "prop:caption", val, now_ms)
+    }
+
+    pub(super) fn unique_children_with_dups(
+        &self,
+        block_id: &str,
+    ) -> DocResult<(Vec<String>, bool)> {
+        let block = block_target(block_id);
+        let children_val = self
+            .session
+            .get_map_value(&block, "sys:children")
+            .map_err(|_| DocError::BlockNotFound(block_id.to_string()))?;
+        let Some(SessionReadValue::Array(arr_id)) = children_val else {
+            return Ok((Vec::new(), false));
+        };
+        let raw = self.session.read_array(&TypeTarget::Identity(arr_id))?;
+        let mut seen = HashSet::with_capacity(raw.len());
+        let mut out = Vec::with_capacity(raw.len());
+        let mut had_dups = false;
+        for item in raw {
+            if let SessionReadValue::Any(Any::String(s)) = item {
+                if seen.insert(s.clone()) {
+                    out.push(s);
+                } else {
+                    had_dups = true;
+                }
+            }
+        }
+        Ok((out, had_dups))
+    }
+
+    pub(super) fn unique_children(&self, block_id: &str) -> DocResult<Vec<String>> {
+        Ok(self.unique_children_with_dups(block_id)?.0)
+    }
+
+    pub(super) fn dedup_children_in_tx(&mut self, parent_id: &str) -> DocResult<()> {
+        let target = children_target(parent_id);
+        let items = self.session.read_array(&target)?;
+        let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
+        let mut dup_slots: Vec<u64> = Vec::new();
+        for (idx, item) in items.into_iter().enumerate() {
+            if let SessionReadValue::Any(Any::String(s)) = item
+                && !seen.insert(s)
+            {
+                dup_slots.push(idx as u64);
+            }
+        }
+        for slot in dup_slots.into_iter().rev() {
+            self.session.array_remove(&target, slot, 1)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn child_graph_with_dups(
+        &self,
+    ) -> DocResult<(ChildGraph, std::collections::BTreeSet<String>)> {
+        let mut graph = ChildGraph::new();
+        let mut dup_parents = std::collections::BTreeSet::new();
+        for (id, _) in self.session.read_map(&self.blocks_target)? {
+            let (children, had_dups) = self.unique_children_with_dups(&id)?;
+            if had_dups {
+                dup_parents.insert(id.clone());
+            }
+            graph.insert(id, children);
+        }
+        Ok((graph, dup_parents))
+    }
+
+    pub(super) fn child_graph(&self) -> DocResult<ChildGraph> {
+        Ok(self.child_graph_with_dups()?.0)
     }
 }

@@ -4,6 +4,7 @@
 mod cell_text;
 mod coerce;
 mod columns;
+mod group_props;
 mod select_options;
 mod views;
 
@@ -613,25 +614,7 @@ impl PageDocSession {
         now_ms: u64,
     ) -> DocResult<PageCommit> {
         ensure_database_block_exists(self, block_id)?;
-        let children_target =
-            TypeTarget::Path(TypePath::root("blocks").key(block_id).key("sys:children"));
-        let items = self.inner().read_array(&children_target)?;
-        let mut dedup_ids: Vec<String> = Vec::with_capacity(items.len());
-        let mut raw_remove_indices: Vec<usize> = Vec::new();
-        for (raw_idx, v) in items.into_iter().enumerate() {
-            if let SessionReadValue::Any(Any::String(s)) = v {
-                if s == row_id {
-                    raw_remove_indices.push(raw_idx);
-                    if !dedup_ids.iter().any(|existing| existing == &s) {
-                        dedup_ids.push(s);
-                    }
-                } else if dedup_ids.iter().any(|existing| existing == &s) {
-                    raw_remove_indices.push(raw_idx);
-                } else {
-                    dedup_ids.push(s);
-                }
-            }
-        }
+        let (dedup_ids, had_dups) = self.unique_children_with_dups(block_id)?;
         let Some(from_idx) = dedup_ids.iter().position(|id| id == row_id) else {
             return Ok(None);
         };
@@ -646,7 +629,7 @@ impl PageDocSession {
             }
             None => dedup_ids.len().saturating_sub(1),
         };
-        let order_changes = target_idx != from_idx;
+        let order_changes = target_idx != from_idx || had_dups;
         let has_group_update = match &group_update {
             DatabaseRowGroupUpdate::None => false,
             DatabaseRowGroupUpdate::SetCell { .. } => true,
@@ -659,11 +642,13 @@ impl PageDocSession {
         let row_id = row_id.to_string();
         self.structural_edit(now_ms, move |page| {
             if order_changes {
+                if had_dups {
+                    page.dedup_children_in_tx(&block_id)?;
+                }
                 let arr_target =
                     TypeTarget::Path(TypePath::root("blocks").key(&block_id).key("sys:children"));
-                for &idx in raw_remove_indices.iter().rev() {
-                    page.inner_mut().array_remove(&arr_target, idx as u64, 1)?;
-                }
+                page.inner_mut()
+                    .array_remove(&arr_target, from_idx as u64, 1)?;
                 page.inner_mut().array_insert(
                     &arr_target,
                     target_idx as u64,

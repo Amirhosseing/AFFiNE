@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use blocksuite_playground_doc::read::{DatabaseData, DatabaseRow, DatabaseView, DatabaseViewMode};
+use blocksuite_playground_doc::read::{DatabaseData, DatabaseView, DatabaseViewMode};
 use ui::Window;
 
 use crate::{
@@ -16,8 +16,8 @@ pub(super) use super::render_types::DbRenderCtx;
 pub use super::render_types::{DatabaseLayoutOutput, DatabasePrim};
 use super::{
     DatabaseHitKind, DatabaseHitTarget, DatabasePopoverAnchor, DatabaseUiState, InlineAxis,
-    MOBILE_DATABASE_READONLY_NOTICE, eval_database_filter_with_titles, filter_sort_bar,
-    render_calendar, render_kanban, render_table, sort_database_rows_with_titles,
+    MOBILE_DATABASE_READONLY_NOTICE, filter_and_sort_view_rows, filter_sort_bar, render_calendar,
+    render_kanban, render_table,
 };
 
 /// Lay out an `affine:database` block with its header, view-switcher tabs, optional mobile
@@ -527,23 +527,7 @@ pub fn layout_database_block(
     }
 
     // 4. Filter and sort rows for the active view.
-    let filtered_rows: Vec<DatabaseRow> = data
-        .rows
-        .iter()
-        .filter(|row| {
-            active_view
-                .filter
-                .as_ref()
-                .is_none_or(|f| eval_database_filter_with_titles(f, data, row, page_titles))
-        })
-        .cloned()
-        .collect();
-    let ordered_rows = sort_database_rows_with_titles(
-        &filtered_rows,
-        active_view.sort.as_ref(),
-        data,
-        page_titles,
-    );
+    let ordered_rows = filter_and_sort_view_rows(active_view, data, page_titles);
 
     let ctx = DbRenderCtx {
         data,

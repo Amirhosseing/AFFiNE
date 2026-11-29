@@ -10,50 +10,6 @@ use super::{
 };
 
 impl PageDocSession {
-    pub(super) fn unique_children(&self, block_id: &str) -> DocResult<Vec<String>> {
-        let mut out = Vec::new();
-        for s in self.read_unknown_block(block_id)?.children {
-            if !out.iter().any(|existing| existing == &s) {
-                out.push(s);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Collapse any duplicate child references in `parent_id`'s raw `sys:children` `Y.Array`
-    /// (retaining first occurrence) inside an open transaction so logical `child_graph` /
-    /// `PageSnapshot` indices match raw `Y.Array` slots 1-to-1. Emits zero ops when clean.
-    pub(super) fn dedup_children_in_tx(&mut self, parent_id: &str) -> DocResult<()> {
-        let target = children_target(parent_id);
-        let items = self.session.read_array(&target)?;
-        let mut seen: Vec<String> = Vec::with_capacity(items.len());
-        let mut dup_slots: Vec<u64> = Vec::new();
-        for (idx, item) in items.into_iter().enumerate() {
-            if let SessionReadValue::Any(Any::String(s)) = item {
-                if seen.iter().any(|existing| existing == &s) {
-                    dup_slots.push(idx as u64);
-                } else {
-                    seen.push(s);
-                }
-            }
-        }
-        for slot in dup_slots.into_iter().rev() {
-            self.session.array_remove(&target, slot, 1)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn child_graph(&self) -> DocResult<ChildGraph> {
-        self.session
-            .read_map(&self.blocks_target)?
-            .into_iter()
-            .map(|(id, _)| {
-                let children = self.unique_children(&id)?;
-                Ok((id, children))
-            })
-            .collect()
-    }
-
     fn child_slot(graph: &ChildGraph, parent: &str, child: &str) -> DocResult<u64> {
         graph
             .get(parent)
@@ -106,7 +62,8 @@ impl PageDocSession {
         block_id: &str,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        let mut graph = self.child_graph()?;
+        let (mut graph, dup_parents) = self.child_graph_with_dups()?;
+        let parent_had_dups = dup_parents.contains(parent_id);
         let index = Self::child_slot(&graph, parent_id, block_id)?;
         graph.get_mut(parent_id).unwrap().remove(index as usize);
         let candidates = descendants(&graph, [block_id.to_owned()]);
@@ -122,7 +79,9 @@ impl PageDocSession {
         let retained = descendants(&graph, external);
         let was_numbered = self.numbered_order(block_id)?.is_some();
         self.structural_edit(now_ms, move |page| {
-            page.dedup_children_in_tx(parent_id)?;
+            if parent_had_dups {
+                page.dedup_children_in_tx(parent_id)?;
+            }
             page.session
                 .array_remove(&children_target(parent_id), index, 1)?;
             for id in candidates.difference(&retained) {
@@ -135,11 +94,19 @@ impl PageDocSession {
         })
     }
 
-    fn parent_slot(&self, id: &str) -> DocResult<(String, u64)> {
-        self.child_graph()?
+    fn parent_slot_with_dups(&self, id: &str) -> DocResult<(String, u64, bool)> {
+        let (graph, dup_parents) = self.child_graph_with_dups()?;
+        let (p, slot) = graph
             .into_iter()
             .find_map(|(p, children)| children.iter().position(|c| c == id).map(|i| (p, i as u64)))
-            .ok_or_else(|| DocError::InvalidState(format!("block {id} has no parent")))
+            .ok_or_else(|| DocError::InvalidState(format!("block {id} has no parent")))?;
+        let had_dups = dup_parents.contains(&p);
+        Ok((p, slot, had_dups))
+    }
+
+    fn parent_slot(&self, id: &str) -> DocResult<(String, u64)> {
+        let (p, slot, _) = self.parent_slot_with_dups(id)?;
+        Ok((p, slot))
     }
 
     fn heading_level(&self, id: &str) -> DocResult<Option<u8>> {
@@ -258,11 +225,13 @@ impl PageDocSession {
     }
 
     pub fn remove_lifting_children(&mut self, id: &str, now_ms: u64) -> DocResult<PageCommit> {
-        let (parent, index) = self.parent_slot(id)?;
+        let (parent, index, parent_had_dups) = self.parent_slot_with_dups(id)?;
         let children = self.unique_children(id)?;
         let was_numbered = self.numbered_order(id)?.is_some();
-        self.structural_edit(now_ms, |page| {
-            page.dedup_children_in_tx(&parent)?;
+        self.structural_edit(now_ms, move |page| {
+            if parent_had_dups {
+                page.dedup_children_in_tx(&parent)?;
+            }
             page.session
                 .array_remove(&children_target(&parent), index, 1)?;
             if !children.is_empty() {
@@ -288,7 +257,9 @@ impl PageDocSession {
         new_index: u64,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        let graph = self.child_graph()?;
+        let (graph, dup_parents) = self.child_graph_with_dups()?;
+        let old_had_dups = dup_parents.contains(old_parent_id);
+        let new_had_dups = dup_parents.contains(new_parent_id);
         let index = Self::child_slot(&graph, old_parent_id, block_id)?;
         let siblings = graph
             .get(new_parent_id)
@@ -305,10 +276,12 @@ impl PageDocSession {
         } else {
             index as usize
         };
-        self.structural_edit(now_ms, |page| {
+        self.structural_edit(now_ms, move |page| {
             let is_numbered = page.numbered_order(block_id)?.is_some();
-            page.dedup_children_in_tx(old_parent_id)?;
-            if new_parent_id != old_parent_id {
+            if old_had_dups {
+                page.dedup_children_in_tx(old_parent_id)?;
+            }
+            if new_parent_id != old_parent_id && new_had_dups {
                 page.dedup_children_in_tx(new_parent_id)?;
             }
             page.session

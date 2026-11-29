@@ -2139,3 +2139,76 @@ fn structural_edits_under_parent_with_duplicated_child_id_heal_raw_array_accurat
     }
     Ok(())
 }
+
+#[test]
+fn append_and_structural_edits_under_large_parent_stay_fast() -> DocResult<()> {
+    let mut last_mid_insert_ms = 0.0_f64;
+    let mut last_build_ms = 0.0_f64;
+    for n in [500_usize, 1_000, 2_000] {
+        let mut p = PageDocSession::new("page-time", 77)?;
+        p.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "Timing".into(),
+            },
+            None,
+            None,
+            1,
+        )?;
+        p.add_block(
+            "note",
+            BlockSpec::Note { xywh: None },
+            Some("root"),
+            None,
+            2,
+        )?;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            p.add_block(
+                &format!("p{i}"),
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "An editable paragraph.".into(),
+                },
+                Some("note"),
+                None,
+                10 + i as u64,
+            )?;
+        }
+        let build_ms = t.elapsed().as_secs_f64() * 1000.0;
+        p.stop_capturing()?;
+        let t = std::time::Instant::now();
+        p.add_block(
+            "one-more",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "x".into(),
+            },
+            Some("note"),
+            Some((n / 2) as u64),
+            1_000_000,
+        )?;
+        let insert_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        assert!(
+            p.reparent_block("one-more", "note", "note", 0, 1_000_001)?
+                .is_some()
+        );
+        let move_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        assert!(p.remove_lifting_children("one-more", 1_000_002)?.is_some());
+        let remove_ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(p.read_unknown_block("note")?.children.len(), n);
+        println!(
+            "LINEAR_PROBE n={n}: append={build_ms:.1}ms ({:.3}ms/blk) | mid_insert={insert_ms:.2}ms | move_front={move_ms:.2}ms | remove_lift={remove_ms:.2}ms",
+            build_ms / n as f64
+        );
+        last_mid_insert_ms = insert_ms;
+        last_build_ms = build_ms;
+    }
+    assert!(
+        last_build_ms < 5_000.0 && last_mid_insert_ms < 20.0,
+        "2k append ({last_build_ms:.2}ms) and mid_insert ({last_mid_insert_ms:.2}ms) regressed"
+    );
+    Ok(())
+}

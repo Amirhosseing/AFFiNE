@@ -16,6 +16,8 @@ mod tests_authoring_lifecycle;
 #[cfg(test)]
 mod tests_dnd_grouped;
 #[cfg(test)]
+mod tests_dnd_lane_order;
+#[cfg(test)]
 mod tests_dnd_motion;
 #[cfg(test)]
 mod tests_inline_and_popovers;
