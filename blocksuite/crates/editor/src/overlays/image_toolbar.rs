@@ -40,7 +40,7 @@ impl Overlays {
         cx: &mut Context<V>,
     ) -> Option<AnyElement> {
         self.image_toolbar_rect = None;
-        if scene.page_readonly || scene.suppress_floating_format_buttons {
+        if scene.page_readonly {
             return None;
         }
         let block_id = scene.selected_image_block?;
@@ -83,14 +83,21 @@ impl Overlays {
         let width = inner_w + 2.0 * (TOOLBAR_PADDING + POPOVER_BORDER);
         let height = TOOLBAR_BUTTON + 2.0 * (TOOLBAR_PADDING + POPOVER_BORDER);
         let anchor_screen = scene.world_to_screen(&img_world);
-        let placed = place_popover(
+        let block_screen = scene.world_to_screen(&flow_block.rect());
+        let vp = scene.popover_viewport();
+        let mut placed = place_popover(
             anchor_screen,
             (width, height),
-            scene.popover_viewport(),
+            vp,
             Placement::Above,
             POPOVER_GAP,
             POPOVER_EDGE_MARGIN,
         );
+        let vp_min_x = vp.x + POPOVER_EDGE_MARGIN;
+        let vp_max_x = (vp.right() - POPOVER_EDGE_MARGIN - width).max(vp_min_x);
+        let col_min_x = block_screen.x.clamp(vp_min_x, vp_max_x);
+        let col_max_x = (block_screen.right() - width).clamp(col_min_x, vp_max_x);
+        placed.rect.x = placed.rect.x.clamp(col_min_x, col_max_x);
         self.image_toolbar_rect = Some(placed.rect);
 
         let hover_bg = palette.hover;

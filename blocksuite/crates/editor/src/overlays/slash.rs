@@ -302,7 +302,7 @@ pub const SLASH_ITEMS: [SlashItem; 22] = [
         "Image",
         "Insert an image.",
         "Content & Media",
-        "ShapeIcon",
+        "ImageIcon",
         &["photo", "picture", "img"],
         SlashCommand::Image,
         "affine:image",
@@ -324,7 +324,7 @@ pub const SLASH_ITEMS: [SlashItem; 22] = [
         "Attachment",
         "Attach a file to document.",
         "Content & Media",
-        "PageIcon",
+        "AttachmentIcon",
         &["file", "pdf", "upload"],
         SlashCommand::Attachment,
         "affine:attachment",
@@ -468,7 +468,19 @@ pub fn slash_submenu_items(submenu_id: &str) -> Vec<&'static SlashItem> {
 /// when filtering (`!query.trim().is_empty()`), all matching items (including `H4–H6`) are
 /// returned flatly so every heading is one filter away.
 pub fn slash_entries_for(query: &str, allow_database: bool) -> Vec<SlashEntry> {
-    let items = filter_slash_items_for(query, allow_database);
+    slash_entries_with_caps(query, allow_database, true, true)
+}
+
+/// Like [`slash_entries_for`], additionally gating [`SlashCommand::Image`] and
+/// [`SlashCommand::Attachment`] on host file-picker capabilities.
+pub fn slash_entries_with_caps(
+    query: &str,
+    allow_database: bool,
+    can_pick_images: bool,
+    can_pick_attachments: bool,
+) -> Vec<SlashEntry> {
+    let items =
+        filter_slash_items_with_caps(query, allow_database, can_pick_images, can_pick_attachments);
     if !query.trim().is_empty() {
         return items.into_iter().map(SlashEntry::Item).collect();
     }
@@ -558,6 +570,16 @@ pub fn filter_slash_items(query: &str) -> Vec<&'static SlashItem> {
 
 /// Like [`filter_slash_items`], omitting [`SlashCommand::Database`] when `allow_database` is false.
 pub fn filter_slash_items_for(query: &str, allow_database: bool) -> Vec<&'static SlashItem> {
+    filter_slash_items_with_caps(query, allow_database, true, true)
+}
+
+/// Like [`filter_slash_items_for`], omitting `Image` / `Attachment` when the host has no picker.
+pub fn filter_slash_items_with_caps(
+    query: &str,
+    allow_database: bool,
+    can_pick_images: bool,
+    can_pick_attachments: bool,
+) -> Vec<&'static SlashItem> {
     let needle: String = query
         .chars()
         .filter(|ch| !ch.is_whitespace())
@@ -565,7 +587,12 @@ pub fn filter_slash_items_for(query: &str, allow_database: bool) -> Vec<&'static
         .collect();
     let mut matched: Vec<&'static SlashItem> = SLASH_ITEMS
         .iter()
-        .filter(|item| allow_database || item.command != SlashCommand::Database)
+        .filter(|item| match item.command {
+            SlashCommand::Database => allow_database,
+            SlashCommand::Image => can_pick_images,
+            SlashCommand::Attachment => can_pick_attachments,
+            _ => true,
+        })
         .filter(|item| {
             needle.is_empty()
                 || is_fuzzy_match(item.title, &needle)

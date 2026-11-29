@@ -476,7 +476,7 @@ impl PlaygroundView {
             page.set_undo_selection_snapshot(before)?;
         }
         if is_block_paste {
-            self.editor.block_selection.clear();
+            self.clear_block_selection_fields();
         }
         self.editor.selection = Some(DocumentSelection::caret(DocPoint::new(last_id, last_pos)));
         self.editor.last_typing = None;

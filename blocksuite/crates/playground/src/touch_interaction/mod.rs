@@ -8,13 +8,10 @@ use ui::{Context, InertialDecay, Pixels, TouchGesture, Window, point, px};
 
 use crate::{
     PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
-    block_flow::{
-        FlowKind, FlowLayout, FlowRect, FlowTextLayout, heading_marker_rect_for_direction,
-    },
+    block_flow::{FlowKind, FlowRect, heading_marker_rect_for_direction},
     edgeless::{NOTE_CARD_PADDING, SpatialItemKind, point_in_rotated_rect, rotate_point_around},
     editor_session::{DocPoint, DocumentSelection, word_range},
     overlays::{CONTROL_HIT_SIZE, OverlayEvent},
-    rich_text::DecorationKind,
 };
 
 const FLING_FRICTION: f64 = 3.25;
@@ -35,6 +32,7 @@ pub(crate) enum TouchStrokeOwner {
     #[default]
     None,
     Page,
+    ImageResize,
     ModalOverlay,
 }
 
@@ -178,6 +176,27 @@ impl PlaygroundView {
         }
         for gesture in window.take_touch_gestures() {
             match (self.mode, gesture) {
+                (PlaygroundMode::Page, TouchGesture::PanStart { origin, .. }) => {
+                    self.cancel_flings();
+                    self.touch_scroll_axis_lock = None;
+                    self.touch_selection_menu_open = false;
+                    self.edgeless_readonly_selection_target = None;
+                    if self.active_touch_owner == TouchStrokeOwner::ImageResize
+                        || self.try_start_touch_image_resize(
+                            f32::from(origin.x),
+                            f32::from(origin.y),
+                            window,
+                            cx,
+                        )
+                    {
+                        self.active_touch_owner = TouchStrokeOwner::ImageResize;
+                    }
+                }
+                (PlaygroundMode::Page, TouchGesture::PanUpdate { position, .. })
+                    if self.active_touch_owner == TouchStrokeOwner::ImageResize =>
+                {
+                    let _ = self.update_image_resize_drag(f32::from(position.x), true, cx);
+                }
                 (_, TouchGesture::PanStart { .. } | TouchGesture::PinchStart { .. }) => {
                     self.cancel_flings();
                     self.touch_scroll_axis_lock = None;
@@ -244,6 +263,10 @@ impl PlaygroundView {
                     self.cancel_flings();
                     self.touch_selection_menu_open = false;
                     let (x, y) = (f32::from(position.x), f32::from(position.y));
+                    if self.try_start_touch_image_resize(x, y, window, cx) {
+                        self.active_touch_owner = TouchStrokeOwner::ImageResize;
+                        continue;
+                    }
                     // Long-pressing a block's gutter drag handle starts the shared TreeDropTarget drag.
                     if !self.page_readonly
                         && let Some(layout) = self.flow_layout()
@@ -280,6 +303,10 @@ impl PlaygroundView {
                         .map(|s| (s.anchor.clone(), s.focus.clone()));
                 }
                 (PlaygroundMode::Page, TouchGesture::LongPressDrag { position }) => {
+                    if self.image_resize_drag.is_some() {
+                        let _ = self.update_image_resize_drag(f32::from(position.x), true, cx);
+                        continue;
+                    }
                     if self.overlays.dragged_block().is_some() {
                         self.dispatch_overlay(
                             OverlayEvent::PointerMoved {
@@ -318,6 +345,10 @@ impl PlaygroundView {
                     }
                 }
                 (PlaygroundMode::Page, TouchGesture::LongPressEnd { .. }) => {
+                    if self.image_resize_drag.is_some() {
+                        self.finish_image_resize_drag(window, cx);
+                        continue;
+                    }
                     if self.overlays.dragged_block().is_some() {
                         self.dispatch_overlay(OverlayEvent::PointerUp, window, cx);
                         continue;
@@ -347,6 +378,16 @@ impl PlaygroundView {
                     },
                 ) => {
                     self.touch_scroll_axis_lock = None;
+                    if self.active_touch_owner == TouchStrokeOwner::ImageResize {
+                        if cancelled {
+                            self.cancel_image_resize_drag();
+                            cx.notify();
+                        } else {
+                            let _ = self.update_image_resize_drag(f32::from(position.x), true, cx);
+                            self.finish_image_resize_drag(window, cx);
+                        }
+                        continue;
+                    }
                     if cancelled {
                         continue;
                     }
@@ -432,6 +473,10 @@ impl PlaygroundView {
             }
         }
         if window.active_touch_count() == 0 {
+            if self.image_resize_drag.is_some() {
+                self.cancel_image_resize_drag();
+                cx.notify();
+            }
             self.touch_long_press_anchor = None;
             self.touch_scroll_axis_lock = None;
             self.active_touch_owner = TouchStrokeOwner::None;
@@ -641,49 +686,6 @@ impl PlaygroundView {
         } else {
             false
         }
-    }
-
-    fn hit_inline_reference_in_layout(layout: &FlowLayout, wx: f32, wy: f32) -> Option<String> {
-        for block in &layout.blocks {
-            if !block.rect().contains(wx, wy) {
-                continue;
-            }
-            let Some(text) = &block.body.text else {
-                continue;
-            };
-            let FlowTextLayout::Rich(rich) = &text.layout else {
-                continue;
-            };
-            let pt = point(px(wx - block.x - text.x), px(wy - block.y - text.y));
-            if let Some(pid) = rich
-                .inline_decorations()
-                .iter()
-                .find_map(|d| match &d.kind {
-                    DecorationKind::ReferenceChip(r)
-                        if !r.page_id.is_empty() && d.bounds.contains(&pt) =>
-                    {
-                        Some(r.page_id.clone())
-                    }
-                    _ => None,
-                })
-            {
-                return Some(pid);
-            }
-        }
-        None
-    }
-
-    pub(crate) fn hit_inline_reference_at(
-        &self,
-        x: f32,
-        y: f32,
-        window: &Window,
-    ) -> Option<String> {
-        let layout = self.flow_layout()?;
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let wx = x - geom.column_x;
-        let wy = y - TOPBAR_HEIGHT + self.scroll_y;
-        Self::hit_inline_reference_in_layout(&layout, wx, wy)
     }
 
     pub(crate) fn try_open_edgeless_readonly_link_or_ref(

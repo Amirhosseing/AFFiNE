@@ -36,6 +36,7 @@ pub use touch_selection::{
     DocumentSelectionGeometry, SELECTION_ACTION_COPY, SELECTION_ACTION_CUT, SELECTION_ACTION_PASTE,
     SELECTION_ACTION_SELECT_ALL, SelectionEndpointAnchor, SelectionRectGeometry,
 };
+pub use view_room::register_platform_file_pickers;
 #[cfg(target_arch = "wasm32")]
 pub use view_room::wasm_main;
 
@@ -191,6 +192,7 @@ pub(crate) struct ImageResizeDrag {
     pub side: overlays::ImageResizeSide,
     pub start_x: f32,
     pub start_w: f32,
+    pub start_h: f32,
     pub max_w: f32,
     pub aspect: f32,
     pub align: blocksuite_playground_doc::read::TextAlign,
@@ -302,7 +304,7 @@ pub struct PlaygroundView {
     pub(crate) calendar_offset_at: Option<CalendarOffsetAtFn>,
     pub(crate) image_picker: Option<ImagePickerFn>,
     pub(crate) attachment_picker: Option<ImagePickerFn>,
-    pub(crate) pending_media_anchor: Option<(String, bool)>,
+    pub(crate) pending_media_pick: Option<view_room::PendingMediaPick>,
     pub(crate) image_resize_drag: Option<ImageResizeDrag>,
     /// Timer that ends a code block's `Copied` label; a newer copy replaces it.
     pub(crate) copied_timer: Option<Task<()>>,
@@ -469,7 +471,7 @@ impl PlaygroundView {
             calendar_offset_at: None,
             image_picker: None,
             attachment_picker: None,
-            pending_media_anchor: None,
+            pending_media_pick: None,
             image_resize_drag: None,
             copied_timer: None,
             _tasks: tasks,
@@ -638,10 +640,7 @@ impl PlaygroundView {
         }
         self.edgeless_camera_transition = None;
         let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
-        let target_zoom = blocksuite_editor::edgeless::EdgelessCamera::normalize_wheel_delta_y(
-            -event.delta * 100.0,
-            self.edgeless.camera.zoom,
-        );
+        let target_zoom = self.edgeless.camera.zoom * (1.0 + event.delta).max(0.05);
         self.edgeless
             .camera
             .zoom_at(target_zoom, event.position, vp_origin);
@@ -674,6 +673,8 @@ impl PlaygroundView {
         if self.page_readonly != readonly {
             self.page_readonly = readonly;
             if readonly {
+                self.pending_media_pick = None;
+                self.cancel_image_resize_drag();
                 self.overlays.set_keyboard_toolbar_visible(false);
                 self.overlays.close_keyboard_toolbar_panel();
                 self.dismiss_all_database_authoring(None, cx);

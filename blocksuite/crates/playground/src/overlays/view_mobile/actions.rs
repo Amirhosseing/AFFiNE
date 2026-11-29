@@ -499,6 +499,9 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult<Option<String>> {
+        if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
+            return Ok(None);
+        }
         let snapshot = self
             .snapshot
             .clone()
@@ -642,26 +645,6 @@ impl PlaygroundView {
         Ok(())
     }
 
-    /// Triggers the host image file picker without mutating the document until a valid image is chosen.
-    pub(crate) fn trigger_image_picker_from_toolbar(&mut self, _cx: &mut Context<Self>) {
-        if let Some(picker) = self.image_picker.clone() {
-            picker();
-            return;
-        }
-        #[cfg(target_family = "wasm")]
-        crate::wasm_preview::request_host_image_picker();
-    }
-
-    /// Triggers the host attachment file picker without mutating the document until a file is chosen.
-    pub(crate) fn trigger_attachment_picker(&mut self, _cx: &mut Context<Self>) {
-        if let Some(picker) = self.attachment_picker.clone() {
-            picker();
-            return;
-        }
-        #[cfg(target_family = "wasm")]
-        crate::wasm_preview::request_host_attachment_picker();
-    }
-
     /// Maximum encoded image size accepted when picking a new photo on mobile/Web (32 MiB).
     /// Existing room blobs up to `MAX_BLOB_BYTES` (64 MiB) remain readable via `decode_image`.
     const MAX_PICKED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -676,7 +659,11 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
-        if bytes.is_empty() || bytes.len() > Self::MAX_PICKED_IMAGE_BYTES {
+        if !self.can_accept_picked_media() || bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() > Self::MAX_PICKED_IMAGE_BYTES {
+            self.show_timed_context_toast("Image exceeds 32 MB limit", cx);
             return Ok(());
         }
         let Some((render_img, px_w, px_h)) = crate::block_flow::decode_image_with_dimensions(bytes)
@@ -686,8 +673,19 @@ impl PlaygroundView {
         let w = (px_w.max(1) as f64).min(720.0);
         let scale = w / (px_w.max(1) as f64);
         let h = ((px_h.max(1) as f64) * scale).round().max(1.0);
-
-        let source_id = sha256_base64url(bytes);
+        let spec = BlockSpec::Image {
+            source_id: sha256_base64url(bytes),
+            caption: caption.to_string(),
+            width: w,
+            height: h,
+            xywh: None,
+        };
+        let BlockSpec::Image { ref source_id, .. } = spec else {
+            unreachable!();
+        };
+        if !self.has_media_insertion_target(false) {
+            return Ok(());
+        }
         let shared_bytes = std::sync::Arc::new(bytes.to_vec());
         self.state
             .blobs
@@ -698,31 +696,7 @@ impl PlaygroundView {
         );
         self.queue_blob_upload(source_id.clone(), shared_bytes, cx);
         self.env_rev += 1;
-
-        let spec = BlockSpec::Image {
-            source_id,
-            caption: caption.to_string(),
-            width: w,
-            height: h,
-            xywh: None,
-        };
-        if let Some((anchor_id, remove_empty)) = self.pending_media_anchor.take()
-            && self
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.block(&anchor_id))
-                .is_some()
-        {
-            if let Some(fresh) =
-                self.insert_sibling_after_block(&anchor_id, spec, false, remove_empty, window, cx)?
-                && remove_empty
-            {
-                self.set_block_selection(vec![fresh], false, window, cx);
-            }
-            return Ok(());
-        }
-        let _ = self.insert_sibling_block(spec, false, false, window, cx)?;
-        Ok(())
+        self.commit_picked_media_block(spec, false, window, cx)
     }
 
     pub(crate) fn insert_bookmark_after_block_with(

@@ -328,7 +328,7 @@ impl KeyboardToolbarAction {
     }
 }
 
-/// Per-frame dynamic editor capabilities fed to `KeyboardToolbar`.
+/// Per-frame dynamic editor capabilities fed to `KeyboardToolbar` and `SlashMenu`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyboardToolbarCapabilities {
     pub can_undo: bool,
@@ -336,6 +336,7 @@ pub struct KeyboardToolbarCapabilities {
     pub can_indent: bool,
     pub can_dedent: bool,
     pub can_pick_images: bool,
+    pub can_pick_attachments: bool,
     pub has_body_selection: bool,
     pub has_non_collapsed_selection: bool,
 }

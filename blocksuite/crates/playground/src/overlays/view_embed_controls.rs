@@ -20,6 +20,14 @@ fn sniff_image_mime_and_ext(bytes: &[u8]) -> (&'static str, &'static str) {
         ("image/gif", "gif")
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         ("image/webp", "webp")
+    } else if bytes.starts_with(b"BM") {
+        ("image/bmp", "bmp")
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        ("image/tiff", "tiff")
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        ("image/x-icon", "ico")
+    } else if bytes.len() >= 12 && &bytes[4..12] == b"ftypavif" {
+        ("image/avif", "avif")
     } else {
         ("image/png", "png")
     }
@@ -156,7 +164,12 @@ impl PlaygroundView {
         };
         self.flow.image_resize_preview = None;
         self.env_rev += 1;
-        if !drag.moved || (self.mode == crate::PlaygroundMode::Page && self.page_readonly) {
+        let unchanged = (drag.preview_w - drag.start_w.round()).abs() < 0.5
+            && (drag.preview_h - drag.start_h.round()).abs() < 0.5;
+        if !drag.moved
+            || unchanged
+            || (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
+        {
             cx.notify();
             return;
         }
@@ -215,18 +228,12 @@ impl PlaygroundView {
             } if !source_id.is_empty() => (source_id.clone(), caption.clone()),
             _ => return Ok(()),
         };
-        let (size, mime_type, ext) = match self.state.blobs.get(&source_id) {
-            Some(bytes) => {
-                let (m, e) = sniff_image_mime_and_ext(bytes);
-                (bytes.len() as i64, m.to_string(), e)
-            }
-            None => (0, "image/png".to_string(), "png"),
+        let Some(bytes) = self.state.blobs.get(&source_id) else {
+            return Ok(());
         };
-        let name = if caption.trim().is_empty() {
-            format!("image.{ext}")
-        } else {
-            caption.trim().to_string()
-        };
+        let (mime_type, ext) = sniff_image_mime_and_ext(bytes);
+        let (size, mime_type) = (bytes.len() as i64, mime_type.to_string());
+        let name = format!("image.{ext}");
         let parent_id = parent.id.clone();
         let fresh = self.fresh_block_id();
         let spec = BlockSpec::Attachment {
@@ -259,6 +266,109 @@ impl PlaygroundView {
         Ok(())
     }
 
+    /// Verify that the page is currently writable and matches any page-bound async media picker.
+    pub(super) fn can_accept_picked_media(&mut self) -> bool {
+        if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
+            self.pending_media_pick = None;
+            return false;
+        }
+        if let Some(ref pending) = self.pending_media_pick
+            && pending.page_id != self.page_id
+        {
+            self.pending_media_pick = None;
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn first_note_child_id(&self) -> Option<String> {
+        let root = self.snapshot.as_ref()?.root.as_ref()?;
+        let note = root.children.iter().find(|c| {
+            matches!(
+                c.content,
+                blocksuite_playground_doc::read::BlockContent::Note { .. }
+            )
+        })?;
+        note.children.first().map(|c| c.id.clone())
+    }
+
+    pub(super) fn has_media_insertion_target(&self, allow_note_fallback: bool) -> bool {
+        if let Some(anchor_id) = self
+            .pending_media_pick
+            .as_ref()
+            .and_then(|p| p.anchor.as_ref().map(|(id, _)| id.as_str()))
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.block(anchor_id))
+                .is_some()
+        {
+            return true;
+        }
+        self.editor.selection.is_some()
+            || (allow_note_fallback && self.first_note_child_id().is_some())
+    }
+
+    /// Insert a picked `affine:image` or `affine:attachment` block at the active `pending_media_pick`
+    /// anchor (chaining `anchor -> fresh` so multi-file selections preserve exact order `[f1, f2, ...]`),
+    /// falling back to the current text caret or first note block when `allow_note_fallback` is true.
+    pub(super) fn commit_picked_media_block(
+        &mut self,
+        spec: blocksuite_playground_doc::schema::BlockSpec,
+        allow_note_fallback: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> blocksuite_playground_doc::DocResult {
+        let pending_anchor = self
+            .pending_media_pick
+            .as_ref()
+            .and_then(|p| p.anchor.clone());
+        if let Some((anchor_id, remove_empty)) = pending_anchor
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.block(&anchor_id))
+                .is_some()
+        {
+            if let Some(fresh) =
+                self.insert_sibling_after_block(&anchor_id, spec, false, remove_empty, window, cx)?
+            {
+                if remove_empty || self.editor.selection.is_none() {
+                    self.set_block_selection(vec![fresh.clone()], false, window, cx);
+                }
+                self.pending_media_pick = Some(crate::view_room::PendingMediaPick {
+                    page_id: self.page_id.clone(),
+                    anchor: Some((fresh, false)),
+                });
+            }
+            return Ok(());
+        }
+        if self.editor.selection.is_some() {
+            if let Some(fresh) = self.insert_sibling_block(spec, false, false, window, cx)? {
+                self.pending_media_pick = Some(crate::view_room::PendingMediaPick {
+                    page_id: self.page_id.clone(),
+                    anchor: Some((fresh, false)),
+                });
+            }
+            return Ok(());
+        }
+        if !allow_note_fallback {
+            return Ok(());
+        }
+        let Some(anchor_id) = self.first_note_child_id() else {
+            return Ok(());
+        };
+        if let Some(fresh) =
+            self.insert_sibling_after_block(&anchor_id, spec, false, false, window, cx)?
+        {
+            self.pending_media_pick = Some(crate::view_room::PendingMediaPick {
+                page_id: self.page_id.clone(),
+                anchor: Some((fresh, false)),
+            });
+        }
+        Ok(())
+    }
+
     /// Stores and uploads an arbitrary file blob under its base64url SHA-256 `sourceId` and inserts
     /// an `affine:attachment` card (`embed: true` for valid PDFs, `false` for general attachments).
     pub fn insert_picked_attachment_bytes(
@@ -271,7 +381,14 @@ impl PlaygroundView {
     ) -> blocksuite_playground_doc::DocResult {
         use blocksuite_playground_doc::schema::BlockSpec;
 
-        if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
+        if !self.can_accept_picked_media()
+            || !self.has_media_insertion_target(true)
+            || bytes.is_empty()
+        {
+            return Ok(());
+        }
+        if bytes.len() > 64 * 1024 * 1024 {
+            self.show_timed_context_toast("Attachment exceeds 64 MB limit", cx);
             return Ok(());
         }
         let trimmed_name = name.trim();
@@ -310,39 +427,7 @@ impl PlaygroundView {
             embed: is_pdf,
             caption: String::new(),
         };
-        if let Some((anchor_id, remove_empty)) = self.pending_media_anchor.take()
-            && self
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.block(&anchor_id))
-                .is_some()
-        {
-            if let Some(fresh) =
-                self.insert_sibling_after_block(&anchor_id, spec, false, remove_empty, window, cx)?
-                && remove_empty
-            {
-                self.set_block_selection(vec![fresh], false, window, cx);
-            }
-            return Ok(());
-        }
-        if self.editor.selection.is_some() {
-            let _ = self.insert_sibling_block(spec, false, false, window, cx)?;
-            return Ok(());
-        }
-        let Some(anchor_id) = self.snapshot.as_ref().and_then(|snap| {
-            let root = snap.root.as_ref()?;
-            let note = root.children.iter().find(|c| {
-                matches!(
-                    c.content,
-                    blocksuite_playground_doc::read::BlockContent::Note { .. }
-                )
-            })?;
-            note.children.first().map(|c| c.id.clone())
-        }) else {
-            return Ok(());
-        };
-        let _ = self.insert_sibling_after_block(&anchor_id, spec, false, false, window, cx)?;
-        Ok(())
+        self.commit_picked_media_block(spec, true, window, cx)
     }
 
     /// Stores and uploads a PDF blob under its base64url SHA-256 `sourceId` and inserts an
@@ -406,24 +491,46 @@ impl PlaygroundView {
                 let Some(img_box) = flow_block.body.image_box() else {
                     return true;
                 };
-                let align = self
+                let (align, intrinsic_aspect) = self
                     .snapshot
                     .as_ref()
                     .and_then(|s| s.block(block_id))
-                    .and_then(|n| match &n.content {
-                        BlockContent::Image { text_align, .. } => *text_align,
-                        _ => None,
+                    .map(|n| match &n.content {
+                        BlockContent::Image {
+                            text_align,
+                            source_id,
+                            ..
+                        } => {
+                            let ia = match self.images.get(source_id) {
+                                Some(crate::block_flow::ImageSlot::Ready(img)) => {
+                                    let sz = img.size(0);
+                                    let iw = i32::from(sz.width).max(1) as f32;
+                                    let ih = i32::from(sz.height).max(1) as f32;
+                                    Some(ih / iw)
+                                }
+                                _ => None,
+                            };
+                            (text_align.unwrap_or(TextAlign::Center), ia)
+                        }
+                        _ => (TextAlign::Center, None),
                     })
-                    .unwrap_or(TextAlign::Center);
+                    .unwrap_or((TextAlign::Center, None));
+                if (align == TextAlign::Left && *side == ImageResizeSide::Left)
+                    || (align == TextAlign::Right && *side == ImageResizeSide::Right)
+                {
+                    return true;
+                }
                 let start_w = img_box.w.max(1.0);
                 let start_h = img_box.h.max(1.0);
+                let aspect = intrinsic_aspect.unwrap_or(start_h / start_w).max(1e-4);
                 self.image_resize_drag = Some(ImageResizeDrag {
                     block_id: block_id.clone(),
                     side: *side,
                     start_x: *start_x,
                     start_w,
+                    start_h,
                     max_w: flow_block.body.width.max(50.0),
-                    aspect: (start_h / start_w).max(0.05),
+                    aspect,
                     align,
                     preview_w: start_w,
                     preview_h: start_h,
@@ -446,6 +553,18 @@ impl PlaygroundView {
                         );
                     }
                     ImageToolbarAction::Align(align) => {
+                        let cur_align = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.block(block_id))
+                            .and_then(|n| match &n.content {
+                                BlockContent::Image { text_align, .. } => *text_align,
+                                _ => None,
+                            })
+                            .unwrap_or(TextAlign::Center);
+                        if cur_align == *align {
+                            return true;
+                        }
                         let _ = self.run_overlay_edit(
                             DocEdit::SetProp {
                                 block_id: block_id.clone(),
@@ -575,111 +694,6 @@ impl PlaygroundView {
                 true
             }
             _ => false,
-        }
-    }
-
-    /// Reconcile every active HTML code preview and active `ExternalEmbedKind::Html` iframe
-    /// against `#embed-layer` on every frame (keeps coordinates synced on scroll/resize,
-    /// leaves top control bars uncovered, hides offscreen entries, and unmounts stale/Edgeless
-    /// entries while revoking their `blob:` URLs).
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn reconcile_wasm_html_embeds(&self, viewport_width: f32, viewport_height: f32) {
-        use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind};
-
-        use crate::{
-            PlaygroundMode, TOPBAR_HEIGHT,
-            block_flow::{CODE_PADDING, CodePreviewKind},
-            wasm_preview::{HtmlEmbedMount, reconcile_html_embeds},
-        };
-
-        if self.mode != PlaygroundMode::Page {
-            reconcile_html_embeds(&[]);
-            return;
-        }
-        let (Some(snap), Some(layout)) = (self.snapshot.as_ref(), self.flow_layout()) else {
-            reconcile_html_embeds(&[]);
-            return;
-        };
-
-        let geom = self.current_page_geometry(viewport_width);
-        let vp_top = TOPBAR_HEIGHT;
-        let vp_bottom = TOPBAR_HEIGHT + viewport_height;
-        let mut mounts = Vec::new();
-
-        for b in &layout.blocks {
-            let Some(node) = snap.block(&b.block_id) else {
-                continue;
-            };
-            match &node.content {
-                BlockContent::Code { language, text, .. }
-                    if self.flow.code_preview_blocks.contains(&b.block_id)
-                        && CodePreviewKind::from_language(language)
-                            == Some(CodePreviewKind::Html) =>
-                {
-                    let (pad_x, pad_y) = CODE_PADDING;
-                    let header_h = 34.0;
-                    let raw_top = TOPBAR_HEIGHT + b.y + header_h - self.scroll_y;
-                    let raw_bottom = TOPBAR_HEIGHT + b.y + b.body.height - pad_y - self.scroll_y;
-                    let clipped_top = raw_top.max(vp_top);
-                    let clipped_bottom = raw_bottom.min(vp_bottom);
-                    let w = (b.body.width - pad_x * 2.0).max(0.0);
-                    let h = (clipped_bottom - clipped_top).max(0.0);
-                    mounts.push(HtmlEmbedMount {
-                        id: format!("code-html-{}", b.block_id),
-                        html: text.clone(),
-                        x: geom.column_x + b.x + pad_x,
-                        y: clipped_top,
-                        w,
-                        h,
-                        visible: !self.flow.embeds_shielded && w > 0.0 && h > 0.0,
-                    });
-                }
-                BlockContent::ExternalEmbed {
-                    kind: ExternalEmbedKind::Html,
-                    html,
-                    ..
-                } if self.flow.embed_states.get(&b.block_id) == Some(&EmbedCardState::Active) => {
-                    let pad = 14.0;
-                    let header_h = 48.0;
-                    let raw_top = TOPBAR_HEIGHT + b.y + header_h - self.scroll_y;
-                    let raw_bottom = TOPBAR_HEIGHT + b.y + b.body.height - pad - self.scroll_y;
-                    let clipped_top = raw_top.max(vp_top);
-                    let clipped_bottom = raw_bottom.min(vp_bottom);
-                    let w = (b.body.width - pad * 2.0).max(0.0);
-                    let h = (clipped_bottom - clipped_top).max(0.0);
-                    mounts.push(HtmlEmbedMount {
-                        id: format!("ext-html-{}", b.block_id),
-                        html: html.clone().unwrap_or_default(),
-                        x: geom.column_x + b.x + pad,
-                        y: clipped_top,
-                        w,
-                        h,
-                        visible: !self.flow.embeds_shielded && w > 0.0 && h > 0.0,
-                    });
-                }
-                _ => {}
-            }
-        }
-        use std::cell::RefCell;
-        thread_local! {
-            static LAST_RECONCILED_JSON: RefCell<String> = const { RefCell::new(String::new()) };
-        }
-        let next_json = if mounts.is_empty() {
-            "[]".to_string()
-        } else {
-            serde_json::to_string(&mounts).unwrap_or_else(|_| "[]".to_string())
-        };
-        let changed = LAST_RECONCILED_JSON.with(|slot| {
-            let mut prev = slot.borrow_mut();
-            if *prev == next_json {
-                false
-            } else {
-                *prev = next_json;
-                true
-            }
-        });
-        if changed {
-            reconcile_html_embeds(&mounts);
         }
     }
 }

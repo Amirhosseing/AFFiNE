@@ -19,6 +19,8 @@ mod tests_e1;
 mod tests_e2_treednd_edgeless;
 #[cfg(test)]
 mod tests_image_and_slash_media;
+#[cfg(test)]
+mod tests_media_picker_and_touch;
 mod view_scrollbar;
 mod view_slash_blocks;
 mod view_table_cell;
@@ -2369,7 +2371,13 @@ mod tests {
         assert_eq!(selected(), Some(1));
         session.shift("tab");
         session.shift("tab");
-        assert_eq!(selected(), Some(slash_entries_for("", true).len() - 1));
+        assert_eq!(
+            selected(),
+            Some(
+                blocksuite_editor::overlays::slash_entries_with_caps("", true, false, false).len()
+                    - 1
+            )
+        );
         assert_eq!(session.written(), written);
         assert_eq!(parent(&session), place);
 

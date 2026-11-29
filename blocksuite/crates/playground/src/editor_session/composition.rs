@@ -614,7 +614,7 @@ impl PlaygroundView {
                 &id,
                 start_off + text.encode_utf16().count() as u64,
             )));
-            self.editor.block_selection.clear();
+            self.clear_block_selection_fields();
             self.editor.last_typing = Some(now);
             self.editor.preedit = None;
             // Sub-flow blocks (such as `affine:database` row blocks) do not own a standalone
@@ -769,7 +769,7 @@ impl PlaygroundView {
             &id,
             effective_start + insert_text.encode_utf16().count() as u64,
         )));
-        self.editor.block_selection.clear();
+        self.clear_block_selection_fields();
         self.editor.last_typing = (!cross).then_some(now);
         self.editor.preedit = None;
         self.did_edit(commit, (!cross).then_some(&id), w, cx);

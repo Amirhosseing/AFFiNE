@@ -48,6 +48,117 @@ pub(crate) struct BlobUploadState {
     pub(crate) next_retry_ms: u64,
 }
 
+/// Origin page and optional block anchor captured when an async host media/attachment picker opens.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingMediaPick {
+    pub page_id: Option<String>,
+    pub anchor: Option<(String, bool)>,
+}
+
+/// Wire native desktop `PathPromptOptions` file pickers onto `win` (`native-playground` on macOS).
+pub fn register_platform_file_pickers(
+    win: ui::WindowHandle<crate::PlaygroundView>,
+    cx: &mut ui::App,
+) {
+    let win_img = win;
+    let win_att = win;
+    let _ = win.update(cx, |v, _, cx| {
+        let app_img = cx.to_async();
+        v.set_image_picker(Some(std::rc::Rc::new(move || {
+            let app = app_img.clone();
+            let rx = app.update(|cx| {
+                cx.prompt_for_paths(ui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: None,
+                })
+            });
+            let app2 = app_img.clone();
+            app.spawn(async move |_| {
+                let Ok(Ok(Some(paths))) = rx.await else {
+                    app2.update(|cx| {
+                        let _ = win_img.update(cx, |view, _, _| {
+                            view.pending_media_pick = None;
+                        });
+                    });
+                    return;
+                };
+                for path in paths {
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    app2.update(|cx| {
+                        let _ = win_img.update(cx, |view, window, cx| {
+                            view.dispatch_overlay(
+                                crate::overlays::OverlayEvent::InsertImageBytes {
+                                    bytes,
+                                    caption: String::new(),
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                }
+            })
+            .detach();
+        })));
+        let app_att = cx.to_async();
+        v.set_attachment_picker(Some(std::rc::Rc::new(move || {
+            let app = app_att.clone();
+            let rx = app.update(|cx| {
+                cx.prompt_for_paths(ui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: None,
+                })
+            });
+            let app2 = app_att.clone();
+            app.spawn(async move |_| {
+                let Ok(Ok(Some(paths))) = rx.await else {
+                    app2.update(|cx| {
+                        let _ = win_att.update(cx, |view, _, _| {
+                            view.pending_media_pick = None;
+                        });
+                    });
+                    return;
+                };
+                for path in paths {
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("attachment")
+                        .to_string();
+                    let mime_type = if name.to_ascii_lowercase().ends_with(".pdf") {
+                        "application/pdf".to_string()
+                    } else {
+                        "application/octet-stream".to_string()
+                    };
+                    app2.update(|cx| {
+                        let _ = win_att.update(cx, |view, window, cx| {
+                            view.dispatch_overlay(
+                                crate::overlays::OverlayEvent::InsertAttachmentBytes {
+                                    name,
+                                    mime_type,
+                                    bytes,
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                }
+            })
+            .detach();
+        })));
+    });
+}
+
 pub(crate) struct RoomRuntime {
     pub(crate) config: RoomConfig,
     pub(crate) protocol: RoomProtocol,
@@ -59,6 +170,64 @@ impl PlaygroundView {
     /// Connection state of the live room, `None` for the showcase document.
     pub fn room_status(&self) -> Option<RoomStatus> {
         self.room.as_ref().map(|room| room.protocol.status())
+    }
+
+    /// Triggers the host image file picker without mutating the document until a valid image is chosen.
+    pub(crate) fn trigger_image_picker_from_toolbar(&mut self, cx: &mut Context<Self>) {
+        self.trigger_image_picker_with_anchor(None, cx);
+    }
+
+    pub(crate) fn trigger_image_picker_with_anchor(
+        &mut self,
+        anchor: Option<(String, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_pick_images() {
+            return;
+        }
+        self.pending_media_pick = Some(PendingMediaPick {
+            page_id: self.page_id.clone(),
+            anchor,
+        });
+        if let Some(picker) = self.image_picker.clone() {
+            picker();
+            return;
+        }
+        #[cfg(target_family = "wasm")]
+        crate::wasm_preview::request_host_image_picker(
+            cx.entity().downgrade(),
+            cx.to_async(),
+            self.page_id.clone(),
+        );
+        #[cfg(not(target_family = "wasm"))]
+        let _ = cx;
+    }
+
+    /// Triggers the host attachment file picker without mutating the document until a file is chosen.
+    pub(crate) fn trigger_attachment_picker(
+        &mut self,
+        anchor: Option<(String, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_pick_attachments() {
+            return;
+        }
+        self.pending_media_pick = Some(PendingMediaPick {
+            page_id: self.page_id.clone(),
+            anchor,
+        });
+        if let Some(picker) = self.attachment_picker.clone() {
+            picker();
+            return;
+        }
+        #[cfg(target_family = "wasm")]
+        crate::wasm_preview::request_host_attachment_picker(
+            cx.entity().downgrade(),
+            cx.to_async(),
+            self.page_id.clone(),
+        );
+        #[cfg(not(target_family = "wasm"))]
+        let _ = cx;
     }
 
     /// Handle every room event already delivered by the transport; returns how many.
@@ -95,6 +264,14 @@ impl PlaygroundView {
         }
     }
 
+    pub(crate) fn can_pick_images(&self) -> bool {
+        cfg!(target_family = "wasm") || self.image_picker.is_some()
+    }
+
+    pub(crate) fn can_pick_attachments(&self) -> bool {
+        cfg!(target_family = "wasm") || self.attachment_picker.is_some()
+    }
+
     /// Override the host file-picker callback triggered by the KeyboardToolbar `Image` button.
     pub fn set_image_picker(&mut self, picker: Option<crate::ImagePickerFn>) {
         self.image_picker = picker;
@@ -104,6 +281,7 @@ impl PlaygroundView {
     /// Override the host file-picker callback triggered by the Slash `/attachment` (`/file`) command.
     pub fn set_attachment_picker(&mut self, picker: Option<crate::ImagePickerFn>) {
         self.attachment_picker = picker;
+        self.sync_keyboard_toolbar_state();
     }
 
     /// Enqueue a content-addressed blob for room upload and retain it until the relay confirms

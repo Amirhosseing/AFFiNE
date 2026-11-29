@@ -133,7 +133,7 @@ impl PlaygroundView {
         match &event {
             OverlayEvent::SetSelection(selection) => {
                 self.editor.dragging = false;
-                self.pending_media_anchor = None;
+                self.pending_media_pick = None;
                 self.cancel_image_resize_drag();
                 self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
                 self.overlays.close_link_field();
@@ -382,7 +382,7 @@ impl PlaygroundView {
             self.equation_snapshot = None;
         }
         self.sync_link_input(input, window, cx);
-        self.pending_media_anchor = None;
+        self.pending_media_pick = None;
         self.cancel_image_resize_drag();
         self.editor.slash_trigger = None;
         self.editor.linked_doc_trigger = None;

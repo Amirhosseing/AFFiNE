@@ -583,17 +583,12 @@ impl PlaygroundView {
             }
         }
         let mut changed = false;
-        let existing_ids: Vec<String> =
-            self.flow.database_state.ui_states.keys().cloned().collect();
-        for bid in existing_ids {
+        for (bid, st) in &mut self.flow.database_state.ui_states {
             let desired = hit_target
                 .as_ref()
-                .and_then(|(hb, d)| (hb == &bid).then_some(*d));
-            if self
-                .flow
-                .database_state
-                .set_calendar_hovered_day(&bid, desired)
-            {
+                .and_then(|(hb, d)| (hb == bid).then_some(*d));
+            if st.calendar_hovered_day != desired {
+                st.calendar_hovered_day = desired;
                 changed = true;
             }
         }

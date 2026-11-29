@@ -7,8 +7,9 @@ use ui::{
 
 use crate::{
     PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
-    block_flow::{FlowRect, PAGE_SURFACE_ID},
+    block_flow::{FlowLayout, FlowRect, FlowTextLayout, PAGE_SURFACE_ID},
     edgeless::{NOTE_CARD_PADDING, rotate_point_around},
+    rich_text::DecorationKind,
     theme::Palette,
 };
 
@@ -155,5 +156,141 @@ impl PlaygroundView {
                 )));
         }
         Some(bar.into_any_element())
+    }
+
+    /// Hit-tests a `44×44` touch halo around the active corner resize handles of a single selected
+    /// Page `affine:image` block and starts `ImageResizeDrag` when touched.
+    pub(crate) fn try_start_touch_image_resize(
+        &mut self,
+        screen_x: f32,
+        screen_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::overlays::{ImageResizeSide, OverlayEvent};
+        use blocksuite_playground_doc::read::{BlockContent, TextAlign};
+
+        if self.mode != PlaygroundMode::Page
+            || self.page_readonly
+            || self.editor.block_selection.len() != 1
+        {
+            return false;
+        }
+        let block_id = self.editor.block_selection[0].clone();
+        let Some(layout) = self.flow_layout() else {
+            return false;
+        };
+        let Some(flow_block) = layout
+            .block(&block_id)
+            .filter(|b| b.body.is_resizable_image())
+        else {
+            return false;
+        };
+        let Some(img_local) = flow_block.body.image_box() else {
+            return false;
+        };
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+        let wx = screen_x - geom.column_x;
+        let wy = screen_y - TOPBAR_HEIGHT + self.scroll_y;
+        let img_world = FlowRect::new(
+            flow_block.x + img_local.x,
+            flow_block.y + img_local.y,
+            img_local.w,
+            img_local.h,
+        );
+        let align = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.block(&block_id))
+            .and_then(|n| match &n.content {
+                BlockContent::Image { text_align, .. } => *text_align,
+                _ => None,
+            })
+            .unwrap_or(TextAlign::Center);
+        let half = super::TOUCH_CONTROL_HIT_SIZE * 0.5;
+        let mut best: Option<(f32, ImageResizeSide)> = None;
+        for (cx_w, cy_w, side) in [
+            (img_world.x, img_world.y, ImageResizeSide::Left),
+            (img_world.right(), img_world.y, ImageResizeSide::Right),
+            (img_world.x, img_world.bottom(), ImageResizeSide::Left),
+            (
+                img_world.right(),
+                img_world.bottom(),
+                ImageResizeSide::Right,
+            ),
+        ] {
+            if (align == TextAlign::Left && side == ImageResizeSide::Left)
+                || (align == TextAlign::Right && side == ImageResizeSide::Right)
+            {
+                continue;
+            }
+            let (dx, dy) = ((wx - cx_w).abs(), (wy - cy_w).abs());
+            if dx <= half && dy <= half {
+                let d2 = dx * dx + dy * dy;
+                if best.is_none_or(|(prev, _)| d2 < prev) {
+                    best = Some((d2, side));
+                }
+            }
+        }
+        let Some((_, side)) = best else {
+            return false;
+        };
+        self.dispatch_overlay(
+            OverlayEvent::ImageResizeStart {
+                block_id,
+                side,
+                start_x: screen_x,
+            },
+            window,
+            cx,
+        );
+        self.image_resize_drag.is_some()
+    }
+
+    pub(super) fn hit_inline_reference_in_layout(
+        layout: &FlowLayout,
+        wx: f32,
+        wy: f32,
+    ) -> Option<String> {
+        for block in &layout.blocks {
+            if !block.rect().contains(wx, wy) {
+                continue;
+            }
+            let Some(text) = &block.body.text else {
+                continue;
+            };
+            let FlowTextLayout::Rich(rich) = &text.layout else {
+                continue;
+            };
+            let pt = point(px(wx - block.x - text.x), px(wy - block.y - text.y));
+            if let Some(pid) = rich
+                .inline_decorations()
+                .iter()
+                .find_map(|d| match &d.kind {
+                    DecorationKind::ReferenceChip(r)
+                        if !r.page_id.is_empty() && d.bounds.contains(&pt) =>
+                    {
+                        Some(r.page_id.clone())
+                    }
+                    _ => None,
+                })
+            {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn hit_inline_reference_at(
+        &self,
+        x: f32,
+        y: f32,
+        window: &Window,
+    ) -> Option<String> {
+        let layout = self.flow_layout()?;
+        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+        let wx = x - geom.column_x;
+        let wy = y - TOPBAR_HEIGHT + self.scroll_y;
+        Self::hit_inline_reference_in_layout(&layout, wx, wy)
     }
 }

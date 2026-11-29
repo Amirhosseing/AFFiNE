@@ -19,9 +19,11 @@ fn main() {
             eprintln!("failed to register bundled fonts: {err:#}");
         }
         playground::ensure_native_preview_providers_installed();
-        let _ = cx.open_window(ui::WindowOptions::default(), |_, cx| {
+        if let Ok(win) = cx.open_window(ui::WindowOptions::default(), |_, cx| {
             cx.new(|cx| playground::PlaygroundView::with_options(options, cx))
-        });
+        }) {
+            playground::register_platform_file_pickers(win, cx);
+        }
     });
 }
 

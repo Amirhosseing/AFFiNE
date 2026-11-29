@@ -89,13 +89,29 @@ pub(crate) struct HtmlEmbedMount {
     pub visible: bool,
 }
 
-/// Opens the browser `<input type="file" accept="image/*">` picker via `preview-workers.js`.
-pub(crate) fn request_host_image_picker() {
+/// Opens the browser `<input type="file" accept="image/*">` picker via `preview-workers.js`,
+/// binding async delivery to `(view, page_id)`.
+pub(crate) fn request_host_image_picker(
+    view: WeakEntity<PlaygroundView>,
+    app: ui::AsyncApp,
+    page_id: Option<String>,
+) {
+    PENDING_MEDIA_TARGET.with(|slot| {
+        *slot.borrow_mut() = Some((view, app, page_id));
+    });
     let _ = js_pick_images();
 }
 
-/// Opens the browser `<input type="file">` attachment picker via `preview-workers.js`.
-pub(crate) fn request_host_attachment_picker() {
+/// Opens the browser `<input type="file">` attachment picker via `preview-workers.js`,
+/// binding async delivery to `(view, page_id)`.
+pub(crate) fn request_host_attachment_picker(
+    view: WeakEntity<PlaygroundView>,
+    app: ui::AsyncApp,
+    page_id: Option<String>,
+) {
+    PENDING_MEDIA_TARGET.with(|slot| {
+        *slot.borrow_mut() = Some((view, app, page_id));
+    });
     let _ = js_pick_attachments();
 }
 
@@ -228,6 +244,9 @@ impl CodePreviewProvider for WasmCodePreviewProvider {
 std::thread_local! {
     static ACTIVE_VIEW: RefCell<Option<(WeakEntity<PlaygroundView>, ui::AsyncApp)>> =
         const { RefCell::new(None) };
+    static PENDING_MEDIA_TARGET: RefCell<
+        Option<(WeakEntity<PlaygroundView>, ui::AsyncApp, Option<String>)>,
+    > = const { RefCell::new(None) };
 }
 
 fn notify_active_view(refresh_pdf: bool) {
@@ -586,37 +605,45 @@ pub fn deliver_pdf_page(
     }
 }
 
+fn dispatch_picked_media_event(event: OverlayEvent) {
+    let bound = PENDING_MEDIA_TARGET.with(|slot| slot.borrow().clone());
+    let target = bound.or_else(|| {
+        ACTIVE_VIEW.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|(weak, app)| (weak.clone(), app.clone(), None))
+        })
+    });
+    let Some((weak, app, expected_page)) = target else {
+        return;
+    };
+    let _ = app.update(|cx| {
+        let Some(entity) = weak.upgrade() else {
+            return;
+        };
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, win, cx| {
+                entity.update(cx, |view, cx| {
+                    if expected_page.is_some() && view.page_id != expected_page {
+                        view.pending_media_pick = None;
+                        return;
+                    }
+                    view.dispatch_overlay(event.clone(), win, cx);
+                });
+            });
+        }
+    });
+}
+
 /// Callback invoked by `preview-workers.js` when the user selects an image file in the picker.
 #[wasm_bindgen]
 pub fn deliver_picked_image(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    let payload = bytes.to_vec();
-    ACTIVE_VIEW.with(|slot| {
-        if let Some((weak, app)) = slot.borrow().as_ref() {
-            let weak = weak.clone();
-            let app = app.clone();
-            let _ = app.update(|cx| {
-                let Some(entity) = weak.upgrade() else {
-                    return;
-                };
-                for window in cx.windows() {
-                    let _ = window.update(cx, |_, win, cx| {
-                        entity.update(cx, |view, cx| {
-                            view.dispatch_overlay(
-                                OverlayEvent::InsertImageBytes {
-                                    bytes: payload.clone(),
-                                    caption: String::new(),
-                                },
-                                win,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            });
-        }
+    dispatch_picked_media_event(OverlayEvent::InsertImageBytes {
+        bytes: bytes.to_vec(),
+        caption: String::new(),
     });
 }
 
@@ -626,37 +653,30 @@ pub fn deliver_picked_pdf(bytes: &[u8], name: String) {
     deliver_picked_attachment(bytes, name, "application/pdf".to_string());
 }
 
+/// Callback invoked by `preview-workers.js` when a file picker dialog closes without a selection.
+#[wasm_bindgen]
+pub fn cancel_picked_media() {
+    let bound = PENDING_MEDIA_TARGET.with(|slot| slot.borrow_mut().take());
+    if let Some((weak, app, _)) = bound {
+        let _ = app.update(|cx| {
+            if let Some(entity) = weak.upgrade() {
+                entity.update(cx, |view, _| {
+                    view.pending_media_pick = None;
+                });
+            }
+        });
+    }
+}
+
 /// Callback invoked by `preview-workers.js` when the user selects any attachment file in the picker.
 #[wasm_bindgen]
 pub fn deliver_picked_attachment(bytes: &[u8], name: String, mime_type: String) {
     if bytes.is_empty() {
         return;
     }
-    let payload = bytes.to_vec();
-    ACTIVE_VIEW.with(|slot| {
-        if let Some((weak, app)) = slot.borrow().as_ref() {
-            let weak = weak.clone();
-            let app = app.clone();
-            let _ = app.update(|cx| {
-                let Some(entity) = weak.upgrade() else {
-                    return;
-                };
-                for window in cx.windows() {
-                    let _ = window.update(cx, |_, win, cx| {
-                        entity.update(cx, |view, cx| {
-                            view.dispatch_overlay(
-                                OverlayEvent::InsertAttachmentBytes {
-                                    name: name.clone(),
-                                    mime_type: mime_type.clone(),
-                                    bytes: payload.clone(),
-                                },
-                                win,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            });
-        }
+    dispatch_picked_media_event(OverlayEvent::InsertAttachmentBytes {
+        name,
+        mime_type,
+        bytes: bytes.to_vec(),
     });
 }

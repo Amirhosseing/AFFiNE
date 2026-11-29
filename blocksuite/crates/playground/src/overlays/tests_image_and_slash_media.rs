@@ -5,22 +5,22 @@
 use std::{cell::Cell, rc::Rc};
 
 use blocksuite_playground_doc::{
-    read::{BlockContent, TextAlign as BlockAlign},
+    read::BlockContent,
     schema::{BlockSpec, ParagraphType},
 };
 use ui::{
-    AppContext, HeadlessPlatform, KeyDownEvent, Keystroke, MouseButton, MouseMoveEvent,
-    MouseUpEvent, audit_frame_snapshot, point, px,
+    AppContext, HeadlessPlatform, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, audit_frame_snapshot, point, px,
 };
 
-use super::{ImageResizeSide, ImageToolbarAction, OverlayEvent, SlashCommand};
+use super::{ImageToolbarAction, OverlayEvent, SlashCommand};
 use crate::{
     DocPanelTab, DocState, HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundTheme,
     PlaygroundView, SHOWCASE_IMAGE_ID,
     editor_session::{DocPoint, DocumentSelection},
 };
 
-fn open_showcase_view() -> (
+pub(super) fn open_showcase_view() -> (
     Rc<HeadlessPlatform>,
     ui::ApplicationHandle,
     ui::WindowHandle<PlaygroundView>,
@@ -46,11 +46,17 @@ fn open_showcase_view() -> (
 
 #[test]
 fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
-    let (_platform, app, win, hw) = open_showcase_view();
+    let (platform, app, win, hw) = open_showcase_view();
+    let tick = || {
+        platform.run_until_parked();
+        hw.request_frame();
+        platform.run_until_parked();
+    };
+    tick();
 
-    // 1. Select `showcase-image`: mounts `overlay.image_toolbar` + 4 24x24 corner handles with 0 audit violations.
+    // 1. Scroll to `showcase-image` and select via real pointer click on `image_card`.
     app.update(|cx| {
-        win.update(cx, |v, w, cx| {
+        win.update(cx, |v, _, cx| {
             let y = v
                 .flow_layout()
                 .unwrap()
@@ -60,15 +66,26 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
                 .y
                 .max(0.0);
             v.scroll_y = (y - 120.0).max(0.0);
-            v.dispatch_overlay(
-                OverlayEvent::SelectImageBlock("showcase-image".into()),
-                w,
-                cx,
-            );
+            cx.notify();
         })
         .unwrap();
     });
-    hw.request_frame();
+    tick();
+    let card = app.update(|cx| {
+        win.update(cx, |_, w, _| {
+            w.frame_snapshot()
+                .elements
+                .get("page.block.showcase-image.image_card")
+                .unwrap()
+                .bounds
+        })
+        .unwrap()
+    });
+    hw.simulate_click(point(
+        px(card.x + card.width * 0.5),
+        px(card.y + card.height * 0.5),
+    ));
+    tick();
     let snap = app.update(|cx| {
         win.update(cx, |_, w, _| w.frame_snapshot().clone())
             .unwrap()
@@ -89,7 +106,7 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
         assert_eq!((el.bounds.width, el.bounds.height), (24.0, 24.0));
     }
 
-    // 2. Drag right corner handle inward and verify aspect-locked resize + MIN_WIDTH=50 clamp + 1-step Undo.
+    // 2. Real pointer drag on `resize_se` (-50px in Center alignment -> -100px width) + unmoved click 0-write check.
     let (orig_w, orig_h) = app.update(|cx| {
         win.update(cx, |v, _, _| {
             let b = v
@@ -104,40 +121,49 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
         })
         .unwrap()
     });
-    app.update(|cx| {
-        win.update(cx, |v, w, cx| {
-            v.dispatch_overlay(
-                OverlayEvent::ImageResizeStart {
-                    block_id: "showcase-image".into(),
-                    side: ImageResizeSide::Right,
-                    start_x: 700.0,
-                },
-                w,
-                cx,
-            );
-            v.root_mouse_move(
-                &MouseMoveEvent {
-                    position: point(px(650.0), px(300.0)),
-                    pressed_button: Some(MouseButton::Left),
-                    modifiers: Default::default(),
-                },
-                w,
-                cx,
-            );
-            v.root_mouse_up(
-                &MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: point(px(650.0), px(300.0)),
-                    modifiers: Default::default(),
-                    click_count: 1,
-                },
-                w,
-                cx,
-            );
-        })
-        .unwrap();
-    });
-    hw.request_frame();
+    let se = snap.elements["page.block.showcase-image.resize_se"].bounds;
+    let from = point(px(se.x + se.width * 0.5), px(se.y + se.height * 0.5));
+    let rev_pre_noop = app.update(|cx| win.update(cx, |v, _, _| v.doc_rev).unwrap());
+    hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Left,
+        position: from,
+        modifiers: Default::default(),
+        click_count: 1,
+        first_mouse: false,
+    }));
+    hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+        button: MouseButton::Left,
+        position: from,
+        modifiers: Default::default(),
+        click_count: 1,
+    }));
+    tick();
+    let rev_post_noop = app.update(|cx| win.update(cx, |v, _, _| v.doc_rev).unwrap());
+    assert_eq!(
+        rev_pre_noop, rev_post_noop,
+        "unmoved handle release must write 0 CRDT ops"
+    );
+
+    let to = point(from.x - px(50.0), from.y);
+    hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Left,
+        position: from,
+        modifiers: Default::default(),
+        click_count: 1,
+        first_mouse: false,
+    }));
+    hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+        position: to,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Default::default(),
+    }));
+    hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+        button: MouseButton::Left,
+        position: to,
+        modifiers: Default::default(),
+        click_count: 1,
+    }));
+    tick();
     let (resized_w, resized_h) = app.update(|cx| {
         win.update(cx, |v, _, _| {
             match &v
@@ -164,36 +190,63 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
         win.update(cx, |v, w, cx| {
             let c = v.page_mut().unwrap().undo().unwrap();
             v.did_edit(c, None, w, cx);
+            v.set_block_selection(vec!["showcase-image".into()], false, w, cx);
         })
         .unwrap();
     });
-    hw.request_frame();
+    tick();
 
-    // 3. Align Left -> image local x becomes 0.0; Align Right -> image local right == body.width.
-    for (align, expect_left_zero) in [(BlockAlign::Left, true), (BlockAlign::Right, false)] {
-        app.update(|cx| {
-            win.update(cx, |v, w, cx| {
-                v.dispatch_overlay(
-                    OverlayEvent::ImageToolbarAction {
-                        block_id: "showcase-image".into(),
-                        action: ImageToolbarAction::Align(align),
-                    },
-                    w,
-                    cx,
-                );
-            })
-            .unwrap();
+    // 3. Real toolbar clicks for Align Left / Align Right suppress pinned-side handles and skip duplicate align writes.
+    for (btn_key, expect_left_zero) in [
+        ("overlay.image_toolbar.align_left", true),
+        ("overlay.image_toolbar.align_right", false),
+    ] {
+        let b = app.update(|cx| {
+            win.update(cx, |_, w, _| w.frame_snapshot().elements[btn_key].bounds)
+                .unwrap()
         });
-        hw.request_frame();
+        hw.simulate_click(point(px(b.x + b.width * 0.5), px(b.y + b.height * 0.5)));
+        tick();
+        let rev_aligned = app.update(|cx| win.update(cx, |v, _, _| v.doc_rev).unwrap());
+        let b2 = app.update(|cx| {
+            win.update(cx, |_, w, _| w.frame_snapshot().elements[btn_key].bounds)
+                .unwrap()
+        });
+        hw.simulate_click(point(px(b2.x + b2.width * 0.5), px(b2.y + b2.height * 0.5)));
+        tick();
+        assert_eq!(
+            rev_aligned,
+            app.update(|cx| win.update(cx, |v, _, _| v.doc_rev).unwrap()),
+            "re-clicking active alignment must write 0 CRDT ops"
+        );
         app.update(|cx| {
-            win.update(cx, |v, _, _| {
+            win.update(cx, |v, w, _| {
+                let snap = w.frame_snapshot();
                 let layout = v.flow_layout().unwrap();
                 let blk = layout.block("showcase-image").unwrap();
                 let img = blk.body.image_box().unwrap();
                 if expect_left_zero {
                     assert_eq!(img.x, 0.0);
+                    assert!(
+                        !snap
+                            .elements
+                            .contains_key("page.block.showcase-image.resize_nw")
+                    );
+                    assert!(
+                        snap.elements
+                            .contains_key("page.block.showcase-image.resize_se")
+                    );
                 } else {
                     assert!((img.right() - blk.body.width).abs() < 1.0);
+                    assert!(
+                        snap.elements
+                            .contains_key("page.block.showcase-image.resize_nw")
+                    );
+                    assert!(
+                        !snap
+                            .elements
+                            .contains_key("page.block.showcase-image.resize_se")
+                    );
                 }
             })
             .unwrap();
@@ -240,7 +293,7 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
         })
         .unwrap();
     });
-    hw.request_frame();
+    tick();
     let new_caption = app.update(|cx| {
         win.update(cx, |v, _, _| {
             match &v
@@ -258,7 +311,7 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
     });
     assert_eq!(new_caption, "Architecture overview");
 
-    // 5. Turn into Card view converts `affine:image` -> `affine:attachment` (`embed: false`) preserving `sourceId` + `caption`,
+    // 5. Turn into Card view converts `affine:image` -> `affine:attachment` (`name: "image.png"`, `caption` preserved),
     //    and single Undo restores `affine:image`.
     app.update(|cx| {
         win.update(cx, |v, w, cx| {
@@ -273,20 +326,21 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
         })
         .unwrap();
     });
-    hw.request_frame();
+    tick();
     let converted_id = app.update(|cx| {
         win.update(cx, |v, _, _| {
             assert!(v.page_snapshot().unwrap().block("showcase-image").is_none());
             let sel_id = v.block_selection()[0].clone();
             match &v.page_snapshot().unwrap().block(&sel_id).unwrap().content {
                 BlockContent::Attachment {
+                    name,
                     source_id,
                     caption,
                     mime_type,
                     embed,
                     size,
-                    ..
                 } => {
+                    assert_eq!(name, "image.png");
                     assert_eq!(source_id, SHOWCASE_IMAGE_ID);
                     assert_eq!(caption, "Architecture overview");
                     assert_eq!(mime_type, "image/png");
@@ -308,7 +362,7 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
         })
         .unwrap();
     });
-    hw.request_frame();
+    tick();
     let restored = app.update(|cx| {
         win.update(cx, |v, _, _| {
             v.page_snapshot().unwrap().block("showcase-image").is_some()

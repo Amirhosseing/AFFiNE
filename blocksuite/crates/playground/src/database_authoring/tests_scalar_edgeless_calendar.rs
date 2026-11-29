@@ -278,8 +278,8 @@ fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calend
                 };
                 v.on_edgeless_pinch(&native_pinch, w, cx);
                 assert!(
-                    (v.edgeless.camera.zoom - 0.30).abs() < 1e-4,
-                    "native pinch +0.05 at 0.25x must advance zoom to 0.30, got {}",
+                    (v.edgeless.camera.zoom - 0.2625).abs() < 1e-4,
+                    "native pinch +0.05 at 0.25x must scale proportionally to 0.2625, got {}",
                     v.edgeless.camera.zoom
                 );
             })

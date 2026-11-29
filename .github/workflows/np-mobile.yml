@@ -201,6 +201,18 @@ jobs:
             -o /tmp/preview-wasm/pkg/playground_bg.opt.wasm
           mv /tmp/preview-wasm/pkg/playground_bg.opt.wasm /tmp/preview-wasm/pkg/playground_bg.wasm
           test -s /tmp/preview-wasm/pkg/playground_bg.wasm
+          {
+            echo "### 5-Wasm Bundle Sizes (post wasm-opt -Oz)"
+            echo "| Artifact | Raw (bytes) | Raw (KB) | Gzip (bytes) | Gzip (KB) |"
+            echo "|---|---:|---:|---:|---:|"
+            for f in /tmp/preview-wasm/pkg/playground_bg.wasm /tmp/preview-wasm/mermaid.wasm /tmp/preview-wasm/math.wasm /tmp/preview-wasm/typst.wasm /tmp/preview-wasm/pdf.wasm; do
+              raw_b=$(wc -c < "$f" | tr -d ' ')
+              gz_b=$(gzip -c -9 "$f" | wc -c | tr -d ' ')
+              raw_kb=$(awk "BEGIN { printf \"%.1f\", $raw_b / 1024 }")
+              gz_kb=$(awk "BEGIN { printf \"%.1f\", $gz_b / 1024 }")
+              echo "| \`$(basename "$f")\` | ${raw_b} | ${raw_kb} KB | ${gz_b} | ${gz_kb} KB |"
+            done
+          } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
           node hosts/web/scripts/stage-preview-workers.mjs /tmp/preview-wasm dev-local
           node hosts/web/scripts/verify-preview-workers-e2e.mjs
 

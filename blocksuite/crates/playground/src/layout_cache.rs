@@ -464,8 +464,19 @@ impl PlaygroundView {
                         }
                     }
                 } else {
-                    self.active_touch_owner = crate::TouchStrokeOwner::Page;
+                    let d = event.delta.pixel_delta(px(SCROLL_LINE));
+                    let x0 = f32::from(event.position.x) - f32::from(d.x);
+                    let y0 = f32::from(event.position.y) - f32::from(d.y);
+                    if self.try_start_touch_image_resize(x0, y0, window, cx) {
+                        self.active_touch_owner = crate::TouchStrokeOwner::ImageResize;
+                    } else {
+                        self.active_touch_owner = crate::TouchStrokeOwner::Page;
+                    }
                 }
+            }
+            if self.active_touch_owner == crate::TouchStrokeOwner::ImageResize {
+                let _ = self.update_image_resize_drag(f32::from(event.position.x), true, cx);
+                return;
             }
             if self.active_touch_owner == crate::TouchStrokeOwner::ModalOverlay {
                 if let Some((_, _, _, _, max_scroll)) = self.record_sheet_geometry(window) {

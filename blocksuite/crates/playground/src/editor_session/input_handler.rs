@@ -295,8 +295,7 @@ impl EntityInputHandler for PlaygroundView {
             && !self.editor.block_selection.is_empty()
             && let Some(ret_id) = self.block_selection_return_caret.take()
         {
-            self.editor.block_selection.clear();
-            self.keep_keyboard_on_block_selection = false;
+            self.clear_block_selection_fields();
             self.editor.selection = Some(DocumentSelection::caret(DocPoint::new(ret_id, 0)));
         }
         let selection = self.replacement_selection(r);
@@ -359,8 +358,7 @@ impl EntityInputHandler for PlaygroundView {
             && !self.editor.block_selection.is_empty()
             && let Some(ret_id) = self.block_selection_return_caret.take()
         {
-            self.editor.block_selection.clear();
-            self.keep_keyboard_on_block_selection = false;
+            self.clear_block_selection_fields();
             self.editor.selection = Some(DocumentSelection::caret(DocPoint::new(ret_id, 0)));
         }
         if text.is_empty() {

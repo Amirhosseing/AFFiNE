@@ -54,8 +54,9 @@ pub use scrollbar::{
 };
 pub use slash::{
     FORMAT_TURN_INTO_IDS, OTHER_HEADINGS_SUBMENU_ID, SLASH_ITEMS, SlashCommand, SlashEntry,
-    SlashItem, SlashMenu, SlashRow, filter_slash_items, filter_slash_items_for, slash_entries_for,
-    slash_item_by_id, slash_item_const, slash_rows, slash_rows_for_entries, slash_rows_for_query,
+    SlashItem, SlashMenu, SlashRow, filter_slash_items, filter_slash_items_for,
+    filter_slash_items_with_caps, slash_entries_for, slash_entries_with_caps, slash_item_by_id,
+    slash_item_const, slash_rows, slash_rows_for_entries, slash_rows_for_query,
     slash_submenu_items,
 };
 pub use table_cell::{InlineTableCell, TableCellDragMode};

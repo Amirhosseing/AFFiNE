@@ -257,9 +257,7 @@ impl PlaygroundView {
         if command == SlashCommand::Divider {
             if let Some(last_id) = target_ids.last().cloned() {
                 if remap_selection {
-                    self.editor.block_selection.clear();
-                    self.editor.block_selection_anchor = None;
-                    self.editor.block_selection_focus = None;
+                    self.clear_block_selection_fields();
                 }
                 self.run_slash_command(&last_id, command, false, w, cx)?;
                 return Ok(true);
@@ -321,9 +319,7 @@ impl PlaygroundView {
             self.editor.block_selection_focus =
                 self.editor.block_selection_focus.as_deref().map(remap);
         } else if self.editor.block_selection.len() <= 1 {
-            self.editor.block_selection.clear();
-            self.editor.block_selection_anchor = None;
-            self.editor.block_selection_focus = None;
+            self.clear_block_selection_fields();
         } else {
             self.editor.block_selection = self
                 .editor

@@ -50,7 +50,13 @@ impl Overlays {
         let anchor = scene.world_to_screen(&anchor_world);
         let viewport = scene.popover_viewport();
 
-        let entries = slash_entries_for(&menu.query, !self.database_readonly);
+        let caps = self.keyboard_toolbar.capabilities;
+        let entries = slash_entries_with_caps(
+            &menu.query,
+            !self.database_readonly,
+            caps.can_pick_images,
+            caps.can_pick_attachments,
+        );
         if entries.is_empty() {
             return out;
         }
@@ -463,12 +469,24 @@ impl Overlays {
         out
     }
 
+    fn current_slash_entries(&self, query: &str) -> Vec<SlashEntry> {
+        let caps = self.keyboard_toolbar.capabilities;
+        slash_entries_with_caps(
+            query,
+            !self.database_readonly,
+            caps.can_pick_images,
+            caps.can_pick_attachments,
+        )
+    }
+
     pub(super) fn slash_hover(&mut self, index: usize, effects: &mut OverlayEffects) {
-        let allow_db = !self.database_readonly;
+        let Some(q) = self.slash_menu().map(|m| m.query.clone()) else {
+            return;
+        };
+        let entries = self.current_slash_entries(&q);
         let Some(menu) = self.open_slash_mut() else {
             return;
         };
-        let entries = slash_entries_for(&menu.query, allow_db);
         let Some(entry) = entries.get(index) else {
             return;
         };
@@ -499,11 +517,13 @@ impl Overlays {
         now_ms: f64,
         effects: &mut OverlayEffects,
     ) {
-        let allow_db = !self.database_readonly;
+        let Some(q) = self.slash_menu().map(|m| m.query.clone()) else {
+            return;
+        };
+        let entries = self.current_slash_entries(&q);
         let Some(menu) = self.open_slash_mut() else {
             return;
         };
-        let entries = slash_entries_for(&menu.query, allow_db);
         let idx = index.unwrap_or(menu.selected);
         match entries.get(idx).copied() {
             Some(SlashEntry::Item(item)) => {
@@ -556,9 +576,12 @@ impl Overlays {
         now_ms: f64,
         effects: &mut OverlayEffects,
     ) {
-        let allow_database = !self.database_readonly;
         let key = keystroke.key.as_str();
         let shift = keystroke.modifiers.shift;
+        let Some(q) = self.slash_menu().map(|m| m.query.clone()) else {
+            return;
+        };
+        let entries = self.current_slash_entries(&q);
         let Some(menu) = self.open_slash_mut() else {
             return;
         };
@@ -583,7 +606,6 @@ impl Overlays {
             }
             return;
         }
-        let entries = slash_entries_for(&menu.query, allow_database);
         let count = entries.len();
         effects.handled = true;
         effects.redraw = true;

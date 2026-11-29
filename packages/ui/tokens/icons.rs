@@ -173,6 +173,22 @@ pub const INLINE_CODE: IconDef = IconDef {
     ],
 };
 
+pub const IMAGE: IconDef = IconDef {
+    name: "ImageIcon",
+    view_box: "0 0 24 24",
+    paths: &[
+        IconPath { d: "M6 3.25A2.75 2.75 0 0 0 3.25 6v12A2.75 2.75 0 0 0 6 20.75h12A2.75 2.75 0 0 0 20.75 18V6A2.75 2.75 0 0 0 18 3.25zM4.75 18v-1.69l4.366-4.365a1.25 1.25 0 0 1 1.768 0l2.586 2.585 2 2a.75.75 0 1 0 1.06-1.06L15.06 14l1.056-1.056a1.25 1.25 0 0 1 1.768 0l1.366 1.367V18c0 .69-.56 1.25-1.25 1.25H6c-.69 0-1.25-.56-1.25-1.25m7.195-7.116L14 12.939l1.056-1.055a2.75 2.75 0 0 1 3.889 0l.305.305V6c0-.69-.56-1.25-1.25-1.25H6c-.69 0-1.25.56-1.25 1.25v8.19l3.305-3.306a2.75 2.75 0 0 1 3.89 0M14 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2", fill_rule: "evenodd", clip_rule: "evenodd", fill: "currentColor", stroke: "", stroke_width: 0.0_f32, stroke_linecap: "", stroke_linejoin: "" },
+    ],
+};
+
+pub const ATTACHMENT: IconDef = IconDef {
+    name: "AttachmentIcon",
+    view_box: "0 0 24 24",
+    paths: &[
+        IconPath { d: "m12.218 5.608-6.04 6.04a4.65 4.65 0 0 0 0 6.704c1.913 1.864 5.025 1.864 6.939 0l5.89-5.723a.75.75 0 1 1 1.045 1.076l-5.889 5.721c-2.496 2.432-6.536 2.432-9.032 0a6.15 6.15 0 0 1-.004-8.849l6.04-6.04c1.762-1.716 4.61-1.716 6.371 0a4.35 4.35 0 0 1 .004 6.256l-6.04 6.04c-1.027 1-2.683 1-3.71 0a2.55 2.55 0 0 1 0-3.667l6.2-6.037a.75.75 0 0 1 1.046 1.075l-6.199 6.037a1.05 1.05 0 0 0 0 1.518 1.17 1.17 0 0 0 1.613.003l6.04-6.04a2.85 2.85 0 0 0 0-4.11 3.086 3.086 0 0 0-4.275-.004", fill_rule: "evenodd", clip_rule: "evenodd", fill: "currentColor", stroke: "", stroke_width: 0.0_f32, stroke_linecap: "", stroke_linejoin: "" },
+    ],
+};
+
 pub const COPY: IconDef = IconDef {
     name: "CopyIcon",
     view_box: "0 0 24 24",
@@ -494,6 +510,7 @@ pub const MINUS: IconDef = IconDef {
 
 pub const ALL_ICONS: &[IconDef] = &[
     ADD_TEXT,
+    ATTACHMENT,
     BOLD,
     BRUSH,
     BULLETED_LIST,
@@ -521,6 +538,7 @@ pub const ALL_ICONS: &[IconDef] = &[
     HEADING_4,
     HEADING_5,
     HEADING_6,
+    IMAGE,
     INFORMATION,
     ITALIC,
     KEYBOARD,

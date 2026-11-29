@@ -57,7 +57,8 @@ impl PlaygroundView {
             can_redo: self.page().is_some_and(|p| p.can_redo()),
             can_indent: self.can_indent_current_block(),
             can_dedent: self.can_dedent_current_block(),
-            can_pick_images: cfg!(target_family = "wasm") || self.image_picker.is_some(),
+            can_pick_images: self.can_pick_images(),
+            can_pick_attachments: self.can_pick_attachments(),
             has_body_selection: self.editor.selection.is_some(),
             has_non_collapsed_selection: self.editor.selection.as_ref().is_some_and(|s| !s.empty()),
         };
@@ -768,6 +769,8 @@ impl PlaygroundView {
         self.edgeless_pan_fling = None;
         self.touch_selection_menu_open = false;
         self.database_record_sheet = None;
+        self.pending_media_pick = None;
+        self.cancel_image_resize_drag();
         self.scroll_y = 0.0;
         self.page_id = Some(page_id.to_string());
         self.refresh_document();

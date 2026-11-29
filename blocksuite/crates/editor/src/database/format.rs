@@ -196,7 +196,7 @@ pub fn column_icon_name(col_type: &str) -> &'static str {
         "checkbox" => "CheckBoxCheckLinearIcon",
         "progress" => "InformationIcon",
         "link" => "LinkIcon",
-        "image" => "ShapeIcon",
+        "image" => "ImageIcon",
         _ => "SquareIcon",
     }
 }

@@ -238,11 +238,8 @@ impl PlaygroundView {
         self.commit_active_preedit(w, cx);
         self.keyboard_toolbar_dismissed = false;
         self.editor.selection = Some(sel);
-        self.editor.block_selection.clear();
-        self.editor.block_selection_anchor = None;
-        self.editor.block_selection_focus = None;
-        self.keep_keyboard_on_block_selection = false;
-        self.block_selection_return_caret = None;
+        self.clear_block_selection_fields();
+        self.pending_media_pick = None;
         self.editor.pending_marks.clear();
         self.editor.last_typing = None;
         self.editor.goal_x = None;
@@ -263,11 +260,8 @@ impl PlaygroundView {
     pub(crate) fn clear_body_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.commit_active_preedit(w, cx);
         self.editor.selection = None;
-        self.editor.block_selection.clear();
-        self.editor.block_selection_anchor = None;
-        self.editor.block_selection_focus = None;
-        self.keep_keyboard_on_block_selection = false;
-        self.block_selection_return_caret = None;
+        self.clear_block_selection_fields();
+        self.pending_media_pick = None;
         self.editor.pending_marks.clear();
         self.editor.last_typing = None;
         self.editor.goal_x = None;

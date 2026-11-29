@@ -328,7 +328,8 @@ impl PlaygroundView {
                         self.clear_body_selection(w, cx);
                     } else {
                         self.editor.selection = None;
-                        self.editor.block_selection.clear();
+                        self.clear_block_selection_fields();
+                        self.pending_media_pick = None;
                     }
                 }
                 let mut anchored = AnchoredInlineInput::new(text, multiline);

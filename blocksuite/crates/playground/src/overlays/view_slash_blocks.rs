@@ -114,7 +114,13 @@ impl PlaygroundView {
             || query.starts_with(char::is_whitespace)
             || query.contains("  ")
             || (query.ends_with(char::is_whitespace)
-                && filter_slash_items_for(&query, !self.database_readonly).is_empty())
+                && blocksuite_editor::overlays::filter_slash_items_with_caps(
+                    &query,
+                    !self.database_readonly,
+                    self.can_pick_images(),
+                    self.can_pick_attachments(),
+                )
+                .is_empty())
         {
             return None;
         }
@@ -295,6 +301,7 @@ impl PlaygroundView {
         let keep_multi = child_ids.len() > 1 || self.editor.block_selection.len() > 1;
         self.did_edit(commit, None, window, cx);
         if keep_multi {
+            self.clear_block_selection_fields();
             self.editor.block_selection_anchor = child_ids.first().cloned();
             self.editor.block_selection_focus = child_ids.last().cloned();
             self.editor.block_selection = child_ids;
@@ -497,6 +504,11 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
+        if (command == SlashCommand::Image && !self.can_pick_images())
+            || (command == SlashCommand::Attachment && !self.can_pick_attachments())
+        {
+            return Ok(());
+        }
         let remaining_empty = node.children.is_empty()
             && match &node.content {
                 BlockContent::Paragraph { text, .. } => {
@@ -533,12 +545,13 @@ impl PlaygroundView {
                 cx.notify();
             }
             SlashCommand::Image => {
-                self.pending_media_anchor = Some((block_id.to_string(), remaining_empty));
-                self.trigger_image_picker_from_toolbar(cx);
+                self.trigger_image_picker_with_anchor(
+                    Some((block_id.to_string(), remaining_empty)),
+                    cx,
+                );
             }
             SlashCommand::Attachment => {
-                self.pending_media_anchor = Some((block_id.to_string(), remaining_empty));
-                self.trigger_attachment_picker(cx);
+                self.trigger_attachment_picker(Some((block_id.to_string(), remaining_empty)), cx);
             }
             _ => {}
         }

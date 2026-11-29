@@ -1,7 +1,7 @@
 //! Interactive Page-layer controls for `affine:code` (Copy, Wrap, Preview)
 //! and `affine:embed-*` external embed cards (real block selection + external URL open).
 
-use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind};
+use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind, TextAlign as BlockAlign};
 use ui::{
     AnyElement, ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString, prelude::*, px,
 };
@@ -390,36 +390,49 @@ impl Overlays {
         }
 
         if resizable {
+            let img_align = scene
+                .snapshot
+                .block(&block.block_id)
+                .and_then(|n| match &n.content {
+                    BlockContent::Image { text_align, .. } => *text_align,
+                    _ => None,
+                })
+                .unwrap_or(BlockAlign::Center);
             for (suffix, corner_x, corner_y, side, cursor) in [
                 (
                     "resize_nw",
                     img_world.x,
                     img_world.y,
                     ImageResizeSide::Left,
-                    ui::CursorStyle::ResizeUpRightDownLeft,
+                    ui::CursorStyle::ResizeUpLeftDownRight,
                 ),
                 (
                     "resize_ne",
                     img_world.right(),
                     img_world.y,
                     ImageResizeSide::Right,
-                    ui::CursorStyle::ResizeUpLeftDownRight,
+                    ui::CursorStyle::ResizeUpRightDownLeft,
                 ),
                 (
                     "resize_sw",
                     img_world.x,
                     img_world.bottom(),
                     ImageResizeSide::Left,
-                    ui::CursorStyle::ResizeUpLeftDownRight,
+                    ui::CursorStyle::ResizeUpRightDownLeft,
                 ),
                 (
                     "resize_se",
                     img_world.right(),
                     img_world.bottom(),
                     ImageResizeSide::Right,
-                    ui::CursorStyle::ResizeUpRightDownLeft,
+                    ui::CursorStyle::ResizeUpLeftDownRight,
                 ),
             ] {
+                if (img_align == BlockAlign::Left && side == ImageResizeSide::Left)
+                    || (img_align == BlockAlign::Right && side == ImageResizeSide::Right)
+                {
+                    continue;
+                }
                 let h_rect = FlowRect::new(
                     (corner_x - CONTROL_HIT_SIZE * 0.5).round(),
                     (corner_y - CONTROL_HIT_SIZE * 0.5).round(),

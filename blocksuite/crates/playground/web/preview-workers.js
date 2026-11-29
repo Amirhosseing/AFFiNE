@@ -493,7 +493,10 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
           cleanup();
         }
       });
-      input.addEventListener('cancel', cleanup);
+      input.addEventListener('cancel', () => {
+        wasmExports.cancel_picked_media?.();
+        cleanup();
+      });
       doc.body?.append(input);
       input.click();
     },
@@ -524,7 +527,10 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
           cleanup();
         }
       });
-      input.addEventListener('cancel', cleanup);
+      input.addEventListener('cancel', () => {
+        wasmExports.cancel_picked_media?.();
+        cleanup();
+      });
       doc.body?.append(input);
       input.click();
     },

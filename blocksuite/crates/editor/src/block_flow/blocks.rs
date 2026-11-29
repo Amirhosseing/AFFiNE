@@ -547,7 +547,7 @@ impl FlowPass<'_> {
                 }
                 w = rw.round().max(1.0);
                 h = rh.round().max(1.0);
-                let x = ((width - w) / 2.0).floor().max(0.0);
+                let x = align_x(w);
                 let wordings: &[&str] = &["Loading image", "Loading"];
                 let status = wordings[0];
                 plain = status.to_string();

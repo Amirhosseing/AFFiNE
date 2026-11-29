@@ -266,12 +266,12 @@ impl PlaygroundView {
         let tab = self.doc_panel_tab?;
         let snapshot = self.snapshot.as_ref()?;
         let panel_w = (viewport_width - 24.0).clamp(200.0, 268.0);
-        let left = if direction.is_rtl() {
+        let narrow_viewport = viewport_width < 600.0;
+        let left = if narrow_viewport || direction.is_rtl() {
             12.0
         } else {
             (viewport_width - panel_w - 12.0).max(12.0)
         };
-        let narrow_viewport = viewport_width < 600.0;
         let hover = palette.hover;
 
         let tab_btn = |id: &'static str, label: &'static str, target: DocPanelTab| {
@@ -566,6 +566,8 @@ impl PlaygroundView {
         self.last_link_popup_caret = None;
         self.database_readonly_toast_shown = false;
         self.database_record_sheet = None;
+        self.pending_media_pick = None;
+        self.image_resize_drag = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.state = state;
         self.default_doc_directory = crate::directory::InMemoryDocDirectory::with_namespace(

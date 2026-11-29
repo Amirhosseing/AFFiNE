@@ -55,6 +55,7 @@ impl PlaygroundView {
     ) {
         self.commit_active_preedit(w, cx);
         self.editor.selection = None;
+        self.pending_media_pick = None;
         let first = ids.first().cloned();
         let last = ids.last().cloned();
         self.editor.block_selection = ids;
@@ -244,9 +245,7 @@ impl PlaygroundView {
             }
             Ok(())
         })?;
-        self.editor.block_selection.clear();
-        self.editor.block_selection_anchor = None;
-        self.editor.block_selection_focus = None;
+        self.clear_block_selection_fields();
         self.editor.selection = if remaining_editable.is_none() && first_parent_id.is_some() {
             Some(DocumentSelection::caret(DocPoint::new(fallback_id, 0)))
         } else if keep_kb {
@@ -303,9 +302,7 @@ impl PlaygroundView {
                 Ok(true)
             }
             "escape" => {
-                self.editor.block_selection.clear();
-                self.editor.block_selection_anchor = None;
-                self.editor.block_selection_focus = None;
+                self.clear_block_selection_fields();
                 self.announce_selection(cx);
                 w.notify_text_selection_changed(&self.editor_focus);
                 cx.notify();
@@ -349,9 +346,7 @@ impl PlaygroundView {
                         Some(insert_slot as u64),
                         now,
                     )?;
-                    self.editor.block_selection.clear();
-                    self.editor.block_selection_anchor = None;
-                    self.editor.block_selection_focus = None;
+                    self.clear_block_selection_fields();
                     self.editor.selection =
                         Some(DocumentSelection::caret(DocPoint::new(new_id, 0)));
                     self.editor.last_typing = None;
@@ -373,16 +368,12 @@ impl PlaygroundView {
                 Ok(true)
             }
             "z" if cmd => {
-                self.editor.block_selection.clear();
-                self.editor.block_selection_anchor = None;
-                self.editor.block_selection_focus = None;
+                self.clear_block_selection_fields();
                 self.history(m.shift, w, cx)?;
                 Ok(true)
             }
             "y" if cmd => {
-                self.editor.block_selection.clear();
-                self.editor.block_selection_anchor = None;
-                self.editor.block_selection_focus = None;
+                self.clear_block_selection_fields();
                 self.history(true, w, cx)?;
                 Ok(true)
             }

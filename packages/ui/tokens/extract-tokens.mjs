@@ -30,6 +30,8 @@ const CORE_ICONS = [
   ['DIVIDER', 'DividerIcon'],
   ['CODE_BLOCK', 'CodeBlockIcon'],
   ['INLINE_CODE', 'CodeIcon'],
+  ['IMAGE', 'ImageIcon'],
+  ['ATTACHMENT', 'AttachmentIcon'],
   // Formatting & actions
   ['COPY', 'CopyIcon'],
   ['DUPLICATE', 'DuplicateIcon'],
