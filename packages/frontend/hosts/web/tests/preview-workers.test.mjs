@@ -379,7 +379,11 @@ void test('pickImages and pickAttachments bind requestId, finish on change/cance
     ];
     createdInputs[0].emit('change', {});
     await new Promise(resolve => setTimeout(resolve, 0));
-    assert.equal(oversizedRead, false, 'oversized file must not allocate arrayBuffer');
+    assert.equal(
+      oversizedRead,
+      false,
+      'oversized file must not allocate arrayBuffer'
+    );
     createdInputs[1].emit('cancel', {});
 
     // 2. pickAttachments(201) delivers in order and calls finish_picked_media(201),
@@ -405,7 +409,10 @@ void test('pickImages and pickAttachments bind requestId, finish on change/cance
     ];
     createdInputs[2].emit('change', {});
     await new Promise(resolve => setTimeout(resolve, 0));
-    bridge.deliverPdfAttachment(new Uint8Array([37, 80, 68, 70, 45]), 'report.pdf');
+    bridge.deliverPdfAttachment(
+      new Uint8Array([37, 80, 68, 70, 45]),
+      'report.pdf'
+    );
 
     assert.deepEqual(events, [
       { op: 'oversize', reqId: 101, isAttachment: false },
