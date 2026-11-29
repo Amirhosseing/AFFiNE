@@ -271,6 +271,9 @@ pub fn layout_database_block(
         // Phone / Tablet: single-row horizontal scroll strip with clean clipping;
         // auto-scroll into view runs only when `reveal_active_tab` is set by a view switch
         // so manual horizontal scrolling can freely browse distant inactive tabs.
+        const FADE_STEP_W: f32 = 2.0;
+        const FADE_STEPS: usize = 4;
+        const FADE_W: f32 = FADE_STEP_W * FADE_STEPS as f32;
         let total_w: f32 = measured_tabs.iter().map(|t| t.w).sum::<f32>()
             + measured_tabs.len().saturating_sub(1) as f32 * tab_gap;
         let max_scroll = (total_w - strip_w).max(0.0);
@@ -278,13 +281,25 @@ pub fn layout_database_block(
         let mut scroll_x = (ui_state.view_tabs_scroll_px as f32).clamp(0.0, max_scroll);
         if ui_state.reveal_active_tab {
             let mut tab_offset = 0.0_f32;
-            for tab in &measured_tabs {
+            let last_idx = measured_tabs.len().saturating_sub(1);
+            for (idx, tab) in measured_tabs.iter().enumerate() {
                 if tab.is_active {
+                    let left_pad = if idx > 0 && max_scroll > FADE_W {
+                        FADE_W + 4.0
+                    } else {
+                        0.0
+                    };
+                    let right_pad = if idx < last_idx && max_scroll > FADE_W {
+                        FADE_W + 4.0
+                    } else {
+                        0.0
+                    };
                     let tab_end = tab_offset + tab.w;
-                    if tab_end > scroll_x + strip_w {
-                        scroll_x = (tab_end - strip_w).clamp(0.0, max_scroll);
-                    } else if tab_offset < scroll_x {
-                        scroll_x = tab_offset.clamp(0.0, max_scroll);
+                    if tab_end + right_pad > scroll_x + strip_w {
+                        scroll_x = (tab_end + right_pad - strip_w).clamp(0.0, max_scroll);
+                    }
+                    if tab_offset - left_pad < scroll_x {
+                        scroll_x = (tab_offset - left_pad).clamp(0.0, max_scroll);
                     }
                     break;
                 }
@@ -294,12 +309,48 @@ pub fn layout_database_block(
         view_tabs_scroll_px = scroll_x.round() as i32;
         let clip_rect = axis.map_rect(FlowRect::new(strip_left, y, strip_w, tab_h));
         let mut cursor = strip_left - scroll_x;
+        let mut active_bounds: Option<(f32, f32)> = None;
         for tab in &measured_tabs {
             let tab_right = cursor + tab.w;
+            if tab.is_active {
+                active_bounds = Some((cursor, tab_right));
+            }
             if tab_right > strip_left + 1.0 && cursor < strip_right - 1.0 {
                 emit_tab(tab, cursor, y, Some(clip_rect));
             }
             cursor += tab.w + tab_gap;
+        }
+        let right_overlaps_active =
+            active_bounds.is_some_and(|(l, r)| r > strip_right - FADE_W && l < strip_right);
+        let left_overlaps_active =
+            active_bounds.is_some_and(|(l, r)| l < strip_left + FADE_W && r > strip_left);
+        if max_scroll - scroll_x > FADE_W && !right_overlaps_active {
+            for (i, a) in [0.15_f32, 0.38, 0.65, 0.88].into_iter().enumerate() {
+                let rx = strip_right - FADE_STEP_W * (FADE_STEPS - i) as f32;
+                if rx >= strip_left {
+                    prims.push(DatabasePrim::Quad {
+                        rect: axis.map_rect(FlowRect::new(rx, y, FADE_STEP_W, tab_h)),
+                        fill: Some(palette.background.opacity(a)),
+                        border: None,
+                        radius: 0.0,
+                        dashed: false,
+                    });
+                }
+            }
+        }
+        if scroll_x > FADE_W && !left_overlaps_active {
+            for (i, a) in [0.88_f32, 0.65, 0.38, 0.15].into_iter().enumerate() {
+                let rx = strip_left + i as f32 * FADE_STEP_W;
+                if rx + FADE_STEP_W <= strip_right {
+                    prims.push(DatabasePrim::Quad {
+                        rect: axis.map_rect(FlowRect::new(rx, y, FADE_STEP_W, tab_h)),
+                        fill: Some(palette.background.opacity(a)),
+                        border: None,
+                        radius: 0.0,
+                        dashed: false,
+                    });
+                }
+            }
         }
     } else {
         // Desktop: single horizontal toolbar row when wide enough; wraps Filter/Sort/Group onto

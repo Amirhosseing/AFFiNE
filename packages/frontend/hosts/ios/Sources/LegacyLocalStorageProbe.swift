@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import WebKit
 
 /// Unified `WebViewStorageSentinel` payload captured from the legacy Capacitor origin.
@@ -50,9 +51,48 @@ private final class LegacyCapacitorSchemeHandler: NSObject, WKURLSchemeHandler {
 /// origin with a hard runtime trap forbidding any IndexedDB access (`idbAccessCount == 0`).
 @MainActor
 final class LegacyLocalStorageProbe: NSObject, WKNavigationDelegate {
+  typealias TimeoutScheduler =
+    @MainActor (_ delaySeconds: TimeInterval, _ onTimeout: @escaping @MainActor () -> Void) -> () -> Void
+
   static let legacyOrigin = "capacitor://localhost"
   static let probeURLString = "capacitor://localhost/__affine_probe__"
   static let localWorkspaceKey = "affine-local-workspace"
+  nonisolated static let defaultNavigationTimeoutSeconds: TimeInterval = 15.0
+  nonisolated static let defaultEvaluationTimeoutSeconds: TimeInterval = 10.0
+
+  /// Shared warm WebContent process pool reused across probe calls to avoid cold XPC churn.
+  private static let sharedProcessPool = WKProcessPool()
+
+  private static func defaultTimeoutScheduler(
+    delaySeconds: TimeInterval,
+    onTimeout: @escaping @MainActor () -> Void
+  ) -> () -> Void {
+    let clamped = max(0.1, delaySeconds)
+    let task = Task { @MainActor in
+      try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+      guard !Task.isCancelled else {
+        return
+      }
+      onTimeout()
+    }
+    return { task.cancel() }
+  }
+
+  private static func activeForegroundWindow() -> UIWindow? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let foregroundScenes = scenes.filter {
+      $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive
+    }
+    for scene in foregroundScenes + scenes {
+      if let key = scene.windows.first(where: { $0.isKeyWindow && !$0.isHidden }) {
+        return key
+      }
+      if let visible = scene.windows.first(where: { !$0.isHidden }) {
+        return visible
+      }
+    }
+    return nil
+  }
 
   /// Delegate allowlist membership directly to `affine-legacy-import` via Rust C-ABI.
   static func isWhitelistedKey(_ key: String) -> Bool {
@@ -103,20 +143,38 @@ final class LegacyLocalStorageProbe: NSObject, WKNavigationDelegate {
     case writeBack(set: [String: String], remove: [String])
   }
 
+  private let timeoutScheduler: TimeoutScheduler
+  private let hostWindowProvider: () -> UIWindow?
+
   private var webView: WKWebView?
   private var mode: Mode = .capture(allowedKeys: [])
   private var continuation: CheckedContinuation<LegacyLocalStorageSnapshot, Error>?
-  private var timeoutTask: Task<Void, Never>?
+  private var cancelTimeout: (() -> Void)?
   private var activeRunId: UInt64 = 0
+  private var activeEvaluationTimeoutSeconds: TimeInterval = LegacyLocalStorageProbe.defaultEvaluationTimeoutSeconds
+
+  init(
+    timeoutScheduler: TimeoutScheduler? = nil,
+    hostWindowProvider: (() -> UIWindow?)? = nil
+  ) {
+    self.timeoutScheduler = timeoutScheduler ?? Self.defaultTimeoutScheduler
+    self.hostWindowProvider = hostWindowProvider ?? Self.activeForegroundWindow
+    super.init()
+  }
 
   /// Capture the unified `WebViewStorageSentinel` from `capacitor://localhost`:
   /// `keys` holds all sorted `localStorage` keys (`keys.count == length`), while `entries`
   /// contains strictly whitelisted key-value pairs.
   func capture(
     allowedKeys: [String] = [],
-    timeoutSeconds: TimeInterval = 5.0
+    timeoutSeconds: TimeInterval = LegacyLocalStorageProbe.defaultEvaluationTimeoutSeconds,
+    navigationTimeoutSeconds: TimeInterval = LegacyLocalStorageProbe.defaultNavigationTimeoutSeconds
   ) async throws -> LegacyLocalStorageSnapshot {
-    try await run(mode: .capture(allowedKeys: allowedKeys), timeoutSeconds: timeoutSeconds)
+    try await run(
+      mode: .capture(allowedKeys: allowedKeys),
+      navigationTimeoutSeconds: navigationTimeoutSeconds,
+      evaluationTimeoutSeconds: timeoutSeconds
+    )
   }
 
   /// Write whitelisted mutated state back to `capacitor://localhost` `localStorage` and
@@ -124,12 +182,14 @@ final class LegacyLocalStorageProbe: NSObject, WKNavigationDelegate {
   func writeBackLegacyLocalStorage(
     set: [String: String],
     remove: [String],
-    timeoutSeconds: TimeInterval = 5.0
+    timeoutSeconds: TimeInterval = LegacyLocalStorageProbe.defaultEvaluationTimeoutSeconds,
+    navigationTimeoutSeconds: TimeInterval = LegacyLocalStorageProbe.defaultNavigationTimeoutSeconds
   ) async throws -> LegacyLocalStorageSnapshot {
     try Self.validateWriteBackKeys(set: set, remove: remove)
     let snapshot = try await run(
       mode: .writeBack(set: set, remove: remove),
-      timeoutSeconds: timeoutSeconds
+      navigationTimeoutSeconds: navigationTimeoutSeconds,
+      evaluationTimeoutSeconds: timeoutSeconds
     )
     for (key, expected) in set {
       guard snapshot.entries[key] == expected else {
@@ -144,9 +204,17 @@ final class LegacyLocalStorageProbe: NSObject, WKNavigationDelegate {
     return snapshot
   }
 
+  private func armTimeout(seconds: TimeInterval, runId: UInt64) {
+    cancelTimeout?()
+    cancelTimeout = timeoutScheduler(seconds) { [weak self] in
+      self?.finish(runId: runId, result: .failure(LegacyLocalStorageProbeError.timedOut))
+    }
+  }
+
   private func run(
     mode: Mode,
-    timeoutSeconds: TimeInterval
+    navigationTimeoutSeconds: TimeInterval,
+    evaluationTimeoutSeconds: TimeInterval
   ) async throws -> LegacyLocalStorageSnapshot {
     guard continuation == nil else {
       throw LegacyLocalStorageProbeError.alreadyInProgress
@@ -154,6 +222,7 @@ final class LegacyLocalStorageProbe: NSObject, WKNavigationDelegate {
     activeRunId &+= 1
     let currentRunId = activeRunId
     self.mode = mode
+    self.activeEvaluationTimeoutSeconds = evaluationTimeoutSeconds
 
     let userContent = WKUserContentController()
     let idbGuard = WKUserScript(
@@ -164,20 +233,26 @@ final class LegacyLocalStorageProbe: NSObject, WKNavigationDelegate {
     userContent.addUserScript(idbGuard)
 
     let configuration = WKWebViewConfiguration()
+    configuration.processPool = Self.sharedProcessPool
     configuration.userContentController = userContent
     configuration.websiteDataStore = .default()
     configuration.setURLSchemeHandler(LegacyCapacitorSchemeHandler(), forURLScheme: "capacitor")
 
-    let webView = WKWebView(frame: .zero, configuration: configuration)
+    let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: configuration)
+    webView.alpha = 0.0
+    webView.isUserInteractionEnabled = false
+    webView.accessibilityElementsHidden = true
     webView.navigationDelegate = self
+    if let hostWindow = hostWindowProvider() {
+      hostWindow.addSubview(webView)
+    }
     self.webView = webView
 
     return try await withCheckedThrowingContinuation { continuation in
       self.continuation = continuation
-      let clampedTimeout = max(0.1, timeoutSeconds)
-      self.timeoutTask = Task { @MainActor [weak self] in
-        try? await Task.sleep(nanoseconds: UInt64(clampedTimeout * 1_000_000_000))
-        self?.finish(runId: currentRunId, result: .failure(LegacyLocalStorageProbeError.timedOut))
+      self.armTimeout(seconds: navigationTimeoutSeconds, runId: currentRunId)
+      guard self.continuation != nil else {
+        return
       }
       guard let probeURL = URL(string: Self.probeURLString) else {
         self.finish(
@@ -192,6 +267,15 @@ final class LegacyLocalStorageProbe: NSObject, WKNavigationDelegate {
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     let runId = activeRunId
+    guard continuation != nil else {
+      return
+    }
+    // Start the JS evaluation safety ceiling after navigation finishes (WebContent is warm).
+    armTimeout(seconds: activeEvaluationTimeoutSeconds, runId: runId)
+    guard continuation != nil else {
+      return
+    }
+
     let script: String
     switch mode {
     case .capture(let allowedKeys):
@@ -367,11 +451,12 @@ final class LegacyLocalStorageProbe: NSObject, WKNavigationDelegate {
       return
     }
     continuation = nil
-    timeoutTask?.cancel()
-    timeoutTask = nil
+    cancelTimeout?()
+    cancelTimeout = nil
     webView?.stopLoading()
     webView?.configuration.userContentController.removeAllUserScripts()
     webView?.navigationDelegate = nil
+    webView?.removeFromSuperview()
     webView = nil
     activeContinuation.resume(with: result)
   }

@@ -289,6 +289,33 @@ pub unsafe extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeStorageGetD
 /// # Safety
 /// `env` must be null or a valid `JNIEnv*`; string args must be null or valid `jstring`s.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeStorageGetBlobB64(
+    env: JniEnvPtr,
+    _class: JClass,
+    handle: JLong,
+    connection_key: JString,
+    blob_key: JString,
+) -> JString {
+    let (Some(conn_key), Some(bkey)) =
+        (unsafe { read_jstring_utf8(env, connection_key) }, unsafe {
+            read_jstring_utf8(env, blob_key)
+        })
+    else {
+        return core::ptr::null_mut();
+    };
+    let data = with_host_mut(handle, |host| {
+        host.sqlite.get_blob(&conn_key, &bkey).ok().flatten()
+    })
+    .flatten();
+    match data {
+        Some(bin) => unsafe { new_jstring(env, &STANDARD.encode(bin)) },
+        None => core::ptr::null_mut(),
+    }
+}
+
+/// # Safety
+/// `env` must be null or a valid `JNIEnv*`; string args must be null or valid `jstring`s.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeStorageCheckpoint(
     env: JniEnvPtr,
     _class: JClass,

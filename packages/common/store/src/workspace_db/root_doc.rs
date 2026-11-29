@@ -78,7 +78,7 @@ pub struct RemoteRootApply {
 /// Authoritative coordinator for the AFFiNE workspace root YDoc (`meta.pages` + `spaces[pageId]`).
 pub struct WorkspaceRootDoc {
     space_id: String,
-    root: DocSession<()>,
+    pub(super) root: DocSession<()>,
     baseline_sv: Vec<u8>,
     local_writeback: bool,
     revision: u64,
@@ -549,7 +549,7 @@ impl WorkspaceRootDoc {
     /// even when `f` returns an error so subsequent `apply_update_v1` calls are never locked out.
     ///
     /// Callers must finish all read-only validation before entering `with_tx`.
-    fn with_tx<F>(&mut self, f: F) -> StoreResult<Option<Vec<u8>>>
+    pub(super) fn with_tx<F>(&mut self, f: F) -> StoreResult<Option<Vec<u8>>>
     where
         F: FnOnce(&mut DocSession<()>) -> StoreResult<()>,
     {
@@ -570,7 +570,7 @@ impl WorkspaceRootDoc {
         Ok(commit.map(|c| c.update))
     }
 
-    fn find_page_map_target(&self, page_id: &str) -> StoreResult<Option<TypeTarget>> {
+    pub(super) fn find_page_map_target(&self, page_id: &str) -> StoreResult<Option<TypeTarget>> {
         let pages_target = TypeTarget::Path(TypePath::root("meta").key("pages"));
         let Ok(items) = self.root.read_array(&pages_target) else {
             return Ok(None);

@@ -275,7 +275,7 @@ pub(super) fn render_db_visual_evidence(
         (PlaygroundTheme::Dark, "dark"),
     ] {
         for (view_id, view_name) in views {
-            let (state, db_id) = build_db_visual_doc()?;
+            let (state, db_id) = build_db_visual_doc_ext(false)?;
             let session = start_headless_session(
                 1280,
                 860,
@@ -296,7 +296,7 @@ pub(super) fn render_db_visual_evidence(
 
     if include_phone {
         for (view_id, view_name) in views {
-            let (state, db_id) = build_db_visual_doc()?;
+            let (state, db_id) = build_db_visual_doc_ext(false)?;
             let session = start_headless_session(
                 390,
                 844,
@@ -314,6 +314,51 @@ pub(super) fn render_db_visual_evidence(
             session.settle(120);
             let stem = format!("{prefix}-db-phone-{view_name}-light");
             save_session_png(&session, &out_dir.join(format!("{stem}.png")), &stem)?;
+        }
+        for (theme, theme_name) in [
+            (PlaygroundTheme::Light, "light"),
+            (PlaygroundTheme::Dark, "dark"),
+        ] {
+            let (state, db_id) = build_db_visual_doc_ext(true)?;
+            let session = start_headless_session(
+                390,
+                844,
+                PlaygroundOptions {
+                    theme,
+                    form_factor: playground::FormFactor::Phone,
+                    database_readonly: false,
+                    ..Default::default()
+                },
+            )?;
+            session.view(|v, cx| {
+                v.set_document(state, cx);
+                v.set_database_active_view(&db_id, "v-roadmap", cx);
+            })?;
+            session.settle(120);
+            let stem = format!("{prefix}-db-phone-tabs-overflow-{theme_name}");
+            save_session_png(&session, &out_dir.join(format!("{stem}.png")), &stem)?;
+
+            // Showcase 3-tab strip (`Table View / Kanban View / Calendar View`) at 390x844:
+            // verifies `Calendar View` is 100% uncovered when non-overflowing or within 12px threshold.
+            let showcase_session = start_headless_session(
+                390,
+                844,
+                PlaygroundOptions {
+                    theme,
+                    form_factor: playground::FormFactor::Phone,
+                    ..Default::default()
+                },
+            )?;
+            showcase_session.view(|v, cx| {
+                let _ = v.scroll_to_block("showcase-database", cx);
+            })?;
+            showcase_session.settle(120);
+            let showcase_stem = format!("{prefix}-db-phone-showcase-3views-{theme_name}");
+            save_session_png(
+                &showcase_session,
+                &out_dir.join(format!("{showcase_stem}.png")),
+                &showcase_stem,
+            )?;
         }
     }
 

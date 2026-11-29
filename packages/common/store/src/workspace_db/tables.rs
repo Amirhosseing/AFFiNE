@@ -308,36 +308,85 @@ impl YjsTableDoc {
             .map_err(|err| StoreError::YOcto(err.to_string()))
     }
 
+    /// Capture only the incremental Yjs V1 update emitted by `f` (without re-encoding the
+    /// document's entire historical delete set on every row mutation).
+    fn capture_local_mutation<F>(&mut self, f: F) -> StoreResult<Option<Vec<u8>>>
+    where
+        F: FnOnce(&mut Doc) -> StoreResult<bool>,
+    {
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let sink = std::sync::Arc::clone(&updates);
+        let sub = self.doc.subscribe(move |event| {
+            if event.local && !event.update.is_empty() {
+                sink.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(event.update.clone());
+            }
+        });
+        let mutated = f(&mut self.doc)?;
+        drop(sub);
+        if !mutated {
+            return Ok(None);
+        }
+        let mut collected = updates
+            .lock()
+            .map_err(|e| StoreError::YOcto(e.to_string()))?;
+        let merged = match collected.len() {
+            0 => {
+                return Err(StoreError::YOcto(
+                    "table mutation reported changes but emitted no CRDT update".into(),
+                ));
+            }
+            1 => collected.pop(),
+            _ => {
+                let refs: Vec<&[u8]> = collected.iter().map(Vec::as_slice).collect();
+                let merged = y_octo::merge_updates_v1(refs)
+                    .and_then(|u| u.encode_v1())
+                    .map_err(|err| StoreError::YOcto(err.to_string()))?;
+                Some(merged)
+            }
+        };
+        self.local_writeback = true;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(merged)
+    }
+
     /// Upsert a typed row by primary key, removing `$$DELETED` if previously soft-deleted.
     pub fn upsert_row<T: Serialize>(&mut self, row: &T) -> StoreResult<Vec<u8>> {
-        let before_sv = self.doc.get_state_vector();
         let JsonValue::Object(obj) = serde_json::to_value(row)? else {
             return Err(StoreError::InvalidProtocol(
                 "table row must serialize as a JSON object".into(),
             ));
         };
-        let Some(key) = obj.get(self.key_field).and_then(JsonValue::as_str) else {
+        let Some(key) = obj
+            .get(self.key_field)
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+        else {
             return Err(StoreError::InvalidProtocol(format!(
                 "missing string primary key field `{}`",
                 self.key_field
             )));
         };
 
-        let mut map = self
-            .doc
-            .get_or_create_map(key)
-            .map_err(|err| StoreError::YOcto(err.to_string()))?;
-        for (field, val) in &obj {
-            map.insert(field.clone(), Value::Any(json_to_any(val)))
+        let delta = self.capture_local_mutation(|doc| {
+            let map = doc
+                .get_or_create_map(&key)
                 .map_err(|err| StoreError::YOcto(err.to_string()))?;
-        }
-        map.remove(DELETED_FLAG_KEY);
-        self.local_writeback = true;
-        self.revision = self.revision.wrapping_add(1);
-
-        self.doc
-            .encode_state_as_update_v1(&before_sv)
-            .map_err(|err| StoreError::YOcto(err.to_string()))
+            doc.transact_mut(None, |tx| {
+                let mut mw = tx.map(&map)?;
+                for (field, val) in &obj {
+                    mw.insert(field.clone(), Value::Any(json_to_any(val)))?;
+                }
+                mw.remove(DELETED_FLAG_KEY);
+                Ok(())
+            })
+            .map_err(|err| StoreError::YOcto(err.to_string()))?;
+            Ok(true)
+        })?;
+        delta.ok_or_else(|| {
+            StoreError::YOcto("table upsert reported changes but emitted no CRDT update".into())
+        })
     }
 
     /// Partially update specific fields on an existing non-deleted row, matching `0.27.5`
@@ -350,72 +399,68 @@ impl YjsTableDoc {
         primary_key: &str,
         patches: &[(&str, Option<JsonValue>)],
     ) -> StoreResult<Option<Vec<u8>>> {
-        let Ok(mut map) = self.doc.get_map(primary_key) else {
+        let Ok(map) = self.doc.get_map(primary_key) else {
             return Ok(None);
         };
         if is_map_deleted(&map) {
             return Ok(None);
         }
 
-        let before_sv = self.doc.get_state_vector();
-        let mut mutated = false;
-        for (field, value) in patches {
-            if *field == self.key_field || *field == DELETED_FLAG_KEY {
-                continue;
-            }
-            match value {
-                Some(val) => {
-                    map.insert((*field).to_string(), Value::Any(json_to_any(val)))
-                        .map_err(|err| StoreError::YOcto(err.to_string()))?;
-                    mutated = true;
-                }
-                None => {
-                    if map.get(field).is_some() {
-                        map.remove(field);
-                        mutated = true;
+        let key_field = self.key_field;
+        self.capture_local_mutation(|doc| {
+            let mut mutated = false;
+            doc.transact_mut(None, |tx| {
+                let mut mw = tx.map(&map)?;
+                for (field, value) in patches {
+                    if *field == key_field || *field == DELETED_FLAG_KEY {
+                        continue;
+                    }
+                    match value {
+                        Some(val) => {
+                            mw.insert((*field).to_string(), Value::Any(json_to_any(val)))?;
+                            mutated = true;
+                        }
+                        None => {
+                            if mw.get(field).is_some() {
+                                mw.remove(field);
+                                mutated = true;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        if !mutated {
-            return Ok(None);
-        }
-        self.local_writeback = true;
-        self.revision = self.revision.wrapping_add(1);
-
-        let diff = self
-            .doc
-            .encode_state_as_update_v1(&before_sv)
+                Ok(())
+            })
             .map_err(|err| StoreError::YOcto(err.to_string()))?;
-        Ok(Some(diff))
+            Ok(mutated)
+        })
     }
 
     /// Soft-delete a row matching `YjsTableAdapter.deleteTy` (`table.ts:288-295`): remove only
     /// known non-key schema fields and set `$$DELETED = true`, preserving unknown extension keys.
     pub fn soft_delete(&mut self, primary_key: &str) -> StoreResult<Option<Vec<u8>>> {
-        let Ok(mut map) = self.doc.get_map(primary_key) else {
+        let Ok(map) = self.doc.get_map(primary_key) else {
             return Ok(None);
         };
         if is_map_deleted(&map) {
             return Ok(None);
         }
 
-        let before_sv = self.doc.get_state_vector();
-        for field in self.known_fields {
-            if *field != self.key_field {
-                map.remove(field);
-            }
-        }
-        map.insert(DELETED_FLAG_KEY.to_string(), Value::Any(Any::True))
+        let key_field = self.key_field;
+        let known_fields = self.known_fields;
+        self.capture_local_mutation(|doc| {
+            doc.transact_mut(None, |tx| {
+                let mut mw = tx.map(&map)?;
+                for field in known_fields {
+                    if *field != key_field {
+                        mw.remove(field);
+                    }
+                }
+                mw.insert(DELETED_FLAG_KEY.to_string(), Value::Any(Any::True))?;
+                Ok(())
+            })
             .map_err(|err| StoreError::YOcto(err.to_string()))?;
-        self.local_writeback = true;
-        self.revision = self.revision.wrapping_add(1);
-
-        let diff = self
-            .doc
-            .encode_state_as_update_v1(&before_sv)
-            .map_err(|err| StoreError::YOcto(err.to_string()))?;
-        Ok(Some(diff))
+            Ok(true)
+        })
     }
 
     /// Read a single non-deleted row by primary key via direct root map lookup.
@@ -917,5 +962,111 @@ mod tests {
         let rows = folders.list_rows::<FolderRow>().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "f2");
+    }
+
+    #[test]
+    fn row_mutations_emit_compact_incremental_delta_without_historical_delete_set() {
+        let mut seed = YjsTableDoc::new(
+            WorkspaceDbTableName::DocProperties.local_doc_id(),
+            WorkspaceDbTableName::DocProperties.primary_key_field(),
+            WorkspaceDbTableName::DocProperties.known_fields(),
+            11,
+        );
+        // Accumulate a large historical delete set across 200 distinct client/row churn cycles.
+        for i in 0..200u64 {
+            seed.doc.set_client(1000 + i);
+            let id = format!("hist-doc-{i}");
+            seed.upsert_row(&json!({
+                "id": id,
+                "primaryMode": "page",
+                "updatedBy": "legacy-author",
+            }))
+            .unwrap();
+            seed.soft_delete(&id).unwrap();
+        }
+        let snapshot = seed.encode_update_v1().unwrap();
+        assert!(
+            snapshot.len() > 2_000,
+            "seeded historical snapshot must carry substantial delete-set history"
+        );
+
+        let mut writer = YjsTableDoc::from_update_v1(
+            WorkspaceDbTableName::DocProperties.local_doc_id(),
+            WorkspaceDbTableName::DocProperties.primary_key_field(),
+            WorkspaceDbTableName::DocProperties.known_fields(),
+            42,
+            &snapshot,
+        )
+        .unwrap();
+        let mut peer = YjsTableDoc::from_update_v1(
+            WorkspaceDbTableName::DocProperties.local_doc_id(),
+            WorkspaceDbTableName::DocProperties.primary_key_field(),
+            WorkspaceDbTableName::DocProperties.known_fields(),
+            99,
+            &snapshot,
+        )
+        .unwrap();
+
+        let upsert_delta = writer
+            .upsert_row(&json!({
+                "id": "share-doc-1",
+                "primaryMode": "page",
+                "affine:share-import-receipt-v1": "{\"attemptId\":\"att-1\",\"state\":\"committed\"}"
+            }))
+            .unwrap();
+        assert!(
+            upsert_delta.len() < 220,
+            "single-row upsert delta must stay compact without re-encoding 200 historical deletes (got {} B)",
+            upsert_delta.len()
+        );
+        peer.apply_update_v1(&upsert_delta).unwrap();
+        assert_eq!(
+            peer.get_raw_row("share-doc-1").unwrap()["primaryMode"],
+            "page"
+        );
+
+        let patch_delta = writer
+            .patch_row_fields("share-doc-1", &[("primaryMode", Some(json!("edgeless")))])
+            .unwrap()
+            .unwrap();
+        assert!(
+            patch_delta.len() < 160,
+            "single-field patch delta must stay compact (got {} B)",
+            patch_delta.len()
+        );
+        peer.apply_update_v1(&patch_delta).unwrap();
+        assert_eq!(
+            peer.get_raw_row("share-doc-1").unwrap()["primaryMode"],
+            "edgeless"
+        );
+    }
+
+    #[test]
+    fn capture_local_mutation_errors_without_bumping_revision_when_no_crdt_diff_emitted() {
+        let mut table = YjsTableDoc::new(
+            WorkspaceDbTableName::DocProperties.local_doc_id(),
+            WorkspaceDbTableName::DocProperties.primary_key_field(),
+            WorkspaceDbTableName::DocProperties.known_fields(),
+            17,
+        );
+        let rev_before = table.revision();
+        assert!(!table.has_local_writeback().unwrap());
+
+        let err = table
+            .capture_local_mutation(|_doc| Ok(true))
+            .expect_err("reporting mutated=true without emitting CRDT update must fail");
+        assert!(
+            matches!(err, StoreError::YOcto(_)),
+            "expected StoreError::YOcto, got {err:?}"
+        );
+        assert_eq!(
+            table.revision(),
+            rev_before,
+            "revision must not advance when no CRDT diff was emitted"
+        );
+        assert!(
+            !table.has_local_writeback().unwrap(),
+            "local_writeback must remain false when no CRDT diff was emitted"
+        );
     }
 }

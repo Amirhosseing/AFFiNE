@@ -279,8 +279,11 @@ jobs:
             packages/frontend/hosts/android/kotlin/app/affine/pro/host/LegacyLocalStorageProbe.kt \
             packages/frontend/hosts/android/kotlin/app/affine/pro/host/AndroidBootstrapCoordinator.kt \
             packages/frontend/hosts/android/kotlin/app/affine/pro/host/AuthDataStore.kt \
+            packages/frontend/hosts/android/kotlin/app/affine/pro/host/ShareIntentBridge.kt \
+            packages/frontend/hosts/android/kotlin/app/affine/pro/host/ShareReceiverActivity.kt \
             packages/frontend/hosts/android/tests/ImeHostParityCheck.kt
           test -s /tmp/affine-android-kotlin/app/affine/pro/host/MainActivity.class
+          test -s /tmp/affine-android-kotlin/app/affine/pro/host/ShareReceiverActivity.class
           test -s /tmp/affine-android-kotlin/app/affine/pro/host/AffineImeController.class
           test -s /tmp/affine-android-kotlin/app/affine/pro/host/AffineInputConnection.class
           test -s /tmp/affine-android-kotlin/app/affine/pro/host/LegacyLocalStorageProbe.class
@@ -347,7 +350,7 @@ jobs:
           echo "iOS staticlib libaffine_ios_host.a bytes: ${IOS_LIB_BYTES}"
           test "$IOS_LIB_BYTES" -le 650000000
 
-      - name: Link zero-CocoaPods Swift iOS host and run 6/6 Simulator smoke tests
+      - name: Link zero-CocoaPods Swift iOS host and run 7/7 Simulator smoke tests
         run: |
           (
             SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
@@ -394,6 +397,8 @@ jobs:
             -framework CoreFoundation \
             -framework Foundation \
             -framework UniformTypeIdentifiers \
+            -framework StoreKit \
+            -framework AuthenticationServices \
             -o /tmp/AffineIosHost \
             packages/frontend/hosts/ios/Sources/*.swift &
           PID_APP=$!
@@ -415,6 +420,8 @@ jobs:
             -framework CoreFoundation \
             -framework Foundation \
             -framework UniformTypeIdentifiers \
+            -framework StoreKit \
+            -framework AuthenticationServices \
             -o /tmp/IosHostS3SmokeTest \
             "${SMOKE_SOURCES[@]}" \
             packages/frontend/hosts/ios/tests/IosHostS3SmokeTest.swift &

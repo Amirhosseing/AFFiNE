@@ -28,6 +28,7 @@ mod tests_slash_linked_table;
 #[cfg(test)]
 mod tests_tree_dnd_and_marquee;
 mod view_scrollbar;
+mod view_share_ingest;
 mod view_slash_blocks;
 mod view_slash_extended;
 mod view_table_cell;
@@ -36,6 +37,7 @@ mod wasm_html_embeds;
 
 pub use blocksuite_editor::overlays::*;
 pub(crate) use view_context_menu::{ContextTargetKind, ContextTargetSnapshot};
+pub use view_share_ingest::{SharedNoteBlockItem, SharedNoteBlockKind};
 pub(crate) use view_table_cell::InlineTargetEnd;
 
 impl OverlayHost for crate::PlaygroundView {

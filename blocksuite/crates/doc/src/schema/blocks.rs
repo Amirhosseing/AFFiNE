@@ -646,6 +646,11 @@ impl BlockSpec {
                 caption,
                 embed,
             } => {
+                let style = if embed && mime_type.eq_ignore_ascii_case("application/pdf") {
+                    "pdf"
+                } else {
+                    "horizontalThin"
+                };
                 entries.extend([
                     (
                         "prop:name".to_string(),
@@ -681,7 +686,7 @@ impl BlockSpec {
                     ),
                     (
                         "prop:style".to_string(),
-                        SessionValue::Any(Any::String("horizontalThin".to_string())),
+                        SessionValue::Any(Any::String(style.to_string())),
                     ),
                     (
                         "prop:footnoteIdentifier".to_string(),

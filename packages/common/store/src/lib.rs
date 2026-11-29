@@ -8,6 +8,7 @@ pub mod directory;
 pub mod error;
 pub mod id_converter;
 pub mod idb;
+pub mod share_ingest;
 #[cfg(not(target_family = "wasm"))]
 pub mod sqlite;
 pub mod sync;

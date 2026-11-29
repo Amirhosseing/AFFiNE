@@ -35,6 +35,10 @@ struct BlockSummaryDto<'a> {
     id: &'a str,
     flavour: &'a str,
     text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'a str>,
     child_ids: Vec<&'a str>,
 }
 
@@ -44,6 +48,24 @@ fn block_plain_text(node: &BlockNode) -> Option<&str> {
         BlockContent::Paragraph { text, .. } => Some(text.plain.as_str()),
         BlockContent::List { text, .. } => Some(text.plain.as_str()),
         BlockContent::Code { text, .. } => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+fn block_source_id(node: &BlockNode) -> Option<&str> {
+    match &node.content {
+        BlockContent::Image { source_id, .. } | BlockContent::Attachment { source_id, .. } => {
+            Some(source_id.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn block_url(node: &BlockNode) -> Option<&str> {
+    match &node.content {
+        BlockContent::Bookmark { url, .. } | BlockContent::ExternalEmbed { url, .. } => {
+            Some(url.as_str())
+        }
         _ => None,
     }
 }
@@ -58,6 +80,8 @@ fn serialize_page_snapshot(snapshot: &PageSnapshot) -> Result<String, serde_json
             id: node.id.as_str(),
             flavour: node.flavour.as_str(),
             text: block_plain_text(node),
+            source_id: block_source_id(node),
+            url: block_url(node),
             child_ids: node.children.iter().map(|c| c.id.as_str()).collect(),
         })
         .collect();
@@ -82,6 +106,10 @@ pub enum WorkspaceStoreError {
     Json(#[from] serde_json::Error),
     #[error("local workspace {0:?} requires an explicit affine-local-workspace allowlist entry")]
     WorkspaceNotAllowlisted(String),
+    #[error("invalid share ingest payload: {0}")]
+    InvalidSharePayload(String),
+    #[error("database error: {0}")]
+    Database(String),
 }
 
 /// Persisted result of an offline paragraph edit on an in-place SQLite WAL database.
@@ -136,10 +164,10 @@ pub fn resolve_allowlisted_local_workspaces(
 
 /// Handle to an opened 0.27.5-compatible in-place SQLite WAL workspace or userspace database.
 pub struct IosWorkspaceHandle {
-    storage: SqliteDocStorage,
-    runtime: Runtime,
-    space_id: String,
-    db_path: PathBuf,
+    pub(crate) storage: SqliteDocStorage,
+    pub(crate) runtime: Runtime,
+    pub(crate) space_id: String,
+    pub(crate) db_path: PathBuf,
 }
 
 impl IosWorkspaceHandle {
@@ -229,13 +257,16 @@ impl IosWorkspaceHandle {
         client_id: u64,
         now_ms: i64,
     ) -> Result<OfflineEditResult, WorkspaceStoreError> {
+        let Some(existing) = self.read_doc_binary(doc_id)? else {
+            return Err(WorkspaceStoreError::Store(
+                affine_store::StoreError::DocNotFound(doc_id.to_string()),
+            ));
+        };
         let mut session = PageDocSession::new(doc_id, client_id)?;
-        if let Some(existing) = self.read_doc_binary(doc_id)? {
-            session.apply_remote_update_v1(&existing)?;
-        }
+        let now_u64 = now_ms.max(0) as u64;
+        session.apply_remote_update_v1(&existing)?;
 
         let sv_before = session.encode_state_vector_v1()?;
-        let now_u64 = now_ms.max(0) as u64;
         if delete_len > 0 {
             session.remove_text(block_id, "prop:text", utf16_index, delete_len, now_u64)?;
         }

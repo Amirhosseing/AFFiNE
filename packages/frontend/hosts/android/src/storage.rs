@@ -278,6 +278,24 @@ impl AndroidSqliteBridge {
         self.storages.contains_key(&key)
     }
 
+    /// Returns `true` when `connection_key` is currently open in `storages`.
+    pub fn has_connection(&self, connection_key: &str) -> bool {
+        self.storages.contains_key(connection_key)
+    }
+
+    /// Returns `true` when at least one SQLite workspace connection is currently open.
+    pub fn has_any_connection(&self) -> bool {
+        !self.storages.is_empty()
+    }
+
+    /// Returns the first connected `workspace:local:<id>` connection key, if any.
+    pub fn first_connected_local_workspace_key(&self) -> Option<String> {
+        self.storages
+            .keys()
+            .find(|k| k.starts_with("workspace:local:"))
+            .cloned()
+    }
+
     /// Closes and evicts any open `workspace:local:<id>` connections whose ID is
     /// no longer in `catalog` (called when the local allowlist shrinks or updates).
     pub fn evict_unlisted_local_workspaces(&mut self, catalog: &AndroidWorkspaceCatalog) -> usize {
@@ -393,6 +411,65 @@ impl AndroidSqliteBridge {
             .block_on(storage.get_doc(doc_id))
             .map_err(|e| AndroidStorageError::Store(e.to_string()))?;
         Ok(rec.map(|r| r.bin))
+    }
+
+    /// Reads a non-deleted blob's raw bytes from SQLite by content-addressed key.
+    pub fn get_blob(
+        &mut self,
+        connection_key: &str,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, AndroidStorageError> {
+        let rt = Self::runtime_ref(&mut self.runtime)?;
+        let storage = self
+            .storages
+            .get(connection_key)
+            .ok_or_else(|| AndroidStorageError::NotConnected(connection_key.to_string()))?;
+        let rec = rt
+            .block_on(storage.get_blob(key))
+            .map_err(|e| AndroidStorageError::Store(e.to_string()))?;
+        Ok(rec.map(|r| r.data))
+    }
+
+    /// Atomically ingests a shared item into the connected SQLite workspace using the shared
+    /// `0.27.5`-compatible `affine_store::share_ingest::ingest_share_item_into_sqlite` transaction.
+    pub fn ingest_share_item(
+        &mut self,
+        connection_key: &str,
+        req: &affine_store::share_ingest::ShareIngestRequest,
+        blob_bytes: &[u8],
+    ) -> Result<affine_store::share_ingest::ShareIngestOutcome, AndroidStorageError> {
+        let workspace_id = connection_key.rsplit(':').next().unwrap_or("").to_string();
+        let db_path = self
+            .storages
+            .get(connection_key)
+            .map(|s| PathBuf::from(s.path()))
+            .ok_or_else(|| AndroidStorageError::NotConnected(connection_key.to_string()))?;
+        let rt = Self::runtime_ref(&mut self.runtime)?;
+        rt.block_on(affine_store::share_ingest::ingest_share_item_into_sqlite(
+            &db_path,
+            &workspace_id,
+            req,
+            blob_bytes,
+        ))
+        .map_err(|e| AndroidStorageError::Store(e.to_string()))
+    }
+
+    /// Returns `true` when `share_id` has a committed receipt in `share_ingest_receipts`.
+    pub fn is_share_durably_committed(
+        &mut self,
+        connection_key: &str,
+        share_id: &str,
+    ) -> Result<bool, AndroidStorageError> {
+        let db_path = self
+            .storages
+            .get(connection_key)
+            .map(|s| PathBuf::from(s.path()))
+            .ok_or_else(|| AndroidStorageError::NotConnected(connection_key.to_string()))?;
+        let rt = Self::runtime_ref(&mut self.runtime)?;
+        rt.block_on(affine_store::share_ingest::is_share_durably_committed(
+            &db_path, share_id,
+        ))
+        .map_err(|e| AndroidStorageError::Store(e.to_string()))
     }
 
     /// Computes the merged diff and state vector for sync round-trips.

@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -183,6 +184,11 @@ object NativeBridge {
     handle: Long,
     connectionKey: String,
     docId: String,
+  ): String?
+  external fun nativeStorageGetBlobB64(
+    handle: Long,
+    connectionKey: String,
+    blobKey: String,
   ): String?
   external fun nativeStorageCheckpoint(handle: Long, connectionKey: String): Boolean
   external fun nativeStorageCheckpointAllPassive(handle: Long): Int
@@ -368,6 +374,38 @@ object NativeBridge {
   external fun nativeSelectionActionSelectAll(handle: Long)
   external fun nativeTakePendingClipboardJson(handle: Long): String?
   external fun nativeSetPageReadonly(handle: Long, readonly: Boolean)
+  external fun nativeShareEnqueue(
+    handle: Long,
+    id: String,
+    kind: Int,
+    title: String,
+    content: String,
+    mimeType: String,
+  ): Boolean
+  external fun nativeShareEnqueueBytes(
+    handle: Long,
+    id: String,
+    kind: Int,
+    title: String,
+    content: String,
+    mimeType: String,
+    attachmentBytes: ByteArray?,
+  ): Boolean
+  external fun nativeSharePendingCount(handle: Long): Int
+  external fun nativeShareIsConsumed(handle: Long, id: String): Boolean
+  external fun nativeShareIsDurablyCommitted(
+    handle: Long,
+    workspaceStorageKey: String,
+    shareId: String,
+  ): Boolean
+  external fun nativeShareDrainJson(handle: Long): String?
+  external fun nativeGetActivePageSnapshotJson(handle: Long): String?
+  external fun nativeIngestSharedItems(
+    handle: Long,
+    targetWorkspaceKey: String = "",
+    targetDocId: String = "",
+    nowMs: Long = 0L,
+  ): Int
 }
 
 private fun drainPendingOpenUrl(context: Context, handle: Long) {
@@ -2905,6 +2943,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
   private lateinit var surfaceView: AffineSurfaceView
   private lateinit var documentHandleView: DocumentSelectionHandleView
   private lateinit var bootstrapCoordinator: AndroidBootstrapCoordinator
+  private lateinit var shareIntentBridge: ShareIntentBridge
   private lateinit var backDispatcher: AndroidBackDispatcher
   private lateinit var imeController: AffineImeController
   private lateinit var clipboardAdapter: HostClipboard
@@ -2937,6 +2976,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
   private var frameLoopActive: Boolean = false
   private var frameCallbackPosted: Boolean = false
   private var surfaceReady: Boolean = false
+  private var bootstrapCompleted: Boolean = false
   private var backCallback: OnBackInvokedCallback? = null
   private val mainHandler = Handler(Looper.getMainLooper())
   private var lastWantsKeyboard: Boolean = false
@@ -3196,10 +3236,76 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
       handleProvider = { nativeHandle },
       filesDirProvider = { filesDir.absolutePath },
     )
+    shareIntentBridge = ShareIntentBridge(handleProvider = { nativeHandle })
     bootstrapCoordinator.start(LegacyLocalStorageProbe(this)) { outcome ->
       lastBootstrapOutcome = outcome
+      bootstrapCompleted = true
+      drainPendingShareIntentIfReady()
       requestFrameAndSchedule()
     }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    drainPendingShareIntentIfReady()
+  }
+
+  override fun onResume() {
+    super.onResume()
+    drainPendingShareIntentIfReady()
+  }
+
+  private fun drainPendingShareIntentIfReady() {
+    if (nativeHandle == 0L || !::shareIntentBridge.isInitialized || !bootstrapCompleted) {
+      return
+    }
+    val drainTargetProvider: () -> ShareIntentBridge.ShareDrainTarget = {
+      ShareIntentBridge.resolveDrainTarget(bootstrapCompleted, lastBootstrapOutcome)
+    }
+    val ingestNow: () -> Int = {
+      val targetWsKey = when (val target = drainTargetProvider()) {
+        is ShareIntentBridge.ShareDrainTarget.DurableWorkspace -> target.storageKey
+        else -> ""
+      }
+      val ingested = NativeBridge.nativeIngestSharedItems(
+        nativeHandle,
+        targetWsKey,
+        "",
+        System.currentTimeMillis(),
+      )
+      if (ingested > 0) {
+        requestFrameAndSchedule()
+      }
+      ingested
+    }
+    val inbox = ShareDiskInbox(java.io.File(filesDir, ShareDiskInbox.DEFAULT_DIR_NAME))
+    shareIntentBridge.triggerDiskInboxDrainAsync(
+      inbox = inbox,
+      drainTargetProvider = drainTargetProvider,
+      isReady = { nativeHandle != 0L && bootstrapCompleted },
+      ingestNative = ingestNow,
+      runNative = { block ->
+        val latch = java.util.concurrent.CountDownLatch(1)
+        mainHandler.post {
+          try {
+            block()
+          } finally {
+            latch.countDown()
+          }
+        }
+        latch.await(5L, java.util.concurrent.TimeUnit.SECONDS)
+      },
+      onBatchQuarantined = {
+        mainHandler.post {
+          android.widget.Toast.makeText(
+            applicationContext,
+            "Skipped a corrupted shared item batch",
+            android.widget.Toast.LENGTH_SHORT,
+          ).show()
+        }
+      },
+    )
   }
 
   fun retryBootstrapIfNeeded(onComplete: (BootstrapOutcome) -> Unit = {}) {

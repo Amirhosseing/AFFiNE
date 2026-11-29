@@ -1,7 +1,7 @@
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use y_octo::{
-    Any, RelativePosition, SessionCommit, SessionReadValue, TextDeltaOp, TextInsert, TypePath,
-    TypeTarget,
+    Any, RelativePosition, SessionCommit, SessionReadValue, SessionValue, TextDeltaOp, TextInsert,
+    TypePath, TypeTarget,
 };
 
 use crate::{DocError, DocResult, schema::UnknownBlock};
@@ -9,6 +9,35 @@ use crate::{DocError, DocResult, schema::UnknownBlock};
 use super::{PageDocSession, ResolvedSelection, SelectionSnapshot, block_target};
 
 impl PageDocSession {
+    /// Update `prop:size` on an existing `affine:image` or `affine:attachment` block so imported
+    /// blobs persist exact byte lengths (`0.27.5` `import.ts:322`) instead of `-1`.
+    pub fn set_block_size_bytes(
+        &mut self,
+        block_id: &str,
+        size_bytes: i64,
+        now_ms: u64,
+    ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
+        let target = block_target(block_id);
+        if self
+            .session
+            .get_map_value(&self.blocks_target, block_id)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return Err(DocError::BlockNotFound(block_id.to_string()));
+        }
+        self.advance_time(now_ms);
+        let val = if let Ok(v) = i32::try_from(size_bytes) {
+            Any::Integer(v)
+        } else {
+            Any::Float64((size_bytes as f64).into())
+        };
+        let commit =
+            self.session
+                .map_set(&target, "prop:size".to_string(), SessionValue::Any(val))?;
+        Ok(self.record_commit(commit))
+    }
     /// Capture a relative-position selection snapshot on a text property and attach
     /// it to the top undo item of this page's `blocks` undo stack.
     pub fn capture_selection_snapshot(

@@ -1,9 +1,12 @@
 import android.view.inputmethod.InputConnection
 import app.affine.pro.host.AffineImeController
 import app.affine.pro.host.AffineSurfaceView
+import app.affine.pro.host.ShareDiskInbox
+import app.affine.pro.host.ShareIntentBridge
 import app.affine.pro.host.AndroidAutofillController
 import app.affine.pro.host.AndroidBackDispatcher
 import app.affine.pro.host.AndroidBootstrapCoordinator
+import app.affine.pro.host.BootstrapOutcome
 import app.affine.pro.host.AndroidCookieCleaner
 import app.affine.pro.host.AndroidPdfPageRenderer
 import app.affine.pro.host.AndroidSelectionCoordinator
@@ -2082,5 +2085,705 @@ fun main() {
     NativeBridge.nativeDestroyHost(seq26Handle)
   }
 
-  println("Kotlin JNI Android host parity check passed (26/26 sequences)")
+  // Sequence 27: Android native island (ShareIntentBridge) non-destructive block & SQLite ingestion:
+  //   - Scheme allowlist (`http(s)://` for URLs, `content://`/`http(s)://` + non-empty bytes for images; rejects `file://`)
+  //   - Preserves active word selection (`[6, 12)` = `"native"`) and focused paragraph text untouched (zero IME typing)
+  //   - Read-only page leaves queued shares intact (`pendingCount > 0`) until unlocked
+  //   - Appends real BlockSuite `affine:bookmark`, `affine:paragraph` (`quote`), and SHA-256 `affine:image` blocks
+  //   - Commits atomically into mounted SQLite workspace (`blobs` + `updates` + `share_ingest_receipts`) and survives reopen
+  val seq27Handle = NativeBridge.nativeCreateHost()
+  val seq27Dir = java.nio.file.Files.createTempDirectory("affine-share-sqlite-").toFile()
+  try {
+    val png1x1 = byteArrayOf(
+      0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+      0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    )
+    checkEq(
+      NativeBridge.nativeShareEnqueue(seq27Handle, "bad-1", ShareIntentBridge.KIND_URL, "Bad", "javascript:alert(1)", "text/plain"),
+      false,
+      "seq27 rejects non-http(s) share URL",
+    )
+    checkEq(
+      NativeBridge.nativeShareEnqueueBytes(seq27Handle, "bad-file-img", ShareIntentBridge.KIND_IMAGE, "Secret", "file:///sdcard/secret.png", "image/png", png1x1),
+      false,
+      "seq27 rejects file:// image URI",
+    )
+    checkEq(
+      NativeBridge.nativeShareEnqueue(seq27Handle, "bad-empty-img", ShareIntentBridge.KIND_IMAGE, "Empty", "content://media/external/images/media/1", "image/png"),
+      false,
+      "seq27 rejects image without resolved bytes",
+    )
+    checkEq(
+      NativeBridge.nativeShareEnqueue(seq27Handle, "share-1", ShareIntentBridge.KIND_URL, "AFFiNE", "https://affine.pro", "text/plain"),
+      true,
+      "seq27 accepts https share URL",
+    )
+    checkEq(NativeBridge.nativeSharePendingCount(seq27Handle), 1, "seq27 pendingCount == 1")
+    val drained = NativeBridge.nativeShareDrainJson(seq27Handle) ?: ""
+    checkEq(drained.contains("https://affine.pro"), true, "seq27 drained JSON contains shared URL")
+    checkEq(NativeBridge.nativeSharePendingCount(seq27Handle), 0, "seq27 pendingCount == 0 after drain")
+
+    // Prepare active paragraph `"Hello native world"` with word `"native"` selected (`[6, 12)`).
+    NativeBridge.nativeResetEmptyDocument(seq27Handle)
+    val ime27 = AffineImeController { seq27Handle }
+    checkEq(ime27.commitText("Hello native world", 1), true, "seq27 seed paragraph text")
+    checkEq(ime27.setSelection(6, 12), true, "seq27 select word 'native' [6, 12)")
+    checkEq(ime27.selectionStart(), 6, "seq27 pre-share selectionStart == 6")
+    checkEq(ime27.selectionEnd(), 12, "seq27 pre-share selectionEnd == 12")
+
+    // Enqueue URL + Image (`ACTION_SEND`) and 2 Images + Text (`ACTION_SEND_MULTIPLE` + text).
+    val shareBridge = ShareIntentBridge(handleProvider = { seq27Handle })
+    val streamBytes = mapOf(
+      "content://media/external/images/media/42" to png1x1,
+      "content://media/1" to png1x1,
+      "content://media/2" to png1x1,
+    )
+    val enqueuedBoth = shareBridge.enqueueParsedPayloads(
+      action = "android.intent.action.SEND",
+      mimeType = "image/png",
+      subject = "Caption + Image",
+      text = "https://affine.pro/shared",
+      streamUris = listOf("content://media/external/images/media/42"),
+      streamBytes = streamBytes,
+      idPrefix = "main-send",
+    )
+    checkEq(enqueuedBoth, 2, "seq27 ACTION_SEND with EXTRA_TEXT + EXTRA_STREAM enqueues both")
+    val enqueuedText = shareBridge.enqueueParsedPayloads(
+      action = "android.intent.action.SEND",
+      mimeType = "text/plain",
+      subject = "",
+      text = "SHAREDTEXT",
+      streamUris = emptyList(),
+      idPrefix = "main-text",
+    )
+    checkEq(enqueuedText, 1, "seq27 plain text share enqueued")
+    val enqueuedMulti = shareBridge.enqueueParsedPayloads(
+      action = "android.intent.action.SEND_MULTIPLE",
+      mimeType = "image/*",
+      subject = "Gallery",
+      text = null,
+      streamUris = listOf("content://media/1", "content://media/2"),
+      streamBytes = streamBytes,
+      idPrefix = "main-multi",
+    )
+    checkEq(enqueuedMulti, 2, "seq27 ACTION_SEND_MULTIPLE enqueues all stream URIs")
+    checkEq(shareBridge.pendingCount(), 5, "seq27 ShareIntentBridge pendingCount == 5")
+
+    // 1) Standalone editor mode (no SQLite workspace connected yet):
+    //    - Read-only page guard leaves shares queued and drainStagedQueue never re-enqueues an already staged intent;
+    //    - Partial failure (0-byte invalid image) marks ONLY actually committed share IDs consumed.
+    NativeBridge.nativeSetPageReadonly(seq27Handle, true)
+    checkEq(
+      NativeBridge.nativeIngestSharedItems(seq27Handle, "", "", 1_795_900_000_000L),
+      0,
+      "seq27 read-only page leaves shares queued",
+    )
+    checkEq(shareBridge.pendingCount(), 5, "seq27 pendingCount remains 5 when blocked by read-only")
+
+    shareBridge.stageDescriptor(
+      ShareIntentBridge.PendingShareDescriptor(
+        action = "android.intent.action.SEND",
+        mimeType = "text/plain",
+        subject = "Readonly Retry Once",
+        text = "https://affine.pro/readonly-once",
+        streamUris = emptyList(),
+        rawUris = emptyList(),
+        idPrefix = null,
+      ),
+    )
+    val drainReadonly = {
+      shareBridge.drainStagedQueue(
+        isReady = { true },
+        resolveStreamAsync = { _, cb -> cb(emptyMap()) },
+        ingestNative = { NativeBridge.nativeIngestSharedItems(seq27Handle, "", "", 1_795_900_000_100L) },
+      )
+    }
+    drainReadonly()
+    drainReadonly()
+    checkEq(shareBridge.pendingCount(), 6, "seq27 retry while read-only never duplicate-enqueues staged intent")
+
+    // Zero-byte attachment is rejected at the enqueue gate; valid PDF attachment is accepted and committed.
+    checkEq(
+      NativeBridge.nativeShareEnqueueBytes(
+        seq27Handle,
+        "main-empty-bad-img",
+        ShareIntentBridge.KIND_IMAGE,
+        "Empty",
+        "content://media/empty",
+        "image/png",
+        ByteArray(0),
+      ),
+      false,
+      "seq27 zero-byte image rejected at enqueue gate",
+    )
+    val pdfSample = "%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n".toByteArray(Charsets.UTF_8)
+    checkEq(
+      shareBridge.enqueueParsedPayloads(
+        action = "android.intent.action.SEND",
+        mimeType = "application/pdf",
+        subject = "Spec.pdf",
+        text = null,
+        streamUris = listOf("content://media/external/file/99"),
+        streamBytes = mapOf("content://media/external/file/99" to pdfSample),
+        idPrefix = "main-pdf",
+      ),
+      1,
+      "seq27 PDF share enqueued as KIND_PDF",
+    )
+    checkEq(shareBridge.pendingCount(), 7, "seq27 pendingCount == 7 before standalone live ingest")
+
+    // Persistent ShareDiskInbox: stays on disk while read-only blocks ingest, removes ONLY after commit,
+    // and returns null when stream bytes fail to resolve (so ShareReceiverActivity surfaces failure Toast).
+    val diskInboxDir = java.io.File(seq27Dir, "share-inbox")
+    val diskInbox = ShareDiskInbox(diskInboxDir)
+    checkEq(
+      diskInbox.writeBatch(
+        action = "android.intent.action.SEND",
+        mimeType = "image/png",
+        subject = "Unreadable",
+        text = null,
+        streamUris = listOf("content://media/unreadable"),
+        streamBytes = emptyMap(),
+        batchId = "bad-batch",
+      ),
+      null,
+      "seq27 unreadable attachment share returns null batch (triggers failure Toast)",
+    )
+    checkEq(
+      ShareIntentBridge.isHistoryLaunch(0x00100000),
+      true,
+      "seq27 FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY detected and suppressed",
+    )
+    val persistedBatch = diskInbox.writeBatch(
+      action = "android.intent.action.SEND",
+      mimeType = "application/pdf",
+      subject = "InboxDoc.pdf",
+      text = "https://affine.pro/from-disk-inbox",
+      streamUris = listOf("content://media/external/file/100"),
+      streamBytes = mapOf("content://media/external/file/100" to pdfSample),
+      batchId = "disk-batch-1",
+      createdAtMs = 1_795_900_000_150L,
+    )
+    checkEq(persistedBatch != null && persistedBatch.items.size == 2, true, "seq27 disk inbox persisted URL + PDF batch")
+    // Standalone inbox created first so read-only retention & standalone live delivery run on
+    // `standaloneInbox`, while `diskInbox` (`disk-batch-1`) stays strictly untouched across
+    // `PendingBootstrap` and transient probe/mount failure until `DurableWorkspace(wsKey27)` mounts!
+    val standaloneInboxDir = java.io.File(seq27Dir, "standalone-share-inbox")
+    val standaloneInbox = ShareDiskInbox(standaloneInboxDir)
+    val standaloneBatch = standaloneInbox.writeBatch(
+      action = "android.intent.action.SEND",
+      mimeType = "application/pdf",
+      subject = "StandaloneOnce.pdf",
+      text = "https://affine.pro/standalone-once",
+      streamUris = listOf("content://media/external/file/101"),
+      streamBytes = mapOf("content://media/external/file/101" to pdfSample),
+      batchId = "standalone-batch-1",
+      createdAtMs = 1_795_900_000_155L,
+    )
+    checkEq(standaloneBatch != null && standaloneBatch.items.size == 2, true, "seq27 standalone inbox persisted batch")
+
+    val trueStandaloneOutcome = BootstrapOutcome(
+      imported = true,
+      canCreateDefaultWorkspace = true,
+      connectedWorkspaceKeys = emptyList(),
+      failedWorkspaceIds = emptyList(),
+      preservedLocalWorkspaceRaw = null,
+    )
+    val blockedDiskCommitted = shareBridge.drainDiskInbox(
+      inbox = standaloneInbox,
+      drainTargetProvider = { ShareIntentBridge.resolveDrainTarget(true, trueStandaloneOutcome) },
+      isReady = { true },
+      ingestNative = { NativeBridge.nativeIngestSharedItems(seq27Handle, "", "", 1_795_900_000_160L) },
+    )
+    checkEq(blockedDiskCommitted, 0, "seq27 disk inbox drain while read-only commits 0")
+    checkEq(
+      standaloneInbox.listPendingBatches().size,
+      1,
+      "seq27 standalone inbox manifest retained on disk when page is read-only",
+    )
+
+    NativeBridge.nativeSetPageReadonly(seq27Handle, false)
+
+    // Pre-bootstrap, failed probe (`imported=false`), and failed workspace mount (`failedWorkspaceIds`
+    // non-empty) ALL map via `ShareIntentBridge.resolveDrainTarget` to `PendingBootstrap` so `diskInbox`
+    // (`disk-batch-1` + PDF attachment) is NEVER prematurely deleted or consumed into the demo doc!
+    val failedProbeOutcome = BootstrapOutcome(
+      imported = false,
+      canCreateDefaultWorkspace = false,
+      connectedWorkspaceKeys = emptyList(),
+      failedWorkspaceIds = emptyList(),
+      preservedLocalWorkspaceRaw = null,
+    )
+    val failedMountOutcome = BootstrapOutcome(
+      imported = true,
+      canCreateDefaultWorkspace = false,
+      connectedWorkspaceKeys = emptyList(),
+      failedWorkspaceIds = listOf("ws-share-27"),
+      preservedLocalWorkspaceRaw = "[\"ws-share-27\"]",
+    )
+    val corruptLegacyOutcome = BootstrapOutcome(
+      imported = true,
+      canCreateDefaultWorkspace = false,
+      connectedWorkspaceKeys = emptyList(),
+      failedWorkspaceIds = emptyList(),
+      preservedLocalWorkspaceRaw = "corrupt-json",
+    )
+    for ((label, target) in listOf(
+      "pre-bootstrap" to ShareIntentBridge.resolveDrainTarget(false, null),
+      "probe-failed" to ShareIntentBridge.resolveDrainTarget(true, failedProbeOutcome),
+      "mount-failed" to ShareIntentBridge.resolveDrainTarget(true, failedMountOutcome),
+      "corrupt-legacy" to ShareIntentBridge.resolveDrainTarget(true, corruptLegacyOutcome),
+    )) {
+      checkEq(
+        target,
+        ShareIntentBridge.ShareDrainTarget.PendingBootstrap,
+        "seq27 resolveDrainTarget($label) == PendingBootstrap",
+      )
+      val drained = shareBridge.drainDiskInbox(
+        inbox = diskInbox,
+        drainTargetProvider = { target },
+        isReady = { true },
+        ingestNative = { NativeBridge.nativeIngestSharedItems(seq27Handle, "", "", 1_795_900_000_180L) },
+      )
+      checkEq(drained, 0, "seq27 $label drains 0 items from diskInbox")
+    }
+    val persistedAttachmentNames = persistedBatch!!.items.mapNotNull { it.attachmentFileName }
+    checkEq(
+      diskInbox.listPendingBatches().size == 1 &&
+        persistedAttachmentNames.isNotEmpty() &&
+        persistedAttachmentNames.all { java.io.File(diskInboxDir, it).isFile } &&
+        persistedBatch.items.none { NativeBridge.nativeShareIsConsumed(seq27Handle, it.id) },
+      true,
+      "seq27 disk-batch-1 manifest & PDF attachment preserved untouched across pre-bootstrap and mount failure",
+    )
+
+    // Healthy standalone (`resolveDrainTarget(true, trueStandaloneOutcome)` == `EphemeralStandalone`):
+    // delivers into the live in-memory document AND deletes `standaloneInbox` immediately!
+    val standaloneCommitted = shareBridge.drainDiskInbox(
+      inbox = standaloneInbox,
+      drainTargetProvider = { ShareIntentBridge.resolveDrainTarget(true, trueStandaloneOutcome) },
+      isReady = { true },
+      ingestNative = { NativeBridge.nativeIngestSharedItems(seq27Handle, "", "", 1_795_900_000_200L) },
+    )
+    checkEq(standaloneCommitted, 9, "seq27 standalone live ingest commits all 9 valid items (7 staged + 2 standalone inbox)")
+    checkEq(shareBridge.pendingCount(), 0, "seq27 queue clean after standalone live ingest")
+    checkEq(
+      NativeBridge.nativeShareIsDurablyCommitted(seq27Handle, "", "standalone-batch-1-0"),
+      false,
+      "seq27 unmounted workspace reports nativeShareIsDurablyCommitted == false",
+    )
+    checkEq(
+      standaloneInbox.listPendingBatches().isEmpty() &&
+        (standaloneInboxDir.listFiles()?.none { it.isFile } ?: true),
+      true,
+      "seq27 EphemeralStandalone deletes disk batch immediately after live in-memory delivery",
+    )
+    checkEq(
+      NativeBridge.nativeShareIsConsumed(seq27Handle, "standalone-batch-1-0") &&
+        NativeBridge.nativeShareIsConsumed(seq27Handle, "standalone-batch-1-pdf-0"),
+      true,
+      "seq27 nativeShareIsConsumed confirms both standalone-inbox item IDs delivered in session",
+    )
+    checkEq(
+      !NativeBridge.nativeShareIsConsumed(seq27Handle, "disk-batch-1-0") &&
+        diskInbox.listPendingBatches().size == 1,
+      true,
+      "seq27 disk-batch-1 still untouched on disk waiting for DurableWorkspace mount recovery",
+    )
+
+    // Simulate 3 consecutive force-stop + cold restarts on the standalone APK (brand-new native
+    // host + brand-new ShareIntentBridge against the same standaloneInboxDir): zero replay!
+    repeat(3) { restartIdx ->
+      val coldHandle = NativeBridge.nativeCreateHost()
+      try {
+        val coldBridge = ShareIntentBridge { coldHandle }
+        val replayed = coldBridge.drainDiskInbox(
+          inbox = standaloneInbox,
+          drainTargetProvider = { ShareIntentBridge.resolveDrainTarget(true, trueStandaloneOutcome) },
+          isReady = { true },
+          ingestNative = { NativeBridge.nativeIngestSharedItems(coldHandle, "", "", 1_795_900_000_300L + restartIdx) },
+        )
+        checkEq(replayed, 0, "seq27 standalone cold restart #${restartIdx + 1} replays 0 items")
+        val coldSnap = NativeBridge.nativeGetActivePageSnapshotJson(coldHandle) ?: ""
+        checkEq(
+          coldSnap.contains("standalone-once"),
+          false,
+          "seq27 standalone cold restart #${restartIdx + 1} snapshot has zero duplicate shared bookmark",
+        )
+      } finally {
+        NativeBridge.nativeDestroyHost(coldHandle)
+      }
+    }
+
+    // Selection `[6, 12)` (`"native"`) and focused paragraph `"Hello native world"` MUST remain 100% untouched!
+    checkEq(
+      NativeBridge.nativeGetUtf16Text(seq27Handle),
+      "Hello native world",
+      "seq27 focused paragraph text untouched (zero IME typing at caret)",
+    )
+    checkEq(ime27.selectionStart(), 6, "seq27 selectionStart [6, 12) preserved across standalone share")
+    checkEq(ime27.selectionEnd(), 12, "seq27 selectionEnd [6, 12) preserved across standalone share")
+
+    val sha256Digest = java.security.MessageDigest.getInstance("SHA-256").digest(png1x1)
+    val expectedBlobKey = java.util.Base64.getEncoder().encodeToString(sha256Digest)
+      .replace('+', '-')
+      .replace('/', '_')
+    val liveSnapJson = NativeBridge.nativeGetActivePageSnapshotJson(seq27Handle) ?: ""
+    checkEq(liveSnapJson.contains("affine:bookmark"), true, "seq27 standalone snapshot has real affine:bookmark block")
+    checkEq(liveSnapJson.contains("https://affine.pro/shared"), true, "seq27 standalone snapshot has shared URL")
+    checkEq(liveSnapJson.contains("SHAREDTEXT"), true, "seq27 standalone snapshot has shared quote text")
+    checkEq(liveSnapJson.contains("affine:image"), true, "seq27 standalone snapshot has real affine:image block")
+    checkEq(liveSnapJson.contains(expectedBlobKey), true, "seq27 standalone snapshot references 44-char SHA-256 blob key")
+    checkEq(liveSnapJson.contains("content://media"), false, "seq27 standalone snapshot never inserts raw content:// URI text")
+
+    // 2) Production SQLite workspace mode (`ws-share-27`):
+    //    - Must commit strictly to SQLite target doc (`share-doc-...` or explicit `doc-target-b`) WITHOUT
+    //      modifying open writable document A (`snapOpenDocABefore`) or being blocked by an unrelated read-only page.
+    val boot27 = AndroidBootstrapCoordinator(
+      handleProvider = { seq27Handle },
+      filesDirProvider = { seq27Dir.absolutePath },
+    )
+    val out27 = boot27.completeWithProbePayload(
+      """{"origin":"https://localhost","length":1,"keys":["affine-local-workspace"],"entries":{"affine-local-workspace":"[\"ws-share-27\"]"}}""",
+    )
+    val wsKey27 = out27.connectedWorkspaceKeys.single()
+    val snapOpenDocABefore = NativeBridge.nativeGetActivePageSnapshotJson(seq27Handle) ?: ""
+
+    // Now that SQLite workspace `wsKey27` is mounted (`out27.isComplete == true`), `resolveDrainTarget`
+    // maps to `DurableWorkspace(wsKey27)`, committing `disk-batch-1` into SQLite `share_ingest_receipts`
+    // and ONLY THEN removing the disk files!
+    checkEq(
+      ShareIntentBridge.resolveDrainTarget(true, out27),
+      ShareIntentBridge.ShareDrainTarget.DurableWorkspace(wsKey27),
+      "seq27 resolveDrainTarget(out27) == DurableWorkspace(wsKey27)",
+    )
+    val diskMountedCommitted = shareBridge.drainDiskInbox(
+      inbox = diskInbox,
+      drainTargetProvider = { ShareIntentBridge.resolveDrainTarget(true, out27) },
+      isReady = { true },
+      ingestNative = { NativeBridge.nativeIngestSharedItems(seq27Handle, wsKey27, "", 1_795_900_000_500L) },
+    )
+    checkEq(diskMountedCommitted, 2, "seq27 mounted SQLite workspace commits retained disk-batch-1 (URL + PDF)")
+    checkEq(
+      NativeBridge.nativeShareIsDurablyCommitted(seq27Handle, wsKey27, "disk-batch-1-0") &&
+        NativeBridge.nativeShareIsDurablyCommitted(seq27Handle, wsKey27, "disk-batch-1-pdf-0"),
+      true,
+      "seq27 nativeShareIsDurablyCommitted confirms SQLite share_ingest_receipts rows",
+    )
+    checkEq(
+      diskInbox.listPendingBatches().isEmpty(),
+      true,
+      "seq27 disk inbox manifest & attachments deleted ONLY after durable SQLite receipt",
+    )
+
+    // Partial failure stats for ACTION_SEND_MULTIPLE (1 valid image + 1 unreadable URI).
+    val partialRes = diskInbox.writeBatchWithStats(
+      action = "android.intent.action.SEND_MULTIPLE",
+      mimeType = "image/png",
+      subject = "Partial Batch",
+      text = null,
+      streamUris = listOf("content://media/1", "content://media/unreadable"),
+      streamBytes = mapOf("content://media/1" to png1x1),
+      batchId = "partial-batch",
+      createdAtMs = 1_795_900_000_600L,
+    )
+    checkEq(
+      partialRes.batch != null && partialRes.batch.items.size == 1 && partialRes.skippedCount == 1,
+      true,
+      "seq27 ACTION_SEND_MULTIPLE partial failure reports 1 persisted + 1 skipped (for Toast)",
+    )
+    diskInbox.removeCommittedBatch(partialRes.batch!!)
+
+    // Writer cap at MAX_BATCH_ITEMS (256): 260 valid images -> 256 persisted + 4 skipped, readable back cleanly.
+    val capUris = (0 until 260).map { "content://media/cap/$it.png" }
+    val capBytes = capUris.associateWith { png1x1 }
+    val capRes = diskInbox.writeBatchWithStats(
+      action = "android.intent.action.SEND_MULTIPLE",
+      mimeType = "image/png",
+      subject = "Cap 256 Batch",
+      text = null,
+      streamUris = capUris,
+      streamBytes = capBytes,
+      batchId = "cap-256-batch",
+      createdAtMs = 1_795_900_000_650L,
+    )
+    checkEq(
+      capRes.batch != null && capRes.batch.items.size == 256 && capRes.skippedCount == 4,
+      true,
+      "seq27 writer enforces MAX_BATCH_ITEMS=256 and reports 4 skipped items",
+    )
+    val decodedCap = diskInbox.listPendingBatches()
+    checkEq(
+      decodedCap.size == 1 && decodedCap.single().items.size == 256,
+      true,
+      "seq27 reader decodes full 256-item capped batch without rejection",
+    )
+    diskInbox.removeCommittedBatch(decodedCap.single())
+
+    // Corrupt or >256 .manifest handling must quarantine BOTH `.manifest` and matching `<batchId>-att-*.bin` into invalid/ (never silently deleting attachments).
+    val orphanManifest = java.io.File(diskInboxDir, "corrupt-orphan.manifest")
+    val orphanAtt = java.io.File(diskInboxDir, "corrupt-orphan-att-0.bin")
+    orphanManifest.writeBytes(byteArrayOf(0x00, 0x01, 0x02))
+    orphanAtt.writeBytes(png1x1)
+    val overcapManifest = java.io.File(diskInboxDir, "overcap-257.manifest")
+    val overcapAtt = java.io.File(diskInboxDir, "overcap-257-att-0.bin")
+    java.io.DataOutputStream(java.io.FileOutputStream(overcapManifest)).use { out ->
+      out.writeInt(0x41465348) // "AFSH"
+      out.writeInt(1)
+      out.writeUTF("overcap-257")
+      out.writeLong(1_795_900_000_680L)
+      out.writeInt(257)
+    }
+    overcapAtt.writeBytes(png1x1)
+    checkEq(diskInbox.listPendingBatches().isEmpty(), true, "seq27 corrupt and >256 manifests excluded from pending list")
+    checkEq(
+      !orphanManifest.exists() && !orphanAtt.exists() &&
+        java.io.File(diskInbox.invalidDir, "corrupt-orphan.manifest").isFile &&
+        java.io.File(diskInbox.invalidDir, "corrupt-orphan-att-0.bin").isFile &&
+        java.io.File(diskInbox.invalidDir, "overcap-257.manifest").isFile &&
+        java.io.File(diskInbox.invalidDir, "overcap-257-att-0.bin").isFile,
+      true,
+      "seq27 corrupt and >256 manifests + attachments quarantined into share-inbox/invalid/",
+    )
+
+    // Missing attachment file referenced by a valid manifest must be quarantined into invalid/ (never treated as committed).
+    val missingAttBatch = diskInbox.writeBatch(
+      action = "android.intent.action.SEND",
+      mimeType = "image/png",
+      subject = "Missing Att",
+      text = null,
+      streamUris = listOf("content://media/1"),
+      streamBytes = mapOf("content://media/1" to png1x1),
+      batchId = "missing-att-batch",
+      createdAtMs = 1_795_900_000_700L,
+    )!!
+    java.io.File(diskInboxDir, missingAttBatch.items.single().attachmentFileName!!).delete()
+    val quarantinedIds = mutableListOf<String>()
+    shareBridge.drainDiskInbox(
+      inbox = diskInbox,
+      drainTargetProvider = { ShareIntentBridge.ShareDrainTarget.DurableWorkspace(wsKey27) },
+      isReady = { true },
+      ingestNative = { NativeBridge.nativeIngestSharedItems(seq27Handle, wsKey27, "", 1_795_900_000_750L) },
+      onBatchQuarantined = { quarantinedIds.add(it) },
+    )
+    checkEq(quarantinedIds, listOf("missing-att-batch"), "seq27 missing attachment triggers quarantine callback")
+    checkEq(
+      java.io.File(diskInbox.invalidDir, "missing-att-batch.manifest").isFile &&
+        diskInbox.listPendingBatches().isEmpty(),
+      true,
+      "seq27 missing attachment batch moved into share-inbox/invalid/",
+    )
+
+    // Repeated failed ingest attempts (>= 3) quarantine the batch into invalid/ instead of looping infinitely.
+    val retryFailBatch = diskInbox.writeBatch(
+      action = "android.intent.action.SEND",
+      mimeType = "text/plain",
+      subject = "Failing Ingest",
+      text = "https://affine.pro/will-fail-3x",
+      streamUris = emptyList(),
+      streamBytes = emptyMap(),
+      batchId = "retry-fail-batch",
+      createdAtMs = 1_795_900_000_800L,
+    )!!
+    quarantinedIds.clear()
+    repeat(ShareDiskInbox.MAX_INGEST_ATTEMPTS) {
+      shareBridge.drainDiskInbox(
+        inbox = diskInbox,
+        drainTargetProvider = { ShareIntentBridge.ShareDrainTarget.DurableWorkspace(wsKey27) },
+        isReady = { true },
+        ingestNative = { 0 }, // Simulate failed ingest with no SQLite commit
+        onBatchQuarantined = { quarantinedIds.add(it) },
+      )
+    }
+    checkEq(quarantinedIds, listOf(retryFailBatch.batchId), "seq27 3 failed attempts quarantine batch into invalid/")
+    checkEq(
+      java.io.File(diskInbox.invalidDir, "${retryFailBatch.batchId}.manifest").isFile &&
+        diskInbox.listPendingBatches().isEmpty(),
+      true,
+      "seq27 quarantined retry-fail batch resides in invalid/ with clean inbox",
+    )
+    // Clear any unconsumed item from simulated 0-return ingest so subsequent checks start clean.
+    NativeBridge.nativeShareDrainJson(seq27Handle)
+
+    checkEq(
+      shareBridge.enqueueParsedPayloads(
+        action = "android.intent.action.SEND",
+        mimeType = "image/png",
+        subject = "SQLite Share",
+        text = "https://affine.pro/sqlite-only",
+        streamUris = listOf("content://media/external/images/media/42"),
+        streamBytes = streamBytes,
+        idPrefix = "sql-send",
+      ),
+      2,
+      "seq27 enqueue SQLite default-route share",
+    )
+    val sqlDefaultIngested = NativeBridge.nativeIngestSharedItems(seq27Handle, wsKey27, "", 1_795_900_001_000L)
+    checkEq(sqlDefaultIngested, 2, "seq27 SQLite default-route commits both items")
+    checkEq(
+      NativeBridge.nativeGetActivePageSnapshotJson(seq27Handle),
+      snapOpenDocABefore,
+      "seq27 default SQLite route NEVER double-writes into open writable document A",
+    )
+
+    checkEq(
+      shareBridge.enqueueParsedPayloads(
+        action = "android.intent.action.SEND",
+        mimeType = "text/plain",
+        subject = "Target B",
+        text = "https://affine.pro/only-in-doc-b",
+        streamUris = emptyList(),
+        idPrefix = "sql-doc-b",
+      ),
+      1,
+      "seq27 enqueue explicit target doc B share",
+    )
+    checkEq(
+      NativeBridge.nativeIngestSharedItems(seq27Handle, wsKey27, "doc-target-b", 1_795_900_002_000L),
+      1,
+      "seq27 explicit target doc B committed",
+    )
+    checkEq(
+      NativeBridge.nativeGetActivePageSnapshotJson(seq27Handle),
+      snapOpenDocABefore,
+      "seq27 explicit target doc B leaves open writable document A 100% unchanged",
+    )
+    checkEq(ime27.selectionStart(), 6, "seq27 open document A selectionStart [6, 12) untouched")
+    checkEq(ime27.selectionEnd(), 12, "seq27 open document A selectionEnd [6, 12) untouched")
+
+    // 3) Interleaved consecutive ACTION_SEND image intents (`interleave-a` in flight when `interleave-b` arrives):
+    //    Both must resolve, commit, and survive workspace reopen with exact count == 1 each.
+    var capturedResolveA: ((Map<String, ByteArray>) -> Unit)? = null
+    var capturedResolveB: ((Map<String, ByteArray>) -> Unit)? = null
+    val runInterleavedDrain = {
+      shareBridge.drainStagedQueue(
+        isReady = { true },
+        resolveStreamAsync = { desc, onResolved ->
+          if (desc.idPrefix == "interleave-a") {
+            capturedResolveA = onResolved
+          } else {
+            capturedResolveB = onResolved
+          }
+        },
+        ingestNative = {
+          NativeBridge.nativeIngestSharedItems(seq27Handle, wsKey27, "", 1_795_900_005_000L)
+        },
+      )
+    }
+    shareBridge.stageDescriptor(
+      ShareIntentBridge.PendingShareDescriptor(
+        action = "android.intent.action.SEND",
+        mimeType = "image/png",
+        subject = "Interleave A",
+        text = null,
+        streamUris = listOf("content://media/1"),
+        rawUris = emptyList(),
+        idPrefix = "interleave-a",
+      ),
+    )
+    runInterleavedDrain()
+    checkEq(shareBridge.isResolveInFlight(), true, "seq27 interleave-a stream read is in flight")
+    checkEq(capturedResolveA != null, true, "seq27 interleave-a resolver captured")
+
+    // Arrive via onNewIntent while interleave-a is still reading bytes on background thread!
+    shareBridge.stageDescriptor(
+      ShareIntentBridge.PendingShareDescriptor(
+        action = "android.intent.action.SEND",
+        mimeType = "image/png",
+        subject = "Interleave B",
+        text = null,
+        streamUris = listOf("content://media/2"),
+        rawUris = emptyList(),
+        idPrefix = "interleave-b",
+      ),
+    )
+    runInterleavedDrain()
+    checkEq(shareBridge.stagedIntentCount(), 1, "seq27 interleave-b queued without overwriting interleave-a")
+    checkEq(capturedResolveB == null, true, "seq27 interleave-b waits until interleave-a finishes")
+
+    capturedResolveA!!.invoke(streamBytes)
+    checkEq(capturedResolveB != null, true, "seq27 completing interleave-a automatically launches interleave-b")
+    capturedResolveB!!.invoke(streamBytes)
+    checkEq(shareBridge.isResolveInFlight(), false, "seq27 interleaved queue fully idle after both complete")
+    checkEq(shareBridge.stagedIntentCount(), 0, "seq27 zero staged intents left")
+    checkEq(shareBridge.pendingCount(), 0, "seq27 zero native share_queue items left")
+
+    // Close and reopen SQLite workspace: verify all SQLite docs (`sql-send`, `doc-target-b`, `interleave-a`, `interleave-b`) & SHA-256 blob!
+    checkEq(NativeBridge.nativeStorageClose(seq27Handle, wsKey27), true, "seq27 close SQLite workspace")
+    val reopenedKey27 = NativeBridge.nativeConnectWorkspace(seq27Handle, seq27Dir.absolutePath, "local", "ws-share-27")
+    checkEq(reopenedKey27, wsKey27, "seq27 reopen SQLite workspace")
+    checkEq(
+      !NativeBridge.nativeStorageGetDocB64(seq27Handle, wsKey27, "share-doc-sql-send-0").isNullOrEmpty(),
+      true,
+      "seq27 SQLite persisted share-doc-sql-send-0 across reopen",
+    )
+    checkEq(
+      !NativeBridge.nativeStorageGetDocB64(seq27Handle, wsKey27, "doc-target-b").isNullOrEmpty(),
+      true,
+      "seq27 SQLite persisted explicit doc-target-b across reopen",
+    )
+    checkEq(
+      !NativeBridge.nativeStorageGetDocB64(seq27Handle, wsKey27, "share-doc-interleave-a-img-0").isNullOrEmpty(),
+      true,
+      "seq27 SQLite persisted interleaved intent A across reopen",
+    )
+    checkEq(
+      !NativeBridge.nativeStorageGetDocB64(seq27Handle, wsKey27, "share-doc-interleave-b-img-0").isNullOrEmpty(),
+      true,
+      "seq27 SQLite persisted interleaved intent B across reopen",
+    )
+    val persistedBlobB64 = NativeBridge.nativeStorageGetBlobB64(seq27Handle, wsKey27, expectedBlobKey)
+    checkEq(
+      persistedBlobB64,
+      java.util.Base64.getEncoder().encodeToString(png1x1),
+      "seq27 SQLite persisted exact SHA-256 image bytes in blobs table across reopen",
+    )
+
+    val dupEnqueued = shareBridge.enqueueParsedPayloads(
+      action = "android.intent.action.SEND",
+      mimeType = "image/png",
+      subject = "SQLite Share",
+      text = "https://affine.pro/sqlite-only",
+      streamUris = listOf("content://media/external/images/media/42"),
+      streamBytes = streamBytes,
+      idPrefix = "sql-send",
+    )
+    checkEq(dupEnqueued, 0, "seq27 duplicate share IDs rejected idempotently after ingest")
+  } finally {
+    NativeBridge.nativeDestroyHost(seq27Handle)
+    seq27Dir.deleteRecursively()
+  }
+
+  // Sequence 28: 0.27.5 https://localhost same-signature upgrade + rollback writeback drill.
+  val seq28Handle = NativeBridge.nativeCreateHost()
+  val seq28Dir = java.nio.file.Files.createTempDirectory("affine-0275-drill-").toFile()
+  try {
+    val probePayload = """
+      {
+        "origin": "https://localhost",
+        "length": 4,
+        "keys": ["affine-local-workspace", "theme", "last_workspace_id", "capacitor_noise"],
+        "entries": {
+          "affine-local-workspace": "[\"ws-0275-a\"]",
+          "theme": "dark",
+          "last_workspace_id": "ws-0275-a"
+        }
+      }
+    """.trimIndent()
+    val coordinator28 = AndroidBootstrapCoordinator(
+      handleProvider = { seq28Handle },
+      filesDirProvider = { seq28Dir.absolutePath },
+    )
+    val outcome = coordinator28.completeWithProbePayload(probePayload)
+    checkEq(outcome.imported, true, "seq28 0.27.5 probe imported")
+    checkEq(outcome.connectedWorkspaceKeys.size, 1, "seq28 allowlisted ws-0275-a mounted in place")
+    val writebackJson = NativeBridge.nativePlanLegacyLocalStorageWriteBack(seq28Handle) ?: ""
+    checkEq(writebackJson.contains("ws-0275-a"), true, "seq28 rollback writeback preserves ws-0275-a")
+    checkEq(writebackJson.contains("capacitor_noise"), false, "seq28 rollback writeback never deletes noise key")
+  } finally {
+    NativeBridge.nativeDestroyHost(seq28Handle)
+    seq28Dir.deleteRecursively()
+  }
+
+  println("Kotlin JNI Android host parity check passed (28/28 sequences)")
 }

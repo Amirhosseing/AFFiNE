@@ -8,7 +8,12 @@ enum WorkspaceStorageBridgeError: Error, Equatable {
 }
 
 /// Thin Swift wrapper over the in-place 0.27.5 SQLite WAL C ABI in `affine_mobile_host.h`.
-final class WorkspaceStorageBridge {
+/// Thread-safe: all access to `handle` (including `close()`) is serialized under `lock`.
+final class WorkspaceStorageBridge: @unchecked Sendable {
+  let spaceType: String
+  let peer: String
+  let spaceId: String
+  private let lock = NSLock()
   private var handle: OpaquePointer?
 
   init(
@@ -62,6 +67,9 @@ final class WorkspaceStorageBridge {
     guard let opened else {
       throw WorkspaceStorageBridgeError.openFailed
     }
+    self.spaceType = spaceType
+    self.peer = peer
+    self.spaceId = spaceId
     self.handle = opened
   }
 
@@ -70,19 +78,25 @@ final class WorkspaceStorageBridge {
   }
 
   func close() {
-    if let handle {
-      affine_ios_workspace_close(handle)
+    lock.lock()
+    defer { lock.unlock() }
+    if let current = handle {
       self.handle = nil
+      affine_ios_workspace_close(current)
     }
   }
 
   func readDoc(docId: String) -> Data? {
+    lock.lock()
+    defer { lock.unlock() }
     guard let handle else { return nil }
     let buffer = docId.withCString { affine_ios_workspace_read_doc(handle, $0) }
     return takeBytes(buffer)
   }
 
   func readPageSnapshotJson(docId: String, clientId: UInt64) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
     guard let handle else { return nil }
     let ptr = docId.withCString { affine_ios_workspace_read_page_snapshot_json(handle, $0, clientId) }
     guard let ptr else { return nil }
@@ -99,6 +113,8 @@ final class WorkspaceStorageBridge {
     clientId: UInt64,
     nowMs: Int64
   ) -> Data? {
+    lock.lock()
+    defer { lock.unlock() }
     guard let handle else { return nil }
     let buffer = docId.withCString { cDoc in
       blockId.withCString { cBlock in
@@ -120,6 +136,8 @@ final class WorkspaceStorageBridge {
   }
 
   func exportPendingDiff(docId: String, remoteStateVector: Data? = nil) -> Data? {
+    lock.lock()
+    defer { lock.unlock() }
     guard let handle else { return nil }
     let buffer: AffineIosByteBuffer = docId.withCString { cDoc in
       if let remoteStateVector, !remoteStateVector.isEmpty {
@@ -140,6 +158,8 @@ final class WorkspaceStorageBridge {
     remoteClockMs: Int64,
     localNowMs: Int64
   ) -> Data? {
+    lock.lock()
+    defer { lock.unlock() }
     guard let handle else { return nil }
     let buffer: AffineIosByteBuffer = docId.withCString { cDoc in
       peer.withCString { cPeer in
@@ -161,13 +181,43 @@ final class WorkspaceStorageBridge {
   }
 
   func checkpointPassive() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
     guard let handle else { return false }
     return affine_ios_workspace_checkpoint_passive(handle)
   }
 
   func checkpoint() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
     guard let handle else { return false }
     return affine_ios_workspace_checkpoint(handle)
+  }
+
+  func readBlob(key: String) -> Data? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let handle else { return nil }
+    let buffer = key.withCString { affine_ios_workspace_read_blob(handle, $0) }
+    return takeBytes(buffer)
+  }
+
+  func ingestShareItem(requestJson: String, blobBytes: Data) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let handle else { return nil }
+    let ptr: UnsafeMutablePointer<CChar>? = requestJson.withCString { cReq in
+      if blobBytes.isEmpty {
+        return affine_ios_workspace_ingest_share_item(handle, cReq, nil, 0)
+      }
+      return blobBytes.withUnsafeBytes { raw in
+        let base = raw.bindMemory(to: UInt8.self).baseAddress
+        return affine_ios_workspace_ingest_share_item(handle, cReq, base, blobBytes.count)
+      }
+    }
+    guard let ptr else { return nil }
+    defer { affine_ios_string_free(ptr) }
+    return String(cString: ptr)
   }
 
   private func takeBytes(_ buffer: AffineIosByteBuffer) -> Data? {

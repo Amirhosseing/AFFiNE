@@ -467,6 +467,17 @@ impl PageDocSession {
         index: Option<u64>,
         now_ms: u64,
     ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
+        if self
+            .session
+            .get_map_value(&self.blocks_target, &block_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Err(DocError::InvalidState(format!(
+                "duplicate block id: {block_id}"
+            )));
+        }
         let mut index_had_dups = false;
         if let Some(pid) = parent_id {
             let parent_target = TypeTarget::Path(TypePath::root("blocks").key(pid));

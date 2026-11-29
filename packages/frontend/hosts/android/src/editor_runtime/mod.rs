@@ -280,6 +280,47 @@ impl AndroidEditorRuntime {
         self.read_bool(PlaygroundView::database_readonly, true)
     }
 
+    pub(crate) fn is_page_readonly(&self) -> bool {
+        self.read_bool(PlaygroundView::is_page_readonly, false)
+    }
+
+    pub(crate) fn active_doc_id(&self) -> Option<String> {
+        self.app.update(|cx| {
+            self.view
+                .read_with(cx, |v, _| v.active_doc_id().map(str::to_string))
+                .ok()
+                .flatten()
+        })
+    }
+
+    pub(crate) fn active_page_snapshot_json(&self) -> Option<String> {
+        self.app.update(|cx| {
+            self.view
+                .read_with(cx, |v, _| v.active_page_snapshot_json())
+                .ok()
+                .flatten()
+        })
+    }
+
+    pub(crate) fn append_shared_blocks_preserving_selection(
+        &mut self,
+        items: &[playground::overlays::SharedNoteBlockItem],
+        now_ms: u64,
+    ) -> Vec<String> {
+        let committed = self.app.update(|cx| {
+            self.view
+                .update(cx, |v, w, cx| {
+                    v.append_shared_blocks_preserving_selection(items, now_ms, w, cx)
+                })
+                .unwrap_or_default()
+        });
+        if !committed.is_empty() {
+            let _ = self.dispatcher.drain_ready();
+            self.window.request_frame_now();
+        }
+        committed
+    }
+
     pub(crate) fn set_mode(&mut self, mode: PlaygroundMode) {
         let _ = self.app.update(|cx| {
             let _ = self.view.update(cx, |v, w, cx| v.set_mode(mode, w, cx));

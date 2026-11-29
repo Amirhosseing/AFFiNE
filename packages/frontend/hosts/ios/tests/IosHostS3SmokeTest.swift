@@ -1,7 +1,9 @@
 import CoreGraphics
 import Foundation
 import PDFKit
+import SQLite3
 import UIKit
+import WebKit
 
 func requireS3(_ condition: Bool, _ message: String) {
   if !condition {
@@ -82,15 +84,16 @@ func assertColor(_ px: (UInt8, UInt8, UInt8, UInt8), r: Bool, g: Bool, b: Bool, 
 @main
 struct IosHostS3SmokeTest {
   @MainActor
-  static func main() {
+  static func main() async {
     do {
       try testPdfKitFourPageGeometryAndGuards()
       testTouchOwnershipPartitionAndReadonlyDocPositions()
       testKeyboardAvoidancePerFrameSlideOverAndBackgroundResume()
       testHapticsBridgeDispatchAndBoundedHistory()
       testMetalHostViewControllerEndToEndTextSelectionDragCopyAndMenu()
-      testS6NativeEditorMountImeAndStageOneReadonly()
-      print("ALL 6 SWIFT+RUST S3/S6-IOS SMOKE TESTS PASSED")
+      try await testS6NativeEditorMountImeAndStageOneReadonly()
+      try await test0275SameSignatureWebViewAndSqliteUpgradeRollbackDrill()
+      print("ALL 7 SWIFT+RUST IOS HOST SMOKE TESTS PASSED")
     } catch {
       fputs("UNHANDLED ERROR: \(error)\n", stderr)
       exit(1)
@@ -720,7 +723,7 @@ struct IosHostS3SmokeTest {
   ///    H-S1 zero backingText copy (Markdown `# ` + `[[` -> `@`), H-S2 inputDelegate notifications,
   ///    newline block split & block-start deleteBackward merge, and T1 Stage-1 touch readonly.
   @MainActor
-  static func testS6NativeEditorMountImeAndStageOneReadonly() {
+  static func testS6NativeEditorMountImeAndStageOneReadonly() async throws {
     let vc = MetalHostViewController()
     vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
     vc.loadViewIfNeeded()
@@ -894,7 +897,6 @@ struct IosHostS3SmokeTest {
         "External editor mutation must notify UITextInputDelegate"
       )
       vcSafe.textHostView.inputDelegate = nil
-
       // Code input mode disables autocorrection, autocapitalization, smart quotes, and smart dashes.
       affine_ios_host_reset_empty_doc(safeHandle)
       requireS3(
@@ -950,12 +952,27 @@ struct IosHostS3SmokeTest {
       }
     }
 
-    // Reload showcase document and trigger a real GPU Metal frame render.
-    affine_ios_host_load_showcase_doc(handle)
-    let renderedColor = affine_ios_host_render_frame(handle, 1.0)
-    requireS3(renderedColor != 0, "GPU editor frame render must succeed on showcase doc")
+    // Verify all 3 zero-CocoaPods iOS Native Islands (Atomic SQLite ShareExtension, Paywall, Onboarding/SignIn).
+    requireS3(
+      ShareExtensionBridge.appGroupIdentifier == "group.app.affine.pro"
+        && ShareExtensionBridge.inboxDirectoryName == "ShareInbox"
+        && ShareExtensionBridge.attachmentsDirectoryName == "Attachments"
+        && ShareExtensionBridge.invalidDirectoryName == "Invalid",
+      "ShareExtension must align 1:1 with group.app.affine.pro/ShareInbox/{Attachments,Invalid}"
+    )
+    let tempInbox = FileManager.default.temporaryDirectory
+      .appendingPathComponent("affine-ios-s6-share-\(UUID().uuidString)", isDirectory: true)
+      .appendingPathComponent("ShareInbox", isDirectory: true)
+    let tempShareDocs = FileManager.default.temporaryDirectory
+      .appendingPathComponent("affine-ios-s6-share-docs-\(UUID().uuidString)", isDirectory: true)
+    defer {
+      try? FileManager.default.removeItem(at: tempInbox.deletingLastPathComponent())
+      try? FileManager.default.removeItem(at: tempShareDocs)
+    }
+    try! FileManager.default.createDirectory(at: tempShareDocs, withIntermediateDirectories: true)
+    let shareBridge = ShareExtensionBridge(inboxDirectory: tempInbox)
 
-    // Wave 3 cold-start regression guards:
+    // Cold-start regression guards:
     // (a) Single-tap on prose at cold start (`wants_software_keyboard == false`): UIKit calls
     //     `becomeFirstResponder()` (which initially queries `inputView` -> `emptyInputView`),
     //     immediately followed by `setSelectedTextRange:` placing a collapsed caret on prose ->
@@ -1033,6 +1050,726 @@ struct IosHostS3SmokeTest {
       _ = vcColdRo.textHostView.resignFirstResponder()
     }
 
-    print("PASS [6/6]: S6 iOS native GPU editor mount, safe-area alignment, H-S1/H-S2 IME, block split/merge, UITextInteraction selection, empty-tail tap keyboard raise, and T1 readonly passed")
+    // 1) Real ShareInboxStore layout: ShareInbox/<id>.json + ShareInbox/Attachments/<id>/x.pdf (9 bytes)
+    //    + schemaVersion 1 legacy envelope (no importAttemptId) + schemaVersion 99 future envelope (preserved).
+    let pdf9Bytes = Data("%PDF-1.4\n".utf8)
+    requireS3(pdf9Bytes.count == 9, "test PDF fixture must be 9 bytes")
+    let shareItem = ShareInboxItem(
+      id: "ios-share-1",
+      documentId: "share-doc-url",
+      title: "AFFiNE",
+      content: ShareInboxContent(kind: .url, url: "https://affine.pro", text: nil),
+      target: ShareInboxTarget(
+        workspaceId: "ws-share-1",
+        workspaceFlavour: "local",
+        tagIds: [],
+        collectionId: nil
+      )
+    )
+    let pdfShareItem = ShareInboxItem(
+      id: "ios-share-pdf-1",
+      documentId: "share-doc-pdf",
+      title: "Spec",
+      content: ShareInboxContent(kind: .pdf, url: nil, text: nil),
+      attachments: [
+        ShareInboxAttachment(
+          fileName: "x.pdf",
+          mimeType: "application/pdf",
+          relativePath: "ios-share-pdf-1/x.pdf"
+        ),
+      ]
+    )
+    let staged = try! shareBridge.stageItem(shareItem)
+    let stagedPdf = try! shareBridge.stageItem(
+      pdfShareItem,
+      attachmentBlobs: ["ios-share-pdf-1/x.pdf": pdf9Bytes]
+    )
+    let pdfAttDir = tempInbox.appendingPathComponent("Attachments/ios-share-pdf-1", isDirectory: true)
+    let pdfAttPath = pdfAttDir.appendingPathComponent("x.pdf")
+
+    // Legacy v1 manifest (omits schemaVersion & importAttemptId).
+    let v1ManifestUrl = tempInbox.appendingPathComponent("ios-share-v1.json")
+    let v1Json = """
+      {
+        "id": "ios-share-v1",
+        "documentId": "share-doc-v1",
+        "createdAt": "2026-11-28T10:00:00Z",
+        "title": "Legacy v1",
+        "content": { "kind": "text", "text": "Legacy v1 shared note" }
+      }
+      """
+    try! Data(v1Json.utf8).write(to: v1ManifestUrl, options: .atomic)
+
+    // Future schemaVersion 99 manifest: MUST be skipped and preserved untouched.
+    let v99ManifestUrl = tempInbox.appendingPathComponent("ios-share-v99.json")
+    let v99Json = """
+      {
+        "schemaVersion": 99,
+        "importAttemptId": "future-attempt",
+        "id": "ios-share-v99",
+        "documentId": "share-doc",
+        "createdAt": "2026-11-28T11:00:00Z",
+        "title": "Future",
+        "content": { "kind": "text", "text": "Future format" }
+      }
+      """
+    try! Data(v99Json.utf8).write(to: v99ManifestUrl, options: .atomic)
+
+    requireS3(
+      FileManager.default.fileExists(atPath: staged.path)
+        && FileManager.default.fileExists(atPath: stagedPdf.path)
+        && FileManager.default.fileExists(atPath: pdfAttPath.path)
+        && FileManager.default.fileExists(atPath: v1ManifestUrl.path)
+        && FileManager.default.fileExists(atPath: v99ManifestUrl.path),
+      "ShareExtension fixtures must exist under ShareInbox/<id>.json and ShareInbox/Attachments/<id>/x.pdf"
+    )
+
+    // Precondition gate: unmounted workspace (workspace == nil) MUST consume 0 and leave every file untouched.
+    let unmountedCount = shareBridge.drainAndIngestIntoHost(handle, workspace: nil)
+    requireS3(
+      unmountedCount == 0
+        && FileManager.default.fileExists(atPath: staged.path)
+        && FileManager.default.fileExists(atPath: stagedPdf.path)
+        && FileManager.default.fileExists(atPath: pdfAttPath.path)
+        && FileManager.default.fileExists(atPath: v1ManifestUrl.path)
+        && FileManager.default.fileExists(atPath: v99ManifestUrl.path),
+      "Unmounted workspace must consume 0 items and never touch ShareInbox files"
+    )
+
+    // Mount workspace and consume atomically into SQLite (blobs + updates + share_ingest_receipts).
+    let shareCoord1 = HostBootstrapCoordinator(documentsDirectory: tempShareDocs)
+    try! shareCoord1.applyLocalWorkspaceAllowlist(["ws-share-1"])
+    let shareWs1 = shareCoord1.workspace(id: "ws-share-1")!
+    affine_ios_host_reset_empty_doc(handle)
+    let ingestedCount = shareBridge.drainAndIngestIntoHost(handle, workspace: shareWs1)
+    requireS3(
+      ingestedCount == 3,
+      "ShareExtension must atomically ingest 3 items (URL + 9-byte PDF + v1 text), got \(ingestedCount)"
+    )
+    requireS3(
+      !FileManager.default.fileExists(atPath: staged.path)
+        && !FileManager.default.fileExists(atPath: stagedPdf.path)
+        && !FileManager.default.fileExists(atPath: pdfAttDir.path)
+        && !FileManager.default.fileExists(atPath: v1ManifestUrl.path)
+        && FileManager.default.fileExists(atPath: v99ManifestUrl.path),
+      "ShareExtension cleanup must remove consumed JSON + Attachments/<id>/ dir while preserving schemaVersion 99"
+    )
+    shareCoord1.closeAll()
+
+    // Reopen SQLite workspace: verify exact 9-byte SHA-256 content-addressed blob in `blobs` table AND all 3 blocks in `share-doc`.
+    let shareCoord2 = HostBootstrapCoordinator(documentsDirectory: tempShareDocs)
+    try! shareCoord2.applyLocalWorkspaceAllowlist(["ws-share-1"])
+    let shareWs2 = shareCoord2.workspace(id: "ws-share-1")!
+    let expectedPdfBlobKey = ShareExtensionBridge.sha256Base64Url(pdf9Bytes)
+    requireS3(
+      expectedPdfBlobKey.count == 44,
+      "0.27.5 blob key must be 44-char unpadded base64url SHA-256, got \(expectedPdfBlobKey)"
+    )
+    let readBackBlob = shareWs2.readBlob(key: expectedPdfBlobKey)
+    requireS3(
+      readBackBlob == pdf9Bytes,
+      "Reopened SQLite blobs table must contain exact 9-byte PDF attachment under SHA-256 key, got \(String(describing: readBackBlob?.count))"
+    )
+    let persistedUrlSnap = shareWs2.readPageSnapshotJson(docId: "share-doc-url", clientId: 1) ?? ""
+    let persistedPdfSnap = shareWs2.readPageSnapshotJson(docId: "share-doc-pdf", clientId: 1) ?? ""
+    let persistedV1Snap = shareWs2.readPageSnapshotJson(docId: "share-doc-v1", clientId: 1) ?? ""
+    requireS3(
+      persistedUrlSnap.contains("https://affine.pro")
+        && persistedUrlSnap.contains("affine:bookmark")
+        && persistedPdfSnap.contains(expectedPdfBlobKey)
+        && persistedPdfSnap.contains("affine:attachment")
+        && persistedV1Snap.contains("Legacy v1 shared note"),
+      "Reopened SQLite docs must contain Bookmark URL, SHA-256 Attachment blob reference, and v1 text"
+    )
+    // Active PlaygroundView text must NOT be polluted by unrelated background ShareInbox ingests.
+    let activeEditorRange = vc.textHostView.textRange(
+      from: vc.textHostView.beginningOfDocument,
+      to: vc.textHostView.endOfDocument
+    )
+    let activeEditorText = activeEditorRange.flatMap { vc.textHostView.text(in: $0) } ?? ""
+    requireS3(
+      !activeEditorText.contains("Legacy v1 shared note"),
+      "ShareInbox SQLite ingest must never dual-write into an unrelated open PlaygroundView buffer"
+    )
+
+    // Cloud-targeted or other-workspace share manifests must stay untouched when only ws-share-1 is mounted.
+    let cloudTargetedUrl = try! shareBridge.stageItem(ShareInboxItem(
+      id: "ios-share-cloud-1",
+      documentId: "cloud-doc-1",
+      title: "Cloud Target",
+      content: ShareInboxContent(kind: .text, url: nil, text: "Keep for cloud sync"),
+      target: ShareInboxTarget(
+        workspaceId: "ws-cloud-9",
+        workspaceFlavour: "affine-cloud",
+        tagIds: [],
+        collectionId: nil
+      )
+    ))
+    let skippedCloud = shareBridge.drainAndIngestIntoHost(handle, workspace: shareWs2)
+    requireS3(
+      skippedCloud == 0 && FileManager.default.fileExists(atPath: cloudTargetedUrl.path),
+      "Cloud-targeted ShareInbox manifest must remain untouched when draining local workspace"
+    )
+    try? FileManager.default.removeItem(at: cloudTargetedUrl)
+
+    // Corrupt JSON and invalid URL scheme must be moved into ShareInbox/Invalid/ (zero rescan loop).
+    let corruptUrl = tempInbox.appendingPathComponent("999-corrupt.json")
+    try! "{not-valid-json".data(using: .utf8)!.write(to: corruptUrl)
+    let rejectedUrl = try! shareBridge.stageItem(ShareInboxItem(
+      id: "ios-share-bad",
+      documentId: "share-doc-bad",
+      title: "Bad",
+      content: ShareInboxContent(kind: .url, url: "javascript:alert(1)", text: nil)
+    ))
+    _ = shareBridge.drainAndIngestIntoHost(handle, workspace: shareWs2)
+    requireS3(!FileManager.default.fileExists(atPath: corruptUrl.path), "Corrupt JSON must be moved out of ShareInbox/")
+    requireS3(!FileManager.default.fileExists(atPath: rejectedUrl.path), "Invalid scheme manifest must be moved out of ShareInbox/")
+    requireS3(
+      FileManager.default.fileExists(atPath: shareBridge.invalidDirectory.appendingPathComponent("999-corrupt.json").path),
+      "Corrupt JSON must reside in ShareInbox/Invalid/"
+    )
+
+    // 2) SQLite COMMIT succeeded + first checkpoint_passive failed + retry -> idempotent receipt hit,
+    //    target doc contains text EXACTLY ONCE (zero duplicate paragraphs).
+    let idempItem = ShareInboxItem(
+      id: "ios-share-idemp-1",
+      documentId: "share-doc-idemp",
+      title: "Idempotent",
+      content: ShareInboxContent(kind: .text, url: nil, text: "UNIQUE_IDEMPOTENT_MARKER_42")
+    )
+    let idempFile = try! shareBridge.stageItem(idempItem)
+    var checkpointCalls = 0
+    shareBridge.checkpointHook = { ws in
+      checkpointCalls += 1
+      if checkpointCalls == 1 {
+        return false // Inject first checkpoint_passive failure AFTER SQLite COMMIT succeeded.
+      }
+      return ws.checkpointPassive()
+    }
+    let firstAttempt = shareBridge.drainAndIngestIntoHost(handle, workspace: shareWs2)
+    requireS3(firstAttempt == 1, "First attempt commits SQLite tx before checkpoint failure (got \(firstAttempt))")
+    requireS3(
+      FileManager.default.fileExists(atPath: idempFile.path),
+      "Failed checkpoint_passive must leave manifest intact for idempotent retry"
+    )
+    let retryAttempt = shareBridge.drainAndIngestIntoHost(handle, workspace: shareWs2)
+    shareBridge.checkpointHook = nil
+    requireS3(retryAttempt == 0, "Retry must hit share_ingest_receipts idempotently (0 newly inserted), got \(retryAttempt)")
+    requireS3(!FileManager.default.fileExists(atPath: idempFile.path), "Successful retry checkpoint must clean up manifest")
+    let snapAfterRetry = shareWs2.readPageSnapshotJson(docId: "share-doc-idemp", clientId: 1) ?? ""
+    let markerOccurrences = snapAfterRetry.components(separatedBy: "UNIQUE_IDEMPOTENT_MARKER_42").count - 1
+    requireS3(
+      markerOccurrences == 1,
+      "Idempotent retry after checkpoint failure must insert text EXACTLY once, got \(markerOccurrences) in \(snapAfterRetry)"
+    )
+    shareCoord2.closeAll()
+
+    // 3) StoreKit 2 expiration & revocation reconciliation (`0.27.5` `PricingConfiguration` IDs):
+    //    purchase -> persisted Verified -> restart -> currentEntitlements=[] clears disk & Rust ->
+    //    re-purchase -> revocationDate != nil revokes immediately & deletes disk cache.
+    let tempEntitlementFile = FileManager.default.temporaryDirectory
+      .appendingPathComponent("affine-ios-s6-paywall-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: tempEntitlementFile) }
+    let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
+    let futureExp = Date(timeIntervalSince1970: 1_800_086_400)
+    let paywall1 = AffinePaywallBridge(entitlementFileUrl: tempEntitlementFile)
+    paywall1.attach(host: handle, now: fixedNow)
+    requireS3(
+      paywall1.syncProductsPayload(host: handle, payload: [[
+        "product_id": "app.affine.pro.Monthly",
+        "display_name": "AFFiNE Pro",
+        "display_price": "$9.99",
+      ]]),
+      "AffinePaywall must accept allowlisted 0.27.5 StoreKit 2 product"
+    )
+    requireS3(paywall1.beginPurchase(host: handle, productId: "app.affine.pro.Monthly"), "beginPurchase")
+    let activeSnap = PaywallEntitlementSnapshot(
+      transactionId: "tx-ios-1",
+      productId: "app.affine.pro.Monthly",
+      jwsRepresentation: "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+      expirationDate: futureExp,
+      revocationDate: nil
+    )
+    requireS3(
+      paywall1.applyVerifiedTransactionUpdate(activeSnap, host: handle, now: fixedNow),
+      "AffinePaywall must verify active JWS entitlement and persist to disk"
+    )
+    requireS3(paywall1.stateJson(host: handle).contains("verified"), "Paywall state must be verified")
+    requireS3(FileManager.default.fileExists(atPath: tempEntitlementFile.path), "Entitlement cache must exist on disk")
+
+    // Restart fresh host: restore persisted entitlement, then reconcile against empty currentEntitlements = [].
+    let vcFreshPaywall = MetalHostViewController()
+    vcFreshPaywall.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+    vcFreshPaywall.loadViewIfNeeded()
+    let paywall2 = AffinePaywallBridge(entitlementFileUrl: tempEntitlementFile)
+    paywall2.attach(host: vcFreshPaywall.hostPointer!, now: fixedNow)
+    let restoredPaywallJson = paywall2.stateJson(host: vcFreshPaywall.hostPointer!)
+    requireS3(
+      restoredPaywallJson.contains("verified")
+        && restoredPaywallJson.contains("tx-ios-1")
+        && restoredPaywallJson.contains("app.affine.pro.Monthly"),
+      "Restarted host must restore active persisted StoreKit 2 entitlement + product_id (got \(restoredPaywallJson))"
+    )
+    requireS3(
+      paywall2.reconcileCurrentEntitlements([], host: vcFreshPaywall.hostPointer!, now: fixedNow),
+      "Reconciling empty currentEntitlements must succeed"
+    )
+    let clearedPaywallJson = paywall2.stateJson(host: vcFreshPaywall.hostPointer!)
+    requireS3(
+      !clearedPaywallJson.contains("\"phase\":\"verified\"")
+        && clearedPaywallJson.contains("\"verified_transaction_id\":null")
+        && !FileManager.default.fileExists(atPath: tempEntitlementFile.path),
+      "Empty currentEntitlements must revoke Rust state and delete stale disk cache (got \(clearedPaywallJson))"
+    )
+
+    // Re-purchase and receive a verified transaction update with revocationDate != nil -> immediate revoke.
+    requireS3(
+      paywall2.applyVerifiedTransactionUpdate(activeSnap, host: vcFreshPaywall.hostPointer!, now: fixedNow),
+      "Re-applying active entitlement must succeed"
+    )
+    let revokedSnap = PaywallEntitlementSnapshot(
+      transactionId: "tx-ios-1",
+      productId: "app.affine.pro.Monthly",
+      jwsRepresentation: "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+      expirationDate: futureExp,
+      revocationDate: fixedNow
+    )
+    requireS3(
+      paywall2.applyVerifiedTransactionUpdate(revokedSnap, host: vcFreshPaywall.hostPointer!, now: fixedNow),
+      "Applying revoked transaction update must succeed"
+    )
+    let revokedPaywallJson = paywall2.stateJson(host: vcFreshPaywall.hostPointer!)
+    requireS3(
+      !revokedPaywallJson.contains("\"phase\":\"verified\"")
+        && revokedPaywallJson.contains("\"verified_transaction_id\":null")
+        && paywall2.activeEntitlements.isEmpty
+        && !FileManager.default.fileExists(atPath: tempEntitlementFile.path),
+      "Revoked transaction update must immediately clear Rust state and disk cache (got \(revokedPaywallJson))"
+    )
+
+    // Unknown product with lexically earlier transactionId ("000-unknown") alongside valid Monthly ("tx-ios-1")
+    // must be filtered out BEFORE persistence and primary selection (never masking valid subscription).
+    let unknownSnap = PaywallEntitlementSnapshot(
+      transactionId: "000-unknown",
+      productId: "com.unknown.unlisted.item",
+      jwsRepresentation: "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+      expirationDate: futureExp,
+      revocationDate: nil
+    )
+    requireS3(
+      paywall2.reconcileCurrentEntitlements([unknownSnap, activeSnap], host: vcFreshPaywall.hostPointer!, now: fixedNow),
+      "reconcileCurrentEntitlements must succeed when unknown product coexists with valid Monthly"
+    )
+    let coexistingJson = paywall2.stateJson(host: vcFreshPaywall.hostPointer!)
+    requireS3(
+      coexistingJson.contains("\"phase\":\"verified\"")
+        && coexistingJson.contains("tx-ios-1")
+        && !coexistingJson.contains("000-unknown")
+        && paywall2.activeEntitlements.keys.sorted() == ["tx-ios-1"],
+      "Unknown product must never mask valid subscription or enter activeEntitlements (got \(coexistingJson))"
+    )
+
+    // Disk persistence failure rollback: pointing entitlementFileUrl at an existing directory causes atomic write
+    // to fail and MUST leave both Swift memory and Rust paywall state untouched.
+    let unwritableDirUrl = FileManager.default.temporaryDirectory
+      .appendingPathComponent("affine-ios-paywall-unwritable-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: unwritableDirUrl, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: unwritableDirUrl) }
+    let paywallUnwritable = AffinePaywallBridge(entitlementFileUrl: unwritableDirUrl)
+    requireS3(
+      !paywallUnwritable.applyVerifiedTransactionUpdate(activeSnap, host: handle, now: fixedNow),
+      "Disk write failure must fail applyVerifiedTransactionUpdate"
+    )
+    requireS3(
+      paywallUnwritable.activeEntitlements.isEmpty,
+      "Disk write failure must roll back in-memory activeEntitlements"
+    )
+
+    requireS3(
+      vc.handleIncomingUrl(URL(string: "affine://share-inbox")!),
+      "MetalHostViewController.handleIncomingUrl must route affine://share-inbox deep links"
+    )
+
+    // Verify WorkspaceStorageBridge lock safety under concurrent background FFI + main-actor close().
+    do {
+      let raceDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("affine-ios-ws-lock-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: raceDir, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: raceDir) }
+      let raceBridge = try WorkspaceStorageBridge(
+        spaceType: "workspace",
+        peer: "local",
+        spaceId: "ws-lock-drill",
+        allowlistedLocalIds: ["ws-lock-drill"],
+        documentsDirectory: raceDir
+      )
+      let bgTask = Task.detached(priority: .utility) {
+        for i in 0..<24 {
+          _ = raceBridge.checkpointPassive()
+          _ = raceBridge.readDoc(docId: "doc-\(i)")
+        }
+      }
+      raceBridge.close()
+      await bgTask.value
+      requireS3(raceBridge.readDoc(docId: "doc-0") == nil, "closed WorkspaceStorageBridge must return nil safely")
+    }
+
+    // Narrow-bridge OnboardingSignInBridge two-stage state machine via MetalHostViewController.handleIncomingUrl:
+    requireS3(vc.onboardingSignIn.beginOAuth(host: handle, csrfState: "state-token-999"), "beginOAuth")
+    requireS3(
+      !vc.handleIncomingUrl(URL(string: "affine://auth/callback?code=c1&state=bad")!),
+      "OAuth callback via MetalHostViewController.handleIncomingUrl must reject CSRF mismatch"
+    )
+    requireS3(
+      vc.handleIncomingUrl(URL(string: "affine://auth/callback?code=c1&state=state-token-999")!),
+      "OAuth callback via MetalHostViewController.handleIncomingUrl must accept matching CSRF state"
+    )
+    let pendingOAuthJson = vc.onboardingSignIn.stateJson(host: handle)
+    requireS3(
+      pendingOAuthJson.contains("pending_exchange")
+        && pendingOAuthJson.contains("\"authenticated_subject\":null"),
+      "OAuth callback must enter pending_exchange before session confirmation (got \(pendingOAuthJson))"
+    )
+    requireS3(
+      vc.onboardingSignIn.failSessionExchange(host: handle, reason: "simulated exchange error"),
+      "failSessionExchange must reset onboarding state"
+    )
+    requireS3(
+      vc.onboardingSignIn.stateJson(host: handle).contains("sign_in_choice"),
+      "Failed session exchange must reset onboarding state to sign_in_choice"
+    )
+    requireS3(vc.onboardingSignIn.beginOAuth(host: handle, csrfState: "state-token-retry"), "retry beginOAuth")
+    requireS3(
+      vc.handleIncomingUrl(URL(string: "affine://auth/callback?code=c2&state=state-token-retry")!),
+      "Retry OAuth callback URL must be accepted"
+    )
+    requireS3(
+      vc.onboardingSignIn.confirmSessionExchange(host: handle, subject: "usr-verified-1"),
+      "confirmSessionExchange must succeed"
+    )
+    let confirmedOAuthJson = vc.onboardingSignIn.stateJson(host: handle)
+    requireS3(
+      confirmedOAuthJson.contains("\"stage\":\"completed\"")
+        && confirmedOAuthJson.contains("usr-verified-1"),
+      "Onboarding must reach completed with confirmed subject (got \(confirmedOAuthJson))"
+    )
+    requireS3(
+      vc.onboardingSignIn.completeAppleCredential(
+        host: handle,
+        userIdentifier: "apple-user-1",
+        identityTokenJws: "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2ln"
+      ),
+      "completeAppleCredential must accept compact 3-segment JWS into pending_exchange"
+    )
+    requireS3(
+      vc.onboardingSignIn.stateJson(host: handle).contains("pending_exchange"),
+      "Apple credential must enter pending_exchange before confirmation"
+    )
+    requireS3(
+      vc.onboardingSignIn.confirmSessionExchange(host: handle, subject: "usr-apple-1")
+        && vc.onboardingSignIn.stateJson(host: handle).contains("usr-apple-1"),
+      "Apple sign-in must confirm verified subject"
+    )
+
+    // Reload showcase document, trigger light & dark GPU frames, and verify iOS dark chrome sync.
+    affine_ios_host_load_showcase_doc(handle)
+    let lightClear = vc.renderFrameNow(timestamp: 1.0)
+    requireS3(
+      lightClear != 0 && !affine_ios_host_is_dark_theme(handle)
+        && vc.overrideUserInterfaceStyle == .light
+        && vc.preferredStatusBarStyle == .darkContent,
+      "Light theme frame must sync light clearColor and light UIUserInterfaceStyle (clear=\(String(format: "0x%08X", lightClear)))"
+    )
+    affine_ios_host_set_dark_theme(handle, true)
+    let darkClear = vc.renderFrameNow(timestamp: 1.1)
+    let darkR = Double((darkClear >> 24) & 0xFF) / 255.0
+    let darkG = Double((darkClear >> 16) & 0xFF) / 255.0
+    let darkB = Double((darkClear >> 8) & 0xFF) / 255.0
+    let darkLuma = 0.2126 * darkR + 0.7152 * darkG + 0.0722 * darkB
+    requireS3(
+      darkClear != 0
+        && darkClear != 0xFAFA_FCFF
+        && darkLuma < 0.35
+        && affine_ios_host_is_dark_theme(handle)
+        && vc.overrideUserInterfaceStyle == .dark
+        && vc.preferredStatusBarStyle == .lightContent
+        && vc.textHostView.keyboardAppearance == .dark,
+      "Dark theme must sync dark clearColor (got \(String(format: "0x%08X", darkClear)), luma=\(darkLuma)), .dark overrideUserInterfaceStyle, .lightContent status bar, and .dark keyboard"
+    )
+    affine_ios_host_set_dark_theme(handle, false)
+    let restoredLight = vc.renderFrameNow(timestamp: 1.2)
+    requireS3(
+      restoredLight != 0
+        && !affine_ios_host_is_dark_theme(handle)
+        && vc.overrideUserInterfaceStyle == .light
+        && vc.preferredStatusBarStyle == .darkContent,
+      "Restoring light theme must flip overrideUserInterfaceStyle back to .light"
+    )
+
+    print("PASS [6/7]: iOS native GPU editor mount, safe-area alignment, H-S1/H-S2 IME, block split/merge, UITextInteraction selection, empty-tail tap keyboard raise, native islands, and T1 readonly passed")
+  }
+
+  /// 7. Real WKWebView + real `<Documents>/workspaces/workspace/local/<spaceId>.db` 0.27.5
+  ///    same-signature upgrade -> in-place edit -> rollback write-back -> old-shell readback drill.
+  @MainActor
+  static func test0275SameSignatureWebViewAndSqliteUpgradeRollbackDrill() async throws {
+    let tmpDocs = FileManager.default.temporaryDirectory
+      .appendingPathComponent("affine-ios-0275-drill-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDocs, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDocs) }
+
+    // 1) Seed 0.27.5 SQLite workspace (`<Documents>/workspaces/workspace/local/ws-0275-drill.db`)
+    //    directly via raw `SQLite3` + genuine JavaScript `Yjs` (`yjs-npm-13.6.21`) V1 binary updates
+    //    (zero new-host `WorkspaceStorageBridge` touched before upgrade!) AND 0.27.5 Capacitor
+    //    WKWebView localStorage on `capacitor://localhost` (zero IDB).
+    let dbDir = tmpDocs
+      .appendingPathComponent("workspaces/workspace/local", isDirectory: true)
+    try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+    let dbFile = dbDir.appendingPathComponent("ws-0275-drill.db")
+    do {
+      var rawDb: OpaquePointer?
+      let openRc = sqlite3_open_v2(
+        dbFile.path,
+        &rawDb,
+        SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+        nil
+      )
+      requireS3(openRc == SQLITE_OK && rawDb != nil, "raw SQLite3 open for 0.27.5 seed must succeed")
+      defer { sqlite3_close(rawDb) }
+      let ddl = """
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE _sqlx_migrations (
+          version BIGINT PRIMARY KEY,
+          description TEXT NOT NULL,
+          installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          success BOOLEAN NOT NULL,
+          checksum BLOB NOT NULL,
+          execution_time BIGINT NOT NULL
+        );
+        INSERT INTO _sqlx_migrations VALUES
+          (1, 'init_v2', '2026-11-28 12:00:00', 1, X'a1f0a1496ba1d1ff1689fc234514b13e7501ce5a3891b5943a75300b20e68444444ae71a1a80f40e46ccee2fc9e2af1a', 1),
+          (2, 'add_blob_sync', '2026-11-28 12:00:00', 1, X'c40244fec04822d74db419bead8486db435bb52d1f0214e4ddcc8928f4444475c7be8f96cee4c4383fd21b866fffd630', 1),
+          (3, 'add_idx_snapshots', '2026-11-28 12:00:00', 1, X'c13e51745e6f2d3e49f01fc82df68e88e91feabfa0a28507d658bb85b4c5cb81354ac8b23eb1038b175b1ae66311980a', 1),
+          (4, 'add_indexer_sync', '2026-11-28 12:00:00', 1, X'eeb9b2d07c3827f326feaed6651f587f177c2312c701d72f321c2d1a132bcd962fc914b39b12a34694003033bf29882b', 1),
+          (5, 'workspace_inventory', '2026-11-28 12:00:00', 1, X'c47dc6bc54f25ad6395edbf231a84399c64d0b497aabcb4ab65d9f6a2f0fd8100c423e13524b8cd3b7c6b960192601b8', 1);
+        CREATE TABLE "meta" (space_id VARCHAR PRIMARY KEY NOT NULL);
+        CREATE TABLE "snapshots" (
+          doc_id VARCHAR PRIMARY KEY NOT NULL,
+          data BLOB NOT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+          updated_at TIMESTAMP NOT NULL
+        );
+        CREATE TABLE "updates" (
+          doc_id VARCHAR NOT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+          data BLOB NOT NULL,
+          PRIMARY KEY (doc_id, created_at)
+        );
+        CREATE TABLE "clocks" (
+          doc_id VARCHAR PRIMARY KEY NOT NULL,
+          timestamp TIMESTAMP NOT NULL
+        );
+        CREATE TABLE "blobs" (
+          key VARCHAR PRIMARY KEY NOT NULL,
+          data BLOB NOT NULL,
+          mime VARCHAR NOT NULL,
+          size INTEGER NOT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+          deleted_at TIMESTAMP
+        );
+        CREATE TABLE "peer_clocks" (
+          peer VARCHAR NOT NULL,
+          doc_id VARCHAR NOT NULL,
+          remote_clock TIMESTAMP NOT NULL DEFAULT 0,
+          pulled_remote_clock TIMESTAMP NOT NULL DEFAULT 0,
+          pushed_clock TIMESTAMP NOT NULL DEFAULT 0,
+          inventory_kind TEXT,
+          lifecycle TEXT,
+          lifecycle_changed_at INTEGER,
+          pending_create BOOLEAN NOT NULL DEFAULT FALSE,
+          inventory_ready BOOLEAN NOT NULL DEFAULT FALSE,
+          cache_token INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (peer, doc_id)
+        );
+        CREATE INDEX peer_clocks_doc_id ON peer_clocks (doc_id);
+        CREATE TABLE "peer_blob_sync" (
+          peer VARCHAR NOT NULL,
+          blob_id VARCHAR NOT NULL,
+          uploaded_at TIMESTAMP,
+          PRIMARY KEY (peer, blob_id)
+        );
+        CREATE INDEX peer_blob_sync_peer ON peer_blob_sync (peer);
+        CREATE TABLE idx_snapshots (
+          index_name TEXT PRIMARY KEY NOT NULL,
+          data BLOB NOT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+        );
+        CREATE TABLE "indexer_sync" (
+          doc_id VARCHAR PRIMARY KEY NOT NULL,
+          indexed_clock TIMESTAMP NOT NULL DEFAULT 0,
+          indexer_version INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO meta (space_id) VALUES ('ws-0275-drill');
+        """
+      requireS3(sqlite3_exec(rawDb, ddl, nil, nil, nil) == SQLITE_OK, "0.27.5 schema DDL must succeed")
+
+      // Genuine JavaScript Yjs (13.6.x) V1 updates for root workspace `ws-0275-drill` & page `doc-0275` (`para-0275-1` = "Seeded in 0.27.5"):
+      let yjsRootV1 = Data(
+        base64Encoded: "AQcFACcBBG1ldGEFcGFnZXMABwAFAAEoAAUBAmlkAXcIZG9jLTAyNzUoAAUBBXRpdGxlAXcUMC4yNy41IEV4aXN0aW5nIE5vdGUoAAUBCmNyZWF0ZURhdGUBe0J6IiMYOAAAJwAFAQR0YWdzACkBBnNwYWNlcwhkb2MtMDI3NQhkb2MtMDI3NXYAAA=="
+      )!
+      let yjsPageV1 = Data(
+        base64Encoded: "AR8FACcBBmJsb2NrcwlwYWdlLTAyNzUBKAAFAAZzeXM6aWQBdwlwYWdlLTAyNzUoAAUAC3N5czpmbGF2b3VyAXcLYWZmaW5lOnBhZ2UoAAUAC3N5czp2ZXJzaW9uAX0CJwAFAApwcm9wOnRpdGxlAgQABQQUMC4yNy41IEV4aXN0aW5nIE5vdGUnAAUADHN5czpjaGlsZHJlbgAIAAUZAncMc3VyZmFjZS0wMjc1dwlub3RlLTAyNzUnAQZibG9ja3MMc3VyZmFjZS0wMjc1ASgABRwGc3lzOmlkAXcMc3VyZmFjZS0wMjc1KAAFHAtzeXM6Zmxhdm91cgF3DmFmZmluZTpzdXJmYWNlKAAFHAtzeXM6dmVyc2lvbgF9BScABRwMc3lzOmNoaWxkcmVuACcABRwNcHJvcDplbGVtZW50cwEnAQZibG9ja3MJbm90ZS0wMjc1ASgABSIGc3lzOmlkAXcJbm90ZS0wMjc1KAAFIgtzeXM6Zmxhdm91cgF3C2FmZmluZTpub3RlKAAFIgtzeXM6dmVyc2lvbgF9ASgABSIJcHJvcDp4eXdoAXcNWzAsMCw4MDAsNDAwXSgABSIKcHJvcDppbmRleAF3AmEwKAAFIhBwcm9wOmRpc3BsYXlNb2RlAXcEYm90aCcABSIMc3lzOmNoaWxkcmVuAAgABSkBdwtwYXJhLTAyNzUtMScBBmJsb2NrcwtwYXJhLTAyNzUtMQEoAAUrBnN5czppZAF3C3BhcmEtMDI3NS0xKAAFKwtzeXM6Zmxhdm91cgF3EGFmZmluZTpwYXJhZ3JhcGgoAAUrC3N5czp2ZXJzaW9uAX0BKAAFKwlwcm9wOnR5cGUBdwR0ZXh0JwAFKwlwcm9wOnRleHQCBAAFMBBTZWVkZWQgaW4gMC4yNy41JwAFKwxzeXM6Y2hpbGRyZW4AAA=="
+      )!
+      let seedRows: [(String, String, Data)] = [
+        ("ws-0275-drill", "2026-11-28 12:00:01.000", yjsRootV1),
+        ("doc-0275", "2026-11-28 12:00:02.000", yjsPageV1),
+      ]
+      let sqlTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+      for (docId, tsText, bin) in seedRows {
+        var stmt: OpaquePointer?
+        requireS3(
+          sqlite3_prepare_v2(rawDb, "INSERT INTO updates (doc_id, created_at, data) VALUES (?1, ?2, ?3);", -1, &stmt, nil) == SQLITE_OK,
+          "prepare INSERT INTO updates"
+        )
+        _ = docId.withCString { sqlite3_bind_text(stmt, 1, $0, -1, sqlTransient) }
+        _ = tsText.withCString { sqlite3_bind_text(stmt, 2, $0, -1, sqlTransient) }
+        _ = bin.withUnsafeBytes { raw in
+          sqlite3_bind_blob(stmt, 3, raw.baseAddress, Int32(bin.count), sqlTransient)
+        }
+        requireS3(sqlite3_step(stmt) == SQLITE_DONE, "step INSERT INTO updates for \(docId)")
+        sqlite3_finalize(stmt)
+
+        var clkStmt: OpaquePointer?
+        requireS3(
+          sqlite3_prepare_v2(rawDb, "INSERT INTO clocks (doc_id, timestamp) VALUES (?1, ?2);", -1, &clkStmt, nil) == SQLITE_OK,
+          "prepare INSERT INTO clocks"
+        )
+        _ = docId.withCString { sqlite3_bind_text(clkStmt, 1, $0, -1, sqlTransient) }
+        _ = tsText.withCString { sqlite3_bind_text(clkStmt, 2, $0, -1, sqlTransient) }
+        requireS3(sqlite3_step(clkStmt) == SQLITE_DONE, "step INSERT INTO clocks for \(docId)")
+        sqlite3_finalize(clkStmt)
+      }
+      requireS3(sqlite3_exec(rawDb, "PRAGMA wal_checkpoint(FULL);", nil, nil, nil) == SQLITE_OK, "0.27.5 seed WAL checkpoint")
+    }
+
+    let probeHostWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    probeHostWindow.rootViewController = UIViewController()
+    probeHostWindow.makeKeyAndVisible()
+    defer { probeHostWindow.isHidden = true }
+
+    // 1b) Deterministic fail-closed probe timeout test (0ms wall-clock via injected timeoutScheduler):
+    //     when LegacyLocalStorageProbe fails/times out, HostBootstrapCoordinator MUST fail closed
+    //     (`imported == false`, `canCreateDefaultWorkspace == false`, zero SQLite mounts or deletions)
+    //     and remain retryable on next launch.
+    do {
+      let failingProbe = LegacyLocalStorageProbe(
+        timeoutScheduler: { _, onTimeout in
+          onTimeout()
+          return {}
+        },
+        hostWindowProvider: { probeHostWindow }
+      )
+      let failClosedCoord = HostBootstrapCoordinator(documentsDirectory: tmpDocs, probe: failingProbe)
+      var sawTimeout = false
+      do {
+        _ = try await failClosedCoord.bootstrapFromLegacyStorage()
+      } catch let err as LegacyLocalStorageProbeError where err == .timedOut {
+        sawTimeout = true
+      }
+      requireS3(sawTimeout, "Deterministic probe timeout must throw LegacyLocalStorageProbeError.timedOut")
+      requireS3(
+        !failClosedCoord.imported
+          && !failClosedCoord.canCreateDefaultWorkspace
+          && failClosedCoord.mountedWorkspacesSnapshot().isEmpty
+          && failClosedCoord.allowlistedLocalIds.isEmpty
+          && failClosedCoord.lastSnapshot == nil
+          && FileManager.default.fileExists(atPath: dbFile.path),
+        "Timed-out LegacyLocalStorageProbe must fail closed with imported=false, canCreateDefaultWorkspace=false, zero mounts, and untouched legacy DB"
+      )
+      requireS3(
+        probeHostWindow.subviews.allSatisfy { !($0 is WKWebView) },
+        "LegacyLocalStorageProbe.finish() must detach hidden WKWebView from host window even on timeout"
+      )
+    }
+
+    let probe = LegacyLocalStorageProbe(hostWindowProvider: { probeHostWindow })
+    let seeded = try await probe.writeBackLegacyLocalStorage(
+      set: [
+        "affine-local-workspace": "[\"ws-0275-drill\"]",
+        "theme": "light",
+        "last_workspace_id": "ws-0275-drill",
+      ],
+      remove: []
+    )
+    requireS3(seeded.origin == "capacitor://localhost" && seeded.idbAccessCount == 0, "0.27.5 seed must run on capacitor://localhost with 0 IDB")
+    requireS3(
+      probeHostWindow.subviews.allSatisfy { !($0 is WKWebView) },
+      "LegacyLocalStorageProbe.finish() must detach hidden WKWebView from host window after writeBack"
+    )
+
+    // 2) New host captures real WKWebView sentinel, mounts `<Documents>/workspaces/workspace/local/ws-0275-drill.db` in place, edits existing doc & checkpoints WAL.
+    let coordinator = HostBootstrapCoordinator(documentsDirectory: tmpDocs, probe: probe)
+    let disp = try await coordinator.bootstrapFromLegacyStorage()
+    requireS3(
+      coordinator.imported && !coordinator.canCreateDefaultWorkspace,
+      "Bootstrapped existing user must set imported=true and canCreateDefaultWorkspace=false"
+    )
+    requireS3(disp.status == "existing_user" && disp.state.localWorkspaceIds == ["ws-0275-drill"], "new host must import ws-0275-drill from real WKWebView")
+    guard let ws = coordinator.workspace(id: "ws-0275-drill") else {
+      requireS3(false, "ws-0275-drill must mount in place")
+      return
+    }
+    let missingEdit = ws.editParagraphText(
+      docId: "non-existent-doc",
+      blockId: "p-1",
+      utf16Index: 0,
+      deleteLen: 0,
+      insertText: "must fail",
+      clientId: 7,
+      nowMs: 1_795_880_000_000
+    )
+    requireS3(missingEdit == nil, "editParagraphText must fail on non-existent document instead of auto-creating")
+    let editBytes = ws.editParagraphText(
+      docId: "doc-0275",
+      blockId: "para-0275-1",
+      utf16Index: 0,
+      deleteLen: 16,
+      insertText: "Edited in native 0.28",
+      clientId: 7,
+      nowMs: 1_795_880_000_000
+    )
+    requireS3(editBytes != nil && !editBytes!.isEmpty, "in-place SQLite edit on seeded 0.27.5 block must emit CRDT update")
+    requireS3(coordinator.checkpointAllPassive(), "PASSIVE WAL checkpoint must succeed")
+
+    // 3) Add a new local workspace & plan rollback write-back -> write back to real WKWebView.
+    try coordinator.applyLocalWorkspaceAllowlist(["ws-0275-drill", "ws-0275-added"])
+    let plan = try coordinator.buildRollbackWriteBackPlan()
+    requireS3(
+      (plan.set["affine-local-workspace"] ?? "").contains("ws-0275-added"),
+      "rollback writeback plan must include ws-0275-added"
+    )
+    let writtenBack = try await probe.writeBackLegacyLocalStorage(set: plan.set, remove: plan.remove)
+    requireS3(writtenBack.idbAccessCount == 0, "rollback writeback must keep idbAccessCount == 0")
+    coordinator.closeAll()
+
+    // 4) Simulated old 0.27.5 shell reads back from real WKWebView + re-opens in-place SQLite DB.
+    let oldShellReadback = try await probe.capture()
+    requireS3(
+      (oldShellReadback.entries["affine-local-workspace"] ?? "").contains("ws-0275-drill")
+        && (oldShellReadback.entries["affine-local-workspace"] ?? "").contains("ws-0275-added"),
+      "old 0.27.5 WKWebView must read back both original and added workspaces"
+    )
+    let verifyCoord = HostBootstrapCoordinator(documentsDirectory: tmpDocs)
+    try verifyCoord.applyLocalWorkspaceAllowlist(["ws-0275-drill"])
+    let reopenedWs = verifyCoord.workspace(id: "ws-0275-drill")
+    let reopenedDiff = reopenedWs?.exportPendingDiff(docId: "doc-0275", remoteStateVector: nil)
+    let reopenedSnap = reopenedWs?.readPageSnapshotJson(docId: "doc-0275", clientId: 7) ?? ""
+    requireS3(
+      reopenedDiff != nil && !reopenedDiff!.isEmpty && reopenedSnap.contains("Edited in native 0.28"),
+      "old 0.27.5 SQLite workspace must preserve native-edited doc content intact (snap=\(reopenedSnap))"
+    )
+    verifyCoord.closeAll()
+
+    print("PASS [7/7]: 0.27.5 real WKWebView + in-place SQLite same-signature upgrade & rollback readback drill passed")
   }
 }

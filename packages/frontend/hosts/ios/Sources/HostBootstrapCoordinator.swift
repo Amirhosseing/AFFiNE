@@ -26,16 +26,24 @@ enum HostBootstrapError: Error, Equatable {
 /// rollback write-back planning -> background `PASSIVE` WAL checkpoints.
 @MainActor
 final class HostBootstrapCoordinator {
-  private let probe = LegacyLocalStorageProbe()
+  private let probe: LegacyLocalStorageProbe
   private let documentsDirectory: URL?
+  private(set) var imported: Bool = false
   private(set) var allowlistedLocalIds: [String] = []
   private(set) var lastFailedMountIds: [String] = []
   private(set) var lastSnapshot: LegacyLocalStorageSnapshot?
   private(set) var importedStateJson: String?
   private var activeWorkspaces: [String: WorkspaceStorageBridge] = [:]
 
-  init(documentsDirectory: URL? = nil) {
+  /// True only after legacy storage bootstrap completed cleanly with zero local workspaces.
+  /// Remains false when `LegacyLocalStorageProbe` fails or times out (fail-closed).
+  var canCreateDefaultWorkspace: Bool {
+    imported && lastFailedMountIds.isEmpty && allowlistedLocalIds.isEmpty
+  }
+
+  init(documentsDirectory: URL? = nil, probe: LegacyLocalStorageProbe? = nil) {
     self.documentsDirectory = documentsDirectory
+    self.probe = probe ?? LegacyLocalStorageProbe()
   }
 
   /// Run the one-shot legacy `capacitor://localhost` probe and mount allowlisted local workspaces.
@@ -74,6 +82,7 @@ final class HostBootstrapCoordinator {
     lastSnapshot = snapshot
     importedStateJson = stateJson
     try reconcileActiveWorkspaces(disposition.state.localWorkspaceIds)
+    imported = true
     return disposition
   }
 
@@ -118,6 +127,10 @@ final class HostBootstrapCoordinator {
 
   func workspace(id: String) -> WorkspaceStorageBridge? {
     activeWorkspaces[id]
+  }
+
+  func mountedWorkspacesSnapshot() -> [String: WorkspaceStorageBridge] {
+    activeWorkspaces
   }
 
   /// Non-blocking `PRAGMA wal_checkpoint(PASSIVE)` across all active workspaces on background entry.

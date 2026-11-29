@@ -489,6 +489,8 @@ final class MetalHostView: UIView, UITextInput {
     set {}
   }
 
+  var keyboardAppearance: UIKeyboardAppearance = .default
+
   func syncCodeInputTraitsIfNeeded() {
     let next = wantsCodeInput
     if next != lastWantsCodeInput {
@@ -1643,7 +1645,6 @@ final class MetalHostView: UIView, UITextInput {
       _ = resignFirstResponder()
     }
   }
-
   override func didMoveToWindow() {
     super.didMoveToWindow()
     onDidMoveToWindow?()
@@ -1816,6 +1817,9 @@ final class MetalHostViewController:
   private let textRenderingBridge = TextRenderingBridge()
   private let hapticsBridge = HapticsBridge()
   private let bootstrapCoordinator = HostBootstrapCoordinator()
+  private let shareExtensionBridge = ShareExtensionBridge()
+  private let paywallBridge = AffinePaywallBridge()
+  private let onboardingSignInBridge = OnboardingSignInBridge()
   private var editorMetalLayer: CAMetalLayer?
   private var textInteraction: UITextInteraction?
   private var textInteractionIsReadonly = false
@@ -1857,6 +1861,7 @@ final class MetalHostViewController:
   )
   private(set) var lastBootstrapError: Error?
   private var bootstrapCompleted = false
+  private var bootstrapTask: Task<Void, Never>?
   private var hostHandle: OpaquePointer?
   private var displayLink: CADisplayLink?
   private var displayLinkProxy: DisplayLinkProxy?
@@ -1867,6 +1872,60 @@ final class MetalHostViewController:
   var haptics: HapticsBridge { hapticsBridge }
   var textRenderer: TextRenderingBridge { textRenderingBridge }
   var hostPointer: OpaquePointer? { hostHandle }
+  var shareExtension: ShareExtensionBridge { shareExtensionBridge }
+  var paywall: AffinePaywallBridge { paywallBridge }
+  var onboardingSignIn: OnboardingSignInBridge { onboardingSignInBridge }
+
+  /// Routes incoming `affine://auth/callback?...` and `affine://share-inbox` URLs from `SceneDelegate`
+  /// without exposing any raw host pointers outside the view controller.
+  @discardableResult
+  func handleIncomingUrl(_ url: URL) -> Bool {
+    guard let handle = hostHandle else {
+      return false
+    }
+    guard url.scheme?.lowercased() == "affine" else {
+      return false
+    }
+    let hostComponent = url.host?.lowercased() ?? ""
+    if hostComponent == "share-inbox" {
+      drainPendingShareInboxInBackground()
+      affine_ios_host_request_frame(handle)
+      wakeDisplayLink()
+      return true
+    }
+    guard hostComponent == "auth" else {
+      return false
+    }
+    let handled = onboardingSignInBridge.handleOAuthCallbackUrl(url, host: handle)
+    if handled {
+      affine_ios_host_request_frame(handle)
+      wakeDisplayLink()
+    }
+    return handled
+  }
+
+  private func drainPendingShareInboxInBackground() {
+    guard bootstrapCompleted else {
+      return
+    }
+    let preferredWorkspaceId = bootstrapCoordinator.lastSnapshot?.entries["last_workspace_id"]
+    let activeWorkspace = preferredWorkspaceId.flatMap { bootstrapCoordinator.workspace(id: $0) }
+      ?? bootstrapCoordinator.allowlistedLocalIds
+        .compactMap { bootstrapCoordinator.workspace(id: $0) }
+        .first
+    let mountedMap = bootstrapCoordinator.mountedWorkspacesSnapshot()
+    shareExtensionBridge.drainInBackground(
+      workspace: activeWorkspace,
+      mountedWorkspaces: mountedMap,
+      onMainThreadCompletion: { [weak self] (ingested: Int) in
+        guard let self, ingested > 0, let handle = self.hostHandle else {
+          return
+        }
+        affine_ios_host_request_frame(handle)
+        self.wakeDisplayLink()
+      }
+    )
+  }
 
   override func loadView() {
     let root = UIView()
@@ -1921,6 +1980,7 @@ final class MetalHostViewController:
         hostView.layer.insertSublayer(metalLayer, at: 0)
         editorMetalLayer = metalLayer
       }
+      paywallBridge.attach(host: handle)
     }
     applyClearColor(TextRenderingBridge.defaultClearColorRgba)
 
@@ -1931,6 +1991,9 @@ final class MetalHostViewController:
 
     hostView.onDidMoveToWindow = { [weak self] in
       self?.attachSystemGestureObservers()
+      if let self, self.view.window != nil {
+        self.retryBootstrapIfNeeded()
+      }
     }
     hostView.onQuerySystemGestureActive = { [weak self] in
       self?.isSystemSelectionGestureActive ?? false
@@ -1970,7 +2033,9 @@ final class MetalHostViewController:
     }
     observeNotifications()
     startDisplayLink()
-    retryBootstrapIfNeeded()
+    if view.window != nil {
+      retryBootstrapIfNeeded()
+    }
   }
 
   private func installTextInteraction(readonly: Bool) {
@@ -1998,17 +2063,20 @@ final class MetalHostViewController:
 
   @MainActor
   func retryBootstrapIfNeeded() {
-    guard !bootstrapCompleted else {
+    guard !bootstrapCompleted, bootstrapTask == nil else {
       return
     }
-    Task { @MainActor [weak self] in
+    bootstrapTask = Task { @MainActor [weak self] in
       guard let self else {
         return
       }
+      defer { self.bootstrapTask = nil }
       do {
         _ = try await self.bootstrapCoordinator.bootstrapFromLegacyStorage()
+        guard !Task.isCancelled else { return }
         self.lastBootstrapError = nil
         self.bootstrapCompleted = true
+        self.drainPendingShareInboxInBackground()
       } catch {
         self.lastBootstrapError = error
       }
@@ -2081,6 +2149,8 @@ final class MetalHostViewController:
   }
 
   deinit {
+    bootstrapTask?.cancel()
+    bootstrapTask = nil
     timerWakeWorkItem?.cancel()
     timerWakeWorkItem = nil
     displayLink?.invalidate()
@@ -2097,6 +2167,9 @@ final class MetalHostViewController:
         handle,
         AffineClipboardProvider(write_json: nil, read_json: nil, user_data: nil)
       )
+      MainActor.assumeIsolated {
+        paywallBridge.detach()
+      }
       textRenderingBridge.detach()
       pdfRendererBridge.detach(from: handle)
       hapticsBridge.detach(from: handle)
@@ -2122,10 +2195,34 @@ final class MetalHostViewController:
       view.window?.backgroundColor = bg
     }
     let expectedStyle: UIUserInterfaceStyle = textRenderingBridge.isDarkCanvas ? .dark : .light
-    if overrideUserInterfaceStyle != expectedStyle || textRenderingBridge.isDarkCanvas != wasDark {
+    let targetKeyboard: UIKeyboardAppearance = textRenderingBridge.isDarkCanvas ? .dark : .light
+    if overrideUserInterfaceStyle != expectedStyle
+      || textRenderingBridge.isDarkCanvas != wasDark
+      || hostView.keyboardAppearance != targetKeyboard
+    {
       overrideUserInterfaceStyle = expectedStyle
+      view.overrideUserInterfaceStyle = expectedStyle
+      hostView.overrideUserInterfaceStyle = expectedStyle
+      view.window?.overrideUserInterfaceStyle = expectedStyle
+      if hostView.keyboardAppearance != targetKeyboard {
+        hostView.keyboardAppearance = targetKeyboard
+        if hostView.isFirstResponder {
+          hostView.reloadInputViews()
+        }
+      }
       setNeedsStatusBarAppearanceUpdate()
     }
+  }
+
+  /// Renders one dirty frame immediately and syncs background/dark-chrome appearance.
+  @discardableResult
+  func renderFrameNow(timestamp: Double = CACurrentMediaTime()) -> UInt32 {
+    guard let handle = hostHandle else { return 0 }
+    let clearRgba = affine_ios_host_render_frame(handle, timestamp)
+    if clearRgba != 0 {
+      applyClearColor(clearRgba)
+    }
+    return clearRgba
   }
 
   private var isSystemSelectionGestureActive: Bool {
@@ -2493,6 +2590,8 @@ final class MetalHostViewController:
   }
 
   @objc private func handleWillEnterForeground() {
+    shareExtensionBridge.resetFailedBackoff()
+    drainPendingShareInboxInBackground()
     if let handle = hostHandle {
       affine_ios_host_request_frame(handle)
     }

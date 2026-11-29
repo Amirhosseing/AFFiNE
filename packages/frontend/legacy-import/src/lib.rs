@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod drill;
 pub mod sentinel;
 pub mod writeback;
 

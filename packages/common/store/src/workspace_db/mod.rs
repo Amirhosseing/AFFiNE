@@ -1,4 +1,5 @@
 pub mod root_doc;
+pub mod share_destinations;
 pub mod tables;
 
 pub use root_doc::{
