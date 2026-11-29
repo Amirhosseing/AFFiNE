@@ -38,6 +38,8 @@ pub struct BlockFlow {
     pub embeds_shielded: bool,
     /// Optional container-level default text color override (used by `affine:edgeless-text`).
     pub text_color_override: Option<Hsla>,
+    /// Transient `(block_id, width, height)` preview during an interactive Page `affine:image` resize drag.
+    pub image_resize_preview: Option<(String, f32, f32)>,
 }
 
 pub(super) struct FlowPass<'a> {
@@ -60,6 +62,7 @@ pub(super) struct FlowPass<'a> {
     pub(super) embed_states: &'a HashMap<String, EmbedCardState>,
     pub(super) embeds_shielded: bool,
     pub(super) text_color_override: Option<Hsla>,
+    pub(super) image_resize_preview: Option<(&'a str, f32, f32)>,
     pub(super) blocks: Vec<FlowBlock>,
     pub(super) stats: FlowStats,
     pub(super) y: f32,
@@ -164,6 +167,10 @@ impl BlockFlow {
             embed_states: &self.embed_states,
             embeds_shielded: self.embeds_shielded,
             text_color_override: self.text_color_override,
+            image_resize_preview: self
+                .image_resize_preview
+                .as_ref()
+                .map(|(id, w, h)| (id.as_str(), *w, *h)),
             blocks: Vec::new(),
             stats: FlowStats::default(),
             y: 0.0,
@@ -274,6 +281,10 @@ impl BlockFlow {
             embed_states: &self.embed_states,
             embeds_shielded: self.embeds_shielded,
             text_color_override: self.text_color_override,
+            image_resize_preview: self
+                .image_resize_preview
+                .as_ref()
+                .map(|(id, w, h)| (id.as_str(), *w, *h)),
             blocks: Vec::new(),
             stats: FlowStats::default(),
             y: 0.0,
@@ -451,6 +462,10 @@ impl<'a> FlowPass<'a> {
                 }
             ) && !node.children.is_empty()
                 && self.local_collapsed.contains(&node.id);
+            let image_preview_sig = self
+                .image_resize_preview
+                .filter(|(id, _, _)| *id == node.id)
+                .map(|(_, w, h)| (w.to_bits(), h.to_bits()));
             let fingerprint = (
                 &node.content,
                 node.children.is_empty(),
@@ -468,6 +483,7 @@ impl<'a> FlowPass<'a> {
                     table_focused,
                     embed_card_state,
                     local_collapsed,
+                    image_preview_sig,
                 ),
             );
             let body = self.body(&node.id, &fingerprint, |pass| {

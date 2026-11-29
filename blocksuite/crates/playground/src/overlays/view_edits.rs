@@ -228,8 +228,32 @@ impl PlaygroundView {
                 command,
                 typed,
             } => self.run_slash_command(&block_id, command, typed, window, cx),
-            DocEdit::Bookmark { block_id, url } => {
-                self.insert_bookmark_after_block(&block_id, url, window, cx)
+            DocEdit::Bookmark {
+                block_id,
+                url,
+                remove_empty_block,
+            } => self.insert_bookmark_after_block_with(
+                &block_id,
+                url,
+                remove_empty_block,
+                window,
+                cx,
+            ),
+            DocEdit::SetCaption { block_id, caption } => {
+                let before = self.selection_snapshot();
+                let page = self.page_mut()?;
+                page.stop_capturing()?;
+                let commit = page.set_block_caption(&block_id, &caption, now)?;
+                if commit.is_some()
+                    && let Some(before) = before
+                {
+                    page.set_undo_selection_snapshot(before)?;
+                }
+                page.stop_capturing()?;
+                self.editor.last_typing = None;
+                self.did_edit(commit, None, window, cx);
+                self.editor.reveal = false;
+                Ok(())
             }
             DocEdit::ReorderMany {
                 parent_id,
@@ -424,6 +448,12 @@ impl PlaygroundView {
         }
         if command == SlashCommand::LinkedDoc {
             return self.run_linked_doc_slash_command(block_id, offset, strip, window, cx);
+        }
+        if matches!(
+            command,
+            SlashCommand::Image | SlashCommand::Bookmark | SlashCommand::Attachment
+        ) {
+            return self.run_media_slash_command(block_id, node, command, strip, window, cx);
         }
         if matches!(
             command,

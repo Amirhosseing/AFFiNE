@@ -577,7 +577,16 @@ impl FlowPass<'_> {
                 width: image_width,
                 height: image_height,
                 caption,
-            } => self.image_body(source_id, *image_width, *image_height, caption, width),
+                text_align,
+            } => self.image_body(
+                &node.id,
+                source_id,
+                *image_width,
+                *image_height,
+                *text_align,
+                caption,
+                width,
+            ),
             BlockContent::Bookmark {
                 url,
                 title,

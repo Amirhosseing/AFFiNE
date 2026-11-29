@@ -298,7 +298,11 @@ void test('mermaid and typst worker errors fail pending requests instead of stal
       'register_font',
       'typst worker must receive registered web fonts before its first compile'
     );
-    assert.equal(env.workers[2].posted[1].source, '= Hello');
+    assert.ok(
+      env.workers[2].posted[1].source.includes(
+        '#show math.equation: set text(font: "New Computer Modern Math")'
+      ) && env.workers[2].posted[1].source.endsWith('= Hello')
+    );
     env.workers[2].emit('messageerror', {});
     assert.equal(
       env.workers[2].terminated,
@@ -316,7 +320,7 @@ void test('mermaid and typst worker errors fail pending requests instead of stal
     );
     assert.equal(env.workers[3].posted.length, 2);
     assert.equal(env.workers[3].posted[0].op, 'register_font');
-    assert.equal(env.workers[3].posted[1].source, '= Retry');
+    assert.ok(env.workers[3].posted[1].source.endsWith('= Retry'));
   } finally {
     env.restore();
   }

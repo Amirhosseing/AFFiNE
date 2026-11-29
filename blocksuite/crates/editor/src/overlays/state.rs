@@ -167,6 +167,7 @@ impl Overlays {
                         self.link_popup().and_then(|popup| popup.rect),
                         self.open_toolbar().and_then(|toolbar| toolbar.rect),
                         self.open_toolbar().and_then(|toolbar| toolbar.submenu_rect),
+                        self.image_toolbar_rect,
                         self.equation_editor().and_then(|editor| editor.rect),
                         self.bookmark_prompt().and_then(|prompt| prompt.rect),
                         self.context_menu().and_then(|menu| menu.rect),
@@ -473,6 +474,10 @@ impl Overlays {
                 self.open_bookmark_prompt(block_id.clone(), now_ms);
                 effects.redraw = true;
             }
+            OverlayEvent::OpenCaptionPrompt { block_id } => {
+                self.open_caption_for_block(block_id, scene, now_ms);
+                effects.redraw = true;
+            }
             OverlayEvent::BookmarkApply => self.apply_bookmark(now_ms, &mut effects),
             OverlayEvent::CloseBookmarkPrompt => {
                 if self.close_bookmark_prompt_at(now_ms) {
@@ -514,6 +519,10 @@ impl Overlays {
             | OverlayEvent::LinkPopupAction(_)
             | OverlayEvent::KeyboardToolbar(_)
             | OverlayEvent::InsertImageBytes { .. }
+            | OverlayEvent::InsertAttachmentBytes { .. }
+            | OverlayEvent::SelectImageBlock(_)
+            | OverlayEvent::ImageResizeStart { .. }
+            | OverlayEvent::ImageToolbarAction { .. }
             | OverlayEvent::FocusTableCell { .. }
             | OverlayEvent::TableCellMouseDown { .. }
             | OverlayEvent::AttachmentPdfPage { .. }

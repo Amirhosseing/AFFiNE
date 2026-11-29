@@ -25,8 +25,14 @@ struct RawWorkerState {
 
 impl RawWorkerState {
     fn new() -> Self {
+        #[cfg_attr(not(feature = "typst"), allow(unused_mut))]
+        let mut engine = PreviewEngine::new(CacheLimits::MOBILE_DEFAULT);
+        #[cfg(feature = "typst")]
+        {
+            let _ = engine.register_font(crate::NEW_CM_MATH_OTF.to_vec());
+        }
         Self {
-            engine: PreviewEngine::new(CacheLimits::MOBILE_DEFAULT),
+            engine,
             input: Vec::new(),
             output: Vec::new(),
         }
@@ -341,15 +347,15 @@ pub fn affine_worker_output_u32(word_index: usize) -> u32 {
     })
 }
 
-#[cfg(all(test, feature = "mermaid"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::build_test_font_pool;
 
+    #[cfg(feature = "mermaid")]
     #[test]
     fn mermaid_opcode_theme_tags_render_distinct_light_dark_svg() {
         let mut state = RawWorkerState::new();
-        for blob in build_test_font_pool().font_blobs() {
+        for blob in crate::test_support::build_test_font_pool().font_blobs() {
             state.engine.register_font(blob.to_vec()).unwrap();
         }
         let mut render = |theme_tag: u8| {
@@ -365,5 +371,26 @@ mod tests {
             assert!(frame[1..].starts_with(b"<svg"));
         }
         assert_ne!(light, dark);
+    }
+
+    #[cfg(feature = "typst")]
+    #[test]
+    fn typst_opcode_renders_math_equations_with_bundled_new_cm_math_font() {
+        let mut state = RawWorkerState::new();
+        for blob in crate::test_support::build_test_font_pool().font_blobs() {
+            state.engine.register_font(blob.to_vec()).unwrap();
+        }
+        let src = b"#set page(width: auto, height: auto, margin: 8pt)\n$ sum_(i=1)^n x_i^2 = frac(a + b, sqrt(c)) $";
+        state.input = [&[4_u8, 0, 0, 0, 0][..], &src[..]].concat();
+        let frame = state
+            .dispatch()
+            .expect("typst worker must shape bare $...$ math equations");
+        assert_eq!(frame[0], 1);
+        assert_eq!(
+            u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]),
+            1
+        );
+        let svg = std::str::from_utf8(&frame[5..]).unwrap();
+        assert!(svg.contains("<svg") && svg.contains("<path"));
     }
 }

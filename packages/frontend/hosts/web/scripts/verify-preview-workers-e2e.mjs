@@ -357,7 +357,10 @@ try {
   assert.ok(monoReg.result.faceCount >= 1);
   const typstRes = await typstWorker.rpc({
     id: 6,
-    source: '= Hello Static Font\n`mono`',
+    source:
+      '#set page(width: auto, height: auto, margin: 8pt)\n' +
+      '#show math.equation: set text(font: "New Computer Modern Math")\n' +
+      '= Hello Static Font\n`mono`\n$ x = (-b plus.minus sqrt(b^2 - 4 a c)) / (2 a) $',
     pageIndex: 0,
   });
   assert.equal(typstRes.ok, true, `typst worker failed: ${typstRes.error}`);

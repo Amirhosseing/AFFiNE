@@ -521,6 +521,7 @@ fn keyboard_toolbar_0275_local_dates_image_picker_bookmark_prompt_and_table_gate
                             caption,
                             width,
                             height,
+                            ..
                         } if caption == "Picked photo" => {
                             let ready =
                                 matches!(v.images.get(&source_id), Some(ImageSlot::Ready(_)));

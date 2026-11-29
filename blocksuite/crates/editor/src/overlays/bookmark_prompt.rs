@@ -16,29 +16,77 @@ const BOOKMARK_CANCEL_WIDTH: f32 = 56.0;
 const BOOKMARK_PAD: f32 = 6.0;
 const BOOKMARK_GAP: f32 = 4.0;
 
-/// Floating URL input prompt opened by the mobile keyboard toolbar's `Bookmark` action.
+/// Mode of the single-line block prompt (`Bookmark` URL creation or `Caption` editing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BookmarkPromptKind {
+    /// Insert an `affine:bookmark` card after `block_id` (optionally replacing an empty
+    /// Slash-trigger paragraph).
+    BookmarkUrl { remove_empty_block: bool },
+    /// Edit `prop:caption` on `block_id` (`initial` skips no-op writes).
+    Caption { initial: String },
+}
+
+/// Floating single-line prompt shared by `Bookmark` URL insertion and `Caption` editing.
 /// Cancelling (`Escape`, `Cancel`, outside press, or empty/invalid URL) writes zero blocks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BookmarkPrompt {
     pub block_id: String,
+    pub kind: BookmarkPromptKind,
     pub input: LinkBar,
     pub(super) presence: Presence,
     pub(super) rect: Option<FlowRect>,
 }
 
 impl Overlays {
-    /// Active bookmark URL prompt, if open (not closing).
+    /// Active bookmark URL or caption prompt, if open (not closing).
     pub fn bookmark_prompt(&self) -> Option<&BookmarkPrompt> {
         self.bookmark.as_ref().filter(|p| !p.presence.closing)
     }
 
-    /// Mutable access to the open bookmark URL prompt.
+    /// Mutable access to the open bookmark URL or caption prompt.
     pub fn bookmark_prompt_mut(&mut self) -> Option<&mut BookmarkPrompt> {
         self.bookmark.as_mut().filter(|p| !p.presence.closing)
     }
 
     /// Open and focus the bookmark URL prompt anchored to `block_id`.
     pub fn open_bookmark_prompt(&mut self, block_id: String, now_ms: f64) {
+        self.open_bookmark_prompt_with(block_id, false, now_ms);
+    }
+
+    /// Open and focus the bookmark URL prompt anchored to `block_id`, optionally removing
+    /// `block_id` when it is an empty Slash-trigger paragraph once confirmed.
+    pub fn open_bookmark_prompt_with(
+        &mut self,
+        block_id: String,
+        remove_empty_block: bool,
+        now_ms: f64,
+    ) {
+        self.open_single_line_prompt(
+            block_id,
+            BookmarkPromptKind::BookmarkUrl { remove_empty_block },
+            String::new(),
+            now_ms,
+        );
+    }
+
+    /// Open and focus the block caption editor anchored to `block_id` with `initial` text.
+    pub fn open_caption_prompt(&mut self, block_id: String, initial: String, now_ms: f64) {
+        let seed = initial.clone();
+        self.open_single_line_prompt(
+            block_id,
+            BookmarkPromptKind::Caption { initial },
+            seed,
+            now_ms,
+        );
+    }
+
+    fn open_single_line_prompt(
+        &mut self,
+        block_id: String,
+        kind: BookmarkPromptKind,
+        initial_text: String,
+        now_ms: f64,
+    ) {
         self.close_slash(now_ms);
         self.close_linked_doc(now_ms);
         self.close_link_field();
@@ -47,9 +95,13 @@ impl Overlays {
             Some(existing) => existing.presence.reopened(now_ms),
             None => Presence::opening(now_ms),
         };
+        let mut input = LinkBar::new(initial_text);
+        let end = input.text().encode_utf16().count();
+        input.input.select(end..end);
         self.bookmark = Some(BookmarkPrompt {
             block_id,
-            input: LinkBar::new(String::new()),
+            kind,
+            input,
             presence,
             rect: None,
         });
@@ -76,18 +128,36 @@ impl Overlays {
             return;
         };
         let raw = prompt.input.clone().into_committed_text();
-        let url = if raw.trim().starts_with('/') {
-            String::new()
-        } else {
-            normalize_url(&raw)
-        };
-        if url.starts_with("http://") || url.starts_with("https://") {
-            effects.edits.push(DocEdit::Bookmark {
-                block_id: prompt.block_id.clone(),
-                url,
-            });
+        let block_id = prompt.block_id.clone();
+        match &prompt.kind {
+            BookmarkPromptKind::BookmarkUrl { remove_empty_block } => {
+                let remove_empty_block = *remove_empty_block;
+                let url = if raw.trim().starts_with('/') {
+                    String::new()
+                } else {
+                    normalize_url(&raw)
+                };
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    effects.edits.push(DocEdit::Bookmark {
+                        block_id,
+                        url,
+                        remove_empty_block,
+                    });
+                }
+            }
+            BookmarkPromptKind::Caption { initial } => {
+                let trimmed = raw.trim().to_string();
+                if trimmed != *initial {
+                    effects.edits.push(DocEdit::SetCaption {
+                        block_id,
+                        caption: trimmed,
+                    });
+                }
+            }
         }
-        prompt.presence.close(now_ms);
+        if let Some(prompt) = self.bookmark_prompt_mut() {
+            prompt.presence.close(now_ms);
+        }
         effects.redraw = true;
     }
 
@@ -212,6 +282,22 @@ impl Overlays {
                 palette.brand.opacity(0.22),
             ));
         }
+        let (placeholder, snap_root, snap_input, snap_apply, snap_cancel) = match &prompt.kind {
+            BookmarkPromptKind::BookmarkUrl { .. } => (
+                "Paste or type a bookmark link",
+                "overlay.bookmark_prompt",
+                "overlay.bookmark_prompt.input",
+                "overlay.bookmark_prompt.apply",
+                "overlay.bookmark_prompt.cancel",
+            ),
+            BookmarkPromptKind::Caption { .. } => (
+                "Write a caption",
+                "overlay.caption_prompt",
+                "overlay.caption_prompt.input",
+                "overlay.caption_prompt.apply",
+                "overlay.caption_prompt.cancel",
+            ),
+        };
         inner = inner.child(if text.is_empty() {
             div()
                 .absolute()
@@ -222,7 +308,7 @@ impl Overlays {
                 .items_center()
                 .whitespace_nowrap()
                 .text_color(palette.placeholder)
-                .child("Paste or type a bookmark link")
+                .child(placeholder)
         } else {
             div()
                 .absolute()
@@ -284,10 +370,7 @@ impl Overlays {
             .items_center()
             .overflow_hidden()
             .text_size(px(TYPOGRAPHY.font_xs_px))
-            .snapshot(
-                "overlay.bookmark_prompt.input",
-                Some("overlay.bookmark_prompt"),
-            )
+            .snapshot(snap_input, Some(snap_root))
             .snapshot_focused(true)
             .snapshot_text(text)
             .child(inner);
@@ -305,10 +388,7 @@ impl Overlays {
             .justify_center()
             .text_size(px(TYPOGRAPHY.font_xs_px))
             .font_weight(FontWeight::MEDIUM)
-            .snapshot(
-                "overlay.bookmark_prompt.apply",
-                Some("overlay.bookmark_prompt"),
-            )
+            .snapshot(snap_apply, Some(snap_root))
             .snapshot_text("Apply")
             .child("Apply");
 
@@ -325,10 +405,7 @@ impl Overlays {
             .justify_center()
             .text_size(px(TYPOGRAPHY.font_xs_px))
             .font_weight(FontWeight::MEDIUM)
-            .snapshot(
-                "overlay.bookmark_prompt.cancel",
-                Some("overlay.bookmark_prompt"),
-            )
+            .snapshot(snap_cancel, Some(snap_root))
             .snapshot_text("Cancel")
             .child("Cancel");
 
@@ -354,7 +431,7 @@ impl Overlays {
             .border_color(palette.border)
             .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
             .opacity(progress)
-            .snapshot("overlay.bookmark_prompt", Some("root.canvas"))
+            .snapshot(snap_root, Some("root.canvas"))
             .snapshot_focused(interactive)
             .child(field)
             .child(apply)

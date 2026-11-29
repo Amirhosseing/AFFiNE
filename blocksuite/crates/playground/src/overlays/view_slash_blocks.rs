@@ -295,6 +295,8 @@ impl PlaygroundView {
         let keep_multi = child_ids.len() > 1 || self.editor.block_selection.len() > 1;
         self.did_edit(commit, None, window, cx);
         if keep_multi {
+            self.editor.block_selection_anchor = child_ids.first().cloned();
+            self.editor.block_selection_focus = child_ids.last().cloned();
             self.editor.block_selection = child_ids;
         }
         self.announce_selection(cx);
@@ -480,6 +482,66 @@ impl PlaygroundView {
         page.stop_capturing()?;
         self.editor.last_typing = None;
         self.did_edit(commit, None, window, cx);
+        Ok(())
+    }
+
+    /// Execute `SlashCommand::Image`, `SlashCommand::Bookmark`, or `SlashCommand::Attachment`:
+    /// strips any typed `/query` from `block_id` immediately without inserting premature empty blocks,
+    /// then opens the URL prompt or triggers the host media/attachment file picker.
+    pub(super) fn run_media_slash_command(
+        &mut self,
+        block_id: &str,
+        node: &BlockNode,
+        command: SlashCommand,
+        strip: Option<(u64, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult {
+        let remaining_empty = node.children.is_empty()
+            && match &node.content {
+                BlockContent::Paragraph { text, .. } => {
+                    let total = text.plain.encode_utf16().count() as u64;
+                    let stripped = strip.map_or(0, |(_, len)| len);
+                    total <= stripped
+                }
+                _ => false,
+            };
+        if let Some((slash, len)) = strip {
+            let before = self.selection_snapshot();
+            let now = self.now_ms(cx) as u64;
+            let page = self.page_mut()?;
+            page.stop_capturing()?;
+            let commit = page.remove_text(block_id, "prop:text", slash, len, now)?;
+            if commit.is_some()
+                && let Some(before) = before
+            {
+                page.set_undo_selection_snapshot(before)?;
+            }
+            page.stop_capturing()?;
+            self.editor.selection = Some(DocumentSelection::caret(DocPoint::new(block_id, slash)));
+            self.editor.last_typing = None;
+            self.did_edit(commit, Some(block_id), window, cx);
+        }
+        match command {
+            SlashCommand::Bookmark => {
+                let now_ms = self.now_ms(cx);
+                self.overlays.open_bookmark_prompt_with(
+                    block_id.to_string(),
+                    remaining_empty,
+                    now_ms,
+                );
+                cx.notify();
+            }
+            SlashCommand::Image => {
+                self.pending_media_anchor = Some((block_id.to_string(), remaining_empty));
+                self.trigger_image_picker_from_toolbar(cx);
+            }
+            SlashCommand::Attachment => {
+                self.pending_media_anchor = Some((block_id.to_string(), remaining_empty));
+                self.trigger_attachment_picker(cx);
+            }
+            _ => {}
+        }
         Ok(())
     }
 

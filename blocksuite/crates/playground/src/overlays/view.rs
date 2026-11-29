@@ -48,6 +48,7 @@ impl PlaygroundView {
         local_collapsed: &'a std::collections::BTreeSet<String>,
     ) -> OverlayScene<'a> {
         let focused_code_block = self.focused_code_block_id(layout);
+        let selected_image_block = self.selected_image_block_id(layout);
         let avail_win_h =
             (self.window_size.1 - self.ime_insets.last_bottom).max(crate::TOPBAR_HEIGHT);
         let bottom_toolbar_inset = self.overlays.keyboard_toolbar_reserved_height(avail_win_h);
@@ -62,6 +63,7 @@ impl PlaygroundView {
             direction,
             form_factor: self.form_factor,
             focused_code_block,
+            selected_image_block,
             selection,
             screen_transform,
             suppress_floating_format_buttons: self.native_selection_ui,
@@ -131,6 +133,8 @@ impl PlaygroundView {
         match &event {
             OverlayEvent::SetSelection(selection) => {
                 self.editor.dragging = false;
+                self.pending_media_anchor = None;
+                self.cancel_image_resize_drag();
                 self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
                 self.overlays.close_link_field();
                 self.overlays.close_equation_editor();
@@ -158,7 +162,7 @@ impl PlaygroundView {
                         // Peers stop showing the caret, and a typed slash menu has no
                         // caret left to filter by.
                         self.editor.selection = None;
-                        self.editor.block_selection.clear();
+                        self.clear_block_selection_fields();
                         self.overlays.set_keyboard_toolbar_visible(false);
                         self.announce_selection(cx);
                         self.sync_slash_trigger(cx);
@@ -378,9 +382,11 @@ impl PlaygroundView {
             self.equation_snapshot = None;
         }
         self.sync_link_input(input, window, cx);
+        self.pending_media_anchor = None;
+        self.cancel_image_resize_drag();
         self.editor.slash_trigger = None;
         self.editor.linked_doc_trigger = None;
-        self.editor.block_selection.clear();
+        self.clear_block_selection_fields();
         if self.is_touch_host()
             && self
                 .hit_expanded_control_halo(

@@ -45,6 +45,9 @@ impl PlaygroundView {
             self.on_edgeless_pointer_move(event, window, cx);
             return;
         }
+        if self.mode == PlaygroundMode::Page && self.update_image_resize_drag(mx, pressed, cx) {
+            return;
+        }
         if self.mode == PlaygroundMode::Page && self.overlays.dragged_block().is_none() {
             if self.table_cell.as_ref().is_some_and(|c| c.dragging) {
                 self.table_cell_mouse_move(event, window, cx);
@@ -68,6 +71,7 @@ impl PlaygroundView {
             cx.notify();
         }
         let _ = self.database_authoring_mouse_up(window, cx);
+        self.finish_image_resize_drag(window, cx);
         if let Some(cell) = self.table_cell.as_mut() {
             cell.dragging = false;
         }

@@ -101,6 +101,11 @@ impl PlaygroundView {
         self.sync_keyboard_toolbar_state();
     }
 
+    /// Override the host file-picker callback triggered by the Slash `/attachment` (`/file`) command.
+    pub fn set_attachment_picker(&mut self, picker: Option<crate::ImagePickerFn>) {
+        self.attachment_picker = picker;
+    }
+
     /// Enqueue a content-addressed blob for room upload and retain it until the relay confirms
     /// `2xx` storage, retrying on scheduler backoff or reconnect after transient failures.
     pub(crate) fn queue_blob_upload(

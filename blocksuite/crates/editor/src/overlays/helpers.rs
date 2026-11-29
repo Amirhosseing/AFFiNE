@@ -173,9 +173,49 @@ impl Overlays {
         false
     }
 
+    /// Whether the pointer is on the drag handle itself, not just on its block's row.
+    pub fn drag_handle_hot(&self) -> bool {
+        self.handle_hot
+    }
+
+    /// Block whose row the pointer is on.
+    pub fn hovered_block(&self) -> Option<&str> {
+        self.hovered.as_deref()
+    }
+
+    /// Block being dragged by its handle.
+    pub fn dragged_block(&self) -> Option<&str> {
+        self.drag.as_ref().map(|drag| drag.block_id.as_str())
+    }
+
+    /// Where the dragged block would land.
+    pub fn tree_drop_target(&self) -> Option<&super::TreeDropTarget> {
+        self.drag.as_ref()?.slot.as_ref()
+    }
+
     /// Whether a to-do checkbox radial pulse is currently in flight for `block_id`.
     pub fn todo_pulse_active(&self, block_id: &str) -> bool {
         self.todo_pulses.contains_key(block_id)
+    }
+
+    pub(super) fn open_caption_for_block(
+        &mut self,
+        block_id: String,
+        scene: Option<&super::OverlayScene<'_>>,
+        now_ms: f64,
+    ) {
+        use blocksuite_playground_doc::read::BlockContent;
+        let initial = scene
+            .and_then(|s| s.snapshot.block(&block_id))
+            .map(|node| match &node.content {
+                BlockContent::Image { caption, .. }
+                | BlockContent::Code { caption, .. }
+                | BlockContent::Bookmark { caption, .. }
+                | BlockContent::Attachment { caption, .. } => caption.clone(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        self.open_caption_prompt(block_id, initial, now_ms);
     }
 
     /// Drop every popover, hover and gesture at once, e.g. when the page is hidden or
@@ -192,6 +232,7 @@ impl Overlays {
         self.link_popup = None;
         self.equation = None;
         self.bookmark = None;
+        self.image_toolbar_rect = None;
         self.context_menu = None;
         self.block_menu = None;
         self.context_toast = None;

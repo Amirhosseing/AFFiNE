@@ -643,4 +643,47 @@ impl PageDocSession {
         let commit = self.session.map_set(&target, prop_key.into(), value)?;
         Ok(self.record_commit(commit))
     }
+
+    /// Resize an `affine:image` block (`prop:width` and `prop:height`) in one tracked undo step.
+    pub fn set_image_size(
+        &mut self,
+        block_id: &str,
+        width: f64,
+        height: f64,
+        now_ms: u64,
+    ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
+        let w = width.round().max(1.0);
+        let h = height.round().max(1.0);
+        let id = block_id.to_string();
+        self.structural_edit(now_ms, move |page| {
+            let target = TypeTarget::Path(TypePath::root("blocks").key(&id));
+            page.session.map_set(
+                &target,
+                "prop:width".to_string(),
+                SessionValue::Any(Any::Float64(w.into())),
+            )?;
+            page.session.map_set(
+                &target,
+                "prop:height".to_string(),
+                SessionValue::Any(Any::Float64(h.into())),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Set or clear `prop:caption` (`Any::Null` when empty, `Any::String` when non-empty) in one
+    /// tracked undo step.
+    pub fn set_block_caption(
+        &mut self,
+        block_id: &str,
+        caption: &str,
+        now_ms: u64,
+    ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
+        let val = if caption.is_empty() {
+            SessionValue::Any(Any::Null)
+        } else {
+            SessionValue::Any(Any::String(caption.to_string()))
+        };
+        self.set_block_prop(block_id, "prop:caption", val, now_ms)
+    }
 }

@@ -203,6 +203,8 @@ pub enum BlockContent {
         width: Option<f64>,
         height: Option<f64>,
         caption: String,
+        /// `prop:textAlign`, when the block sets one (`left` / `center` / `right`).
+        text_align: Option<TextAlign>,
     },
     Bookmark {
         url: String,
@@ -537,6 +539,7 @@ impl SnapshotReader<'_> {
                 width: number(entries.get("prop:width")).filter(|v| *v > 0.0),
                 height: number(entries.get("prop:height")).filter(|v| *v > 0.0),
                 caption: string(entries.get("prop:caption")).unwrap_or_default(),
+                text_align: text_align(entries.get("prop:textAlign")),
             },
             "affine:bookmark" => BlockContent::Bookmark {
                 url: string(entries.get("prop:url")).unwrap_or_default(),
@@ -744,59 +747,9 @@ fn assign_numbered_indices(children: &mut [BlockNode]) {
     }
 }
 
-fn parse_paragraph_type(value: Option<&str>) -> ParagraphType {
-    match value {
-        Some("h1") => ParagraphType::H1,
-        Some("h2") => ParagraphType::H2,
-        Some("h3") => ParagraphType::H3,
-        Some("h4") => ParagraphType::H4,
-        Some("h5") => ParagraphType::H5,
-        Some("h6") => ParagraphType::H6,
-        Some("quote") => ParagraphType::Quote,
-        _ => ParagraphType::Text,
-    }
-}
-
-fn parse_list_type(value: Option<&str>) -> ListType {
-    match value {
-        Some("numbered") => ListType::Numbered,
-        Some("todo") => ListType::Todo,
-        Some("toggle") => ListType::Toggle,
-        _ => ListType::Bulleted,
-    }
-}
-
-fn any_as_f64(any: &Any) -> Option<f64> {
-    match any {
-        Any::Integer(value) => Some(f64::from(*value)),
-        Any::BigInt64(value) => Some(*value as f64),
-        Any::Float32(value) => Some(f64::from(value.0)),
-        Any::Float64(value) => Some(value.0),
-        _ => None,
-    }
-}
-
-fn string(value: Option<&SessionReadValue>) -> Option<String> {
-    match value {
-        Some(SessionReadValue::Any(Any::String(s))) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn text_align(value: Option<&SessionReadValue>) -> Option<TextAlign> {
-    string(value).as_deref().and_then(TextAlign::parse)
-}
-
-fn boolean(value: Option<&SessionReadValue>) -> bool {
-    matches!(value, Some(SessionReadValue::Any(Any::True)))
-}
-
-fn number(value: Option<&SessionReadValue>) -> Option<f64> {
-    match value {
-        Some(SessionReadValue::Any(any)) => any_as_f64(any).filter(|v| v.is_finite()),
-        _ => None,
-    }
-}
+use heading::{
+    any_as_f64, boolean, number, parse_list_type, parse_paragraph_type, string, text_align,
+};
 
 #[cfg(test)]
 mod surface_tests {

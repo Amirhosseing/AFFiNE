@@ -116,6 +116,7 @@ fn clone_block_spec(node: &BlockNode) -> BlockSpec {
             caption,
             width,
             height,
+            ..
         } => BlockSpec::Image {
             source_id: source_id.clone(),
             caption: caption.clone(),
@@ -489,7 +490,7 @@ impl PlaygroundView {
         Ok(())
     }
 
-    fn insert_sibling_after_block(
+    pub(crate) fn insert_sibling_after_block(
         &mut self,
         anchor_block_id: &str,
         spec: BlockSpec,
@@ -555,7 +556,7 @@ impl PlaygroundView {
         Ok(Some(fresh))
     }
 
-    fn insert_sibling_block(
+    pub(crate) fn insert_sibling_block(
         &mut self,
         spec: BlockSpec,
         child_paragraph: bool,
@@ -642,13 +643,23 @@ impl PlaygroundView {
     }
 
     /// Triggers the host image file picker without mutating the document until a valid image is chosen.
-    pub(super) fn trigger_image_picker_from_toolbar(&mut self, _cx: &mut Context<Self>) {
+    pub(crate) fn trigger_image_picker_from_toolbar(&mut self, _cx: &mut Context<Self>) {
         if let Some(picker) = self.image_picker.clone() {
             picker();
             return;
         }
         #[cfg(target_family = "wasm")]
         crate::wasm_preview::request_host_image_picker();
+    }
+
+    /// Triggers the host attachment file picker without mutating the document until a file is chosen.
+    pub(crate) fn trigger_attachment_picker(&mut self, _cx: &mut Context<Self>) {
+        if let Some(picker) = self.attachment_picker.clone() {
+            picker();
+            return;
+        }
+        #[cfg(target_family = "wasm")]
+        crate::wasm_preview::request_host_attachment_picker();
     }
 
     /// Maximum encoded image size accepted when picking a new photo on mobile/Web (32 MiB).
@@ -688,77 +699,37 @@ impl PlaygroundView {
         self.queue_blob_upload(source_id.clone(), shared_bytes, cx);
         self.env_rev += 1;
 
-        let _ = self.insert_sibling_block(
-            BlockSpec::Image {
-                source_id,
-                caption: caption.to_string(),
-                width: w,
-                height: h,
-                xywh: None,
-            },
-            false,
-            false,
-            window,
-            cx,
-        )?;
-        Ok(())
-    }
-
-    /// Stores and uploads a PDF blob under its base64url SHA-256 `sourceId` and inserts an
-    /// embedded `affine:attachment` block (`embed: true`) so Hayro renders its pages in-document.
-    pub fn insert_picked_pdf_bytes(
-        &mut self,
-        bytes: &[u8],
-        name: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> DocResult {
-        if bytes.len() < 5 || bytes.len() > 64 * 1024 * 1024 || !bytes.starts_with(b"%PDF-") {
-            return Ok(());
-        }
-        let source_id = sha256_base64url(bytes);
-        let shared_bytes = std::sync::Arc::new(bytes.to_vec());
-        self.state
-            .blobs
-            .insert(source_id.clone(), shared_bytes.clone());
-        self.queue_blob_upload(source_id.clone(), shared_bytes, cx);
-        let spec = BlockSpec::Attachment {
-            name: if name.trim().is_empty() {
-                "document.pdf".to_string()
-            } else {
-                name.trim().to_string()
-            },
-            size: bytes.len() as i64,
-            mime_type: "application/pdf".to_string(),
+        let spec = BlockSpec::Image {
             source_id,
-            embed: true,
-            caption: String::new(),
+            caption: caption.to_string(),
+            width: w,
+            height: h,
+            xywh: None,
         };
-        if self.editor.selection.is_some() {
-            let _ = self.insert_sibling_block(spec, false, false, window, cx)?;
+        if let Some((anchor_id, remove_empty)) = self.pending_media_anchor.take()
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.block(&anchor_id))
+                .is_some()
+        {
+            if let Some(fresh) =
+                self.insert_sibling_after_block(&anchor_id, spec, false, remove_empty, window, cx)?
+                && remove_empty
+            {
+                self.set_block_selection(vec![fresh], false, window, cx);
+            }
             return Ok(());
         }
-        let Some(anchor_id) = self.snapshot.as_ref().and_then(|snap| {
-            let root = snap.root.as_ref()?;
-            let note = root.children.iter().find(|c| {
-                matches!(
-                    c.content,
-                    blocksuite_playground_doc::read::BlockContent::Note { .. }
-                )
-            })?;
-            note.children.first().map(|c| c.id.clone())
-        }) else {
-            return Ok(());
-        };
-        let _ = self.insert_sibling_after_block(&anchor_id, spec, false, false, window, cx)?;
+        let _ = self.insert_sibling_block(spec, false, false, window, cx)?;
         Ok(())
     }
 
-    /// Inserts an `affine:bookmark` block after `anchor_block_id` once the user confirms a valid URL.
-    pub(crate) fn insert_bookmark_after_block(
+    pub(crate) fn insert_bookmark_after_block_with(
         &mut self,
         anchor_block_id: &str,
         url: String,
+        remove_empty_line: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
@@ -766,7 +737,7 @@ impl PlaygroundView {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let _ = self.insert_sibling_after_block(
+        if let Some(fresh) = self.insert_sibling_after_block(
             anchor_block_id,
             BlockSpec::Bookmark {
                 url: trimmed.to_string(),
@@ -774,10 +745,13 @@ impl PlaygroundView {
                 description: None,
             },
             false,
-            false,
+            remove_empty_line,
             window,
             cx,
-        )?;
+        )? && remove_empty_line
+        {
+            self.set_block_selection(vec![fresh], false, window, cx);
+        }
         Ok(())
     }
 }

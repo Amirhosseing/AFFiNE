@@ -576,11 +576,7 @@ impl PlaygroundView {
                 cx,
             );
         } else {
-            self.editor.selection = None;
-            self.editor.block_selection = vec![target_id];
-            self.announce_selection(cx);
-            window.notify_text_selection_changed(&self.editor_focus);
-            cx.notify();
+            self.set_block_selection(vec![target_id], false, window, cx);
         }
         true
     }

@@ -185,6 +185,20 @@ pub(crate) type CalendarClockFn = Rc<dyn Fn() -> (i64, i32)>;
 pub(crate) type CalendarOffsetAtFn = Rc<dyn Fn(i64) -> i32>;
 pub(crate) type ImagePickerFn = Rc<dyn Fn()>;
 
+#[derive(Clone, Debug)]
+pub(crate) struct ImageResizeDrag {
+    pub block_id: String,
+    pub side: overlays::ImageResizeSide,
+    pub start_x: f32,
+    pub start_w: f32,
+    pub max_w: f32,
+    pub aspect: f32,
+    pub align: blocksuite_playground_doc::read::TextAlign,
+    pub preview_w: f32,
+    pub preview_h: f32,
+    pub moved: bool,
+}
+
 pub(crate) use touch_interaction::{TouchScrollAxis, TouchStrokeOwner};
 
 /// Interactive GPUI root view for desktop, Web canvas, and headless verification sessions.
@@ -287,6 +301,9 @@ pub struct PlaygroundView {
     pub(crate) calendar_clock: Option<CalendarClockFn>,
     pub(crate) calendar_offset_at: Option<CalendarOffsetAtFn>,
     pub(crate) image_picker: Option<ImagePickerFn>,
+    pub(crate) attachment_picker: Option<ImagePickerFn>,
+    pub(crate) pending_media_anchor: Option<(String, bool)>,
+    pub(crate) image_resize_drag: Option<ImageResizeDrag>,
     /// Timer that ends a code block's `Copied` label; a newer copy replaces it.
     pub(crate) copied_timer: Option<Task<()>>,
     /// Active TOC Outline / DocInfo side panel tab, when open.
@@ -451,6 +468,9 @@ impl PlaygroundView {
             calendar_clock: None,
             calendar_offset_at: None,
             image_picker: None,
+            attachment_picker: None,
+            pending_media_anchor: None,
+            image_resize_drag: None,
             copied_timer: None,
             _tasks: tasks,
         };

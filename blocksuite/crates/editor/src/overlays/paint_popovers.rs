@@ -103,6 +103,7 @@ impl Overlays {
     ) -> Vec<AnyElement> {
         let mut elements = Vec::new();
         elements.extend(self.render_toolbar(scene, palette, now_ms, window, cx));
+        elements.extend(self.render_image_toolbar(scene, palette, cx));
         elements.extend(self.render_slash(scene, palette, now_ms, cx));
         elements.extend(self.render_linked_doc(scene, palette, now_ms, cx));
         elements.extend(self.render_link_popup(scene, palette, now_ms, cx));

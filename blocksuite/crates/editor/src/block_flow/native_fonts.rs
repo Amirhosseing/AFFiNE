@@ -16,7 +16,7 @@ use blocksuite_preview::{FontPool, SvgRasterizer};
 use super::preview::shared_font_pool;
 
 #[cfg(feature = "preview-typst")]
-static NEW_CM_MATH_OTF: &[u8] = include_bytes!("../../assets/fonts/NewCMMath-Book.otf");
+use blocksuite_preview::NEW_CM_MATH_OTF;
 
 struct CodePreviewFontState {
     pool: FontPool,

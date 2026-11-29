@@ -243,6 +243,27 @@ pub struct BlockBody {
     pub(super) prims: Vec<Prim>,
 }
 
+impl BlockBody {
+    /// Local box `(x, y, w, h)` of the rendered image card (above any caption) on an
+    /// `affine:image` block.
+    pub fn image_box(&self) -> Option<FlowRect> {
+        if !matches!(self.kind, FlowKind::Image) {
+            return None;
+        }
+        match self.prims.first()? {
+            Prim::Image { rect, .. } | Prim::Quad { rect, .. } => Some(*rect),
+            _ => None,
+        }
+    }
+
+    /// True when this `affine:image` block rendered a decoded [`ImageSlot::Ready`] bitmap
+    /// (as opposed to a `Loading` or `Unavailable` fallback card) and is therefore resizable.
+    pub fn is_resizable_image(&self) -> bool {
+        matches!(self.kind, FlowKind::Image)
+            && matches!(self.prims.first(), Some(Prim::Image { .. }))
+    }
+}
+
 /// The scrollable code/table/database area of a block, relative to the block.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CodeScroll {

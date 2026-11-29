@@ -406,6 +406,7 @@ fn page_snapshot_reads_ordered_typed_tree_without_losing_properties() {
             width: Some(320.0),
             height: Some(200.0),
             caption: "Figure".to_string(),
+            text_align: None,
         }
     );
     assert_eq!(

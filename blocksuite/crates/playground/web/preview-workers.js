@@ -497,6 +497,37 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       doc.body?.append(input);
       input.click();
     },
+    pickAttachments() {
+      const doc = globalThis.document;
+      if (!doc) return;
+      const input = doc.createElement('input');
+      input.type = 'file';
+      input.multiple = true;
+      input.style.display = 'none';
+      const cleanup = () => {
+        input.remove();
+      };
+      input.addEventListener('change', async () => {
+        try {
+          const files = Array.from(input.files || []);
+          for (const file of files) {
+            const buf = await file.arrayBuffer();
+            if (buf.byteLength > 0 && typeof wasmExports.deliver_picked_attachment === 'function') {
+              wasmExports.deliver_picked_attachment(
+                new Uint8Array(buf),
+                String(file.name || 'attachment'),
+                String(file.type || 'application/octet-stream')
+              );
+            }
+          }
+        } finally {
+          cleanup();
+        }
+      });
+      input.addEventListener('cancel', cleanup);
+      doc.body?.append(input);
+      input.click();
+    },
     deliverPdfAttachment(bytes, name = 'document.pdf') {
       if (typeof wasmExports.deliver_picked_pdf === 'function') {
         wasmExports.deliver_picked_pdf(bytes, String(name));
@@ -506,11 +537,28 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       const id = nextId++;
       pendingCode.set(id, { kind, source, dark, dpr });
       try {
-        ensureDiagramWorker(kind).postMessage(
-          kind === 'mermaid'
-            ? { id, source, theme: dark ? 'dark' : 'light' }
-            : { id, source, pageIndex: 0 }
-        );
+        if (kind === 'mermaid') {
+          ensureDiagramWorker(kind).postMessage({
+            id,
+            source,
+            theme: dark ? 'dark' : 'light',
+          });
+        } else {
+          const src = String(source ?? '');
+          const textHex = dark ? '#f4f4f5' : '#141414';
+          const pagePre = src.includes('#set page')
+            ? ''
+            : '#set page(width: auto, height: auto, margin: 8pt, fill: none)\n';
+          const wrapped =
+            `${pagePre}#set text(fill: rgb("${textHex}"))\n` +
+            '#show math.equation: set text(font: "New Computer Modern Math")\n' +
+            src;
+          ensureDiagramWorker(kind).postMessage({
+            id,
+            source: wrapped,
+            pageIndex: 0,
+          });
+        }
       } catch (err) {
         pendingCode.delete(id);
         wasmExports.deliver_code_preview_error?.(kind, source, dark, dpr, String(err));

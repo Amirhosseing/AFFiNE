@@ -3,13 +3,39 @@ use ui::{Context, Window};
 #[cfg(target_arch = "wasm32")]
 use crate::block_flow::EmbedCardState;
 use crate::{
-    PlaygroundView,
+    ImageResizeDrag, PlaygroundView,
     block_flow::{FlowKind, FlowLayout},
 };
 
-use super::OverlayEvent;
+use super::{
+    BlockMenuAction, DocEdit, ImageResizeSide, ImageToolbarAction, OverlayEvent, find_parent,
+};
+
+fn sniff_image_mime_and_ext(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        ("image/png", "png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ("image/jpeg", "jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ("image/gif", "gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("image/webp", "webp")
+    } else {
+        ("image/png", "png")
+    }
+}
 
 impl PlaygroundView {
+    /// Reset whole-block selection state (`block_selection`, anchor/focus, and return-caret state)
+    /// without firing extra platform input notifications when a higher-level handler already owns them.
+    pub(crate) fn clear_block_selection_fields(&mut self) {
+        self.editor.block_selection.clear();
+        self.editor.block_selection_anchor = None;
+        self.editor.block_selection_focus = None;
+        self.keep_keyboard_on_block_selection = false;
+        self.block_selection_return_caret = None;
+    }
+
     /// Scroll a code block sideways so the caret at world x `caret_x` stays in view.
     pub(crate) fn reveal_code_caret(&mut self, block_id: &str, caret_x: f32) {
         let Some(layout) = self.flow_layout() else {
@@ -32,6 +58,7 @@ impl PlaygroundView {
             || self.overlays.context_menu().is_some()
             || self.overlays.active_text_field().is_some()
             || self.overlays.dragged_block().is_some()
+            || self.image_resize_drag.is_some()
             || self.scrollbar_drag.is_some()
             || self.editor.dragging
             || self.touch_selection_menu_open;
@@ -61,17 +88,404 @@ impl PlaygroundView {
             .map(|b| b.block_id.as_str())
     }
 
-    /// Handle code-block preview toggling and external embed block selection / URL open.
-    /// Returns `true` when the event was consumed.
+    /// Block id of a singly selected `affine:image` block in Page mode, if any.
+    pub(super) fn selected_image_block_id<'a>(&self, layout: &'a FlowLayout) -> Option<&'a str> {
+        if self.editor.selection.is_some() || self.editor.block_selection.len() != 1 {
+            return None;
+        }
+        layout
+            .block(&self.editor.block_selection[0])
+            .filter(|b| matches!(b.body.kind, FlowKind::Image))
+            .map(|b| b.block_id.as_str())
+    }
+
+    pub(crate) fn cancel_image_resize_drag(&mut self) {
+        if self.image_resize_drag.take().is_some()
+            || self.flow.image_resize_preview.take().is_some()
+        {
+            self.flow.image_resize_preview = None;
+            self.env_rev += 1;
+        }
+    }
+
+    pub(crate) fn update_image_resize_drag(
+        &mut self,
+        mx: f32,
+        pressed: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const MIN_IMAGE_WIDTH: f32 = 50.0;
+        let Some(drag) = self.image_resize_drag.as_mut() else {
+            return false;
+        };
+        if !pressed {
+            self.cancel_image_resize_drag();
+            cx.notify();
+            return false;
+        }
+        let dx = mx - drag.start_x;
+        if dx.abs() >= 1.0 {
+            drag.moved = true;
+        }
+        let delta_w = match (drag.align, drag.side) {
+            (blocksuite_playground_doc::read::TextAlign::Center, ImageResizeSide::Right) => {
+                2.0 * dx
+            }
+            (blocksuite_playground_doc::read::TextAlign::Center, ImageResizeSide::Left) => {
+                -2.0 * dx
+            }
+            (_, ImageResizeSide::Right) => dx,
+            (_, ImageResizeSide::Left) => -dx,
+        };
+        let min_w = MIN_IMAGE_WIDTH.min(drag.max_w);
+        let new_w = (drag.start_w + delta_w).clamp(min_w, drag.max_w).round();
+        let new_h = (new_w * drag.aspect).round().max(1.0);
+        if (new_w, new_h) != (drag.preview_w, drag.preview_h) {
+            drag.preview_w = new_w;
+            drag.preview_h = new_h;
+            self.flow.image_resize_preview = Some((drag.block_id.clone(), new_w, new_h));
+            self.env_rev += 1;
+            cx.notify();
+        }
+        true
+    }
+
+    pub(crate) fn finish_image_resize_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.image_resize_drag.take() else {
+            return;
+        };
+        self.flow.image_resize_preview = None;
+        self.env_rev += 1;
+        if !drag.moved || (self.mode == crate::PlaygroundMode::Page && self.page_readonly) {
+            cx.notify();
+            return;
+        }
+        let now = self.now_ms(cx) as u64;
+        let before = self.selection_snapshot();
+        let commit = self.page_mut().ok().and_then(|page| {
+            let _ = page.stop_capturing();
+            let c = page
+                .set_image_size(
+                    &drag.block_id,
+                    f64::from(drag.preview_w),
+                    f64::from(drag.preview_h),
+                    now,
+                )
+                .ok()
+                .flatten();
+            if c.is_some()
+                && let Some(before) = before
+            {
+                let _ = page.set_undo_selection_snapshot(before);
+            }
+            let _ = page.stop_capturing();
+            c
+        });
+        self.editor.last_typing = None;
+        self.did_edit(commit, None, window, cx);
+        self.editor.reveal = false;
+        self.set_block_selection(vec![drag.block_id], false, window, cx);
+    }
+
+    fn convert_image_to_card_view(
+        &mut self,
+        block_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> blocksuite_playground_doc::DocResult {
+        use blocksuite_playground_doc::{DocError, read::BlockContent, schema::BlockSpec};
+
+        if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
+            return Ok(());
+        }
+        let snapshot = self
+            .snapshot
+            .clone()
+            .ok_or_else(|| DocError::InvalidState("missing page".into()))?;
+        let Some((parent, slot)) = snapshot
+            .root
+            .as_ref()
+            .and_then(|root| find_parent(root, block_id))
+        else {
+            return Ok(());
+        };
+        let (source_id, caption) = match &parent.children[slot].content {
+            BlockContent::Image {
+                source_id, caption, ..
+            } if !source_id.is_empty() => (source_id.clone(), caption.clone()),
+            _ => return Ok(()),
+        };
+        let (size, mime_type, ext) = match self.state.blobs.get(&source_id) {
+            Some(bytes) => {
+                let (m, e) = sniff_image_mime_and_ext(bytes);
+                (bytes.len() as i64, m.to_string(), e)
+            }
+            None => (0, "image/png".to_string(), "png"),
+        };
+        let name = if caption.trim().is_empty() {
+            format!("image.{ext}")
+        } else {
+            caption.trim().to_string()
+        };
+        let parent_id = parent.id.clone();
+        let fresh = self.fresh_block_id();
+        let spec = BlockSpec::Attachment {
+            name,
+            size,
+            mime_type,
+            source_id,
+            embed: false,
+            caption,
+        };
+        let before = self.selection_snapshot();
+        let now = self.now_ms(cx) as u64;
+        let page = self.page_mut()?;
+        page.stop_capturing()?;
+        let commit = page.structural_edit(now, |page| {
+            page.add_block(&fresh, spec, Some(&parent_id), Some(slot as u64 + 1), now)?;
+            page.delete_block_subtree(&parent_id, block_id, now)?;
+            Ok(())
+        })?;
+        if commit.is_some()
+            && let Some(before) = before
+        {
+            page.set_undo_selection_snapshot(before)?;
+        }
+        page.stop_capturing()?;
+        self.editor.last_typing = None;
+        self.did_edit(commit, None, window, cx);
+        self.editor.reveal = false;
+        self.set_block_selection(vec![fresh], false, window, cx);
+        Ok(())
+    }
+
+    /// Stores and uploads an arbitrary file blob under its base64url SHA-256 `sourceId` and inserts
+    /// an `affine:attachment` card (`embed: true` for valid PDFs, `false` for general attachments).
+    pub fn insert_picked_attachment_bytes(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+        mime_type: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> blocksuite_playground_doc::DocResult {
+        use blocksuite_playground_doc::schema::BlockSpec;
+
+        if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
+            return Ok(());
+        }
+        let trimmed_name = name.trim();
+        let trimmed_mime = mime_type.trim();
+        let is_pdf = bytes.len() >= 5
+            && bytes.starts_with(b"%PDF-")
+            && (trimmed_mime.eq_ignore_ascii_case("application/pdf")
+                || trimmed_name.to_ascii_lowercase().ends_with(".pdf"));
+        let resolved_name = if trimmed_name.is_empty() {
+            if is_pdf {
+                "document.pdf".to_string()
+            } else {
+                "attachment".to_string()
+            }
+        } else {
+            trimmed_name.to_string()
+        };
+        let resolved_mime = if is_pdf {
+            "application/pdf".to_string()
+        } else if trimmed_mime.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            trimmed_mime.to_string()
+        };
+        let source_id = super::sha256_base64url(bytes);
+        let shared_bytes = std::sync::Arc::new(bytes.to_vec());
+        self.state
+            .blobs
+            .insert(source_id.clone(), shared_bytes.clone());
+        self.queue_blob_upload(source_id.clone(), shared_bytes, cx);
+        let spec = BlockSpec::Attachment {
+            name: resolved_name,
+            size: bytes.len() as i64,
+            mime_type: resolved_mime,
+            source_id,
+            embed: is_pdf,
+            caption: String::new(),
+        };
+        if let Some((anchor_id, remove_empty)) = self.pending_media_anchor.take()
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.block(&anchor_id))
+                .is_some()
+        {
+            if let Some(fresh) =
+                self.insert_sibling_after_block(&anchor_id, spec, false, remove_empty, window, cx)?
+                && remove_empty
+            {
+                self.set_block_selection(vec![fresh], false, window, cx);
+            }
+            return Ok(());
+        }
+        if self.editor.selection.is_some() {
+            let _ = self.insert_sibling_block(spec, false, false, window, cx)?;
+            return Ok(());
+        }
+        let Some(anchor_id) = self.snapshot.as_ref().and_then(|snap| {
+            let root = snap.root.as_ref()?;
+            let note = root.children.iter().find(|c| {
+                matches!(
+                    c.content,
+                    blocksuite_playground_doc::read::BlockContent::Note { .. }
+                )
+            })?;
+            note.children.first().map(|c| c.id.clone())
+        }) else {
+            return Ok(());
+        };
+        let _ = self.insert_sibling_after_block(&anchor_id, spec, false, false, window, cx)?;
+        Ok(())
+    }
+
+    /// Stores and uploads a PDF blob under its base64url SHA-256 `sourceId` and inserts an
+    /// embedded `affine:attachment` block (`embed: true`) so Hayro renders its pages in-document.
+    pub fn insert_picked_pdf_bytes(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> blocksuite_playground_doc::DocResult {
+        if bytes.len() < 5 || bytes.len() > 64 * 1024 * 1024 || !bytes.starts_with(b"%PDF-") {
+            return Ok(());
+        }
+        let pdf_name = if name.trim().is_empty() {
+            "document.pdf"
+        } else {
+            name.trim()
+        };
+        self.insert_picked_attachment_bytes(bytes, pdf_name, "application/pdf", window, cx)
+    }
+
+    /// Handle code-block preview toggling, image selection/resize/toolbar, and external embed
+    /// block selection / URL open. Returns `true` when the event was consumed.
     pub(super) fn handle_embed_and_code_event(
         &mut self,
         event: &OverlayEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind};
+        use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind, TextAlign};
 
         match event {
+            OverlayEvent::SelectImageBlock(block_id) => {
+                self.finish_inline_targets(
+                    super::InlineTargetEnd::CommitPreedit,
+                    Some(window),
+                    Some(cx),
+                );
+                self.editor_focus.focus(window, cx);
+                self.set_block_selection(vec![block_id.clone()], false, window, cx);
+                true
+            }
+            OverlayEvent::ImageResizeStart {
+                block_id,
+                side,
+                start_x,
+            } => {
+                if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
+                    return true;
+                }
+                let Some(layout) = self.flow_layout() else {
+                    return true;
+                };
+                let Some(flow_block) = layout
+                    .block(block_id)
+                    .filter(|b| b.body.is_resizable_image())
+                else {
+                    return true;
+                };
+                let Some(img_box) = flow_block.body.image_box() else {
+                    return true;
+                };
+                let align = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.block(block_id))
+                    .and_then(|n| match &n.content {
+                        BlockContent::Image { text_align, .. } => *text_align,
+                        _ => None,
+                    })
+                    .unwrap_or(TextAlign::Center);
+                let start_w = img_box.w.max(1.0);
+                let start_h = img_box.h.max(1.0);
+                self.image_resize_drag = Some(ImageResizeDrag {
+                    block_id: block_id.clone(),
+                    side: *side,
+                    start_x: *start_x,
+                    start_w,
+                    max_w: flow_block.body.width.max(50.0),
+                    aspect: (start_h / start_w).max(0.05),
+                    align,
+                    preview_w: start_w,
+                    preview_h: start_h,
+                    moved: false,
+                });
+                self.flow.image_resize_preview = Some((block_id.clone(), start_w, start_h));
+                self.env_rev += 1;
+                self.set_block_selection(vec![block_id.clone()], false, window, cx);
+                true
+            }
+            OverlayEvent::ImageToolbarAction { block_id, action } => {
+                match action {
+                    ImageToolbarAction::Caption => {
+                        self.dispatch_overlay(
+                            OverlayEvent::OpenCaptionPrompt {
+                                block_id: block_id.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    ImageToolbarAction::Align(align) => {
+                        let _ = self.run_overlay_edit(
+                            DocEdit::SetProp {
+                                block_id: block_id.clone(),
+                                key: "prop:textAlign",
+                                value: y_octo::Any::String(align.as_str().to_string()),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    ImageToolbarAction::Copy => {
+                        let _ = self.execute_block_menu_action(
+                            block_id,
+                            BlockMenuAction::Copy,
+                            window,
+                            cx,
+                        );
+                    }
+                    ImageToolbarAction::Duplicate => {
+                        let _ = self.execute_block_menu_action(
+                            block_id,
+                            BlockMenuAction::Duplicate,
+                            window,
+                            cx,
+                        );
+                    }
+                    ImageToolbarAction::TurnIntoCardView => {
+                        let _ = self.convert_image_to_card_view(block_id, window, cx);
+                    }
+                    ImageToolbarAction::Delete => {
+                        let _ = self.execute_block_menu_action(
+                            block_id,
+                            BlockMenuAction::Delete,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                true
+            }
             OverlayEvent::ToggleCodePreview(block_id) => {
                 let supported = self
                     .snapshot
@@ -103,10 +517,7 @@ impl PlaygroundView {
                     Some(window),
                     Some(cx),
                 );
-                self.editor.selection = None;
-                self.editor.block_selection = vec![block_id.clone()];
-                self.announce_selection(cx);
-                window.notify_text_selection_changed(&self.editor_focus);
+                self.set_block_selection(vec![block_id.clone()], false, window, cx);
 
                 if *activate
                     && let Some(node) = self.snapshot.as_ref().and_then(|s| s.block(block_id))

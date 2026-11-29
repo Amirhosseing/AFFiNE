@@ -24,6 +24,11 @@ pub mod math;
 #[cfg(feature = "typst")]
 pub mod typst_world;
 
+/// Bundled OpenType `MATH`-table font (`New Computer Modern Math Book`) used by native and
+/// lazy `typst-worker` Typst equation compilation (`$ ... $`).
+#[cfg(feature = "typst")]
+pub const NEW_CM_MATH_OTF: &[u8] = include_bytes!("../assets/fonts/NewCMMath-Book.otf");
+
 #[cfg(feature = "pdf")]
 pub mod pdf;
 

@@ -129,9 +129,13 @@ pub fn build_edgeless_layer(
     let frame_border_active = theme
         .css_var("--affine-v2-edgeless-frame-border-active")
         .unwrap_or(palette.brand);
-    let frame_pill_bg = theme
-        .css_var("--affine-v2-edgeless-frame-background-white")
-        .unwrap_or_else(Hsla::white);
+    let frame_pill_bg = if theme.mode() == ui_tokens::ThemeMode::Dark {
+        palette.panel
+    } else {
+        theme
+            .css_var("--affine-v2-edgeless-frame-background-white")
+            .unwrap_or(palette.panel)
+    };
     let hovered_frame_id = super::hovered_frame_for_drag(
         &state.authoring.painted_items,
         state.authoring.gesture.as_ref(),

@@ -21,6 +21,12 @@ pub enum SlashCommand {
     Equation,
     /// Inserts a default Table-view `affine:database` block with one initial row.
     Database,
+    /// Opens the host image file picker and inserts an `affine:image` block.
+    Image,
+    /// Opens the URL prompt and inserts an `affine:bookmark` card block.
+    Bookmark,
+    /// Opens the host attachment file picker and inserts an `affine:attachment` block.
+    Attachment,
 }
 
 impl SlashCommand {
@@ -51,7 +57,12 @@ impl SlashCommand {
             Self::Equation => BlockSpec::Latex {
                 latex: String::new(),
             },
-            Self::NewDoc | Self::LinkedDoc | Self::Database => BlockSpec::Paragraph {
+            Self::NewDoc
+            | Self::LinkedDoc
+            | Self::Database
+            | Self::Image
+            | Self::Bookmark
+            | Self::Attachment => BlockSpec::Paragraph {
                 paragraph_type: ParagraphType::Text,
                 text: String::new(),
             },
@@ -109,7 +120,7 @@ pub const OTHER_HEADINGS_SUBMENU_ID: &str = "other_headings";
 /// Every block command in the single authoritative registry, in menu order; items of one group
 /// are adjacent (`Basic`, `List`, `Page`, `Content & Media`). When unfiltered on desktop,
 /// `H4–H6` collapse into `Other Headings ▸`; when filtering, every heading matches flatly.
-pub const SLASH_ITEMS: [SlashItem; 19] = [
+pub const SLASH_ITEMS: [SlashItem; 22] = [
     slash_item(
         "text",
         "Text",
@@ -284,6 +295,39 @@ pub const SLASH_ITEMS: [SlashItem; 19] = [
         &["linkedpage", "at", "mention", "doc", "duallink"],
         SlashCommand::LinkedDoc,
         "affine:embed-linked-doc",
+        None,
+    ),
+    slash_item(
+        "image",
+        "Image",
+        "Insert an image.",
+        "Content & Media",
+        "ShapeIcon",
+        &["photo", "picture", "img"],
+        SlashCommand::Image,
+        "affine:image",
+        None,
+    ),
+    slash_item(
+        "link",
+        "Link",
+        "Add a bookmark for reference.",
+        "Content & Media",
+        "LinkIcon",
+        &["bookmark", "url", "embed"],
+        SlashCommand::Bookmark,
+        "affine:bookmark",
+        None,
+    ),
+    slash_item(
+        "attachment",
+        "Attachment",
+        "Attach a file to document.",
+        "Content & Media",
+        "PageIcon",
+        &["file", "pdf", "upload"],
+        SlashCommand::Attachment,
+        "affine:attachment",
         None,
     ),
     slash_item(

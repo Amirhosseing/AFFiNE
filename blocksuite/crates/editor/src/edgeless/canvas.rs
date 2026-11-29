@@ -667,6 +667,7 @@ mod tests {
                 width: Some(240.0),
                 height: Some(160.0),
                 caption: String::new(),
+                text_align: None,
             },
             children: Vec::new(),
         };

@@ -4,6 +4,7 @@ mod demo;
 mod edgeless_evidence;
 mod embed_preview_evidence;
 mod fps;
+mod media_evidence;
 mod probes;
 mod render;
 mod s3_evidence;
@@ -488,6 +489,12 @@ fn main() -> Result<()> {
             database_authoring_evidence::render_db_authoring_evidence(&PathBuf::from(
                 args.next()
                     .context("render-db-authoring-evidence requires an output directory")?,
+            ))
+        }
+        "render-editor-media-evidence" => {
+            media_evidence::render_editor_media_evidence(&PathBuf::from(
+                args.next()
+                    .context("render-editor-media-evidence requires an output directory")?,
             ))
         }
         "record-edgeless-demo" => record_edgeless_demo(

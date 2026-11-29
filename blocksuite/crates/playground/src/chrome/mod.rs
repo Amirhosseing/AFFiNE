@@ -459,7 +459,13 @@ impl ui::Render for PlaygroundView {
         }
         popovers.extend(self.render_touch_selection_menu(&palette, window, cx));
         popovers.extend(self.render_database_record_sheet(&palette, window, cx));
-        popovers.extend(self.render_doc_panel(&palette, viewport_width, viewport_height, cx));
+        popovers.extend(self.render_doc_panel(
+            &palette,
+            viewport_width,
+            viewport_height,
+            window.layout_direction(),
+            cx,
+        ));
 
         div()
             .relative()

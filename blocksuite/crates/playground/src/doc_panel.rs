@@ -260,12 +260,17 @@ impl PlaygroundView {
         palette: &Palette,
         viewport_width: f32,
         viewport_height: f32,
+        direction: ui::Direction,
         cx: &mut ui::Context<Self>,
     ) -> Option<AnyElement> {
         let tab = self.doc_panel_tab?;
         let snapshot = self.snapshot.as_ref()?;
         let panel_w = (viewport_width - 24.0).clamp(200.0, 268.0);
-        let left = (viewport_width - panel_w - 12.0).max(12.0);
+        let left = if direction.is_rtl() {
+            12.0
+        } else {
+            (viewport_width - panel_w - 12.0).max(12.0)
+        };
         let narrow_viewport = viewport_width < 600.0;
         let hover = palette.hover;
 

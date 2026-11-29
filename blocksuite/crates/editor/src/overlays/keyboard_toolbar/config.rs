@@ -23,6 +23,7 @@ pub const fn is_flavour_supported(flavour: &str) -> bool {
             | b"affine:embed-linked-doc"
             | b"affine:image"
             | b"affine:bookmark"
+            | b"affine:attachment"
     )
 }
 

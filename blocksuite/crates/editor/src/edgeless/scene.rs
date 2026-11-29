@@ -84,10 +84,14 @@ pub fn prepare_edgeless_scene(
                         };
                         let zoom = state.camera.zoom.max(0.1);
                         let inv_zoom = 1.0 / zoom;
-                        let title_color = input
-                            .theme
-                            .css_var("--affine-v2-edgeless-frame-fontColor-font")
-                            .unwrap_or_else(ui::Hsla::black);
+                        let title_color = if input.theme.mode() == ui_tokens::ThemeMode::Dark {
+                            input.theme.palette().text_primary
+                        } else {
+                            input
+                                .theme
+                                .css_var("--affine-v2-edgeless-frame-fontColor-font")
+                                .unwrap_or(input.theme.palette().text_primary)
+                        };
                         let title_style = InlineStyle::new(FONT_SANS, 14.0, 500.0, title_color);
                         let max_screen_w = (rect.w * zoom).max(80.0);
                         let title_inline = Rc::new(layout_inline(

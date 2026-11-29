@@ -3,6 +3,7 @@
 mod actions;
 mod database;
 mod record_sheet;
+pub(crate) use actions::sha256_base64url;
 pub use record_sheet::DatabaseRecordSheetState;
 #[cfg(test)]
 mod tests;
@@ -78,6 +79,14 @@ impl PlaygroundView {
             }
             OverlayEvent::InsertImageBytes { bytes, caption } => {
                 let _ = self.insert_picked_image_bytes(bytes, caption, window, cx);
+                true
+            }
+            OverlayEvent::InsertAttachmentBytes {
+                name,
+                mime_type,
+                bytes,
+            } => {
+                let _ = self.insert_picked_attachment_bytes(&bytes, &name, &mime_type, window, cx);
                 true
             }
             OverlayEvent::AttachmentPdfPage { block_id, delta } => {
@@ -462,16 +471,8 @@ impl PlaygroundView {
                     }
                 }
                 self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
-                self.commit_active_preedit(window, cx);
-                self.editor.selection = None;
-                self.editor.block_selection = vec![block.block_id.clone()];
-                self.keep_keyboard_on_block_selection = false;
-                self.block_selection_return_caret = None;
-                self.editor.dragging = false;
                 self.editor_focus.focus(window, cx);
-                self.announce_selection(cx);
-                window.notify_text_selection_changed(&self.editor_focus);
-                cx.notify();
+                self.set_block_selection(vec![block.block_id.clone()], false, window, cx);
                 return;
             }
         }

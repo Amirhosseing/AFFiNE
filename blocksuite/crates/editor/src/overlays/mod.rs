@@ -10,6 +10,7 @@ mod context_menu;
 mod drag;
 mod equation;
 mod helpers;
+mod image_toolbar;
 mod keyboard_toolbar;
 mod link_popup;
 mod paint_linked_doc;
@@ -25,7 +26,7 @@ mod toolbar;
 mod transform;
 
 pub use block_menu::{BLOCK_MENU_WIDTH, BlockMenuAction, BlockMenuState};
-pub use bookmark_prompt::BookmarkPrompt;
+pub use bookmark_prompt::{BookmarkPrompt, BookmarkPromptKind};
 pub use context_menu::{
     CONTEXT_MENU_PADDING, CONTEXT_MENU_RADIUS, CONTEXT_MENU_ROW_HEIGHT, CONTEXT_MENU_WIDTH,
     CONTEXT_TOAST_MS, ContextMenuAction, ContextMenuState, ContextToast, place_context_menu,
@@ -35,6 +36,7 @@ pub use drag::{
     resolve_tree_drop_target,
 };
 pub use equation::{EquationEditor, EquationTarget};
+pub use image_toolbar::{ImageResizeSide, ImageToolbarAction};
 pub use keyboard_toolbar::{
     DEFAULT_KEYBOARD_TOOLBAR_ITEMS, HighlightColor, KEYBOARD_TOOL_PANEL_HEIGHT,
     KEYBOARD_TOOLBAR_BUTTON, KEYBOARD_TOOLBAR_HEIGHT, KeyboardToolbarAction,
@@ -304,7 +306,13 @@ pub enum DocEdit {
         latex: String,
     },
     /// Insert a validated `affine:bookmark` block below `block_id`.
-    Bookmark { block_id: String, url: String },
+    Bookmark {
+        block_id: String,
+        url: String,
+        remove_empty_block: bool,
+    },
+    /// Update `prop:caption` on `block_id` as one undo step.
+    SetCaption { block_id: String, caption: String },
 }
 
 /// Something that happened to the overlays: input routed by the view, or a call of the
@@ -430,14 +438,37 @@ pub enum OverlayEvent {
     OpenBookmarkPrompt {
         block_id: String,
     },
-    /// Commit the bookmark URL prompt (no-op if empty or invalid).
+    /// Open the caption editor anchored to `block_id`.
+    OpenCaptionPrompt {
+        block_id: String,
+    },
+    /// Commit the bookmark URL or caption prompt (no-op if empty/invalid or unchanged).
     BookmarkApply,
-    /// Dismiss the bookmark URL prompt without inserting a block.
+    /// Dismiss the bookmark URL or caption prompt without mutating the document.
     CloseBookmarkPrompt,
+    /// Select an `affine:image` block in Page mode.
+    SelectImageBlock(String),
+    /// Begin dragging an `affine:image` corner resize handle at window x `start_x`.
+    ImageResizeStart {
+        block_id: String,
+        side: ImageResizeSide,
+        start_x: f32,
+    },
+    /// Execute a command from the floating `overlay.image_toolbar`.
+    ImageToolbarAction {
+        block_id: String,
+        action: ImageToolbarAction,
+    },
     /// Insert a decoded image blob chosen from the host file picker as an `affine:image` block.
     InsertImageBytes {
         bytes: Vec<u8>,
         caption: String,
+    },
+    /// Insert an arbitrary attachment file blob under its content-addressed `sourceId`.
+    InsertAttachmentBytes {
+        name: String,
+        mime_type: String,
+        bytes: Vec<u8>,
     },
     /// Scroll the horizontal mobile keyboard toolbar strip by `delta_x` px.
     KeyboardToolbarScroll(f32),
@@ -557,6 +588,8 @@ pub struct OverlayScene<'a> {
     pub form_factor: crate::block_flow::FormFactor,
     /// Code block currently holding the caret or included in whole-block selection.
     pub focused_code_block: Option<&'a str>,
+    /// Single `affine:image` block currently selected in whole-block selection, if any.
+    pub selected_image_block: Option<&'a str>,
     /// The editor's finished, formattable text selection, for frames.
     pub selection: Option<&'a SelectionFormat>,
     /// Optional camera-mapped transform when editing inside an Edgeless Note / EdgelessText.
@@ -649,6 +682,7 @@ pub struct Overlays {
     pub(super) link_popup: Option<LinkPopupState>,
     pub(super) equation: Option<EquationEditor>,
     pub(super) bookmark: Option<BookmarkPrompt>,
+    pub(super) image_toolbar_rect: Option<FlowRect>,
     pub(super) keyboard_toolbar: KeyboardToolbarState,
     pub(super) context_menu: Option<ContextMenuState>,
     pub(super) block_menu: Option<BlockMenuState>,
@@ -747,25 +781,5 @@ impl Overlays {
             return self.bookmark_prompt_mut().map(|prompt| &mut prompt.input);
         }
         self.link_field_mut()
-    }
-
-    /// Whether the pointer is on the drag handle itself, not just on its block's row.
-    pub fn drag_handle_hot(&self) -> bool {
-        self.handle_hot
-    }
-
-    /// Block whose row the pointer is on.
-    pub fn hovered_block(&self) -> Option<&str> {
-        self.hovered.as_deref()
-    }
-
-    /// Block being dragged by its handle.
-    pub fn dragged_block(&self) -> Option<&str> {
-        self.drag.as_ref().map(|drag| drag.block_id.as_str())
-    }
-
-    /// Where the dragged block would land.
-    pub fn tree_drop_target(&self) -> Option<&TreeDropTarget> {
-        self.drag.as_ref()?.slot.as_ref()
     }
 }

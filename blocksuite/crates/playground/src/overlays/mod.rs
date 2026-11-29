@@ -8,6 +8,7 @@ mod view_link_popup;
 mod view_linked_doc;
 mod view_mobile;
 pub use view_mobile::DatabaseRecordSheetState;
+pub(crate) use view_mobile::sha256_base64url;
 #[cfg(test)]
 mod tests_b6;
 #[cfg(test)]
@@ -16,6 +17,8 @@ mod tests_b6_r2;
 mod tests_e1;
 #[cfg(test)]
 mod tests_e2_treednd_edgeless;
+#[cfg(test)]
+mod tests_image_and_slash_media;
 mod view_scrollbar;
 mod view_slash_blocks;
 mod view_table_cell;
@@ -694,7 +697,7 @@ mod tests {
             .collect();
         assert_eq!(headers, ["Basic", "List", "Page", "Content & Media"]);
         // BlockSuite's order: Basic (text, headings, code, quote, divider), List, Page (new doc,
-        // linked doc), then Content & Media (table, equation, database).
+        // linked doc), then Content & Media (image, link, attachment, table, equation, database).
         assert_eq!(
             ids(""),
             [
@@ -714,13 +717,16 @@ mod tests {
                 "toggle",
                 "new_doc",
                 "linked_doc",
+                "image",
+                "link",
+                "attachment",
                 "table",
                 "equation",
                 "database"
             ]
         );
         assert_eq!(rows.first().map(|(_, y, _)| *y), Some(0.0));
-        assert!(matches!(rows.last(), Some((SlashRow::Item(18), _, _))));
+        assert!(matches!(rows.last(), Some((SlashRow::Item(21), _, _))));
         let (_, last_y, last_height) = rows[rows.len() - 1];
         assert_eq!(last_y + last_height, height);
         for pair in rows.windows(2) {

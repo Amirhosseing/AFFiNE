@@ -435,14 +435,28 @@ impl FlowPass<'_> {
         body
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn image_body(
         &mut self,
+        block_id: &str,
         source_id: &str,
         image_width: Option<f64>,
         image_height: Option<f64>,
+        text_align: Option<BlockAlign>,
         caption: &str,
         width: f32,
     ) -> BlockBody {
+        let (image_width, image_height) = match self.image_resize_preview {
+            Some((id, pw, ph)) if id == block_id => (Some(f64::from(pw)), Some(f64::from(ph))),
+            _ => (image_width, image_height),
+        };
+        let align_x = |item_w: f32| -> f32 {
+            match text_align.unwrap_or(BlockAlign::Center) {
+                BlockAlign::Left => 0.0,
+                BlockAlign::Right => (width - item_w).max(0.0),
+                BlockAlign::Center => ((width - item_w) / 2.0).floor().max(0.0),
+            }
+        };
         let slot = self.input.images.get(source_id);
         let natural = match slot {
             Some(ImageSlot::Ready(image)) => {
@@ -468,7 +482,7 @@ impl FlowPass<'_> {
                 }
                 w = rw.round().max(1.0);
                 h = rh.round().max(1.0);
-                let x = ((width - w) / 2.0).floor().max(0.0);
+                let x = align_x(w);
                 plain = caption.to_string();
                 prims.push(Prim::Image {
                     rect: FlowRect::new(x, 0.0, w, h),

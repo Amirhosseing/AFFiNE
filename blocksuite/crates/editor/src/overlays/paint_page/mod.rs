@@ -270,6 +270,15 @@ impl Overlays {
                     cx,
                     &mut elements,
                 ),
+                FlowKind::Image => self.push_image_controls(
+                    block,
+                    rect,
+                    scene,
+                    viewport,
+                    palette,
+                    cx,
+                    &mut elements,
+                ),
                 FlowKind::Latex => {
                     let initial = scene
                         .snapshot

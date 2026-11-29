@@ -67,6 +67,9 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = pickImages, catch)]
     fn js_pick_images() -> Result<(), JsValue>;
 
+    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = pickAttachments, catch)]
+    fn js_pick_attachments() -> Result<(), JsValue>;
+
     #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = reconcileHtmlEmbeds, catch)]
     fn js_reconcile_html_embeds(entries_json: &str) -> Result<(), JsValue>;
 
@@ -89,6 +92,11 @@ pub(crate) struct HtmlEmbedMount {
 /// Opens the browser `<input type="file" accept="image/*">` picker via `preview-workers.js`.
 pub(crate) fn request_host_image_picker() {
     let _ = js_pick_images();
+}
+
+/// Opens the browser `<input type="file">` attachment picker via `preview-workers.js`.
+pub(crate) fn request_host_attachment_picker() {
+    let _ = js_pick_attachments();
 }
 
 /// Reconciles active sandboxed HTML embed iframes in `#embed-layer` (mounts new, updates
@@ -615,6 +623,12 @@ pub fn deliver_picked_image(bytes: &[u8]) {
 /// Callback invoked by the Web host to insert an embedded PDF attachment block into the active view.
 #[wasm_bindgen]
 pub fn deliver_picked_pdf(bytes: &[u8], name: String) {
+    deliver_picked_attachment(bytes, name, "application/pdf".to_string());
+}
+
+/// Callback invoked by `preview-workers.js` when the user selects any attachment file in the picker.
+#[wasm_bindgen]
+pub fn deliver_picked_attachment(bytes: &[u8], name: String, mime_type: String) {
     if bytes.is_empty() {
         return;
     }
@@ -630,7 +644,15 @@ pub fn deliver_picked_pdf(bytes: &[u8], name: String) {
                 for window in cx.windows() {
                     let _ = window.update(cx, |_, win, cx| {
                         entity.update(cx, |view, cx| {
-                            let _ = view.insert_picked_pdf_bytes(&payload, &name, win, cx);
+                            view.dispatch_overlay(
+                                OverlayEvent::InsertAttachmentBytes {
+                                    name: name.clone(),
+                                    mime_type: mime_type.clone(),
+                                    bytes: payload.clone(),
+                                },
+                                win,
+                                cx,
+                            );
                         });
                     });
                 }

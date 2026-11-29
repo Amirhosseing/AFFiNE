@@ -554,10 +554,7 @@ impl PlaygroundView {
                 let table_block_id = self.table_cell.as_ref().map(|c| c.block_id.clone());
                 self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
                 if let Some(id) = table_block_id {
-                    self.editor.block_selection = vec![id];
-                    self.announce_selection(cx);
-                    window.notify_text_selection_changed(&self.editor_focus);
-                    cx.notify();
+                    self.set_block_selection(vec![id], false, window, cx);
                 }
                 true
             }
