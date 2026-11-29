@@ -319,6 +319,7 @@ impl PlaygroundView {
             utc_offset_minutes,
             utc_offset_at: Some(&offset_at),
             editing_selection,
+            local_collapsed: Some(&self.flow.local_collapsed),
         };
         let layer = edgeless::build_edgeless_layer(
             &mut self.edgeless,

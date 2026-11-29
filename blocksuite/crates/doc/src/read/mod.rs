@@ -91,6 +91,7 @@ impl TextAlign {
 }
 
 mod database;
+mod heading;
 mod rich_blocks;
 pub(crate) use rich_blocks::detect_table_storage_mode;
 mod surface;
@@ -99,6 +100,7 @@ pub use database::{
     DatabaseGroupBy, DatabaseGroupProperty, DatabaseRow, DatabaseSelectOption, DatabaseView,
     DatabaseViewColumn, DatabaseViewHeader, DatabaseViewMode,
 };
+pub use heading::slot_after_collapsed_heading;
 pub use rich_blocks::{TableCell, TableColumn, TableData, TableRow};
 pub use surface::*;
 

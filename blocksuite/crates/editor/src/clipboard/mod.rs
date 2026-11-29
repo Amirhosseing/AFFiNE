@@ -316,6 +316,13 @@ impl SliceBlock {
     pub fn properties(
         &self,
     ) -> blocksuite_playground_doc::DocResult<Vec<(String, y_octo::SessionValue)>> {
+        self.properties_with_id_map(&std::collections::HashMap::new())
+    }
+
+    pub fn properties_with_id_map(
+        &self,
+        id_map: &std::collections::HashMap<String, String>,
+    ) -> blocksuite_playground_doc::DocResult<Vec<(String, y_octo::SessionValue)>> {
         use y_octo::SessionValue;
         fn value(v: &Value) -> blocksuite_playground_doc::DocResult<SessionValue> {
             Ok(match v {
@@ -323,6 +330,12 @@ impl SliceBlock {
                     if map.get("$blocksuite:internal:text$") == Some(&Value::Bool(true)) =>
                 {
                     SessionValue::Text(decode_text_value(v)?)
+                }
+                Value::Object(map)
+                    if map.get("$blocksuite:internal:native$") == Some(&Value::Bool(true))
+                        && map.contains_key("value") =>
+                {
+                    value(&map["value"])?
                 }
                 Value::Object(map) => SessionValue::Map(
                     map.iter()
@@ -368,6 +381,23 @@ impl SliceBlock {
                         }
                     }
                 }
+            } else if self.flavour == "affine:database"
+                && key == "cells"
+                && let Value::Object(outer) = v
+            {
+                let rows = outer
+                    .get("value")
+                    .and_then(Value::as_object)
+                    .unwrap_or(outer);
+                let mut remapped = Vec::with_capacity(rows.len());
+                for (old_row_id, row_cells) in rows {
+                    let new_row_id = id_map
+                        .get(old_row_id)
+                        .cloned()
+                        .unwrap_or_else(|| old_row_id.clone());
+                    remapped.push((new_row_id, value(row_cells)?));
+                }
+                props.insert("prop:cells".into(), SessionValue::Map(remapped));
             } else {
                 props.insert(format!("prop:{key}"), value(v)?);
             }

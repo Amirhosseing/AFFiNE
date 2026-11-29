@@ -336,12 +336,14 @@ impl PlaygroundView {
         }
         let now_ms = self.now_ms(cx);
         if let Some((snapshot, layout, transform)) = self.active_overlay_target() {
+            let local_collapsed = self.flow.local_collapsed.clone();
             let scene = self.overlay_scene_with_transform(
                 &snapshot,
                 &layout,
                 window.layout_direction(),
                 None,
                 transform,
+                &local_collapsed,
             );
             if self
                 .overlays

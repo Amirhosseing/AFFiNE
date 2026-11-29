@@ -6,13 +6,12 @@ use blocksuite_playground_doc::read::{BlockContent, BlockNode, NoteDisplayMode};
 use ui::Window;
 
 use crate::{
-    block_flow::{
-        BlockFlow, FlowInput, FlowLayout, InlineAlign, InlineBaseline, InlineStyle, layout_inline,
-    },
+    block_flow::{BlockFlow, FlowInput, InlineAlign, InlineBaseline, InlineStyle, layout_inline},
     surface::{SurfaceLayout, layout_surface_in_doc},
     theme::FONT_SANS,
 };
 
+use super::canvas::edgeless_text_style_overrides;
 use super::{
     CachedNoteFlow, CachedSurfaces, EdgelessCanvasState, EdgelessRenderInput, FRAME_TITLE_GAP,
     FRAME_TITLE_HEIGHT, Layers, NOTE_CARD_PADDING, PaintEdgelessText, PaintFrame, PaintItem,
@@ -185,29 +184,16 @@ pub fn prepare_edgeless_scene(
                             };
                             let entry =
                                 state.note_flows.entry(child.id.clone()).or_insert_with(|| {
-                                    CachedNoteFlow {
-                                        flow: BlockFlow::new(),
-                                        key: (
-                                            u64::MAX,
-                                            0,
-                                            0,
-                                            input.theme,
-                                            0,
-                                            0,
-                                            0,
-                                            !is_rtl,
-                                            input.form_factor,
-                                            0,
-                                        ),
-                                        layout: Rc::new(FlowLayout {
-                                            blocks: Vec::new(),
-                                            width: inner_width,
-                                            height: 0.0,
-                                            direction: input.direction,
-                                            stats: Default::default(),
-                                        }),
-                                    }
+                                    CachedNoteFlow::empty(
+                                        inner_width,
+                                        input.theme,
+                                        is_rtl,
+                                        input.form_factor,
+                                        input.direction,
+                                    )
                                 });
+                            entry.flow.local_collapsed =
+                                input.local_collapsed.cloned().unwrap_or_default();
                             let laid_out =
                                 entry
                                     .flow
@@ -298,39 +284,27 @@ pub fn prepare_edgeless_scene(
                                         utc_offset_minutes: input.utc_offset_minutes,
                                         utc_offset_at: input.utc_offset_at,
                                     };
-                                let entry = state
-                                    .text_flows
-                                    .entry(child.id.clone())
-                                    .or_insert_with(|| CachedNoteFlow {
-                                        flow: BlockFlow::new(),
-                                        key: (
-                                            u64::MAX,
-                                            0,
-                                            0,
+                                let entry =
+                                    state.text_flows.entry(child.id.clone()).or_insert_with(|| {
+                                        CachedNoteFlow::empty(
+                                            min_unscaled_w,
                                             input.theme,
-                                            0,
-                                            0,
-                                            0,
-                                            !is_rtl,
+                                            is_rtl,
                                             input.form_factor,
-                                            0,
-                                        ),
-                                        layout: Rc::new(FlowLayout {
-                                            blocks: Vec::new(),
-                                            width: min_unscaled_w,
-                                            height: 0.0,
-                                            direction: input.direction,
-                                            stats: Default::default(),
-                                        }),
+                                            input.direction,
+                                        )
                                     });
+                                let (text_color_override, font_size_override) =
+                                    edgeless_text_style_overrides(child, input.theme);
+                                entry.flow.text_color_override = text_color_override;
+                                entry.flow.font_size_override = font_size_override;
                                 let final_width = if has_max_width {
                                     min_unscaled_w
                                 } else {
-                                    // Pass 1: measure natural max-content width in LTR using a
-                                    // temporary BlockFlow so `entry.flow` keeps its cached width
-                                    // for incremental per-block relayouts on Pass 2.
                                     let measure_in = make_flow_input(10_000.0, ui::Direction::Ltr);
                                     let mut measure_flow = BlockFlow::new();
+                                    measure_flow.text_color_override = text_color_override;
+                                    measure_flow.font_size_override = font_size_override;
                                     let measured = measure_flow.layout_nodes(
                                         &child.children,
                                         &measure_in,

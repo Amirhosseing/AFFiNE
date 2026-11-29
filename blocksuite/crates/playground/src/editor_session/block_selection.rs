@@ -44,19 +44,67 @@ pub(super) fn conversion_shortcut(key: &str, alt: bool, shift: bool) -> Option<S
 }
 
 impl PlaygroundView {
+    /// Single authoritative write entry for setting or clearing whole-block selection
+    /// (`editor.block_selection`), committing any active IME preedit, clearing text selection,
+    /// and synchronizing awareness and platform input handlers.
+    pub(crate) fn set_block_selection(
+        &mut self,
+        ids: Vec<String>,
+        keep_keyboard: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_active_preedit(w, cx);
+        self.editor.selection = None;
+        let first = ids.first().cloned();
+        let last = ids.last().cloned();
+        self.editor.block_selection = ids;
+        self.editor.block_selection_anchor = first;
+        self.editor.block_selection_focus = last;
+        self.keep_keyboard_on_block_selection = keep_keyboard;
+        if !keep_keyboard {
+            self.block_selection_return_caret = None;
+        }
+        self.editor.pending_marks.clear();
+        self.editor.last_typing = None;
+        self.editor.goal_x = None;
+        self.editor.dragging = false;
+        self.announce_selection(cx);
+        self.sync_slash_trigger(cx);
+        self.sync_linked_doc_trigger(cx);
+        self.reset_caret_blink(cx);
+        w.notify_text_input_changed(&self.editor_focus);
+        w.notify_text_selection_changed(&self.editor_focus);
+        cx.notify();
+    }
+
     pub(crate) fn block_selection_slice(&self) -> Option<crate::clipboard::Slice> {
-        if self.editor.block_selection.is_empty() {
+        self.slice_for_block_ids(&self.editor.block_selection)
+    }
+
+    /// Build a clipboard/duplicate [`crate::clipboard::Slice`] for the given `block_ids` (and
+    /// their full nested subtrees, including `affine:database` row children) without mutating
+    /// `self.editor.block_selection`.
+    pub(crate) fn slice_for_block_ids(
+        &self,
+        block_ids: &[String],
+    ) -> Option<crate::clipboard::Slice> {
+        if block_ids.is_empty() {
             return None;
         }
         let snapshot = self.page_snapshot()?;
         let page = self.page()?;
         let root = snapshot.root.as_ref()?;
-        let ids: BTreeSet<&str> = self
-            .editor
-            .block_selection
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let mut ids: BTreeSet<&str> = BTreeSet::new();
+        for id in block_ids {
+            if let Some(node) = snapshot.block(id) {
+                for desc in node.walk() {
+                    ids.insert(desc.id.as_str());
+                }
+            } else {
+                ids.insert(id.as_str());
+            }
+        }
         let scope = self.active_content_scope();
         let scope_roots = scope.content_roots(root);
         let mut selected = BTreeMap::new();
@@ -96,10 +144,20 @@ impl PlaygroundView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
+        let ids = self.editor.block_selection.clone();
+        self.delete_blocks_by_ids(&ids, w, cx)
+    }
+
+    pub(crate) fn delete_blocks_by_ids(
+        &mut self,
+        target_ids: &[String],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult {
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
             return Ok(());
         }
-        if self.editor.block_selection.is_empty() {
+        if target_ids.is_empty() {
             return Ok(());
         }
         let Some(snapshot) = self.snapshot.clone() else {
@@ -108,10 +166,10 @@ impl PlaygroundView {
         let Some(root) = snapshot.root.as_ref() else {
             return Ok(());
         };
-        let selected_set: BTreeSet<String> = self.editor.block_selection.iter().cloned().collect();
+        let selected_set: BTreeSet<String> = target_ids.iter().cloned().collect();
         // Only remove top-level selected blocks (skip descendants whose ancestor is also selected).
         let mut top_selected: Vec<(String, String)> = Vec::new();
-        for id in &self.editor.block_selection {
+        for id in target_ids {
             let mut cur = id.as_str();
             let mut ancestor_selected = false;
             while let Some((parent, _)) = parent_of(&snapshot, cur) {
@@ -279,7 +337,8 @@ impl PlaygroundView {
                     && let Some(snapshot) = self.snapshot.clone()
                     && let Some((parent, slot)) = parent_of(&snapshot, &last_id)
                 {
-                    let insert_slot = page_ops::slot_after_collapsed_heading(parent, slot);
+                    let insert_slot =
+                        blocksuite_playground_doc::read::slot_after_collapsed_heading(parent, slot);
                     let new_id = self.fresh_block_id();
                     let now = self.now_ms(cx) as u64;
                     let page = self.page_mut()?;

@@ -32,6 +32,7 @@ const CORE_ICONS = [
   ['INLINE_CODE', 'CodeIcon'],
   // Formatting & actions
   ['COPY', 'CopyIcon'],
+  ['DUPLICATE', 'DuplicateIcon'],
   ['LINK', 'LinkIcon'],
   ['LINKED_PAGE', 'LinkedPageIcon'],
   ['BOLD', 'BoldIcon'],

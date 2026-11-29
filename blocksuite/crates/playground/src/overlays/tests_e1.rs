@@ -968,7 +968,9 @@ mod tests {
                 .update(cx, |v, _, _| {
                     let layout = v.flow_layout().unwrap();
                     let snap = v.page_snapshot().unwrap();
-                    let scene = v.overlay_scene(&snap, &layout, ui::Direction::Ltr, None);
+                    let local_collapsed = v.flow.local_collapsed.clone();
+                    let scene =
+                        v.overlay_scene(&snap, &layout, ui::Direction::Ltr, None, &local_collapsed);
                     assert!(
                         scene.popover_viewport().h
                             <= 800.0

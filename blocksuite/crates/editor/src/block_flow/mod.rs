@@ -343,22 +343,6 @@ impl FlowRect {
     }
 }
 
-pub(super) fn heading_level(node: &blocksuite_playground_doc::read::BlockNode) -> Option<u8> {
-    use blocksuite_playground_doc::{read::BlockContent, schema::ParagraphType};
-    let BlockContent::Paragraph { kind, .. } = &node.content else {
-        return None;
-    };
-    Some(match kind {
-        ParagraphType::H1 => 1,
-        ParagraphType::H2 => 2,
-        ParagraphType::H3 => 3,
-        ParagraphType::H4 => 4,
-        ParagraphType::H5 => 5,
-        ParagraphType::H6 => 6,
-        _ => return None,
-    })
-}
-
 pub(super) fn node_has_gutter_chevron(
     kind: FlowKind,
     node: &blocksuite_playground_doc::read::BlockNode,
@@ -367,22 +351,25 @@ pub(super) fn node_has_gutter_chevron(
         read::BlockContent,
         schema::{ListType, ParagraphType},
     };
-    if heading_level(node).is_some() {
+    if node.heading_level().is_some() {
         return true;
+    }
+    if matches!(
+        kind,
+        FlowKind::Paragraph(ParagraphType::Text | ParagraphType::Quote)
+    ) {
+        // Release the 24px gutter slot whenever a non-heading Paragraph/Quote has no children.
+        return !node.children.is_empty();
     }
     let supports_fold = matches!(
         kind,
-        FlowKind::Paragraph(ParagraphType::Text | ParagraphType::Quote)
-            | FlowKind::List(ListType::Bulleted | ListType::Numbered | ListType::Todo)
+        FlowKind::List(ListType::Bulleted | ListType::Numbered | ListType::Todo)
     );
     supports_fold
         && (!node.children.is_empty()
             || matches!(
                 node.content,
                 BlockContent::List {
-                    collapsed: true,
-                    ..
-                } | BlockContent::Paragraph {
                     collapsed: true,
                     ..
                 }

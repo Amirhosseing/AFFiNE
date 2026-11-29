@@ -446,6 +446,7 @@ impl PlaygroundView {
             });
         if !dirty.is_some_and(|id| self.refresh_text_block(id)) {
             self.refresh_document();
+            self.prune_local_collapsed();
         }
         let current_title = self
             .snapshot

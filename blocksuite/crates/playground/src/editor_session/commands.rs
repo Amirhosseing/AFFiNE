@@ -468,7 +468,7 @@ impl PlaygroundView {
                     kind, collapsed, ..
                 } if offset < n
                     || *kind == ParagraphType::Quote
-                    || (*collapsed && page_ops::heading_level_of(*kind).is_some()) =>
+                    || (*collapsed && kind.heading_level().is_some()) =>
                 {
                     BlockSpec::Paragraph {
                         paragraph_type: *kind,
@@ -486,8 +486,15 @@ impl PlaygroundView {
             };
             let new_id = self.fresh_block_id();
             focus = DocPoint::new(&new_id, 0);
-            self.page_mut()?
-                .split_text_block(&id, &new_id, offset, spec, now)?
+            let locally_collapsed = self.flow.local_collapsed.contains(&id);
+            self.page_mut()?.split_text_block_with_collapsed(
+                &id,
+                &new_id,
+                offset,
+                spec,
+                locally_collapsed,
+                now,
+            )?
         } else {
             let Some(layout) = self.flow_layout() else {
                 return Ok(());

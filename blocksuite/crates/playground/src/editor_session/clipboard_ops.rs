@@ -326,7 +326,8 @@ impl PlaygroundView {
         let fresh: Vec<_> = (0..count).map(|_| self.fresh_block_id()).collect();
         let mut next = fresh.iter();
         let mut roots = Vec::new();
-        let mut entries = Vec::new();
+        let mut staged = Vec::with_capacity(count);
+        let mut id_map = std::collections::HashMap::with_capacity(count);
         for (i, block) in slice.content.iter().enumerate() {
             let mut pending = vec![(block, None)];
             while let Some((block, parent)) = pending.pop() {
@@ -338,7 +339,10 @@ impl PlaygroundView {
                 if parent.is_none() {
                     roots.push(target.clone());
                 }
-                entries.push((block, target.clone(), parent, existing, block.properties()?));
+                if !block.id.is_empty() {
+                    id_map.insert(block.id.clone(), target.clone());
+                }
+                staged.push((block, target.clone(), parent, existing));
                 pending.extend(
                     block
                         .children
@@ -347,6 +351,16 @@ impl PlaygroundView {
                         .map(|b| (b, Some(target.clone()))),
                 );
             }
+        }
+        let mut entries = Vec::with_capacity(staged.len());
+        for (block, target, parent, existing) in staged {
+            entries.push((
+                block,
+                target,
+                parent,
+                existing,
+                block.properties_with_id_map(&id_map)?,
+            ));
         }
         let last_id = roots
             .last()

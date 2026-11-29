@@ -24,12 +24,19 @@ pub struct BlockFlow {
     pub database_state: crate::database::DatabaseFlowState,
     /// `affine:code` block ids currently toggled into visual preview mode (zero CRDT writeback).
     pub code_preview_blocks: BTreeSet<String>,
+    /// Non-heading `Paragraph`/`Quote` block ids collapsed strictly in local view state
+    /// (zero CRDT `prop:collapsed` writeback; cleared when switching documents).
+    pub local_collapsed: BTreeSet<String>,
     /// Currently focused editable `affine:table` block id, if any (`None` when unfocused/readonly).
     pub focused_table_block: Option<String>,
     /// Transient four-state interaction map for external embed cards (`showOverlay` shield).
     pub embed_states: HashMap<String, EmbedCardState>,
     /// True whenever a modal/popover/drawer/panel is open above the page (`embed.no_overlay_punchthrough`).
     pub embeds_shielded: bool,
+    /// Optional container-level default text color override (used by `affine:edgeless-text`).
+    pub text_color_override: Option<Hsla>,
+    /// Optional container-level default body font size override in px (used by `affine:edgeless-text`).
+    pub font_size_override: Option<f32>,
 }
 
 pub(super) struct FlowPass<'a> {
@@ -44,9 +51,12 @@ pub(super) struct FlowPass<'a> {
     pub(super) database_hits: HashMap<String, Vec<crate::database::DatabaseHitTarget>>,
     pub(super) database_view_tabs_max_scroll: HashMap<String, (i32, i32)>,
     pub(super) code_preview_blocks: &'a BTreeSet<String>,
+    pub(super) local_collapsed: &'a BTreeSet<String>,
     pub(super) focused_table_block: Option<&'a str>,
     pub(super) embed_states: &'a HashMap<String, EmbedCardState>,
     pub(super) embeds_shielded: bool,
+    pub(super) text_color_override: Option<Hsla>,
+    pub(super) font_size_override: Option<f32>,
     pub(super) blocks: Vec<FlowBlock>,
     pub(super) stats: FlowStats,
     pub(super) y: f32,
@@ -111,9 +121,12 @@ impl BlockFlow {
             database_hits: std::mem::take(&mut self.database_hits),
             database_view_tabs_max_scroll: std::mem::take(&mut self.database_view_tabs_max_scroll),
             code_preview_blocks: &self.code_preview_blocks,
+            local_collapsed: &self.local_collapsed,
             focused_table_block: self.focused_table_block.as_deref(),
             embed_states: &self.embed_states,
             embeds_shielded: self.embeds_shielded,
+            text_color_override: self.text_color_override,
+            font_size_override: self.font_size_override,
             blocks: Vec::new(),
             stats: FlowStats::default(),
             y: 0.0,
@@ -213,9 +226,12 @@ impl BlockFlow {
             database_hits: std::mem::take(&mut self.database_hits),
             database_view_tabs_max_scroll: std::mem::take(&mut self.database_view_tabs_max_scroll),
             code_preview_blocks: &self.code_preview_blocks,
+            local_collapsed: &self.local_collapsed,
             focused_table_block: self.focused_table_block.as_deref(),
             embed_states: &self.embed_states,
             embeds_shielded: self.embeds_shielded,
+            text_color_override: self.text_color_override,
+            font_size_override: self.font_size_override,
             blocks: Vec::new(),
             stats: FlowStats::default(),
             y: 0.0,
@@ -260,6 +276,10 @@ impl<'a> FlowPass<'a> {
         self.input.env_rev.hash(&mut hasher);
         self.direction.is_rtl().hash(&mut hasher);
         self.input.form_factor.hash(&mut hasher);
+        if let Some(c) = self.text_color_override {
+            (c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()).hash(&mut hasher);
+        }
+        self.font_size_override.map(f32::to_bits).hash(&mut hasher);
         let fingerprint = hasher.finish();
 
         let body = match self.previous.get(key) {
@@ -291,7 +311,7 @@ impl<'a> FlowPass<'a> {
         let mut collapsed_heading: Option<u8> = None;
         for node in nodes {
             if let Some(level) = collapsed_heading {
-                match heading_level(node) {
+                match node.heading_level() {
                     Some(next) if next <= level => collapsed_heading = None,
                     _ => continue,
                 }
@@ -378,6 +398,15 @@ impl<'a> FlowPass<'a> {
                 && self.focused_table_block == Some(node.id.as_str());
             let embed_card_state = matches!(node.content, BlockContent::ExternalEmbed { .. })
                 .then(|| self.effective_embed_state(&node.id));
+            let local_collapsed = matches!(
+                node.content,
+                BlockContent::Paragraph {
+                    kind: blocksuite_playground_doc::schema::ParagraphType::Text
+                        | blocksuite_playground_doc::schema::ParagraphType::Quote,
+                    ..
+                }
+            ) && !node.children.is_empty()
+                && self.local_collapsed.contains(&node.id);
             let fingerprint = (
                 &node.content,
                 node.children.is_empty(),
@@ -390,7 +419,12 @@ impl<'a> FlowPass<'a> {
                 block_utc_offset,
                 surface_ref_sig,
                 db_sig,
-                (code_preview_sig, table_focused, embed_card_state),
+                (
+                    code_preview_sig,
+                    table_focused,
+                    embed_card_state,
+                    local_collapsed,
+                ),
             );
             let body = self.body(&node.id, &fingerprint, |pass| {
                 pass.block_body(node, width, list_depth, align)
@@ -420,6 +454,12 @@ impl<'a> FlowPass<'a> {
 
             let (shows_children, child_depth) = match &node.content {
                 BlockContent::List { collapsed, .. } => (!collapsed, list_depth + 1),
+                BlockContent::Paragraph {
+                    kind:
+                        blocksuite_playground_doc::schema::ParagraphType::Text
+                        | blocksuite_playground_doc::schema::ParagraphType::Quote,
+                    ..
+                } => (!local_collapsed, 0),
                 BlockContent::Paragraph { collapsed, .. } => (!collapsed, 0),
                 BlockContent::Database(_) | BlockContent::Unknown(_) => (false, 0),
                 _ => (true, 0),
@@ -492,7 +532,7 @@ impl<'a> FlowPass<'a> {
                 BlockContent::Paragraph {
                     collapsed: true, ..
                 },
-            ) = (heading_level(node), &node.content)
+            ) = (node.heading_level(), &node.content)
             {
                 collapsed_heading = Some(level);
             }

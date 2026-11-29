@@ -332,5 +332,207 @@ pub(super) fn render_edgeless_evidence(out_dir: &Path) -> Result<()> {
         )?;
     }
 
+    // 14a-c & 15. Page tree drag-drop before / during (+24px indicator) / after (indented child)
+    //             and block handle menu (`DuplicateIcon` + `Turn into` submenu) at 1280x800.
+    {
+        let mut dnd_state = DocState::new("e2-dnd-shot", 77)?;
+        dnd_state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Tree Drag & Block Menu", 1)?;
+        {
+            let page = dnd_state.workspace.ensure_page(HOME_PAGE_ID)?;
+            page.add_block(
+                "d-root",
+                BlockSpec::Page {
+                    title: "Tree Drag & Block Menu".into(),
+                },
+                None,
+                None,
+                1,
+            )?;
+            page.add_block(
+                "d-note",
+                BlockSpec::Note { xywh: None },
+                Some("d-root"),
+                None,
+                2,
+            )?;
+            for (id, txt) in [
+                ("d-p1", "First step (target parent)"),
+                ("d-p2", "Second step (sibling)"),
+                ("d-p3", "Move me under First step"),
+            ] {
+                page.add_block(
+                    id,
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: txt.into(),
+                    },
+                    Some("d-note"),
+                    None,
+                    3,
+                )?;
+            }
+        }
+        let session = start_headless_session(
+            1280,
+            800,
+            PlaygroundOptions {
+                mode: PlaygroundMode::Page,
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| v.set_document(dnd_state, cx))?;
+        session.settle(200);
+        save_session_png(
+            &session,
+            &out_dir.join("14a-page-drag-before-1280x800.png"),
+            "14a-page-drag-before-1280x800",
+        )?;
+
+        let (drop_x, drop_y) = session.view(|v, _| {
+            let layout = v.flow_layout().unwrap();
+            let column_x = playground::block_flow::page_geometry(1280.0).column_x;
+            let b1 = layout.block("d-p1").unwrap().rect();
+            (
+                column_x + 48.0,
+                playground::TOPBAR_HEIGHT + b1.bottom() - 2.0,
+            )
+        })?;
+        session.overlay(playground::overlays::OverlayEvent::DragStart("d-p3".into()))?;
+        session.overlay(playground::overlays::OverlayEvent::PointerMoved {
+            x: drop_x,
+            y: drop_y,
+            pressed: true,
+        })?;
+        session.settle(100);
+        save_session_png(
+            &session,
+            &out_dir.join("14b-page-drag-during-indent-1280x800.png"),
+            "14b-page-drag-during-indent-1280x800",
+        )?;
+
+        session.overlay(playground::overlays::OverlayEvent::PointerUp)?;
+        session.settle(200);
+        save_session_png(
+            &session,
+            &out_dir.join("14c-page-drag-after-indented-1280x800.png"),
+            "14c-page-drag-after-indented-1280x800",
+        )?;
+
+        let menu_anchor = session.view(|v, _| {
+            let layout = v.flow_layout().unwrap();
+            let column_x = playground::block_flow::page_geometry(1280.0).column_x;
+            let b2 = layout.block("d-p2").unwrap().rect();
+            (column_x - 20.0, playground::TOPBAR_HEIGHT + b2.y + 4.0)
+        })?;
+        session.overlay(playground::overlays::OverlayEvent::DragHandlePress {
+            block_id: "d-p2".into(),
+            anchor: menu_anchor,
+        })?;
+        session.overlay(playground::overlays::OverlayEvent::PointerUp)?;
+        session.overlay(playground::overlays::OverlayEvent::BlockMenuToggleTurnInto)?;
+        session.settle(200);
+        save_session_png(
+            &session,
+            &out_dir.join("15-page-block-menu-turn-into-1280x800.png"),
+            "15-page-block-menu-turn-into-1280x800",
+        )?;
+    }
+
+    // 16a-c. Edgeless 1280x800 Light selected shape + Dark selected Note + 390x844 narrow stack.
+    {
+        let session = start_headless_session(
+            1280,
+            800,
+            PlaygroundOptions {
+                mode: PlaygroundMode::Edgeless,
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| v.set_document(seed_showcase_doc().unwrap(), cx))?;
+        session.frame()?;
+        session.view(|v, cx| {
+            let first_shape = v
+                .page_snapshot()
+                .unwrap()
+                .root
+                .as_ref()
+                .unwrap()
+                .walk()
+                .find_map(|n| match &n.content {
+                    blocksuite_playground_doc::read::BlockContent::Surface { elements, .. } => {
+                        elements
+                            .iter()
+                            .find(|e| {
+                                matches!(
+                                    e.kind,
+                                    blocksuite_playground_doc::read::SurfaceElementKind::Shape(_)
+                                )
+                            })
+                            .map(|e| e.id.clone())
+                    }
+                    _ => None,
+                });
+            if let Some(sid) = first_shape {
+                v.edgeless_set_selection([sid], cx);
+            }
+        })?;
+        session.settle(200);
+        save_session_png(
+            &session,
+            &out_dir.join("16a-edgeless-selected-1280x800-light.png"),
+            "16a-edgeless-selected-1280x800-light",
+        )?;
+    }
+    {
+        let session = start_headless_session(
+            1280,
+            800,
+            PlaygroundOptions {
+                mode: PlaygroundMode::Edgeless,
+                theme: PlaygroundTheme::Dark,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| v.set_document(seed_showcase_doc().unwrap(), cx))?;
+        session.frame()?;
+        session.view(|v, cx| {
+            v.edgeless_set_selection(["showcase-note".to_string()], cx);
+            v.apply_edgeless_element_action(
+                playground::edgeless::EdgelessElementAction::SetFillColor(
+                    "--affine-palette-shape-blue".into(),
+                ),
+                cx,
+            );
+        })?;
+        session.settle(200);
+        save_session_png(
+            &session,
+            &out_dir.join("16b-edgeless-note-blue-1280x800-dark.png"),
+            "16b-edgeless-note-blue-1280x800-dark",
+        )?;
+    }
+    {
+        let session = start_headless_session(
+            390,
+            844,
+            PlaygroundOptions {
+                mode: PlaygroundMode::Edgeless,
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| v.set_document(seed_showcase_doc().unwrap(), cx))?;
+        session.settle(200);
+        save_session_png(
+            &session,
+            &out_dir.join("16c-edgeless-narrow-390x844-light.png"),
+            "16c-edgeless-narrow-390x844-light",
+        )?;
+    }
+
     Ok(())
 }

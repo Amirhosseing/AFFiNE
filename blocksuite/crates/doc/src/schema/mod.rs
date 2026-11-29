@@ -69,3 +69,31 @@ fn text_value(s: &str) -> SessionValue {
         }])
     }
 }
+
+impl ParagraphType {
+    /// Heading level (`1..=6`) for `H1`–`H6`, or `None` for `Text` and `Quote`.
+    pub const fn heading_level(self) -> Option<u8> {
+        match self {
+            Self::H1 => Some(1),
+            Self::H2 => Some(2),
+            Self::H3 => Some(3),
+            Self::H4 => Some(4),
+            Self::H5 => Some(5),
+            Self::H6 => Some(6),
+            Self::Text | Self::Quote => None,
+        }
+    }
+
+    /// Parse a wire `prop:type` string into its heading level (`1..=6`), if any.
+    pub fn heading_level_str(raw: &str) -> Option<u8> {
+        match raw {
+            "h1" => Some(1),
+            "h2" => Some(2),
+            "h3" => Some(3),
+            "h4" => Some(4),
+            "h5" => Some(5),
+            "h6" => Some(6),
+            _ => None,
+        }
+    }
+}

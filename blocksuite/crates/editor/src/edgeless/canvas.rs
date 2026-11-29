@@ -1,7 +1,7 @@
 //! Spatial Edgeless canvas state, layout caching, and world-space item preparation.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
 };
 
@@ -56,6 +56,28 @@ pub(super) struct CachedNoteFlow {
     pub(super) flow: BlockFlow,
     pub(super) key: NoteLayoutKey,
     pub(super) layout: Rc<FlowLayout>,
+}
+
+impl CachedNoteFlow {
+    pub(super) fn empty(
+        width: f32,
+        theme: PlaygroundTheme,
+        is_rtl: bool,
+        form_factor: crate::block_flow::FormFactor,
+        direction: ui::Direction,
+    ) -> Self {
+        Self {
+            flow: BlockFlow::new(),
+            key: (u64::MAX, 0, 0, theme, 0, 0, 0, !is_rtl, form_factor, 0),
+            layout: Rc::new(FlowLayout {
+                blocks: Vec::new(),
+                width,
+                height: 0.0,
+                direction,
+                stats: Default::default(),
+            }),
+        }
+    }
 }
 
 pub(super) struct CachedSurfaces {
@@ -572,6 +594,25 @@ pub fn prop_bool(node: &BlockNode, key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+/// Extract container-level `(text_color, font_size)` overrides for an `affine:edgeless-text` node.
+pub(super) fn edgeless_text_style_overrides(
+    node: &BlockNode,
+    theme: PlaygroundTheme,
+) -> (Option<Hsla>, Option<f32>) {
+    let color = node
+        .props
+        .get("prop:color")
+        .and_then(|v| resolve_edgeless_color(v, theme))
+        .filter(|c| !c.is_transparent());
+    let font_size = node
+        .props
+        .get("prop:fontSize")
+        .and_then(JsonValue::as_f64)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    (color, font_size)
+}
+
 /// Inputs needed to prepare and build one Edgeless canvas frame.
 pub struct EdgelessRenderInput<'a> {
     pub snapshot: &'a PageSnapshot,
@@ -592,6 +633,7 @@ pub struct EdgelessRenderInput<'a> {
     pub utc_offset_minutes: i32,
     pub utc_offset_at: Option<&'a dyn Fn(i64) -> i32>,
     pub editing_selection: Option<(String, bool, DocumentSelection, DocPoint)>,
+    pub local_collapsed: Option<&'a BTreeSet<String>>,
 }
 
 #[cfg(test)]

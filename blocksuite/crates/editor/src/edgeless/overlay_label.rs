@@ -276,7 +276,6 @@ pub fn layout_label_editor_paragraph(
         };
         let text_color = theme
             .css_color(color_str)
-            .or_else(|| theme.css_var(color_str))
             .unwrap_or_else(|| theme.palette().text_primary);
         let font_family: ui::SharedString = if st.font_family.is_empty() {
             FONT_SANS.into()

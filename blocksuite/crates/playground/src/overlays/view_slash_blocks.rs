@@ -151,7 +151,7 @@ impl PlaygroundView {
     /// multi-block `block_selection` AND packs contiguous collapsed siblings under any
     /// dragged collapsed Heading (`H1`–`H6` with `collapsed == true`) so dragging a
     /// collapsed section never orphans its hidden body or swallows target blocks.
-    pub(super) fn resolve_multi_drag_ids(&self, block_id: &str) -> Vec<String> {
+    pub(crate) fn resolve_multi_drag_ids(&self, block_id: &str) -> Vec<String> {
         let Some(root) = self.snapshot.as_ref().and_then(|s| s.root.as_ref()) else {
             return vec![block_id.to_string()];
         };
@@ -163,40 +163,24 @@ impl PlaygroundView {
             HashSet::from([block_id.to_string()])
         };
 
-        fn heading_rank(kind: ParagraphType) -> Option<u8> {
-            match kind {
-                ParagraphType::H1 => Some(1),
-                ParagraphType::H2 => Some(2),
-                ParagraphType::H3 => Some(3),
-                ParagraphType::H4 => Some(4),
-                ParagraphType::H5 => Some(5),
-                ParagraphType::H6 => Some(6),
-                _ => None,
-            }
-        }
-
         fn expand_collapsed_headings(node: &BlockNode, selected: &mut HashSet<String>) {
             let mut i = 0;
             while i < node.children.len() {
                 let child = &node.children[i];
                 if selected.contains(&child.id)
-                    && let BlockContent::Paragraph {
-                        kind,
-                        collapsed: true,
-                        ..
-                    } = child.content
-                    && let Some(rank) = heading_rank(kind)
-                {
-                    let mut j = i + 1;
-                    while j < node.children.len() {
-                        let sib = &node.children[j];
-                        if let BlockContent::Paragraph { kind: sk, .. } = sib.content
-                            && heading_rank(sk).is_some_and(|sr| sr <= rank)
-                        {
-                            break;
+                    && matches!(
+                        child.content,
+                        BlockContent::Paragraph {
+                            collapsed: true,
+                            ..
                         }
+                    )
+                    && child.heading_level().is_some()
+                {
+                    let end =
+                        blocksuite_playground_doc::read::slot_after_collapsed_heading(node, i);
+                    for sib in &node.children[i + 1..end] {
                         selected.insert(sib.id.clone());
-                        j += 1;
                     }
                 }
                 expand_collapsed_headings(child, selected);
@@ -240,20 +224,13 @@ impl PlaygroundView {
             .snapshot
             .clone()
             .ok_or_else(|| DocError::InvalidState("missing page".into()))?;
-        for cid in &child_ids {
-            if cid == parent_id {
-                return Ok(());
-            }
-            if let Some(cnode) = snapshot.block(cid)
-                && cnode.walk().any(|sub| sub.id == parent_id)
-            {
-                return Ok(());
-            }
-        }
         let root = snapshot
             .root
             .as_ref()
             .ok_or_else(|| DocError::InvalidState("missing root".into()))?;
+        if !is_valid_reparent_target(root, &child_ids, parent_id) {
+            return Ok(());
+        }
         let dragged_set: HashSet<&str> = child_ids.iter().map(String::as_str).collect();
         let parent_node = snapshot
             .block(parent_id)
@@ -311,12 +288,186 @@ impl PlaygroundView {
         }
         page.stop_capturing()?;
         self.editor.last_typing = None;
+        let had_local_collapse = self.flow.local_collapsed.remove(parent_id);
+        if had_local_collapse {
+            self.env_rev = self.env_rev.wrapping_add(1);
+        }
+        let keep_multi = child_ids.len() > 1 || self.editor.block_selection.len() > 1;
         self.did_edit(commit, None, window, cx);
-        self.editor.block_selection = child_ids;
+        if keep_multi {
+            self.editor.block_selection = child_ids;
+        }
         self.announce_selection(cx);
         self.editor.reveal = false;
         window.notify_text_selection_changed(&self.editor_focus);
         cx.notify();
+        Ok(())
+    }
+
+    /// Toggle local-only collapse state for a non-heading `Paragraph`/`Quote` block.
+    pub(super) fn toggle_local_collapse_state(&mut self, block_id: String, cx: &mut Context<Self>) {
+        if !self.flow.local_collapsed.remove(&block_id) {
+            self.flow.local_collapsed.insert(block_id);
+        }
+        self.env_rev = self.env_rev.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Select a single block into `block_selection` when opening its drag-handle block menu.
+    pub(super) fn select_block_for_menu(
+        &mut self,
+        block_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_block_selection(vec![block_id], false, window, cx);
+    }
+
+    /// Execute one command from the drag-handle block action menu (`MoveUp`, `MoveDown`,
+    /// `Duplicate`, `Copy`, `Delete`) as a single undoable step without mutating
+    /// `editor.block_selection` as an implicit parameter channel.
+    pub(super) fn execute_block_menu_action(
+        &mut self,
+        block_id: &str,
+        action: BlockMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult {
+        if self.mode == crate::PlaygroundMode::Page
+            && self.page_readonly
+            && action != BlockMenuAction::Copy
+        {
+            return Ok(());
+        }
+        let ids = self.resolve_multi_drag_ids(block_id);
+        match action {
+            BlockMenuAction::MoveUp | BlockMenuAction::MoveDown => {
+                let clear_single = self.editor.block_selection.len() == 1;
+                let preserve_caret = self.editor.block_selection.is_empty();
+                let _ = self.move_blocks_by_ids(
+                    &ids,
+                    preserve_caret,
+                    action == BlockMenuAction::MoveUp,
+                    window,
+                    cx,
+                )?;
+                if clear_single {
+                    self.set_block_selection(Vec::new(), false, window, cx);
+                }
+            }
+            BlockMenuAction::Delete => {
+                self.delete_blocks_by_ids(&ids, window, cx)?;
+            }
+            BlockMenuAction::Copy => {
+                if let Some(slice) = self.slice_for_block_ids(&ids) {
+                    crate::clipboard::write_slice(&slice, cx);
+                }
+                cx.notify();
+            }
+            BlockMenuAction::Duplicate => {
+                let Some(snapshot) = self.snapshot.clone() else {
+                    return Ok(());
+                };
+                let Some(root) = snapshot.root.as_ref() else {
+                    return Ok(());
+                };
+                let Some((parent, slot)) = find_parent(root, block_id) else {
+                    return Ok(());
+                };
+                let insert_slot =
+                    blocksuite_playground_doc::read::slot_after_collapsed_heading(parent, slot);
+                if let Some(slice) = self.slice_for_block_ids(&ids) {
+                    self.duplicate_slice_after_block(&parent.id, insert_slot, &slice, window, cx)?;
+                }
+            }
+            BlockMenuAction::TurnInto(command) => {
+                let target = [block_id.to_string()];
+                let _ = self.convert_blocks_by_ids(&target, command, false, window, cx)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn duplicate_slice_after_block(
+        &mut self,
+        parent_id: &str,
+        insert_slot: usize,
+        slice: &crate::clipboard::Slice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult {
+        if slice.content.is_empty() {
+            return Ok(());
+        }
+        let count: usize = slice.content.iter().map(|b| b.walk().count()).sum();
+        let fresh: Vec<String> = (0..count).map(|_| self.fresh_block_id()).collect();
+        let mut next = fresh.iter();
+        let mut staged = Vec::with_capacity(count);
+        let mut id_map = std::collections::HashMap::with_capacity(count);
+        for block in &slice.content {
+            let mut pending = vec![(block, None)];
+            while let Some((block, parent)) = pending.pop() {
+                let new_id = next
+                    .next()
+                    .ok_or_else(|| DocError::InvalidState("missing duplicate id".into()))?
+                    .clone();
+                if !block.id.is_empty() {
+                    id_map.insert(block.id.clone(), new_id.clone());
+                }
+                staged.push((block, new_id.clone(), parent));
+                pending.extend(
+                    block
+                        .children
+                        .iter()
+                        .rev()
+                        .map(|b| (b, Some(new_id.clone()))),
+                );
+            }
+        }
+        let mut entries = Vec::with_capacity(staged.len());
+        for (block, new_id, parent) in staged {
+            entries.push((
+                block.flavour.clone(),
+                block
+                    .version
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(1),
+                new_id,
+                parent,
+                block.properties_with_id_map(&id_map)?,
+            ));
+        }
+        let before = self.selection_snapshot();
+        let now = self.now_ms(cx) as u64;
+        let root_parent = parent_id.to_string();
+        let page = self.page_mut()?;
+        page.stop_capturing()?;
+        let has_top_list = entries
+            .iter()
+            .any(|(flavour, _, _, parent, _)| parent.is_none() && flavour == "affine:list");
+        let commit = page.structural_edit(now, move |page| {
+            let mut slot = insert_slot;
+            for (flavour, version, target, parent, props) in entries.clone() {
+                let p = parent.as_deref().unwrap_or(&root_parent);
+                let at = parent.is_none().then_some(slot as u64);
+                if at.is_some() {
+                    slot += 1;
+                }
+                page.add_raw_block(&target, &flavour, version, props, Some(p), at, now)?;
+            }
+            if has_top_list {
+                page.correct_numbered_order_from(&root_parent, insert_slot, 1)?;
+            }
+            Ok(())
+        })?;
+        if commit.is_some()
+            && let Some(before) = before
+        {
+            page.set_undo_selection_snapshot(before)?;
+        }
+        page.stop_capturing()?;
+        self.editor.last_typing = None;
+        self.did_edit(commit, None, window, cx);
         Ok(())
     }
 

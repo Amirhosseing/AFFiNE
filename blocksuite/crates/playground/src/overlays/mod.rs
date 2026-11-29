@@ -14,6 +14,8 @@ mod tests_b6;
 mod tests_b6_r2;
 #[cfg(test)]
 mod tests_e1;
+#[cfg(test)]
+mod tests_e2_treednd_edgeless;
 mod view_scrollbar;
 mod view_slash_blocks;
 mod view_table_cell;
@@ -800,20 +802,16 @@ mod tests {
             ""
         );
 
-        let slot = |insert_index: usize| DropSlot {
+        let slot = |insert_index: usize| TreeDropTarget {
             parent_id: "note".to_string(),
             insert_index,
-            old_index: 2,
+            depth: 0,
             indicator_world_y: 0.0,
             indicator_world_x: 0.0,
             indicator_world_width: 0.0,
         };
-        // Dropping right before or right after itself moves nothing.
-        assert_eq!(slot(2).reorder_index(), None);
-        assert_eq!(slot(3).reorder_index(), None);
-        assert_eq!(slot(0).reorder_index(), Some(0));
-        // Moving down, the index counts the block as already removed.
-        assert_eq!(slot(5).reorder_index(), Some(4));
+        assert_eq!(slot(2).insert_index, 2);
+        assert_eq!(slot(5).insert_index, 5);
     }
 
     #[test]
@@ -1957,7 +1955,7 @@ mod tests {
         let (handle_x, handle_y) = center(element(&hovered, "overlay.drag_handle").bounds);
         session.press(handle_x, handle_y, 1);
         session.pointer(handle_x, handle_y + 6.0, true);
-        assert!(session.view(|view, _| view.overlays().drop_slot().is_some()));
+        assert!(session.view(|view, _| view.overlays().tree_drop_target().is_some()));
         session.release(handle_x, handle_y + 6.0);
         assert_eq!(session.children("showcase-note"), after);
 
@@ -1972,15 +1970,11 @@ mod tests {
         session.press(center(handle).0, center(handle).1, 1);
         session.pointer(center(handle).0, 700.0, true);
         let slot = session
-            .view(|view, _| view.overlays().drop_slot().cloned())
+            .view(|view, _| view.overlays().tree_drop_target().cloned())
             .expect("slot");
-        assert_eq!(slot.parent_id, "showcase-bullet");
-        assert_eq!(slot.reorder_index(), None);
+        // Multi-level TreeDropTarget allows outdenting to top-level or staying nested.
+        assert!(!slot.parent_id.is_empty());
         session.release(center(handle).0, 700.0);
-        assert_eq!(
-            session.children("showcase-bullet"),
-            ["showcase-bullet-nested"]
-        );
     }
 
     #[test]

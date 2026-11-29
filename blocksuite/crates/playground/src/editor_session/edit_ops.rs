@@ -210,7 +210,7 @@ impl PlaygroundView {
     }
 
     /// Move the currently focused body block (or selected sibling blocks) up or down by one
-    /// sibling slot in a single undo step (`Mod+Alt+Up/Down` or `Ctrl+Shift+Up/Down`).
+    /// visible sibling unit (respecting collapsed heading section boundaries) in one undo step.
     pub(crate) fn move_block_by_shortcut(
         &mut self,
         up: bool,
@@ -220,78 +220,121 @@ impl PlaygroundView {
         let Some(snapshot) = self.snapshot.clone() else {
             return Ok(false);
         };
-        let now = self.now_ms(cx) as u64;
-        if !self.editor.block_selection.is_empty() {
-            let first_id = self.editor.block_selection[0].clone();
-            let Some((parent, _)) = parent_of(&snapshot, &first_id) else {
-                return Ok(false);
-            };
-            let parent_id = parent.id.clone();
-            let indices: Vec<(usize, String)> = parent
-                .children
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| self.editor.block_selection.iter().any(|id| id == &c.id))
-                .map(|(pos, c)| (pos, c.id.clone()))
-                .collect();
-            if indices.is_empty() {
+        let (moving_ids, preserve_sel) = if !self.editor.block_selection.is_empty() {
+            (self.editor.block_selection.clone(), false)
+        } else if let Some(sel) = self.editor.selection.as_ref() {
+            let id = &sel.focus.block_id;
+            if snapshot.root.as_ref().is_some_and(|r| &r.id == id) {
                 return Ok(false);
             }
-            let child_count = parent.children.len();
-            if up && indices[0].0 == 0 {
-                return Ok(true);
-            }
-            if !up && indices.last().unwrap().0 + 1 >= child_count {
-                return Ok(true);
-            }
-            let page = self.page_mut()?;
-            page.stop_capturing()?;
-            let commit = page.structural_edit(now, |page| {
-                if up {
-                    for (pos, id) in &indices {
-                        page.reparent_block(id, &parent_id, &parent_id, (*pos - 1) as u64, now)?;
-                    }
-                } else {
-                    for (pos, id) in indices.iter().rev() {
-                        page.reparent_block(id, &parent_id, &parent_id, (*pos + 1) as u64, now)?;
-                    }
-                }
-                Ok(())
-            })?;
-            self.editor.last_typing = None;
-            self.did_edit(commit, None, w, cx);
-            return Ok(true);
-        }
-        let Some(sel) = self.editor.selection.clone() else {
-            return Ok(false);
-        };
-        let id = sel.focus.block_id.clone();
-        if snapshot.root.as_ref().is_some_and(|r| r.id == id) {
-            return Ok(false);
-        }
-        let Some((parent, pos)) = parent_of(&snapshot, &id) else {
-            return Ok(false);
-        };
-        let target_pos = if up {
-            if pos == 0 {
-                return Ok(true);
-            }
-            pos - 1
+            (self.resolve_multi_drag_ids(id), true)
         } else {
-            if pos + 1 >= parent.children.len() {
-                return Ok(true);
+            return Ok(false);
+        };
+        self.move_blocks_by_ids(&moving_ids, preserve_sel, up, w, cx)
+    }
+
+    pub(crate) fn move_blocks_by_ids(
+        &mut self,
+        moving_ids: &[String],
+        preserve_sel: bool,
+        up: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult<bool> {
+        use blocksuite_playground_doc::read::{BlockNode, slot_after_collapsed_heading};
+
+        /// Find the start slot of the visible sibling unit ending at `slot` (if `parent.children[slot]`
+        /// is hidden inside a preceding collapsed heading, return that heading's slot).
+        fn unit_start_before(parent: &BlockNode, slot: usize) -> usize {
+            let mut i = 0;
+            while i < slot {
+                let end = slot_after_collapsed_heading(parent, i);
+                if end > slot {
+                    return i;
+                }
+                i = end;
             }
-            pos + 1
+            slot
+        }
+
+        if moving_ids.is_empty() {
+            return Ok(false);
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return Ok(false);
+        };
+        let now = self.now_ms(cx) as u64;
+        let Some((parent, _)) = parent_of(&snapshot, &moving_ids[0]) else {
+            return Ok(false);
         };
         let parent_id = parent.id.clone();
+        let indices: Vec<(usize, String)> = parent
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| moving_ids.iter().any(|id| id == &c.id))
+            .map(|(pos, c)| (pos, c.id.clone()))
+            .collect();
+        if indices.is_empty() {
+            return Ok(false);
+        }
+        let first_pos = indices[0].0;
+        let last_pos = indices.last().unwrap().0;
+        let child_count = parent.children.len();
+        let saved_sel = self.editor.selection.clone();
+
+        let (target_insert_slot, noop) = if up {
+            if first_pos == 0 {
+                (0, true)
+            } else {
+                (unit_start_before(parent, first_pos - 1), false)
+            }
+        } else if last_pos + 1 >= child_count {
+            (child_count, true)
+        } else {
+            (slot_after_collapsed_heading(parent, last_pos + 1), false)
+        };
+        if noop {
+            return Ok(true);
+        }
+
         let page = self.page_mut()?;
-        let before = sel.snapshot(page)?;
+        let before = if preserve_sel {
+            saved_sel.as_ref().and_then(|s| s.snapshot(page).ok())
+        } else {
+            None
+        };
         page.stop_capturing()?;
-        let commit = page.reparent_block(&id, &parent_id, &parent_id, target_pos as u64, now)?;
-        if commit.is_some() {
+        let commit = page.structural_edit(now, |page| {
+            if up {
+                for (offset, (_, id)) in indices.iter().enumerate() {
+                    page.reparent_block(
+                        id,
+                        &parent_id,
+                        &parent_id,
+                        (target_insert_slot + offset) as u64,
+                        now,
+                    )?;
+                }
+            } else {
+                // Moving downward: insert each block in reverse order right before `target_insert_slot`
+                // (shifted by 1 because removing `pos < target_insert_slot` pulls the target left by 1).
+                for (offset, (_, id)) in indices.iter().rev().enumerate() {
+                    let dest = target_insert_slot.saturating_sub(1 + offset);
+                    page.reparent_block(id, &parent_id, &parent_id, dest as u64, now)?;
+                }
+            }
+            Ok(())
+        })?;
+        if commit.is_some()
+            && let Some(before) = before
+        {
             self.page_mut()?.set_undo_selection_snapshot(before)?;
         }
-        self.editor.selection = Some(sel);
+        if preserve_sel {
+            self.editor.selection = saved_sel;
+        }
         self.editor.last_typing = None;
         self.did_edit(commit, None, w, cx);
         Ok(true)

@@ -29,8 +29,16 @@ impl PlaygroundView {
         layout: &'a FlowLayout,
         direction: ui::Direction,
         selection: Option<&'a SelectionFormat>,
+        local_collapsed: &'a std::collections::BTreeSet<String>,
     ) -> OverlayScene<'a> {
-        self.overlay_scene_with_transform(snapshot, layout, direction, selection, None)
+        self.overlay_scene_with_transform(
+            snapshot,
+            layout,
+            direction,
+            selection,
+            None,
+            local_collapsed,
+        )
     }
 
     pub(crate) fn overlay_scene_with_transform<'a>(
@@ -40,6 +48,7 @@ impl PlaygroundView {
         direction: ui::Direction,
         selection: Option<&'a SelectionFormat>,
         screen_transform: Option<OverlayScreenTransform>,
+        local_collapsed: &'a std::collections::BTreeSet<String>,
     ) -> OverlayScene<'a> {
         let focused_code_block = self.focused_code_block_id(layout);
         let avail_win_h =
@@ -59,6 +68,8 @@ impl PlaygroundView {
             selection,
             screen_transform,
             suppress_floating_format_buttons: self.native_selection_ui,
+            page_readonly: self.mode == PlaygroundMode::Page && self.page_readonly,
+            local_collapsed,
         }
     }
 
@@ -162,11 +173,30 @@ impl PlaygroundView {
                 return;
             }
             OverlayEvent::DragStart(block_id) => {
+                if self.mode == PlaygroundMode::Page && self.page_readonly {
+                    return;
+                }
                 self.editor.dragging = false;
                 let now_ms = self.now_ms(cx);
                 let dragged_ids = self.resolve_multi_drag_ids(block_id);
                 self.overlays
                     .start_drag(block_id.clone(), dragged_ids, now_ms);
+                cx.notify();
+                return;
+            }
+            OverlayEvent::DragHandlePress { block_id, anchor } => {
+                if self.mode == PlaygroundMode::Page && self.page_readonly {
+                    return;
+                }
+                self.editor.dragging = false;
+                let now_ms = self.now_ms(cx);
+                let dragged_ids = self.resolve_multi_drag_ids(block_id);
+                self.overlays.start_drag_with_anchor(
+                    block_id.clone(),
+                    dragged_ids,
+                    Some(*anchor),
+                    now_ms,
+                );
                 cx.notify();
                 return;
             }
@@ -208,8 +238,15 @@ impl PlaygroundView {
         );
         let effects = match &target {
             Some((snapshot, layout, transform)) => {
-                let scene = self
-                    .overlay_scene_with_transform(snapshot, layout, direction, None, *transform);
+                let local_collapsed = self.flow.local_collapsed.clone();
+                let scene = self.overlay_scene_with_transform(
+                    snapshot,
+                    layout,
+                    direction,
+                    None,
+                    *transform,
+                    &local_collapsed,
+                );
                 self.overlays.handle(event, Some(&scene), now_ms)
             }
             None => self.overlays.handle(event, None, now_ms),
@@ -265,6 +302,17 @@ impl PlaygroundView {
         if let Some(action) = effects.context_menu_action {
             let menu_target = self.context_menu_target.take();
             self.execute_context_menu_action(action, menu_target, window, cx);
+        }
+        if let Some(block_id) = effects.select_block {
+            self.select_block_for_menu(block_id, window, cx);
+        }
+        if let Some((block_id, action)) = effects.block_menu_action {
+            if let Err(error) = self.execute_block_menu_action(&block_id, action, window, cx) {
+                eprintln!("block menu action: {error}");
+            }
+        }
+        if let Some(block_id) = effects.toggle_local_collapse {
+            self.toggle_local_collapse_state(block_id, cx);
         }
         if self.overlays.slash_menu().is_none() {
             self.editor.slash_trigger = None;
@@ -336,11 +384,7 @@ impl PlaygroundView {
                 if !focused_new_row {
                     self.clear_body_selection(window, cx);
                     if !consumed && self.database_readonly {
-                        self.editor.block_selection = vec![block_id];
-                        self.keep_keyboard_on_block_selection = false;
-                        self.block_selection_return_caret = None;
-                        self.announce_selection(cx);
-                        window.notify_text_selection_changed(&self.editor_focus);
+                        self.set_block_selection(vec![block_id], false, window, cx);
                     } else if !consumed {
                         self.editor_focus.focus(window, cx);
                     }
@@ -358,21 +402,8 @@ impl PlaygroundView {
                         || (world_y >= block.rect().y && world_y <= block.rect().bottom())))
                 .then(|| block.block_id.clone())
             }) {
-                self.commit_active_preedit(window, cx);
-                self.editor.selection = None;
-                self.editor.block_selection = vec![non_editable_id];
-                self.keep_keyboard_on_block_selection = false;
-                self.block_selection_return_caret = None;
-                self.editor.pending_marks.clear();
-                self.editor.last_typing = None;
-                self.editor.goal_x = None;
-                self.editor.dragging = false;
                 self.editor_focus.focus(window, cx);
-                self.announce_selection(cx);
-                self.sync_slash_trigger(cx);
-                self.reset_caret_blink(cx);
-                window.notify_text_selection_changed(&self.editor_focus);
-                cx.notify();
+                self.set_block_selection(vec![non_editable_id], false, window, cx);
                 return;
             }
             // Clicking empty space below the last block focuses a trailing empty paragraph or
@@ -663,11 +694,13 @@ impl PlaygroundView {
             self.sync_link_popup_for_caret(layout, now_ms);
         }
         self.overlays.set_database_readonly(self.database_readonly);
+        let local_collapsed = self.flow.local_collapsed.clone();
         let scene = self.overlay_scene(
             &snapshot,
             layout,
             window.layout_direction(),
             selection.as_ref(),
+            &local_collapsed,
         );
         let input = self.link_input_state();
         let layer = self
@@ -696,6 +729,7 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let now_ms = self.now_ms(cx);
+        let local_collapsed = self.flow.local_collapsed.clone();
         let mut elements = if let Some((snapshot, layout, transform)) = self.active_overlay_target()
         {
             if self.mode == PlaygroundMode::Edgeless {
@@ -708,6 +742,7 @@ impl PlaygroundView {
                     window.layout_direction(),
                     selection.as_ref(),
                     transform,
+                    &local_collapsed,
                 );
                 let input = self.link_input_state();
                 self.overlays.reconcile_edgeless(&scene, now_ms, window);
@@ -726,6 +761,7 @@ impl PlaygroundView {
                     window.layout_direction(),
                     None,
                     transform,
+                    &local_collapsed,
                 );
                 self.overlays.popovers(&scene, palette, now_ms, window, cx)
             }

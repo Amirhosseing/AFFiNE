@@ -18,7 +18,17 @@ impl FlowPass<'_> {
         width: f32,
         align: BlockAlign,
     ) -> BlockBody {
-        let spec = paragraph_spec(kind);
+        let mut spec = paragraph_spec(kind);
+        if let Some(fs) = self.font_size_override
+            && matches!(kind, ParagraphType::Text | ParagraphType::Quote)
+            && fs.is_finite()
+            && fs > 0.0
+        {
+            let ratio = fs / spec.font_size.max(1.0);
+            spec.font_size = fs;
+            spec.line_height = (spec.line_height * ratio).round().max(fs);
+            spec.baseline = (spec.baseline * ratio).round();
+        }
         let (pad_start, pad_top, pad_bottom) = match kind {
             ParagraphType::Quote => QUOTE_PADDING,
             _ => (0.0, 0.0, 0.0),
@@ -27,13 +37,10 @@ impl FlowPass<'_> {
             ui::Direction::Ltr => pad_start,
             ui::Direction::Rtl => 0.0,
         };
-        let layout = self.block_text(
-            text,
-            &spec,
-            self.palette.text_primary,
-            width - pad_start,
-            align,
-        );
+        let ink = self
+            .text_color_override
+            .unwrap_or(self.palette.text_primary);
+        let layout = self.block_text(text, &spec, ink, width - pad_start, align);
         let height = pad_top + layout.height() + pad_bottom;
         let mut prims = Vec::new();
         if kind == ParagraphType::Quote {
@@ -92,11 +99,21 @@ impl FlowPass<'_> {
         width: f32,
         align: BlockAlign,
     ) -> BlockBody {
-        let spec = paragraph_spec(ParagraphType::Text);
+        let mut spec = paragraph_spec(ParagraphType::Text);
+        if let Some(fs) = self.font_size_override
+            && fs.is_finite()
+            && fs > 0.0
+        {
+            let ratio = fs / spec.font_size.max(1.0);
+            spec.font_size = fs;
+            spec.line_height = (spec.line_height * ratio).round().max(fs);
+            spec.baseline = (spec.baseline * ratio).round();
+        }
         let ink = if kind == ListType::Todo && checked {
             self.palette.text_secondary
         } else {
-            self.palette.text_primary
+            self.text_color_override
+                .unwrap_or(self.palette.text_primary)
         };
         let line_height = spec.line_height;
         let marker = self.palette.list_marker;

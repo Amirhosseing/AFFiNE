@@ -236,26 +236,16 @@ impl PlaygroundView {
                 child_ids,
                 insert_index,
             } => self.run_reorder_many(&parent_id, child_ids, insert_index, window, cx),
-            edit @ (DocEdit::SetProp { .. } | DocEdit::Reorder { .. }) => {
+            DocEdit::SetProp {
+                block_id,
+                key,
+                value,
+            } => {
                 let before = self.selection_snapshot();
                 let page = self.page_mut()?;
                 // A block control is its own undo step, never merged into typing.
                 page.stop_capturing()?;
-                let commit = match &edit {
-                    DocEdit::SetProp {
-                        block_id,
-                        key,
-                        value,
-                    } => {
-                        page.set_block_prop(block_id, *key, SessionValue::Any(value.clone()), now)?
-                    }
-                    DocEdit::Reorder {
-                        parent_id,
-                        child_id,
-                        new_index,
-                    } => page.reparent_block(child_id, parent_id, parent_id, *new_index, now)?,
-                    _ => None,
-                };
+                let commit = page.set_block_prop(&block_id, key, SessionValue::Any(value), now)?;
                 if commit.is_some()
                     && let Some(before) = before
                 {

@@ -24,10 +24,8 @@ fn themed_value(theme: PlaygroundTheme, color: &ColorValue) -> &str {
     }
 }
 fn resolve(theme: PlaygroundTheme, color: &ColorValue) -> Hsla {
-    let value = themed_value(theme, color);
     theme
-        .css_color(value)
-        .or_else(|| theme.css_var(value))
+        .resolve_color_value(color)
         .unwrap_or_else(|| theme.palette().text_primary)
 }
 struct Label {
@@ -390,17 +388,12 @@ pub(crate) fn layout_surface_in_doc(
                 let highlight = matches!(&e.kind, SurfaceElementKind::Highlighter(_));
                 if let Some(path) = strokes::outline(s, e.rotate) {
                     let color = if highlight {
-                        let value = themed_value(theme, &s.color);
-                        if value == "transparent"
-                            || (value.starts_with("--") && value.ends_with("transparent"))
-                        {
-                            Hsla::transparent_black()
-                        } else if value.is_empty() {
+                        let value = themed_value(theme, &s.color).trim();
+                        if value.is_empty() {
                             ui::rgba(0x84cfff4d).into()
                         } else {
                             theme
-                                .css_color(value)
-                                .or_else(|| theme.css_var(value))
+                                .resolve_color_value(&s.color)
                                 .unwrap_or_else(Hsla::transparent_black)
                         }
                     } else {

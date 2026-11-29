@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use blocksuite_playground_doc::{
     DocResult,
-    read::{BlockContent, BlockNode, PageSnapshot},
+    read::{BlockContent, BlockNode, PageSnapshot, slot_after_collapsed_heading},
     schema::ParagraphType,
 };
 use ui::{Context, Window};
@@ -13,44 +13,6 @@ use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
 use super::*;
 use crate::overlays::SlashCommand;
-
-pub(super) fn heading_level_of(kind: ParagraphType) -> Option<u8> {
-    match kind {
-        ParagraphType::H1 => Some(1),
-        ParagraphType::H2 => Some(2),
-        ParagraphType::H3 => Some(3),
-        ParagraphType::H4 => Some(4),
-        ParagraphType::H5 => Some(5),
-        ParagraphType::H6 => Some(6),
-        ParagraphType::Text | ParagraphType::Quote => None,
-    }
-}
-
-/// Slot immediately after `parent.children[slot]`, skipping any siblings hidden under it when
-/// `parent.children[slot]` is a collapsed heading.
-pub(super) fn slot_after_collapsed_heading(parent: &BlockNode, slot: usize) -> usize {
-    let mut index = slot + 1;
-    let Some(BlockContent::Paragraph {
-        kind,
-        collapsed: true,
-        ..
-    }) = parent.children.get(slot).map(|n| &n.content)
-    else {
-        return index;
-    };
-    let Some(level) = heading_level_of(*kind) else {
-        return index;
-    };
-    while let Some(sib) = parent.children.get(index) {
-        if let BlockContent::Paragraph { kind: sib_kind, .. } = &sib.content
-            && heading_level_of(*sib_kind).is_some_and(|next| next <= level)
-        {
-            break;
-        }
-        index += 1;
-    }
-    index
-}
 
 fn bracket_pair_close(open: &str) -> Option<&'static str> {
     match open {
@@ -95,6 +57,22 @@ fn top_level_block_ids(snapshot: &PageSnapshot, ids: &[String]) -> Vec<String> {
 }
 
 impl PlaygroundView {
+    /// Remove deleted/missing block IDs from `flow.local_collapsed` after a structural refresh.
+    pub(super) fn prune_local_collapsed(&mut self) {
+        let before = self.flow.local_collapsed.len();
+        if before == 0 {
+            return;
+        }
+        if let Some(snap) = self.snapshot.as_ref() {
+            self.flow
+                .local_collapsed
+                .retain(|id| snap.block(id).is_some());
+        }
+        if self.flow.local_collapsed.len() != before {
+            self.env_rev = self.env_rev.wrapping_add(1);
+        }
+    }
+
     /// Collect all content block IDs inside the active `ContentScope` in document pre-order,
     /// including blocks hidden under collapsed headings or toggles.
     pub(super) fn all_scope_block_ids(&self) -> Vec<String> {
@@ -196,12 +174,7 @@ impl PlaygroundView {
                 if let Some(dest) = first_pos
                     .checked_sub(1)
                     .and_then(|idx| parent.children.get(idx))
-                    .filter(|b| {
-                        matches!(
-                            b.content,
-                            BlockContent::List { .. } | BlockContent::Paragraph { .. }
-                        )
-                    })
+                    .filter(|b| crate::overlays::can_accept_nested_child(b))
                 {
                     plans.push((
                         parent.id.clone(),
@@ -215,9 +188,10 @@ impl PlaygroundView {
             if plans.is_empty() {
                 return Ok(false);
             }
+            let dest_ids: Vec<String> = plans.iter().map(|(_, d, _, _)| d.clone()).collect();
             let page = self.page_mut()?;
             page.stop_capturing()?;
-            page.structural_edit(now, |page| {
+            let commit = page.structural_edit(now, |page| {
                 for (old_parent, dest_id, base_idx, group) in &plans {
                     for (offset, id) in group.iter().enumerate() {
                         page.reparent_block(
@@ -230,7 +204,17 @@ impl PlaygroundView {
                     }
                 }
                 Ok(())
-            })?
+            })?;
+            let mut cleared_local = false;
+            for dest_id in &dest_ids {
+                if self.flow.local_collapsed.remove(dest_id) {
+                    cleared_local = true;
+                }
+            }
+            if cleared_local {
+                self.env_rev = self.env_rev.wrapping_add(1);
+            }
+            commit
         };
         if commit.is_some()
             && let Some(snap) = before
@@ -246,23 +230,37 @@ impl PlaygroundView {
     }
 
     /// Batch-convert all convertible text blocks in `block_selection` in a single atomic undo step.
-    pub(super) fn convert_selected_blocks(
+    pub(crate) fn convert_selected_blocks(
         &mut self,
         command: SlashCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult<bool> {
+        let ids = self.editor.block_selection.clone();
+        self.convert_blocks_by_ids(&ids, command, true, w, cx)
+    }
+
+    pub(crate) fn convert_blocks_by_ids(
+        &mut self,
+        target_ids: &[String],
+        command: SlashCommand,
+        remap_selection: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult<bool> {
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
             return Ok(false);
         }
-        if self.editor.block_selection.is_empty() {
+        if target_ids.is_empty() {
             return Ok(false);
         }
         if command == SlashCommand::Divider {
-            if let Some(last_id) = self.editor.block_selection.last().cloned() {
-                self.editor.block_selection.clear();
-                self.editor.block_selection_anchor = None;
-                self.editor.block_selection_focus = None;
+            if let Some(last_id) = target_ids.last().cloned() {
+                if remap_selection {
+                    self.editor.block_selection.clear();
+                    self.editor.block_selection_anchor = None;
+                    self.editor.block_selection_focus = None;
+                }
                 self.run_slash_command(&last_id, command, false, w, cx)?;
                 return Ok(true);
             }
@@ -276,8 +274,8 @@ impl PlaygroundView {
         };
         let target_flavour = command.block_spec().flavour();
         let mut ops: Vec<(String, String, bool)> = Vec::new();
-        for id in self.editor.block_selection.clone() {
-            let Some(node) = snapshot.block(&id) else {
+        for id in target_ids {
+            let Some(node) = snapshot.block(id) else {
                 continue;
             };
             if !matches!(
@@ -292,7 +290,7 @@ impl PlaygroundView {
             } else {
                 self.fresh_block_id()
             };
-            ops.push((id, replacement, same));
+            ops.push((id.clone(), replacement, same));
         }
         if ops.is_empty() {
             return Ok(false);
@@ -311,15 +309,37 @@ impl PlaygroundView {
                 .find(|(old, _, _)| old == id)
                 .map_or_else(|| id.to_owned(), |(_, new, _)| new.clone())
         };
-        self.editor.block_selection = self
-            .editor
-            .block_selection
-            .iter()
-            .map(|id| remap(id))
-            .collect();
-        self.editor.block_selection_anchor =
-            self.editor.block_selection_anchor.as_deref().map(remap);
-        self.editor.block_selection_focus = self.editor.block_selection_focus.as_deref().map(remap);
+        if remap_selection {
+            self.editor.block_selection = self
+                .editor
+                .block_selection
+                .iter()
+                .map(|id| remap(id))
+                .collect();
+            self.editor.block_selection_anchor =
+                self.editor.block_selection_anchor.as_deref().map(remap);
+            self.editor.block_selection_focus =
+                self.editor.block_selection_focus.as_deref().map(remap);
+        } else if self.editor.block_selection.len() <= 1 {
+            self.editor.block_selection.clear();
+            self.editor.block_selection_anchor = None;
+            self.editor.block_selection_focus = None;
+        } else {
+            self.editor.block_selection = self
+                .editor
+                .block_selection
+                .iter()
+                .map(|id| remap(id))
+                .collect();
+            self.editor.block_selection_anchor =
+                self.editor.block_selection_anchor.as_deref().map(remap);
+            self.editor.block_selection_focus =
+                self.editor.block_selection_focus.as_deref().map(remap);
+        }
+        if let Some(sel) = self.editor.selection.as_mut() {
+            sel.anchor.block_id = remap(&sel.anchor.block_id);
+            sel.focus.block_id = remap(&sel.focus.block_id);
+        }
         self.editor.last_typing = None;
         self.did_edit(commit, None, w, cx);
         Ok(true)

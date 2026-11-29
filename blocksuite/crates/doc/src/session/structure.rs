@@ -106,20 +106,14 @@ impl PageDocSession {
             return Ok(None);
         }
         Ok(match self.session.get_map_value(&block, "prop:type")? {
-            Some(SessionReadValue::Any(Any::String(t))) => match t.as_str() {
-                "h1" => Some(1),
-                "h2" => Some(2),
-                "h3" => Some(3),
-                "h4" => Some(4),
-                "h5" => Some(5),
-                "h6" => Some(6),
-                _ => None,
-            },
+            Some(SessionReadValue::Any(Any::String(t))) => {
+                crate::schema::ParagraphType::heading_level_str(&t)
+            }
             _ => None,
         })
     }
 
-    fn numbered_order(&self, id: &str) -> DocResult<Option<i32>> {
+    pub(super) fn numbered_order(&self, id: &str) -> DocResult<Option<i32>> {
         let block = block_target(id);
         let string_is = |key, expected: &str| -> DocResult<bool> {
             Ok(
@@ -178,6 +172,14 @@ impl PageDocSession {
             order = order.saturating_add(1);
         }
         Ok(())
+    }
+
+    pub(super) fn numbered_child_order(&self, parent: &str, slot: usize) -> DocResult<Option<i32>> {
+        let children = self.read_unknown_block(parent)?.children;
+        match children.get(slot) {
+            Some(id) => self.numbered_order(id),
+            None => Ok(None),
+        }
     }
 
     pub fn dedent_block(&mut self, id: &str, now_ms: u64) -> DocResult<PageCommit> {
@@ -248,7 +250,14 @@ impl PageDocSession {
         {
             return Err(DocError::InvalidState("invalid block destination".into()));
         }
+        // When moving upward within the same parent, the post-insert old gap shifts right by 1.
+        let old_gap_after = if old_parent_id == new_parent_id && new_index <= index {
+            index as usize + 1
+        } else {
+            index as usize
+        };
         self.structural_edit(now_ms, |page| {
+            let is_list = page.read_unknown_block(block_id)?.flavour == "affine:list";
             page.session
                 .array_remove(&children_target(old_parent_id), index, 1)?;
             page.session.array_insert(
@@ -269,10 +278,29 @@ impl PageDocSession {
                     SessionValue::Any(Any::False),
                 )?;
             }
-            if page.read_unknown_block(block_id)?.flavour == "affine:list" {
-                page.correct_numbered_order_from(old_parent_id, index as usize, 1)?;
+            if is_list {
+                page.correct_numbered_order_from(old_parent_id, old_gap_after, 1)?;
+                page.correct_numbered_order_from(new_parent_id, new_index as usize, 1)?;
+            } else {
+                if old_gap_after > 0
+                    && page
+                        .numbered_child_order(old_parent_id, old_gap_after - 1)?
+                        .is_some()
+                    && page
+                        .numbered_child_order(old_parent_id, old_gap_after)?
+                        .is_some_and(|o| o <= 1)
+                {
+                    page.correct_numbered_order_from(old_parent_id, old_gap_after, 1)?;
+                }
+                let dst = new_index as usize;
+                if dst > 0
+                    && page.numbered_child_order(new_parent_id, dst - 1)?.is_some()
+                    && page.numbered_child_order(new_parent_id, dst + 1)?.is_some()
+                {
+                    page.correct_numbered_order_from(new_parent_id, dst + 1, 1)?;
+                }
             }
-            page.correct_numbered_order_from(new_parent_id, new_index as usize, 1)
+            Ok(())
         })
     }
 
@@ -284,6 +312,25 @@ impl PageDocSession {
         new_spec: BlockSpec,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
+        self.split_text_block_with_collapsed(
+            block_id,
+            new_block_id,
+            split_utf16,
+            new_spec,
+            false,
+            now_ms,
+        )
+    }
+
+    pub fn split_text_block_with_collapsed(
+        &mut self,
+        block_id: &str,
+        new_block_id: &str,
+        split_utf16: u64,
+        new_spec: BlockSpec,
+        locally_collapsed: bool,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
         let graph = self.child_graph()?;
         if graph.contains_key(new_block_id) {
             return Err(DocError::InvalidState("duplicate block id".into()));
@@ -291,11 +338,12 @@ impl PageDocSession {
         let children = graph
             .get(block_id)
             .ok_or_else(|| DocError::BlockNotFound(block_id.into()))?;
-        let collapsed = matches!(
-            self.session
-                .get_map_value(&block_target(block_id), "prop:collapsed")?,
-            Some(SessionReadValue::Any(Any::True))
-        );
+        let collapsed = locally_collapsed
+            || matches!(
+                self.session
+                    .get_map_value(&block_target(block_id), "prop:collapsed")?,
+                Some(SessionReadValue::Any(Any::True))
+            );
         let is_page = matches!(self.session.get_map_value(&block_target(block_id),"sys:flavour")?,Some(SessionReadValue::Any(Any::String(f))) if f=="affine:page");
         let (parent, index) = if is_page {
             let mut note = None;

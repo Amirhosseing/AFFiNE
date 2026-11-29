@@ -437,6 +437,26 @@ impl EdgelessAuthoringState {
         any.then_some(combined)
     }
 
+    /// World-space axis-aligned bounding box covering all selected items after rotation.
+    pub fn selection_world_aabb(&self) -> Option<WorldRect> {
+        let overrides = self.live_overrides();
+        let mut combined = WorldRect::default();
+        let mut any = false;
+        for item in self.painted_items.iter() {
+            if !self.selection.contains(&item.id) {
+                continue;
+            }
+            let (rect, rotate_deg) = match overrides.get(&item.id) {
+                Some(o) => (o.rect, o.rotate_deg.unwrap_or(item.rotate_deg)),
+                None => (item.rect, item.rotate_deg),
+            };
+            let aabb = super::rotated_bounds(rect, rotate_deg);
+            combined = if any { combined.union(aabb) } else { aabb };
+            any = true;
+        }
+        any.then_some(combined)
+    }
+
     /// Return the single selected item if `selection.len() == 1`.
     pub fn single_selected(&self) -> Option<&SpatialItemInfo> {
         if self.selection.len() != 1 {

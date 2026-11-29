@@ -201,10 +201,14 @@ impl PlaygroundTheme {
         self.tokens().color(name).map(hsla)
     }
 
-    /// Resolve a CSS color as stored in documents and awareness payloads: `var(--name)`,
-    /// `var(--name, fallback)`, `#rgb`, `#rrggbb` or `#rrggbbaa`.
+    /// Resolve a CSS color as stored in documents and awareness payloads: bare `--name`,
+    /// `var(--name)`, `var(--name, fallback)`, `rgb(...)`, `rgba(...)`, `#rgb`, `#rrggbb`
+    /// or `#rrggbbaa`.
     pub fn css_color(self, value: &str) -> Option<Hsla> {
         let value = value.trim();
+        if value.starts_with("--") {
+            return self.css_var(value);
+        }
         if let Some(inner) = value
             .strip_prefix("var(")
             .and_then(|rest| rest.strip_suffix(')'))
@@ -221,6 +225,30 @@ impl PlaygroundTheme {
             return parse_rgb_function(value);
         }
         parse_hex_color(value)
+    }
+
+    /// Resolve a BlockSuite [`blocksuite_playground_doc::read::ColorValue`] (single string
+    /// or `{ light, dark }` map) through [`Self::css_color`], mapping empty/`transparent`
+    /// strings to transparent black.
+    pub fn resolve_color_value(
+        self,
+        value: &blocksuite_playground_doc::read::ColorValue,
+    ) -> Option<Hsla> {
+        let raw = match value {
+            blocksuite_playground_doc::read::ColorValue::Single(s) => s.as_str(),
+            blocksuite_playground_doc::read::ColorValue::Themed { light, dark } => match self {
+                Self::Light => light.as_str(),
+                Self::Dark => dark.as_str(),
+            },
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("transparent")
+            || (trimmed.starts_with("--") && trimmed.ends_with("transparent"))
+        {
+            return Some(Hsla::transparent_black());
+        }
+        self.css_color(trimmed)
     }
 
     /// Box shadow layers of a `--affine-*-shadow` token in this theme, outermost first.
