@@ -228,6 +228,7 @@ pub struct YjsTableDoc {
     doc_id: String,
     key_field: &'static str,
     known_fields: &'static [&'static str],
+    client_id: u64,
     doc: Doc,
     baseline_sv: StateVector,
     local_writeback: bool,
@@ -235,6 +236,22 @@ pub struct YjsTableDoc {
 }
 
 impl YjsTableDoc {
+    fn rotate_client_if_colliding(&mut self) -> StoreResult<()> {
+        let sv = self.doc.get_state_vector();
+        if sv.contains_key(&self.client_id) {
+            for _ in 0..16 {
+                let next_id = blocksuite_playground_doc::try_random_client_id()
+                    .map_err(|err| StoreError::YOcto(err.to_string()))?;
+                if next_id != self.client_id && !sv.contains_key(&next_id) {
+                    self.client_id = next_id;
+                    self.doc.set_client(next_id);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(
         doc_id: impl Into<String>,
         key_field: &'static str,
@@ -248,6 +265,7 @@ impl YjsTableDoc {
             doc_id,
             key_field,
             known_fields,
+            client_id,
             doc,
             baseline_sv,
             local_writeback: false,
@@ -269,6 +287,7 @@ impl YjsTableDoc {
                 .doc
                 .apply_update_from_binary_v1(update)
                 .map_err(|err| StoreError::InvalidBinary(err.to_string()))?;
+            table.rotate_client_if_colliding()?;
             table.revision = table.revision.wrapping_add(1);
         }
         table.baseline_sv = table.doc.get_state_vector();
@@ -282,6 +301,7 @@ impl YjsTableDoc {
             self.doc
                 .apply_update_from_binary_v1(update)
                 .map_err(|err| StoreError::InvalidBinary(err.to_string()))?;
+            self.rotate_client_if_colliding()?;
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(())
