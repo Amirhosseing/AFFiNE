@@ -21,7 +21,6 @@ use crate::{
         register_code_preview_provider, register_math_preview_provider, register_pdf_page_provider,
         rgba_pixels_to_render_image,
     },
-    overlays::OverlayEvent,
     theme::PlaygroundTheme,
 };
 

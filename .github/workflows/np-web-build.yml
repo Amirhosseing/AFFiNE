@@ -52,7 +52,21 @@ jobs:
         run: |
           case '${{ matrix.package }}' in
             '@affine/web') dist=packages/frontend/apps/web/dist ;;
-            '@affine/mobile') dist=packages/frontend/apps/mobile/dist ;;
+            '@affine/mobile')
+              dist=packages/frontend/apps/mobile/dist
+              test -s "$dist/assets-manifest.json"
+              node -e '
+                const fs = require("node:fs");
+                const path = require("node:path");
+                const dist = process.argv[1];
+                const m = JSON.parse(fs.readFileSync(path.join(dist, "assets-manifest.json"), "utf8"));
+                if (!Array.isArray(m.js) || m.js.length === 0) throw new Error("Empty @affine/mobile js manifest");
+                for (const rel of [...(m.js || []), ...(m.css || [])]) {
+                  const p = path.join(dist, String(rel).replace(/^\/+/, ""));
+                  if (!fs.existsSync(p)) throw new Error("Missing @affine/mobile asset: " + p);
+                }
+              ' "$dist"
+              ;;
             '@affine/admin') dist=packages/frontend/admin/dist ;;
           esac
           test -s "$dist/index.html"

@@ -129,14 +129,14 @@ function createMemoryIdbFactory() {
     );
   }
 
-  function makeRequest(executor, onSettled) {
+  function makeRequest(executor, onSettled, gate = null) {
     const req = {
       result: undefined,
       error: null,
       onsuccess: null,
       onerror: null,
     };
-    queueMicrotask(() => {
+    const run = () => {
       try {
         req.result = executor();
         req.onsuccess?.({ target: req });
@@ -146,7 +146,12 @@ function createMemoryIdbFactory() {
         req.onerror?.({ target: req });
         onSettled?.(err);
       }
-    });
+    };
+    if (gate) {
+      gate.then(() => queueMicrotask(run));
+    } else {
+      queueMicrotask(run);
+    }
     return req;
   }
 
@@ -197,15 +202,29 @@ function createMemoryIdbFactory() {
           }
         }
         const snapshots = new Map();
-        if (mode === 'readwrite') {
-          for (const name of names) {
-            snapshots.set(name, cloneRecordMap(meta.stores.get(name).records));
-          }
-        }
-
+        let snapshotsCaptured = false;
         let finished = false;
         let pendingOps = 0;
         let commitRequested = false;
+        let releaseRw = null;
+        let rwGate = null;
+        if (mode === 'readwrite') {
+          const prevRw = meta.rwQueue || Promise.resolve();
+          meta.rwQueue = new Promise(resolve => {
+            releaseRw = resolve;
+          });
+          rwGate = prevRw.then(() => {
+            if (!snapshotsCaptured && !finished) {
+              snapshotsCaptured = true;
+              for (const name of names) {
+                snapshots.set(
+                  name,
+                  cloneRecordMap(meta.stores.get(name).records)
+                );
+              }
+            }
+          });
+        }
 
         const tx = {
           mode,
@@ -218,13 +237,14 @@ function createMemoryIdbFactory() {
               return;
             }
             finished = true;
-            if (mode === 'readwrite') {
+            if (mode === 'readwrite' && snapshotsCaptured) {
               for (const [name, snap] of snapshots.entries()) {
                 meta.stores.get(name).records = snap;
               }
             }
             tx.error = err || new Error('Transaction aborted');
             queueMicrotask(() => {
+              releaseRw?.();
               tx.onabort?.({ target: tx });
             });
           },
@@ -262,7 +282,8 @@ function createMemoryIdbFactory() {
                   } else {
                     maybeComplete();
                   }
-                }
+                },
+                rwGate
               );
             };
 
@@ -344,6 +365,7 @@ function createMemoryIdbFactory() {
           if (commitRequested || mode === 'readonly') {
             finished = true;
             queueMicrotask(() => {
+              releaseRw?.();
               tx.oncomplete?.({ target: tx });
             });
           }
@@ -1327,4 +1349,315 @@ void test('empty flush microtask race and throwing post-commit update listener n
   assert.equal((await storage.getDocRaw('doc-sub')).updates.length, 1);
 
   storage.close();
+});
+
+void test('idb-storage v3 schema stays 1:1 locked to packages/common/nbstore/src/impls/idb/schema.ts and read-only lookups never create empty databases', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const { resolve } = await import('node:path');
+  const nbstoreSchemaPath = resolve(
+    fileURLToPath(new URL('.', import.meta.url)),
+    '../../../../common/nbstore/src/impls/idb/schema.ts'
+  );
+  const schemaSrc = readFileSync(nbstoreSchemaPath, 'utf8');
+
+  const migMatch = schemaSrc.match(
+    /const\s+migrations\s*:\s*Migrate\[\]\s*=\s*\[([^\]]+)\]/
+  );
+  assert.ok(migMatch, 'Must find migrations array in nbstore schema.ts');
+  const migItems = migMatch[1]
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  assert.equal(
+    migItems.length,
+    IDB_SCHEMA_VERSION,
+    `Expected nbstore migrations length (${migItems.length}) === IDB_SCHEMA_VERSION (${IDB_SCHEMA_VERSION})`
+  );
+
+  const nbStores = new Map();
+  const storeRegex =
+    /(?:const\s+(\w+)\s*=\s*)?db\.createObjectStore\(\s*'([^']+)'(?:\s*,\s*\{([^}]*)\})?\s*\)/g;
+  for (const m of schemaSrc.matchAll(storeRegex)) {
+    const varName = m[1] || null;
+    const storeName = m[2];
+    const body = m[3] || '';
+    let keyPath = null;
+    const arrKp = body.match(/keyPath\s*:\s*\[([^\]]+)\]/);
+    const strKp = body.match(/keyPath\s*:\s*'([^']+)'/);
+    if (arrKp) {
+      keyPath = arrKp[1]
+        .split(',')
+        .map(s => s.trim().replace(/^'|'$/g, ''))
+        .filter(Boolean);
+    } else if (strKp) {
+      keyPath = strKp[1];
+    }
+    const autoIncMatch = body.match(/autoIncrement\s*:\s*(true|false)/);
+    const autoIncrement = autoIncMatch ? autoIncMatch[1] === 'true' : false;
+    nbStores.set(storeName, {
+      varName,
+      keyPath,
+      autoIncrement,
+      indexes: new Map(),
+    });
+  }
+  const indexRegex =
+    /(\w+)\.createIndex\(\s*'([^']+)'\s*,\s*(\[[^\]]+\]|'[^']+')\s*,\s*\{([^}]*)\}\s*\)/g;
+  for (const m of schemaSrc.matchAll(indexRegex)) {
+    const targetVar = m[1];
+    const indexName = m[2];
+    const rawKp = m[3].trim();
+    const keyPath = rawKp.startsWith('[')
+      ? rawKp
+          .slice(1, -1)
+          .split(',')
+          .map(s => s.trim().replace(/^'|'$/g, ''))
+          .filter(Boolean)
+      : rawKp.replace(/^'|'$/g, '');
+    const unique = /unique\s*:\s*true/.test(m[4]);
+    const owner = [...nbStores.values()].find(s => s.varName === targetVar);
+    assert.ok(
+      owner,
+      `Index ${indexName} owner variable ${targetVar} not found`
+    );
+    owner.indexes.set(indexName, { keyPath, unique });
+  }
+
+  assert.deepEqual([...nbStores.keys()].sort(), [...IDB_STORE_NAMES].sort());
+
+  const idb = createMemoryIdbFactory();
+  const verifyStorage = createIdbWorkspaceStorage({
+    flavour: 'local',
+    type: 'workspace',
+    id: 'schema-check',
+    indexedDB: idb,
+  });
+  const liveDb = await verifyStorage.open();
+  assert.equal(liveDb.version, IDB_SCHEMA_VERSION);
+  const rawMeta = idb.getMeta('local:workspace:schema-check');
+  for (const [storeName, expected] of nbStores.entries()) {
+    const actual = rawMeta.stores.get(storeName);
+    assert.ok(actual, `Missing store ${storeName} in idb-storage.js`);
+    assert.deepEqual(
+      actual.keyPath,
+      expected.keyPath,
+      `keyPath mismatch on ${storeName}`
+    );
+    assert.equal(
+      actual.autoIncrement,
+      expected.autoIncrement,
+      `autoIncrement mismatch on ${storeName}`
+    );
+    assert.deepEqual(
+      [...actual.indexes.keys()].sort(),
+      [...expected.indexes.keys()].sort(),
+      `index names mismatch on ${storeName}`
+    );
+    for (const [idxName, expIdx] of expected.indexes.entries()) {
+      const actIdx = actual.indexes.get(idxName);
+      assert.deepEqual(actIdx.keyPath, expIdx.keyPath);
+      assert.equal(actIdx.unique, expIdx.unique);
+    }
+  }
+  verifyStorage.close();
+
+  // Navigating to an unknown/cloud workspace URL on bootWebHost + openDoc MUST NOT create an empty local IndexedDB.
+  const freshIdb = createMemoryIdbFactory();
+  const hostDoc = {
+    createElement: () => ({
+      getContext: type => (type === 'webgl2' ? {} : null),
+    }),
+    getElementById: id => {
+      if (id === 'affine-build-manifest') {
+        return {
+          textContent: JSON.stringify({
+            shellVersion: 'mobile-v1',
+            shell_build_id: 'noidbcheck12',
+            assetBaseUrl: '/mobile/',
+            mainWasmJs: '/pkg/playground.js',
+          }),
+        };
+      }
+      if (id === 'app-canvas') {
+        return {
+          getContext: type => (type === 'webgl2' ? {} : null),
+          addEventListener() {},
+          removeEventListener() {},
+        };
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  let freedCount = 0;
+  const host = await bootWebHost({
+    win: {
+      indexedDB: freshIdb,
+      navigator: {},
+      location: {
+        href: 'https://app.affine.pro/workspace/cloud-ws-unregistered/doc-404',
+        assign() {},
+        replace() {},
+      },
+    },
+    doc: hostDoc,
+    importModule: async () => ({
+      WasmLocalDocSession: class {
+        free() {
+          freedCount += 1;
+        }
+      },
+      merge_updates_v1: u => u[0] || new Uint8Array(),
+      extract_subdoc_ids: () => [],
+    }),
+  });
+  const missingOpen = await host.openDoc('doc-404');
+  assert.equal(missingOpen, null);
+  assert.equal(freedCount, 1);
+  assert.deepEqual(
+    await freshIdb.databases(),
+    [],
+    'Read-only openDoc on non-existent workspace must create 0 IndexedDB databases'
+  );
+  host.dispose();
+
+  // Same-origin dual-tab concurrent `?create=1` (`openDoc(..., { createIfMissing })`)
+  // on an empty document persists ONLY ONE initialization update, converges both tabs
+  // onto the single winning content, and stays identical across reload.
+  const sharedRaceIdb = createMemoryIdbFactory();
+  const sharedBus = createBroadcastBus();
+  const seedWs = createIdbWorkspaceStorage({
+    flavour: 'local',
+    type: 'workspace',
+    id: 'ws-dual-create',
+    indexedDB: sharedRaceIdb,
+    BroadcastChannelImpl: sharedBus.BroadcastChannel,
+  });
+  await seedWs.open();
+  seedWs.close();
+
+  const tabAStorageBase = createIdbWorkspaceStorage({
+    flavour: 'local',
+    type: 'workspace',
+    id: 'ws-dual-create',
+    indexedDB: sharedRaceIdb,
+    BroadcastChannelImpl: sharedBus.BroadcastChannel,
+    now: () => 1_700_000_000_000,
+  });
+  const tabBStorageBase = createIdbWorkspaceStorage({
+    flavour: 'local',
+    type: 'workspace',
+    id: 'ws-dual-create',
+    indexedDB: sharedRaceIdb,
+    BroadcastChannelImpl: sharedBus.BroadcastChannel,
+    now: () => 1_700_000_000_000,
+  });
+
+  let bothEnteredRead = 0;
+  let releaseBothReads;
+  const bothReadsBarrier = new Promise(resolve => {
+    releaseBothReads = resolve;
+  });
+  const wrapGatedStorage = base => ({
+    ...base,
+    async getDocRaw(docId) {
+      const res = await base.getDocRaw(docId);
+      if (docId === 'doc-race-1' && bothEnteredRead < 2) {
+        bothEnteredRead += 1;
+        if (bothEnteredRead === 2) {
+          releaseBothReads();
+        }
+        await bothReadsBarrier;
+      }
+      return res;
+    },
+  });
+
+  const raceSessions = [];
+  class RaceFakeWasmSession {
+    constructor(docId, clientId) {
+      this.docId = docId;
+      this.clientId = clientId;
+      this.paragraphs = [];
+      this.freed = 0;
+      raceSessions.push(this);
+    }
+    initialize_page(title, firstParagraph) {
+      const line = `${title}:${firstParagraph}`;
+      this.paragraphs = [line];
+      return new TextEncoder().encode(line);
+    }
+    apply_update_v1(bin) {
+      this.paragraphs.push(new TextDecoder().decode(bin));
+    }
+    read_snapshot_json() {
+      return JSON.stringify({ paragraphs: this.paragraphs });
+    }
+    free() {
+      this.freed += 1;
+    }
+  }
+
+  const makeRaceHost = storage =>
+    bootWebHost({
+      win: {
+        indexedDB: sharedRaceIdb,
+        navigator: {},
+        location: {
+          href: 'https://app.affine.pro/workspace/ws-dual-create/doc-race-1?create=1',
+          assign() {},
+          replace() {},
+        },
+      },
+      doc: hostDoc,
+      BroadcastChannelImpl: sharedBus.BroadcastChannel,
+      workspaceStorage: wrapGatedStorage(storage),
+      importModule: async () => ({
+        WasmLocalDocSession: RaceFakeWasmSession,
+        merge_updates_v1: u => u[0] || new Uint8Array(),
+        extract_subdoc_ids: () => [],
+      }),
+    });
+
+  const [tabAHost, tabBHost] = await Promise.all([
+    makeRaceHost(tabAStorageBase),
+    makeRaceHost(tabBStorageBase),
+  ]);
+
+  try {
+    const [tabASession, tabBSession] = await Promise.all([
+      tabAHost.openDoc('doc-race-1', {
+        createIfMissing: { title: 'Title A', firstParagraph: 'Init A' },
+      }),
+      tabBHost.openDoc('doc-race-1', {
+        createIfMissing: { title: 'Title B', firstParagraph: 'Init B' },
+      }),
+    ]);
+
+    assert.ok(tabASession);
+    assert.ok(tabBSession);
+    const persistedRaceRaw = await tabAStorageBase.getDocRaw('doc-race-1');
+    assert.ok(persistedRaceRaw);
+    assert.equal(
+      persistedRaceRaw.updates.length,
+      1,
+      'Concurrent createIfMissing across two tabs must persist exactly ONE initialization update'
+    );
+    const winningText = new TextDecoder().decode(persistedRaceRaw.updates[0]);
+    assert.ok(
+      winningText === 'Title A:Init A' || winningText === 'Title B:Init B'
+    );
+    assert.deepEqual(tabASession.getSnapshot().paragraphs, [winningText]);
+    assert.deepEqual(tabBSession.getSnapshot().paragraphs, [winningText]);
+
+    const reloadedAfterRace = await tabBHost.openDoc('doc-race-1');
+    assert.deepEqual(reloadedAfterRace.getSnapshot().paragraphs, [winningText]);
+  } finally {
+    tabAHost.dispose();
+    tabBHost.dispose();
+    tabAStorageBase.close();
+    tabBStorageBase.close();
+  }
+  assert.ok(raceSessions.every(s => s.freed === 1));
 });

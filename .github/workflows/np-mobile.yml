@@ -222,6 +222,9 @@ jobs:
       - name: Verify real-browser S3-Web GPU recovery, selection menu, and lazy hayro PDF worker
         run: node hosts/web/scripts/verify-s3-web-real-browser.mjs
 
+      - name: Verify real-browser Canary dual-shell staging, zero-empty-IDB guard, and crash fallback CRDT round-trip
+        run: node hosts/web/scripts/verify-canary-dual-shell-browser.mjs /tmp/preview-wasm
+
   android-host:
     name: Android Thin Host (NDK .so Link & kotlinc)
     runs-on: ubuntu-24.04

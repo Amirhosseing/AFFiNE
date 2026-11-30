@@ -288,36 +288,51 @@ async function presentFirstFrameClear(
     /** @type {{ requestAdapter?: () => Promise<any>, getPreferredCanvasFormat?: () => string } | undefined} */ (
       globalThis.navigator?.gpu
     );
+  async function attachWebGpu(targetCanvas) {
+    if (!gpu || typeof gpu.requestAdapter !== 'function') {
+      return false;
+    }
+    const adapter = await gpu.requestAdapter();
+    const device = adapter ? await adapter.requestDevice() : null;
+    const context = device ? targetCanvas.getContext('webgpu') : null;
+    if (!device || !context || typeof context.configure !== 'function') {
+      return false;
+    }
+    host.bindWebGpuDevice?.(device, {
+      tryRebuildWebGpu: async () => {
+        setWebGpuState(null);
+        return attachWebGpu(host.canvas || targetCanvas);
+      },
+      tryWebGl2Fallback: () => {
+        setWebGpuState(null);
+        const nextCanvas = replaceCanvasForWebGl2Fallback(
+          host.canvas || targetCanvas,
+          host
+        );
+        onCanvasReplaced(nextCanvas);
+        return paintWebGl2Or2d(nextCanvas, getSourceCanvas());
+      },
+    });
+    const renderAttachment =
+      globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10;
+    const copyDst = globalThis.GPUTextureUsage?.COPY_DST ?? 0x02;
+    context.configure({
+      device,
+      format: gpu.getPreferredCanvasFormat?.() || 'bgra8unorm',
+      usage: renderAttachment | copyDst,
+    });
+    const gpuState = { device, context, canvas: targetCanvas };
+    if (presentWebGpuFrame(gpuState, getSourceCanvas())) {
+      setWebGpuState(gpuState);
+      return true;
+    }
+    return false;
+  }
+
   if (gpu && typeof gpu.requestAdapter === 'function') {
     try {
-      const adapter = await gpu.requestAdapter();
-      const device = adapter ? await adapter.requestDevice() : null;
-      const context = device ? canvas.getContext('webgpu') : null;
-      if (device && context && typeof context.configure === 'function') {
-        host.bindWebGpuDevice?.(device, {
-          tryWebGl2Fallback: () => {
-            setWebGpuState(null);
-            const nextCanvas = replaceCanvasForWebGl2Fallback(
-              host.canvas || canvas,
-              host
-            );
-            onCanvasReplaced(nextCanvas);
-            return paintWebGl2Or2d(nextCanvas, getSourceCanvas());
-          },
-        });
-        const renderAttachment =
-          globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10;
-        const copyDst = globalThis.GPUTextureUsage?.COPY_DST ?? 0x02;
-        context.configure({
-          device,
-          format: gpu.getPreferredCanvasFormat?.() || 'bgra8unorm',
-          usage: renderAttachment | copyDst,
-        });
-        const gpuState = { device, context, canvas };
-        if (presentWebGpuFrame(gpuState, getSourceCanvas())) {
-          setWebGpuState(gpuState);
-          return true;
-        }
+      if (await attachWebGpu(canvas)) {
+        return true;
       }
     } catch {
       setWebGpuState(null);
@@ -548,6 +563,16 @@ function attachSelectionOverlayRuntime(host) {
     const { x, y } = toCanvasCoords(event);
     const res = selectionController.onPointerDown(x, y);
     if (res.handled) {
+      if (
+        selectionController.isDragging?.() &&
+        typeof event.pointerId === 'number'
+      ) {
+        try {
+          pointerCanvas?.setPointerCapture?.(event.pointerId);
+        } catch {
+          // Ignore synthetic events without active pointer id.
+        }
+      }
       event.preventDefault?.();
     }
   }
@@ -562,6 +587,13 @@ function attachSelectionOverlayRuntime(host) {
 
   /** @param {PointerEvent} event */
   function handlePointerUp(event) {
+    if (typeof event.pointerId === 'number') {
+      try {
+        pointerCanvas?.releasePointerCapture?.(event.pointerId);
+      } catch {
+        // Ignore when pointer was not captured.
+      }
+    }
     const { x, y } = toCanvasCoords(event);
     const res = selectionController.onPointerUp(x, y);
     if (res.handled) {
@@ -572,6 +604,20 @@ function attachSelectionOverlayRuntime(host) {
   function handlePointerCancel() {
     selectionController.onPointerCancel();
   }
+
+  function handleViewportResize() {
+    renderCompositeFrame();
+  }
+
+  globalThis.window?.addEventListener?.('resize', handleViewportResize);
+  globalThis.window?.addEventListener?.(
+    'orientationchange',
+    handleViewportResize
+  );
+  globalThis.window?.visualViewport?.addEventListener?.(
+    'resize',
+    handleViewportResize
+  );
 
   /** @param {HTMLCanvasElement | null} nextCanvas */
   function bindPointerCanvas(nextCanvas) {
@@ -586,6 +632,10 @@ function attachSelectionOverlayRuntime(host) {
       pointerCanvas.removeEventListener('pointermove', handlePointerMove);
       pointerCanvas.removeEventListener('pointerup', handlePointerUp);
       pointerCanvas.removeEventListener('pointercancel', handlePointerCancel);
+      pointerCanvas.removeEventListener(
+        'lostpointercapture',
+        handlePointerCancel
+      );
     }
     pointerCanvas = nextCanvas;
     if (pointerCanvas && typeof pointerCanvas.addEventListener === 'function') {
@@ -593,6 +643,7 @@ function attachSelectionOverlayRuntime(host) {
       pointerCanvas.addEventListener('pointermove', handlePointerMove);
       pointerCanvas.addEventListener('pointerup', handlePointerUp);
       pointerCanvas.addEventListener('pointercancel', handlePointerCancel);
+      pointerCanvas.addEventListener('lostpointercapture', handlePointerCancel);
     }
   }
 
@@ -632,6 +683,102 @@ function attachSelectionOverlayRuntime(host) {
     setWebGpuState: state => {
       webGpuState = state;
     },
+    dispose() {
+      bindPointerCanvas(null);
+      globalThis.window?.removeEventListener?.('resize', handleViewportResize);
+      globalThis.window?.removeEventListener?.(
+        'orientationchange',
+        handleViewportResize
+      );
+      globalThis.window?.visualViewport?.removeEventListener?.(
+        'resize',
+        handleViewportResize
+      );
+    },
+  };
+}
+
+/**
+ * Renders a live Wasm `PageSnapshot` onto `#app-canvas` through the standard
+ * `selectionOverlay.setScene(...)` pipeline so local documents hydrated from
+ * IndexedDB paint real title and paragraph content on Frame 1.
+ *
+ * @param {any} host
+ * @param {{ docId: string, getSnapshot: () => { docId: string, title: string, blocks: Array<{ text: string, depth: number }> } }} docSession
+ * @returns {boolean}
+ */
+function renderLocalDocScene(host, docSession) {
+  if (!host?.selectionOverlay?.setScene || !docSession) {
+    return false;
+  }
+  const snap = docSession.getSnapshot();
+  const title = snap.title || snap.docId || 'Untitled';
+  const blocks = Array.isArray(snap.blocks) ? snap.blocks : [];
+  return host.selectionOverlay.setScene({
+    theme: 'light',
+    selection: null,
+    paint(ctx, vw, vh) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, vw, vh);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, vw, 64);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 16px -apple-system, sans-serif';
+      ctx.fillText(title, 20, 40);
+      ctx.fillStyle = '#334155';
+      ctx.font = '400 14px -apple-system, sans-serif';
+      let y = 96;
+      const maxWidth = Math.max(120, vw - 48);
+      for (const blk of blocks) {
+        const indent = Math.min(blk.depth || 0, 6) * 18;
+        const text = String(blk.text || '');
+        if (!text) continue;
+        const words = text.split(/\s+/);
+        let line = '';
+        for (const word of words) {
+          const probe = line ? `${line} ${word}` : word;
+          if (ctx.measureText(probe).width > maxWidth - indent && line) {
+            ctx.fillText(line, 24 + indent, y);
+            y += 22;
+            line = word;
+          } else {
+            line = probe;
+          }
+        }
+        if (line) {
+          ctx.fillText(line, 24 + indent, y);
+          y += 26;
+        }
+        if (y > vh - 24) break;
+      }
+    },
+  });
+}
+
+/**
+ * Resolves `host.openDoc(...)` options for the current location search string.
+ * Navigating to `/workspace/:wsId/:docId?create=1` (with optional `&title=...`
+ * and `&firstParagraph=...`) initializes a brand-new BlockSuite v3 page via
+ * `WasmLocalDocSession.initialize_page(...)` when the target document has no
+ * persisted IndexedDB frames yet.
+ *
+ * @param {string} search
+ * @returns {{ createIfMissing: { title: string, firstParagraph: string } } | undefined}
+ */
+export function resolveInitialOpenDocOptions(search) {
+  if (!search) {
+    return undefined;
+  }
+  const params = new URLSearchParams(search);
+  const flag = params.get('create');
+  if (flag !== '1' && flag !== 'true') {
+    return undefined;
+  }
+  return {
+    createIfMissing: {
+      title: params.get('title') ?? 'Untitled',
+      firstParagraph: params.get('firstParagraph') ?? '',
+    },
   };
 }
 
@@ -642,6 +789,7 @@ const host = /** @type {any} */ (
 let firstFrameCleared = false;
 if (host) {
   const overlayRuntime = attachSelectionOverlayRuntime(host);
+  host.onDispose?.(() => overlayRuntime.dispose());
   host.bindCanvas?.(host.canvas ?? null);
   overlayRuntime.bindPointerCanvas(host.canvas ?? null);
   host.setGraphicsRecoveryHooks?.({
@@ -656,6 +804,9 @@ if (host) {
       return overlayRuntime.renderCompositeFrame();
     },
   });
+  host.setDocumentRenderHook?.(docSession => {
+    renderLocalDocScene(host, docSession);
+  });
   if (host.canvas) {
     firstFrameCleared = await presentFirstFrameClear(
       host.canvas,
@@ -664,6 +815,16 @@ if (host) {
       nextCanvas => overlayRuntime.bindPointerCanvas(nextCanvas),
       state => overlayRuntime.setWebGpuState(state)
     );
+  }
+  if (firstFrameCleared && host.workspaceBound && host.activeDocId) {
+    try {
+      const initialOpenOpts = resolveInitialOpenDocOptions(
+        String(globalThis.window?.location?.search ?? '')
+      );
+      await host.openDoc?.(host.activeDocId, initialOpenOpts);
+    } catch {
+      // Keep first-frame presentation if Wasm hydration is unavailable in minimal mocks.
+    }
   }
   if (firstFrameCleared) {
     host.markFirstFrameReady?.();

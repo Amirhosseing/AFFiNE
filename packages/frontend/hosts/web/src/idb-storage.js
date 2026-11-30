@@ -383,7 +383,7 @@ function transactionDone(tx) {
  * Opens an AFFiNE v3 workspace IndexedDB database at frozen version 3.
  *
  * @param {IdbSpaceOptions} space
- * @param {{ indexedDB?: IDBFactory }} [env]
+ * @param {{ indexedDB?: IDBFactory, createIfMissing?: boolean }} [env]
  * @returns {Promise<IDBDatabase>}
  */
 export function openWorkspaceIdb(space, env = {}) {
@@ -391,18 +391,34 @@ export function openWorkspaceIdb(space, env = {}) {
   if (!factory || typeof factory.open !== 'function') {
     return Promise.reject(new Error('IndexedDB is unavailable'));
   }
+  const createIfMissing = env.createIfMissing !== false;
   const dbName = formatIdbName(space);
   return new Promise((resolve, reject) => {
     const req = factory.open(dbName, IDB_SCHEMA_VERSION);
+    let abortedMissing = false;
     req.onupgradeneeded = event => {
       const target = /** @type {IDBOpenDBRequest} */ (event.target || req);
       const oldVersion =
         typeof event.oldVersion === 'number' ? event.oldVersion : 0;
+      if (!createIfMissing && oldVersion === 0) {
+        abortedMissing = true;
+        target.transaction?.abort();
+        return;
+      }
       upgradeIdbSchema(target.result, oldVersion);
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () =>
+    req.onerror = () => {
+      if (abortedMissing) {
+        const notFound = /** @type {Error & { code?: string }} */ (
+          new Error(`IndexedDB ${dbName} does not exist`)
+        );
+        notFound.code = 'IDB_NOT_FOUND';
+        reject(notFound);
+        return;
+      }
       reject(req.error || new Error(`Failed to open IndexedDB ${dbName}`));
+    };
     req.onblocked = () =>
       reject(new Error(`IndexedDB open blocked for ${dbName}`));
   });
@@ -414,14 +430,16 @@ export function openWorkspaceIdb(space, env = {}) {
  * @param {Date | number | string | null | undefined} value
  * @returns {Date}
  */
-function toDate(value) {
+function toDate(value, fallbackMs = 0) {
+  let d;
   if (value instanceof Date) {
-    return value;
+    d = value;
+  } else if (typeof value === 'number' || typeof value === 'string') {
+    d = new Date(value);
+  } else {
+    return new Date(fallbackMs);
   }
-  if (typeof value === 'number' || typeof value === 'string') {
-    return new Date(value);
-  }
-  return new Date(0);
+  return Number.isFinite(d.getTime()) ? d : new Date(fallbackMs);
 }
 
 /**
@@ -554,6 +572,53 @@ export function createIdbWorkspaceStorage(options) {
     return /** @type {IDBDatabase} */ (db);
   }
 
+  /**
+   * Opens the workspace IndexedDB only if it already exists (`oldVersion > 0`),
+   * returning `null` without creating an empty database when missing.
+   *
+   * @returns {Promise<IDBDatabase | null>}
+   */
+  async function openIfExists() {
+    if (versionError) {
+      throw versionError;
+    }
+    if (db) {
+      return db;
+    }
+    if (openPromise) {
+      return openPromise;
+    }
+    const gen = openGen;
+    try {
+      const conn = await openWorkspaceIdb(options, {
+        indexedDB: options.indexedDB,
+        createIfMissing: false,
+      });
+      if (gen !== openGen || versionError) {
+        conn.close();
+        throw versionError || new Error('IndexedDB storage was closed');
+      }
+      if (!db) {
+        db = conn;
+        if (typeof db.addEventListener === 'function') {
+          db.addEventListener('versionchange', handleVersionChange);
+        }
+        if (!channel && typeof BroadcastChannelCtor === 'function') {
+          channel = new BroadcastChannelCtor(channelName);
+          channel.addEventListener('message', handleChannelMessage);
+        }
+      } else if (db !== conn) {
+        conn.close();
+      }
+      return db;
+    } catch (err) {
+      if (err && typeof err === 'object' && err.code === 'IDB_NOT_FOUND') {
+        return null;
+      }
+      throw err;
+    }
+  }
+
   function close() {
     openGen += 1;
     openPromise = null;
@@ -601,8 +666,11 @@ export function createIdbWorkspaceStorage(options) {
     try {
       for (const item of batch) {
         const prev = await requestToPromise(clocksStore.get(item.docId));
-        const prevMs = prev ? toDate(prev.timestamp).getTime() : 0;
-        const timestamp = new Date(Math.max(now(), prevMs + 1));
+        const rawPrevMs = prev ? toDate(prev.timestamp, 0).getTime() : 0;
+        const prevMs = Number.isFinite(rawPrevMs) ? rawPrevMs : 0;
+        const rawNow = now();
+        const safeNow = Number.isFinite(rawNow) ? rawNow : Date.now();
+        const timestamp = new Date(Math.max(safeNow, prevMs + 1));
 
         /** @type {Record<string, unknown>} */
         const updateRecord = {
@@ -707,6 +775,136 @@ export function createIdbWorkspaceStorage(options) {
   }
 
   /**
+   * Atomically initializes a document only if both `snapshots` and `updates`
+   * have zero non-empty frames for `update.docId` at commit time.
+   * Serializes across same-origin tabs via a single `readwrite` IndexedDB
+   * transaction over `['snapshots', 'updates', 'clocks']`, returning
+   * `{ created: false, raw }` with the winner's persisted frames when another
+   * tab initialized the document first.
+   *
+   * @param {{ docId: string, bin: Uint8Array, origin?: string }} update
+   * @param {string} [origin]
+   * @returns {Promise<{ created: boolean, raw: { docId: string, snapshot: Uint8Array | null, updates: Uint8Array[], timestamp: Date } | null, timestamp: Date }>}
+   */
+  async function createDocIfMissing(update, origin) {
+    if (readonlyMode) {
+      throw new Error('Cannot write to readonly IDB storage');
+    }
+    const conn = await open();
+    const tx = conn.transaction(
+      ['snapshots', 'updates', 'clocks'],
+      'readwrite'
+    );
+    const done = transactionDone(tx);
+    const snapshotsStore = tx.objectStore('snapshots');
+    const updatesStore = tx.objectStore('updates');
+    const clocksStore = tx.objectStore('clocks');
+
+    /** @type {{ created: boolean, raw: { docId: string, snapshot: Uint8Array | null, updates: Uint8Array[], timestamp: Date } | null, timestamp: Date } | null} */
+    let outcome = null;
+    const effectiveOrigin = origin ?? update.origin;
+
+    try {
+      const [snapshot, existingUpdates] = await Promise.all([
+        requestToPromise(snapshotsStore.get(update.docId)),
+        requestToPromise(updatesStore.index('docId').getAll(update.docId)),
+      ]);
+      const hasExistingSnapshot = Boolean(
+        snapshot?.bin && snapshot.bin.byteLength > 0
+      );
+      const nonEmptyUpdates = existingUpdates.filter(
+        entry => entry?.bin && entry.bin.byteLength > 0
+      );
+
+      if (hasExistingSnapshot || nonEmptyUpdates.length > 0) {
+        nonEmptyUpdates.sort(
+          (a, b) =>
+            toDate(a.createdAt).getTime() - toDate(b.createdAt).getTime()
+        );
+        const existingTs = new Date(
+          Math.max(
+            hasExistingSnapshot ? toDate(snapshot.updatedAt).getTime() : 0,
+            nonEmptyUpdates.length
+              ? toDate(
+                  nonEmptyUpdates[nonEmptyUpdates.length - 1].createdAt
+                ).getTime()
+              : 0
+          )
+        );
+        outcome = {
+          created: false,
+          raw: {
+            docId: update.docId,
+            snapshot: hasExistingSnapshot ? snapshot.bin : null,
+            updates: nonEmptyUpdates.map(entry => entry.bin),
+            timestamp: existingTs,
+          },
+          timestamp: existingTs,
+        };
+      } else {
+        const prev = await requestToPromise(clocksStore.get(update.docId));
+        const rawPrevMs = prev ? toDate(prev.timestamp, 0).getTime() : 0;
+        const prevMs = Number.isFinite(rawPrevMs) ? rawPrevMs : 0;
+        const rawNow = now();
+        const safeNow = Number.isFinite(rawNow) ? rawNow : Date.now();
+        const timestamp = new Date(Math.max(safeNow, prevMs + 1));
+
+        await requestToPromise(
+          updatesStore.add({
+            docId: update.docId,
+            bin: update.bin,
+            createdAt: timestamp,
+          })
+        );
+        await requestToPromise(
+          clocksStore.put({ docId: update.docId, timestamp })
+        );
+        outcome = { created: true, raw: null, timestamp };
+      }
+
+      if (typeof tx.commit === 'function') {
+        tx.commit();
+      }
+      await done;
+    } catch (error) {
+      try {
+        tx.abort();
+      } catch {
+        // Ignore if transaction already aborted or finished.
+      }
+      await done.catch(() => {});
+      throw error;
+    }
+
+    if (outcome.created) {
+      const payload = {
+        docId: update.docId,
+        bin: update.bin,
+        timestamp: outcome.timestamp,
+      };
+      for (const listener of updateListeners) {
+        try {
+          listener(payload, effectiveOrigin);
+        } catch {
+          // Post-commit listener errors must not fail committed initialization.
+        }
+      }
+      if (channel) {
+        try {
+          channel.postMessage({
+            type: 'update',
+            update: payload,
+            origin: effectiveOrigin,
+          });
+        } catch {
+          // Broadcast errors must not fail committed initialization.
+        }
+      }
+    }
+    return outcome;
+  }
+
+  /**
    * Reads raw unmerged snapshot + ordered update frames for a document so a
    * native CRDT engine (for example Rust `y-octo`) can apply them in order
    * without requiring a JS `mergeUpdates` callback.
@@ -715,7 +913,10 @@ export function createIdbWorkspaceStorage(options) {
    * @returns {Promise<{ docId: string, snapshot: Uint8Array | null, updates: Uint8Array[], timestamp: Date } | null>}
    */
   async function getDocRaw(docId) {
-    const conn = await open();
+    const conn = await openIfExists();
+    if (!conn) {
+      return null;
+    }
     const readTx = conn.transaction(['snapshots', 'updates'], 'readonly');
     const readDone = transactionDone(readTx);
     const [snapshot, updates] = await Promise.all([
@@ -760,7 +961,10 @@ export function createIdbWorkspaceStorage(options) {
    * @param {{ compact?: boolean, mergeUpdates?: (updates: Uint8Array[]) => Uint8Array | Promise<Uint8Array> }} [opts]
    */
   async function getDoc(docId, opts = {}) {
-    const conn = await open();
+    const conn = await openIfExists();
+    if (!conn) {
+      return null;
+    }
     const readTx = conn.transaction(['snapshots', 'updates'], 'readonly');
     const readDone = transactionDone(readTx);
     const [snapshot, updates] = await Promise.all([
@@ -995,7 +1199,10 @@ export function createIdbWorkspaceStorage(options) {
    * @returns {Promise<Record<string, Date>>}
    */
   async function getDocTimestamps(after = new Date(0)) {
-    const conn = await open();
+    const conn = await openIfExists();
+    if (!conn) {
+      return {};
+    }
     const tx = conn.transaction('clocks', 'readonly');
     const done = transactionDone(tx);
     const records = await requestToPromise(tx.objectStore('clocks').getAll());
@@ -1015,7 +1222,10 @@ export function createIdbWorkspaceStorage(options) {
    * @param {string} docId
    */
   async function getDocTimestamp(docId) {
-    const conn = await open();
+    const conn = await openIfExists();
+    if (!conn) {
+      return null;
+    }
     const tx = conn.transaction('clocks', 'readonly');
     const done = transactionDone(tx);
     const record = await requestToPromise(tx.objectStore('clocks').get(docId));
@@ -1031,7 +1241,10 @@ export function createIdbWorkspaceStorage(options) {
    * @param {'clock' | 'pulledClock' | 'pushedClock'} field
    */
   async function getPeerField(peer, docId, field) {
-    const conn = await open();
+    const conn = await openIfExists();
+    if (!conn) {
+      return null;
+    }
     const tx = conn.transaction('peerClocks', 'readonly');
     const done = transactionDone(tx);
     const record = await requestToPromise(
@@ -1048,7 +1261,10 @@ export function createIdbWorkspaceStorage(options) {
    * @param {'clock' | 'pulledClock' | 'pushedClock'} field
    */
   async function getPeerFieldMap(peer, field) {
-    const conn = await open();
+    const conn = await openIfExists();
+    if (!conn) {
+      return {};
+    }
     const tx = conn.transaction('peerClocks', 'readonly');
     const done = transactionDone(tx);
     const records = await requestToPromise(
@@ -1089,7 +1305,10 @@ export function createIdbWorkspaceStorage(options) {
    * @param {string} key
    */
   async function getBlob(key) {
-    const conn = await open();
+    const conn = await openIfExists();
+    if (!conn) {
+      return null;
+    }
     const tx = conn.transaction(['blobs', 'blobData'], 'readonly');
     const done = transactionDone(tx);
     const [meta, payload] = await Promise.all([
@@ -1155,7 +1374,10 @@ export function createIdbWorkspaceStorage(options) {
    * @returns {Promise<Date | null>}
    */
   async function getBlobUploadedAt(peer, key) {
-    const conn = await open();
+    const conn = await openIfExists();
+    if (!conn) {
+      return null;
+    }
     const tx = conn.transaction('blobSync', 'readonly');
     const done = transactionDone(tx);
     const record = await requestToPromise(
@@ -1169,7 +1391,10 @@ export function createIdbWorkspaceStorage(options) {
    * @param {string} docId
    */
   async function getDocIndexedClock(docId) {
-    const conn = await open();
+    const conn = await openIfExists();
+    if (!conn) {
+      return null;
+    }
     const tx = conn.transaction('indexerSync', 'readonly');
     const done = transactionDone(tx);
     const record = await requestToPromise(
@@ -1244,6 +1469,7 @@ export function createIdbWorkspaceStorage(options) {
     open,
     close,
     setCrdtCodecs,
+    createDocIfMissing,
     pushDocUpdate,
     pushDocUpdatesBatch,
     getDoc,
@@ -1658,6 +1884,7 @@ export function createPendingWriteFlusher(storage) {
     enqueue,
     flush,
     pendingCount: () => queue.length,
+    isFlushing: () => activeFlush !== null,
     peekPending: () => queue.slice(),
   };
 }
