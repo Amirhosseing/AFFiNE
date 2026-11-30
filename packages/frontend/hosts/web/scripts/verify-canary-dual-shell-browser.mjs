@@ -23,7 +23,7 @@ import {
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
 
-import { createChromiumHarness } from './chromium-harness.mjs';
+import { createChromiumHarness, openPageTarget } from './chromium-harness.mjs';
 import { stageCanaryDualShell } from './stage-canary-dual-shell.mjs';
 import { verifyZeroThirdPartyJs } from './verify-zero-third-party-js.mjs';
 
@@ -409,11 +409,7 @@ async function waitFor(evalJs, expr, timeoutMs = 15000) {
 
 try {
   const debugPort = await harness.launchChromium();
-  const listTargets = async () =>
-    (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
-  const initialTargets = await listTargets();
-  const tabAInfo =
-    initialTargets.find(t => t.type === 'page') || initialTargets[0];
+  const tabAInfo = await openPageTarget(debugPort);
   const tabA = await connectTab(tabAInfo.webSocketDebuggerUrl);
 
   // 1. Navigating to an unknown/cloud workspace URL on Native Shell MUST NOT create an empty IndexedDB.
@@ -453,14 +449,7 @@ try {
   console.log(
     '[phase 2/4] seed legacy IndexedDB v3 workspace & verify cookie-immune /wasm + /pkg fetches'
   );
-  const newTarget = await (
-    await fetch(
-      `http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(`${baseUrl}/?shell=legacy`)}`,
-      {
-        method: 'PUT',
-      }
-    )
-  ).json();
+  const newTarget = await openPageTarget(debugPort, `${baseUrl}/?shell=legacy`);
   const tabB = await connectTab(newTarget.webSocketDebuggerUrl);
   await waitFor(
     tabB.evalJs,

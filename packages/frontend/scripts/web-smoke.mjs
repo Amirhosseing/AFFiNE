@@ -16,14 +16,20 @@
  * over the network is captured after it rendered.
  */
 
-import { measureSurfaceBaselines } from '../../../blocksuite/crates/oracle/surface-baselines.mjs';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+
+import { measureSurfaceBaselines } from '../../../blocksuite/crates/oracle/surface-baselines.mjs';
+import {
+  closeBrowserResources,
+  createChromiumHarness,
+  openPageTarget,
+  SWIFTSHADER_OPTIONS,
+} from '../hosts/web/scripts/chromium-harness.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -35,8 +41,8 @@ const FONTS_DIR = path.join(REPO_ROOT, 'packages/ui/tokens/fonts');
 const FONT_FILES = new Map(
   fs
     .readdirSync(FONTS_DIR, { recursive: true })
-    .filter((rel) => rel.endsWith('.ttf'))
-    .map((rel) => [path.basename(rel), path.join(FONTS_DIR, rel)])
+    .filter(rel => rel.endsWith('.ttf'))
+    .map(rel => [path.basename(rel), path.join(FONTS_DIR, rel)])
 );
 
 function parseArgs(argv) {
@@ -65,63 +71,37 @@ function parseArgs(argv) {
   return args;
 }
 
-function findChrome() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-  ].filter(Boolean);
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  const home = process.env.HOME || '';
-  const pwRoot = path.join(home, '.cache', 'ms-playwright');
-  if (fs.existsSync(pwRoot)) {
-    for (const entry of fs.readdirSync(pwRoot)) {
-      const p = path.join(pwRoot, entry, 'chrome-linux64', 'chrome');
-      if (fs.existsSync(p)) return p;
-      const p2 = path.join(pwRoot, entry, 'chrome-linux', 'chrome');
-      if (fs.existsSync(p2)) return p2;
-    }
-  }
-  throw new Error('Could not find Chromium/Chrome binary (set CHROME_BIN)');
-}
-
 function mimeType(filePath) {
   if (filePath.endsWith('.html')) return 'text/html; charset=utf-8';
-  if (filePath.endsWith('.js') || filePath.endsWith('.mjs')) return 'application/javascript; charset=utf-8';
+  if (filePath.endsWith('.js') || filePath.endsWith('.mjs'))
+    return 'application/javascript; charset=utf-8';
   if (filePath.endsWith('.wasm')) return 'application/wasm';
   if (filePath.endsWith('.css')) return 'text/css; charset=utf-8';
   return 'application/octet-stream';
 }
 
-function startStaticServer(dir) {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((req, res) => {
-      const urlPath = (req.url || '/').split('?')[0];
-      const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
-      const fontFile = rel.startsWith('assets/fonts/')
-        ? FONT_FILES.get(decodeURIComponent(rel.slice('assets/fonts/'.length)))
-        : undefined;
-      const abs = fontFile ?? path.resolve(dir, rel);
-      if ((!fontFile && !abs.startsWith(dir)) || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
-        res.writeHead(404);
-        res.end('Not found');
-        return;
-      }
-      res.writeHead(200, {
-        'Content-Type': mimeType(abs),
-        'Cache-Control': 'no-store',
-      });
-      fs.createReadStream(abs).pipe(res);
+function createStaticServer(dir) {
+  return http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+    const fontFile = rel.startsWith('assets/fonts/')
+      ? FONT_FILES.get(decodeURIComponent(rel.slice('assets/fonts/'.length)))
+      : undefined;
+    const abs = fontFile ?? path.resolve(dir, rel);
+    if (
+      (!fontFile && !abs.startsWith(dir)) ||
+      !fs.existsSync(abs) ||
+      fs.statSync(abs).isDirectory()
+    ) {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': mimeType(abs),
+      'Cache-Control': 'no-store',
     });
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      resolve({ server, port: addr.port });
-    });
+    fs.createReadStream(abs).pipe(res);
   });
 }
 
@@ -151,7 +131,9 @@ function decodePngRgba(buf) {
     }
   }
   if (bitDepth !== 8 || (colorType !== 6 && colorType !== 2)) {
-    throw new Error(`Unsupported PNG format: bitDepth=${bitDepth}, colorType=${colorType}`);
+    throw new Error(
+      `Unsupported PNG format: bitDepth=${bitDepth}, colorType=${colorType}`
+    );
   }
   const bpp = colorType === 6 ? 4 : 3;
   const raw = zlib.inflateSync(Buffer.concat(idatChunks));
@@ -230,52 +212,7 @@ function countDifferentPixels(a, b) {
 }
 
 function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-async function waitForDevToolsWs(chromeProc) {
-  let stderrBuf = '';
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new Error(`Timed out waiting for Chromium DevTools URL. stderr:\n${stderrBuf}`));
-    }, 45000);
-    chromeProc.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString();
-      const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timeout);
-        resolve(match[1]);
-      }
-    });
-    chromeProc.on('exit', (code) => {
-      clearTimeout(timeout);
-      reject(new Error(`Chromium exited early (${code}). stderr:\n${stderrBuf}`));
-    });
-  });
-}
-
-async function launchChromiumWithRetry(chromeBin, chromeArgs) {
-  let lastErr = null;
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const chromeProc = spawn(chromeBin, chromeArgs, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:' },
-    });
-    try {
-      const browserWsUrl = await waitForDevToolsWs(chromeProc);
-      return { chromeProc, browserWsUrl };
-    } catch (err) {
-      lastErr = err;
-      try {
-        chromeProc.kill('SIGKILL');
-      } catch {}
-      if (attempt < 2) {
-        console.warn(`Chromium startup attempt ${attempt} failed, retrying once: ${err.message}`);
-        await sleep(500);
-      }
-    }
-  }
-  throw lastErr;
+  return new Promise(r => setTimeout(r, ms));
 }
 
 class CdpClient {
@@ -288,13 +225,14 @@ class CdpClient {
       this.ws.addEventListener('open', resolve);
       this.ws.addEventListener('error', reject);
     });
-    this.ws.addEventListener('message', (event) => {
+    this.ws.addEventListener('message', event => {
       const msg = JSON.parse(event.data);
       if (msg.id) {
         const entry = this.pending.get(msg.id);
         if (entry) {
           this.pending.delete(msg.id);
-          if (msg.error) entry.reject(new Error(msg.error.message));
+          if (msg.error)
+            entry.reject(new Error(entry.method + ': ' + msg.error.message));
           else entry.resolve(msg.result);
         }
       } else if (msg.method) {
@@ -314,7 +252,7 @@ class CdpClient {
     await this.ready;
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { method, resolve, reject });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -328,23 +266,37 @@ class CdpClient {
 // textarea the browser's text input works on.
 function inputProbe(cdp) {
   async function evaluate(expression) {
-    const reply = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-    if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description);
+    const reply = await cdp.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (reply.exceptionDetails)
+      throw new Error(reply.exceptionDetails.exception?.description);
     return reply.result.value;
   }
-  const mirror = () => evaluate("Array.from(document.querySelectorAll('textarea')).map(t=>({value:t.value,offset:t.selectionStart,end:t.selectionEnd}))[0]");
-  const mouse = (type, [x,y], buttons) => cdp.send('Input.dispatchMouseEvent', {
-    type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', buttons, clickCount: 1,
-  });
+  const mirror = () =>
+    evaluate(
+      "Array.from(document.querySelectorAll('textarea')).map(t=>({value:t.value,offset:t.selectionStart,end:t.selectionEnd}))[0]"
+    );
+  const mouse = (type, [x, y], buttons) =>
+    cdp.send('Input.dispatchMouseEvent', {
+      type,
+      x,
+      y,
+      button: type === 'mouseMoved' ? 'none' : 'left',
+      buttons,
+      clickCount: 1,
+    });
   const click = async point => {
-    await mouse('mousePressed',point,1);
-    await mouse('mouseReleased',point,0);
+    await mouse('mousePressed', point, 1);
+    await mouse('mouseReleased', point, 0);
     await sleep(100);
     return mirror();
   };
   const waitValue = async value => {
     let state;
-    for (let i=0;i<40;i++) {
+    for (let i = 0; i < 40; i++) {
       state = await mirror();
       if (state.value === value) return;
       await sleep(50);
@@ -356,15 +308,32 @@ function inputProbe(cdp) {
     fs.writeFileSync(screenshot, png);
     const toolbar = await evaluate(`({ focus: document.activeElement?.tagName,
       readOnly: document.querySelector('textarea')?.readOnly, atLink: document.elementFromPoint(426,216)?.tagName })`);
-    toolbar.darkPixels = countDarkInkPixels(decodePngRgba(png), 175, 185, 560, 243);
+    toolbar.darkPixels = countDarkInkPixels(
+      decodePngRgba(png),
+      175,
+      185,
+      560,
+      243
+    );
     console.error({ screenshot, mirror: state, toolbar });
-    throw new Error(`Expected mirrored text ${JSON.stringify(value)}, got ${JSON.stringify(state)}`);
+    throw new Error(
+      `Expected mirrored text ${JSON.stringify(value)}, got ${JSON.stringify(state)}`
+    );
   };
-  const composition = (type,data) => evaluate(`document.querySelector('textarea').dispatchEvent(new CompositionEvent(${JSON.stringify(type)},{bubbles:true,data:${JSON.stringify(data)}}))`);
+  const composition = (type, data) =>
+    evaluate(
+      `document.querySelector('textarea').dispatchEvent(new CompositionEvent(${JSON.stringify(type)},{bubbles:true,data:${JSON.stringify(data)}}))`
+    );
   // `modifiers: 2` is Control, the command modifier outside macOS.
-  const key = async (key,code,windowsVirtualKeyCode,modifiers=0) => {
-    for (const type of ['rawKeyDown','keyUp']) {
-      await cdp.send('Input.dispatchKeyEvent',{type,key,code,modifiers,windowsVirtualKeyCode});
+  const key = async (key, code, windowsVirtualKeyCode, modifiers = 0) => {
+    for (const type of ['rawKeyDown', 'keyUp']) {
+      await cdp.send('Input.dispatchKeyEvent', {
+        type,
+        key,
+        code,
+        modifiers,
+        windowsVirtualKeyCode,
+      });
     }
   };
   return { evaluate, mirror, mouse, click, waitValue, composition, key };
@@ -373,80 +342,98 @@ function inputProbe(cdp) {
 // Exercise the browser input handler through the same hidden textarea a platform IME uses.
 async function checkComposition(cdp) {
   const { mouse, click, waitValue, composition, key } = inputProbe(cdp);
-  const undo = () => key('z','KeyZ',90,2);
-  const first = [314,215], second = [331,254];
-  const start = await click(first), end = await click(second);
+  const undo = () => key('z', 'KeyZ', 90, 2);
+  const first = [314, 215],
+    second = [331, 254];
+  const start = await click(first),
+    end = await click(second);
   if (start.value !== 'Page mode' || !end.value.startsWith('This page')) {
-    throw new Error(`Unable to select the two showcase blocks: ${JSON.stringify([start,end])}`);
+    throw new Error(
+      `Unable to select the two showcase blocks: ${JSON.stringify([start, end])}`
+    );
   }
-  for (const reverse of [false,true]) {
-    const a = reverse ? second : first, b = reverse ? first : second;
+  for (const reverse of [false, true]) {
+    const a = reverse ? second : first,
+      b = reverse ? first : second;
     const original = reverse ? start : end;
-    await mouse('mousePressed',a,1);
-    await mouse('mouseMoved',b,1);
-    await mouse('mouseReleased',b,0);
+    await mouse('mousePressed', a, 1);
+    await mouse('mouseMoved', b, 1);
+    await mouse('mouseReleased', b, 0);
     await waitValue(original.value);
-    await composition('compositionstart','');
-    await composition('compositionupdate','ni');
+    await composition('compositionstart', '');
+    await composition('compositionupdate', 'ni');
     await sleep(75);
-    await composition('compositionend','');
+    await composition('compositionend', '');
     await waitValue(original.value);
     // Cancellation must restore the directional document range for the next IME.
-    await composition('compositionstart','');
-    await composition('compositionupdate','nihao');
+    await composition('compositionstart', '');
+    await composition('compositionupdate', 'nihao');
     await sleep(75);
-    await composition('compositionend','你好');
-    const joined = token => start.value.slice(0,start.offset) + token + end.value.slice(end.offset);
+    await composition('compositionend', '你好');
+    const joined = token =>
+      start.value.slice(0, start.offset) + token + end.value.slice(end.offset);
     await waitValue(joined('你好'));
     await undo();
     await waitValue(original.value);
-    await cdp.send('Input.insertText',{text:'Z'});
+    await cdp.send('Input.insertText', { text: 'Z' });
     await waitValue(joined('Z'));
     await undo();
     await waitValue(original.value);
   }
-  console.log('Forward and backward cross-block typing, IME cancellation, commit and undo passed');
+  console.log(
+    'Forward and backward cross-block typing, IME cancellation, commit and undo passed'
+  );
 }
 
 // The formatting toolbar's link field is the text input while it is open: composition
 // and paste go into the field, and the paragraph under the selection stays as it was.
 async function checkLinkField(cdp) {
-  const { evaluate, mirror, mouse, waitValue, composition, key } = inputProbe(cdp);
+  const { evaluate, mirror, mouse, waitValue, composition, key } =
+    inputProbe(cdp);
   // A few words on the first line of the second showcase block.
-  const from = [331,254], to = [400,254];
-  await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
-  await mouse('mousePressed',from,1);
-  await mouse('mouseMoved',to,1);
-  await mouse('mouseReleased',to,0);
-  await evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+  const from = [331, 254],
+    to = [400, 254];
+  await evaluate(
+    'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))'
+  );
+  await mouse('mousePressed', from, 1);
+  await mouse('mouseMoved', to, 1);
+  await mouse('mouseReleased', to, 0);
+  await evaluate(
+    'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))'
+  );
   await sleep(100);
   const paragraph = await mirror();
   if (!(paragraph.end > paragraph.offset + 3)) {
-    throw new Error(`Link toolbar drag selected fewer than four characters: ${JSON.stringify(paragraph)}`);
+    throw new Error(
+      `Link toolbar drag selected fewer than four characters: ${JSON.stringify(paragraph)}`
+    );
   }
   if (!paragraph.value.startsWith('This page')) {
-    throw new Error(`Unable to select in the second showcase block: ${JSON.stringify(paragraph)}`);
+    throw new Error(
+      `Unable to select in the second showcase block: ${JSON.stringify(paragraph)}`
+    );
   }
   // The 14-button desktop toolbar is 481 px wide and centered 46 px above the selected
   // line; its ninth button (Link, +277 px from left edge) opens the dual-field Text+URL
   // editor with keyboard/IME focus starting in the empty URL field.
   const midX = (from[0] + to[0]) / 2;
   const link = [midX - 240.5 + 277, 243 - 46 + 19];
-  await mouse('mouseMoved',link,0);
-  await mouse('mousePressed',link,1);
-  await mouse('mouseReleased',link,0);
+  await mouse('mouseMoved', link, 0);
+  await mouse('mousePressed', link, 1);
+  await mouse('mouseReleased', link, 0);
   await waitValue('');
 
   // A composition that is cancelled leaves the field empty; one that commits lands once.
-  await composition('compositionstart','');
-  await composition('compositionupdate','ni');
+  await composition('compositionstart', '');
+  await composition('compositionupdate', 'ni');
   await sleep(75);
-  await composition('compositionend','');
+  await composition('compositionend', '');
   await waitValue('');
-  await composition('compositionstart','');
-  await composition('compositionupdate','nihao');
+  await composition('compositionstart', '');
+  await composition('compositionupdate', 'nihao');
   await sleep(75);
-  await composition('compositionend','你好');
+  await composition('compositionend', '你好');
   await waitValue('你好');
 
   // The paste key keeps its default action, so the browser follows it with a `paste`
@@ -455,10 +442,12 @@ async function checkLinkField(cdp) {
     window.addEventListener('keydown', e => {
       if (e.key === 'v' && e.ctrlKey) window.__pasteKeyPrevented = e.defaultPrevented;
     })`);
-  await key('v','KeyV',86,2);
+  await key('v', 'KeyV', 86, 2);
   const prevented = await evaluate('window.__pasteKeyPrevented');
   if (prevented !== false) {
-    throw new Error(`Ctrl+V in the link field must keep its default action, defaultPrevented=${prevented}`);
+    throw new Error(
+      `Ctrl+V in the link field must keep its default action, defaultPrevented=${prevented}`
+    );
   }
   const ignored = await evaluate(`(() => {
     const data = new DataTransfer();
@@ -466,27 +455,30 @@ async function checkLinkField(cdp) {
     return document.querySelector('textarea').dispatchEvent(
       new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
   })()`);
-  if (ignored) throw new Error('The paste event was not taken by the link field');
+  if (ignored)
+    throw new Error('The paste event was not taken by the link field');
   await waitValue('你好.affine.pro');
 
   // Dual-field LinkBar: clicking the Text row mirrors the selected paragraph slice, and
   // clicking back to the URL row restores focus to the typed/pasted URL.
   const selectedSlice = paragraph.value.slice(paragraph.offset, paragraph.end);
   const textFieldPt = [midX, 243 - 8 - 102 + 5 + 32 + 14];
-  await mouse('mouseMoved',textFieldPt,0);
-  await mouse('mousePressed',textFieldPt,1);
-  await mouse('mouseReleased',textFieldPt,0);
+  await mouse('mouseMoved', textFieldPt, 0);
+  await mouse('mousePressed', textFieldPt, 1);
+  await mouse('mouseReleased', textFieldPt, 0);
   await waitValue(selectedSlice);
   const urlFieldPt = [midX - 40, 243 - 8 - 102 + 5 + 64 + 14];
-  await mouse('mouseMoved',urlFieldPt,0);
-  await mouse('mousePressed',urlFieldPt,1);
-  await mouse('mouseReleased',urlFieldPt,0);
+  await mouse('mouseMoved', urlFieldPt, 0);
+  await mouse('mousePressed', urlFieldPt, 1);
+  await mouse('mouseReleased', urlFieldPt, 0);
   await waitValue('你好.affine.pro');
 
   // Closing the field hands the text input back to the paragraph, untouched.
-  await key('Escape','Escape',27);
+  await key('Escape', 'Escape', 27);
   await waitValue(paragraph.value);
-  console.log('Link field composition, paste and dismissal left the paragraph untouched');
+  console.log(
+    'Link field composition, paste and dismissal left the paragraph untouched'
+  );
 }
 
 async function main() {
@@ -496,74 +488,67 @@ async function main() {
     throw new Error(`Missing wasm-bindgen output at ${pkgJs}`);
   }
 
-  const chromeBin = findChrome();
-  const { server, port } = await startStaticServer(WEB_DIR);
-  const chromeArgs = [
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-gpu-sandbox',
-    '--disable-dev-shm-usage',
-    '--disable-background-networking',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--use-gl=angle',
-    '--use-angle=swiftshader',
-    '--enable-unsafe-swiftshader',
-    '--enable-webgl',
-    '--ignore-gpu-blocklist',
-    '--window-size=1280,800',
-    '--remote-debugging-port=0',
-    'about:blank',
-  ];
-  const { chromeProc, browserWsUrl } = await launchChromiumWithRetry(chromeBin, chromeArgs);
+  let harness;
+  let server;
+  let cdp;
   const errors = [];
   const consoleLogs = [];
-
   try {
-    const browserPort = new URL(browserWsUrl).port;
-    const targetsResp = await fetch(`http://127.0.0.1:${browserPort}/json/list`);
-    const targets = await targetsResp.json();
-    const pageTarget = targets.find((t) => t.type === 'page') || targets[0];
-    if (!pageTarget || !pageTarget.webSocketDebuggerUrl) {
-      throw new Error(`No inspectable page target found: ${JSON.stringify(targets)}`);
-    }
-
-    const cdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: 1280,
-      height: 800,
-      deviceScaleFactor: 1,
-      mobile: false,
+    harness = createChromiumHarness({ tmpPrefix: 'affine-web-smoke-' });
+    server = createStaticServer(WEB_DIR);
+    await new Promise((ok, fail) => {
+      server.once('error', fail);
+      server.listen(0, '127.0.0.1', ok);
     });
+    const { port } = server.address();
+    const browserPort = await harness.launchChromium(SWIFTSHADER_OPTIONS);
+    const attachPage = async target => {
+      cdp?.close();
+      cdp = new CdpClient(target.webSocketDebuggerUrl);
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
 
-    cdp.on('Runtime.exceptionThrown', (params) => {
-      const desc = params?.exceptionDetails?.exception?.description || params?.exceptionDetails?.text || 'exception';
-      errors.push(`Runtime.exceptionThrown: ${desc}`);
-    });
-    cdp.on('Runtime.consoleAPICalled', (params) => {
-      const text = (params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
-      consoleLogs.push(`[console.${params.type}] ${text}`);
-      if (params.type === 'error') {
-        errors.push(`console.error: ${text}`);
-      }
-    });
+      cdp.on('Runtime.exceptionThrown', params => {
+        const desc =
+          params?.exceptionDetails?.exception?.description ||
+          params?.exceptionDetails?.text ||
+          'exception';
+        errors.push(`Runtime.exceptionThrown: ${desc}`);
+      });
+      cdp.on('Runtime.consoleAPICalled', params => {
+        const text = (params.args || [])
+          .map(a => a.value ?? a.description ?? '')
+          .join(' ');
+        consoleLogs.push(`[console.${params.type}] ${text}`);
+        if (params.type === 'error') {
+          errors.push(`console.error: ${text}`);
+        }
+      });
 
-    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
-    await cdp.send('Page.bringToFront');
+      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+      await cdp.send('Page.bringToFront');
+    };
+    await attachPage(await openPageTarget(browserPort));
     const pageUrl = `http://127.0.0.1:${port}/${args.query ? `?${args.query}` : ''}`;
-    await cdp.send('Page.navigate', { url: pageUrl });
+    const navigateToCanvas = async url => {
+      await cdp.send('Page.navigate', { url });
 
-    // Wait for wasm init + graphics init + ResizeObserver sizing canvas to 1280x800
-    let ready = false;
-    let lastState = null;
-    for (let i = 0; i < 80; i += 1) {
-      const evalRes = await cdp.send('Runtime.evaluate', {
-        expression: `JSON.stringify({
+      // Wait for wasm init + graphics init + ResizeObserver sizing canvas to 1280x800
+      let ready = false;
+      let lastState = null;
+      for (let i = 0; i < 80; i += 1) {
+        const evalRes = await cdp.send('Runtime.evaluate', {
+          expression: `JSON.stringify({
           ready: Boolean(window.__playgroundReady),
           err: window.__playgroundError,
           bodyText: (document.body && document.body.innerText || '').trim(),
+          inputMounted: Boolean(document.querySelector('textarea')),
           canvasCount: document.querySelectorAll('canvas').length,
           canvasRect: (() => {
             const c = document.querySelector('canvas');
@@ -572,31 +557,38 @@ async function main() {
             return { w: r.width, h: r.height, cw: c.width, ch: c.height };
           })()
         })`,
-        returnByValue: true,
-      });
-      const state = JSON.parse(evalRes.result.value);
-      lastState = state;
-      if (state.err) throw new Error(`Wasm init error: ${state.err}`);
-      if (state.bodyText && state.bodyText.length > 0) {
-        throw new Error(`Browser page reported error text: ${state.bodyText}\nLogs: ${consoleLogs.join('\n')}`);
+          returnByValue: true,
+        });
+        const state = JSON.parse(evalRes.result.value);
+        lastState = state;
+        if (state.err) throw new Error(`Wasm init error: ${state.err}`);
+        if (state.bodyText && state.bodyText.length > 0) {
+          throw new Error(
+            `Browser page reported error text: ${state.bodyText}\nLogs: ${consoleLogs.join('\n')}`
+          );
+        }
+        if (
+          state.ready &&
+          state.inputMounted &&
+          state.canvasCount > 0 &&
+          state.canvasRect &&
+          state.canvasRect.cw >= 1200 &&
+          state.canvasRect.ch >= 700
+        ) {
+          ready = true;
+          break;
+        }
+        await sleep(250);
       }
-      if (
-        state.ready &&
-        state.canvasCount > 0 &&
-        state.canvasRect &&
-        state.canvasRect.cw >= 1200 &&
-        state.canvasRect.ch >= 700
-      ) {
-        ready = true;
-        break;
+      if (!ready) {
+        throw new Error(
+          `Timed out waiting for Wasm canvas to mount at 1280x800. lastState=${JSON.stringify(lastState)} Errors=${errors.join('; ')} Logs=${consoleLogs.join(' | ')}`
+        );
       }
-      await sleep(250);
-    }
-    if (!ready) {
-      throw new Error(
-        `Timed out waiting for Wasm canvas to mount at 1280x800. lastState=${JSON.stringify(lastState)} Errors=${errors.join('; ')} Logs=${consoleLogs.join(' | ')}`,
-      );
-    }
+
+      return lastState;
+    };
+    const lastState = await navigateToCanvas(pageUrl);
 
     // Wait for SwiftShader WebGL2 first frame paint (compile + draw can take >1s)
     let png1 = null;
@@ -618,15 +610,17 @@ async function main() {
     fs.writeFileSync(args.outPage, png1);
 
     // Assert actual dark ink glyph pixels exist in the mode pill and title regions
-    console.log(`Web Wasm Page render: ${img1.width}x${img1.height}, pillDarkPx=${pillDark}, titleDarkPx=${titleDark}`);
+    console.log(
+      `Web Wasm Page render: ${img1.width}x${img1.height}, pillDarkPx=${pillDark}, titleDarkPx=${titleDark}`
+    );
     if (pillDark < 40) {
       throw new Error(
-        `Expected rendered glyph pixels inside mode-switcher pill (>=40), got ${pillDark}. state=${JSON.stringify(lastState)} logs=${consoleLogs.join(' | ')}`,
+        `Expected rendered glyph pixels inside mode-switcher pill (>=40), got ${pillDark}. state=${JSON.stringify(lastState)} logs=${consoleLogs.join(' | ')}`
       );
     }
     if (titleDark < args.minTitleInk) {
       throw new Error(
-        `Expected rendered glyph pixels inside title/body region (>=${args.minTitleInk}), got ${titleDark}. state=${JSON.stringify(lastState)} logs=${consoleLogs.join(' | ')}`,
+        `Expected rendered glyph pixels inside title/body region (>=${args.minTitleInk}), got ${titleDark}. state=${JSON.stringify(lastState)} logs=${consoleLogs.join(' | ')}`
       );
     }
 
@@ -634,16 +628,41 @@ async function main() {
       await checkComposition(cdp);
       await checkLinkField(cdp);
       const baselines = await measureSurfaceBaselines(inputProbe(cdp).evaluate);
-      assert.deepEqual(baselines, JSON.parse(fs.readFileSync(path.join(ORACLE_DIR, 'surface-baselines.json'), 'utf8')));
+      assert.deepEqual(
+        baselines,
+        JSON.parse(
+          fs.readFileSync(
+            path.join(ORACLE_DIR, 'surface-baselines.json'),
+            'utf8'
+          )
+        )
+      );
       console.log('Chromium DOM and Canvas surface label baselines passed');
     }
 
     // Click "Edgeless" segment (pill centered at x=640, w=186 -> pill_x=547; edgeless x=548+94..548+180 -> center=685, y=26)
     const clickX = 685;
     const clickY = 26;
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: clickX, y: clickY, button: 'none' });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: clickX, y: clickY, button: 'left', clickCount: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: clickX, y: clickY, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: clickX,
+      y: clickY,
+      button: 'none',
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: clickX,
+      y: clickY,
+      button: 'left',
+      clickCount: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: clickX,
+      y: clickY,
+      button: 'left',
+      clickCount: 1,
+    });
     await sleep(600);
 
     const shot2 = await cdp.send('Page.captureScreenshot', { format: 'png' });
@@ -655,63 +674,108 @@ async function main() {
     const diffPx = countDifferentPixels(img1, img2);
     console.log(`Web Wasm Edgeless click diffPixels=${diffPx}`);
     if (diffPx < 5000) {
-      throw new Error(`Clicking Edgeless did not produce expected visual transition (diffPixels=${diffPx})`);
+      throw new Error(
+        `Clicking Edgeless did not produce expected visual transition (diffPixels=${diffPx})`
+      );
     }
     const edgelessInk = countDarkInkPixels(img2, 40, 80, 1240, 760);
     console.log(`Web Wasm Edgeless canvas ink=${edgelessInk}`);
     if (edgelessInk < 500) {
-      throw new Error(`Expected non-trivial Edgeless canvas ink (>=500), got ${edgelessInk}`);
+      throw new Error(
+        `Expected non-trivial Edgeless canvas ink (>=500), got ${edgelessInk}`
+      );
     }
 
     if (!args.query) {
       // Exercise Edgeless bottom creation toolbar: select Shape tool (`s`) and drag a new shape on canvas.
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 640, y: 400, button: 'left', clickCount: 1 });
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 640, y: 400, button: 'left', clickCount: 1 });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: 640,
+        y: 400,
+        button: 'left',
+        clickCount: 1,
+      });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: 640,
+        y: 400,
+        button: 'left',
+        clickCount: 1,
+      });
       await sleep(100);
       for (const type of ['rawKeyDown', 'keyUp']) {
-        await cdp.send('Input.dispatchKeyEvent', { type, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
+        await cdp.send('Input.dispatchKeyEvent', {
+          type,
+          key: 's',
+          code: 'KeyS',
+          windowsVirtualKeyCode: 83,
+        });
       }
       await sleep(100);
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 520, y: 300, button: 'left', clickCount: 1 });
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 680, y: 400, button: 'left', buttons: 1 });
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 680, y: 400, button: 'left', clickCount: 1 });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: 520,
+        y: 300,
+        button: 'left',
+        clickCount: 1,
+      });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: 680,
+        y: 400,
+        button: 'left',
+        buttons: 1,
+      });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: 680,
+        y: 400,
+        button: 'left',
+        clickCount: 1,
+      });
       await sleep(300);
-      const shotShape = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      const shotShape = await cdp.send('Page.captureScreenshot', {
+        format: 'png',
+      });
       const imgShape = decodePngRgba(Buffer.from(shotShape.data, 'base64'));
       const shapeDiff = countDifferentPixels(img2, imgShape);
       console.log(`Web Wasm Edgeless shape creation diffPixels=${shapeDiff}`);
       if (shapeDiff < 100) {
-        throw new Error(`Edgeless shape creation produced insufficient visual change (${shapeDiff})`);
+        throw new Error(
+          `Edgeless shape creation produced insufficient visual change (${shapeDiff})`
+        );
       }
 
       // Also verify direct `?mode=edgeless` cold load without WebGL2/WebGPU shader errors.
-      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?mode=edgeless` });
-      let edgelessDirectInk = 0;
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        await sleep(300);
-        const shot3 = await cdp.send('Page.captureScreenshot', { format: 'png' });
-        const img3 = decodePngRgba(Buffer.from(shot3.data, 'base64'));
-        edgelessDirectInk = countDarkInkPixels(img3, 40, 80, 1240, 760);
-        if (edgelessDirectInk >= 500) break;
-      }
+      // A fresh target has no renderer or CDP state from the edited page.
+      await attachPage(await openPageTarget(browserPort));
+      await navigateToCanvas(`http://127.0.0.1:${port}/?mode=edgeless`);
+      await inputProbe(cdp).evaluate(`new Promise(resolve => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+      })`);
+      const shot3 = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      const img3 = decodePngRgba(Buffer.from(shot3.data, 'base64'));
+      const edgelessDirectInk = countDarkInkPixels(img3, 40, 80, 1240, 760);
       console.log(`Web Wasm direct ?mode=edgeless ink=${edgelessDirectInk}`);
       if (edgelessDirectInk < 500) {
-        throw new Error(`Direct ?mode=edgeless rendered insufficient ink (${edgelessDirectInk})`);
+        throw new Error(
+          `Direct ?mode=edgeless rendered insufficient ink (${edgelessDirectInk})`
+        );
       }
     }
     if (errors.length > 0) {
-      throw new Error(`Uncaught browser errors during Wasm smoke test:\n${errors.join('\n')}`);
+      throw new Error(
+        `Uncaught browser errors during Wasm smoke test:\n${errors.join('\n')}`
+      );
     }
 
-    cdp.close();
     console.log('Web Wasm Chromium smoke test PASSED.');
   } finally {
-    chromeProc.kill('SIGKILL');
-    server.close();
+    await closeBrowserResources(harness, cdp, server);
   }
 }
 
-main().catch((err) => {
+main().catch(err => {
   console.error(err);
   process.exit(1);
 });

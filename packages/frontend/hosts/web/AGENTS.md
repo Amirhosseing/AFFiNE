@@ -24,11 +24,17 @@ node --test hosts/web/tests/*.test.mjs
 node hosts/web/scripts/verify-zero-third-party-js.mjs
 ```
 
-After building the four `blocksuite-preview` `wasm32-unknown-unknown` workers (`cargo rustc --profile wasm-worker-size --lib --crate-type cdylib`) and the main `playground` Wasm bundle (`wasm-bindgen --target web`, `--profile wasm-release-size --lib`), stage the binaries plus static fonts and run the end-to-end worker and real-browser verification scripts:
+Run the browser tests from the repository root with Yarn dependencies and Chromium installed:
+
+```sh
+node --test packages/frontend/hosts/web/tests/*.browser.mjs
+```
+
+Set `BUILT_MOBILE_DIST` to the directory that contains the built mobile `index.html`. After building the four `blocksuite-preview` `wasm32-unknown-unknown` workers (`cargo rustc --profile wasm-worker-size --lib --crate-type cdylib`) and the main `playground` Wasm bundle (`wasm-bindgen --target web`, `--profile wasm-release-size --lib`), stage the binaries plus static fonts and run the end-to-end worker and real-browser verification scripts:
 
 ```sh
 node hosts/web/scripts/stage-preview-workers.mjs /tmp/preview-wasm dev-local
-node hosts/web/scripts/stage-canary-dual-shell.mjs --out /tmp/canary-static-root --wasm-dir /tmp/preview-wasm --legacy-dir apps/mobile/dist
+node hosts/web/scripts/stage-canary-dual-shell.mjs --out /tmp/canary-static-root --wasm-dir /tmp/preview-wasm --legacy-dir "$BUILT_MOBILE_DIST"
 node hosts/web/scripts/verify-preview-workers-e2e.mjs
 node hosts/web/scripts/verify-idb-real-browser.mjs
 node hosts/web/scripts/verify-s3-web-real-browser.mjs

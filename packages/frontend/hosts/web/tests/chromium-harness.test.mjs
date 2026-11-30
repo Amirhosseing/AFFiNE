@@ -428,6 +428,107 @@ const SURVIVOR_PATHS = [
 ];
 
 function registerTests() {
+  void test('long temporary path falls back to a short socket directory', async t => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    const original = process.env.TMPDIR;
+    try {
+      process.env.TMPDIR = '/tmp/' + '長'.repeat(35);
+      const harness = createChromiumHarness({ tmpPrefix: 'socket-check-' });
+      try {
+        assert.ok(harness.workTmp.startsWith('/tmp/socket-check-'));
+        assert.equal(warn.mock.callCount(), 1);
+        const [message] = warn.mock.calls[0].arguments;
+        assert.match(message, /socket path needs \d+ bytes \(limit \d+\)/);
+        assert.ok(message.endsWith('Using ' + harness.workTmp));
+      } finally {
+        await harness.close();
+      }
+      assert.throws(
+        () => createChromiumHarness({ tmpPrefix: '長'.repeat(48) }),
+        /socket path needs \d+ bytes \(limit \d+\).*SingletonSocket/
+      );
+    } finally {
+      if (original === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = original;
+    }
+  });
+
+  void test('Chromium refuses arguments that override harness settings', async () => {
+    const harness = createChromiumHarness({
+      tmpPrefix: 'affine-harness-test-',
+    });
+    try {
+      for (const arg of [
+        'about:blank',
+        '--remote-debugging-port=9010',
+        '--remote-debugging-pipe',
+        '--user-data-dir=/tmp',
+      ]) {
+        await assert.rejects(harness.launchChromium({ args: [arg] }), {
+          message: 'Invalid extra Chromium argument: ' + arg,
+        });
+      }
+    } finally {
+      await harness.close();
+    }
+  });
+
+  void test('the Chromium handshake owns the profile and reaps failed launches', async t => {
+    const scratch = mkdtempSync(join(tmpdir(), 'affine-harness-chrome-'));
+    const wrapper = join(scratch, 'chrome-wrapper');
+    const previous = process.env.CHROME_PATH;
+    try {
+      process.env.CHROME_PATH = wrapper;
+      for (const [
+        name,
+        script,
+        error,
+      ] of /** @type {Array<[string, string, RegExp | null]>} */ ([
+        [
+          'early exit with an open stderr pipe',
+          'tail -f /dev/null >&2 &\necho startup-failed >&2\nexit 22',
+          /exited early \(22\): startup-failed/,
+        ],
+        ['handshake timeout', 'exec tail -f /dev/null', /DevTools timeout/],
+        [
+          'profile in use',
+          'echo "DevTools listening on ws://127.0.0.1:9001/test" >&2\nexec tail -f /dev/null',
+          null,
+        ],
+      ])) {
+        await t.test(name, async () => {
+          writeFileSync(
+            wrapper,
+            '#!/bin/sh\necho $$ > "$0.pid"\n' + script + '\n',
+            { mode: 0o755 }
+          );
+          const harness = createChromiumHarness({
+            tmpPrefix: 'affine-harness-test-',
+          });
+          try {
+            const launch = harness.launchChromium({
+              timeoutMs: name === 'handshake timeout' ? 200 : 3000,
+            });
+            if (error) {
+              await assert.rejects(launch, error);
+              assert.equal(existsSync(harness.workTmp), false);
+              assertGroupGone(Number(readFileSync(wrapper + '.pid', 'utf8')));
+            } else {
+              assert.equal(await launch, '9001');
+              await assert.rejects(harness.launchChromium(), /already in use/);
+            }
+          } finally {
+            await harness.close();
+          }
+        });
+      }
+    } finally {
+      if (previous === undefined) delete process.env.CHROME_PATH;
+      else process.env.CHROME_PATH = previous;
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
   void test('each way to end stops the owned process group and removes the work directory', async t => {
     for (const path of END_PATHS) {
       await t.test(path.name, { timeout: 60000 }, async st => {
@@ -519,6 +620,12 @@ function registerTests() {
       {
         name: 'a shell wrapper starts, and CHROME_BIN does not replace it',
         env: { CHROME_PATH: wrapper, CHROME_BIN: process.execPath },
+        message: /Chromium exited early \(22\)/,
+        started: true,
+      },
+      {
+        name: 'CHROME_BIN selects the browser when CHROME_PATH is empty',
+        env: { CHROME_PATH: '', CHROME_BIN: wrapper },
         message: /Chromium exited early \(22\)/,
         started: true,
       },

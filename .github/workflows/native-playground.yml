@@ -623,6 +623,9 @@ jobs:
       - name: Install JS dependencies
         run: yarn install --immutable
 
+      - name: Test Web host behavior in Chromium
+        run: node --test packages/frontend/hosts/web/tests/*.browser.mjs
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.98.1
 

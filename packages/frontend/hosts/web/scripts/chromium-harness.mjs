@@ -69,6 +69,88 @@ const CHROMIUM_ARGS = [
   '--remote-debugging-port=0',
 ];
 
+// Allow 45 seconds for a single cold SwiftShader DevTools handshake.
+export const SWIFTSHADER_OPTIONS = {
+  timeoutMs: 45000,
+  args: [
+    '--use-gl=angle',
+    '--use-angle=swiftshader',
+    '--enable-webgl',
+    '--ignore-gpu-blocklist',
+    '--disable-gpu-sandbox',
+    '--window-size=1280,800',
+  ],
+};
+
+/** @param {string} debugPort */
+export async function openPageTarget(debugPort, url = 'about:blank') {
+  const response = await fetch(
+    `http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(url)}`,
+    { method: 'PUT' }
+  );
+  if (!response.ok) {
+    throw new Error(`Cannot open a Chromium page (HTTP ${response.status})`);
+  }
+  const target = await response.json();
+  if (
+    typeof target?.webSocketDebuggerUrl !== 'string' ||
+    !target.webSocketDebuggerUrl
+  ) {
+    throw new Error('Chromium returned a page without a debugger URL');
+  }
+  return target;
+}
+
+/** @param {string} prefix */
+function createWorkDirectory(prefix) {
+  // sockaddr_un.sun_path includes the terminating NUL (sys/un.h).
+  const limit = process.platform === 'darwin' ? 104 : 108;
+  let rejectedPath = '';
+  for (const root of new Set([tmpdir(), '/tmp'])) {
+    const dir = join(root, prefix + 'XXXXXX');
+    // The macOS socket directory name is longer than the Linux name.
+    const socket = join(
+      dir,
+      '.org.chromium.Chromium.scoped_dir.XXXXXX',
+      'SingletonSocket'
+    );
+    const bytes = Buffer.byteLength(socket) + 1;
+    if (bytes <= limit) {
+      const workDir = mkdtempSync(join(root, prefix));
+      if (rejectedPath) console.warn(`${rejectedPath}. Using ${workDir}`);
+      return workDir;
+    }
+    rejectedPath = `Chromium socket path needs ${bytes} bytes (limit ${limit}): ${socket}`;
+    if (root === '/tmp') throw new Error(rejectedPath);
+  }
+  throw new Error('Cannot select a Chromium socket directory');
+}
+
+/**
+ * Close all resources even if one close fails.
+ * @param {{ close: () => Promise<void> } | undefined} harness
+ * @param {{ close: () => void } | null | undefined} connection
+ * @param {import('node:http').Server | undefined} [server]
+ */
+export async function closeBrowserResources(harness, connection, server) {
+  const results = await Promise.allSettled([
+    Promise.resolve().then(() => connection?.close()),
+    Promise.resolve().then(() => harness?.close()),
+    server?.listening
+      ? new Promise((resolve, reject) => {
+          server.close(err => (err ? reject(err) : resolve(undefined)));
+        })
+      : undefined,
+  ]);
+  const failures = results.filter(result => result.status === 'rejected');
+  if (failures.length) {
+    throw new AggregateError(
+      failures.map(f => f.reason),
+      'Browser cleanup failed'
+    );
+  }
+}
+
 /**
  * @typedef {object} OwnedGroup
  * @property {string} label
@@ -181,9 +263,14 @@ function findChromiumBinary() {
  */
 export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
   const limits = { ...DEFAULT_LIMITS, ...limitOverrides };
-  const workTmp = mkdtempSync(join(tmpdir(), tmpPrefix));
+  const workTmp = createWorkDirectory(tmpPrefix);
   const profileDir = join(workTmp, 'chrome-profile');
-  mkdirSync(profileDir);
+  try {
+    mkdirSync(profileDir);
+  } catch (err) {
+    rmSync(workTmp, { recursive: true, force: true });
+    throw err;
+  }
 
   /** @type {OwnedGroup[]} */
   const groups = [];
@@ -392,13 +479,33 @@ export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
   /**
    * Starts headless Chromium on the harness profile.
    *
+   * @param {{args?: string[], timeoutMs?: number}} [options]
    * @returns {Promise<string>} The DevTools HTTP port.
    */
-  const launchChromium = async () => {
+  const launchChromium = async ({
+    args = [],
+    timeoutMs = DEVTOOLS_TIMEOUT_MS,
+  } = {}) => {
+    for (const arg of args) {
+      if (
+        !arg.startsWith('--') ||
+        /^--(?:remote-debugging[^=]*|user-data-dir)(?:=|$)/.test(arg)
+      ) {
+        throw new Error(`Invalid extra Chromium argument: ${arg}`);
+      }
+    }
+    if (groups.some(group => group.label === 'Chromium' && !group.gone)) {
+      throw new Error('The Chromium profile is already in use');
+    }
     const chrome = spawnOwned(
       'Chromium',
       findChromiumBinary(),
-      [...CHROMIUM_ARGS, `--user-data-dir=${profileDir}`, 'about:blank'],
+      [
+        ...CHROMIUM_ARGS,
+        ...args,
+        `--user-data-dir=${profileDir}`,
+        'about:blank',
+      ],
       {
         stdio: ['ignore', 'ignore', 'pipe'],
         env: {
@@ -417,15 +524,27 @@ export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
     /** @type {string} */
     const browserWsUrl = await new Promise((resolveWs, rejectWs) => {
       let stderrBuf = '';
-      const timer = setTimeout(
-        () => rejectWs(new Error(`Chromium DevTools timeout: ${stderrBuf}`)),
-        DEVTOOLS_TIMEOUT_MS
-      );
+      let waiting = true;
+      /** @param {string} reason */
+      const fail = reason => {
+        if (!waiting) return;
+        waiting = false;
+        clearTimeout(timer);
+        // Drain buffered stderr. A descendant can keep the pipe open after exit.
+        setImmediate(() => {
+          void close().then(() => {
+            const status = chrome.signalCode ?? chrome.exitCode ?? 'running';
+            rejectWs(new Error(`Chromium ${reason} (${status}): ${stderrBuf}`));
+          }, rejectWs);
+        });
+      };
+      const timer = setTimeout(() => fail('DevTools timeout'), timeoutMs);
       /** @param {unknown} chunk */
       const onData = chunk => {
         stderrBuf += String(chunk);
-        const m = stderrBuf.match(/DevTools listening on (ws:\/\/\S+)/);
-        if (m) {
+        const m = stderrBuf.match(/DevTools listening on (ws:\/\/\S+)\s/);
+        if (m && waiting) {
+          waiting = false;
           clearTimeout(timer);
           stderr.off('data', onData);
           stderr.resume();
@@ -433,10 +552,8 @@ export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
         }
       };
       stderr.on('data', onData);
-      chrome.once('exit', code => {
-        clearTimeout(timer);
-        rejectWs(new Error(`Chromium exited early (${code}): ${stderrBuf}`));
-      });
+      chrome.once('exit', () => fail('exited early'));
+      chrome.once('close', () => fail('exited early'));
     });
     refuseDuringTeardown('use of Chromium');
     return new URL(browserWsUrl).port;

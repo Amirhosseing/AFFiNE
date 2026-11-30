@@ -14,6 +14,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { stageCanaryDualShell } from '../scripts/stage-canary-dual-shell.mjs';
+import { stageVerificationBundle } from '../scripts/verify-canary-dual-shell-e2e.mjs';
 import { verifyZeroThirdPartyJs } from '../scripts/verify-zero-third-party-js.mjs';
 import { createA11yTree } from '../src/a11y.js';
 import {
@@ -60,6 +61,7 @@ import {
   buildWorkerBootstrapSource,
   createWorkerLoader,
 } from '../src/worker-loader.js';
+import { writeWasmFixture } from './dual-shell-wasm-fixture.mjs';
 
 const WEB_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const HOSTS_ROOT = resolve(WEB_ROOT, '..');
@@ -3214,68 +3216,6 @@ void test('stage-canary-dual-shell assembles hash-locked dual shells and passes 
   const tmpOut = mkdtempSync(join(tmpdir(), 'affine-stage-dual-'));
   const tmpWasm = mkdtempSync(join(tmpdir(), 'affine-wasm-dual-'));
   const tmpLegacy = mkdtempSync(join(tmpdir(), 'affine-legacy-dual-'));
-  const encodeUleb = n => {
-    const out = [];
-    let v = n >>> 0;
-    do {
-      let b = v & 0x7f;
-      v >>>= 7;
-      if (v !== 0) b |= 0x80;
-      out.push(b);
-    } while (v !== 0);
-    return out;
-  };
-  const section = (id, body) => [id, ...encodeUleb(body.length), ...body];
-  const makeValidTestWasm = exportNames => {
-    const typeSec = section(1, [1, 0x60, 0, 0]);
-    const funcSec = section(3, [
-      ...encodeUleb(exportNames.length),
-      ...exportNames.map(() => 0),
-    ]);
-    const expEntries = [];
-    for (const [idx, name] of exportNames.entries()) {
-      const nb = Buffer.from(name, 'utf8');
-      expEntries.push(
-        ...encodeUleb(nb.length),
-        ...nb,
-        0x00,
-        ...encodeUleb(idx)
-      );
-    }
-    const exportSec = section(7, [
-      ...encodeUleb(exportNames.length),
-      ...expEntries,
-    ]);
-    const codeBodies = [];
-    for (const _ of exportNames) {
-      codeBodies.push(2, 0, 0x0b);
-    }
-    const codeSec = section(10, [
-      ...encodeUleb(exportNames.length),
-      ...codeBodies,
-    ]);
-    const padName = Buffer.from('pad', 'utf8');
-    const customSec = section(0, [
-      ...encodeUleb(padName.length),
-      ...padName,
-      ...new Uint8Array(11 * 1024),
-    ]);
-    return Buffer.from([
-      0x00,
-      0x61,
-      0x73,
-      0x6d,
-      0x01,
-      0x00,
-      0x00,
-      0x00,
-      ...typeSec,
-      ...funcSec,
-      ...exportSec,
-      ...codeSec,
-      ...customSec,
-    ]);
-  };
   try {
     // Missing real compiled Wasm MUST fail loudly.
     assert.throws(
@@ -3283,27 +3223,7 @@ void test('stage-canary-dual-shell assembles hash-locked dual shells and passes 
       /Missing real compiled/
     );
 
-    const workerExports = [
-      'affine_worker_reset_input',
-      'affine_worker_push_input_u32',
-      'affine_worker_invoke',
-      'affine_worker_output_u32',
-    ];
-    for (const kind of ['mermaid', 'math', 'typst', 'pdf']) {
-      writeFileSync(
-        join(tmpWasm, `${kind}.wasm`),
-        makeValidTestWasm(workerExports)
-      );
-    }
-    mkdirSync(join(tmpWasm, 'pkg'), { recursive: true });
-    writeFileSync(
-      join(tmpWasm, 'pkg/playground.js'),
-      'export default async function init() {}\nexport function merge_updates_v1(u) { return u[0]; }\nexport function extract_subdoc_ids() { return []; }\n'
-    );
-    writeFileSync(
-      join(tmpWasm, 'pkg/playground_bg.wasm'),
-      makeValidTestWasm(['merge_updates_v1', 'extract_subdoc_ids'])
-    );
+    writeWasmFixture(tmpWasm);
     writeFileSync(
       join(tmpLegacy, 'index.html'),
       '<!doctype html><html></html>'
@@ -3320,16 +3240,34 @@ void test('stage-canary-dual-shell assembles hash-locked dual shells and passes 
       /Missing required --legacy-dir/
     );
 
-    const first = stageCanaryDualShell({
-      outDir: tmpOut,
-      wasmDir: tmpWasm,
-      legacyDir: tmpLegacy,
-    });
+    const cli = {
+      'wasm-dir': tmpWasm,
+      'yjs-bundle': join(tmpLegacy, 'app.js'),
+    };
+    for (const dir of [tmpWasm, join(tmpWasm, 'absent')]) {
+      assert.throws(
+        () => stageVerificationBundle({ ...cli, 'legacy-dir': dir }, tmpOut),
+        /Invalid --legacy-dir/
+      );
+    }
+    const fixture = stageVerificationBundle(cli, tmpOut);
+    assert.match(
+      readFileSync(join(fixture.mobileLegacyDir, 'app.js'), 'utf8'),
+      /__AFFINE_LEGACY_SHELL__/
+    );
+    const first = stageVerificationBundle(
+      { ...cli, 'legacy-dir': tmpLegacy },
+      tmpOut
+    );
     const second = stageCanaryDualShell({
       outDir: tmpOut,
       wasmDir: tmpWasm,
       legacyDir: tmpLegacy,
     });
+    assert.equal(
+      readFileSync(join(first.mobileLegacyDir, 'app.js'), 'utf8'),
+      'export {};\n'
+    );
     assert.equal(first.shellBuildId, second.shellBuildId);
     assert.match(first.shellBuildId, /^[0-9a-f]{12}$/);
 

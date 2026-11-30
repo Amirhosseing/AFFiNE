@@ -5,7 +5,7 @@
  * Real-browser Headless Chromium E2E gate for `src/idb-storage.js`.
  *
  * Uses a preinstalled Chromium binary (never runs `playwright install`) and
- * always stops the browser process by its exact PID inside `finally`, cleaning
+ * stops the Chromium process group in `finally`, cleaning
  * up its temporary profile directory.
  *
  * Verifies in real Chromium `indexedDB` + `BroadcastChannel`:
@@ -22,20 +22,16 @@
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import {
-  closeSync,
-  existsSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  readSync,
-  rmSync,
-} from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
-import { extname, join, normalize, resolve } from 'node:path';
+import { extname, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import {
+  closeBrowserResources,
+  createChromiumHarness,
+  openPageTarget,
+} from './chromium-harness.mjs';
 
 const WEB_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -45,65 +41,6 @@ const MIME_TYPES = {
   '.mjs': 'text/javascript; charset=utf-8',
   '.wasm': 'application/wasm',
 };
-
-function isSnapWrapper(bin) {
-  if (!bin.startsWith('/usr/bin/chromium')) {
-    return false;
-  }
-  try {
-    const fd = openSync(bin, 'r');
-    try {
-      const buf = Buffer.alloc(256);
-      const n = readSync(fd, buf, 0, buf.length, 0);
-      const head = buf.subarray(0, n).toString('utf8');
-      return head.startsWith('#!') && /snap/i.test(head);
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return false;
-  }
-}
-
-function findChromiumBinary() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter(Boolean);
-  let snapFallback = null;
-  for (const bin of candidates) {
-    if (!bin || !existsSync(bin)) {
-      continue;
-    }
-    if (isSnapWrapper(bin)) {
-      snapFallback ??= bin;
-      continue;
-    }
-    return bin;
-  }
-  const pwDir = join(process.env.HOME || '', '.cache/ms-playwright');
-  if (existsSync(pwDir)) {
-    const found = execFileSync(
-      'find',
-      [pwDir, '-name', 'chrome', '-type', 'f'],
-      { encoding: 'utf8' }
-    )
-      .split('\n')
-      .map(line => line.trim())
-      .find(Boolean);
-    if (found) {
-      return found;
-    }
-  }
-  if (snapFallback) {
-    return snapFallback;
-  }
-  throw new Error('No preinstalled Chromium binary found on this machine');
-}
 
 const PROBE_HTML = `<!doctype html>
 <html>
@@ -297,102 +234,37 @@ const PROBE_HTML = `<!doctype html>
   </body>
 </html>`;
 
-const server = createServer((req, res) => {
-  const url = new URL(req.url || '/', 'http://127.0.0.1');
-  if (url.pathname === '/probe.html') {
-    res.writeHead(200, { 'content-type': MIME_TYPES['.html'] });
-    res.end(PROBE_HTML);
-    return;
-  }
-  const rel = normalize(url.pathname).replace(/^\/+/, '');
-  const full = resolve(WEB_ROOT, rel);
-  if (!full.startsWith(WEB_ROOT) || !existsSync(full)) {
-    res.writeHead(404);
-    res.end('not found');
-    return;
-  }
-  res.writeHead(200, {
-    'content-type': MIME_TYPES[extname(full)] || 'application/octet-stream',
-  });
-  res.end(readFileSync(full));
-});
-
-/**
- * Returns the browser environment with a usable D-Bus session address.
- *
- * A runner that sets `DBUS_SESSION_BUS_ADDRESS` to a value without a
- * `unix:` or `tcp:` transport (GitHub Ubuntu runners use `/dev/null`) makes
- * Chromium retry the bus synchronously for more than 10 s at startup. A
- * nonexistent socket path fails at once.
- * @returns {NodeJS.ProcessEnv}
- */
-function chromeEnv() {
-  const env = { ...process.env };
-  if (!/^(unix|tcp):/.test(env.DBUS_SESSION_BUS_ADDRESS || '')) {
-    env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=/nonexistent/affine-no-dbus';
-  }
-  return env;
-}
-
-const chromeBin = findChromiumBinary();
-const profileDir = mkdtempSync(join(tmpdir(), 'affine-idb-e2e-'));
-await new Promise(resolveListen =>
-  server.listen(0, '127.0.0.1', resolveListen)
-);
-const address = server.address();
-const port = typeof address === 'object' && address ? address.port : 0;
-
-const chromeProc = spawn(
-  chromeBin,
-  [
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-gpu',
-    '--disable-dev-shm-usage',
-    '--disable-background-networking',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--password-store=basic',
-    '--use-mock-keychain',
-    '--disable-background-networking',
-    '--disable-sync',
-    '--disable-extensions',
-    '--disable-component-update',
-    '--metrics-recording-only',
-    '--remote-debugging-port=0',
-    `--user-data-dir=${profileDir}`,
-    'about:blank',
-  ],
-  { stdio: ['ignore', 'ignore', 'pipe'], env: chromeEnv() }
-);
-
-let ws = null;
+let harness;
+let server;
+let ws;
 try {
-  const wsUrl = await new Promise((resolveWs, rejectWs) => {
-    let stderrBuf = '';
-    const timer = setTimeout(
-      () => rejectWs(new Error(`Chromium DevTools timeout: ${stderrBuf}`)),
-      15000
-    );
-    chromeProc.stderr.on('data', chunk => {
-      stderrBuf += String(chunk);
-      const m = stderrBuf.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (m) {
-        clearTimeout(timer);
-        resolveWs(m[1]);
-      }
+  harness = createChromiumHarness({ tmpPrefix: 'affine-idb-e2e-' });
+  server = createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    if (url.pathname === '/probe.html') {
+      res.writeHead(200, { 'content-type': MIME_TYPES['.html'] });
+      res.end(PROBE_HTML);
+      return;
+    }
+    const rel = normalize(url.pathname).replace(/^\/+/, '');
+    const full = resolve(WEB_ROOT, rel);
+    if (!full.startsWith(WEB_ROOT) || !existsSync(full)) {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': MIME_TYPES[extname(full)] || 'application/octet-stream',
     });
-    chromeProc.once('exit', code => {
-      clearTimeout(timer);
-      rejectWs(new Error(`Chromium exited early (${code}): ${stderrBuf}`));
-    });
+    res.end(readFileSync(full));
   });
-
-  const debugPort = new URL(wsUrl).port;
-  const targets = await (
-    await fetch(`http://127.0.0.1:${debugPort}/json/list`)
-  ).json();
-  const pageTarget = targets.find(t => t.type === 'page') || targets[0];
+  await new Promise((ok, fail) => {
+    server.once('error', fail);
+    server.listen(0, '127.0.0.1', ok);
+  });
+  const { port } = server.address();
+  const debugPort = await harness.launchChromium({ args: ['--disable-gpu'] });
+  const pageTarget = await openPageTarget(debugPort);
   ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
   await new Promise((ok, fail) => {
     ws.addEventListener('open', ok, { once: true });
@@ -475,25 +347,7 @@ try {
   assert.deepEqual(probeResult.v1.roundtrippedSubdocs, ['live-guid']);
   assert.equal(probeResult.v1.subdocBytes, 11);
 
-  console.log(
-    `Real-browser IDB E2E passed (${chromeBin}):`,
-    JSON.stringify(probeResult)
-  );
+  console.log(`Real-browser IDB E2E passed:`, JSON.stringify(probeResult));
 } finally {
-  try {
-    ws?.close();
-  } catch {}
-  try {
-    if (chromeProc.pid) {
-      process.kill(chromeProc.pid, 'SIGTERM');
-    }
-  } catch {}
-  await new Promise(r => setTimeout(r, 200));
-  try {
-    if (chromeProc.pid) {
-      process.kill(chromeProc.pid, 'SIGKILL');
-    }
-  } catch {}
-  server.close();
-  rmSync(profileDir, { recursive: true, force: true });
+  await closeBrowserResources(harness, ws, server);
 }

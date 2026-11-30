@@ -34,7 +34,7 @@ import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { createChromiumHarness } from './chromium-harness.mjs';
+import { createChromiumHarness, openPageTarget } from './chromium-harness.mjs';
 import { stageCanaryDualShell } from './stage-canary-dual-shell.mjs';
 import { verifyZeroThirdPartyJs } from './verify-zero-third-party-js.mjs';
 
@@ -112,7 +112,7 @@ function resolveServerBin(explicitBin) {
  *
  * @param {string} wsUrl
  */
-async function connectCdpTarget(wsUrl) {
+export async function connectCdpTarget(wsUrl) {
   const ws = new WebSocket(wsUrl);
   await new Promise((ok, fail) => {
     ws.addEventListener('open', ok, { once: true });
@@ -169,6 +169,12 @@ async function connectCdpTarget(wsUrl) {
     ) {
       consoleErrors.push(msg.params.entry.text || 'log-error');
     }
+  });
+
+  ws.addEventListener('close', () => {
+    for (const entry of pending.values())
+      entry.fail(new Error('CDP target closed'));
+    pending.clear();
   });
 
   const send = (method, params = {}) =>
@@ -246,7 +252,7 @@ async function connectCdpTarget(wsUrl) {
   };
 }
 
-async function waitForCondition(evalJs, expr, timeoutMs = 15000) {
+export async function waitForCondition(evalJs, expr, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -262,41 +268,261 @@ async function waitForCondition(evalJs, expr, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for condition: ${expr}`);
 }
 
-const cli = parseCliArgs(process.argv.slice(2));
-const outDir =
-  typeof cli['out-dir'] === 'string' ? resolve(cli['out-dir']) : null;
-if (outDir) {
-  mkdirSync(outDir, { recursive: true });
+// Hold the open success callback before the caller can request a transaction.
+export function gateSaveConnections(count) {
+  const open = indexedDB.open.bind(indexedDB);
+  const resume = [];
+  let ready;
+  window.connectionsReady = new Promise(resolve => {
+    ready = resolve;
+  });
+  window.releaseConnections = () => resume.forEach(release => release());
+  indexedDB.open = (...args) => {
+    const req = open(...args);
+    req.addEventListener(
+      'success',
+      event => {
+        event.stopImmediatePropagation();
+        resume.push(() => req.onsuccess(event));
+        if (resume.length === count) {
+          delete indexedDB.open;
+          ready();
+        }
+      },
+      { once: true }
+    );
+    return req;
+  };
 }
 
-const harness = createChromiumHarness({
-  tmpPrefix: 'affine-canary-dual-shell-e2e-',
-});
-const staticRoot = join(harness.workTmp, 'static-root');
+// Inspect one committed view before a native reader can compact the updates.
+export async function readSavedWorkspace(wsId) {
+  const request = req =>
+    new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  const db = await request(indexedDB.open('local:workspace:' + wsId));
+  try {
+    const tx = db.transaction(['updates', 'clocks', 'snapshots']);
+    const [updates, clocks, snapshots] = await Promise.all(
+      ['updates', 'clocks', 'snapshots'].map(name =>
+        request(tx.objectStore(name).getAll())
+      )
+    );
+    const Y = await import('/mobile-legacy/yjs.mjs');
+    const root = new Y.Doc();
+    for (const row of [...snapshots, ...updates]) {
+      if (row.docId === wsId) Y.applyUpdate(root, row.bin);
+    }
+    const meta = root.getMap('meta').toJSON();
+    return {
+      catalog: (meta.pages || []).map(page => page.id),
+      meta,
+      updates: updates.map(row => [row.docId, row.createdAt.getTime()]),
+      clocks: clocks.map(row => [row.docId, row.timestamp.getTime()]),
+    };
+  } finally {
+    db.close();
+  }
+}
 
-/** @type {Array<{ close: () => void }>} */
-const openTabs = [];
+export function assertSaveClocks(saved, expectedCounts) {
+  assert.deepEqual(
+    saved.clocks.map(([id]) => id).sort(),
+    Object.keys(expectedCounts).sort()
+  );
+  for (const [id, timestamp] of saved.clocks) {
+    const times = saved.updates
+      .filter(([key]) => key === id)
+      .map(row => row[1]);
+    assert.equal(times.length, expectedCounts[id]);
+    assert.ok(times.every((time, i) => time > (times[i - 1] || 0)));
+    assert.equal(timestamp, times.at(-1));
+  }
+}
 
-try {
-  // 1. Stage hosted canary dual-shell bundle (strictly requires real compiled Wasm + real yjs).
-  const legacyDirArg =
-    typeof cli['legacy-dir'] === 'string' ? cli['legacy-dir'] : null;
-  const builtMobileDist = resolve(WEB_ROOT, '../apps/mobile/dist');
-  const resolvedLegacyDir =
-    legacyDirArg ||
-    (existsSync(join(builtMobileDist, 'index.html')) ? builtMobileDist : null);
-  const staged = stageCanaryDualShell({
-    outDir: staticRoot,
-    wasmDir: typeof cli['wasm-dir'] === 'string' ? cli['wasm-dir'] : null,
-    legacyDir: resolvedLegacyDir,
-    allowSyntheticLegacy: !resolvedLegacyDir,
-    yjsBundle: typeof cli['yjs-bundle'] === 'string' ? cli['yjs-bundle'] : null,
+// Run in the page after navigation. Recheck the control after the browser paints.
+async function waitForLegacyControl(timeoutMs) {
+  const selectors =
+    'button, a[href], input:not([type="hidden"]), textarea, select, ' +
+    '[role="button"], [contenteditable="true"], [role="textbox"]';
+  function control() {
+    if (document.readyState !== 'complete') return;
+    return Array.from(
+      document.querySelectorAll('#app :is(' + selectors + ')')
+    ).find(el => {
+      if (
+        el.matches(':disabled') ||
+        el.closest(
+          '[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [aria-busy="true"]'
+        )
+      )
+        return false;
+      return (
+        Array.from(el.getClientRects()).some(
+          r => r.width > 0 && r.height > 0
+        ) &&
+        el.checkVisibility({
+          visibilityProperty: true,
+          opacityProperty: true,
+        }) &&
+        getComputedStyle(el).pointerEvents !== 'none'
+      );
+    });
+  }
+  return new Promise((resolve, reject) => {
+    let consecutive = 0;
+    let frame = requestAnimationFrame(check);
+    const timeout = setTimeout(() => {
+      cancelAnimationFrame(frame);
+      reject(
+        new Error(
+          'Legacy shell did not render a visible interactive control in #app'
+        )
+      );
+    }, timeoutMs);
+    function check() {
+      const el = control();
+      consecutive = el ? consecutive + 1 : 0;
+      if (consecutive >= 2) {
+        clearTimeout(timeout);
+        resolve(el.tagName);
+        return;
+      }
+      frame = requestAnimationFrame(check);
+    }
   });
-  const stagedYjsPath = join(staged.mobileLegacyDir, 'yjs.mjs');
-  const yjsImportPath = existsSync(stagedYjsPath)
-    ? stagedYjsPath
-    : join(REPO_ROOT, 'node_modules/yjs/dist/yjs.mjs');
-  const Y = await import(pathToFileURL(yjsImportPath).href);
+}
+
+async function verifyLegacyMount(tab, baseUrl) {
+  const timeoutMs = Number(
+    process.env.AFFINE_LEGACY_CONTROL_TIMEOUT_MS ?? 15000
+  );
+  assert.ok(
+    Number.isSafeInteger(timeoutMs) && timeoutMs > 0,
+    'AFFINE_LEGACY_CONTROL_TIMEOUT_MS must be a positive integer'
+  );
+  const failure = Promise.withResolvers();
+  const critical = new Map();
+  const workers = new Set();
+  let idle = Promise.withResolvers();
+  const deadline = setTimeout(() => {
+    failure.reject(
+      new Error(
+        'Legacy shell startup timed out: ' +
+          Array.from(critical.values()).join(', ')
+      )
+    );
+  }, 25000);
+  function finishRequest(id) {
+    if (critical.delete(id) && !critical.size) {
+      idle.resolve();
+      idle = Promise.withResolvers();
+    }
+  }
+  const onMessage = event => {
+    const { method, params } = JSON.parse(event.data);
+    if (method === 'Runtime.exceptionThrown') {
+      const details = params.exceptionDetails;
+      failure.reject(new Error(details.exception?.description || details.text));
+    } else if (method === 'Network.requestWillBeSent') {
+      const url = params.request.url;
+      if (
+        ['Document', 'Script', 'Stylesheet'].includes(params.type) ||
+        /\.(?:wasm|m?js|css|html?)(?:[?#]|$)/i.test(url)
+      ) {
+        critical.set(params.requestId, url);
+        if (!params.loaderId) workers.add(params.requestId);
+      }
+    } else if (method === 'Network.responseReceived') {
+      const res = params.response;
+      if (res.mimeType === 'application/wasm')
+        critical.set(params.requestId, res.url);
+      if (critical.has(params.requestId) && res.status >= 400) {
+        failure.reject(
+          new Error(`Legacy shell HTTP ${res.status}: ${res.url}`)
+        );
+      }
+    } else if (
+      method === 'Network.loadingFailed' &&
+      critical.has(params.requestId)
+    ) {
+      failure.reject(
+        new Error(`${params.errorText}: ${critical.get(params.requestId)}`)
+      );
+    } else if (
+      method === 'Network.responseReceivedExtraInfo' &&
+      workers.delete(params.requestId)
+    ) {
+      // Worker requests have no loader ID. Chromium reports their HTTP status
+      // on the page target and reports completion on the worker target.
+      if (params.statusCode >= 400) {
+        failure.reject(
+          new Error(
+            `Legacy worker HTTP ${params.statusCode}: ${critical.get(params.requestId)}`
+          )
+        );
+      }
+      finishRequest(params.requestId);
+    } else if (method === 'Network.loadingFinished') {
+      finishRequest(params.requestId);
+    } else if (method === 'Log.entryAdded') {
+      const entry = params.entry;
+      if (
+        entry.level === 'error' &&
+        (entry.source !== 'network' || critical.has(entry.networkRequestId))
+      ) {
+        failure.reject(new Error(`${entry.text} ${entry.url || ''}`));
+      }
+    }
+  };
+  tab.ws.addEventListener('message', onMessage);
+  try {
+    return await Promise.race([
+      failure.promise,
+      (async () => {
+        const nav = await tab.send('Page.navigate', {
+          url: baseUrl + '/?shell=legacy',
+        });
+        if (nav.errorText) throw new Error(nav.errorText);
+        let control;
+        do {
+          if (critical.size) await idle.promise;
+          control = await tab.evalJs(`(${waitForLegacyControl})(${timeoutMs})`);
+        } while (critical.size);
+        assert.ok(
+          await tab.evalJs(
+            "document.cookie.split('; ').includes('affine_shell=legacy')"
+          )
+        );
+        assert.equal(
+          await tab.evalJs('Boolean(window.__AFFINE_LEGACY_SHELL__)'),
+          false
+        );
+        return control;
+      })(),
+    ]);
+  } finally {
+    clearTimeout(deadline);
+    tab.ws.removeEventListener('message', onMessage);
+  }
+}
+
+export function stageVerificationBundle(cli, outDir) {
+  const legacyDir = cli['legacy-dir'];
+  return stageCanaryDualShell({
+    outDir,
+    wasmDir: cli['wasm-dir'],
+    legacyDir,
+    allowSyntheticLegacy: !legacyDir,
+    yjsBundle: cli['yjs-bundle'],
+  });
+}
+
+async function verify(cli, outDir, harness, openTabs) {
+  const staticRoot = join(harness.workTmp, 'static-root');
+  const staged = stageVerificationBundle(cli, staticRoot);
   const zeroThirdParty = verifyZeroThirdPartyJs({ stageDir: staged.mobileDir });
   assert.equal(
     zeroThirdParty.ok,
@@ -348,15 +574,31 @@ try {
   // 3. Launch real Headless Chromium (existing binary, never playwright install).
   const debugPort = await harness.launchChromium();
   const openNewTab = async () => {
-    const res = await fetch(
-      `http://127.0.0.1:${debugPort}/json/new?about:blank`,
-      { method: 'PUT' }
-    );
-    const target = await res.json();
+    const target = await openPageTarget(debugPort);
     const tab = await connectCdpTarget(target.webSocketDebuggerUrl);
     openTabs.push(tab);
     return tab;
   };
+
+  if (cli['legacy-dir']) {
+    const tab = await openNewTab();
+    const control = await verifyLegacyMount(tab, baseUrl);
+    if (outDir) {
+      const shot = await tab.send('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(
+        join(outDir, 'legacy-shell.png'),
+        Buffer.from(shot.data, 'base64')
+      );
+    }
+    console.log(
+      'The supplied mobile bundle mounted on the legacy route. Control:',
+      control
+    );
+    return;
+  }
+  const Y = await import(
+    pathToFileURL(join(staged.mobileLegacyDir, 'yjs.mjs')).href
+  );
 
   // --- Scenario A: Same-origin Dual-Tab (Tab A = native, Tab B = mobile-legacy) ---
   const tabA = await openNewTab();
@@ -1623,9 +1865,21 @@ try {
       clickCount: 1,
     });
   };
-  await Promise.all([
-    clickButton(raceTab1, raceBtn1),
-    clickButton(raceTab2, raceBtn2),
+  const clickBoth = async pairs => {
+    await Promise.all(
+      pairs.map(([tab]) => tab.evalJs(`(${gateSaveConnections})(1)`))
+    );
+    await Promise.all(pairs.map(([tab, button]) => clickButton(tab, button)));
+    await Promise.all(
+      pairs.map(([tab]) => tab.evalJs('window.connectionsReady'))
+    );
+    await Promise.all(
+      pairs.map(([tab]) => tab.evalJs('window.releaseConnections()'))
+    );
+  };
+  await clickBoth([
+    [raceTab1, raceBtn1],
+    [raceTab2, raceBtn2],
   ]);
   await Promise.all([
     waitForCondition(
@@ -1668,6 +1922,13 @@ try {
       raceAfterReload.domText.includes(raceText2),
     'Visible #legacy-recovered-doc must show both concurrent paragraphs'
   );
+
+  const savedWorkspace = (tab, id) =>
+    tab.evalJs(`(${readSavedWorkspace})(${JSON.stringify(id)})`);
+  const sameDoc = await savedWorkspace(raceTab1, raceWsId);
+  assert.deepEqual(sameDoc.catalog, [raceDocId]);
+  assert.deepEqual([...raceDocState.paragraphs].sort(), [raceText1, raceText2]);
+  assertSaveClocks(sameDoc, { [raceDocId]: 2, [raceWsId]: 1 });
 
   // Merge via real playground Wasm in Tab A and verify strictly 1 affine:page root in the Y.Doc!
   const raceMergedBytes = await tabA.evalJs(`(async () => {
@@ -1724,9 +1985,9 @@ try {
     prepareTabInput(alphaTab, 'ALPHA-FIRST-SAVE'),
     prepareTabInput(betaTab, 'BETA-FIRST-SAVE'),
   ]);
-  await Promise.all([
-    clickButton(alphaTab, alphaBtn),
-    clickButton(betaTab, betaBtn),
+  await clickBoth([
+    [alphaTab, alphaBtn],
+    [betaTab, betaBtn],
   ]);
   await Promise.all([
     waitForCondition(
@@ -1740,6 +2001,22 @@ try {
       15000
     ),
   ]);
+  const differentDocs = await savedWorkspace(alphaTab, multiColdWs);
+  assert.deepEqual(differentDocs.catalog.sort(), ['doc-alpha', 'doc-beta']);
+  assertSaveClocks(differentDocs, {
+    'doc-alpha': 1,
+    'doc-beta': 1,
+    [multiColdWs]: 2,
+  });
+  for (const [tab, docId, text] of [
+    [alphaTab, 'doc-alpha', 'ALPHA-FIRST-SAVE'],
+    [betaTab, 'doc-beta', 'BETA-FIRST-SAVE'],
+  ]) {
+    const docs = await tab.evalJs(
+      'window.__AFFINE_LEGACY_SHELL__.recoveredDocs'
+    );
+    assert.deepEqual(docs.find(doc => doc.docId === docId)?.paragraphs, [text]);
+  }
   const multiColdRootBytes = await tabA.evalJs(`(async () => {
     const h = window.__AFFINE_WEB_HOST__;
     h.attachWorkspace({
@@ -1960,11 +2237,14 @@ try {
     concurrentColdDocFirstSave: {
       workspaceId: raceWsId,
       docId: raceDocId,
+      clocks: sameDoc.clocks,
+      catalog: sameDoc.catalog,
       pageRoots: racePageRoots,
       paragraphsAfterReload: raceDocState.paragraphs,
     },
     concurrentMultiDocWorkspaceCatalog: {
       workspaceId: multiColdWs,
+      clocks: differentDocs.clocks,
       catalogDocIds: multiColdCatalogIds,
     },
     atomicAbortRetryNoDuplicate: {
@@ -1986,9 +2266,28 @@ try {
     );
   }
   console.log(JSON.stringify(report, null, 2));
-} finally {
-  for (const tab of openTabs) {
-    tab.close();
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  const cli = parseCliArgs(process.argv.slice(2));
+  const outDir =
+    typeof cli['out-dir'] === 'string' ? resolve(cli['out-dir']) : null;
+  if (outDir) {
+    mkdirSync(outDir, { recursive: true });
   }
-  await harness.close();
+
+  const harness = createChromiumHarness({
+    tmpPrefix: 'affine-canary-dual-shell-e2e-',
+  });
+
+  const openTabs = [];
+  try {
+    await verify(cli, outDir, harness, openTabs);
+  } finally {
+    for (const tab of openTabs) tab.close();
+    await harness.close();
+  }
 }

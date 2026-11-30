@@ -26,6 +26,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
@@ -265,7 +266,11 @@ function stageLegacyYjsBundle(legacyDir, yjsBundlePath) {
  * @param {string} shellBuildId
  * @param {string | null} yjsBundlePath
  */
-function writeDefaultLegacyShell(legacyDir, shellBuildId, yjsBundlePath) {
+export function writeDefaultLegacyShell(
+  legacyDir,
+  shellBuildId,
+  yjsBundlePath
+) {
   mkdirSync(legacyDir, { recursive: true });
   stageLegacyYjsBundle(legacyDir, yjsBundlePath);
   copyFileSync(
@@ -906,48 +911,17 @@ function syncReturnToNativeLink(activeTarget) {
   linkEl.setAttribute('href', '/?' + params.toString());
 }
 
-async function commitWorkspaceUpdatesAtomic(db, entries) {
-  if (!entries.length) return;
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction(['updates', 'clocks'], 'readwrite');
-    const clocksStore = tx.objectStore('clocks');
-    const updatesStore = tx.objectStore('updates');
-    for (const entry of entries) {
-      const prevReq = clocksStore.get(entry.docId);
-      prevReq.onsuccess = () => {
-        const prev = prevReq.result;
-        const prevMs =
-          prev &&
-          prev.timestamp instanceof Date &&
-          Number.isFinite(prev.timestamp.getTime())
-            ? prev.timestamp.getTime()
-            : 0;
-        const createdAt = new Date(Math.max(Date.now(), prevMs + 1));
-        updatesStore.add({ docId: entry.docId, createdAt, bin: entry.delta });
-        clocksStore.put({ docId: entry.docId, timestamp: createdAt });
-      };
-      prevReq.onerror = () =>
-        reject(prevReq.error || new Error('IndexedDB clock read failed'));
-    }
-    tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error || new Error('IndexedDB write failed'));
-    tx.onabort = () => reject(tx.error || new Error('IndexedDB write aborted'));
-  });
+function materializeDoc(reads) {
+  const doc = new Y.Doc();
+  for (const row of [reads.snapshot.result, ...reads.updates.result]) {
+    if (!row) continue;
+    const bytes = toBytes(row.bin ?? row.data);
+    if (bytes.byteLength) Y.applyUpdate(doc, bytes);
+  }
+  return doc;
 }
 
-function buildWorkspaceCatalogDelta(snapshots, updates, wsId, docId) {
-  if (!wsId || docId === wsId) return null;
-  const rootDoc = new Y.Doc();
-  for (const row of snapshots) {
-    if ((row.id || row.docId) !== wsId) continue;
-    const bytes = toBytes(row.bin ?? row.data);
-    if (bytes.byteLength > 0) Y.applyUpdate(rootDoc, bytes);
-  }
-  for (const row of updates) {
-    if ((row.docId || row.id) !== wsId) continue;
-    const bytes = toBytes(row.bin ?? row.data);
-    if (bytes.byteLength > 0) Y.applyUpdate(rootDoc, bytes);
-  }
+function buildWorkspaceCatalogDelta(rootDoc, docId) {
   const meta = rootDoc.getMap('meta');
   const existingPages = meta.get('pages');
   const hasDoc =
@@ -1061,118 +1035,145 @@ function syncTargetSelector() {
   syncReturnToNativeLink(state.selectedTarget);
 }
 
-state.appendParagraphEdit = async (dbName, docId, text) => {
-  const result = await (async () => {
-    const wsId = extractWorkspaceIdFromDbName(dbName);
-    const db = await openDb(dbName, true);
-    try {
-      const snapshots = await readAllFromStore(db, 'snapshots');
-      const updates = await readAllFromStore(db, 'updates');
-      const doc = new Y.Doc();
-      for (const row of snapshots) {
-        if ((row.id || row.docId) !== docId) continue;
-        const bytes = toBytes(row.bin ?? row.data);
-        if (bytes.byteLength > 0) Y.applyUpdate(doc, bytes);
-      }
-      for (const row of updates) {
-        if ((row.docId || row.id) !== docId) continue;
-        const bytes = toBytes(row.bin ?? row.data);
-        if (bytes.byteLength > 0) Y.applyUpdate(doc, bytes);
-      }
-
-      const prevSv = Y.encodeStateVector(doc);
-      const tree = walkBlockSuiteTree(doc);
-      const blocks = doc.getMap('blocks');
-      const allocateBlockId = prefix => {
-        let seq = 0;
-        let candidate = prefix + '-' + doc.clientID + '-' + Date.now();
-        while (blocks.has(candidate)) {
-          seq += 1;
-          candidate =
-            prefix + '-' + doc.clientID + '-' + Date.now() + '-' + seq;
-        }
-        return candidate;
-      };
-      const paragraphId = allocateBlockId('para-legacy');
-      doc.transact(() => {
-        let targetNoteId =
-          tree.noteIds.length > 0
-            ? tree.noteIds[tree.noteIds.length - 1]
-            : null;
-        if (!targetNoteId) {
-          const deterministicPageId = 'page:' + docId;
-          const pageId =
-            tree.pageId ||
-            (!blocks.has(deterministicPageId)
-              ? deterministicPageId
-              : allocateBlockId('page-legacy'));
-          let page = blocks.get(pageId);
-          if (!(page instanceof Y.Map)) {
-            page = new Y.Map();
-            page.set('sys:id', pageId);
-            page.set('sys:flavour', 'affine:page');
-            page.set('sys:children', new Y.Array());
-            blocks.set(pageId, page);
-          }
-          let pageChildren = page.get('sys:children');
-          if (!(pageChildren instanceof Y.Array)) {
-            pageChildren = new Y.Array();
-            page.set('sys:children', pageChildren);
-          }
-          const deterministicNoteId = 'note:' + docId;
-          targetNoteId = !blocks.has(deterministicNoteId)
-            ? deterministicNoteId
-            : allocateBlockId('note-legacy');
-          const note = new Y.Map();
-          note.set('sys:id', targetNoteId);
-          note.set('sys:flavour', 'affine:note');
-          note.set('sys:children', new Y.Array());
-          blocks.set(targetNoteId, note);
-          pageChildren.push([targetNoteId]);
-        }
-        const note = blocks.get(targetNoteId);
-        const noteChildren =
-          note instanceof Y.Map ? note.get('sys:children') : null;
-        if (!(noteChildren instanceof Y.Array)) {
-          throw new Error(
-            'Cannot append paragraph: missing note sys:children Y.Array'
-          );
-        }
-        const para = new Y.Map();
-        para.set('sys:id', paragraphId);
-        para.set('sys:flavour', 'affine:paragraph');
-        para.set('prop:type', 'text');
-        const yText = new Y.Text();
-        yText.insert(0, text);
-        para.set('prop:text', yText);
-        blocks.set(paragraphId, para);
-        noteChildren.push([paragraphId]);
-      });
-      const docDelta = Y.encodeStateAsUpdate(doc, prevSv);
-      const rootDelta = buildWorkspaceCatalogDelta(
-        snapshots,
-        updates,
-        wsId,
-        docId
-      );
-      const atomicEntries = [{ docId, delta: docDelta }];
-      if (rootDelta && wsId) {
-        atomicEntries.push({ docId: wsId, delta: rootDelta });
-      }
-      await commitWorkspaceUpdatesAtomic(db, atomicEntries);
-      registerLocalWorkspaceId(wsId);
-
-      return {
-        ok: true,
-        clientID: doc.clientID,
-        paragraphId,
-        byteLength: docDelta.byteLength,
-      };
-    } finally {
-      db.close();
+function appendParagraph(doc, docId, text) {
+  const prevSv = Y.encodeStateVector(doc);
+  const tree = walkBlockSuiteTree(doc);
+  const blocks = doc.getMap('blocks');
+  const allocateBlockId = prefix => {
+    let seq = 0;
+    let candidate = prefix + '-' + doc.clientID + '-' + Date.now();
+    while (blocks.has(candidate)) {
+      seq += 1;
+      candidate =
+        prefix + '-' + doc.clientID + '-' + Date.now() + '-' + seq;
     }
-  })();
+    return candidate;
+  };
+  const paragraphId = allocateBlockId('para-legacy');
+  doc.transact(() => {
+    let targetNoteId =
+      tree.noteIds.length > 0
+        ? tree.noteIds[tree.noteIds.length - 1]
+        : null;
+    if (!targetNoteId) {
+      const deterministicPageId = 'page:' + docId;
+      const pageId =
+        tree.pageId ||
+        (!blocks.has(deterministicPageId)
+          ? deterministicPageId
+          : allocateBlockId('page-legacy'));
+      let page = blocks.get(pageId);
+      if (!(page instanceof Y.Map)) {
+        page = new Y.Map();
+        page.set('sys:id', pageId);
+        page.set('sys:flavour', 'affine:page');
+        page.set('sys:children', new Y.Array());
+        blocks.set(pageId, page);
+      }
+      let pageChildren = page.get('sys:children');
+      if (!(pageChildren instanceof Y.Array)) {
+        pageChildren = new Y.Array();
+        page.set('sys:children', pageChildren);
+      }
+      const deterministicNoteId = 'note:' + docId;
+      targetNoteId = !blocks.has(deterministicNoteId)
+        ? deterministicNoteId
+        : allocateBlockId('note-legacy');
+      const note = new Y.Map();
+      note.set('sys:id', targetNoteId);
+      note.set('sys:flavour', 'affine:note');
+      note.set('sys:children', new Y.Array());
+      blocks.set(targetNoteId, note);
+      pageChildren.push([targetNoteId]);
+    }
+    const note = blocks.get(targetNoteId);
+    const noteChildren =
+      note instanceof Y.Map ? note.get('sys:children') : null;
+    if (!(noteChildren instanceof Y.Array)) {
+      throw new Error(
+        'Cannot append paragraph: missing note sys:children Y.Array'
+      );
+    }
+    const para = new Y.Map();
+    para.set('sys:id', paragraphId);
+    para.set('sys:flavour', 'affine:paragraph');
+    para.set('prop:type', 'text');
+    const yText = new Y.Text();
+    yText.insert(0, text);
+    para.set('prop:text', yText);
+    blocks.set(paragraphId, para);
+    noteChildren.push([paragraphId]);
+  });
+  const docDelta = Y.encodeStateAsUpdate(doc, prevSv);
+  return { paragraphId, docDelta, clientID: doc.clientID };
+}
 
+function saveParagraph(db, wsId, docId, text) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['snapshots', 'updates', 'clocks'], 'readwrite');
+    const snapshots = tx.objectStore('snapshots');
+    const updates = tx.objectStore('updates');
+    const clocks = tx.objectStore('clocks');
+    const byDoc = updates.index('docId');
+    const reads = new Map();
+    let lastRead;
+    let result;
+    let failure;
+    tx.oncomplete = () => resolve(result);
+    tx.onabort = () => reject(failure || tx.error || new Error('Save aborted'));
+
+    function putDelta(id, delta) {
+      const storedTime = reads.get(id).clock.result?.timestamp;
+      const prev = new Date(storedTime ?? 0).getTime();
+      const createdAt = new Date(Math.max(Date.now(), (prev || 0) + 1));
+      updates.add({ docId: id, createdAt, bin: delta });
+      clocks.put({ docId: id, timestamp: createdAt });
+    }
+
+    try {
+      for (const id of wsId && wsId !== docId ? [docId, wsId] : [docId]) {
+        const snapshot = snapshots.get(id);
+        const rows = byDoc.getAll(id);
+        lastRead = clocks.get(id);
+        reads.set(id, { snapshot, updates: rows, clock: lastRead });
+      }
+      // IndexedDB completes these requests in order with the write lock held.
+      lastRead.onsuccess = () => {
+        try {
+          const doc = materializeDoc(reads.get(docId));
+          const { paragraphId, docDelta, clientID } =
+            appendParagraph(doc, docId, text);
+          putDelta(docId, docDelta);
+          if (wsId && wsId !== docId) {
+            const root = materializeDoc(reads.get(wsId));
+            const delta = buildWorkspaceCatalogDelta(root, docId);
+            if (delta) putDelta(wsId, delta);
+          }
+          result = {
+            ok: true, paragraphId, clientID, byteLength: docDelta.byteLength,
+          };
+        } catch (err) {
+          failure = err;
+          tx.abort();
+        }
+      };
+    } catch (err) {
+      failure = err;
+      tx.abort();
+    }
+  });
+}
+
+state.appendParagraphEdit = async (dbName, docId, text) => {
+  const wsId = extractWorkspaceIdFromDbName(dbName);
+  const db = await openDb(dbName, true);
+  let result;
+  try {
+    result = await saveParagraph(db, wsId, docId, text);
+  } finally {
+    db.close();
+  }
+  registerLocalWorkspaceId(wsId);
   state.lastEditClientID = result.clientID;
   state.recoveredDocs = await inspectRecoveredIdb();
   renderLegacyDom();
@@ -1288,6 +1289,7 @@ if (document.readyState === 'loading') {
  * @param {string | null} [options.wasmDir]
  * @param {string | null} [options.buildId]
  * @param {string | null} [options.legacyDir]
+ * @param {boolean} [options.allowSyntheticLegacy]
  * @param {string | null} [options.yjsBundle]
  * @param {string | null} [options.desktopDir]
  */
@@ -1482,8 +1484,10 @@ export function stageCanaryDualShell(options) {
   // 8. Stage mobile-legacy/ fallback shell.
   if (legacySrcDir) {
     if (
-      !existsSync(legacySrcDir) ||
-      !existsSync(join(legacySrcDir, 'index.html'))
+      !statSync(legacySrcDir, { throwIfNoEntry: false })?.isDirectory() ||
+      !statSync(join(legacySrcDir, 'index.html'), {
+        throwIfNoEntry: false,
+      })?.isFile()
     ) {
       throw new Error(
         `Invalid --legacy-dir "${legacySrcDir}": directory must exist and contain index.html (build @affine/mobile first).`
