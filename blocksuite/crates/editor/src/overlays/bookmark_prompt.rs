@@ -16,7 +16,7 @@ const BOOKMARK_CANCEL_WIDTH: f32 = 56.0;
 const BOOKMARK_PAD: f32 = 6.0;
 const BOOKMARK_GAP: f32 = 4.0;
 
-/// Mode of the single-line block prompt (`Bookmark` URL, `Embed` URL, or `Caption` editing).
+/// Mode of the single-line block prompt (`Bookmark` URL creation/edit, `Embed` URL, `Caption`, or `@reference` alias).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BookmarkPromptKind {
     /// Insert an `affine:bookmark` card after `block_id` (optionally replacing an empty
@@ -27,8 +27,16 @@ pub enum BookmarkPromptKind {
         kind: SlashEmbedKind,
         remove_empty_block: bool,
     },
+    /// Update `prop:url` on an existing `affine:bookmark` block.
+    BookmarkEdit { initial_url: String },
     /// Edit `prop:caption` on `block_id` (`initial` skips no-op writes).
     Caption { initial: String },
+    /// Edit custom display alias (`reference.title`) on an inline `@reference` chip.
+    ReferenceAlias {
+        utf16_offset: usize,
+        page_id: String,
+        initial: String,
+    },
 }
 
 /// Floating single-line prompt shared by `Bookmark` URL insertion and `Caption` editing.
@@ -99,6 +107,44 @@ impl Overlays {
         self.open_single_line_prompt(
             block_id,
             BookmarkPromptKind::Caption { initial },
+            seed,
+            now_ms,
+        );
+    }
+
+    /// Open and focus the URL editor for an existing `affine:bookmark` block.
+    pub fn open_bookmark_edit_prompt(
+        &mut self,
+        block_id: String,
+        initial_url: String,
+        now_ms: f64,
+    ) {
+        let seed = initial_url.clone();
+        self.open_single_line_prompt(
+            block_id,
+            BookmarkPromptKind::BookmarkEdit { initial_url },
+            seed,
+            now_ms,
+        );
+    }
+
+    /// Open and focus the custom alias editor for an inline `@reference` chip.
+    pub fn open_reference_alias_prompt(
+        &mut self,
+        block_id: String,
+        utf16_offset: usize,
+        page_id: String,
+        initial: String,
+        now_ms: f64,
+    ) {
+        let seed = initial.clone();
+        self.open_single_line_prompt(
+            block_id,
+            BookmarkPromptKind::ReferenceAlias {
+                utf16_offset,
+                page_id,
+                initial,
+            },
             seed,
             now_ms,
         );
@@ -183,12 +229,43 @@ impl Overlays {
                     effects.embed_insert = Some((block_id, kind, url, remove_empty_block));
                 }
             }
+            BookmarkPromptKind::BookmarkEdit { initial_url } => {
+                let url = if raw.trim().starts_with('/') {
+                    String::new()
+                } else {
+                    normalize_url(&raw)
+                };
+                if (url.starts_with("http://") || url.starts_with("https://"))
+                    && url != *initial_url
+                {
+                    effects.edits.push(DocEdit::SetProp {
+                        block_id,
+                        key: "prop:url",
+                        value: Any::String(url),
+                    });
+                }
+            }
             BookmarkPromptKind::Caption { initial } => {
                 let trimmed = raw.trim().to_string();
                 if trimmed != *initial {
                     effects.edits.push(DocEdit::SetCaption {
                         block_id,
                         caption: trimmed,
+                    });
+                }
+            }
+            BookmarkPromptKind::ReferenceAlias {
+                utf16_offset,
+                page_id,
+                initial,
+            } => {
+                let trimmed = raw.trim().to_string();
+                if trimmed != *initial {
+                    effects.edits.push(DocEdit::SetReferenceAlias {
+                        block_id,
+                        utf16_offset: *utf16_offset,
+                        page_id: page_id.clone(),
+                        alias: (!trimmed.is_empty()).then_some(trimmed),
                     });
                 }
             }
@@ -321,7 +398,7 @@ impl Overlays {
             ));
         }
         let (placeholder, snap_root, snap_input, snap_apply, snap_cancel) = match &prompt.kind {
-            BookmarkPromptKind::BookmarkUrl { .. } => (
+            BookmarkPromptKind::BookmarkUrl { .. } | BookmarkPromptKind::BookmarkEdit { .. } => (
                 "Paste or type a bookmark link",
                 "overlay.bookmark_prompt",
                 "overlay.bookmark_prompt.input",
@@ -341,6 +418,13 @@ impl Overlays {
                 "overlay.caption_prompt.input",
                 "overlay.caption_prompt.apply",
                 "overlay.caption_prompt.cancel",
+            ),
+            BookmarkPromptKind::ReferenceAlias { .. } => (
+                "Custom alias (empty resets)",
+                "overlay.reference_alias_prompt",
+                "overlay.reference_alias_prompt.input",
+                "overlay.reference_alias_prompt.apply",
+                "overlay.reference_alias_prompt.cancel",
             ),
         };
         inner = inner.child(if text.is_empty() {
@@ -454,9 +538,11 @@ impl Overlays {
             .snapshot_text("Cancel")
             .child("Cancel");
 
+        let brand_hover = palette.brand.opacity(0.88);
         if interactive {
             apply = apply
                 .cursor_pointer()
+                .hover(move |s| s.bg(brand_hover))
                 .on_click(emit(cx, |_: &ClickEvent| OverlayEvent::BookmarkApply));
             cancel = cancel
                 .cursor_pointer()

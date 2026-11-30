@@ -40,7 +40,7 @@ impl Overlays {
         cx: &mut Context<V>,
     ) -> Option<AnyElement> {
         self.image_toolbar_rect = None;
-        if scene.page_readonly {
+        if scene.page_readonly || self.image_lightbox().is_some() {
             return None;
         }
         let block_id = scene.selected_image_block?;
@@ -75,36 +75,67 @@ impl Overlays {
                 })?;
 
         // Buttons: Caption | AlignLeft AlignCenter AlignRight | Copy Duplicate [CardView] Delete
+        let touch = scene.form_factor != crate::block_flow::FormFactor::Desktop;
+        let btn_h = if touch { 44.0 } else { TOOLBAR_BUTTON };
         let btn_count = if has_blob { 8usize } else { 7usize };
         let sep_count = 2usize;
-        let inner_w = btn_count as f32 * TOOLBAR_BUTTON
-            + (btn_count.saturating_sub(1 + sep_count)) as f32 * TOOLBAR_GAP
-            + sep_count as f32 * (2.0 * TOOLBAR_SEPARATOR_MARGIN + 1.0);
-        let width = inner_w + 2.0 * (TOOLBAR_PADDING + POPOVER_BORDER);
-        let height = TOOLBAR_BUTTON + 2.0 * (TOOLBAR_PADDING + POPOVER_BORDER);
+        let vp = scene.popover_viewport();
+        let max_w = (vp.w - 2.0 * POPOVER_EDGE_MARGIN).max(200.0);
+        let chrome = 2.0 * (TOOLBAR_PADDING + POPOVER_BORDER);
+        let sep_margin = if touch && max_w < 400.0 {
+            2.0
+        } else {
+            TOOLBAR_SEPARATOR_MARGIN
+        };
+        let gap = if touch && max_w < 400.0 {
+            1.0
+        } else {
+            TOOLBAR_GAP
+        };
+        let seps_w = sep_count as f32 * (2.0 * sep_margin + 1.0);
+        let gaps_w = (btn_count.saturating_sub(1 + sep_count)) as f32 * gap;
+        let btn_w = if touch {
+            ((max_w - chrome - seps_w - gaps_w) / btn_count as f32)
+                .floor()
+                .clamp(36.0, 44.0)
+        } else {
+            TOOLBAR_BUTTON
+        };
+        let inner_w = btn_count as f32 * btn_w + gaps_w + seps_w;
+        let width = if touch { max_w } else { inner_w + chrome };
+        let height = btn_h + chrome;
         let anchor_screen = scene.world_to_screen(&img_world);
         let block_screen = scene.world_to_screen(&flow_block.rect());
-        let vp = scene.popover_viewport();
-        let mut placed = place_popover(
-            anchor_screen,
-            (width, height),
-            vp,
-            Placement::Above,
-            POPOVER_GAP,
-            POPOVER_EDGE_MARGIN,
-        );
-        let vp_min_x = vp.x + POPOVER_EDGE_MARGIN;
-        let vp_max_x = (vp.right() - POPOVER_EDGE_MARGIN - width).max(vp_min_x);
-        let col_min_x = block_screen.x.clamp(vp_min_x, vp_max_x);
-        let col_max_x = (block_screen.right() - width).clamp(col_min_x, vp_max_x);
-        placed.rect.x = placed.rect.x.clamp(col_min_x, col_max_x);
-        self.image_toolbar_rect = Some(placed.rect);
+        let rect = if touch {
+            crate::block_flow::FlowRect::new(
+                (vp.x + (vp.w - width) * 0.5).round(),
+                (vp.bottom() - height - POPOVER_EDGE_MARGIN).round(),
+                width.round(),
+                height.round(),
+            )
+        } else {
+            let mut placed = place_popover(
+                anchor_screen,
+                (width, height),
+                vp,
+                Placement::Above,
+                POPOVER_GAP,
+                POPOVER_EDGE_MARGIN,
+            );
+            let vp_min_x = vp.x + POPOVER_EDGE_MARGIN;
+            let vp_max_x = (vp.right() - POPOVER_EDGE_MARGIN - width).max(vp_min_x);
+            let col_min_x = block_screen.x.clamp(vp_min_x, vp_max_x);
+            let col_max_x = (block_screen.right() - width).clamp(col_min_x, vp_max_x);
+            placed.rect.x = placed.rect.x.clamp(col_min_x, col_max_x);
+            placed.rect
+        };
+        self.image_toolbar_rect = Some(rect);
 
         let hover_bg = palette.hover;
         let sep = || {
             div()
                 .flex_none()
-                .mx(px(TOOLBAR_SEPARATOR_MARGIN))
+                .mx(px(sep_margin))
                 .w(px(1.0))
                 .h(px(16.0))
                 .bg(palette.divider)
@@ -121,8 +152,8 @@ impl Overlays {
             div()
                 .id(SharedString::from(format!("img-tb-{id_suffix}")))
                 .flex_none()
-                .w(px(TOOLBAR_BUTTON))
-                .h(px(TOOLBAR_BUTTON))
+                .w(px(btn_w))
+                .h(px(btn_h))
                 .rounded(px(4.0))
                 .flex()
                 .items_center()
@@ -145,7 +176,7 @@ impl Overlays {
                 .into_any_element()
         };
 
-        let mut row = div().flex().items_center().gap(px(TOOLBAR_GAP));
+        let mut row = div().flex().items_center().gap(px(gap));
         row = row.child(make_btn(
             "caption",
             has_caption,
@@ -214,7 +245,7 @@ impl Overlays {
             cx,
         ));
 
-        let root = place(placed.rect)
+        let root = place(rect)
             .id("image-toolbar")
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -227,6 +258,7 @@ impl Overlays {
             .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
             .flex()
             .items_center()
+            .justify_center()
             .snapshot("overlay.image_toolbar", Some("root.canvas"))
             .child(row);
         Some(root.into_any_element())

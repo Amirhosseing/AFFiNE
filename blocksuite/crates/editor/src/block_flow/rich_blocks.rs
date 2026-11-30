@@ -8,11 +8,11 @@ use super::{
 };
 
 pub(super) const CALLOUT_MARGIN_Y: f32 = 8.0;
-pub(super) const CALLOUT_PAD_X: f32 = 10.0;
-pub(super) const CALLOUT_PAD_Y: f32 = 5.0;
+pub(super) const CALLOUT_PAD_X: f32 = 12.0;
+pub(super) const CALLOUT_PAD_Y: f32 = 10.0;
 pub(super) const CALLOUT_ICON_SLOT: f32 = 24.0;
 pub(super) const CALLOUT_CONTENT_GAP: f32 = 10.0;
-pub(super) const CALLOUT_MIN_HEIGHT: f32 = 34.0;
+pub(super) const CALLOUT_MIN_HEIGHT: f32 = 44.0;
 
 fn format_byte_size(bytes: i64) -> String {
     let b = bytes.max(0) as f64;
@@ -61,82 +61,95 @@ impl FlowPass<'_> {
         text: &str,
         background_color: Option<&str>,
         has_children: bool,
+        first_child_heading_level: Option<u8>,
         width: f32,
     ) -> BlockBody {
         let fill = semantic_callout_background(background_color, self.input.theme);
 
-        let icon_text = if icon.trim().is_empty() {
-            "\u{1F4A1}"
-        } else {
-            icon.trim()
-        };
-        let icon_x = mirror_x_in_width(CALLOUT_PAD_X, CALLOUT_ICON_SLOT, width, self.direction);
-        let icon_style = InlineStyle::new(
-            FONT_SANS,
-            (TYPOGRAPHY.font_base_px * 1.2).round(),
-            400.0,
-            self.palette.text_primary,
-        );
-        let icon_layout = self.plain_inline(
-            icon_text,
-            icon_style,
-            CALLOUT_ICON_SLOT,
-            CALLOUT_ICON_SLOT,
-            InlineAlign::Center,
-        );
-        let mut glyph_count = 0usize;
-        let mut has_notdef = false;
-        for piece in &icon_layout.pieces {
-            for run in &piece.shaped.runs {
-                for glyph in &run.glyphs {
-                    glyph_count += 1;
-                    if glyph.id.0 == 0 {
-                        has_notdef = true;
+        let icon_trimmed = icon.trim();
+        let has_icon = !icon_trimmed.is_empty();
+        let icon_prim = if has_icon {
+            let icon_x = mirror_x_in_width(CALLOUT_PAD_X, CALLOUT_ICON_SLOT, width, self.direction);
+            // Shift emoji down to match first-line heading baseline when first child is H1–H3.
+            let heading_shift = match first_child_heading_level {
+                Some(1) => 8.0,
+                Some(2) => 5.0,
+                Some(3) => 3.0,
+                _ => 0.0,
+            };
+            let icon_y = CALLOUT_PAD_Y + heading_shift;
+            let icon_style = InlineStyle::new(
+                FONT_SANS,
+                (TYPOGRAPHY.font_base_px * 1.2).round(),
+                400.0,
+                self.palette.text_primary,
+            );
+            let icon_layout = self.plain_inline(
+                icon_trimmed,
+                icon_style,
+                CALLOUT_ICON_SLOT,
+                CALLOUT_ICON_SLOT,
+                InlineAlign::Center,
+            );
+            let mut glyph_count = 0usize;
+            let mut has_notdef = false;
+            for piece in &icon_layout.pieces {
+                for run in &piece.shaped.runs {
+                    for glyph in &run.glyphs {
+                        glyph_count += 1;
+                        if glyph.id.0 == 0 {
+                            has_notdef = true;
+                        }
                     }
                 }
             }
-        }
-        let icon_prim = if glyph_count > 0 && !has_notdef {
-            Prim::Text {
-                x: icon_x,
-                y: CALLOUT_PAD_Y,
-                layout: icon_layout,
-                clip: None,
-            }
+            Some(if glyph_count > 0 && !has_notdef {
+                Prim::Text {
+                    x: icon_x,
+                    y: icon_y,
+                    layout: icon_layout,
+                    clip: None,
+                }
+            } else {
+                let fallback_name = match icon_trimmed {
+                    "\u{1F4A1}" | "info" | "tip" | "bulb" | "\u{2139}" | "\u{2139}\u{FE0F}" => {
+                        "InformationIcon"
+                    }
+                    "\u{26A0}" | "\u{26A0}\u{FE0F}" | "\u{1F525}" | "\u{2757}" | "warn"
+                    | "warning" => "WarningIcon",
+                    _ => "QuoteIcon",
+                };
+                Prim::Icon {
+                    rect: FlowRect::new(icon_x + 2.0, icon_y + 2.0, 20.0, 20.0),
+                    icon: IconPaint::named(fallback_name),
+                    color: self.palette.icon,
+                }
+            })
         } else {
-            let fallback_name = match icon_text {
-                "\u{1F4A1}" | "info" | "tip" | "bulb" | "\u{2139}" | "\u{2139}\u{FE0F}" => {
-                    "InformationIcon"
-                }
-                "\u{26A0}" | "\u{26A0}\u{FE0F}" | "\u{1F525}" | "\u{2757}" | "warn" | "warning" => {
-                    "WarningIcon"
-                }
-                _ => "QuoteIcon",
-            };
-            Prim::Icon {
-                rect: FlowRect::new(icon_x + 2.0, CALLOUT_PAD_Y + 2.0, 20.0, 20.0),
-                icon: IconPaint::named(fallback_name),
-                color: self.palette.icon,
-            }
+            None
         };
 
         let title_trimmed = text.trim();
-        let content_offset_x = CALLOUT_PAD_X + CALLOUT_ICON_SLOT + CALLOUT_CONTENT_GAP;
+        let content_offset_x = if has_icon {
+            CALLOUT_PAD_X + CALLOUT_ICON_SLOT + CALLOUT_CONTENT_GAP
+        } else {
+            CALLOUT_PAD_X
+        };
         let text_w = (width - content_offset_x - CALLOUT_PAD_X).max(1.0);
         let title_x = match self.direction {
             ui::Direction::Ltr => content_offset_x,
             ui::Direction::Rtl => CALLOUT_PAD_X,
         };
-        let mut prims = vec![
-            Prim::Quad {
-                rect: FlowRect::new(0.0, 0.0, width, CALLOUT_MIN_HEIGHT),
-                fill,
-                border: None,
-                radius: 8.0,
-                dashed: false,
-            },
-            icon_prim,
-        ];
+        let mut prims = vec![Prim::Quad {
+            rect: FlowRect::new(0.0, 0.0, width, CALLOUT_MIN_HEIGHT),
+            fill,
+            border: None,
+            radius: 8.0,
+            dashed: false,
+        }];
+        if let Some(ip) = icon_prim {
+            prims.push(ip);
+        }
         let content_h = if !title_trimmed.is_empty() {
             let title_style = InlineStyle::new(
                 FONT_SANS,
@@ -177,10 +190,10 @@ impl FlowPass<'_> {
             height,
             margin_top: CALLOUT_MARGIN_Y,
             margin_bottom: if has_children { 0.0 } else { CALLOUT_MARGIN_Y },
-            plain: if title_trimmed.is_empty() {
-                icon_text.to_string()
-            } else {
-                format!("{icon_text} {title_trimmed}")
+            plain: match (has_icon, title_trimmed.is_empty()) {
+                (true, true) => icon_trimmed.to_string(),
+                (true, false) => format!("{icon_trimmed} {title_trimmed}"),
+                (false, _) => title_trimmed.to_string(),
             },
             prims,
             text: None,
@@ -562,11 +575,17 @@ impl FlowPass<'_> {
                 }
                 let explicit_line_number =
                     node.props.get("prop:lineNumber").and_then(|v| v.as_bool());
+                let collapsed = node
+                    .props
+                    .get("prop:collapsed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 self.code_body(
                     &node.id,
                     language,
                     *wrap,
                     explicit_line_number,
+                    collapsed,
                     text,
                     caption,
                     width,
@@ -592,13 +611,17 @@ impl FlowPass<'_> {
                 title,
                 description,
                 caption,
-            } => self.bookmark_body(
-                url,
-                title.as_deref(),
-                description.as_deref(),
-                caption,
-                width,
-            ),
+            } => {
+                let style = node.props.get("prop:style").and_then(|v| v.as_str());
+                self.bookmark_body(
+                    url,
+                    title.as_deref(),
+                    description.as_deref(),
+                    style,
+                    caption,
+                    width,
+                )
+            }
             BlockContent::Latex { latex } => {
                 let effective = match self.input.equation_draft {
                     Some(EquationDraft::Block {
@@ -613,13 +636,25 @@ impl FlowPass<'_> {
                 icon,
                 text,
                 background_color,
-            } => self.callout_body(
-                icon,
-                &text.plain,
-                background_color.as_deref(),
-                !node.children.is_empty(),
-                width,
-            ),
+            } => {
+                let first_heading = node.children.first().and_then(|c| match &c.content {
+                    BlockContent::Paragraph { kind, .. } => match kind {
+                        blocksuite_playground_doc::schema::ParagraphType::H1 => Some(1),
+                        blocksuite_playground_doc::schema::ParagraphType::H2 => Some(2),
+                        blocksuite_playground_doc::schema::ParagraphType::H3 => Some(3),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                self.callout_body(
+                    icon,
+                    &text.plain,
+                    background_color.as_deref(),
+                    !node.children.is_empty(),
+                    first_heading,
+                    width,
+                )
+            }
             BlockContent::Table(table) => self.table_body(
                 table,
                 width,

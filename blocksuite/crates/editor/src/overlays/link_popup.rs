@@ -13,9 +13,30 @@ use crate::{
 
 use super::{
     OverlayEvent, OverlayHost, OverlayScene, Overlays, POPOVER_BORDER, POPOVER_EDGE_MARGIN,
-    POPOVER_GAP, Placement, Presence, TOOLBAR_PADDING, TOOLBAR_RADIUS, emit, icon, place,
-    place_popover,
+    POPOVER_GAP, Placement, Presence, TOOLBAR_PADDING, TOOLBAR_RADIUS, embed_view_kind_for_url,
+    emit, icon, place, place_popover,
 };
+
+/// Desktop hover delay before opening the inline link / `@reference` floating capsule (ms).
+pub const LINK_HOVER_DELAY_MS: f64 = 500.0;
+
+/// Compact domain + path preview for an inline URL (`https://www.affine.pro/docs/` -> `affine.pro/docs`).
+pub fn domain_preview(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let without_www = without_scheme
+        .strip_prefix("www.")
+        .unwrap_or(without_scheme);
+    let clean = without_www.trim_end_matches('/');
+    if clean.is_empty() {
+        trimmed.to_string()
+    } else {
+        clean.to_string()
+    }
+}
 
 /// Target inspected by the lightweight link / reference capsule.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +52,10 @@ pub enum LinkPopupTarget {
         utf16_offset: usize,
         page_id: String,
         title: String,
+        /// False when inside `affine:table` or `affine:database` (`reference/configs/toolbar.ts:220`).
+        can_convert: bool,
+        /// False when self-referencing, targeting a node (`params`), or inside `edgeless-text` / `embed-synced-doc`.
+        can_embed: bool,
     },
 }
 
@@ -41,14 +66,14 @@ impl LinkPopupTarget {
         }
     }
 
-    pub fn display_label(&self) -> &str {
+    pub fn display_label(&self) -> String {
         match self {
-            Self::Link { url, .. } => url.as_str(),
+            Self::Link { url, .. } => domain_preview(url),
             Self::Reference { title, .. } => {
                 if title.is_empty() {
-                    "Untitled"
+                    "Untitled".to_string()
                 } else {
-                    title.as_str()
+                    title.clone()
                 }
             }
         }
@@ -60,8 +85,10 @@ impl LinkPopupTarget {
 pub enum LinkPopupAction {
     Open,
     Edit,
+    EditAlias,
     Copy,
     ConvertToCard,
+    ConvertToEmbed,
     Unlink,
 }
 
@@ -130,20 +157,48 @@ impl Overlays {
         }
     }
 
+    fn actions_width_for_target(target: &LinkPopupTarget, readonly: bool, touch: bool) -> f32 {
+        if readonly {
+            // Open (54) + Copy (42) + gap
+            return 54.0 + 42.0 + 6.0;
+        }
+        match target {
+            LinkPopupTarget::Reference {
+                can_convert,
+                can_embed,
+                ..
+            } => {
+                let mut w = 54.0 + 42.0 + 42.0 + 54.0 + 14.0;
+                if !touch && *can_convert {
+                    w += 42.0 + 4.0;
+                    if *can_embed {
+                        w += 48.0 + 4.0;
+                    }
+                }
+                w
+            }
+            LinkPopupTarget::Link { url, .. } => {
+                let mut w = 54.0 + 38.0 + 42.0 + 48.0 + 14.0;
+                if !touch {
+                    w += 42.0 + 4.0;
+                    if embed_view_kind_for_url(url).is_some() {
+                        w += 48.0 + 4.0;
+                    }
+                }
+                w
+            }
+        }
+    }
+
     fn compute_link_popup_rect(popup: &LinkPopupState, scene: &OverlayScene<'_>) -> FlowRect {
         let anchor = scene.world_to_screen(&popup.anchor_world);
         let viewport = scene.popover_viewport();
         let touch = scene.form_factor != crate::block_flow::FormFactor::Desktop;
         let btn_h = if touch { 32.0 } else { 26.0 };
         let pad = TOOLBAR_PADDING;
-        let is_ref = matches!(popup.target, LinkPopupTarget::Reference { .. });
         let label_text = popup.target.display_label();
-        let est_label_w = (label_text.chars().count() as f32 * 7.6 + 20.0).clamp(64.0, 172.0);
-        let actions_w = if is_ref {
-            54.0 + 44.0 + 44.0 + 54.0 + 12.0
-        } else {
-            54.0 + 42.0 + 44.0 + 48.0 + 12.0
-        };
+        let est_label_w = (label_text.chars().count() as f32 * 7.6 + 20.0).clamp(64.0, 160.0);
+        let actions_w = Self::actions_width_for_target(&popup.target, scene.page_readonly, touch);
         let raw_w = 2.0 * (pad + POPOVER_BORDER) + est_label_w + 13.0 + actions_w;
         let max_w = (viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(180.0);
         let width = raw_w.min(max_w).round();
@@ -178,9 +233,7 @@ impl Overlays {
     }
 
     /// True if `(x, y)` is inside the open link popup rect or the small hover bridge
-    /// connecting it to its anchor rect (computing placement on the fly if `rect` has not yet
-    /// painted its first frame). If the popup just started fading from hover and the pointer
-    /// re-enters it while still visible, promotes it back to open so clicks never fall through.
+    /// connecting it to its anchor rect.
     pub fn retain_or_reopen_link_popup_on_hover(
         &mut self,
         scene: &OverlayScene<'_>,
@@ -227,7 +280,6 @@ impl Overlays {
         now_ms: f64,
         cx: &mut Context<V>,
     ) -> Option<AnyElement> {
-        // Suppress while format toolbar, slash menu, or text field owns the anchor.
         if self.open_toolbar().is_some()
             || self.slash_menu().is_some()
             || self.linked_doc_menu().is_some()
@@ -257,30 +309,26 @@ impl Overlays {
         let btn_h = if touch { 32.0 } else { 26.0 };
         let pad = TOOLBAR_PADDING;
         let is_ref = matches!(popup.target, LinkPopupTarget::Reference { .. });
-        let label_text = popup.target.display_label().to_string();
-        let actions_w = if is_ref {
-            54.0 + 44.0 + 44.0 + 54.0 + 12.0
-        } else {
-            54.0 + 42.0 + 44.0 + 48.0 + 12.0
-        };
+        let label_text = popup.target.display_label();
+        let actions_w = Self::actions_width_for_target(&popup.target, scene.page_readonly, touch);
         let placed_rect = Self::compute_link_popup_rect(popup, scene);
         let label_w = (placed_rect.w - 2.0 * (pad + POPOVER_BORDER) - 13.0 - actions_w).max(36.0);
         popup.rect = Some(placed_rect);
+        let target_clone = popup.target.clone();
 
-        let hover = palette.hover;
-        let radius = TOOLBAR_RADIUS - TOOLBAR_PADDING;
+        let hover_bg = palette.hover;
         let make_btn = |id: &'static str,
                         snap_suffix: &'static str,
-                        text: &'static str,
-                        w: f32,
+                        label: &'static str,
+                        btn_w: f32,
                         action: LinkPopupAction,
                         cx: &mut Context<V>| {
             let mut el = div()
                 .id(id)
                 .flex_none()
-                .w(px(w))
+                .w(px(btn_w))
                 .h(px(btn_h))
-                .rounded(px(radius))
+                .rounded(px(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -295,12 +343,12 @@ impl Overlays {
                     SharedString::from(format!("overlay.link_popup.{snap_suffix}")),
                     Some("overlay.link_popup"),
                 )
-                .snapshot_text(text)
-                .child(text);
+                .snapshot_text(label)
+                .child(label);
             if interactive {
                 el = el
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
+                    .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(emit(cx, move |_: &ClickEvent| {
                         OverlayEvent::LinkPopupAction(action)
@@ -313,7 +361,7 @@ impl Overlays {
             .id("link-popup")
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(2.0))
             .p(px(pad))
             .rounded(px(TOOLBAR_RADIUS))
             .bg(palette.panel)
@@ -322,8 +370,8 @@ impl Overlays {
             .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
             .opacity(progress)
             .snapshot("overlay.link_popup", Some("root.canvas"))
-            .snapshot_focused(interactive)
-            .snapshot_text(label_text.clone());
+            .snapshot_focused(interactive);
+
         if interactive {
             root = root
                 .occlude()
@@ -331,25 +379,23 @@ impl Overlays {
                 .on_mouse_down_out(emit(cx, |_: &MouseDownEvent| OverlayEvent::CloseLinkPopup));
         }
 
-        let icon_name = if is_ref { "LinkedPageIcon" } else { "LinkIcon" };
+        let leading_icon = if is_ref { "LinkedPageIcon" } else { "LinkIcon" };
         root = root
             .child(
                 div()
-                    .flex_none()
-                    .w(px(label_w))
-                    .h(px(btn_h))
-                    .px(px(4.0))
                     .flex()
                     .items_center()
                     .gap(px(4.0))
+                    .px(px(6.0))
+                    .w(px(label_w))
+                    .h(px(btn_h))
                     .overflow_hidden()
                     .snapshot("overlay.link_popup.label", Some("overlay.link_popup"))
                     .snapshot_text(label_text.clone())
-                    .child(icon(icon_name, 14.0, palette.icon))
+                    .child(icon(leading_icon, 14.0, palette.icon))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(TYPOGRAPHY.font_xs_px))
@@ -367,25 +413,62 @@ impl Overlays {
                 cx,
             ));
 
-        if is_ref {
-            root = root
-                .child(make_btn(
-                    "link-popup-copy",
-                    "copy",
-                    "Copy",
-                    44.0,
-                    LinkPopupAction::Copy,
-                    cx,
-                ))
-                .child(make_btn(
-                    "link-popup-card",
-                    "card",
-                    "Card",
-                    44.0,
-                    LinkPopupAction::ConvertToCard,
-                    cx,
-                ))
-                .child(make_btn(
+        if scene.page_readonly {
+            root = root.child(make_btn(
+                "link-popup-copy",
+                "copy",
+                "Copy",
+                42.0,
+                LinkPopupAction::Copy,
+                cx,
+            ));
+            return Some(root.into_any_element());
+        }
+
+        match target_clone {
+            LinkPopupTarget::Reference {
+                can_convert,
+                can_embed,
+                ..
+            } => {
+                root = root
+                    .child(make_btn(
+                        "link-popup-alias",
+                        "alias",
+                        "Alias",
+                        42.0,
+                        LinkPopupAction::EditAlias,
+                        cx,
+                    ))
+                    .child(make_btn(
+                        "link-popup-copy",
+                        "copy",
+                        "Copy",
+                        42.0,
+                        LinkPopupAction::Copy,
+                        cx,
+                    ));
+                if !touch && can_convert {
+                    root = root.child(make_btn(
+                        "link-popup-card",
+                        "card",
+                        "Card",
+                        42.0,
+                        LinkPopupAction::ConvertToCard,
+                        cx,
+                    ));
+                    if can_embed {
+                        root = root.child(make_btn(
+                            "link-popup-embed",
+                            "embed",
+                            "Embed",
+                            48.0,
+                            LinkPopupAction::ConvertToEmbed,
+                            cx,
+                        ));
+                    }
+                }
+                root = root.child(make_btn(
                     "link-popup-unlink",
                     "unlink",
                     "Remove",
@@ -393,25 +476,46 @@ impl Overlays {
                     LinkPopupAction::Unlink,
                     cx,
                 ));
-        } else {
-            root = root
-                .child(make_btn(
-                    "link-popup-edit",
-                    "edit",
-                    "Edit",
-                    42.0,
-                    LinkPopupAction::Edit,
-                    cx,
-                ))
-                .child(make_btn(
-                    "link-popup-copy",
-                    "copy",
-                    "Copy",
-                    44.0,
-                    LinkPopupAction::Copy,
-                    cx,
-                ))
-                .child(make_btn(
+            }
+            LinkPopupTarget::Link { url, .. } => {
+                root = root
+                    .child(make_btn(
+                        "link-popup-edit",
+                        "edit",
+                        "Edit",
+                        38.0,
+                        LinkPopupAction::Edit,
+                        cx,
+                    ))
+                    .child(make_btn(
+                        "link-popup-copy",
+                        "copy",
+                        "Copy",
+                        42.0,
+                        LinkPopupAction::Copy,
+                        cx,
+                    ));
+                if !touch {
+                    root = root.child(make_btn(
+                        "link-popup-card",
+                        "card",
+                        "Card",
+                        42.0,
+                        LinkPopupAction::ConvertToCard,
+                        cx,
+                    ));
+                    if embed_view_kind_for_url(&url).is_some() {
+                        root = root.child(make_btn(
+                            "link-popup-embed",
+                            "embed",
+                            "Embed",
+                            48.0,
+                            LinkPopupAction::ConvertToEmbed,
+                            cx,
+                        ));
+                    }
+                }
+                root = root.child(make_btn(
                     "link-popup-unlink",
                     "unlink",
                     "Unlink",
@@ -419,6 +523,7 @@ impl Overlays {
                     LinkPopupAction::Unlink,
                     cx,
                 ));
+            }
         }
 
         Some(root.into_any_element())

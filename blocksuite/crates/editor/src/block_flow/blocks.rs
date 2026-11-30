@@ -253,16 +253,19 @@ impl FlowPass<'_> {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn code_body(
         &mut self,
         block_id: &str,
         language: &str,
         wrap: bool,
         explicit_line_number: Option<bool>,
+        collapsed: bool,
         text: &str,
         caption: &str,
         width: f32,
     ) -> BlockBody {
+        const CODE_COLLAPSED_LINES: usize = 8;
         let (pad_y, pad_x) = CODE_PADDING;
         let line_height = TYPOGRAPHY.font_xs_px + 8.0;
         let code_style = InlineStyle::new(
@@ -286,6 +289,14 @@ impl FlowPass<'_> {
         };
         let code_width = (width - code_x - pad_x).max(1.0);
 
+        let all_lines: Vec<&str> = text.split('\n').collect();
+        let is_collapsed_cut = collapsed && all_lines.len() > CODE_COLLAPSED_LINES;
+        let visible_lines = if is_collapsed_cut {
+            &all_lines[..CODE_COLLAPSED_LINES]
+        } else {
+            all_lines.as_slice()
+        };
+
         let mut prims = Vec::new();
         let mut y = pad_y;
         let mut code_pieces = Vec::new();
@@ -294,7 +305,7 @@ impl FlowPass<'_> {
         let mut widest_line = 0.0_f32;
         let highlighted_lines = crate::highlight::highlight_block_cached(block_id, language, text);
         let theme_mode = self.input.theme.mode();
-        for (index, line) in text.split('\n').enumerate() {
+        for (index, line) in visible_lines.iter().enumerate() {
             let hl_spans = highlighted_lines
                 .get(index)
                 .map(|hl| hl.spans.as_slice())
@@ -385,28 +396,54 @@ impl FlowPass<'_> {
                 dashed: false,
             },
         );
-        let label = if language.is_empty() {
-            "Plain Text"
-        } else {
-            language
-        };
+        if is_collapsed_cut {
+            // 3-band bottom gradient fade mask over the lower 36px of collapsed code blocks.
+            let fade_h = 36.0_f32.min(height * 0.4);
+            let band_h = (fade_h / 3.0).ceil();
+            for (i, alpha) in [0.28_f32, 0.62, 0.92].into_iter().enumerate() {
+                let by = (height - fade_h + i as f32 * band_h).max(0.0);
+                let bh = (height - by).min(band_h + 1.0).max(0.0);
+                prims.push(Prim::Quad {
+                    rect: FlowRect::new(0.0, by, width, bh),
+                    fill: Some(self.palette.code_background.opacity(alpha)),
+                    border: None,
+                    radius: if i == 2 { CODE_RADIUS } else { 0.0 },
+                    dashed: false,
+                });
+            }
+        }
+        let label_text = crate::overlays::display_code_language(language);
         let label_style = InlineStyle::new(
             FONT_SANS,
             TYPOGRAPHY.font_xs_px,
-            400.0,
+            500.0,
             self.palette.text_secondary,
         );
-        let label_layout = self.plain_inline(label, label_style, f32::MAX, 16.0, InlineAlign::Left);
+        let max_label_w = (width - 2.0 * pad_x).clamp(48.0, 132.0);
+        let text_max_w = (max_label_w - 14.0).max(24.0);
+        let truncated_label = truncate_to_width(self.window, &label_text, &label_style, text_max_w);
+        let label_layout = self.plain_inline(
+            &truncated_label.text,
+            label_style,
+            text_max_w,
+            16.0,
+            InlineAlign::Left,
+        );
         prims.push(Prim::Text {
             x: pad_x,
             y: 8.0,
             layout: label_layout,
-            clip: Some(FlowRect::new(
-                pad_x,
-                8.0,
-                (width - 2.0 * pad_x).max(0.0),
-                16.0,
-            )),
+            clip: Some(FlowRect::new(pad_x, 8.0, text_max_w, 16.0)),
+        });
+        prims.push(Prim::Icon {
+            rect: FlowRect::new(
+                pad_x + f32::from(truncated_label.width) + 3.0,
+                11.0,
+                10.0,
+                10.0,
+            ),
+            icon: IconPaint::named("ToggleDownIcon"),
+            color: self.palette.text_secondary,
         });
 
         let mut body = BlockBody {
@@ -616,12 +653,20 @@ impl FlowPass<'_> {
         url: &str,
         title: Option<&str>,
         description: Option<&str>,
+        card_style: Option<&str>,
         caption: &str,
         width: f32,
     ) -> BlockBody {
+        let style_kind = card_style.unwrap_or("horizontal");
+        let (card_w, card_h) = match style_kind {
+            "list" => (width, 48.0),
+            "vertical" => (width.min(360.0), 152.0),
+            "cube" => (width.min(168.0), 148.0),
+            _ => (width, BOOKMARK_HEIGHT),
+        };
         // 1px border plus the content's 12px padding.
         let pad = 13.0;
-        let inner = (width - 2.0 * pad).max(1.0);
+        let inner = (card_w - 2.0 * pad).max(1.0);
         let host = host_name(url);
         let title = title.filter(|title| !title.is_empty()).unwrap_or(host);
         // Without a fetched description the card falls back to the address itself.
@@ -630,7 +675,7 @@ impl FlowPass<'_> {
             .unwrap_or(url);
 
         let mut prims = vec![Prim::Quad {
-            rect: FlowRect::new(0.0, 0.0, width, BOOKMARK_HEIGHT),
+            rect: FlowRect::new(0.0, 0.0, card_w, card_h),
             fill: Some(self.palette.background),
             border: Some(self.palette.card_border),
             radius: 8.0,
@@ -645,7 +690,7 @@ impl FlowPass<'_> {
             self.palette.text_primary,
         );
         let title_x = pad + 16.0 + 8.0;
-        let title_width = (width - title_x - pad).max(1.0);
+        let title_width = (card_w - title_x - pad).max(1.0);
         let title_text = truncate_to_width(self.window, title, &title_style, title_width)
             .text
             .to_string();
@@ -667,48 +712,50 @@ impl FlowPass<'_> {
             clip: None,
         });
 
-        // Description: at most two 20px lines.
-        let description_style = InlineStyle::new(
-            FONT_SANS,
-            TYPOGRAPHY.font_xs_px,
-            400.0,
-            self.palette.text_primary,
-        );
-        let description_y = pad + 22.0 + 4.0;
-        prims.push(Prim::Text {
-            x: pad,
-            y: description_y,
-            layout: self.plain_inline(
-                description,
-                description_style,
-                inner,
-                20.0,
-                InlineAlign::Left,
-            ),
-            clip: Some(FlowRect::new(pad, description_y, inner, 40.0)),
-        });
+        if style_kind != "list" {
+            // Description: at most two 20px lines.
+            let description_style = InlineStyle::new(
+                FONT_SANS,
+                TYPOGRAPHY.font_xs_px,
+                400.0,
+                self.palette.text_primary,
+            );
+            let description_y = pad + 22.0 + 4.0;
+            prims.push(Prim::Text {
+                x: pad,
+                y: description_y,
+                layout: self.plain_inline(
+                    description,
+                    description_style,
+                    inner,
+                    20.0,
+                    InlineAlign::Left,
+                ),
+                clip: Some(FlowRect::new(pad, description_y, inner, 40.0)),
+            });
 
-        // Address row pinned to the bottom padding edge.
-        let url_style = InlineStyle::new(
-            FONT_SANS,
-            TYPOGRAPHY.font_xs_px,
-            400.0,
-            self.palette.text_secondary,
-        );
-        let url_text = truncate_to_width(self.window, host, &url_style, inner)
-            .text
-            .to_string();
-        prims.push(Prim::Text {
-            x: pad,
-            y: BOOKMARK_HEIGHT - pad - 20.0,
-            layout: self.plain_inline(&url_text, url_style, inner, 20.0, InlineAlign::Left),
-            clip: None,
-        });
+            // Address row pinned to the bottom padding edge.
+            let url_style = InlineStyle::new(
+                FONT_SANS,
+                TYPOGRAPHY.font_xs_px,
+                400.0,
+                self.palette.text_secondary,
+            );
+            let url_text = truncate_to_width(self.window, host, &url_style, inner)
+                .text
+                .to_string();
+            prims.push(Prim::Text {
+                x: pad,
+                y: card_h - pad - 20.0,
+                layout: self.plain_inline(&url_text, url_style, inner, 20.0, InlineAlign::Left),
+                clip: None,
+            });
+        }
 
         let mut body = BlockBody {
             kind: FlowKind::Bookmark,
             width,
-            height: BOOKMARK_HEIGHT,
+            height: card_h,
             margin_top: CARD_BLOCK_MARGIN,
             margin_bottom: CARD_BLOCK_MARGIN,
             plain: title.to_string(),

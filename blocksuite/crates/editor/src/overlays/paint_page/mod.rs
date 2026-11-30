@@ -1,13 +1,16 @@
 mod controls;
 mod geometry;
 mod handle;
+mod media_controls;
 
 pub(crate) use geometry::align_glyph;
 pub(super) use geometry::{
-    add_block_button_rect, caret_world_rect, drag_handle_rect, emit, hover_block, icon, place,
-    text_len,
+    add_block_button_rect, caret_world_rect, drag_handle_rect, emit, hover_block, icon,
+    icon_rotated, place, text_len,
 };
-pub use geometry::{block_text, bounding_rect, find_parent, shared_alignment};
+pub use geometry::{
+    block_selection_visual_rects, block_text, bounding_rect, find_parent, shared_alignment,
+};
 
 use blocksuite_playground_doc::{read::BlockContent, schema::ListType};
 use ui::{
@@ -222,7 +225,10 @@ impl Overlays {
                             _ => None,
                         })
                         .unwrap_or_default();
-                    let event = OverlayEvent::OpenEquationEditor {
+                    let already_selected =
+                        scene.selected_latex_block == Some(block.block_id.as_str());
+                    let select_ev = OverlayEvent::SelectBlock(block.block_id.clone());
+                    let open_ev = OverlayEvent::OpenEquationEditor {
                         target: EquationTarget::Block {
                             block_id: block.block_id.clone(),
                         },
@@ -235,12 +241,36 @@ impl Overlays {
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover_bg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
+                        .on_click(emit(cx, move |ev: &ClickEvent| {
+                            if already_selected || ev.click_count() >= 2 {
+                                open_ev.clone()
+                            } else {
+                                select_ev.clone()
+                            }
+                        }));
                     if hovered {
                         element = element.bg(hover_bg);
                     }
                     elements.push(element.into_any_element());
                 }
+                FlowKind::Bookmark => self.push_bookmark_controls(
+                    block,
+                    rect,
+                    scene,
+                    viewport,
+                    palette,
+                    cx,
+                    &mut elements,
+                ),
+                FlowKind::Callout => self.push_callout_controls(
+                    block,
+                    rect,
+                    scene,
+                    viewport,
+                    palette,
+                    cx,
+                    &mut elements,
+                ),
                 FlowKind::Table => {
                     let table_cells = scene.snapshot.block(&block.block_id).and_then(|n| match &n
                         .content
@@ -413,33 +443,61 @@ impl Overlays {
                 _ => {}
             }
             if let Some(body_text) = &block.body.text {
-                for deco in body_text.layout.decorations() {
-                    if let DecorationKind::LatexChip(latex) = &deco.kind {
-                        let chip_rect = FlowRect::new(
-                            rect.x + body_text.x + f32::from(deco.bounds.origin.x),
-                            rect.y + body_text.y + f32::from(deco.bounds.origin.y),
-                            f32::from(deco.bounds.size.width),
-                            f32::from(deco.bounds.size.height),
-                        );
-                        if !viewport.intersects(&chip_rect) {
-                            continue;
+                let is_desktop = scene.form_factor == crate::block_flow::FormFactor::Desktop;
+                for (deco_idx, deco) in body_text.layout.decorations().iter().enumerate() {
+                    let chip_rect = FlowRect::new(
+                        rect.x + body_text.x + f32::from(deco.bounds.origin.x),
+                        rect.y + body_text.y + f32::from(deco.bounds.origin.y),
+                        f32::from(deco.bounds.size.width),
+                        f32::from(deco.bounds.size.height),
+                    );
+                    if !viewport.intersects(&chip_rect) {
+                        continue;
+                    }
+                    match &deco.kind {
+                        DecorationKind::LatexChip(latex) => {
+                            let event = OverlayEvent::OpenEquationEditor {
+                                target: EquationTarget::Inline {
+                                    block_id: block.block_id.clone(),
+                                    utf16_offset: deco.source_utf16.start,
+                                },
+                                initial: latex.clone(),
+                            };
+                            let element = place(viewport.to_local(&chip_rect))
+                                .id(SharedString::from(format!(
+                                    "inline-latex-{}-{}-{deco_idx}",
+                                    block.block_id, deco.source_utf16.start
+                                )))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
+                            elements.push(element.into_any_element());
                         }
-                        let event = OverlayEvent::OpenEquationEditor {
-                            target: EquationTarget::Inline {
-                                block_id: block.block_id.clone(),
-                                utf16_offset: deco.source_utf16.start,
-                            },
-                            initial: latex.clone(),
-                        };
-                        let element = place(viewport.to_local(&chip_rect))
-                            .id(SharedString::from(format!(
-                                "inline-latex-{}-{}",
-                                block.block_id, deco.source_utf16.start
-                            )))
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
-                        elements.push(element.into_any_element());
+                        DecorationKind::Link(_) if is_desktop => {
+                            let element = place(viewport.to_local(&chip_rect))
+                                .id(SharedString::from(format!(
+                                    "inline-link-hover-{}-{}-{deco_idx}",
+                                    block.block_id, deco.source_utf16.start
+                                )))
+                                .cursor_pointer();
+                            elements.push(element.into_any_element());
+                        }
+                        DecorationKind::ReferenceChip(_) if is_desktop => {
+                            let hover_bg = palette.hover;
+                            let border_hot = palette.icon;
+                            let element = place(viewport.to_local(&chip_rect))
+                                .id(SharedString::from(format!(
+                                    "inline-ref-hover-{}-{}-{deco_idx}",
+                                    block.block_id, deco.source_utf16.start
+                                )))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(hover_bg).border_b_1().border_color(border_hot)
+                                });
+                            elements.push(element.into_any_element());
+                        }
+                        _ => {}
                     }
                 }
             }

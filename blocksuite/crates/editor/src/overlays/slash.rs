@@ -55,6 +55,8 @@ pub struct SlashContext {
     pub in_edgeless_text: bool,
     /// True when editing inside an Edgeless canvas container (Note or EdgelessText).
     pub in_edgeless_canvas: bool,
+    /// True on touch form factors so `H4–H6` render flatly instead of collapsing into a submenu.
+    pub flatten_submenus: bool,
 }
 
 /// What a slash menu item turns the anchor block into, inserts, or executes on the block.
@@ -255,7 +257,7 @@ pub fn slash_entries_in_context(
         can_pick_attachments,
         context,
     );
-    if !query.trim().is_empty() {
+    if !query.trim().is_empty() || context.flatten_submenus {
         return items.into_iter().map(SlashEntry::Item).collect();
     }
     let mut entries = Vec::with_capacity(items.len());

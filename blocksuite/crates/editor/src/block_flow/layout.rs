@@ -479,6 +479,35 @@ impl<'a> FlowPass<'a> {
                 .image_resize_preview
                 .filter(|(id, _, _)| *id == node.id)
                 .map(|(_, w, h)| (w.to_bits(), h.to_bits()));
+            let extra_prop_sig: u8 = match &node.content {
+                BlockContent::Bookmark { .. } => {
+                    match node.props.get("prop:style").and_then(|v| v.as_str()) {
+                        Some("list") => 1,
+                        Some("vertical") => 2,
+                        Some("cube") => 3,
+                        _ => 0,
+                    }
+                }
+                BlockContent::Code { .. } => {
+                    let ln = match node.props.get("prop:lineNumber").and_then(|v| v.as_bool()) {
+                        None => 0,
+                        Some(false) => 1,
+                        Some(true) => 2,
+                    };
+                    let col = u8::from(
+                        node.props
+                            .get("prop:collapsed")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    );
+                    ln | (col << 2)
+                }
+                BlockContent::Callout { .. } => match node.children.first().map(|c| &c.content) {
+                    Some(BlockContent::Paragraph { kind, .. }) => (*kind as u8).wrapping_add(1),
+                    _ => 0,
+                },
+                _ => 0,
+            };
             let fingerprint = (
                 &node.content,
                 node.children.is_empty(),
@@ -497,6 +526,7 @@ impl<'a> FlowPass<'a> {
                     embed_card_state,
                     local_collapsed,
                     image_preview_sig,
+                    extra_prop_sig,
                 ),
             );
             let body = self.body(&node.id, &fingerprint, |pass| {
@@ -541,8 +571,8 @@ impl<'a> FlowPass<'a> {
             if shows_children && !node.children.is_empty() {
                 if is_callout {
                     // Horizontal callout layout (`callout-block-styles.ts`):
-                    // emoji sits at `(x + 10, block_top + 5)` and child content starts on the
-                    // SAME row at `(x + 44, block_top + 5)` with width `width - 54`.
+                    // emoji sits at `(x + 12, block_top + 10)` and child content starts on the
+                    // SAME row at `(x + 46, block_top + 10)` with width `width - 58`.
                     let pad_top = super::rich_blocks::CALLOUT_PAD_Y;
                     let pad_x = super::rich_blocks::CALLOUT_PAD_X;
                     let content_indent = pad_x

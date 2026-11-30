@@ -497,6 +497,20 @@ pub fn register_web_font(bytes: &[u8]) -> Result<(), wasm_bindgen::JsError> {
 
 /// Opens the fullscreen playground window on the page canvas.
 ///
+/// Generate a random 53-bit CRDT client id for a new live room session.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn fresh_client_id() -> u64 {
+    blocksuite_playground_doc::random_client_id()
+}
+
+/// Generate a random 53-bit CRDT client id for a new live room session on Wasm.
+#[cfg(target_family = "wasm")]
+pub(crate) fn fresh_client_id() -> u64 {
+    blocksuite_playground_doc::client_id_from_seed(
+        (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64,
+    )
+}
+
 /// The standalone playground page calls this after it registered its fonts with
 /// [`register_web_font`]. It throws before it starts the application when the
 /// fonts miss a required family. The Web thin host (`/host/`) loads the same

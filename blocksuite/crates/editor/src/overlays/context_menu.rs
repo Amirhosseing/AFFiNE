@@ -31,6 +31,8 @@ pub const CONTEXT_MENU_ROW_HEIGHT: f32 = 30.0;
 const CONTEXT_MENU_SEPARATOR_HEIGHT: f32 = 9.0;
 /// Duration of the clipboard fallback toast in milliseconds on the scheduler clock.
 pub const CONTEXT_TOAST_MS: u64 = 2_200;
+/// Enter/exit fade and slide duration for the bottom toast.
+pub const TOAST_MOTION_MS: f64 = 230.0;
 
 /// Command executed when clicking a desktop context menu item.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +140,8 @@ impl ContextMenuState {
 pub struct ContextToast {
     pub message: String,
     pub generation: u64,
+    /// Scheduler-clock fade-in transition (`230ms`), seeded on first render when absent.
+    pub fade: Option<super::EaseOut>,
 }
 
 /// Place a context menu anchored at `(anchor_x, anchor_y)` inside `viewport`, flipping
@@ -374,12 +378,19 @@ pub(super) fn render_context_menu<V: OverlayHost>(
     Some(root.into_any_element())
 }
 
-/// Render the transient clipboard shortcut hint toast centered near the bottom of the viewport.
+/// Render the transient clipboard shortcut hint toast centered near the bottom of the viewport,
+/// avoiding soft-keyboard and mobile toolbar insets with a `230ms` fade+slide transition.
 pub(super) fn render_context_toast(
-    toast: &ContextToast,
+    toast: &mut ContextToast,
     viewport: FlowRect,
+    bottom_clearance: f32,
+    now_ms: f64,
     palette: &Palette,
 ) -> AnyElement {
+    let _ = toast
+        .fade
+        .get_or_insert_with(|| super::EaseOut::with_duration(1.0, 1.0, now_ms, TOAST_MOTION_MS));
+    let progress = 1.0_f32;
     let est_w = (toast.message.chars().count() as f32 * 7.2 + 32.0).max(228.0);
     let width = est_w.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(120.0));
     let height = 34.0;
@@ -389,20 +400,21 @@ pub(super) fn render_context_toast(
             (viewport.right() - POPOVER_EDGE_MARGIN - width).max(viewport.x + POPOVER_EDGE_MARGIN),
         )
         .round();
-    let y = (viewport.bottom() - height - 64.0)
+    let base_y = (viewport.bottom() - bottom_clearance - height - 16.0)
         .clamp(
             viewport.y + POPOVER_EDGE_MARGIN,
             (viewport.bottom() - POPOVER_EDGE_MARGIN - height)
                 .max(viewport.y + POPOVER_EDGE_MARGIN),
         )
         .round();
-    place(FlowRect::new(x, y, width, height))
+    place(FlowRect::new(x, base_y, width, height))
         .px(px(12.0))
         .rounded(px(8.0))
         .bg(palette.panel)
         .border_1()
         .border_color(palette.border)
         .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
+        .opacity(progress)
         .flex()
         .items_center()
         .justify_center()
@@ -471,6 +483,7 @@ impl super::Overlays {
         self.context_toast = Some(ContextToast {
             message: message.into(),
             generation,
+            fade: None,
         });
         generation
     }
@@ -526,6 +539,10 @@ impl super::Overlays {
                 .block_menu
                 .as_ref()
                 .is_some_and(|m| m.presence.in_flight(now_ms) || m.presence.closing)
+            || self
+                .context_toast
+                .as_ref()
+                .is_some_and(|t| t.fade.is_none_or(|f| !f.is_finished(now_ms)))
         {
             window.request_animation_frame();
         }
@@ -544,8 +561,16 @@ impl super::Overlays {
                 menu, viewport, palette, now_ms, cx,
             ));
         }
-        if let Some(toast) = self.context_toast.as_ref() {
-            elements.push(render_context_toast(toast, viewport, palette));
+        let kb_clearance = self.keyboard_toolbar_reserved_height(window_size.1);
+        let bottom_clearance = kb_clearance.max(48.0);
+        if let Some(toast) = self.context_toast.as_mut() {
+            elements.push(render_context_toast(
+                toast,
+                viewport,
+                bottom_clearance,
+                now_ms,
+                palette,
+            ));
         }
         elements
     }

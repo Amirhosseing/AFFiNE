@@ -224,7 +224,15 @@ impl PlaygroundView {
                     transform,
                     &local_collapsed,
                 );
-                self.overlays.popovers(&scene, palette, now_ms, window, cx)
+                let mut out = self.overlays.popovers(&scene, palette, now_ms, window, cx);
+                out.extend(self.overlays.render_lightbox(
+                    &scene,
+                    &self.images,
+                    palette,
+                    now_ms,
+                    cx,
+                ));
+                out
             }
         } else {
             Vec::new()

@@ -51,76 +51,6 @@ impl PlaygroundView {
         self.editor.selection.as_ref()?.snapshot(self.page()?).ok()
     }
 
-    /// Focus a trailing empty paragraph or append a new empty paragraph below the last block
-    /// when the user clicks empty canvas space below the page's final block.
-    pub(super) fn handle_click_below_last_block(
-        &mut self,
-        last: &crate::block_flow::FlowBlock,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.page_readonly {
-            return;
-        }
-        self.commit_active_preedit(window, cx);
-        if matches!(last.body.kind, FlowKind::Paragraph(_)) && last.body.plain.is_empty() {
-            self.select_document_range(
-                DocumentSelection::caret(DocPoint::new(&last.block_id, 0)),
-                window,
-                cx,
-            );
-            window.request_virtual_keyboard();
-            return;
-        }
-        let note_id = self.snapshot.as_ref().and_then(|snap| {
-            let root = snap.root.as_ref()?;
-            // Prefer the Page-visible note owning `last.block_id`, never an edgeless-only note.
-            root.children
-                .iter()
-                .find(|c| c.is_page_visible_note() && c.walk().any(|n| n.id == last.block_id))
-                .or_else(|| root.children.iter().find(|c| c.is_page_visible_note()))
-                .map(|c| c.id.clone())
-        });
-        let Some(note_id) = note_id else {
-            return;
-        };
-        let before = self.selection_snapshot();
-        let new_id = self.fresh_block_id();
-        let now_ms = self.now_ms(cx) as u64;
-        let commit = self.page_mut().ok().and_then(|page| {
-            let _ = page.stop_capturing();
-            let commit = page
-                .add_block(
-                    &new_id,
-                    BlockSpec::Paragraph {
-                        paragraph_type: ParagraphType::Text,
-                        text: String::new(),
-                    },
-                    Some(&note_id),
-                    None,
-                    now_ms,
-                )
-                .ok()
-                .flatten();
-            if commit.is_some()
-                && let Some(before) = before
-            {
-                let _ = page.set_undo_selection_snapshot(before);
-            }
-            let _ = page.stop_capturing();
-            commit
-        });
-        if commit.is_some() {
-            self.did_edit(commit, None, window, cx);
-            self.select_document_range(
-                DocumentSelection::caret(DocPoint::new(&new_id, 0)),
-                window,
-                cx,
-            );
-            window.request_virtual_keyboard();
-        }
-    }
-
     /// Carry out one overlay edit as a single undo step and publish it.
     pub(super) fn run_overlay_edit(
         &mut self,
@@ -142,17 +72,40 @@ impl PlaygroundView {
                     .selection
                     .as_ref()
                     .map(|sel| sel.focus.block_id.clone())
+                    .or_else(|| self.editor.block_selection.first().cloned())
                 else {
                     return Ok(());
                 };
                 self.run_slash_command(&block_id, command, false, window, cx)
             }
             DocEdit::ColorMark { key, value } => self.format_color_mark(key, value, window, cx),
-            DocEdit::Align(align) => self.format_selection(Some(align), None, window, cx),
+            DocEdit::Align(align) => {
+                if self.editor.selection.is_some() {
+                    self.format_selection(Some(align), None, window, cx)
+                } else {
+                    self.align_block_selection(align, window, cx)
+                }
+            }
             DocEdit::Link {
                 url,
                 expected_prev_url,
-            } => self.format_selection(None, Some((url, expected_prev_url)), window, cx),
+                expected_prev_text,
+                display_text,
+            } => self.apply_link_with_display_text(
+                url,
+                expected_prev_url,
+                expected_prev_text,
+                display_text,
+                window,
+                cx,
+            ),
+            DocEdit::InlineEquationFromSelection => {
+                self.run_inline_equation_from_selection(window, cx)
+            }
+            DocEdit::CreateLinkedDocFromSelection => {
+                self.run_create_linked_doc_from_selection(window, cx)
+            }
+            DocEdit::FormatMore(action) => self.run_format_more(action, window, cx),
             DocEdit::Equation { target, latex } => {
                 self.equation_snapshot = None;
                 match &target {
@@ -255,6 +208,79 @@ impl PlaygroundView {
                 self.editor.last_typing = None;
                 self.did_edit(commit, None, window, cx);
                 self.editor.reveal = false;
+                Ok(())
+            }
+            DocEdit::SetCalloutIcon { block_id, unicode } => {
+                let before = self.selection_snapshot();
+                let page = self.page_mut()?;
+                page.stop_capturing()?;
+                let commit = page.set_block_prop(
+                    &block_id,
+                    "prop:icon",
+                    blocksuite_playground_doc::schema::callout_icon_value(&unicode),
+                    now,
+                )?;
+                if commit.is_some()
+                    && let Some(before) = before
+                {
+                    page.set_undo_selection_snapshot(before)?;
+                }
+                page.stop_capturing()?;
+                self.editor.last_typing = None;
+                self.did_edit(commit, None, window, cx);
+                self.editor.reveal = false;
+                Ok(())
+            }
+            DocEdit::SetReferenceAlias {
+                block_id,
+                utf16_offset,
+                page_id,
+                alias,
+            } => {
+                let Some(mut ref_obj) = self
+                    .page()
+                    .and_then(|p| p.read_editable_text(&block_id).ok())
+                    .and_then(|(doc_text, _)| {
+                        super::view_link_popup::reference_object_at(
+                            &doc_text,
+                            utf16_offset,
+                            &page_id,
+                        )
+                    })
+                else {
+                    return Ok(());
+                };
+                match alias.filter(|t| !t.is_empty()) {
+                    Some(title) => {
+                        ref_obj.insert("title".to_string(), Any::String(title));
+                    }
+                    None => {
+                        ref_obj.remove("title");
+                    }
+                }
+                let prop_key = self.editable_prop_for_block(&block_id);
+                let before = self.selection_snapshot();
+                let page = self.page_mut()?;
+                page.stop_capturing()?;
+                let commit = page.format_text(
+                    &block_id,
+                    prop_key,
+                    utf16_offset as u64,
+                    1,
+                    TextAttributes::from([(
+                        "reference".to_string(),
+                        Any::Object(Box::new(ref_obj)),
+                    )]),
+                    now,
+                )?;
+                if commit.is_some()
+                    && let Some(before) = before
+                {
+                    page.set_undo_selection_snapshot(before)?;
+                }
+                page.stop_capturing()?;
+                self.editor.last_typing = None;
+                self.did_edit(commit, Some(&block_id), window, cx);
                 Ok(())
             }
             DocEdit::ReorderMany {

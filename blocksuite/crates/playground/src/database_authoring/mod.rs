@@ -324,6 +324,11 @@ impl PlaygroundView {
                 block_id, local_x, local_y, click_x, pos_x, pos_y, None,
             );
             let st = self.flow.database_state.state_for(block_id);
+            let dismissed_calendar_inline = st
+                .authoring
+                .active_cell
+                .as_ref()
+                .is_some_and(|ed| ed.calendar_day_index.is_some());
             if st.authoring.column_menu.is_some()
                 || st.authoring.active_cell.is_some()
                 || st.authoring.toolbar_panel.is_some()
@@ -335,6 +340,9 @@ impl PlaygroundView {
                 self.sync_database_authoring_input(window, cx);
                 self.env_rev += 1;
                 cx.notify();
+                if dismissed_calendar_inline {
+                    return true;
+                }
             }
             return false;
         };

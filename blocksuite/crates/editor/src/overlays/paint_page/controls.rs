@@ -1,7 +1,7 @@
 //! Interactive Page-layer controls for `affine:code` (Copy, Wrap, Preview)
 //! and `affine:embed-*` external embed cards (real block selection + external URL open).
 
-use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind, TextAlign as BlockAlign};
+use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind};
 use ui::{
     AnyElement, ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString, prelude::*, px,
 };
@@ -14,8 +14,8 @@ use crate::{
 };
 
 use super::{
-    CONTROL_HIT_SIZE, COPY_BUTTON_INSET, COPY_BUTTON_SIZE, ImageResizeSide, OverlayEvent,
-    OverlayHost, OverlayScene, Overlays, emit, icon, place,
+    COPY_BUTTON_INSET, COPY_BUTTON_SIZE, OverlayEvent, OverlayHost, OverlayScene, Overlays, emit,
+    icon, place,
 };
 
 fn check_icon_glyph(color: Hsla) -> AnyElement {
@@ -57,32 +57,108 @@ impl Overlays {
         let copied = self.copied_block() == Some(block.block_id.as_str());
         let focused = scene.focused_code_block == Some(block.block_id.as_str());
         let touch_browse = scene.form_factor != crate::block_flow::FormFactor::Desktop;
-        let (code_lang, code_wrap) = scene
-            .snapshot
-            .block(&block.block_id)
-            .and_then(|n| match &n.content {
-                BlockContent::Code { language, wrap, .. } => Some((language.as_str(), *wrap)),
-                _ => None,
-            })
-            .unwrap_or(("", false));
+        let (code_lang, code_wrap, code_line_number, code_collapsed, code_line_count, has_caption) =
+            scene
+                .snapshot
+                .block(&block.block_id)
+                .and_then(|n| match &n.content {
+                    BlockContent::Code {
+                        language,
+                        wrap,
+                        text,
+                        caption,
+                    } => Some((
+                        language.as_str(),
+                        *wrap,
+                        n.props
+                            .get("prop:lineNumber")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(!touch_browse),
+                        n.props
+                            .get("prop:collapsed")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        text.split('\n').count(),
+                        !caption.is_empty(),
+                    )),
+                    _ => None,
+                })
+                .unwrap_or(("", false, !touch_browse, false, 0, false));
         let preview_kind = CodePreviewKind::from_language(code_lang)
             .filter(|k| crate::block_flow::code_preview_supported(*k));
         if !hovered && !copied && !focused && !touch_browse && preview_kind.is_none() {
             return;
         }
         let subtle = touch_browse && !hovered && !focused && !copied;
-        // Fixed 28x28 button geometry: swaps CopyIcon -> CheckIcon in place so adjacent
-        // Wrap / Preview buttons never shift horizontally when copied.
+        // Left-top clickable language switcher button (`page.block.<id>.language`), capped on
+        // narrow viewports so it never overlaps the first line of code or top-right buttons.
+        let touch_hit = scene.form_factor != crate::block_flow::FormFactor::Desktop;
+        if !scene.page_readonly {
+            let (_, pad_x) = crate::block_flow::CODE_PADDING;
+            let lang_w = (rect.w - 2.0 * pad_x).clamp(56.0, 124.0);
+            let lang_h = if touch_hit { 44.0 } else { 24.0 };
+            let lang_y = if touch_hit {
+                (rect.y - 6.0).max(0.0)
+            } else {
+                rect.y + 4.0
+            };
+            let lang_rect = FlowRect::new(rect.x + pad_x - 4.0, lang_y, lang_w, lang_h);
+            if viewport.intersects(&lang_rect) {
+                let lang_ev = OverlayEvent::OpenCodeLangPicker(block.block_id.clone());
+                let lang_display = super::display_code_language(code_lang);
+                let mut lang_btn = place(viewport.to_local(&lang_rect))
+                    .id(SharedString::from(format!("code-lang-{}", block.block_id)))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_filled))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(emit(cx, move |_: &ClickEvent| lang_ev.clone()));
+                if viewport.fully_visible(&lang_rect) {
+                    lang_btn = lang_btn
+                        .snapshot(
+                            SharedString::from(format!("{}.language", block.snapshot_id)),
+                            Some(PAGE_SURFACE_ID),
+                        )
+                        .snapshot_text(lang_display);
+                }
+                elements.push(lang_btn.into_any_element());
+            }
+        }
+        // Fixed 28x28 visual box inside a 44x44 touch hit target on touch hosts: swaps
+        // CopyIcon -> CheckIcon in place so adjacent Wrap / Preview buttons never shift.
         let width = COPY_BUTTON_SIZE;
-        let target = FlowRect::new(
+        let visual_copy = FlowRect::new(
             rect.right() - COPY_BUTTON_INSET - width,
             rect.y + COPY_BUTTON_INSET,
             width,
             COPY_BUTTON_SIZE,
         );
+        let hit_pad = if touch_hit { 8.0 } else { 0.0 };
+        let target = FlowRect::new(
+            visual_copy.x - hit_pad,
+            visual_copy.y - hit_pad,
+            visual_copy.w + 2.0 * hit_pad,
+            visual_copy.h + 2.0 * hit_pad,
+        );
         let event = OverlayEvent::CopyCode(block.block_id.clone());
-        let mut element = place(viewport.to_local(&target))
-            .id(SharedString::from(format!("copy-{}", block.block_id)))
+        let glyph = if copied {
+            check_icon_glyph(palette.brand).into_any_element()
+        } else {
+            icon(
+                "CopyIcon",
+                16.0,
+                if subtle {
+                    palette.icon.opacity(0.55)
+                } else {
+                    palette.icon
+                },
+            )
+            .into_any_element()
+        };
+        let pill = ui::div()
+            .flex_none()
+            .w(px(width))
+            .h(px(COPY_BUTTON_SIZE))
             .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
             .bg(if copied {
                 palette.brand.opacity(0.14)
@@ -102,11 +178,18 @@ impl Overlays {
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
             .hover(move |style| style.bg(hover_filled))
+            .child(glyph);
+        let mut element = place(viewport.to_local(&target))
+            .id(SharedString::from(format!("copy-{}", block.block_id)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
-        if viewport.fully_visible(&target) {
+            .on_click(emit(cx, move |_: &ClickEvent| event.clone()))
+            .child(pill);
+        if viewport.fully_visible(&visual_copy) {
             element = element
                 .snapshot(
                     SharedString::from(format!("{}.copy", block.snapshot_id)),
@@ -115,29 +198,24 @@ impl Overlays {
                 .snapshot_focused(copied || focused)
                 .snapshot_text(if copied { "Copied" } else { "Copy" });
         }
-        let element = if copied {
-            element.child(check_icon_glyph(palette.brand))
-        } else {
-            element.child(icon(
-                "CopyIcon",
-                16.0,
-                if subtle {
-                    palette.icon.opacity(0.55)
-                } else {
-                    palette.icon
-                },
-            ))
-        };
         elements.push(element.into_any_element());
 
-        let mut cursor_x = target.x - 4.0;
+        let mut cursor_x = visual_copy.x - 4.0;
         let wrap_w = 46.0;
         if cursor_x - wrap_w >= rect.x + 96.0 {
             cursor_x -= wrap_w;
-            let wrap_rect = FlowRect::new(cursor_x, target.y, wrap_w, COPY_BUTTON_SIZE);
+            let wrap_hit_h = if touch_hit { 44.0 } else { COPY_BUTTON_SIZE };
+            let wrap_hit_y = if touch_hit {
+                visual_copy.y - 8.0
+            } else {
+                visual_copy.y
+            };
+            let wrap_rect = FlowRect::new(cursor_x, wrap_hit_y, wrap_w, wrap_hit_h);
             let wrap_ev = OverlayEvent::ToggleCodeWrap(block.block_id.clone());
-            let mut wrap_el = place(viewport.to_local(&wrap_rect))
-                .id(SharedString::from(format!("wrap-{}", block.block_id)))
+            let wrap_pill = ui::div()
+                .flex_none()
+                .w(px(wrap_w))
+                .h(px(COPY_BUTTON_SIZE))
                 .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
                 .bg(if code_wrap {
                     palette.brand.opacity(0.14)
@@ -153,7 +231,6 @@ impl Overlays {
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_pointer()
                 .hover(move |s| s.bg(hover_filled))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
@@ -162,10 +239,17 @@ impl Overlays {
                 } else {
                     palette.text_secondary
                 })
+                .child("Wrap");
+            let mut wrap_el = place(viewport.to_local(&wrap_rect))
+                .id(SharedString::from(format!("wrap-{}", block.block_id)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(emit(cx, move |_: &ClickEvent| wrap_ev.clone()))
-                .child("Wrap");
-            if viewport.fully_visible(&wrap_rect) {
+                .child(wrap_pill);
+            if viewport.fully_visible(&visual_copy) {
                 wrap_el = wrap_el
                     .snapshot(
                         SharedString::from(format!("{}.wrap", block.snapshot_id)),
@@ -176,6 +260,157 @@ impl Overlays {
             }
             elements.push(wrap_el.into_any_element());
             cursor_x -= 4.0;
+        }
+
+        // Desktop-only extra code controls: Line number (`#`), 8-line Collapse/Expand, Caption.
+        let narrow = touch_browse || rect.w < 460.0;
+        if !narrow && !scene.page_readonly {
+            let ln_w = 28.0;
+            if cursor_x - ln_w >= rect.x + 132.0 {
+                cursor_x -= ln_w;
+                let ln_rect = FlowRect::new(cursor_x, target.y, ln_w, COPY_BUTTON_SIZE);
+                let ln_ev = OverlayEvent::ToggleCodeLineNumber(block.block_id.clone());
+                let mut ln_el = place(viewport.to_local(&ln_rect))
+                    .id(SharedString::from(format!("lineno-{}", block.block_id)))
+                    .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
+                    .bg(if code_line_number {
+                        palette.brand.opacity(0.14)
+                    } else {
+                        palette.background
+                    })
+                    .border_1()
+                    .border_color(if code_line_number {
+                        palette.brand
+                    } else {
+                        palette.border
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_filled))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if code_line_number {
+                        palette.brand
+                    } else {
+                        palette.text_secondary
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(emit(cx, move |_: &ClickEvent| ln_ev.clone()))
+                    .child("#");
+                if viewport.fully_visible(&ln_rect) {
+                    ln_el = ln_el
+                        .snapshot(
+                            SharedString::from(format!("{}.line_number", block.snapshot_id)),
+                            Some(PAGE_SURFACE_ID),
+                        )
+                        .snapshot_focused(code_line_number)
+                        .snapshot_text("Line numbers");
+                }
+                elements.push(ln_el.into_any_element());
+                cursor_x -= 4.0;
+            }
+
+            if code_line_count > 8 || code_collapsed {
+                let fold_w = 56.0;
+                if cursor_x - fold_w >= rect.x + 132.0 {
+                    cursor_x -= fold_w;
+                    let fold_rect = FlowRect::new(cursor_x, target.y, fold_w, COPY_BUTTON_SIZE);
+                    let fold_ev = OverlayEvent::ToggleCodeCollapsed(block.block_id.clone());
+                    let fold_label = if code_collapsed { "Expand" } else { "Collapse" };
+                    let mut fold_el = place(viewport.to_local(&fold_rect))
+                        .id(SharedString::from(format!("fold-{}", block.block_id)))
+                        .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
+                        .bg(if code_collapsed {
+                            palette.brand.opacity(0.14)
+                        } else {
+                            palette.background
+                        })
+                        .border_1()
+                        .border_color(if code_collapsed {
+                            palette.brand
+                        } else {
+                            palette.border
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_filled))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if code_collapsed {
+                            palette.brand
+                        } else {
+                            palette.text_secondary
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(emit(cx, move |_: &ClickEvent| fold_ev.clone()))
+                        .child(fold_label);
+                    if viewport.fully_visible(&fold_rect) {
+                        fold_el = fold_el
+                            .snapshot(
+                                SharedString::from(format!("{}.collapse", block.snapshot_id)),
+                                Some(PAGE_SURFACE_ID),
+                            )
+                            .snapshot_focused(code_collapsed)
+                            .snapshot_text(fold_label);
+                    }
+                    elements.push(fold_el.into_any_element());
+                    cursor_x -= 4.0;
+                }
+            }
+
+            let cap_w = 28.0;
+            if cursor_x - cap_w >= rect.x + 132.0 {
+                cursor_x -= cap_w;
+                let cap_rect = FlowRect::new(cursor_x, target.y, cap_w, COPY_BUTTON_SIZE);
+                let cap_ev = OverlayEvent::OpenCaptionPrompt {
+                    block_id: block.block_id.clone(),
+                };
+                let mut cap_el = place(viewport.to_local(&cap_rect))
+                    .id(SharedString::from(format!("code-cap-{}", block.block_id)))
+                    .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
+                    .bg(if has_caption {
+                        palette.brand.opacity(0.14)
+                    } else {
+                        palette.background
+                    })
+                    .border_1()
+                    .border_color(if has_caption {
+                        palette.brand
+                    } else {
+                        palette.border
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_filled))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(emit(cx, move |_: &ClickEvent| cap_ev.clone()))
+                    .child(icon(
+                        "AddTextIcon",
+                        15.0,
+                        if has_caption {
+                            palette.brand
+                        } else {
+                            palette.icon
+                        },
+                    ));
+                if viewport.fully_visible(&cap_rect) {
+                    cap_el = cap_el
+                        .snapshot(
+                            SharedString::from(format!("{}.caption_btn", block.snapshot_id)),
+                            Some(PAGE_SURFACE_ID),
+                        )
+                        .snapshot_focused(has_caption)
+                        .snapshot_text("Caption");
+                }
+                elements.push(cap_el.into_any_element());
+                cursor_x -= 4.0;
+            }
         }
 
         if preview_kind.is_some() {
@@ -312,175 +547,6 @@ impl Overlays {
                 );
             }
             elements.push(act_btn.into_any_element());
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_image_controls<V: OverlayHost>(
-        &self,
-        block: &FlowBlock,
-        rect: FlowRect,
-        scene: &OverlayScene<'_>,
-        viewport: PageViewport,
-        palette: &Palette,
-        cx: &mut Context<V>,
-        elements: &mut Vec<AnyElement>,
-    ) {
-        let Some(img_local) = block.body.image_box() else {
-            return;
-        };
-        let img_world = img_local.translated(rect.x, rect.y);
-        let selected = scene.selected_image_block == Some(block.block_id.as_str());
-        let resizable = selected && !scene.page_readonly && block.body.is_resizable_image();
-
-        if viewport.intersects(&img_world) {
-            let card_rect = FlowRect::new(
-                img_world.x.round(),
-                img_world.y.round(),
-                img_world.w.round().max(CONTROL_HIT_SIZE),
-                img_world.h.round().max(CONTROL_HIT_SIZE),
-            );
-            let select_ev = OverlayEvent::SelectImageBlock(block.block_id.clone());
-            let mut card = place(viewport.to_local(&card_rect))
-                .id(SharedString::from(format!("image-card-{}", block.block_id)))
-                .cursor_pointer()
-                .when(resizable, |el| el.border_2().border_color(palette.brand))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(emit(cx, move |_: &ClickEvent| select_ev.clone()));
-            if viewport.fully_visible(&card_rect) {
-                card = card
-                    .snapshot(
-                        SharedString::from(format!("{}.image_card", block.snapshot_id)),
-                        Some(PAGE_SURFACE_ID),
-                    )
-                    .snapshot_focused(selected);
-            }
-            elements.push(card.into_any_element());
-        }
-
-        if !scene.page_readonly && block.body.height > img_local.bottom() + 1.0 {
-            let cap_y = (rect.y + img_local.bottom()).round();
-            let cap_h = (rect.bottom() - cap_y).max(CONTROL_HIT_SIZE).round();
-            let cap_rect = FlowRect::new(
-                rect.x.round(),
-                cap_y,
-                rect.w.round().max(CONTROL_HIT_SIZE),
-                cap_h,
-            );
-            if viewport.intersects(&cap_rect) {
-                let cap_ev = OverlayEvent::OpenCaptionPrompt {
-                    block_id: block.block_id.clone(),
-                };
-                let mut cap = place(viewport.to_local(&cap_rect))
-                    .id(SharedString::from(format!(
-                        "image-caption-{}",
-                        block.block_id
-                    )))
-                    .cursor(ui::CursorStyle::IBeam)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(emit(cx, move |_: &ClickEvent| cap_ev.clone()));
-                if viewport.fully_visible(&cap_rect) {
-                    cap = cap.snapshot(
-                        SharedString::from(format!("{}.caption", block.snapshot_id)),
-                        Some(PAGE_SURFACE_ID),
-                    );
-                }
-                elements.push(cap.into_any_element());
-            }
-        }
-
-        if resizable {
-            let img_align = scene
-                .snapshot
-                .block(&block.block_id)
-                .and_then(|n| match &n.content {
-                    BlockContent::Image { text_align, .. } => *text_align,
-                    _ => None,
-                })
-                .unwrap_or(BlockAlign::Center);
-            for (suffix, corner_x, corner_y, side, cursor) in [
-                (
-                    "resize_nw",
-                    img_world.x,
-                    img_world.y,
-                    ImageResizeSide::Left,
-                    ui::CursorStyle::ResizeUpLeftDownRight,
-                ),
-                (
-                    "resize_ne",
-                    img_world.right(),
-                    img_world.y,
-                    ImageResizeSide::Right,
-                    ui::CursorStyle::ResizeUpRightDownLeft,
-                ),
-                (
-                    "resize_sw",
-                    img_world.x,
-                    img_world.bottom(),
-                    ImageResizeSide::Left,
-                    ui::CursorStyle::ResizeUpRightDownLeft,
-                ),
-                (
-                    "resize_se",
-                    img_world.right(),
-                    img_world.bottom(),
-                    ImageResizeSide::Right,
-                    ui::CursorStyle::ResizeUpLeftDownRight,
-                ),
-            ] {
-                if (img_align == BlockAlign::Left && side == ImageResizeSide::Left)
-                    || (img_align == BlockAlign::Right && side == ImageResizeSide::Right)
-                {
-                    continue;
-                }
-                let h_rect = FlowRect::new(
-                    (corner_x - CONTROL_HIT_SIZE * 0.5).round(),
-                    (corner_y - CONTROL_HIT_SIZE * 0.5).round(),
-                    CONTROL_HIT_SIZE,
-                    CONTROL_HIT_SIZE,
-                );
-                if !viewport.intersects(&h_rect) {
-                    continue;
-                }
-                let bid = block.block_id.clone();
-                let knob = ui::div()
-                    .flex_none()
-                    .w(px(10.0))
-                    .h(px(10.0))
-                    .rounded(px(5.0))
-                    .bg(palette.panel)
-                    .border_2()
-                    .border_color(palette.brand);
-                let mut handle = place(viewport.to_local(&h_rect))
-                    .id(SharedString::from(format!("{suffix}-{}", block.block_id)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(cursor)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view: &mut V, ev: &ui::MouseDownEvent, w, cx| {
-                            cx.stop_propagation();
-                            view.dispatch_overlay(
-                                OverlayEvent::ImageResizeStart {
-                                    block_id: bid.clone(),
-                                    side,
-                                    start_x: f32::from(ev.position.x),
-                                },
-                                w,
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(knob);
-                if viewport.fully_visible(&h_rect) {
-                    handle = handle.snapshot(
-                        SharedString::from(format!("{}.{suffix}", block.snapshot_id)),
-                        Some(PAGE_SURFACE_ID),
-                    );
-                }
-                elements.push(handle.into_any_element());
-            }
         }
     }
 }

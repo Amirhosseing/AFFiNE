@@ -8,9 +8,8 @@ use super::EdgelessRemotePeer;
 impl PlaygroundView {
     /// Build deterministic Edgeless remote presence snapshots from the current room awareness.
     /// Reads BlockSuite `selectionV2` entries of type `"cursor"` (`{ x, y }`) and `"surface"`
-    /// (`{ elements: [...] }`) strictly scoped to `self.page_id`. Top-level `cursor` is only
-    /// consulted when the peer's awareness explicitly has a matching `selectionV2` entry for
-    /// `self.page_id`, so peers on another page never leak onto the active canvas.
+    /// (`{ elements: [...] }`) strictly scoped to `self.page_id`, so peers on another page
+    /// never leak onto the active canvas.
     pub(crate) fn edgeless_remote_peers(&self, palette: &Palette) -> Vec<EdgelessRemotePeer> {
         const FALLBACK_COLORS: [&str; 8] = [
             "--affine-multi-players-purple",

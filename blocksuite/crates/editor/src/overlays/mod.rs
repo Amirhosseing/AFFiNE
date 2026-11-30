@@ -6,13 +6,19 @@
 
 mod block_menu;
 mod bookmark_prompt;
+mod bookmark_toolbar;
+mod callout_bar;
+mod code_lang_picker;
 mod context_menu;
 mod drag;
+mod embed_url;
 mod equation;
 mod helpers;
+mod image_lightbox;
 mod image_toolbar;
 mod keyboard_toolbar;
 mod link_popup;
+mod motion;
 mod paint_linked_doc;
 mod paint_page;
 mod paint_popovers;
@@ -29,9 +35,15 @@ mod transform;
 
 pub use block_menu::{BLOCK_MENU_WIDTH, BlockMenuAction, BlockMenuState};
 pub use bookmark_prompt::{BookmarkPrompt, BookmarkPromptKind};
+pub use bookmark_toolbar::{BookmarkCardStyle, BookmarkToolbarAction};
+pub use callout_bar::{CALLOUT_BG_COLORS, CALLOUT_ICON_PRESETS, CalloutAction};
+pub use code_lang_picker::{
+    CODE_LANGUAGES, CodeLangPicker, display_code_language, filter_code_languages,
+};
 pub use context_menu::{
     CONTEXT_MENU_PADDING, CONTEXT_MENU_RADIUS, CONTEXT_MENU_ROW_HEIGHT, CONTEXT_MENU_WIDTH,
-    CONTEXT_TOAST_MS, ContextMenuAction, ContextMenuState, ContextToast, place_context_menu,
+    CONTEXT_TOAST_MS, ContextMenuAction, ContextMenuState, ContextToast, TOAST_MOTION_MS,
+    place_context_menu,
 };
 pub use drag::{
     ADD_BLOCK_BUTTON_GAP, ADD_BLOCK_BUTTON_SIZE, DATABASE_HEADER_HOVER_HEIGHT,
@@ -42,7 +54,10 @@ pub use drag::{
     resolve_marquee_selection, resolve_tree_drop_target,
 };
 use drag::{BlockDrag, DropIndicatorMotion, PageMarquee};
+pub use embed_url::{card_embed_kind_for_url, embed_view_kind_for_url};
 pub use equation::{EquationEditor, EquationTarget};
+use helpers::typed_text;
+pub use image_lightbox::ImageLightboxState;
 pub use image_toolbar::{ImageResizeSide, ImageToolbarAction};
 pub use keyboard_toolbar::{
     DEFAULT_KEYBOARD_TOOLBAR_ITEMS, HighlightColor, KEYBOARD_TOOL_PANEL_HEIGHT,
@@ -52,11 +67,16 @@ pub use keyboard_toolbar::{
     TURN_INTO_PANEL_ITEMS, ToolPanelGroupSpec, ToolbarActionSpec, ToolbarItemSpec,
     is_flavour_supported,
 };
-pub use link_popup::{LinkPopupAction, LinkPopupState, LinkPopupTarget};
+pub use link_popup::{
+    LINK_HOVER_DELAY_MS, LinkPopupAction, LinkPopupState, LinkPopupTarget, domain_preview,
+};
+pub use motion::{EaseOut, Presence, ease_out_cubic};
 pub use paint_linked_doc::{
     LinkedDocJournalItem, LinkedDocMenuState, LinkedDocRowKind, linked_doc_journal_entries,
 };
-pub use paint_page::{block_text, bounding_rect, find_parent, shared_alignment};
+pub use paint_page::{
+    block_selection_visual_rects, block_text, bounding_rect, find_parent, shared_alignment,
+};
 pub use paint_popovers::{PlacedPopover, Placement, PopoverSide, place_popover};
 pub use scrollbar::{
     SCROLLBAR_EDGE_INSET, SCROLLBAR_HIT_WIDTH, SCROLLBAR_MIN_THUMB, SCROLLBAR_VERTICAL_INSET,
@@ -73,13 +93,15 @@ pub use slash::{
 pub use table_cell::{InlineTableCell, TableAxisMenu, TableCellDragMode, TableColResizeDrag};
 pub use toolbar::LinkBar;
 pub use toolbar::{
-    ActiveSelection, FormatAction, MarkState, SelectionFormat, ToolbarSubmenu, marks_in_range,
-    normalize_url,
+    ActiveSelection, FormatAction, FormatMoreAction, LinkEditField, MarkState, SelectionFormat,
+    ToolbarSubmenu, marks_in_range, normalize_url,
 };
 pub use transform::OverlayScreenTransform;
 
 pub(crate) use paint_page::align_glyph;
-use paint_page::{caret_world_rect, drag_handle_rect, emit, hover_block, icon, place, text_len};
+use paint_page::{
+    caret_world_rect, drag_handle_rect, emit, hover_block, icon, icon_rotated, place, text_len,
+};
 use toolbar::{FormatToolbar, utf16_to_byte};
 
 use std::collections::{BTreeSet, HashMap};
@@ -173,95 +195,6 @@ pub(super) const COPY_BUTTON_INSET: f32 = 4.0;
 /// A pointer this close to a block's row still counts as hovering it.
 pub(super) const HOVER_SLACK: f32 = 9.0;
 
-/// Ease-out cubic of a normalized time `t`.
-pub fn ease_out_cubic(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
-/// A scalar transition from `from` to `to` over [`OVERLAY_MOTION_MS`], eased out cubically
-/// and evaluated as a pure function of scheduler time.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EaseOut {
-    from: f64,
-    to: f64,
-    clock: Motion,
-}
-
-impl EaseOut {
-    pub fn new(from: f64, to: f64, start_ms: f64) -> Self {
-        Self::with_duration(from, to, start_ms, OVERLAY_MOTION_MS)
-    }
-
-    pub fn with_duration(from: f64, to: f64, start_ms: f64, duration_ms: f64) -> Self {
-        Self {
-            from,
-            to,
-            clock: Motion::new(0.0, 1.0, MotionCurve::Linear, start_ms, duration_ms),
-        }
-    }
-
-    pub fn value_at(&self, now_ms: f64) -> f64 {
-        if self.clock.is_finished(now_ms) {
-            return self.to;
-        }
-        self.from + (self.to - self.from) * ease_out_cubic(self.clock.value_at(now_ms))
-    }
-
-    pub fn is_finished(&self, now_ms: f64) -> bool {
-        self.clock.is_finished(now_ms)
-    }
-}
-
-/// Fade of a popover: in while it opens, out once it is dismissed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Presence {
-    pub fade: EaseOut,
-    pub closing: bool,
-}
-
-impl Presence {
-    pub fn opening(now_ms: f64) -> Self {
-        Self {
-            fade: EaseOut::new(0.0, 1.0, now_ms),
-            closing: false,
-        }
-    }
-
-    /// Open again from wherever a fade-out got to.
-    pub fn reopened(self, now_ms: f64) -> Self {
-        if self.closing {
-            Self {
-                fade: EaseOut::new(self.fade.value_at(now_ms), 1.0, now_ms),
-                closing: false,
-            }
-        } else {
-            self
-        }
-    }
-
-    pub fn close(&mut self, now_ms: f64) {
-        if !self.closing {
-            *self = Self {
-                fade: EaseOut::new(self.fade.value_at(now_ms), 0.0, now_ms),
-                closing: true,
-            };
-        }
-    }
-
-    pub fn progress(&self, now_ms: f64) -> f32 {
-        self.fade.value_at(now_ms) as f32
-    }
-
-    pub fn in_flight(&self, now_ms: f64) -> bool {
-        !self.fade.is_finished(now_ms)
-    }
-
-    pub fn gone(&self, now_ms: f64) -> bool {
-        self.closing && self.fade.is_finished(now_ms)
-    }
-}
-
 /// A document edit an overlay asks the view for. The view carries each out through the
 /// editor's document session as one undo step.
 #[derive(Clone, Debug, PartialEq)]
@@ -296,13 +229,24 @@ pub enum DocEdit {
     },
     /// Align the selected blocks.
     Align(BlockAlign),
-    /// Link the text selection to a URL, or clear its link.
+    /// Link the text selection to a URL, or clear its link, optionally updating display text.
     Link {
         url: Option<String>,
         /// When editing an existing uniform link, preserves peer edits outside sub-ranges still
         /// matching `expected_prev_url`.
         expected_prev_url: Option<String>,
+        /// Original selected text when the dual-field `Text` + `Link` editor opened, used to
+        /// abort stale display-text replacement if a peer modified or partially unlinked the span.
+        expected_prev_text: Option<String>,
+        /// Optional updated display text from the dual-field `Text` + `Link` editor.
+        display_text: Option<String>,
     },
+    /// Convert the current text selection into an inline LaTeX equation and open `EquationEditor`.
+    InlineEquationFromSelection,
+    /// Create a linked document from the current text selection and replace it with an `@reference`.
+    CreateLinkedDocFromSelection,
+    /// Execute a command from the desktop formatting toolbar's `More (...)` dropdown.
+    FormatMore(FormatMoreAction),
     /// Commit a LaTeX equation string to a block or inline target.
     Equation {
         target: EquationTarget,
@@ -316,6 +260,15 @@ pub enum DocEdit {
     },
     /// Update `prop:caption` on `block_id` as one undo step.
     SetCaption { block_id: String, caption: String },
+    /// Set or clear `prop:icon` (`IconData` Map `{"type":"emoji","unicode":...}` or `Null`) on a Callout.
+    SetCalloutIcon { block_id: String, unicode: String },
+    /// Update custom alias (`reference.title`) on an inline `@reference` chip as one undo step.
+    SetReferenceAlias {
+        block_id: String,
+        utf16_offset: usize,
+        page_id: String,
+        alias: Option<String>,
+    },
 }
 
 /// Something that happened to the overlays: input routed by the view, or a call of the
@@ -358,6 +311,10 @@ pub enum OverlayEvent {
     FormatTextColor(HighlightColor),
     /// Apply or clear a background highlight color from desktop `FormatToolbar`'s `Highlight` palette.
     FormatBgColor(HighlightColor),
+    /// Execute a command from desktop `FormatToolbar`'s `More (...)` dropdown.
+    FormatMore(FormatMoreAction),
+    /// Focus either the `Text` or `Url` input inside the dual-field `LinkBar`.
+    FocusLinkField(LinkEditField),
     LinkApply,
     LinkRemove,
     /// Text pasted into the link field.
@@ -372,6 +329,43 @@ pub enum OverlayEvent {
         block_id: String,
         language: String,
     },
+    /// Open or toggle the searchable code-block language picker.
+    OpenCodeLangPicker(String),
+    /// Scroll the searchable code-block language picker list by `delta_rows`.
+    CodeLangPickerScroll(isize),
+    /// Dismiss the searchable code-block language picker.
+    CloseCodeLangPicker,
+    /// Toggle `prop:lineNumber` on an `affine:code` block as one undo step.
+    ToggleCodeLineNumber(String),
+    /// Toggle `prop:collapsed` (8-line fold) on an `affine:code` block as one undo step.
+    ToggleCodeCollapsed(String),
+    /// Select a single block into `block_selection` (e.g., first click on block LaTeX / Bookmark / Callout).
+    SelectBlock(String),
+    /// Open the fullscreen image Lightbox for `block_id`.
+    OpenImageLightbox(String),
+    /// Adjust image Lightbox zoom (`0.0` resets to `100%`).
+    ImageLightboxZoom(f32),
+    /// Pan the zoomed image inside the open Lightbox by `(dx, dy)` logical px.
+    ImageLightboxPan {
+        dx: f32,
+        dy: f32,
+    },
+    /// Close the fullscreen image Lightbox.
+    CloseImageLightbox,
+    /// Open a Bookmark block's external URL.
+    OpenBookmarkUrl(String),
+    /// Execute a command from `overlay.bookmark_toolbar`.
+    BookmarkToolbarAction {
+        block_id: String,
+        action: BookmarkToolbarAction,
+    },
+    /// Execute a command from `overlay.callout_toolbar` or `overlay.callout_icon_picker`.
+    CalloutAction {
+        block_id: String,
+        action: CalloutAction,
+    },
+    /// Dismiss the Callout emoji/icon picker.
+    CloseCalloutIconPicker,
     /// Toggle transient visual preview mode on a `mermaid`, `typst`, or `html` code block.
     ToggleCodePreview(String),
     /// Click or activate an external embed card (`Idle` -> `Selected` -> `Active`).
@@ -587,6 +581,12 @@ pub struct OverlayScene<'a> {
     pub focused_code_block: Option<&'a str>,
     /// Single `affine:image` block currently selected in whole-block selection, if any.
     pub selected_image_block: Option<&'a str>,
+    /// Single `affine:bookmark` block currently selected in whole-block selection, if any.
+    pub selected_bookmark_block: Option<&'a str>,
+    /// Single `affine:callout` block currently selected in whole-block selection, if any.
+    pub selected_callout_block: Option<&'a str>,
+    /// Single `affine:latex` block currently selected in whole-block selection, if any.
+    pub selected_latex_block: Option<&'a str>,
     /// The editor's finished, formattable text selection, for frames.
     pub selection: Option<&'a SelectionFormat>,
     /// Optional camera-mapped transform when editing inside an Edgeless Note / EdgelessText.
@@ -687,7 +687,13 @@ pub struct Overlays {
     pub(super) link_popup: Option<LinkPopupState>,
     pub(super) equation: Option<EquationEditor>,
     pub(super) bookmark: Option<BookmarkPrompt>,
+    pub(super) code_lang_picker: Option<CodeLangPicker>,
+    pub(super) image_lightbox: Option<ImageLightboxState>,
     pub(super) image_toolbar_rect: Option<FlowRect>,
+    pub(super) bookmark_toolbar_rect: Option<FlowRect>,
+    pub(super) callout_toolbar_rect: Option<FlowRect>,
+    pub(super) callout_icon_picker_block: Option<String>,
+    pub(super) callout_icon_picker_rect: Option<FlowRect>,
     pub(super) keyboard_toolbar: KeyboardToolbarState,
     pub(super) context_menu: Option<ContextMenuState>,
     pub(super) block_menu: Option<BlockMenuState>,
@@ -744,47 +750,5 @@ impl Overlays {
             }
             None => false,
         }
-    }
-
-    /// The slash menu, while it is open.
-    pub fn slash_menu(&self) -> Option<&SlashMenu> {
-        self.slash.as_ref().filter(|menu| !menu.presence.closing)
-    }
-
-    /// Whether the formatting toolbar is open.
-    pub fn format_toolbar_open(&self) -> bool {
-        self.open_toolbar().is_some()
-    }
-
-    /// Text of the toolbar's link field, while that field is open.
-    pub fn link_url(&self) -> Option<&str> {
-        self.link_field().map(LinkBar::url)
-    }
-
-    /// The toolbar's link field, while it is open.
-    pub fn link_field(&self) -> Option<&LinkBar> {
-        self.open_toolbar()?.link.as_ref()
-    }
-
-    pub fn link_field_mut(&mut self) -> Option<&mut LinkBar> {
-        self.open_toolbar_mut()?.link.as_mut()
-    }
-
-    /// Whichever overlay text field currently owns text input (equation, bookmark, or link).
-    pub fn active_text_field(&self) -> Option<&LinkBar> {
-        self.equation_editor()
-            .map(|editor| &editor.input)
-            .or_else(|| self.bookmark_prompt().map(|prompt| &prompt.input))
-            .or_else(|| self.link_field())
-    }
-
-    pub fn active_text_field_mut(&mut self) -> Option<&mut LinkBar> {
-        if self.equation_editor().is_some() {
-            return self.equation_editor_mut().map(|editor| &mut editor.input);
-        }
-        if self.bookmark_prompt().is_some() {
-            return self.bookmark_prompt_mut().map(|prompt| &mut prompt.input);
-        }
-        self.link_field_mut()
     }
 }

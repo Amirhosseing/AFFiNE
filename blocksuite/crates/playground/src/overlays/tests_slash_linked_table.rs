@@ -117,6 +117,7 @@ mod tests {
         let edgeless_text_ctx = SlashContext {
             in_edgeless_text: true,
             in_edgeless_canvas: true,
+            flatten_submenus: false,
         };
         let items_in_et = filter_slash_items_in_context("", true, true, true, edgeless_text_ctx);
         for forbidden in [
@@ -1259,9 +1260,31 @@ mod tests {
                 !snap.elements.contains_key("overlay.slash_menu.preview"),
                 "Phone 390x844 must never paint Slash preview card after >=850ms for query `{query}`"
             );
+            if query.is_empty() {
+                assert!(
+                    !snap
+                        .elements
+                        .contains_key("overlay.slash_menu.item.other_headings"),
+                    "Phone 390x844 must flatten H4-H6 instead of showing Other Headings submenu"
+                );
+                assert!(
+                    snap.elements.contains_key("overlay.slash_menu.item.h4"),
+                    "Phone 390x844 unfiltered Slash menu must expose H4 flatly"
+                );
+                if let Ok(dir) = std::env::var("POPOVERS_EVIDENCE_DIR") {
+                    let out_dir = std::path::PathBuf::from(dir);
+                    std::fs::create_dir_all(&out_dir).expect("create evidence dir");
+                    let img = app
+                        .update(|cx| win.update(cx, |_, w, _| w.render_to_image()).unwrap())
+                        .expect("render phone slash menu");
+                    img.save(out_dir.join("07-touch-slash-flat-h4-h6.png"))
+                        .expect("save phone slash menu PNG");
+                }
+            }
         }
 
-        // 2. Desktop (1280x800): shows preview card after 800ms without intersecting menu_rect.
+        // 2. Desktop (1280x800): shows preview card after 800ms without intersecting menu_rect,
+        //    keeps Other Headings submenu, and hides preview once the selected row scrolls out.
         let desktop = open(1280, 800, PlaygroundTheme::Light);
         desktop.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
             block, 0,
@@ -1277,12 +1300,26 @@ mod tests {
             .advance_clock(Duration::from_millis(SLASH_PREVIEW_DELAY_MS as u64 + 50));
         desktop.platform.run_until_parked();
         let desk_snap = desktop.frame();
+        assert!(
+            desk_snap
+                .elements
+                .contains_key("overlay.slash_menu.item.other_headings"),
+            "Desktop unfiltered Slash menu must keep Other Headings submenu"
+        );
         let menu_b = element(&desk_snap, "overlay.slash_menu").bounds;
         let prev_b = element(&desk_snap, "overlay.slash_menu.preview").bounds;
         let disjoint = prev_b.x >= menu_b.x + menu_b.width || prev_b.x + prev_b.width <= menu_b.x;
         assert!(
             disjoint,
             "Desktop preview card must never intersect menu_rect: menu={menu_b:?}, preview={prev_b:?}"
+        );
+        desktop.overlay(OverlayEvent::SlashScroll(-600.0));
+        let scrolled_snap = desktop.frame();
+        assert!(
+            !scrolled_snap
+                .elements
+                .contains_key("overlay.slash_menu.preview"),
+            "Desktop Slash preview card must hide when selected row scrolls out of viewport"
         );
     }
 
@@ -1314,8 +1351,9 @@ mod tests {
         let _ = session.frame();
         session.overlay(OverlayEvent::SlashExecute(0));
         let _ = session.frame();
-        let (rev_after, text_after) = session.app.update(|cx| {
-            session
+        let (rev_after, text_after, copied_text) = session.app.update(|cx| {
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            let (rev, text) = session
                 .window
                 .update(cx, |v, _, _| {
                     (
@@ -1323,7 +1361,8 @@ mod tests {
                         v.block_text(block).unwrap().to_string(),
                     )
                 })
-                .unwrap()
+                .unwrap();
+            (rev, text, copied)
         });
         assert_eq!(
             rev_after, rev_before,
@@ -1332,6 +1371,12 @@ mod tests {
         assert_eq!(
             text_after, text_before,
             "executing /copy in page_readonly must not delete `/copy` trigger text"
+        );
+        assert!(
+            copied_text
+                .as_deref()
+                .is_some_and(|s| s.contains(&text_before)),
+            "executing /copy in page_readonly must copy block content to clipboard, got {copied_text:?}"
         );
     }
 

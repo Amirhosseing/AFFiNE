@@ -16,16 +16,53 @@ pub enum FormatAction {
     Underline,
     Strike,
     Code,
+    InlineEquation,
     Highlight,
     Link,
     AlignLeft,
     AlignCenter,
     AlignRight,
+    CreateLinkedDoc,
+    More,
+}
+
+/// Command inside the desktop formatting toolbar's `More (...)` dropdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FormatMoreAction {
+    Copy,
+    Duplicate,
+    Delete,
+}
+
+/// Active input field inside the formatting toolbar's dual-field `Text` + `Link` editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LinkEditField {
+    Text,
+    #[default]
+    Url,
 }
 
 impl FormatAction {
-    /// Toolbar buttons in order; separators sit after `TurnInto` and before the alignment group.
-    pub const ALL: [Self; 11] = [
+    /// Full desktop toolbar buttons in order.
+    pub const ALL: [Self; 14] = [
+        Self::TurnInto,
+        Self::Bold,
+        Self::Italic,
+        Self::Underline,
+        Self::Strike,
+        Self::Code,
+        Self::InlineEquation,
+        Self::Highlight,
+        Self::Link,
+        Self::AlignLeft,
+        Self::AlignCenter,
+        Self::AlignRight,
+        Self::CreateLinkedDoc,
+        Self::More,
+    ];
+
+    /// Compact 11-button subset for narrow (`< 460 px`) viewports so every button stays `>= 24 px`.
+    pub const COMPACT: [Self; 11] = [
         Self::TurnInto,
         Self::Bold,
         Self::Italic,
@@ -48,11 +85,14 @@ impl FormatAction {
             Self::Underline => "underline",
             Self::Strike => "strike",
             Self::Code => "code",
+            Self::InlineEquation => "inline_equation",
             Self::Highlight => "highlight",
             Self::Link => "link",
             Self::AlignLeft => "align_left",
             Self::AlignCenter => "align_center",
             Self::AlignRight => "align_right",
+            Self::CreateLinkedDoc => "create_linked_doc",
+            Self::More => "more",
         }
     }
 
@@ -64,11 +104,14 @@ impl FormatAction {
             Self::Underline => "Underline",
             Self::Strike => "Strikethrough",
             Self::Code => "Inline Code",
+            Self::InlineEquation => "Inline Equation",
             Self::Highlight => "Highlight",
             Self::Link => "Link",
             Self::AlignLeft => "Align Left",
             Self::AlignCenter => "Align Center",
             Self::AlignRight => "Align Right",
+            Self::CreateLinkedDoc => "Create Linked Doc",
+            Self::More => "More",
         }
     }
 
@@ -80,9 +123,12 @@ impl FormatAction {
             Self::Underline => Some("UnderLineIcon"),
             Self::Strike => Some("StrikeThroughIcon"),
             Self::Code => Some("CodeIcon"),
+            Self::InlineEquation => None,
             Self::Highlight => None,
             Self::Link => Some("LinkIcon"),
             Self::AlignLeft | Self::AlignCenter | Self::AlignRight => None,
+            Self::CreateLinkedDoc => Some("LinkedPageIcon"),
+            Self::More => Some("MoreHorizontalIcon"),
         }
     }
 
@@ -113,6 +159,7 @@ impl FormatAction {
 pub enum ToolbarSubmenu {
     TurnInto,
     Highlight,
+    More,
 }
 
 /// Marks carried by every unit of a text range.
@@ -245,6 +292,8 @@ pub struct SelectionFormat {
     pub marks: MarkState,
     /// Alignment the selected blocks share, `None` when they differ.
     pub align: Option<BlockAlign>,
+    /// Selected plain text for single-block inline selections (seeds the `Text` field in LinkBar).
+    pub selected_text: Option<String>,
 }
 
 pub(super) use crate::inline_input::{Utf16ImeBuffer, utf16_to_byte};
@@ -352,6 +401,12 @@ pub(super) struct FormatToolbar {
     /// What the selection last reported; kept while the toolbar fades out.
     pub(super) selection: SelectionFormat,
     pub(super) link: Option<LinkBar>,
+    /// Optional display-text field paired with `link` for dual-field `Text` + `Link` editing.
+    pub(super) link_text: Option<LinkBar>,
+    /// Original display text when `link_text` was opened, to skip no-op text replacement.
+    pub(super) link_initial_text: Option<String>,
+    /// Which field (`Text` vs `Url`) currently owns keyboard/IME input.
+    pub(super) active_link_field: LinkEditField,
     /// Original URL when `link` was opened on text carrying a uniform link, so `apply_link`
     /// preserves concurrent collaborator link edits outside sub-ranges still matching it.
     pub(super) link_expected_prev_url: Option<String>,
@@ -433,10 +488,34 @@ impl Overlays {
     pub fn close_link_field(&mut self) {
         if let Some(toolbar) = self.toolbar.as_mut() {
             toolbar.link = None;
+            toolbar.link_text = None;
+            toolbar.link_initial_text = None;
+            toolbar.active_link_field = LinkEditField::Url;
             toolbar.link_expected_prev_url = None;
             toolbar.standalone_link_block_id = None;
             toolbar.submenu = None;
             toolbar.submenu_rect = None;
+        }
+    }
+
+    /// Switch keyboard/IME focus between the `Text` and `Url` fields of the open dual-field LinkBar.
+    pub fn focus_link_field(&mut self, field: LinkEditField) -> bool {
+        let Some(toolbar) = self.open_toolbar_mut() else {
+            return false;
+        };
+        if toolbar.link.is_none() {
+            return false;
+        }
+        let target = if field == LinkEditField::Text && toolbar.link_text.is_some() {
+            LinkEditField::Text
+        } else {
+            LinkEditField::Url
+        };
+        if toolbar.active_link_field != target {
+            toolbar.active_link_field = target;
+            true
+        } else {
+            false
         }
     }
 
@@ -465,6 +544,8 @@ impl Overlays {
         self.close_slash(now_ms);
         let init_url = selection.marks.link.clone().unwrap_or_default();
         let expected_prev = (!init_url.is_empty()).then(|| init_url.clone());
+        let init_text = selection.selected_text.clone();
+        let link_text_bar = init_text.clone().map(LinkBar::new);
         match self.toolbar.as_mut() {
             Some(toolbar) => {
                 toolbar.selection = selection.clone();
@@ -473,6 +554,9 @@ impl Overlays {
                 toolbar.submenu_rect = None;
                 if toolbar.link.is_none() {
                     toolbar.link = Some(LinkBar::new(init_url));
+                    toolbar.link_text = link_text_bar;
+                    toolbar.link_initial_text = init_text;
+                    toolbar.active_link_field = LinkEditField::Url;
                     toolbar.link_expected_prev_url = expected_prev;
                     toolbar.standalone_link_block_id = None;
                 }
@@ -481,6 +565,9 @@ impl Overlays {
                 self.toolbar = Some(FormatToolbar {
                     selection: selection.clone(),
                     link: Some(LinkBar::new(init_url)),
+                    link_text: link_text_bar,
+                    link_initial_text: init_text,
+                    active_link_field: LinkEditField::Url,
                     link_expected_prev_url: expected_prev,
                     standalone_link_block_id: None,
                     submenu: None,
@@ -519,6 +606,9 @@ impl Overlays {
                 self.toolbar = Some(FormatToolbar {
                     selection: selection.clone(),
                     link: None,
+                    link_text: None,
+                    link_initial_text: None,
+                    active_link_field: LinkEditField::Url,
                     link_expected_prev_url: None,
                     standalone_link_block_id: None,
                     submenu: None,
@@ -529,6 +619,9 @@ impl Overlays {
             }
             (None, Some(toolbar)) => {
                 toolbar.link = None;
+                toolbar.link_text = None;
+                toolbar.link_initial_text = None;
+                toolbar.active_link_field = LinkEditField::Url;
                 toolbar.link_expected_prev_url = None;
                 toolbar.standalone_link_block_id = None;
                 toolbar.submenu = None;
@@ -547,6 +640,8 @@ impl Overlays {
         match action {
             FormatAction::TurnInto => {
                 toolbar.link = None;
+                toolbar.link_text = None;
+                toolbar.link_initial_text = None;
                 toolbar.link_expected_prev_url = None;
                 toolbar.standalone_link_block_id = None;
                 toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::TurnInto) {
@@ -557,6 +652,8 @@ impl Overlays {
             }
             FormatAction::Highlight => {
                 toolbar.link = None;
+                toolbar.link_text = None;
+                toolbar.link_initial_text = None;
                 toolbar.link_expected_prev_url = None;
                 toolbar.standalone_link_block_id = None;
                 toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::Highlight) {
@@ -565,6 +662,28 @@ impl Overlays {
                     Some(ToolbarSubmenu::Highlight)
                 };
             }
+            FormatAction::More => {
+                toolbar.link = None;
+                toolbar.link_text = None;
+                toolbar.link_initial_text = None;
+                toolbar.link_expected_prev_url = None;
+                toolbar.standalone_link_block_id = None;
+                toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::More) {
+                    None
+                } else {
+                    Some(ToolbarSubmenu::More)
+                };
+            }
+            FormatAction::InlineEquation => {
+                toolbar.submenu = None;
+                toolbar.submenu_rect = None;
+                effects.edits.push(DocEdit::InlineEquationFromSelection);
+            }
+            FormatAction::CreateLinkedDoc => {
+                toolbar.submenu = None;
+                toolbar.submenu_rect = None;
+                effects.edits.push(DocEdit::CreateLinkedDocFromSelection);
+            }
             FormatAction::Link => {
                 toolbar.submenu = None;
                 toolbar.submenu_rect = None;
@@ -572,13 +691,20 @@ impl Overlays {
                 match toolbar.link {
                     Some(_) => {
                         toolbar.link = None;
+                        toolbar.link_text = None;
+                        toolbar.link_initial_text = None;
+                        toolbar.active_link_field = LinkEditField::Url;
                         toolbar.link_expected_prev_url = None;
                     }
                     None => {
                         let init_url = toolbar.selection.marks.link.clone().unwrap_or_default();
+                        let init_text = toolbar.selection.selected_text.clone();
                         toolbar.link_expected_prev_url =
                             (!init_url.is_empty()).then(|| init_url.clone());
                         toolbar.link = Some(LinkBar::new(init_url));
+                        toolbar.link_text = init_text.clone().map(LinkBar::new);
+                        toolbar.link_initial_text = init_text;
+                        toolbar.active_link_field = LinkEditField::Url;
                     }
                 }
             }
@@ -595,18 +721,34 @@ impl Overlays {
     }
 
     /// Write the link field to the selection (or clear the selection's link) and close the
-    /// field.
+    /// field. Rejects empty or invalid URLs when applying so the field stays open for correction.
     pub(super) fn apply_link(&mut self, remove: bool, effects: &mut OverlayEffects) {
         let Some(toolbar) = self.open_toolbar_mut() else {
             return;
         };
+        if !remove {
+            let Some(link) = toolbar.link.as_ref() else {
+                return;
+            };
+            if normalize_url(&link.text()).is_empty() {
+                return;
+            }
+        }
         let Some(link) = toolbar.link.take() else {
             return;
         };
+        let link_text = toolbar.link_text.take();
+        let initial_text = toolbar.link_initial_text.take();
+        toolbar.active_link_field = LinkEditField::Url;
         let expected_prev_url = toolbar.link_expected_prev_url.take();
         let standalone = toolbar.standalone_link_block_id.take().is_some();
         effects.redraw = true;
         let url = normalize_url(&link.into_committed_text());
+        let display_text = link_text.and_then(|bar| {
+            let committed = bar.into_committed_text();
+            (!committed.is_empty() && initial_text.as_deref() != Some(committed.as_str()))
+                .then_some(committed)
+        });
         if standalone {
             self.toolbar = None;
         }
@@ -614,11 +756,15 @@ impl Overlays {
             effects.edits.push(DocEdit::Link {
                 url: None,
                 expected_prev_url,
+                expected_prev_text: None,
+                display_text: None,
             });
         } else if !url.is_empty() {
             effects.edits.push(DocEdit::Link {
                 url: Some(url),
                 expected_prev_url,
+                expected_prev_text: initial_text,
+                display_text,
             });
         }
     }

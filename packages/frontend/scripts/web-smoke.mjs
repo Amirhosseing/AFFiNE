@@ -427,9 +427,11 @@ async function checkLinkField(cdp) {
   if (!paragraph.value.startsWith('This page')) {
     throw new Error(`Unable to select in the second showcase block: ${JSON.stringify(paragraph)}`);
   }
-  // The toolbar is 374 px wide and centered 46 px above the selected line; its eighth
-  // button (Link) opens the link field, which then is what the hidden textarea mirrors.
-  const link = [(from[0] + to[0]) / 2 - 187 + 247, 243 - 46 + 19];
+  // The 14-button desktop toolbar is 481 px wide and centered 46 px above the selected
+  // line; its ninth button (Link, +277 px from left edge) opens the dual-field Text+URL
+  // editor with keyboard/IME focus starting in the empty URL field.
+  const midX = (from[0] + to[0]) / 2;
+  const link = [midX - 240.5 + 277, 243 - 46 + 19];
   await mouse('mouseMoved',link,0);
   await mouse('mousePressed',link,1);
   await mouse('mouseReleased',link,0);
@@ -465,6 +467,20 @@ async function checkLinkField(cdp) {
       new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
   })()`);
   if (ignored) throw new Error('The paste event was not taken by the link field');
+  await waitValue('你好.affine.pro');
+
+  // Dual-field LinkBar: clicking the Text row mirrors the selected paragraph slice, and
+  // clicking back to the URL row restores focus to the typed/pasted URL.
+  const selectedSlice = paragraph.value.slice(paragraph.offset, paragraph.end);
+  const textFieldPt = [midX, 243 - 8 - 102 + 5 + 32 + 14];
+  await mouse('mouseMoved',textFieldPt,0);
+  await mouse('mousePressed',textFieldPt,1);
+  await mouse('mouseReleased',textFieldPt,0);
+  await waitValue(selectedSlice);
+  const urlFieldPt = [midX - 40, 243 - 8 - 102 + 5 + 64 + 14];
+  await mouse('mouseMoved',urlFieldPt,0);
+  await mouse('mousePressed',urlFieldPt,1);
+  await mouse('mouseReleased',urlFieldPt,0);
   await waitValue('你好.affine.pro');
 
   // Closing the field hands the text input back to the paragraph, untouched.

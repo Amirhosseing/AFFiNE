@@ -338,6 +338,37 @@ fn narrow_calendar_capsule_inline_edit_follows_caret_and_hides_day_plus_while_ed
         "clicking hidden `+` corner while editing must not create a new calendar event"
     );
     assert!(app.update(|cx| win.read(cx).unwrap().database_input.is_none()));
+    assert_eq!(
+        app.update(|cx| {
+            win.read(cx)
+                .unwrap()
+                .flow
+                .database_state
+                .state_for(&db_id)
+                .calendar_selected_day
+        }),
+        None,
+        "clicking to dismiss active Calendar inline edit must consume the click without selecting a day"
+    );
+    // On desktop, selecting a non-today day without hovering it must NOT keep `+` visible.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.flow
+                .database_state
+                .set_calendar_selected_day(&db_id, Some(capsule_day));
+            v.flow.database_state.set_calendar_hovered_day(&db_id, None);
+            v.env_rev += 1;
+            cx.notify();
+        })
+        .unwrap();
+    });
+    tick();
+    let (selected_only_plus, selected_only_hovered) = plus_state();
+    assert!(!selected_only_hovered);
+    assert!(
+        selected_only_plus <= 1,
+        "desktop calendar_selected_day must not force `+` visible on non-hovered days, got {selected_only_plus}"
+    );
 
     // 3. No day shows `+` while the event is dragged, neither the source nor the target day.
     let (cx0, cy0) = (f32::from(capsule_pt.x), f32::from(capsule_pt.y));

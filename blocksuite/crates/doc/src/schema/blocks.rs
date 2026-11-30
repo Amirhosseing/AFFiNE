@@ -188,6 +188,26 @@ pub fn is_leaf_flavour(flavour: &str) -> bool {
     )
 }
 
+/// Construct the canonical BlockSuite `0.27.5` `prop:icon` CRDT value (`IconData` Map
+/// `{"type": "emoji", "unicode": ...}`), or `Any::Null` when the icon is removed.
+pub fn callout_icon_value(unicode: &str) -> SessionValue {
+    let trimmed = unicode.trim();
+    if trimmed.is_empty() {
+        SessionValue::Any(Any::Null)
+    } else {
+        SessionValue::Map(vec![
+            (
+                "type".to_string(),
+                SessionValue::Any(Any::String("emoji".to_string())),
+            ),
+            (
+                "unicode".to_string(),
+                SessionValue::Any(Any::String(trimmed.to_string())),
+            ),
+        ])
+    }
+}
+
 impl BlockSpec {
     pub fn flavour(&self) -> &'static str {
         match self {
@@ -572,19 +592,7 @@ impl BlockSpec {
                     icon
                 };
                 entries.extend([
-                    (
-                        "prop:icon".to_string(),
-                        SessionValue::Map(vec![
-                            (
-                                "type".to_string(),
-                                SessionValue::Any(Any::String("emoji".to_string())),
-                            ),
-                            (
-                                "unicode".to_string(),
-                                SessionValue::Any(Any::String(unicode)),
-                            ),
-                        ]),
-                    ),
+                    ("prop:icon".to_string(), callout_icon_value(&unicode)),
                     ("prop:text".to_string(), text_value("")),
                     (
                         "prop:backgroundColorName".to_string(),

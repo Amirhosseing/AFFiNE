@@ -107,15 +107,15 @@ impl PlaygroundView {
                     SessionValue::Any(Any::String(display_mode.as_str().into())),
                     now_ms,
                 )?;
+                let empty_map = HashMap::new();
                 if let Some(bg) = background.as_ref() {
                     page.set_block_prop(
                         &new_note_clone,
                         "prop:background",
-                        SessionValue::Any(json_to_any(bg)),
+                        block_json_to_session_value(bg, &empty_map),
                         now_ms,
                     )?;
                 }
-                let empty_map = HashMap::new();
                 for (k, v) in &edgeless_props {
                     let val = if k == "prop:edgeless" {
                         block_json_to_session_value(v, &empty_map)
@@ -135,6 +135,7 @@ impl PlaygroundView {
                 }
                 Ok(())
             })
+            .map_err(|err| eprintln!("note slicer structural_edit: {err}"))
             .ok()
             .flatten()
         })?;

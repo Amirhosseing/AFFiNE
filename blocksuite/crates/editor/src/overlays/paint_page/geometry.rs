@@ -116,10 +116,26 @@ pub(crate) fn place(rect: FlowRect) -> Div {
 
 /// A generated icon as a fixed-size element.
 pub(crate) fn icon(name: &'static str, side: f32, color: Hsla) -> impl IntoElement {
+    icon_rotated(name, side, 0.0, color)
+}
+
+/// A generated icon rotated clockwise by `turn` radians around its center.
+pub(crate) fn icon_rotated(
+    name: &'static str,
+    side: f32,
+    turn: f32,
+    color: Hsla,
+) -> impl IntoElement {
     let icon = IconPaint::named(name);
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, cx| icon.paint(bounds, color, window, cx),
+        move |bounds, _, window, cx| {
+            if turn.abs() > 1e-5 {
+                icon.paint_rotated(bounds, color, turn, window, cx);
+            } else {
+                icon.paint(bounds, color, window, cx);
+            }
+        },
     )
     .flex_none()
     .w(px(side))
@@ -311,4 +327,69 @@ pub fn bounding_rect(rects: &[FlowRect]) -> Option<FlowRect> {
         bottom = bottom.max(rect.bottom());
     }
     Some(FlowRect::new(left, top, right - left, bottom - top))
+}
+
+/// World-space selection highlight boxes for `block_selection`.
+///
+/// Each selected block expands to cover its currently visible nested subtree (omitting
+/// collapsed/hidden descendants not present in `layout`), matching Web
+/// `<affine-block-selection>`. Selected descendants already covered by a selected ancestor
+/// are skipped so nested highlights do not double-blend.
+pub fn block_selection_visual_rects(
+    snapshot: Option<&blocksuite_playground_doc::read::PageSnapshot>,
+    layout: &FlowLayout,
+    selected_ids: &[String],
+) -> Vec<FlowRect> {
+    if selected_ids.is_empty() {
+        return Vec::new();
+    }
+    let selected_set: std::collections::HashSet<&str> =
+        selected_ids.iter().map(String::as_str).collect();
+    let mut covered_descendants: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if let Some(root) = snapshot.and_then(|s| s.root.as_ref()) {
+        fn mark_descendants<'a>(
+            node: &'a BlockNode,
+            ancestor_selected: bool,
+            selected: &std::collections::HashSet<&str>,
+            covered: &mut std::collections::HashSet<&'a str>,
+        ) {
+            if ancestor_selected {
+                covered.insert(node.id.as_str());
+            }
+            let next_ancestor = ancestor_selected || selected.contains(node.id.as_str());
+            for child in &node.children {
+                mark_descendants(child, next_ancestor, selected, covered);
+            }
+        }
+        mark_descendants(root, false, &selected_set, &mut covered_descendants);
+    }
+
+    fn collect_visible_subtree(node: &BlockNode, layout: &FlowLayout, rects: &mut Vec<FlowRect>) {
+        if let Some(block) = layout.block(&node.id) {
+            rects.push(block.rect());
+        }
+        for child in &node.children {
+            collect_visible_subtree(child, layout, rects);
+        }
+    }
+
+    let mut out = Vec::with_capacity(selected_ids.len());
+    for block_id in selected_ids {
+        if covered_descendants.contains(block_id.as_str()) {
+            continue;
+        }
+        let Some(block) = layout.block(block_id) else {
+            continue;
+        };
+        let mut rects = vec![block.rect()];
+        if let Some(node) = snapshot.and_then(|s| s.block(block_id)) {
+            for child in &node.children {
+                collect_visible_subtree(child, layout, &mut rects);
+            }
+        }
+        if let Some(union) = bounding_rect(&rects) {
+            out.push(union);
+        }
+    }
+    out
 }

@@ -298,6 +298,9 @@ pub struct PlaygroundView {
     pub(crate) database_hover_table: Option<database_authoring::TableHoverState>,
     pub(crate) database_input: Option<database_authoring::DatabaseInlineSession>,
     pub(crate) context_toast_timer: Option<Task<()>>,
+    pub(crate) link_hover_timer: Option<Task<()>>,
+    pub(crate) link_hover_gen: u64,
+    pub(crate) pending_link_hover: Option<(overlays::LinkPopupTarget, block_flow::FlowRect, u64)>,
     pub(crate) context_paste_task: Option<Task<()>>,
     pub(crate) context_menu_target: Option<overlays::ContextTargetSnapshot>,
     pub(crate) last_opened_link_url: Option<String>,
@@ -323,18 +326,6 @@ pub struct PlaygroundView {
     pub(crate) _tasks: Vec<Task<()>>,
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn fresh_client_id() -> u64 {
-    blocksuite_playground_doc::random_client_id()
-}
-
-#[cfg(target_family = "wasm")]
-fn fresh_client_id() -> u64 {
-    blocksuite_playground_doc::client_id_from_seed(
-        (js_sys::Math::random() * 9_007_199_254_740_992.0) as u64,
-    )
-}
-
 impl PlaygroundView {
     /// Open the built-in showcase document in the light theme.
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -346,7 +337,7 @@ impl PlaygroundView {
         let mut tasks = Vec::new();
         let (state, room) = match options.room {
             Some(config) => {
-                let state = DocState::new(&config.room, fresh_client_id())
+                let state = DocState::new(&config.room, view_room::fresh_client_id())
                     .expect("generated client ids are always in the 53-bit range");
                 let link = room_client::connect(config.clone());
                 let events = link.events().clone();
@@ -471,6 +462,9 @@ impl PlaygroundView {
             database_hover_table: None,
             database_input: None,
             context_toast_timer: None,
+            link_hover_timer: None,
+            link_hover_gen: 0,
+            pending_link_hover: None,
             context_paste_task: None,
             context_menu_target: None,
             last_opened_link_url: None,
@@ -685,6 +679,7 @@ impl PlaygroundView {
     pub fn set_page_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
         if self.page_readonly != readonly {
             self.page_readonly = readonly;
+            self.last_link_popup_caret = None;
             if readonly {
                 self.pending_media_pick = None;
                 self.cancel_image_resize_drag();
@@ -10321,14 +10316,14 @@ pub(crate) mod tests {
                 .find(|b| b.block_id == "b-callout-p")
                 .expect("callout child");
             assert!(
-                (child.rect().y - (callout.rect().y + 5.0)).abs() <= 2.0,
-                "callout child must sit on same row at top+5 (callout.y={}, child.y={})",
+                (child.rect().y - (callout.rect().y + 10.0)).abs() <= 2.0,
+                "callout child must sit on same row at top+10 (callout.y={}, child.y={})",
                 callout.rect().y,
                 child.rect().y
             );
             assert!(
-                (child.rect().x - (callout.rect().x + 44.0)).abs() <= 2.0,
-                "callout child must start at x+44 (callout.x={}, child.x={})",
+                (child.rect().x - (callout.rect().x + 46.0)).abs() <= 2.0,
+                "callout child must start at x+46 (callout.x={}, child.x={})",
                 callout.rect().x,
                 child.rect().x
             );

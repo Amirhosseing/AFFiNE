@@ -1,9 +1,11 @@
 //! PlaygroundView glue for `blocksuite_editor::overlays`.
 
 mod view;
+mod view_callout_bar;
 mod view_context_menu;
 mod view_edits;
 mod view_embed_controls;
+mod view_format_bar;
 mod view_link_popup;
 mod view_linked_doc;
 mod view_mobile;
@@ -23,6 +25,8 @@ mod tests_image_and_slash_media;
 mod tests_media_picker_and_touch;
 #[cfg(test)]
 mod tests_mouse_and_touch_resize;
+#[cfg(test)]
+mod tests_popovers_toolbars;
 #[cfg(test)]
 mod tests_slash_linked_table;
 #[cfg(test)]
@@ -160,7 +164,7 @@ mod tests {
             })
         }
 
-        fn view<R>(
+        pub(super) fn view<R>(
             &self,
             f: impl FnOnce(&mut PlaygroundView, &mut Context<PlaygroundView>) -> R,
         ) -> R {
@@ -268,7 +272,7 @@ mod tests {
 
         /// Type text the way a keyboard does: each key goes to the key handlers first
         /// and, when none of them takes it, to the input handler as text.
-        fn type_text(&self, text: &str) {
+        pub(super) fn type_text(&self, text: &str) {
             for ch in text.chars() {
                 self.frame();
                 self.platform.run_until_parked();
@@ -287,7 +291,7 @@ mod tests {
         }
 
         /// A key with the platform's command modifier.
-        fn command(&self, key: &str) {
+        pub(super) fn command(&self, key: &str) {
             self.keystroke(Keystroke {
                 modifiers: Modifiers {
                     platform: true,
@@ -456,7 +460,7 @@ mod tests {
         }
 
         /// Select the first occurrence of `needle` in a block; returns the UTF-16 range.
-        fn select(&self, block_id: &str, needle: &str) -> (usize, usize) {
+        pub(super) fn select(&self, block_id: &str, needle: &str) -> (usize, usize) {
             let plain = self.text(block_id).plain;
             let at = plain.find(needle).expect("needle in block text");
             let start = plain[..at].encode_utf16().count();
@@ -1450,17 +1454,21 @@ mod tests {
         assert!(!linking.elements.contains_key("page.local_caret"));
         let grown = element(&linking, "overlay.format_toolbar").bounds;
         let single = element(&before, "overlay.format_toolbar").bounds;
-        assert_eq!(grown.height, single.height + 32.0);
+        assert_eq!(grown.height, single.height + 64.0);
         assert!(
             field.bounds.y
                 >= element(&linking, "overlay.format_toolbar.bold")
                     .bounds
                     .bottom()
         );
-        for id in ["link_apply", "link_remove"] {
-            let button = element(&linking, &format!("overlay.format_toolbar.{id}"));
-            assert!(button.interactive && button.bounds.height >= 28.0, "{id}");
-        }
+        // New-link mode hides `Remove` and disables `Apply` until a valid URL is entered.
+        assert!(
+            !linking
+                .elements
+                .contains_key("overlay.format_toolbar.link_remove")
+        );
+        let apply_btn = element(&linking, "overlay.format_toolbar.link_apply");
+        assert!(apply_btn.bounds.height >= 28.0 && !apply_btn.focused);
         let text_before = session.text(block).plain;
         // Typed keys reach the field as text through the input handler, like text from
         // an input method, and none of it reaches the document.

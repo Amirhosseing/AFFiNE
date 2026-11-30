@@ -1,6 +1,6 @@
 use std::{ops::Range, time::Duration};
 
-use blocksuite_playground_doc::read::{PageSnapshot, TextAlign as BlockAlign};
+use blocksuite_playground_doc::read::PageSnapshot;
 use ui::{AnyElement, ClipboardItem, Context, KeyDownEvent, MouseDownEvent, Window};
 
 use crate::{
@@ -49,6 +49,9 @@ impl PlaygroundView {
     ) -> OverlayScene<'a> {
         let focused_code_block = self.focused_code_block_id(layout);
         let selected_image_block = self.selected_image_block_id(layout);
+        let selected_bookmark_block = self.selected_bookmark_block_id(layout);
+        let selected_callout_block = self.selected_callout_block_id(layout);
+        let selected_latex_block = self.selected_latex_block_id(layout);
         let avail_win_h =
             (self.window_size.1 - self.ime_insets.last_bottom).max(crate::TOPBAR_HEIGHT);
         let bottom_toolbar_inset = self.overlays.keyboard_toolbar_reserved_height(avail_win_h);
@@ -64,6 +67,9 @@ impl PlaygroundView {
             form_factor: self.form_factor,
             focused_code_block,
             selected_image_block,
+            selected_bookmark_block,
+            selected_callout_block,
+            selected_latex_block,
             selection,
             screen_transform,
             suppress_floating_format_buttons: self.native_selection_ui,
@@ -136,10 +142,12 @@ impl PlaygroundView {
                 self.pending_media_pick = None;
                 self.cancel_image_resize_drag();
                 self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
+                let now_ms = self.now_ms(cx);
                 self.overlays.close_link_field();
-                self.overlays.close_equation_editor();
-                self.overlays.close_bookmark_prompt();
+                self.overlays.close_equation_editor_at(now_ms);
+                self.overlays.close_bookmark_prompt_at(now_ms);
                 self.equation_snapshot = None;
+                self.last_link_popup_caret = None;
                 match selection {
                     Some(selection) => {
                         self.keyboard_toolbar_dismissed = false;
@@ -222,6 +230,7 @@ impl PlaygroundView {
                 return;
             }
             _ if self.handle_embed_and_code_event(&event, window, cx) => return,
+            _ if self.handle_bookmark_and_callout_event(&event, window, cx) => return,
             _ if self.handle_context_menu_event(&event, window, cx) => return,
             _ if self.handle_linked_doc_event(&event, window, cx) => return,
             _ if self.handle_link_popup_event(&event, window, cx) => return,
@@ -418,6 +427,19 @@ impl PlaygroundView {
             self.editor_focus.focus(window, cx);
             return;
         }
+        let dismissed_calendar_block = self.database_input.as_ref().and_then(|s| {
+            let block_id = s.target.block_id();
+            (!s.target.is_popover_field()
+                && self
+                    .flow
+                    .database_state
+                    .state_for(block_id)
+                    .authoring
+                    .active_cell
+                    .as_ref()
+                    .is_some_and(|ed| ed.calendar_day_index.is_some()))
+            .then(|| block_id.to_string())
+        });
         self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
         self.overlays.pointer_pressed(now_ms);
         if self.overlays.equation_editor().is_none() {
@@ -456,8 +478,18 @@ impl PlaygroundView {
             }) {
                 self.dismiss_all_database_authoring(Some(&block_id), cx);
                 let prev_slot = self.database_input.as_ref().map(|s| s.target.clone());
-                let consumed =
-                    self.click_database_point(&block_id, local_x, local_y, Some(window), cx);
+                let consumed = if dismissed_calendar_block.as_deref() == Some(block_id.as_str()) {
+                    let _ = self.try_click_database_authoring(
+                        &block_id,
+                        local_x,
+                        local_y,
+                        Some(window),
+                        cx,
+                    );
+                    true
+                } else {
+                    self.click_database_point(&block_id, local_x, local_y, Some(window), cx)
+                };
                 if self.database_input.as_ref().is_some_and(|s| {
                     !s.target.is_popover_field()
                         && prev_slot.as_ref().is_none_or(|p| !p.same_slot(&s.target))
@@ -497,16 +529,25 @@ impl PlaygroundView {
                 );
                 return;
             }
-            // Clicking a non-editable block (Bookmark, Image, Divider, Database body, Table frame)
+            // Clicking a non-editable block (Bookmark, Image, Divider, Callout, Database body, Table frame)
             // or its horizontal row band selects that whole block into `block_selection` instead
-            // of snapping the caret to a distant editable block.
-            if let Some(non_editable_id) = layout.blocks.iter().find_map(|block| {
+            // of snapping the caret to a distant editable block. Clicking an empty Callout creates
+            // and focuses a child paragraph so the user can type immediately.
+            if let Some((non_editable_id, is_callout)) = layout.blocks.iter().find_map(|block| {
                 (!block.editable()
                     && (block.rect().contains(world_x, world_y)
                         || (world_y >= block.rect().y && world_y <= block.rect().bottom())))
-                .then(|| block.block_id.clone())
+                .then(|| {
+                    (
+                        block.block_id.clone(),
+                        matches!(block.body.kind, FlowKind::Callout),
+                    )
+                })
             }) {
                 self.editor_focus.focus(window, cx);
+                if is_callout && self.focus_or_create_callout_child(&non_editable_id, window, cx) {
+                    return;
+                }
                 self.set_block_selection(vec![non_editable_id], false, window, cx);
                 if in_page_margin {
                     self.arm_page_marquee(
@@ -551,6 +592,22 @@ impl PlaygroundView {
             } else {
                 None
             };
+        // On desktop, left-clicking an inline link opens the URL directly (matching BlockSuite
+        // `affine-link.ts`), unless Alt is held to force caret placement inside the link.
+        if !self.is_touch_host()
+            && !event.modifiers.alt
+            && let Some((LinkPopupTarget::Link { url, .. }, _)) = &clicked_popup
+            && let Some(clean) = blocksuite_editor::clipboard::sanitize::sanitize_url(url)
+                .filter(|u| !u.starts_with('#'))
+        {
+            self.pending_link_hover = None;
+            self.link_hover_timer = None;
+            self.overlays.close_link_popup(now_ms);
+            self.last_opened_link_url = Some(clean.clone());
+            cx.open_url(&clean);
+            cx.notify();
+            return;
+        }
         let suppress_kb_for_popup =
             clicked_popup.is_some() && self.is_touch_host() && self.keyboard_toolbar_dismissed;
         let was_dismissed = self.keyboard_toolbar_dismissed;
@@ -627,92 +684,6 @@ impl PlaygroundView {
         let result = call(self.overlays.active_text_field_mut()?);
         self.sync_link_input(input, window, cx);
         Some(result)
-    }
-
-    /// What the formatting toolbar shows for the editor's selection: `None` unless the
-    /// selection is non-empty, no composition is running, and it covers paragraph or list
-    /// text only. Marks and alignment are read once per selection and document revision.
-    pub(crate) fn selection_format(&mut self, layout: &FlowLayout) -> Option<SelectionFormat> {
-        let selection = self.editor.selection.clone()?;
-        if selection.empty() || self.editor.composing() {
-            return None;
-        }
-        let fresh = self
-            .overlays
-            .format_cache
-            .as_ref()
-            .is_some_and(|(rev, cached, _)| *rev == self.doc_rev && *cached == selection);
-        if !fresh {
-            let state = self.read_selection_format(&selection, layout);
-            self.overlays.format_cache = Some((self.doc_rev, selection, state));
-        }
-        let (marks, align) = self.overlays.format_cache.as_ref()?.2.clone()?;
-        Some(SelectionFormat {
-            anchor_world: bounding_rect(&self.selection_rects(layout))?,
-            marks,
-            align,
-        })
-    }
-
-    pub(super) fn read_selection_format(
-        &self,
-        selection: &DocumentSelection,
-        layout: &FlowLayout,
-    ) -> Option<(MarkState, Option<BlockAlign>)> {
-        let (start, end, a, b, _) = selection.ordered(layout)?;
-        let page = self.page()?;
-        let mut marks: Option<MarkState> = None;
-        // Every paragraph and list block the selection touches is aligned, empty ones too.
-        let mut ids: Vec<&str> = Vec::new();
-        for block in &layout.blocks[a..=b] {
-            let id = block.block_id.as_str();
-            if matches!(block.body.kind, FlowKind::Paragraph(_) | FlowKind::List(_)) {
-                ids.push(id);
-            }
-            let from = if id == start.block_id {
-                start.offset()
-            } else {
-                0
-            };
-            let to = if id == end.block_id {
-                end.offset()
-            } else {
-                block.body.plain.encode_utf16().count() as u64
-            };
-            if !block.editable() || to <= from {
-                continue;
-            }
-            // The title and code carry no inline marks.
-            if !matches!(block.body.kind, FlowKind::Paragraph(_) | FlowKind::List(_)) {
-                return None;
-            }
-            let (text, _) = page.read_editable_text(id).ok()?;
-            let slice = marks_in_range(&text, from as usize, to as usize);
-            marks = Some(match marks {
-                None => slice,
-                Some(all) => MarkState {
-                    bold: all.bold && slice.bold,
-                    italic: all.italic && slice.italic,
-                    underline: all.underline && slice.underline,
-                    strike: all.strike && slice.strike,
-                    code: all.code && slice.code,
-                    link: all.link.filter(|link| Some(link) == slice.link.as_ref()),
-                    color: all.color.filter(|c| Some(c) == slice.color.as_ref()),
-                    background: all
-                        .background
-                        .filter(|bg| Some(bg) == slice.background.as_ref()),
-                },
-            });
-        }
-        let marks = marks?;
-        let mut shared = None;
-        shared_alignment(
-            self.page_snapshot()?.root.as_ref()?,
-            BlockAlign::Left,
-            &ids,
-            &mut shared,
-        );
-        Some((marks, shared.flatten()))
     }
 
     /// Build what the overlays draw inside the page viewport for this frame, and the

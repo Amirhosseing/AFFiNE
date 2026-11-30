@@ -6,31 +6,6 @@ use crate::block_flow::FlowRect;
 
 use super::*;
 
-/// Text a keystroke types, if it types any. `secondary` is the platform's command
-/// modifier.
-pub(super) fn typed_text(keystroke: &Keystroke, secondary: bool) -> Option<String> {
-    let modifiers = &keystroke.modifiers;
-    if secondary || modifiers.function {
-        return None;
-    }
-    if let Some(text) = keystroke
-        .key_char
-        .as_ref()
-        .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
-    {
-        return Some(text.clone());
-    }
-    let mut chars = keystroke.key.chars();
-    match (chars.next(), chars.next()) {
-        (Some(ch), None) if !modifiers.alt => Some(if modifiers.shift {
-            ch.to_uppercase().collect()
-        } else {
-            ch.to_string()
-        }),
-        _ => None,
-    }
-}
-
 impl Overlays {
     pub(super) fn open_slash_mut(&mut self) -> Option<&mut SlashMenu> {
         self.slash.as_mut().filter(|menu| !menu.presence.closing)
@@ -58,6 +33,8 @@ impl Overlays {
         self.close_link_field();
         self.close_equation_editor_at(now_ms);
         self.close_bookmark_prompt_at(now_ms);
+        self.close_code_lang_picker(now_ms);
+        self.callout_icon_picker_block = None;
         self.drag = None;
         self.drop_indicator_motion = None;
         self.marquee = None;
@@ -194,6 +171,10 @@ impl Overlays {
                         self.open_toolbar().and_then(|toolbar| toolbar.rect),
                         self.open_toolbar().and_then(|toolbar| toolbar.submenu_rect),
                         self.image_toolbar_rect,
+                        self.bookmark_toolbar_rect,
+                        self.callout_toolbar_rect,
+                        self.callout_icon_picker_rect,
+                        self.code_lang_picker().and_then(|p| p.rect),
                         self.equation_editor().and_then(|editor| editor.rect),
                         self.bookmark_prompt().and_then(|prompt| prompt.rect),
                         self.context_menu().and_then(|menu| menu.rect),
@@ -304,6 +285,9 @@ impl Overlays {
                 });
                 let utf16_offset = utf16_offset.min(text_len(scene, &block_id));
                 self.open_slash(block_id, utf16_offset, anchor_world, false, now_ms);
+                if let Some(menu) = self.open_slash_mut() {
+                    menu.context.flatten_submenus = scene.form_factor.is_touch_form_factor();
+                }
                 effects.slash_preview_timer = true;
                 effects.redraw = true;
             }
@@ -359,6 +343,14 @@ impl Overlays {
                     value: color.bg_css_var(),
                 });
                 effects.redraw = true;
+            }
+            OverlayEvent::FormatMore(action) => {
+                self.close_toolbar_submenu();
+                effects.edits.push(DocEdit::FormatMore(action));
+                effects.redraw = true;
+            }
+            OverlayEvent::FocusLinkField(field) => {
+                effects.redraw = self.focus_link_field(field);
             }
             OverlayEvent::LinkApply => self.apply_link(false, &mut effects),
             OverlayEvent::LinkRemove => self.apply_link(true, &mut effects),
@@ -458,12 +450,26 @@ impl Overlays {
                 super::helpers::push_toggle_code_wrap(block_id, scene, &mut effects);
             }
             OverlayEvent::SetCodeLanguage { block_id, language } => {
+                self.close_code_lang_picker(now_ms);
                 effects.edits.push(DocEdit::SetProp {
                     block_id,
                     key: "prop:language",
                     value: super::helpers::normalize_code_language(&language),
                 });
                 effects.redraw = true;
+            }
+            OverlayEvent::OpenCodeLangPicker(_)
+            | OverlayEvent::CodeLangPickerScroll(_)
+            | OverlayEvent::CloseCodeLangPicker
+            | OverlayEvent::ToggleCodeLineNumber(_)
+            | OverlayEvent::ToggleCodeCollapsed(_)
+            | OverlayEvent::OpenImageLightbox(_)
+            | OverlayEvent::ImageLightboxZoom(_)
+            | OverlayEvent::ImageLightboxPan { .. }
+            | OverlayEvent::CloseImageLightbox
+            | OverlayEvent::CalloutAction { .. }
+            | OverlayEvent::CloseCalloutIconPicker => {
+                self.handle_code_and_media_event(&event, scene, now_ms, &mut effects);
             }
             OverlayEvent::ToggleCodePreview(_) | OverlayEvent::ExternalEmbedInteract { .. } => {}
             OverlayEvent::DragStart(block_id) => {
@@ -569,6 +575,9 @@ impl Overlays {
             | OverlayEvent::InsertImageBytes { .. }
             | OverlayEvent::InsertAttachmentBytes { .. }
             | OverlayEvent::SelectImageBlock(_)
+            | OverlayEvent::SelectBlock(_)
+            | OverlayEvent::OpenBookmarkUrl(_)
+            | OverlayEvent::BookmarkToolbarAction { .. }
             | OverlayEvent::ImageResizeStart { .. }
             | OverlayEvent::ImageToolbarAction { .. }
             | OverlayEvent::FocusTableCell { .. }
@@ -639,16 +648,40 @@ impl Overlays {
             return effects;
         }
 
+        if self.image_lightbox().is_some() {
+            match key {
+                "escape" => effects.redraw = self.close_image_lightbox(now_ms),
+                "+" | "=" => effects.redraw = self.set_image_lightbox_zoom(0.25),
+                "-" | "_" => effects.redraw = self.set_image_lightbox_zoom(-0.25),
+                "0" => effects.redraw = self.set_image_lightbox_zoom(0.0),
+                _ => {}
+            }
+            effects.handled = true;
+            return effects;
+        }
+        if key == "escape" && self.close_callout_icon_picker() {
+            effects.handled = true;
+            effects.redraw = true;
+            return effects;
+        }
+        if self.code_lang_picker().is_some()
+            && self.handle_code_lang_picker_key(key, now_ms, &mut effects)
+        {
+            return effects;
+        }
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum ActiveFieldKind {
             Equation,
             Bookmark,
+            CodeLang,
             Link,
         }
         let active_kind = if self.equation_editor().is_some() {
             Some(ActiveFieldKind::Equation)
         } else if self.bookmark_prompt().is_some() {
             Some(ActiveFieldKind::Bookmark)
+        } else if self.code_lang_picker().is_some() {
+            Some(ActiveFieldKind::CodeLang)
         } else if self.link_field().is_some() {
             Some(ActiveFieldKind::Link)
         } else {
@@ -679,8 +712,20 @@ impl Overlays {
                         }
                     }
                     ActiveFieldKind::Bookmark => self.apply_bookmark(now_ms, &mut effects),
+                    ActiveFieldKind::CodeLang => {}
                     ActiveFieldKind::Link => self.apply_link(false, &mut effects),
                 },
+                "tab" if field_kind == ActiveFieldKind::Link && !secondary => {
+                    let next = if self
+                        .open_toolbar()
+                        .is_some_and(|t| t.active_link_field == LinkEditField::Text)
+                    {
+                        LinkEditField::Url
+                    } else {
+                        LinkEditField::Text
+                    };
+                    self.focus_link_field(next);
+                }
                 "up" | "down" if field_kind == ActiveFieldKind::Equation && !secondary => {
                     if let Some(editor) = self.equation_editor_mut() {
                         editor.move_vertical_line(key == "down", shift);
@@ -688,14 +733,15 @@ impl Overlays {
                 }
                 "escape" => match field_kind {
                     ActiveFieldKind::Equation => {
-                        self.close_equation_editor_at(now_ms);
+                        let _ = self.close_equation_editor_at(now_ms);
                     }
                     ActiveFieldKind::Bookmark => {
-                        self.close_bookmark_prompt_at(now_ms);
+                        let _ = self.close_bookmark_prompt_at(now_ms);
                     }
-                    ActiveFieldKind::Link => {
-                        self.close_link_field();
+                    ActiveFieldKind::CodeLang => {
+                        let _ = self.close_code_lang_picker(now_ms);
                     }
+                    ActiveFieldKind::Link => self.close_link_field(),
                 },
                 "v" if secondary => effects.paste = true,
                 "c" | "x" if secondary => {

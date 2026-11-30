@@ -586,6 +586,10 @@ impl PlaygroundView {
         self.page_readonly = self.page_readonly || caps.page_readonly;
         self.set_edgeless_readonly(caps.edgeless_readonly, window, cx);
         self.set_database_mobile_readonly(caps.database_readonly, cx);
+        if caps.form_factor == crate::FormFactor::Desktop {
+            self.overlays.set_keyboard_toolbar_visible(false);
+            self.touch_selection_menu_open = false;
+        }
         if changed {
             cx.notify();
         }

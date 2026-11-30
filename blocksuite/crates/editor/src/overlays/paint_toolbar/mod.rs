@@ -1,19 +1,22 @@
 //! Desktop floating `FormatToolbar` painting (`overlay.format_toolbar`), including
 //! `Turn into ▾` dropdown (reusing `SLASH_ITEMS`), `Highlight` 9+9 color/background palette
-//! dropdown, and inline `LinkBar` field.
+//! dropdown, `More (...)` dropdown, and dual-field `Text` + `Link` editor.
+
+mod link_fields;
 
 use blocksuite_playground_doc::read::TextAlign as BlockAlign;
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString, TextRun, Window,
-    div, prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, SharedString, Window, div,
+    prelude::*, px,
 };
 
 use crate::{
     block_flow::FlowRect,
-    theme::{FONT_SANS, Palette, TYPOGRAPHY},
+    theme::{Palette, TYPOGRAPHY},
 };
 
 use super::*;
+use link_fields::{render_toolbar_link_row, render_toolbar_text_row};
 
 impl Overlays {
     pub(super) fn render_toolbar<V: OverlayHost>(
@@ -60,25 +63,37 @@ impl Overlays {
         let align = toolbar.selection.align;
         let active_submenu = if link_only { None } else { toolbar.submenu };
 
-        let buttons = FormatAction::ALL.len() as f32;
+        let actions: &[FormatAction] = if viewport.w >= 460.0 {
+            &FormatAction::ALL
+        } else {
+            &FormatAction::COMPACT
+        };
+        let buttons = actions.len() as f32;
         let chrome = 2.0 * (TOOLBAR_PADDING + POPOVER_BORDER);
         let max_inner = (viewport.w - 2.0 * POPOVER_EDGE_MARGIN - chrome).max(200.0);
         // Full 28px pills on desktop; compact to 24px pills on narrow (320px) viewports so all
-        // 11 buttons stay >= 24x24 and never overflow the 8px viewport margins.
-        let full_sep = 2.0 * (1.0 + 2.0 * TOOLBAR_SEPARATOR_MARGIN);
+        // buttons stay >= 24x24 and never overflow the 8px viewport margins.
+        let sep_count = if viewport.w >= 460.0 { 3.0 } else { 2.0 };
+        let full_sep = sep_count * (1.0 + 2.0 * TOOLBAR_SEPARATOR_MARGIN);
         let full_inner = buttons * (TOOLBAR_BUTTON + TOOLBAR_GAP) + full_sep;
         let (btn_size, btn_gap, sep_margin) = if full_inner <= max_inner {
             (TOOLBAR_BUTTON, TOOLBAR_GAP, TOOLBAR_SEPARATOR_MARGIN)
         } else {
             (24.0, 1.0, 4.0)
         };
-        let sep_total = 2.0 * (1.0 + 2.0 * sep_margin);
+        let sep_total = sep_count * (1.0 + 2.0 * sep_margin);
         let inner_width = buttons * (btn_size + btn_gap) + sep_total;
         let width = inner_width + chrome;
-        let rows = if toolbar.link.is_some() && !link_only {
-            2.0
+        let has_text_row = toolbar.link.is_some() && toolbar.link_text.is_some();
+        let link_rows = if toolbar.link.is_some() {
+            if has_text_row { 2.0 } else { 1.0 }
         } else {
-            1.0
+            0.0
+        };
+        let rows = if link_only {
+            link_rows
+        } else {
+            1.0 + link_rows
         };
         let height = rows * TOOLBAR_BUTTON + (rows - 1.0) * TOOLBAR_ROW_GAP + chrome;
         let placed = place_popover(
@@ -91,18 +106,37 @@ impl Overlays {
         );
         toolbar.rect = Some(placed.rect);
 
+        let has_existing_link = toolbar.link_expected_prev_url.is_some();
+        let remove_span = if has_existing_link {
+            LINK_REMOVE_WIDTH + LINK_GAP
+        } else {
+            0.0
+        };
         let field_width =
-            inner_width - btn_gap - LINK_APPLY_WIDTH - LINK_REMOVE_WIDTH - 2.0 * LINK_GAP;
+            (inner_width - btn_gap - LINK_APPLY_WIDTH - remove_span - LINK_GAP).max(100.0);
+        let inset = POPOVER_BORDER + TOOLBAR_PADDING;
+        let base_row_offset = if link_only {
+            0.0
+        } else {
+            TOOLBAR_BUTTON + TOOLBAR_ROW_GAP
+        };
+        if let Some(text_bar) = toolbar.link_text.as_mut() {
+            text_bar.bounds = Some(FlowRect::new(
+                placed.rect.x + inset + btn_gap / 2.0,
+                placed.rect.y + inset + base_row_offset,
+                inner_width - btn_gap,
+                TOOLBAR_BUTTON,
+            ));
+        }
         if let Some(link) = toolbar.link.as_mut() {
-            let inset = POPOVER_BORDER + TOOLBAR_PADDING;
-            let row_offset = if link_only {
-                0.0
+            let url_row_offset = if has_text_row {
+                base_row_offset + TOOLBAR_BUTTON + TOOLBAR_ROW_GAP
             } else {
-                TOOLBAR_BUTTON + TOOLBAR_ROW_GAP
+                base_row_offset
             };
             link.bounds = Some(FlowRect::new(
                 placed.rect.x + inset + btn_gap / 2.0,
-                placed.rect.y + inset + row_offset,
+                placed.rect.y + inset + url_row_offset,
                 field_width,
                 TOOLBAR_BUTTON,
             ));
@@ -126,8 +160,11 @@ impl Overlays {
             .h(px(TOOLBAR_BUTTON))
             .flex()
             .items_center();
-        for action in FormatAction::ALL {
-            if matches!(action, FormatAction::Bold | FormatAction::AlignLeft) {
+        for &action in actions {
+            if matches!(
+                action,
+                FormatAction::Bold | FormatAction::AlignLeft | FormatAction::CreateLinkedDoc
+            ) {
                 row = row.child(
                     div()
                         .flex_none()
@@ -144,6 +181,7 @@ impl Overlays {
                         || marks.color.is_some()
                         || marks.background.is_some()
                 }
+                FormatAction::More => active_submenu == Some(ToolbarSubmenu::More),
                 FormatAction::Link => marks.link.is_some() || toolbar.link.is_some(),
                 _ => match (action.mark_key(), action.align()) {
                     (Some(key), _) => marks.has(key),
@@ -195,6 +233,13 @@ impl Overlays {
                         .child(icon("TextIcon", icon_size - 2.0, ink))
                         .child(icon("ToggleDownIcon", 10.0, ink)),
                 ),
+                FormatAction::InlineEquation => pill.child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink)
+                        .child("TeX"),
+                ),
                 FormatAction::Highlight => {
                     let bar_color = active_fg_swatch
                         .or(active_bg_swatch)
@@ -245,6 +290,22 @@ impl Overlays {
             root = root.occlude();
         }
 
+        let active_field = toolbar.active_link_field;
+        if let Some(link_text) = &toolbar.link_text
+            && toolbar.link.is_some()
+        {
+            root = root.child(render_toolbar_text_row(
+                link_text,
+                inner_width,
+                btn_gap,
+                radius,
+                interactive,
+                active_field == LinkEditField::Text,
+                palette,
+                window,
+                cx,
+            ));
+        }
         if let Some(link) = &toolbar.link {
             root = root.child(render_toolbar_link_row(
                 link,
@@ -253,6 +314,8 @@ impl Overlays {
                 field_width,
                 radius,
                 interactive,
+                active_field == LinkEditField::Url,
+                has_existing_link,
                 palette,
                 window,
                 cx,
@@ -260,7 +323,7 @@ impl Overlays {
         }
         out.push(root.into_any_element());
 
-        // Render attached dropdown submenu (`Turn into ▾` or `Highlight` 9+9 palette).
+        // Render attached dropdown submenu (`Turn into ▾`, `Highlight` 9+9 palette, or `More`).
         if let Some(submenu) = active_submenu {
             let sub_el = match submenu {
                 ToolbarSubmenu::TurnInto => render_turn_into_dropdown(
@@ -280,6 +343,9 @@ impl Overlays {
                     palette,
                     cx,
                 ),
+                ToolbarSubmenu::More => {
+                    render_more_dropdown(placed.rect, viewport, progress, interactive, palette, cx)
+                }
             };
             if let Some((sub_rect, el)) = sub_el {
                 toolbar.submenu_rect = Some(sub_rect);
@@ -288,202 +354,6 @@ impl Overlays {
         }
         out
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_toolbar_link_row<V: OverlayHost>(
-    link: &LinkBar,
-    inner_width: f32,
-    btn_gap: f32,
-    field_width: f32,
-    radius: f32,
-    interactive: bool,
-    palette: &Palette,
-    window: &mut Window,
-    cx: &mut Context<V>,
-) -> ui::Div {
-    let hover = palette.hover;
-    let text_room = (field_width - 2.0 * (8.0 + POPOVER_BORDER)).max(16.0);
-    let inner_height = TOOLBAR_BUTTON - 2.0 * POPOVER_BORDER;
-    let caret_height = 16.0;
-    let caret_top = (inner_height - caret_height) / 2.0;
-    let text = link.text();
-    let (selection, reversed) = link.shown_selection();
-    let marked = link.marked_range();
-    let mut font = ui::font(FONT_SANS);
-    font.weight = FontWeight::NORMAL;
-    font.fallbacks = Some(crate::default_font_fallbacks());
-    let shown = SharedString::from(text.clone());
-    let line = window.text_system().shape_line(
-        shown.clone(),
-        px(TYPOGRAPHY.font_xs_px),
-        &[TextRun {
-            len: shown.len(),
-            font,
-            color: palette.text_primary,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }],
-        None,
-    );
-    let x_at = |offset: usize| f32::from(line.x_for_index(utf16_to_byte(&text, offset)));
-    let text_width = f32::from(line.width());
-    let caret_x = x_at(if reversed {
-        selection.start
-    } else {
-        selection.end
-    });
-    let scroll = if text_width + 1.0 <= text_room {
-        0.0
-    } else {
-        (caret_x + 1.0 - text_room)
-            .clamp(0.0, text_width + 1.0 - text_room)
-            .round()
-    };
-    let mut inner = div()
-        .relative()
-        .flex_none()
-        .w(px(text_room))
-        .h(px(inner_height))
-        .overflow_hidden();
-    let strip = |from: usize, to: usize, top: f32, height: f32, color: Hsla| {
-        div()
-            .absolute()
-            .left(px((x_at(from) - scroll).round()))
-            .top(px(top))
-            .w(px((x_at(to) - x_at(from)).round().max(1.0)))
-            .h(px(height))
-            .bg(color)
-    };
-    if marked.is_none() && !selection.is_empty() {
-        inner = inner.child(strip(
-            selection.start,
-            selection.end,
-            caret_top,
-            caret_height,
-            palette.brand.opacity(0.22),
-        ));
-    }
-    let caption = |left: f32, color: Hsla, text: SharedString| {
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(0.0))
-            .h(px(inner_height))
-            .flex()
-            .items_center()
-            .whitespace_nowrap()
-            .text_color(color)
-            .child(text)
-    };
-    inner = inner.child(if text.is_empty() {
-        caption(1.0, palette.placeholder, "Paste or type a link".into())
-    } else {
-        caption(-scroll, palette.text_primary, shown)
-    });
-    if let Some(m) = &marked {
-        let (s, e) = (selection.start, selection.end);
-        let ul = caret_top + caret_height;
-        inner = inner.child(strip(m.start, m.end, ul - 1.0, 1.0, palette.text_secondary));
-        if s < e {
-            inner = inner
-                .child(strip(
-                    s,
-                    e,
-                    caret_top,
-                    caret_height,
-                    palette.brand.opacity(0.18),
-                ))
-                .child(strip(s, e, ul - 2.0, 2.0, palette.brand));
-        }
-    }
-    inner = inner.child(
-        div()
-            .absolute()
-            .left(px((caret_x - scroll).round()))
-            .top(px(caret_top))
-            .w(px(1.0))
-            .h(px(caret_height))
-            .bg(palette.text_primary),
-    );
-    let field = div()
-        .flex_none()
-        .w(px(field_width))
-        .h(px(TOOLBAR_BUTTON))
-        .px(px(8.0))
-        .rounded(px(radius))
-        .bg(palette.background)
-        .border_1()
-        .border_color(palette.brand)
-        .flex()
-        .items_center()
-        .overflow_hidden()
-        .text_size(px(TYPOGRAPHY.font_xs_px))
-        .snapshot(
-            "overlay.format_toolbar.link_input",
-            Some("overlay.format_toolbar"),
-        )
-        .snapshot_focused(true)
-        .snapshot_text(text)
-        .child(inner);
-    let label = |width: f32| {
-        div()
-            .flex_none()
-            .w(px(width))
-            .h(px(TOOLBAR_BUTTON))
-            .rounded(px(radius))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(TYPOGRAPHY.font_xs_px))
-            .font_weight(FontWeight::MEDIUM)
-    };
-    let mut apply = label(LINK_APPLY_WIDTH)
-        .id("link_apply")
-        .bg(palette.brand)
-        .text_color(palette.on_accent)
-        .snapshot(
-            "overlay.format_toolbar.link_apply",
-            Some("overlay.format_toolbar"),
-        )
-        .snapshot_text("Apply")
-        .child("Apply");
-    let mut remove_pill = label(LINK_REMOVE_WIDTH)
-        .text_color(palette.text_secondary)
-        .child("Remove");
-    let mut remove = div()
-        .id("link_remove")
-        .group("link-remove")
-        .flex_none()
-        .w(px(LINK_REMOVE_WIDTH + LINK_GAP))
-        .h(px(TOOLBAR_BUTTON))
-        .pl(px(LINK_GAP))
-        .rounded(px(radius))
-        .snapshot(
-            "overlay.format_toolbar.link_remove",
-            Some("overlay.format_toolbar"),
-        )
-        .snapshot_text("Remove");
-    if interactive {
-        apply = apply
-            .cursor_pointer()
-            .on_click(emit(cx, |_: &ClickEvent| OverlayEvent::LinkApply));
-        remove_pill = remove_pill.group_hover("link-remove", move |style| style.bg(hover));
-        remove = remove
-            .cursor_pointer()
-            .on_click(emit(cx, |_: &ClickEvent| OverlayEvent::LinkRemove));
-    }
-    div()
-        .flex_none()
-        .w(px(inner_width))
-        .h(px(TOOLBAR_BUTTON))
-        .px(px(btn_gap / 2.0))
-        .flex()
-        .items_center()
-        .child(field.mr(px(LINK_GAP)))
-        .child(apply)
-        .child(remove.child(remove_pill))
 }
 
 fn render_turn_into_dropdown<V: OverlayHost>(
@@ -721,5 +591,126 @@ fn render_highlight_dropdown<V: OverlayHost>(
         );
     }
 
+    Some((placed.rect, panel.into_any_element()))
+}
+
+fn render_more_dropdown<V: OverlayHost>(
+    toolbar_rect: FlowRect,
+    viewport: FlowRect,
+    progress: f32,
+    interactive: bool,
+    palette: &Palette,
+    cx: &mut Context<V>,
+) -> Option<(FlowRect, AnyElement)> {
+    let row_h = 28.0_f32;
+    let pad = 4.0_f32;
+    let width = 148.0_f32.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(120.0));
+    let items: [(
+        &'static str,
+        &'static str,
+        &'static str,
+        FormatMoreAction,
+        bool,
+    ); 3] = [
+        ("copy", "Copy", "CopyIcon", FormatMoreAction::Copy, false),
+        (
+            "duplicate",
+            "Duplicate",
+            "DuplicateIcon",
+            FormatMoreAction::Duplicate,
+            false,
+        ),
+        (
+            "delete",
+            "Delete",
+            "DeleteIcon",
+            FormatMoreAction::Delete,
+            true,
+        ),
+    ];
+    let height = (2.0 * (pad + POPOVER_BORDER) + items.len() as f32 * row_h).round();
+    let anchor = FlowRect::new(
+        (toolbar_rect.right() - width).max(toolbar_rect.x),
+        toolbar_rect.y,
+        width,
+        toolbar_rect.h,
+    );
+    let placed = place_popover(
+        anchor,
+        (width, height),
+        viewport,
+        Placement::BelowStart,
+        4.0,
+        POPOVER_EDGE_MARGIN,
+    );
+    let hover = palette.hover;
+    let danger = palette
+        .theme
+        .css_var("--affine-error-color")
+        .unwrap_or(palette.text_primary);
+    let mut panel = place(placed.rect)
+        .id("format-more-menu")
+        .flex()
+        .flex_col()
+        .p(px(pad))
+        .rounded(px(TOOLBAR_RADIUS))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border)
+        .shadow(
+            palette
+                .theme
+                .shadows("--affine-overlay-panel-shadow")
+                .into(),
+        )
+        .overflow_hidden()
+        .opacity(progress)
+        .snapshot(
+            "overlay.format_toolbar.more_menu",
+            Some("overlay.format_toolbar"),
+        )
+        .snapshot_focused(interactive);
+    if interactive {
+        panel = panel
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+    for (id, label, icon_name, action, is_danger) in items {
+        let ink = if is_danger {
+            danger
+        } else {
+            palette.text_primary
+        };
+        let icon_ink = if is_danger { danger } else { palette.icon };
+        let mut row = div()
+            .id(SharedString::from(format!("fmt-more-{id}")))
+            .flex_none()
+            .w_full()
+            .h(px(row_h))
+            .px(px(8.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(TYPOGRAPHY.font_xs_px))
+            .text_color(ink)
+            .snapshot(
+                SharedString::from(format!("overlay.format_toolbar.more.{id}")),
+                Some("overlay.format_toolbar.more_menu"),
+            )
+            .snapshot_text(label)
+            .child(icon(icon_name, 16.0, icon_ink))
+            .child(label);
+        if interactive {
+            row = row
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(emit(cx, move |_: &ClickEvent| {
+                    OverlayEvent::FormatMore(action)
+                }));
+        }
+        panel = panel.child(row);
+    }
     Some((placed.rect, panel.into_any_element()))
 }

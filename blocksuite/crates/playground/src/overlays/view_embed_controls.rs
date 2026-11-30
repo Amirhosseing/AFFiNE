@@ -97,7 +97,7 @@ impl PlaygroundView {
     }
 
     /// Block id of a singly selected `affine:image` block in Page mode, if any.
-    pub(super) fn selected_image_block_id<'a>(&self, layout: &'a FlowLayout) -> Option<&'a str> {
+    pub(crate) fn selected_image_block_id<'a>(&self, layout: &'a FlowLayout) -> Option<&'a str> {
         if self.editor.selection.is_some() || self.editor.block_selection.len() != 1 {
             return None;
         }

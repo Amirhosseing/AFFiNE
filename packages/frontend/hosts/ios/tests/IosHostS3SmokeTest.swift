@@ -1655,7 +1655,18 @@ struct IosHostS3SmokeTest {
     let probeHostWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
     probeHostWindow.rootViewController = UIViewController()
     probeHostWindow.makeKeyAndVisible()
-    defer { probeHostWindow.isHidden = true }
+    // Under `simctl spawn` (`@main async` -> `dispatchMain()`), keep `CFRunLoopGetMain()` pumped
+    // so cold `WKWebView` / `WebContent` XPC callbacks never starve on loaded CI runners.
+    let runLoopPump = DispatchSource.makeTimerSource(queue: .main)
+    runLoopPump.schedule(deadline: .now(), repeating: .milliseconds(15))
+    runLoopPump.setEventHandler {
+      _ = CFRunLoopRunInMode(.defaultMode, 0.002, true)
+    }
+    runLoopPump.resume()
+    defer {
+      runLoopPump.cancel()
+      probeHostWindow.isHidden = true
+    }
 
     // 1b) Deterministic fail-closed probe timeout test (0ms wall-clock via injected timeoutScheduler):
     //     when LegacyLocalStorageProbe fails/times out, HostBootstrapCoordinator MUST fail closed

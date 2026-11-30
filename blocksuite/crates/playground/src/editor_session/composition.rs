@@ -375,11 +375,11 @@ impl PlaygroundView {
         let mut el = Vec::new();
         if !self.editor.block_selection.is_empty() {
             let mut first_block = true;
-            for block_id in &self.editor.block_selection {
-                let Some(block) = layout.block(block_id) else {
-                    continue;
-                };
-                let r = block.rect();
+            for r in overlays::block_selection_visual_rects(
+                self.snapshot.as_deref(),
+                layout,
+                &self.editor.block_selection,
+            ) {
                 if r.bottom() < v.scroll_y || r.y > v.scroll_y + v.height {
                     continue;
                 }

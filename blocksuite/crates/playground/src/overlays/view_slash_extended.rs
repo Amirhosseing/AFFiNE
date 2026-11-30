@@ -221,9 +221,9 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
-        if (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
-            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
-        {
+        let readonly = (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
+            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly);
+        if readonly && command != SlashCommand::Copy {
             return Ok(());
         }
         let snapshot = self
@@ -713,7 +713,7 @@ impl PlaygroundView {
                 Ok(())
             }
             SlashCommand::Copy | SlashCommand::Delete => {
-                if command == SlashCommand::Copy {
+                if command == SlashCommand::Copy && !readonly {
                     self.strip_slash_trigger(block_id, strip, window, cx)?;
                 }
                 let action = if command == SlashCommand::Copy {

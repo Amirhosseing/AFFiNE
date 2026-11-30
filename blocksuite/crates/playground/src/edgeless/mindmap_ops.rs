@@ -40,6 +40,9 @@ pub(super) struct MindmapDeletePlan {
     /// Additional `(surface_id, element_id)` surface elements to delete (descendant shapes, or the
     /// entire `mindmap` + all its shapes when the root node is deleted).
     pub extra_surface_elements: Vec<(String, String)>,
+    /// Selected surface element ids whose MindMap subtree deletion was refused because a
+    /// cascading descendant is locked.
+    pub refused_surface_elements: BTreeSet<String>,
     /// Incremental `(surface_id, mindmap_id, removed_node_ids)` removals on surviving `children` `Y.Map`s.
     pub mindmap_removals: Vec<(String, String, Vec<String>)>,
     /// Post-delete `(surface_id, node_id, xywh)` relayout updates for surviving MindMap nodes.
@@ -146,31 +149,29 @@ fn compute_relayout_xywh(
     rects: &BTreeMap<String, [f64; 4]>,
     min_sizes: &BTreeMap<String, (f64, f64)>,
 ) -> Vec<(String, [f64; 4])> {
-    let initial_bounds: BTreeMap<String, WorldBounds> = mm
+    let mut live_mm = mm.clone();
+    live_mm.nodes.retain(|id, _| rects.contains_key(id));
+    let initial_bounds: BTreeMap<String, WorldBounds> = live_mm
         .nodes
         .keys()
-        .map(|id| {
-            let [x, y, w, h] = rects.get(id).copied().unwrap_or([
-                0.0,
-                0.0,
-                MINDMAP_DEFAULT_NODE_W,
-                MINDMAP_DEFAULT_NODE_H,
-            ]);
+        .filter_map(|id| {
+            let [x, y, w, h] = rects.get(id).copied()?;
             let (min_w, min_h) = min_sizes
                 .get(id)
                 .copied()
                 .unwrap_or((MINDMAP_MIN_NODE_W, MINDMAP_MIN_NODE_H));
-            (
+            Some((
                 id.clone(),
                 WorldBounds {
                     xywh: [x, y, w.max(min_w), h.max(min_h)],
                     rotate: 0.0,
                 },
-            )
+            ))
         })
         .collect();
-    compute_mindmap_layout(mm, &initial_bounds)
+    compute_mindmap_layout(&live_mm, &initial_bounds)
         .into_iter()
+        .filter(|(id, _)| rects.contains_key(id))
         .map(|(id, b)| (id, b.xywh))
         .collect()
 }
@@ -183,6 +184,7 @@ pub(super) fn plan_mindmap_deletes(
 ) -> MindmapDeletePlan {
     let mut plan = MindmapDeletePlan {
         extra_surface_elements: Vec::new(),
+        refused_surface_elements: BTreeSet::new(),
         mindmap_removals: Vec::new(),
         relayout_xywh: Vec::new(),
     };
@@ -193,13 +195,16 @@ pub(super) fn plan_mindmap_deletes(
         let BlockContent::Surface { elements, .. } = &node.content else {
             continue;
         };
+        let locked_ids: BTreeSet<&str> = elements
+            .iter()
+            .filter(|e| e.locked_by_self)
+            .map(|e| e.id.as_str())
+            .collect();
+        let existing_ids: BTreeSet<&str> = elements.iter().map(|e| e.id.as_str()).collect();
         for el in elements {
             let SurfaceElementKind::Mindmap(mm) = &el.kind else {
                 continue;
             };
-            if el.locked_by_self {
-                continue;
-            }
             let hit_nodes: BTreeSet<String> = mm
                 .nodes
                 .keys()
@@ -208,6 +213,10 @@ pub(super) fn plan_mindmap_deletes(
                 .collect();
             let deleting_mm_itself = deleting_surface_ids.contains(&el.id);
             if hit_nodes.is_empty() && !deleting_mm_itself {
+                continue;
+            }
+            if el.locked_by_self {
+                plan.refused_surface_elements.extend(hit_nodes);
                 continue;
             }
             let root_id = mm
@@ -226,12 +235,19 @@ pub(super) fn plan_mindmap_deletes(
             let delete_entire =
                 deleting_mm_itself || root_id.as_ref().is_some_and(|r| hit_nodes.contains(r));
             if delete_entire {
+                if mm.nodes.keys().any(|nid| locked_ids.contains(nid.as_str())) {
+                    if deleting_mm_itself {
+                        plan.refused_surface_elements.insert(el.id.clone());
+                    }
+                    plan.refused_surface_elements.extend(hit_nodes);
+                    continue;
+                }
                 if !deleting_mm_itself {
                     plan.extra_surface_elements
                         .push((node.id.clone(), el.id.clone()));
                 }
                 for nid in mm.nodes.keys() {
-                    if !deleting_surface_ids.contains(nid) {
+                    if !deleting_surface_ids.contains(nid) && existing_ids.contains(nid.as_str()) {
                         plan.extra_surface_elements
                             .push((node.id.clone(), nid.clone()));
                     }
@@ -240,7 +256,7 @@ pub(super) fn plan_mindmap_deletes(
             }
 
             // Expand non-root deletions to all descendants in `mm.nodes`.
-            let mut cascade: BTreeSet<String> = hit_nodes;
+            let mut cascade: BTreeSet<String> = hit_nodes.clone();
             let mut changed = true;
             while changed {
                 changed = false;
@@ -256,8 +272,12 @@ pub(super) fn plan_mindmap_deletes(
                     }
                 }
             }
+            if cascade.iter().any(|nid| locked_ids.contains(nid.as_str())) {
+                plan.refused_surface_elements.extend(hit_nodes);
+                continue;
+            }
             for nid in &cascade {
-                if !deleting_surface_ids.contains(nid) {
+                if !deleting_surface_ids.contains(nid) && existing_ids.contains(nid.as_str()) {
                     plan.extra_surface_elements
                         .push((node.id.clone(), nid.clone()));
                 }
@@ -330,6 +350,7 @@ impl PlaygroundView {
                 }
                 Ok(())
             })
+            .map_err(|err| eprintln!("mindmap structural_edit: {err}"))
             .ok()
             .flatten()
         });
@@ -378,6 +399,7 @@ impl PlaygroundView {
                 )?;
                 Ok(())
             })
+            .map_err(|err| eprintln!("mindmap structural_edit: {err}"))
             .ok()
             .flatten()
         });
@@ -423,6 +445,7 @@ impl PlaygroundView {
                 page.apply_mindmap_children_delta(&surface_id, &mindmap_id, &upserts, &[])?;
                 Ok(())
             })
+            .map_err(|err| eprintln!("mindmap structural_edit: {err}"))
             .ok()
             .flatten()
         });
@@ -565,6 +588,7 @@ impl PlaygroundView {
                 }
                 Ok(())
             })
+            .map_err(|err| eprintln!("mindmap structural_edit: {err}"))
             .ok()
             .flatten()
         });

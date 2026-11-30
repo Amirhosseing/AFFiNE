@@ -637,7 +637,8 @@ pub(super) fn render_calendar_view(
             ));
             let show_plus = day_plus_allowed
                 && (is_today
-                    || ctx.ui_state.calendar_selected_day == Some(day.day_index)
+                    || (ctx.form_factor.is_touch_form_factor()
+                        && ctx.ui_state.calendar_selected_day == Some(day.day_index))
                     || ctx.ui_state.calendar_hovered_day == Some(day.day_index));
             super::calendar_edit::render_calendar_day_controls(
                 ctx,

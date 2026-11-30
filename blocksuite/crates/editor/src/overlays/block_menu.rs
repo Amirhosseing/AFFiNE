@@ -13,7 +13,7 @@ use crate::{
 use super::{
     CONTEXT_MENU_PADDING, CONTEXT_MENU_RADIUS, CONTEXT_MENU_ROW_HEIGHT, OverlayEvent, OverlayHost,
     POPOVER_BORDER, POPOVER_EDGE_MARGIN, Presence, SLASH_ITEMS, SlashCommand, SlashItem, emit,
-    icon, place, place_context_menu,
+    icon, icon_rotated, place, place_context_menu,
 };
 
 /// Width of the drag-handle block action menu in logical pixels.
@@ -178,7 +178,8 @@ pub(super) fn render_block_menu<V: OverlayHost>(
                     id: &'static str,
                     snap_id: &'static str,
                     label: &'static str,
-                    icon_name: Option<&'static str>,
+                    icon_name: &'static str,
+                    icon_turn: f32,
                     enabled: bool,
                     danger: bool,
                     action: BlockMenuAction,
@@ -226,12 +227,8 @@ pub(super) fn render_block_menu<V: OverlayHost>(
                     }
                 }));
         }
-        if let Some(name) = icon_name {
-            row = row.child(icon(name, 16.0, icon_fg));
-        } else {
-            row = row.child(div().flex_none().w(px(16.0)).h(px(16.0)));
-        }
-        row.child(label)
+        row.child(icon_rotated(icon_name, 16.0, icon_turn, icon_fg))
+            .child(label)
     };
 
     let mut turn_into_row = div()
@@ -345,7 +342,8 @@ pub(super) fn render_block_menu<V: OverlayHost>(
             "blk-move-up",
             "overlay.block_menu.move_up",
             "Move Up",
-            None,
+            "ToggleDownIcon",
+            std::f32::consts::PI,
             menu.can_move_up,
             false,
             BlockMenuAction::MoveUp,
@@ -356,7 +354,8 @@ pub(super) fn render_block_menu<V: OverlayHost>(
             "blk-move-down",
             "overlay.block_menu.move_down",
             "Move Down",
-            None,
+            "ToggleDownIcon",
+            0.0,
             menu.can_move_down,
             false,
             BlockMenuAction::MoveDown,
@@ -367,7 +366,8 @@ pub(super) fn render_block_menu<V: OverlayHost>(
             "blk-duplicate",
             "overlay.block_menu.duplicate",
             "Duplicate",
-            Some("DuplicateIcon"),
+            "DuplicateIcon",
+            0.0,
             true,
             false,
             BlockMenuAction::Duplicate,
@@ -378,7 +378,8 @@ pub(super) fn render_block_menu<V: OverlayHost>(
             "blk-copy",
             "overlay.block_menu.copy",
             "Copy",
-            Some("CopyIcon"),
+            "CopyIcon",
+            0.0,
             true,
             false,
             BlockMenuAction::Copy,
@@ -390,7 +391,8 @@ pub(super) fn render_block_menu<V: OverlayHost>(
             "blk-delete",
             "overlay.block_menu.delete",
             "Delete",
-            Some("DeleteIcon"),
+            "DeleteIcon",
+            0.0,
             true,
             true,
             BlockMenuAction::Delete,

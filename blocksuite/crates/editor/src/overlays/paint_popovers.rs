@@ -104,6 +104,9 @@ impl Overlays {
         let mut elements = Vec::new();
         elements.extend(self.render_toolbar(scene, palette, now_ms, window, cx));
         elements.extend(self.render_image_toolbar(scene, palette, cx));
+        elements.extend(self.render_bookmark_toolbar(scene, palette, cx));
+        elements.extend(self.render_callout_toolbar(scene, palette, cx));
+        elements.extend(self.render_code_lang_picker(scene, palette, now_ms, window, cx));
         elements.extend(self.render_slash(scene, palette, now_ms, cx));
         elements.extend(self.render_linked_doc(scene, palette, now_ms, cx));
         elements.extend(self.render_link_popup(scene, palette, now_ms, cx));
@@ -111,5 +114,17 @@ impl Overlays {
         elements.extend(self.render_bookmark(scene, palette, now_ms, window, cx));
         elements.extend(self.render_keyboard_toolbar(scene, palette, cx));
         elements
+    }
+
+    /// Render the fullscreen `affine:image` Lightbox above all popovers when open.
+    pub fn render_lightbox<V: OverlayHost>(
+        &mut self,
+        scene: &OverlayScene<'_>,
+        images: &std::collections::HashMap<String, crate::block_flow::ImageSlot>,
+        palette: &Palette,
+        now_ms: f64,
+        cx: &mut Context<V>,
+    ) -> Option<AnyElement> {
+        self.render_image_lightbox(scene, images, palette, now_ms, cx)
     }
 }

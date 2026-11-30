@@ -1,6 +1,33 @@
+use ui::Keystroke;
+
 use crate::block_flow::{CodeScroll, FlowLayout, ScrolledCode};
 
-use super::Overlays;
+use super::{LinkBar, LinkEditField, Overlays, SlashMenu};
+
+/// Text a keystroke types, if it types any. `secondary` is the platform's command
+/// modifier.
+pub(super) fn typed_text(keystroke: &Keystroke, secondary: bool) -> Option<String> {
+    let modifiers = &keystroke.modifiers;
+    if secondary || modifiers.function {
+        return None;
+    }
+    if let Some(text) = keystroke
+        .key_char
+        .as_ref()
+        .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+    {
+        return Some(text.clone());
+    }
+    let mut chars = keystroke.key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) if !modifiers.alt => Some(if modifiers.shift {
+            ch.to_uppercase().collect()
+        } else {
+            ch.to_string()
+        }),
+        _ => None,
+    }
+}
 
 pub(super) fn push_toggle_code_wrap(
     block_id: String,
@@ -37,6 +64,64 @@ pub(super) fn normalize_code_language(language: &str) -> y_octo::Any {
 }
 
 impl Overlays {
+    /// The slash menu, while it is open.
+    pub fn slash_menu(&self) -> Option<&SlashMenu> {
+        self.slash.as_ref().filter(|menu| !menu.presence.closing)
+    }
+
+    /// Whether the formatting toolbar is open.
+    pub fn format_toolbar_open(&self) -> bool {
+        self.open_toolbar().is_some()
+    }
+
+    /// Text of the toolbar's link field, while that field is open.
+    pub fn link_url(&self) -> Option<&str> {
+        self.link_field().map(LinkBar::url)
+    }
+
+    /// The toolbar's link field, while it is open.
+    pub fn link_field(&self) -> Option<&LinkBar> {
+        self.open_toolbar()?.link.as_ref()
+    }
+
+    pub fn link_field_mut(&mut self) -> Option<&mut LinkBar> {
+        self.open_toolbar_mut()?.link.as_mut()
+    }
+
+    /// Whichever overlay text field currently owns text input (equation, bookmark, code lang search, or link).
+    pub fn active_text_field(&self) -> Option<&LinkBar> {
+        self.equation_editor()
+            .map(|editor| &editor.input)
+            .or_else(|| self.bookmark_prompt().map(|prompt| &prompt.input))
+            .or_else(|| self.code_lang_picker().map(|picker| &picker.input))
+            .or_else(|| {
+                let tb = self.open_toolbar()?;
+                if tb.active_link_field == LinkEditField::Text {
+                    tb.link_text.as_ref().or(tb.link.as_ref())
+                } else {
+                    tb.link.as_ref()
+                }
+            })
+    }
+
+    pub fn active_text_field_mut(&mut self) -> Option<&mut LinkBar> {
+        if self.equation_editor().is_some() {
+            return self.equation_editor_mut().map(|editor| &mut editor.input);
+        }
+        if self.bookmark_prompt().is_some() {
+            return self.bookmark_prompt_mut().map(|prompt| &mut prompt.input);
+        }
+        if self.code_lang_picker().is_some() {
+            return self.code_lang_picker_mut().map(|picker| &mut picker.input);
+        }
+        let tb = self.open_toolbar_mut()?;
+        if tb.active_link_field == LinkEditField::Text && tb.link_text.is_some() {
+            tb.link_text.as_mut()
+        } else {
+            tb.link.as_mut()
+        }
+    }
+
     /// Sideways scroll of a code/table/database block.
     pub fn code_scroll_x(&self, block_id: &str) -> f32 {
         self.code_scroll.get(block_id).copied().unwrap_or(0.0)
@@ -432,7 +517,13 @@ impl Overlays {
         self.link_popup = None;
         self.equation = None;
         self.bookmark = None;
+        self.code_lang_picker = None;
+        self.image_lightbox = None;
         self.image_toolbar_rect = None;
+        self.bookmark_toolbar_rect = None;
+        self.callout_toolbar_rect = None;
+        self.callout_icon_picker_block = None;
+        self.callout_icon_picker_rect = None;
         self.context_menu = None;
         self.block_menu = None;
         self.context_toast = None;
@@ -483,8 +574,18 @@ impl Overlays {
                 .block_menu
                 .as_ref()
                 .is_some_and(|menu| menu.presence.in_flight(now_ms) || menu.presence.closing)
+            || self
+                .code_lang_picker
+                .as_ref()
+                .is_some_and(|p| p.presence.in_flight(now_ms) || p.presence.closing)
+            || self
+                .image_lightbox
+                .as_ref()
+                .is_some_and(|lb| lb.presence.in_flight(now_ms) || lb.presence.closing)
     }
+}
 
+impl Overlays {
     /// Drop state that no longer matches the page, and finished transitions.
     pub(super) fn reconcile(&mut self, scene: &super::OverlayScene<'_>, now_ms: f64) {
         let layout = scene.layout;
@@ -590,6 +691,20 @@ impl Overlays {
             menu.presence.gone(now_ms) || layout.block(&menu.block_id).is_none()
         }) {
             self.block_menu = None;
+        }
+        if self
+            .code_lang_picker
+            .as_ref()
+            .is_some_and(|p| p.presence.gone(now_ms) || layout.block(&p.block_id).is_none())
+        {
+            self.code_lang_picker = None;
+        }
+        if self
+            .image_lightbox
+            .as_ref()
+            .is_some_and(|lb| lb.presence.gone(now_ms) || layout.block(&lb.block_id).is_none())
+        {
+            self.image_lightbox = None;
         }
     }
 }

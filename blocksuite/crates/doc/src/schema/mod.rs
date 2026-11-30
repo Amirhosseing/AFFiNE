@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 
 use y_octo::{SessionValue, TextDeltaOp, TextInsert};
 
-pub use blocks::{BlockSpec, ListType, ParagraphType, UnknownBlock, is_leaf_flavour};
+pub use blocks::{
+    BlockSpec, ListType, ParagraphType, UnknownBlock, callout_icon_value, is_leaf_flavour,
+};
 pub use database::{
     DatabaseCellSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec, json_to_session_value,
 };

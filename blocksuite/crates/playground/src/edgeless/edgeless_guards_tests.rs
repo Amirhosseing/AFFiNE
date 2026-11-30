@@ -308,3 +308,127 @@ fn mobile_edgeless_default_showcase_keeps_frame_title_unoccluded_by_note_header(
             .expect("save png failed");
     }
 }
+
+#[test]
+fn note_slicer_background_map_and_mindmap_locked_and_dangling_guards() {
+    let (platform, app, win, hw) = start_edgeless_toolbar_view();
+
+    // 1. Note Slicer preserves `{light, dark}` background as a nested Y.Map and respects edgeless_readonly.
+    let sliced = app
+        .update(|cx| {
+            win.update(cx, |v, _, cx| {
+                let page = v.page_mut().unwrap();
+                let mut bg = y_octo::AHashMap::default();
+                bg.insert("light".to_string(), Any::String("#fff3d6".into()));
+                bg.insert("dark".to_string(), Any::String("#3a2e1a".into()));
+                page.set_block_prop(
+                    "note-main",
+                    "prop:background",
+                    SessionValue::Map(
+                        bg.into_iter()
+                            .map(|(k, v)| (k, SessionValue::Any(v)))
+                            .collect(),
+                    ),
+                    10,
+                )
+                .unwrap();
+                v.refresh_document();
+                v.edgeless_set_selection(["note-main".into()], cx);
+                v.edgeless_readonly = true;
+                assert!(
+                    v.edgeless_slice_selected_note(1, cx).is_none(),
+                    "edgeless_readonly must block note slicing"
+                );
+                v.edgeless_readonly = false;
+                v.edgeless_slice_selected_note(1, cx)
+                    .expect("slice note-main")
+            })
+        })
+        .unwrap();
+    hw.request_frame();
+    app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let snap = v.snapshot.as_ref().unwrap();
+            let bg = snap
+                .block(&sliced)
+                .unwrap()
+                .props
+                .get("prop:background")
+                .expect("sliced note must preserve prop:background");
+            assert_eq!(bg["light"], "#fff3d6");
+            assert_eq!(bg["dark"], "#3a2e1a");
+        })
+    })
+    .unwrap();
+
+    // 2. MindMap subtree delete refuses when any descendant is locked; dangling shape id is skipped
+    //    cleanly during layout switch and sibling creation.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection(["mm-c1".into()], cx);
+            assert!(v.edgeless_add_mindmap_node(true, cx));
+            let grandchild = v
+                .edgeless
+                .authoring
+                .selection
+                .iter()
+                .next()
+                .cloned()
+                .expect("grandchild selected");
+            let page = v.page_mut().unwrap();
+            page.set_surface_element_field(
+                "surf",
+                &grandchild,
+                "lockedBySelf",
+                SessionValue::Any(Any::True),
+                20,
+            )
+            .unwrap();
+            page.apply_mindmap_children_delta(
+                "surf",
+                "mm-1",
+                &[(
+                    "mm-dangling-missing".to_string(),
+                    blocksuite_playground_doc::schema::MindmapNodeSpec {
+                        index: "a9".into(),
+                        parent: Some("mm-root".into()),
+                        collapsed: false,
+                    },
+                )],
+                &[],
+            )
+            .unwrap();
+            v.refresh_document();
+
+            // Attempt to delete unlocked parent `mm-c1` whose descendant `grandchild` is locked:
+            // the entire subtree deletion must be refused.
+            v.edgeless_set_selection(["mm-c1".into()], cx);
+            v.edgeless_delete_selection(cx);
+            let snap = v.snapshot.as_ref().unwrap();
+            assert!(
+                find_surface_element(snap, "mm-c1").is_some(),
+                "parent must survive when a cascading descendant is locked"
+            );
+            assert!(
+                find_surface_element(snap, &grandchild).is_some(),
+                "locked descendant must survive"
+            );
+
+            // Layout switch and sibling add must succeed despite the dangling shape entry.
+            v.edgeless_set_selection(["mm-c2".into()], cx);
+            assert!(
+                v.edgeless_set_mindmap_layout(
+                    blocksuite_playground_doc::read::MindmapLayoutType::Left,
+                    cx
+                ),
+                "layout switch must skip dangling missing shape entries"
+            );
+            assert!(
+                v.edgeless_add_mindmap_node(false, cx),
+                "adding sibling must skip dangling missing shape entries"
+            );
+        })
+    })
+    .unwrap();
+    let _ = platform;
+}

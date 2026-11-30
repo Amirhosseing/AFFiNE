@@ -78,8 +78,15 @@ impl PlaygroundView {
             && self.database_record_sheet.is_none()
             && self.table_cell.is_some()
             && !self.table_is_readonly();
+        let block_bar_owns_slot = is_mobile_slot
+            && self.database_record_sheet.is_none()
+            && self.editor.selection.is_none()
+            && (self.selected_image_block_id(&layout).is_some()
+                || self.selected_bookmark_block_id(&layout).is_some()
+                || self.selected_callout_block_id(&layout).is_some());
         let next_kb_visible = !self.database_record_sheet.is_some()
             && !table_bar_owns_slot
+            && !block_bar_owns_slot
             && !self.page_readonly
             && (is_mobile_slot || live_kb_inset > 0.0)
             && self.editor.selection.is_some()
@@ -369,7 +376,21 @@ impl PlaygroundView {
             }))
             .on_scroll(cx.listener(Self::on_edgeless_scroll))
             .on_pinch(cx.listener(Self::on_edgeless_pinch))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_edgeless_left_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
+                    if this.try_click_edgeless_note_latex(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        event.click_count,
+                        window,
+                        cx,
+                    ) {
+                        return;
+                    }
+                    this.on_edgeless_left_down(event, window, cx);
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(Self::edgeless_right_mouse_down),

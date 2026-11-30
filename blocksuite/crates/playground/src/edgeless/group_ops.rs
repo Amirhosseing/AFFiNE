@@ -261,6 +261,9 @@ impl PlaygroundView {
             .map(|(_, eid)| eid.clone())
             .collect();
         let mm_plan = plan_mindmap_deletes(&snapshot, &deleting_surface_ids);
+        if !mm_plan.refused_surface_elements.is_empty() {
+            surface_elements.retain(|(_, eid)| !mm_plan.refused_surface_elements.contains(eid));
+        }
         for extra in mm_plan.extra_surface_elements {
             if !surface_elements.contains(&extra) {
                 surface_elements.push(extra);

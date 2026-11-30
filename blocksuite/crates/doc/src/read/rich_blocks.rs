@@ -88,6 +88,9 @@ impl SnapshotReader<'_> {
         props: &BTreeMap<String, JsonValue>,
     ) -> String {
         if let Some(icon) = props.get("prop:icon") {
+            if icon.is_null() {
+                return String::new();
+            }
             if let Some(unicode) = icon.get("unicode").and_then(JsonValue::as_str)
                 && !unicode.is_empty()
             {
@@ -98,11 +101,7 @@ impl SnapshotReader<'_> {
             {
                 return name.to_string();
             }
-            if let Some(s) = icon.as_str()
-                && !s.is_empty()
-            {
-                return s.to_string();
-            }
+            return String::new();
         }
         if let Some(emoji) = string(entries.get("prop:emoji")).filter(|s| !s.is_empty()) {
             return emoji;

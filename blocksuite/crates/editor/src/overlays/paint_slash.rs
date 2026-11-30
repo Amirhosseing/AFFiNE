@@ -35,6 +35,7 @@ fn slash_context_for_scene(scene: &OverlayScene<'_>, block_id: &str) -> SlashCon
     SlashContext {
         in_edgeless_text,
         in_edgeless_canvas,
+        flatten_submenus: scene.form_factor.is_touch_form_factor(),
     }
 }
 
@@ -510,11 +511,12 @@ impl Overlays {
         } else if interactive
             && !scene.form_factor.is_touch_form_factor()
             && now_ms - menu.hover_since_ms >= SLASH_PREVIEW_DELAY_MS
+            && let Some(selected_y) = selected_row_screen_y
             && let Some(entry) = entries.get(selected).copied()
             && let Some((preview_el, preview_rect)) = slash_preview::render_slash_preview_card(
                 entry,
                 placed.rect,
-                selected_row_screen_y.unwrap_or(placed.rect.y),
+                selected_y,
                 viewport,
                 palette,
                 progress,
@@ -727,7 +729,7 @@ impl Overlays {
                     effects.slash_preview_timer = true;
                 }
             }
-            _ => match super::state::typed_text(keystroke, secondary) {
+            _ => match super::typed_text(keystroke, secondary) {
                 Some(text) => {
                     menu.query.push_str(&text);
                     menu.selected = 0;
