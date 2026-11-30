@@ -14,18 +14,83 @@ use crate::{
 };
 
 use super::{
-    BlockMenuAction, EquationTarget, FormatMoreAction, MarkState, OverlayEvent, SelectionFormat,
-    bounding_rect, marks_in_range, shared_alignment,
+    BlockFormatCache, BlockMenuAction, EquationTarget, FormatCache, FormatMoreAction,
+    LayoutCacheKey, MarkState, OverlayEvent, SelectionFormat, bounding_rect, marks_in_range,
 };
 
 fn slice_utf16(text: &str, start: usize, end: usize) -> String {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let s = start.min(units.len());
-    let e = end.min(units.len());
-    if s >= e {
-        String::new()
-    } else {
-        String::from_utf16_lossy(&units[s..e])
+    if start >= end || text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut u16_pos = 0usize;
+    let mut slice_start_byte: Option<usize> = None;
+    let mut slice_end_byte = text.len();
+    let mut trailing_replacement = false;
+
+    for (byte_idx, ch) in text.char_indices() {
+        let len = ch.len_utf16();
+        let next_u16 = u16_pos + len;
+        if next_u16 <= start {
+            u16_pos = next_u16;
+            continue;
+        }
+        if u16_pos >= end {
+            if slice_start_byte.is_some() {
+                slice_end_byte = byte_idx;
+            }
+            break;
+        }
+        if u16_pos < start {
+            out.push('\u{FFFD}');
+            if next_u16 >= end {
+                return out;
+            }
+            slice_start_byte = Some(byte_idx + ch.len_utf8());
+        } else if next_u16 > end {
+            if slice_start_byte.is_some() {
+                slice_end_byte = byte_idx;
+            }
+            trailing_replacement = true;
+            break;
+        } else if slice_start_byte.is_none() {
+            slice_start_byte = Some(byte_idx);
+        }
+        u16_pos = next_u16;
+    }
+    if let Some(sb) = slice_start_byte
+        && sb < slice_end_byte
+    {
+        out.push_str(&text[sb..slice_end_byte]);
+    }
+    if trailing_replacement {
+        out.push('\u{FFFD}');
+    }
+    out
+}
+
+fn merge_shared_alignment(shared: &mut Option<Option<BlockAlign>>, own: BlockAlign) {
+    *shared = Some(match *shared {
+        None => Some(own),
+        Some(all) => all.filter(|all| *all == own),
+    });
+}
+
+fn intersect_marks(marks: Option<MarkState>, slice: MarkState) -> MarkState {
+    match marks {
+        None => slice,
+        Some(all) => MarkState {
+            bold: all.bold && slice.bold,
+            italic: all.italic && slice.italic,
+            underline: all.underline && slice.underline,
+            strike: all.strike && slice.strike,
+            code: all.code && slice.code,
+            link: all.link.filter(|l| Some(l) == slice.link.as_ref()),
+            color: all.color.filter(|c| Some(c) == slice.color.as_ref()),
+            background: all
+                .background
+                .filter(|bg| Some(bg) == slice.background.as_ref()),
+        },
     }
 }
 
@@ -33,8 +98,11 @@ impl PlaygroundView {
     /// What the formatting toolbar shows for the editor's selection: `None` unless the
     /// selection is non-empty, no composition is running, and it covers paragraph or list
     /// text only (or a whole-block `BlockSelection` covering paragraph/list blocks).
-    /// Marks and alignment are read once per selection and document revision.
-    pub(crate) fn selection_format(&mut self, layout: &FlowLayout) -> Option<SelectionFormat> {
+    /// Marks, alignment, and single-block selected text are cached per selection and revision.
+    pub(crate) fn selection_format(
+        &mut self,
+        layout: &std::rc::Rc<FlowLayout>,
+    ) -> Option<SelectionFormat> {
         let Some(selection) = self.editor.selection.clone().filter(|s| !s.empty()) else {
             if self.editor.composing() {
                 return None;
@@ -44,17 +112,25 @@ impl PlaygroundView {
         if self.editor.composing() {
             return None;
         }
-        let fresh = self
-            .overlays
-            .format_cache
-            .as_ref()
-            .is_some_and(|(rev, cached, _)| *rev == self.doc_rev && *cached == selection);
+        let fresh = self.overlays.format_cache.as_ref().is_some_and(|cache| {
+            cache.key.matches(self.doc_rev, layout) && cache.selection == selection
+        });
         if !fresh {
-            let state = self.read_selection_format(&selection, layout);
-            self.overlays.format_cache = Some((self.doc_rev, selection.clone(), state));
+            let value = self
+                .read_selection_format(&selection, layout)
+                .map(|(marks, align)| {
+                    let selected_text = self
+                        .single_block_selected_text(&selection, layout)
+                        .map(ui::SharedString::from);
+                    (marks, align, selected_text)
+                });
+            self.overlays.format_cache = Some(FormatCache {
+                key: LayoutCacheKey::new(self.doc_rev, layout),
+                selection: selection.clone(),
+                value,
+            });
         }
-        let (marks, align) = self.overlays.format_cache.as_ref()?.2.clone()?;
-        let selected_text = self.single_block_selected_text(&selection, layout);
+        let (marks, align, selected_text) = self.overlays.format_cache.as_ref()?.value.clone()?;
         Some(SelectionFormat {
             anchor_world: bounding_rect(&self.selection_rects(layout))?,
             marks,
@@ -70,13 +146,26 @@ impl PlaygroundView {
     ) -> Option<(MarkState, Option<BlockAlign>)> {
         let (start, end, a, b, _) = selection.ordered(layout)?;
         let page = self.page()?;
+        let fallback_align = if layout.direction == ui::Direction::Rtl {
+            BlockAlign::Right
+        } else {
+            BlockAlign::Left
+        };
         let mut marks: Option<MarkState> = None;
+        let mut marks_absorbed = false;
         // Every paragraph and list block the selection touches is aligned, empty ones too.
-        let mut ids: Vec<&str> = Vec::new();
+        let mut shared_align: Option<Option<BlockAlign>> = None;
         for block in &layout.blocks[a..=b] {
             let id = block.block_id.as_str();
-            if matches!(block.body.kind, FlowKind::Paragraph(_) | FlowKind::List(_)) {
-                ids.push(id);
+            let is_text_block =
+                matches!(block.body.kind, FlowKind::Paragraph(_) | FlowKind::List(_));
+            if is_text_block {
+                let own = block
+                    .body
+                    .text
+                    .as_ref()
+                    .map_or(fallback_align, |t| t.layout.block_align());
+                merge_shared_alignment(&mut shared_align, own);
             }
             let from = if id == start.block_id {
                 start.offset()
@@ -93,39 +182,25 @@ impl PlaygroundView {
             }
             // The title and code carry no inline marks; skip non-text blocks in cross-block
             // selections so the desktop Format Bar stays mounted for the text blocks.
-            if !matches!(block.body.kind, FlowKind::Paragraph(_) | FlowKind::List(_)) {
+            if !is_text_block {
                 if a == b {
                     return None;
                 }
                 continue;
             }
+            if marks_absorbed {
+                continue;
+            }
             let (text, _) = page.read_editable_text(id).ok()?;
             let slice = marks_in_range(&text, from as usize, to as usize);
-            marks = Some(match marks {
-                None => slice,
-                Some(all) => MarkState {
-                    bold: all.bold && slice.bold,
-                    italic: all.italic && slice.italic,
-                    underline: all.underline && slice.underline,
-                    strike: all.strike && slice.strike,
-                    code: all.code && slice.code,
-                    link: all.link.filter(|link| Some(link) == slice.link.as_ref()),
-                    color: all.color.filter(|c| Some(c) == slice.color.as_ref()),
-                    background: all
-                        .background
-                        .filter(|bg| Some(bg) == slice.background.as_ref()),
-                },
-            });
+            let next = intersect_marks(marks, slice);
+            if next.is_all_cleared() {
+                marks_absorbed = true;
+            }
+            marks = Some(next);
         }
         let marks = marks?;
-        let mut shared = None;
-        shared_alignment(
-            self.page_snapshot()?.root.as_ref()?,
-            BlockAlign::Left,
-            &ids,
-            &mut shared,
-        );
-        Some((marks, shared.flatten()))
+        Some((marks, shared_align.flatten()))
     }
 
     /// Extract plain selected text for single-block selections so dual-field `LinkBar`
@@ -149,60 +224,105 @@ impl PlaygroundView {
 
     /// Build a [`SelectionFormat`] for whole-block `BlockSelection` covering paragraph or list
     /// blocks so the desktop Format Bar mounts on `Esc` / block selection.
-    pub(super) fn block_selection_format(&self, layout: &FlowLayout) -> Option<SelectionFormat> {
+    pub(super) fn block_selection_format(
+        &mut self,
+        layout: &std::rc::Rc<FlowLayout>,
+    ) -> Option<SelectionFormat> {
         if self.editor.block_selection.is_empty() {
             return None;
         }
-        let page = self.page()?;
-        let mut rects: Vec<FlowRect> = Vec::new();
-        let mut ids: Vec<&str> = Vec::new();
-        let mut marks: Option<MarkState> = None;
-
-        for block_id in &self.editor.block_selection {
-            let Some(block) = layout.block(block_id) else {
-                continue;
-            };
-            if !matches!(block.body.kind, FlowKind::Paragraph(_) | FlowKind::List(_)) {
-                continue;
-            }
-            rects.push(block.rect());
-            ids.push(block.block_id.as_str());
-            let len = block.body.plain.encode_utf16().count();
-            if len > 0
-                && let Ok((text, _)) = page.read_editable_text(block_id)
-            {
-                let slice = marks_in_range(&text, 0, len);
-                marks = Some(match marks {
-                    None => slice,
-                    Some(all) => MarkState {
-                        bold: all.bold && slice.bold,
-                        italic: all.italic && slice.italic,
-                        underline: all.underline && slice.underline,
-                        strike: all.strike && slice.strike,
-                        code: all.code && slice.code,
-                        link: all.link.filter(|l| Some(l) == slice.link.as_ref()),
-                        color: all.color.filter(|c| Some(c) == slice.color.as_ref()),
-                        background: all
-                            .background
-                            .filter(|bg| Some(bg) == slice.background.as_ref()),
-                    },
-                });
-            }
+        let cache_hit = self.overlays.block_format_cache.as_ref().is_some_and(|c| {
+            c.key.matches(self.doc_rev, layout)
+                && c.selected_ids.as_slice() == self.editor.block_selection.as_slice()
+        });
+        if !cache_hit {
+            let computed = self.compute_block_selection_format(layout);
+            self.overlays.block_format_cache = Some(BlockFormatCache {
+                key: LayoutCacheKey::new(self.doc_rev, layout),
+                selected_ids: self.editor.block_selection.clone(),
+                value: computed,
+            });
         }
-        if ids.is_empty() {
-            return None;
-        }
-        let anchor_world = bounding_rect(&rects)?;
-        let mut shared = None;
-        if let Some(root) = self.page_snapshot().and_then(|s| s.root.as_ref()) {
-            shared_alignment(root, BlockAlign::Left, &ids, &mut shared);
-        }
+        let (anchor_world, marks, align) = self
+            .overlays
+            .block_format_cache
+            .as_ref()?
+            .value
+            .as_ref()?
+            .clone();
         Some(SelectionFormat {
             anchor_world,
-            marks: marks.unwrap_or_default(),
-            align: shared.flatten(),
+            marks,
+            align,
             selected_text: None,
         })
+    }
+
+    fn compute_block_selection_format(
+        &self,
+        layout: &FlowLayout,
+    ) -> Option<(FlowRect, MarkState, Option<BlockAlign>)> {
+        let page = self.page()?;
+        let mut selected: std::collections::HashSet<&str> = self
+            .editor
+            .block_selection
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let fallback_align = if layout.direction == ui::Direction::Rtl {
+            BlockAlign::Right
+        } else {
+            BlockAlign::Left
+        };
+        let mut bounds: Option<(f32, f32, f32, f32)> = None;
+        let mut shared_align: Option<Option<BlockAlign>> = None;
+        let mut marks: Option<MarkState> = None;
+        let mut marks_absorbed = false;
+
+        for block in &layout.blocks {
+            if !selected.remove(block.block_id.as_str()) {
+                continue;
+            }
+            if matches!(block.body.kind, FlowKind::Paragraph(_) | FlowKind::List(_)) {
+                let r = block.rect();
+                bounds = Some(match bounds {
+                    None => (r.x, r.y, r.right(), r.bottom()),
+                    Some((l, t, rb, b)) => {
+                        (l.min(r.x), t.min(r.y), rb.max(r.right()), b.max(r.bottom()))
+                    }
+                });
+                let own = block
+                    .body
+                    .text
+                    .as_ref()
+                    .map_or(fallback_align, |t| t.layout.block_align());
+                merge_shared_alignment(&mut shared_align, own);
+
+                if !marks_absorbed && !block.body.plain.is_empty() {
+                    let len = block.body.plain.encode_utf16().count();
+                    if len > 0
+                        && let Ok((text, _)) = page.read_editable_text(&block.block_id)
+                    {
+                        let slice = marks_in_range(&text, 0, len);
+                        let next = intersect_marks(marks, slice);
+                        if next.is_all_cleared() {
+                            marks_absorbed = true;
+                        }
+                        marks = Some(next);
+                    }
+                }
+            }
+            if selected.is_empty() {
+                break;
+            }
+        }
+        let (left, top, right, bottom) = bounds?;
+        let anchor_world = FlowRect::new(left, top, right - left, bottom - top);
+        Some((
+            anchor_world,
+            marks.unwrap_or_default(),
+            shared_align.flatten(),
+        ))
     }
 
     /// Apply dual-field `Text` + `Link` edit: replaces display text (if modified on a single-block
@@ -278,20 +398,16 @@ impl PlaygroundView {
         // Preserve shared inline formatting attributes across `[from, to)` while updating `link`.
         let shared = marks_in_range(&doc_text, from as usize, to as usize);
         let mut attrs = TextAttributes::new();
-        if shared.bold {
-            attrs.insert("bold".to_string(), Any::True);
-        }
-        if shared.italic {
-            attrs.insert("italic".to_string(), Any::True);
-        }
-        if shared.underline {
-            attrs.insert("underline".to_string(), Any::True);
-        }
-        if shared.strike {
-            attrs.insert("strike".to_string(), Any::True);
-        }
-        if shared.code {
-            attrs.insert("code".to_string(), Any::True);
+        for (on, k) in [
+            (shared.bold, "bold"),
+            (shared.italic, "italic"),
+            (shared.underline, "underline"),
+            (shared.strike, "strike"),
+            (shared.code, "code"),
+        ] {
+            if on {
+                attrs.insert(k.to_string(), Any::True);
+            }
         }
         if let Some(c) = shared.color {
             attrs.insert("color".to_string(), Any::String(c));
@@ -655,5 +771,369 @@ impl PlaygroundView {
             );
             window.request_virtual_keyboard();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use blocksuite_playground_doc::{
+        read::TextAlign as BlockAlign,
+        schema::{BlockSpec, ParagraphType},
+    };
+    use ui::{
+        AppContext as _, Application, Bounds, Direction, HeadlessPlatform, WindowBounds,
+        WindowHandle, WindowOptions, point, px, size,
+    };
+    use y_octo::{Any, SessionValue};
+
+    use super::slice_utf16;
+    use crate::{
+        DocState, PlaygroundOptions, PlaygroundView,
+        editor_session::{DocPoint, DocumentSelection},
+        theme::register_bundled_fonts,
+    };
+
+    fn ref_slice_utf16(text: &str, start: usize, end: usize) -> String {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let s = start.min(units.len());
+        let e = end.min(units.len());
+        if s >= e {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&units[s..e])
+        }
+    }
+
+    #[test]
+    fn slice_utf16_matches_encode_utf16_across_bmp_surrogates_and_bounds() {
+        let samples = [
+            "",
+            "hello world",
+            "a😀b",
+            "😀😀",
+            "中文🚀测试✨end",
+            "x\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}y",
+        ];
+        for sample in samples {
+            let max_u16 = sample.encode_utf16().count();
+            for start in 0..=(max_u16 + 2) {
+                for end in 0..=(max_u16 + 2) {
+                    assert_eq!(
+                        slice_utf16(sample, start, end),
+                        ref_slice_utf16(sample, start, end),
+                        "sample={sample:?} start={start} end={end}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn with_view(
+        direction: Direction,
+        f: impl FnOnce(&ui::ApplicationHandle, &WindowHandle<PlaygroundView>, &ui::HeadlessWindow),
+    ) {
+        let platform = HeadlessPlatform::new(960, 640, 1.0);
+        let handle_cell: Rc<RefCell<Option<WindowHandle<PlaygroundView>>>> =
+            Rc::new(RefCell::new(None));
+        let handle_out = handle_cell.clone();
+        let app = Application::with_platform(platform.clone()).run_embedded(move |cx| {
+            register_bundled_fonts(cx).expect("fonts");
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(960.0), px(640.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        window.set_root_layout_direction(direction);
+                        cx.new(|cx| PlaygroundView::with_options(PlaygroundOptions::default(), cx))
+                    },
+                )
+                .expect("open window");
+            *handle_out.borrow_mut() = Some(window);
+        });
+        let window = handle_cell.borrow_mut().take().expect("window");
+        let headless_win = platform.windows().into_iter().next().expect("headless win");
+        f(&app, &window, &headless_win);
+    }
+
+    #[test]
+    fn selection_format_reads_inherited_ltr_rtl_and_absorbing_block_selection_alignment() {
+        let cases = [
+            (Direction::Ltr, Some("center"), None, BlockAlign::Center),
+            (Direction::Rtl, None, None, BlockAlign::Right),
+            (Direction::Rtl, None, Some("left"), BlockAlign::Left),
+        ];
+        for (dir, parent_align, child_align, expected) in cases {
+            with_view(dir, |app, window, headless_win| {
+                let mut doc = DocState::new("align-doc", 91).expect("doc");
+                doc.workspace
+                    .create_page("align-doc", "Align", 1)
+                    .expect("create page");
+                let page = doc.workspace.page_mut("align-doc").expect("page");
+                page.add_block(
+                    "root",
+                    BlockSpec::Page {
+                        title: "Align".into(),
+                    },
+                    None,
+                    None,
+                    1,
+                )
+                .expect("root");
+                page.add_block(
+                    "note",
+                    BlockSpec::Note { xywh: None },
+                    Some("root"),
+                    None,
+                    2,
+                )
+                .expect("note");
+                page.add_block(
+                    "parent",
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: "Parent text".into(),
+                    },
+                    Some("note"),
+                    None,
+                    3,
+                )
+                .expect("parent");
+                if let Some(a) = parent_align {
+                    page.set_block_prop(
+                        "parent",
+                        "prop:textAlign",
+                        SessionValue::Any(Any::String(a.into())),
+                        4,
+                    )
+                    .expect("parent align");
+                }
+                page.add_block(
+                    "child",
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: "Child text".into(),
+                    },
+                    Some("parent"),
+                    None,
+                    5,
+                )
+                .expect("child");
+                if let Some(a) = child_align {
+                    page.set_block_prop(
+                        "child",
+                        "prop:textAlign",
+                        SessionValue::Any(Any::String(a.into())),
+                        6,
+                    )
+                    .expect("child align");
+                }
+                // Extra trailing empty block with opposite alignment to test absorbing-state loop
+                // does not skip alignment/anchor computation for remaining blocks.
+                page.add_block(
+                    "tail_empty",
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: String::new(),
+                    },
+                    Some("note"),
+                    None,
+                    7,
+                )
+                .expect("tail");
+                let opposite = match expected {
+                    BlockAlign::Center => "right",
+                    BlockAlign::Right => "center",
+                    BlockAlign::Left => "center",
+                };
+                page.set_block_prop(
+                    "tail_empty",
+                    "prop:textAlign",
+                    SessionValue::Any(Any::String(opposite.into())),
+                    8,
+                )
+                .expect("tail align");
+
+                app.update(|cx| {
+                    window
+                        .update(cx, |view, w, cx| {
+                            view.set_document(doc, cx);
+                            view.change_selection(
+                                DocumentSelection {
+                                    anchor: DocPoint::new("child", 0),
+                                    focus: DocPoint::new("child", 5),
+                                },
+                                w,
+                                cx,
+                            );
+                        })
+                        .expect("setup");
+                });
+                headless_win.request_frame();
+
+                app.update(|cx| {
+                    window
+                        .update(cx, |view, w, cx| {
+                            let layout = view.flow_layout().expect("layout");
+                            let text_fmt = view.selection_format(&layout).expect("text format");
+                            assert_eq!(
+                                text_fmt.align,
+                                Some(expected),
+                                "dir={dir:?} parent={parent_align:?} child={child_align:?} text"
+                            );
+                            assert_eq!(text_fmt.selected_text.as_deref(), Some("Child"));
+
+                            // Whole-block selection on `child` alone matches expected alignment.
+                            view.set_block_selection(vec!["child".into()], false, w, cx);
+                            let blk_fmt = view.selection_format(&layout).expect("block format");
+                            assert_eq!(blk_fmt.align, Some(expected), "dir={dir:?} block single");
+
+                            // Adding `tail_empty` (different alignment) after plain `child` (which
+                            // already reaches mark absorbing state) must clear shared alignment
+                            // and expand anchor_world to include `tail_empty`.
+                            let child_rect = layout.block("child").unwrap().rect();
+                            let tail_rect = layout.block("tail_empty").unwrap().rect();
+                            view.set_block_selection(
+                                vec!["child".into(), "tail_empty".into()],
+                                false,
+                                w,
+                                cx,
+                            );
+                            let multi_fmt =
+                                view.selection_format(&layout).expect("multi block format");
+                            assert_eq!(
+                                multi_fmt.align, None,
+                                "mixed alignment must become None even after marks absorb"
+                            );
+                            assert!(
+                                multi_fmt.anchor_world.bottom() >= tail_rect.bottom() - 0.1
+                                    && multi_fmt.anchor_world.y <= child_rect.y + 0.1
+                            );
+                        })
+                        .expect("verify");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn layout_cache_key_misses_new_rc_with_same_shape_and_duplicate_id_uses_first_row() {
+        with_view(Direction::Ltr, |app, window, headless_win| {
+            let mut doc = DocState::new("cache-doc", 92).expect("doc");
+            doc.workspace
+                .create_page("cache-doc", "Cache", 1)
+                .expect("create page");
+            let page = doc.workspace.page_mut("cache-doc").expect("page");
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Cache".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .expect("root");
+            page.add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                2,
+            )
+            .expect("note");
+            page.add_block(
+                "p1",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "Hello world".into(),
+                },
+                Some("note"),
+                None,
+                3,
+            )
+            .expect("p1");
+
+            app.update(|cx| {
+                window
+                    .update(cx, |view, w, cx| {
+                        view.set_document(doc, cx);
+                        view.set_block_selection(vec!["p1".into()], false, w, cx);
+                    })
+                    .expect("setup");
+            });
+            headless_win.request_frame();
+
+            app.update(|cx| {
+                window
+                    .update(cx, |view, w, _cx| {
+                        let base_layout = view.flow_layout().expect("layout");
+                        let p1_orig = base_layout.block("p1").expect("p1");
+                        let make_p1 = |x: f32, y: f32| crate::block_flow::FlowBlock {
+                            block_id: "p1".to_string(),
+                            snapshot_id: p1_orig.snapshot_id.clone(),
+                            x,
+                            y,
+                            has_gutter_chevron: false,
+                            body: std::rc::Rc::clone(&p1_orig.body),
+                        };
+                        let layout_a = std::rc::Rc::new(crate::block_flow::FlowLayout {
+                            blocks: vec![make_p1(10.0, 20.0)],
+                            width: 800.0,
+                            height: 200.0,
+                            direction: Direction::Ltr,
+                            stats: Default::default(),
+                        });
+                        let fmt_a = view.selection_format(&layout_a).expect("fmt a");
+                        assert_eq!(fmt_a.align, Some(BlockAlign::Left));
+                        assert!((fmt_a.anchor_world.x - 10.0).abs() < 0.01);
+
+                        // Drop layout_a before allocating layout_b with identical width, height,
+                        // blocks.len(), and doc_rev to verify Weak<FlowLayout> ABA immunity.
+                        drop(layout_a);
+                        let layout_b = std::rc::Rc::new(crate::block_flow::FlowLayout {
+                            blocks: vec![make_p1(58.0, 20.0)],
+                            width: 800.0,
+                            height: 200.0,
+                            direction: Direction::Ltr,
+                            stats: Default::default(),
+                        });
+                        let fmt_b = view.selection_format(&layout_b).expect("fmt b");
+                        assert!((fmt_b.anchor_world.x - 58.0).abs() < 0.01);
+
+                        // Flip direction to RTL at the same doc_rev: fresh layout updates align.
+                        w.set_root_layout_direction(Direction::Rtl);
+                        let layout_rtl = view.ensure_layout(800.0, w).expect("rtl layout");
+                        let fmt_rtl = view.selection_format(&layout_rtl).expect("fmt rtl");
+                        assert_eq!(fmt_rtl.align, Some(BlockAlign::Right));
+
+                        // Duplicate block_id in layout: first matching row wins for anchor_world.
+                        let layout_dup = std::rc::Rc::new(crate::block_flow::FlowLayout {
+                            blocks: vec![make_p1(58.0, 20.0), make_p1(999.0, 999.0)],
+                            width: 800.0,
+                            height: 200.0,
+                            direction: Direction::Ltr,
+                            stats: Default::default(),
+                        });
+                        let fmt_dup = view.selection_format(&layout_dup).expect("fmt dup");
+                        assert!((fmt_dup.anchor_world.x - 58.0).abs() < 0.01);
+                        assert!((fmt_dup.anchor_world.y - 20.0).abs() < 0.01);
+                        assert!(fmt_dup.anchor_world.right() < 900.0);
+
+                        // Overlays::reset drops all caches.
+                        view.overlays.reset();
+                        assert!(view.overlays.format_cache.is_none());
+                        assert!(view.overlays.block_format_cache.is_none());
+                        assert!(view.overlays.block_selection_rects_cache.is_none());
+                    })
+                    .expect("verify");
+            });
+        });
     }
 }

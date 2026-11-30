@@ -289,13 +289,7 @@ impl FlowPass<'_> {
         };
         let code_width = (width - code_x - pad_x).max(1.0);
 
-        let all_lines: Vec<&str> = text.split('\n').collect();
-        let is_collapsed_cut = collapsed && all_lines.len() > CODE_COLLAPSED_LINES;
-        let visible_lines = if is_collapsed_cut {
-            &all_lines[..CODE_COLLAPSED_LINES]
-        } else {
-            all_lines.as_slice()
-        };
+        let is_collapsed_cut = collapsed && text.split('\n').nth(CODE_COLLAPSED_LINES).is_some();
 
         let mut prims = Vec::new();
         let mut y = pad_y;
@@ -305,7 +299,10 @@ impl FlowPass<'_> {
         let mut widest_line = 0.0_f32;
         let highlighted_lines = crate::highlight::highlight_block_cached(block_id, language, text);
         let theme_mode = self.input.theme.mode();
-        for (index, line) in visible_lines.iter().enumerate() {
+        let limit = collapsed
+            .then_some(CODE_COLLAPSED_LINES)
+            .unwrap_or(usize::MAX);
+        for (index, line) in text.split('\n').take(limit).enumerate() {
             let hl_spans = highlighted_lines
                 .get(index)
                 .map(|hl| hl.spans.as_slice())
@@ -463,6 +460,7 @@ impl FlowPass<'_> {
                     line_height,
                     width: code_width,
                     baseline: baseline_in_line(line_height, &shape(self.window, "Ag", &code_style)),
+                    align: InlineAlign::Left,
                 })),
             }),
             prefix: None,
@@ -780,4 +778,188 @@ pub(super) fn host_name(url: &str) -> &str {
         .map_or(authority, |(_, host)| host);
     let host = host.split(':').next().unwrap_or(host);
     if host.is_empty() { url } else { host }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use blocksuite_playground_doc::read::{BlockContent, BlockNode, PageSnapshot, RichText};
+    use ui::{
+        AppContext as _, Application, Bounds, Direction, HeadlessPlatform, WindowBounds,
+        WindowOptions, point, px, size,
+    };
+
+    use crate::block_flow::{BlockFlow, FlowInput, FormFactor, Prim};
+    use crate::theme::{PlaygroundTheme, register_bundled_fonts};
+
+    #[test]
+    fn collapsed_code_body_streams_at_most_eight_lines_and_handles_edge_cases() {
+        let platform = HeadlessPlatform::new(800, 600, 1.0);
+        let app = Application::with_platform(platform).run_embedded(|cx| {
+            register_bundled_fonts(cx).expect("fonts");
+            let _ = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(800.0), px(600.0)),
+                    ))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let cases: [(&str, &str, bool, bool, Option<bool>, usize, bool); 7] = [
+                        ("empty_collapsed", "", true, false, Some(true), 1, false),
+                        ("one_line_collapsed", "a", true, false, Some(true), 1, false),
+                        (
+                            "eight_lines_exact",
+                            "1\n2\n3\n4\n5\n6\n7\n8",
+                            true,
+                            false,
+                            Some(true),
+                            8,
+                            false,
+                        ),
+                        (
+                            "eight_lines_trailing_nl_cuts",
+                            "1\n2\n3\n4\n5\n6\n7\n8\n",
+                            true,
+                            false,
+                            Some(true),
+                            8,
+                            true,
+                        ),
+                        (
+                            "nine_lines_collapsed_cuts",
+                            "1\n2\n3\n4\n5\n6\n7\n8\n9",
+                            true,
+                            false,
+                            Some(false),
+                            8,
+                            true,
+                        ),
+                        (
+                            "nine_lines_expanded",
+                            "1\n2\n3\n4\n5\n6\n7\n8\n9",
+                            false,
+                            false,
+                            Some(true),
+                            9,
+                            false,
+                        ),
+                        (
+                            "wrapped_long_line_collapsed",
+                            &"word ".repeat(80),
+                            true,
+                            true,
+                            Some(true),
+                            1,
+                            false,
+                        ),
+                    ];
+                    let titles = BTreeMap::new();
+                    let images = HashMap::new();
+                    for (label, code, collapsed, wrap, line_num, expected_min_lines, expect_fade) in
+                        cases
+                    {
+                        let mut code_props = BTreeMap::new();
+                        if collapsed {
+                            code_props
+                                .insert("prop:collapsed".into(), serde_json::Value::Bool(true));
+                        }
+                        if let Some(ln) = line_num {
+                            code_props
+                                .insert("prop:lineNumber".into(), serde_json::Value::Bool(ln));
+                        }
+                        let code_node = BlockNode {
+                            id: format!("code-{label}"),
+                            flavour: "affine:code".into(),
+                            version: None,
+                            content: BlockContent::Code {
+                                language: "plain text".into(),
+                                text: code.into(),
+                                caption: String::new(),
+                                wrap,
+                            },
+                            props: code_props,
+                            children: Vec::new(),
+                        };
+                        let note = BlockNode {
+                            id: "note".into(),
+                            flavour: "affine:note".into(),
+                            version: None,
+                            content: BlockContent::Note {
+                                display_mode:
+                                    blocksuite_playground_doc::read::NoteDisplayMode::Both,
+                                xywh: String::new(),
+                                background: serde_json::Value::Null,
+                                hidden: false,
+                            },
+                            props: BTreeMap::new(),
+                            children: vec![code_node],
+                        };
+                        let root = BlockNode {
+                            id: "root".into(),
+                            flavour: "affine:page".into(),
+                            version: None,
+                            content: BlockContent::Page {
+                                title: RichText::default(),
+                            },
+                            props: BTreeMap::new(),
+                            children: vec![note],
+                        };
+                        let snap = PageSnapshot {
+                            doc_id: "code-test".into(),
+                            root: Some(root),
+                            detached: Vec::new(),
+                        };
+                        let mut flow = BlockFlow::new();
+                        let input = FlowInput {
+                            snapshot: &snap,
+                            width: 480.0,
+                            theme: PlaygroundTheme::Light,
+                            page_titles: &titles,
+                            images: &images,
+                            pdf_previews: None,
+                            doc_directory: None,
+                            equation_draft: None,
+                            env_rev: 0,
+                            direction: Direction::Ltr,
+                            form_factor: FormFactor::Desktop,
+                            utc_offset_minutes: 0,
+                            utc_offset_at: None,
+                        };
+                        let laid = flow.layout(&input, window);
+                        let blk = laid.block(&format!("code-{label}")).expect("code block");
+                        let text = blk.body.text.as_ref().expect("code text");
+                        if wrap {
+                            assert!(
+                                text.layout.line_count() > expected_min_lines,
+                                "{label}: expected soft-wrapped lines"
+                            );
+                        } else {
+                            assert_eq!(
+                                text.layout.line_count(),
+                                expected_min_lines,
+                                "{label}: line count mismatch"
+                            );
+                        }
+                        let quad_count = blk
+                            .body
+                            .prims
+                            .iter()
+                            .filter(|p| matches!(p, Prim::Quad { .. }))
+                            .count();
+                        // Base background quad (1) + optional 3 fade bands when cut.
+                        assert_eq!(
+                            quad_count,
+                            if expect_fade { 4 } else { 1 },
+                            "{label}: fade band quad count mismatch"
+                        );
+                    }
+                    cx.new(|_| ui::Empty)
+                },
+            );
+        });
+        drop(app);
+    }
 }

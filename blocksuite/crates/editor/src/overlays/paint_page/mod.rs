@@ -8,9 +8,7 @@ pub(super) use geometry::{
     add_block_button_rect, caret_world_rect, drag_handle_rect, emit, hover_block, icon,
     icon_rotated, place, text_len,
 };
-pub use geometry::{
-    block_selection_visual_rects, block_text, bounding_rect, find_parent, shared_alignment,
-};
+pub use geometry::{block_selection_visual_rects, block_text, bounding_rect, find_parent};
 pub(super) use handle::effective_drag_handle_rect;
 
 use blocksuite_playground_doc::{read::BlockContent, schema::ListType};

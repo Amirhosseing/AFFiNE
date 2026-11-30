@@ -86,6 +86,14 @@ impl FlowTextLayout {
         }
     }
 
+    /// Effective inherited horizontal alignment used when laying out this block's text.
+    pub fn block_align(&self) -> blocksuite_playground_doc::read::TextAlign {
+        match self {
+            Self::Rich(layout) => layout.block_align(),
+            Self::Plain(layout) => layout.align.to_block_align(),
+        }
+    }
+
     /// Width of the widest line.
     pub fn content_width(&self) -> f32 {
         match self {
@@ -784,5 +792,31 @@ pub(super) fn patch_inline_latex_draft(
     blocksuite_playground_doc::read::RichText {
         plain: text.plain.clone(),
         delta: patched,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::schema::ParagraphType;
+
+    use super::{BlockBody, FlowKind};
+
+    impl BlockBody {
+        pub(crate) fn test_paragraph(width: f32, height: f32) -> Self {
+            Self {
+                kind: FlowKind::Paragraph(ParagraphType::Text),
+                width,
+                height,
+                margin_top: 0.0,
+                margin_bottom: 0.0,
+                plain: String::new(),
+                text: None,
+                prefix: None,
+                code_scroll: None,
+                pdf_controls: None,
+                table_cells: Vec::new(),
+                prims: Vec::new(),
+            }
+        }
     }
 }

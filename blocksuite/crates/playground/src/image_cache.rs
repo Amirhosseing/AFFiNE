@@ -34,8 +34,7 @@ pub(crate) struct ImageStore {
     slots: HashMap<String, ImageSlot>,
     access_gen: HashMap<String, u64>,
     gen_counter: u64,
-    frame_seq: u64,
-    pending_dropped: HashMap<ImageId, (u64, Arc<RenderImage>)>,
+    pending_dropped: HashMap<ImageId, Arc<RenderImage>>,
 }
 
 impl Deref for ImageStore {
@@ -52,9 +51,7 @@ impl ImageStore {
     }
 
     fn queue_retired(&mut self, img: Arc<RenderImage>) {
-        self.pending_dropped
-            .entry(img.id)
-            .or_insert((self.frame_seq, img));
+        self.pending_dropped.entry(img.id).or_insert(img);
     }
 
     /// Insert or replace an image slot, queueing any superseded decoded [`RenderImage`]
@@ -161,12 +158,12 @@ impl ImageStore {
             .retain(|source_id, _| slots.contains_key(source_id) || referenced.contains(source_id));
     }
 
-    /// Advance the frame counter and drain retired images strictly before any `paint_image`
-    /// call in the frame. An image is dropped only once it is no longer active in any slot,
-    /// has crossed at least one frame boundary (`retired_frame < frame_seq`), and has
+    /// Drain retired images at the head of `PlaygroundView::render`, strictly before any
+    /// `paint_image` call in the frame. Because items retired during the frame are queued after
+    /// this call runs, each retired image naturally crosses at least one frame boundary before it
+    /// is released. An image is dropped only once it is no longer active in any slot and has
     /// `Arc::strong_count == 1`.
     pub(crate) fn drain_pending_dropped(&mut self, window: &mut Window) {
-        self.frame_seq = self.frame_seq.wrapping_add(1);
         if self.pending_dropped.is_empty() {
             return;
         }
@@ -179,14 +176,14 @@ impl ImageStore {
             })
             .collect();
         let queued = std::mem::take(&mut self.pending_dropped);
-        for (id, (retired_frame, img)) in queued {
+        for (id, img) in queued {
             if active_ids.contains(&id) {
                 continue;
             }
-            if retired_frame < self.frame_seq && Arc::strong_count(&img) == 1 {
+            if Arc::strong_count(&img) == 1 {
                 let _ = window.drop_image(img);
             } else {
-                self.pending_dropped.insert(id, (retired_frame, img));
+                self.pending_dropped.insert(id, img);
             }
         }
     }
@@ -265,12 +262,9 @@ mod tests {
 
             app.update(|cx| {
                 window
-                    .update(cx, |view, window, cx| {
+                    .update(cx, |view, _window, cx| {
                         view.images.clear();
                         view.images.reset_pending_for_test();
-
-                        // Advance to frame 1 so retired_frame is distinct from initial 0.
-                        view.images.drain_pending_dropped(window);
 
                         view.images
                             .insert("blob-a".into(), ImageSlot::Ready(img_a));
@@ -341,15 +335,26 @@ mod tests {
                     .expect("update view");
             });
 
-            // Drop local test handle so only pending_dropped owns shared_img (strong_count == 1).
-            drop(shared_img);
-
-            // Next frame boundary advances frame_seq past retired_frame and reclaims all 3 images.
+            // While local `shared_img` is still held externally (strong_count == 2), frame-head
+            // drain reclaims `img_a` and `img_b` but keeps `shared_id` queued.
             app.update(|cx| {
                 window
                     .update(cx, |view, window, _cx| {
-                        // Also test cross-frame safety: an image retired on the CURRENT frame_seq
-                        // must survive one more frame before window.drop_image is called.
+                        view.images.drain_pending_dropped(window);
+                        assert_eq!(view.images.pending_dropped_count(), 1);
+                        assert!(view.images.pending_dropped_contains(shared_id));
+                    })
+                    .expect("drain with external hold");
+            });
+
+            // Drop external handle so only pending_dropped owns shared_img (strong_count == 1).
+            drop(shared_img);
+
+            // Next frame-head drain reclaims shared_img; an image retired AFTER frame-head drain
+            // stays queued until the following frame-head drain.
+            app.update(|cx| {
+                window
+                    .update(cx, |view, window, _cx| {
                         let same_frame_img = synthetic_render_image(4, 4);
                         let same_frame_id = same_frame_img.id;
                         view.images.drain_pending_dropped(window);
@@ -359,7 +364,7 @@ mod tests {
                             .insert("same-frame".into(), ImageSlot::Ready(same_frame_img));
                         view.images.clear();
                         assert!(view.images.pending_dropped_contains(same_frame_id));
-                        // Still queued until next frame's drain_pending_dropped runs.
+                        // Still queued until next frame-head drain_pending_dropped runs.
                         assert_eq!(view.images.pending_dropped_count(), 1);
                         view.images.drain_pending_dropped(window);
                         assert_eq!(view.images.pending_dropped_count(), 0);

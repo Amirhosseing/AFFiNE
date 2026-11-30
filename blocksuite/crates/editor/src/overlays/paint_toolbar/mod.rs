@@ -143,134 +143,6 @@ impl Overlays {
         }
 
         let radius = TOOLBAR_RADIUS - TOOLBAR_PADDING;
-        let hover = palette.hover;
-        let active_wash = palette.brand.opacity(0.12);
-        let active_fg_swatch = marks
-            .color
-            .as_deref()
-            .and_then(|v| palette.theme.css_color(v));
-        let active_bg_swatch = marks
-            .background
-            .as_deref()
-            .and_then(|v| palette.theme.css_color(v));
-
-        let mut row = div()
-            .flex_none()
-            .w(px(inner_width))
-            .h(px(TOOLBAR_BUTTON))
-            .flex()
-            .items_center();
-        for &action in actions {
-            if matches!(
-                action,
-                FormatAction::Bold | FormatAction::AlignLeft | FormatAction::CreateLinkedDoc
-            ) {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .w(px(1.0))
-                        .h(px(16.0))
-                        .mx(px(sep_margin))
-                        .bg(palette.border),
-                );
-            }
-            let active = match action {
-                FormatAction::TurnInto => active_submenu == Some(ToolbarSubmenu::TurnInto),
-                FormatAction::Highlight => {
-                    active_submenu == Some(ToolbarSubmenu::Highlight)
-                        || marks.color.is_some()
-                        || marks.background.is_some()
-                }
-                FormatAction::More => active_submenu == Some(ToolbarSubmenu::More),
-                FormatAction::Link => marks.link.is_some() || toolbar.link.is_some(),
-                _ => match (action.mark_key(), action.align()) {
-                    (Some(key), _) => marks.has(key),
-                    (_, Some(wanted)) => Some(wanted) == align,
-                    _ => false,
-                },
-            };
-            let ink = if active { palette.brand } else { palette.icon };
-            let group = SharedString::from(format!("format-{}", action.id()));
-            let mut pill = div()
-                .flex_none()
-                .w(px(btn_size))
-                .h(px(TOOLBAR_BUTTON))
-                .rounded(px(radius))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(active, |pill| pill.bg(active_wash));
-            let mut button = div()
-                .id(action.id())
-                .group(group.clone())
-                .flex_none()
-                .w(px(btn_size + btn_gap))
-                .h(px(TOOLBAR_BUTTON))
-                .rounded(px(radius))
-                .flex()
-                .items_center()
-                .justify_center()
-                .snapshot(
-                    SharedString::from(format!("overlay.format_toolbar.{}", action.id())),
-                    Some("overlay.format_toolbar"),
-                )
-                .snapshot_focused(active)
-                .snapshot_text(action.label());
-            if interactive {
-                pill = pill.group_hover(group, move |style| style.bg(hover));
-                button = button
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(emit(cx, move |_: &ClickEvent| OverlayEvent::Format(action)));
-            }
-            let icon_size = if btn_size < 26.0 { 16.0 } else { 18.0 };
-            let content = match action {
-                FormatAction::TurnInto => pill.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(1.0))
-                        .child(icon("TextIcon", icon_size - 2.0, ink))
-                        .child(icon("ToggleDownIcon", 10.0, ink)),
-                ),
-                FormatAction::InlineEquation => pill.child(
-                    div()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink)
-                        .child("TeX"),
-                ),
-                FormatAction::Highlight => {
-                    let bar_color = active_fg_swatch
-                        .or(active_bg_swatch)
-                        .unwrap_or(palette.brand);
-                    pill.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(active_fg_swatch.unwrap_or(ink))
-                                    .child("A"),
-                            )
-                            .child(div().w(px(12.0)).h(px(2.5)).rounded(px(1.0)).bg(bar_color)),
-                    )
-                }
-                _ => match (action.icon(), action.align()) {
-                    (Some(name), _) => pill.child(icon(name, icon_size, ink)),
-                    (None, align) => {
-                        pill.child(align_glyph(align.unwrap_or(BlockAlign::Left), ink))
-                    }
-                },
-            };
-            row = row.child(button.child(content));
-        }
-
         let mut root = place(placed.rect)
             .id("format-toolbar")
             .flex()
@@ -284,10 +156,140 @@ impl Overlays {
             .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
             .opacity(progress)
             .snapshot("overlay.format_toolbar", Some("root.canvas"))
-            .snapshot_focused(interactive)
-            .when(!link_only, |el| el.child(row));
+            .snapshot_focused(interactive);
         if interactive {
             root = root.occlude();
+        }
+
+        if !link_only {
+            let hover = palette.hover;
+            let active_wash = palette.brand.opacity(0.12);
+            let active_fg_swatch = marks
+                .color
+                .as_deref()
+                .and_then(|v| palette.theme.css_color(v));
+            let active_bg_swatch = marks
+                .background
+                .as_deref()
+                .and_then(|v| palette.theme.css_color(v));
+
+            let mut row = div()
+                .flex_none()
+                .w(px(inner_width))
+                .h(px(TOOLBAR_BUTTON))
+                .flex()
+                .items_center();
+            for &action in actions {
+                if matches!(
+                    action,
+                    FormatAction::Bold | FormatAction::AlignLeft | FormatAction::CreateLinkedDoc
+                ) {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .mx(px(sep_margin))
+                            .bg(palette.border),
+                    );
+                }
+                let active = match action {
+                    FormatAction::TurnInto => active_submenu == Some(ToolbarSubmenu::TurnInto),
+                    FormatAction::Highlight => {
+                        active_submenu == Some(ToolbarSubmenu::Highlight)
+                            || marks.color.is_some()
+                            || marks.background.is_some()
+                    }
+                    FormatAction::More => active_submenu == Some(ToolbarSubmenu::More),
+                    FormatAction::Link => marks.link.is_some() || toolbar.link.is_some(),
+                    _ => match (action.mark_key(), action.align()) {
+                        (Some(key), _) => marks.has(key),
+                        (_, Some(wanted)) => Some(wanted) == align,
+                        _ => false,
+                    },
+                };
+                let ink = if active { palette.brand } else { palette.icon };
+                let group = SharedString::from(format!("format-{}", action.id()));
+                let mut pill = div()
+                    .flex_none()
+                    .w(px(btn_size))
+                    .h(px(TOOLBAR_BUTTON))
+                    .rounded(px(radius))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(active, |pill| pill.bg(active_wash));
+                let mut button = div()
+                    .id(action.id())
+                    .group(group.clone())
+                    .flex_none()
+                    .w(px(btn_size + btn_gap))
+                    .h(px(TOOLBAR_BUTTON))
+                    .rounded(px(radius))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .snapshot(
+                        SharedString::from(format!("overlay.format_toolbar.{}", action.id())),
+                        Some("overlay.format_toolbar"),
+                    )
+                    .snapshot_focused(active)
+                    .snapshot_text(action.label());
+                if interactive {
+                    pill = pill.group_hover(group, move |style| style.bg(hover));
+                    button = button
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(emit(cx, move |_: &ClickEvent| OverlayEvent::Format(action)));
+                }
+                let icon_size = if btn_size < 26.0 { 16.0 } else { 18.0 };
+                let content = match action {
+                    FormatAction::TurnInto => pill.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(1.0))
+                            .child(icon("TextIcon", icon_size - 2.0, ink))
+                            .child(icon("ToggleDownIcon", 10.0, ink)),
+                    ),
+                    FormatAction::InlineEquation => pill.child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink)
+                            .child("TeX"),
+                    ),
+                    FormatAction::Highlight => {
+                        let bar_color = active_fg_swatch
+                            .or(active_bg_swatch)
+                            .unwrap_or(palette.brand);
+                        pill.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(active_fg_swatch.unwrap_or(ink))
+                                        .child("A"),
+                                )
+                                .child(div().w(px(12.0)).h(px(2.5)).rounded(px(1.0)).bg(bar_color)),
+                        )
+                    }
+                    _ => match (action.icon(), action.align()) {
+                        (Some(name), _) => pill.child(icon(name, icon_size, ink)),
+                        (None, align) => {
+                            pill.child(align_glyph(align.unwrap_or(BlockAlign::Left), ink))
+                        }
+                    },
+                };
+                row = row.child(button.child(content));
+            }
+            root = root.child(row);
         }
 
         let active_field = toolbar.active_link_field;

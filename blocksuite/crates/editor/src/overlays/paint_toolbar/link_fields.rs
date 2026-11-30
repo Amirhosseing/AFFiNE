@@ -2,21 +2,19 @@
 //!
 //! New-link mode hides `Remove`; invalid or empty URLs disable `Apply`.
 
-use ui::{
-    ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString, TextRun, Window, div,
-    prelude::*, px,
-};
+use ui::{ClickEvent, Context, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px};
 
-use crate::theme::{FONT_SANS, Palette, TYPOGRAPHY};
+use crate::theme::{Palette, TYPOGRAPHY};
 
 use super::{
     LINK_APPLY_WIDTH, LINK_GAP, LINK_REMOVE_WIDTH, LinkBar, LinkEditField, OverlayEvent,
-    OverlayHost, POPOVER_BORDER, TOOLBAR_BUTTON, emit, normalize_url, utf16_to_byte,
+    OverlayHost, POPOVER_BORDER, SingleLineInputSpec, TOOLBAR_BUTTON, emit, normalize_url,
+    paint_single_line_input_inner,
 };
 
-#[allow(clippy::too_many_arguments)]
 fn paint_input_inner(
     bar: &LinkBar,
+    shown: &SharedString,
     field_width: f32,
     placeholder: &'static str,
     focused: bool,
@@ -27,109 +25,20 @@ fn paint_input_inner(
     let inner_height = TOOLBAR_BUTTON - 2.0 * POPOVER_BORDER;
     let caret_height = 16.0;
     let caret_top = (inner_height - caret_height) / 2.0;
-    let text = bar.text();
-    let (selection, reversed) = bar.shown_selection();
-    let marked = bar.marked_range();
-    let mut font = ui::font(FONT_SANS);
-    font.weight = FontWeight::NORMAL;
-    font.fallbacks = Some(crate::default_font_fallbacks());
-    let shown = SharedString::from(text.clone());
-    let line = window.text_system().shape_line(
-        shown.clone(),
-        px(TYPOGRAPHY.font_xs_px),
-        &[TextRun {
-            len: shown.len(),
-            font,
-            color: palette.text_primary,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }],
-        None,
-    );
-    let x_at = |offset: usize| f32::from(line.x_for_index(utf16_to_byte(&text, offset)));
-    let text_width = f32::from(line.width());
-    let caret_x = x_at(if reversed {
-        selection.start
-    } else {
-        selection.end
-    });
-    let scroll = if text_width + 1.0 <= text_room {
-        0.0
-    } else {
-        (caret_x + 1.0 - text_room)
-            .clamp(0.0, text_width + 1.0 - text_room)
-            .round()
-    };
-    let mut inner = div()
-        .relative()
-        .flex_none()
-        .w(px(text_room))
-        .h(px(inner_height))
-        .overflow_hidden();
-    let strip = |from: usize, to: usize, top: f32, height: f32, color: Hsla| {
-        div()
-            .absolute()
-            .left(px((x_at(from) - scroll).round()))
-            .top(px(top))
-            .w(px((x_at(to) - x_at(from)).round().max(1.0)))
-            .h(px(height))
-            .bg(color)
-    };
-    if focused && marked.is_none() && !selection.is_empty() {
-        inner = inner.child(strip(
-            selection.start,
-            selection.end,
-            caret_top,
+    paint_single_line_input_inner(
+        bar,
+        shown,
+        SingleLineInputSpec {
+            text_room,
+            inner_height,
             caret_height,
-            palette.brand.opacity(0.22),
-        ));
-    }
-    let caption = |left: f32, color: Hsla, content: SharedString| {
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(0.0))
-            .h(px(inner_height))
-            .flex()
-            .items_center()
-            .whitespace_nowrap()
-            .text_color(color)
-            .child(content)
-    };
-    inner = inner.child(if text.is_empty() {
-        caption(1.0, palette.placeholder, placeholder.into())
-    } else {
-        caption(-scroll, palette.text_primary, shown)
-    });
-    if focused && let Some(m) = &marked {
-        let (s, e) = (selection.start, selection.end);
-        let ul = caret_top + caret_height;
-        inner = inner.child(strip(m.start, m.end, ul - 1.0, 1.0, palette.text_secondary));
-        if s < e {
-            inner = inner
-                .child(strip(
-                    s,
-                    e,
-                    caret_top,
-                    caret_height,
-                    palette.brand.opacity(0.18),
-                ))
-                .child(strip(s, e, ul - 2.0, 2.0, palette.brand));
-        }
-    }
-    if focused {
-        inner = inner.child(
-            div()
-                .absolute()
-                .left(px((caret_x - scroll).round()))
-                .top(px(caret_top))
-                .w(px(1.0))
-                .h(px(caret_height))
-                .bg(palette.text_primary),
-        );
-    }
-    inner
+            caret_top,
+            placeholder,
+            focused,
+        },
+        palette,
+        window,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,8 +54,10 @@ pub(super) fn render_toolbar_text_row<V: OverlayHost>(
     cx: &mut Context<V>,
 ) -> ui::Div {
     let field_width = (inner_width - btn_gap).max(100.0);
+    let shown: SharedString = link_text.text().into();
     let inner = paint_input_inner(
         link_text,
+        &shown,
         field_width,
         "Display text",
         focused,
@@ -176,7 +87,7 @@ pub(super) fn render_toolbar_text_row<V: OverlayHost>(
             Some("overlay.format_toolbar"),
         )
         .snapshot_focused(focused)
-        .snapshot_text(link_text.text())
+        .snapshot_text(shown)
         .child(inner);
     if interactive {
         field = field
@@ -211,10 +122,11 @@ pub(super) fn render_toolbar_link_row<V: OverlayHost>(
     cx: &mut Context<V>,
 ) -> ui::Div {
     let hover = palette.hover;
-    let text = link.text();
-    let url_valid = !normalize_url(&text).is_empty();
+    let shown: SharedString = link.text().into();
+    let url_valid = !normalize_url(&shown).is_empty();
     let inner = paint_input_inner(
         link,
+        &shown,
         field_width,
         "Paste or type a link",
         focused,
@@ -244,7 +156,7 @@ pub(super) fn render_toolbar_link_row<V: OverlayHost>(
             Some("overlay.format_toolbar"),
         )
         .snapshot_focused(focused)
-        .snapshot_text(text)
+        .snapshot_text(shown)
         .child(inner);
     if interactive {
         field = field

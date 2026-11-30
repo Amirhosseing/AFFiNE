@@ -16,6 +16,7 @@ mod equation;
 mod helpers;
 mod image_lightbox;
 mod image_toolbar;
+mod input_field;
 mod keyboard_toolbar;
 mod link_popup;
 mod motion;
@@ -25,6 +26,7 @@ mod paint_popovers;
 mod paint_slash;
 mod paint_toolbar;
 mod scrollbar;
+mod selection_cache;
 mod slash;
 mod slash_items;
 mod slash_preview;
@@ -58,6 +60,7 @@ pub use equation::{EquationEditor, EquationTarget};
 use helpers::typed_text;
 pub use image_lightbox::ImageLightboxState;
 pub use image_toolbar::{ImageResizeSide, ImageToolbarAction};
+use input_field::{SingleLineInputSpec, paint_single_line_input_inner};
 pub use keyboard_toolbar::{
     DEFAULT_KEYBOARD_TOOLBAR_ITEMS, HighlightColor, KEYBOARD_TOOL_PANEL_HEIGHT,
     KEYBOARD_TOOLBAR_BUTTON, KEYBOARD_TOOLBAR_HEIGHT, KeyboardToolbarAction,
@@ -73,13 +76,14 @@ pub use motion::{EaseOut, Presence, ease_out_cubic};
 pub use paint_linked_doc::{
     LinkedDocJournalItem, LinkedDocMenuState, LinkedDocRowKind, linked_doc_journal_entries,
 };
-pub use paint_page::{
-    block_selection_visual_rects, block_text, bounding_rect, find_parent, shared_alignment,
-};
+pub use paint_page::{block_selection_visual_rects, block_text, bounding_rect, find_parent};
 pub use paint_popovers::{PlacedPopover, Placement, PopoverSide, place_popover};
 pub use scrollbar::{
     SCROLLBAR_EDGE_INSET, SCROLLBAR_HIT_WIDTH, SCROLLBAR_MIN_THUMB, SCROLLBAR_VERTICAL_INSET,
     SCROLLBAR_WIDTH, ScrollbarDrag, ScrollbarMetrics, build_page_scrollbar,
+};
+pub use selection_cache::{
+    BlockFormatCache, BlockSelectionRectsCache, FormatCache, LayoutCacheKey,
 };
 pub use slash::{
     FORMAT_TURN_INTO_IDS, OTHER_HEADINGS_SUBMENU_ID, SLASH_ITEMS, SLASH_PREVIEW_DELAY_MS,
@@ -120,7 +124,6 @@ use y_octo::Any;
 use crate::{
     TOPBAR_HEIGHT,
     block_flow::{FlowLayout, FlowRect, PageGeometry, PageViewport},
-    editor_session::DocumentSelection,
 };
 
 /// Duration of every overlay transition.
@@ -665,13 +668,6 @@ impl OverlayScene<'_> {
     }
 }
 
-/// Marks and alignment of one editor selection at one document revision.
-pub(super) type FormatCache = (
-    u64,
-    DocumentSelection,
-    Option<(MarkState, Option<BlockAlign>)>,
-);
-
 /// Overlay and block-control state of the Page view.
 #[derive(Default)]
 pub struct Overlays {
@@ -718,6 +714,8 @@ pub struct Overlays {
     pub(super) context_toast_generation: u64,
     pub(super) database_readonly: bool,
     pub format_cache: Option<FormatCache>,
+    pub block_selection_rects_cache: Option<BlockSelectionRectsCache>,
+    pub block_format_cache: Option<BlockFormatCache>,
 }
 
 impl Overlays {

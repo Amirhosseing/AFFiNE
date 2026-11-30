@@ -189,6 +189,12 @@ impl MarkState {
             _ => false,
         }
     }
+
+    /// True once every boolean mark is `false` and every optional attribute is `None` (absorbing
+    /// element for mark intersection across multiple blocks).
+    pub fn is_all_cleared(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Marks that hold across the whole UTF-16 range `start..end` of `text`: a mark counts only
@@ -293,7 +299,7 @@ pub struct SelectionFormat {
     /// Alignment the selected blocks share, `None` when they differ.
     pub align: Option<BlockAlign>,
     /// Selected plain text for single-block inline selections (seeds the `Text` field in LinkBar).
-    pub selected_text: Option<String>,
+    pub selected_text: Option<ui::SharedString>,
 }
 
 pub(super) use crate::inline_input::{Utf16ImeBuffer, utf16_to_byte};
@@ -544,7 +550,7 @@ impl Overlays {
         self.close_slash(now_ms);
         let init_url = selection.marks.link.clone().unwrap_or_default();
         let expected_prev = (!init_url.is_empty()).then(|| init_url.clone());
-        let init_text = selection.selected_text.clone();
+        let init_text = selection.selected_text.as_ref().map(|s| s.to_string());
         let link_text_bar = init_text.clone().map(LinkBar::new);
         match self.toolbar.as_mut() {
             Some(toolbar) => {
@@ -698,7 +704,11 @@ impl Overlays {
                     }
                     None => {
                         let init_url = toolbar.selection.marks.link.clone().unwrap_or_default();
-                        let init_text = toolbar.selection.selected_text.clone();
+                        let init_text = toolbar
+                            .selection
+                            .selected_text
+                            .as_ref()
+                            .map(|s| s.to_string());
                         toolbar.link_expected_prev_url =
                             (!init_url.is_empty()).then(|| init_url.clone());
                         toolbar.link = Some(LinkBar::new(init_url));

@@ -182,31 +182,6 @@ pub(crate) fn emit<V: OverlayHost, E: 'static>(
     })
 }
 
-/// The alignment the blocks `ids` under `node` share: `Some(None)` once two of them
-/// differ. A block that sets none takes its nearest aligned ancestor's, like the renderer.
-pub fn shared_alignment(
-    node: &BlockNode,
-    inherited: BlockAlign,
-    ids: &[&str],
-    shared: &mut Option<Option<BlockAlign>>,
-) {
-    let own = match &node.content {
-        BlockContent::Paragraph { text_align, .. } | BlockContent::List { text_align, .. } => {
-            text_align.unwrap_or(inherited)
-        }
-        _ => inherited,
-    };
-    if ids.contains(&node.id.as_str()) {
-        *shared = Some(match *shared {
-            None => Some(own),
-            Some(all) => all.filter(|all| *all == own),
-        });
-    }
-    for child in &node.children {
-        shared_alignment(child, own, ids, shared);
-    }
-}
-
 /// Parent of block `id` and the block's index among the parent's children.
 pub fn find_parent<'a>(node: &'a BlockNode, id: &str) -> Option<(&'a BlockNode, usize)> {
     if let Some(index) = node.children.iter().position(|child| child.id == id) {
@@ -340,56 +315,369 @@ pub fn block_selection_visual_rects(
     layout: &FlowLayout,
     selected_ids: &[String],
 ) -> Vec<FlowRect> {
+    use std::collections::{HashMap, HashSet};
+
     if selected_ids.is_empty() {
         return Vec::new();
     }
-    let selected_set: std::collections::HashSet<&str> =
-        selected_ids.iter().map(String::as_str).collect();
-    let mut covered_descendants: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    if let Some(root) = snapshot.and_then(|s| s.root.as_ref()) {
-        fn mark_descendants<'a>(
-            node: &'a BlockNode,
-            ancestor_selected: bool,
-            selected: &std::collections::HashSet<&str>,
-            covered: &mut std::collections::HashSet<&'a str>,
-        ) {
-            if ancestor_selected {
-                covered.insert(node.id.as_str());
-            }
-            let next_ancestor = ancestor_selected || selected.contains(node.id.as_str());
-            for child in &node.children {
-                mark_descendants(child, next_ancestor, selected, covered);
-            }
-        }
-        mark_descendants(root, false, &selected_set, &mut covered_descendants);
+
+    let mut layout_bounds: HashMap<&str, (f32, f32, f32, f32)> =
+        HashMap::with_capacity(layout.blocks.len());
+    for block in &layout.blocks {
+        let r = block.rect();
+        layout_bounds
+            .entry(block.block_id.as_str())
+            .or_insert((r.x, r.y, r.right(), r.bottom()));
     }
 
-    fn collect_visible_subtree(node: &BlockNode, layout: &FlowLayout, rects: &mut Vec<FlowRect>) {
-        if let Some(block) = layout.block(&node.id) {
-            rects.push(block.rect());
+    let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+    let mut covered_descendants: HashSet<&str> = HashSet::new();
+    let mut merged_bounds: HashMap<&str, (f32, f32, f32, f32)> =
+        HashMap::with_capacity(selected_set.len());
+
+    fn merge_bounds(
+        a: Option<(f32, f32, f32, f32)>,
+        b: Option<(f32, f32, f32, f32)>,
+    ) -> Option<(f32, f32, f32, f32)> {
+        match (a, b) {
+            (Some((l1, t1, r1, b1)), Some((l2, t2, r2, b2))) => {
+                Some((l1.min(l2), t1.min(t2), r1.max(r2), b1.max(b2)))
+            }
+            (a, b) => a.or(b),
         }
+    }
+
+    fn walk_root<'a>(
+        node: &'a BlockNode,
+        ancestor_selected: bool,
+        selected: &HashSet<&str>,
+        layout_bounds: &HashMap<&str, (f32, f32, f32, f32)>,
+        covered: &mut HashSet<&'a str>,
+        merged: &mut HashMap<&'a str, (f32, f32, f32, f32)>,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let id = node.id.as_str();
+        if ancestor_selected {
+            covered.insert(id);
+        }
+        let is_selected = selected.contains(id);
+        let next_ancestor = ancestor_selected || is_selected;
+        let own = layout_bounds.get(id).copied();
+        let mut subtree = own;
         for child in &node.children {
-            collect_visible_subtree(child, layout, rects);
+            let child_bounds = walk_root(
+                child,
+                next_ancestor,
+                selected,
+                layout_bounds,
+                covered,
+                merged,
+            );
+            subtree = merge_bounds(subtree, child_bounds);
+        }
+        if is_selected
+            && !ancestor_selected
+            && own.is_some()
+            && let Some(bounds) = subtree
+        {
+            merged.entry(id).or_insert(bounds);
+        }
+        subtree
+    }
+
+    fn walk_detached<'a>(
+        node: &'a BlockNode,
+        selected: &HashSet<&str>,
+        layout_bounds: &HashMap<&str, (f32, f32, f32, f32)>,
+        merged: &mut HashMap<&'a str, (f32, f32, f32, f32)>,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let id = node.id.as_str();
+        let own = layout_bounds.get(id).copied();
+        let mut subtree = own;
+        for child in &node.children {
+            let child_bounds = walk_detached(child, selected, layout_bounds, merged);
+            subtree = merge_bounds(subtree, child_bounds);
+        }
+        if selected.contains(id)
+            && own.is_some()
+            && let Some(bounds) = subtree
+        {
+            merged.entry(id).or_insert(bounds);
+        }
+        subtree
+    }
+
+    if let Some(snap) = snapshot {
+        if let Some(root) = snap.root.as_ref() {
+            walk_root(
+                root,
+                false,
+                &selected_set,
+                &layout_bounds,
+                &mut covered_descendants,
+                &mut merged_bounds,
+            );
+        }
+        for detached in &snap.detached {
+            walk_detached(detached, &selected_set, &layout_bounds, &mut merged_bounds);
         }
     }
 
     let mut out = Vec::with_capacity(selected_ids.len());
     for block_id in selected_ids {
-        if covered_descendants.contains(block_id.as_str()) {
+        let id = block_id.as_str();
+        if covered_descendants.contains(id) {
             continue;
         }
-        let Some(block) = layout.block(block_id) else {
+        let Some((left, top, right, bottom)) = merged_bounds
+            .get(id)
+            .copied()
+            .or_else(|| layout_bounds.get(id).copied())
+        else {
             continue;
         };
-        let mut rects = vec![block.rect()];
-        if let Some(node) = snapshot.and_then(|s| s.block(block_id)) {
-            for child in &node.children {
-                collect_visible_subtree(child, layout, &mut rects);
-            }
-        }
-        if let Some(union) = bounding_rect(&rects) {
-            out.push(union);
-        }
+        out.push(FlowRect::new(left, top, right - left, bottom - top));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+    use std::rc::Rc;
+
+    use blocksuite_playground_doc::read::{BlockContent, BlockNode, PageSnapshot, RichText};
+    use blocksuite_playground_doc::schema::ParagraphType;
+    use ui::SharedString;
+
+    use super::{block_selection_visual_rects, bounding_rect};
+    use crate::block_flow::{BlockBody, FlowBlock, FlowLayout, FlowRect, FlowStats};
+
+    fn ref_block_selection_visual_rects(
+        snapshot: Option<&PageSnapshot>,
+        layout: &FlowLayout,
+        selected_ids: &[String],
+    ) -> Vec<FlowRect> {
+        if selected_ids.is_empty() {
+            return Vec::new();
+        }
+        let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+        let mut covered_descendants: HashSet<&str> = HashSet::new();
+        if let Some(root) = snapshot.and_then(|s| s.root.as_ref()) {
+            fn mark_descendants<'a>(
+                node: &'a BlockNode,
+                ancestor_selected: bool,
+                selected: &HashSet<&str>,
+                covered: &mut HashSet<&'a str>,
+            ) {
+                if ancestor_selected {
+                    covered.insert(node.id.as_str());
+                }
+                let next_ancestor = ancestor_selected || selected.contains(node.id.as_str());
+                for child in &node.children {
+                    mark_descendants(child, next_ancestor, selected, covered);
+                }
+            }
+            mark_descendants(root, false, &selected_set, &mut covered_descendants);
+        }
+        fn collect_visible_subtree(
+            node: &BlockNode,
+            layout: &FlowLayout,
+            rects: &mut Vec<FlowRect>,
+        ) {
+            if let Some(block) = layout.block(&node.id) {
+                rects.push(block.rect());
+            }
+            for child in &node.children {
+                collect_visible_subtree(child, layout, rects);
+            }
+        }
+        let mut out = Vec::with_capacity(selected_ids.len());
+        for block_id in selected_ids {
+            if covered_descendants.contains(block_id.as_str()) {
+                continue;
+            }
+            let Some(block) = layout.block(block_id) else {
+                continue;
+            };
+            let mut rects = vec![block.rect()];
+            if let Some(node) = snapshot.and_then(|s| s.block(block_id)) {
+                for child in &node.children {
+                    collect_visible_subtree(child, layout, &mut rects);
+                }
+            }
+            if let Some(union) = bounding_rect(&rects) {
+                out.push(union);
+            }
+        }
+        out
+    }
+
+    fn make_node(id: &str, children: Vec<BlockNode>) -> BlockNode {
+        BlockNode {
+            id: id.to_string(),
+            flavour: "affine:paragraph".to_string(),
+            version: None,
+            content: BlockContent::Paragraph {
+                kind: ParagraphType::Text,
+                text: RichText::default(),
+                collapsed: false,
+                text_align: None,
+            },
+            props: BTreeMap::new(),
+            children,
+        }
+    }
+
+    fn make_block(id: &str, x: f32, y: f32, w: f32, h: f32) -> FlowBlock {
+        FlowBlock {
+            block_id: id.to_string(),
+            snapshot_id: SharedString::from(format!("page.block.{id}")),
+            x,
+            y,
+            has_gutter_chevron: false,
+            body: Rc::new(BlockBody::test_paragraph(w, h)),
+        }
+    }
+
+    fn make_layout(blocks: Vec<FlowBlock>) -> FlowLayout {
+        FlowLayout {
+            blocks,
+            width: 800.0,
+            height: 2000.0,
+            direction: ui::Direction::Ltr,
+            stats: FlowStats::default(),
+        }
+    }
+
+    #[test]
+    fn block_selection_visual_rects_matches_reference_across_edge_cases_and_seeded_trees() {
+        let tree = make_node(
+            "root",
+            vec![
+                make_node(
+                    "p1",
+                    vec![
+                        make_node("c1", vec![make_node("g1", vec![])]),
+                        make_node("c2_hidden", vec![make_node("g2_hidden", vec![])]),
+                    ],
+                ),
+                make_node("p2_offscreen", vec![make_node("c3_onscreen", vec![])]),
+                make_node("p3_overlap", vec![make_node("c4_neg", vec![])]),
+            ],
+        );
+        let detached = vec![make_node("d1", vec![make_node("d2", vec![])])];
+        let full_snap = PageSnapshot {
+            doc_id: "test-doc".into(),
+            root: Some(tree.clone()),
+            detached: detached.clone(),
+        };
+        let no_root_snap = PageSnapshot {
+            doc_id: "test-doc".into(),
+            root: None,
+            detached,
+        };
+        let layout = make_layout(vec![
+            make_block("p1", 10.0, 20.0, 200.0, 30.0),
+            make_block("c1", 34.0, 55.0, 180.0, 25.0),
+            make_block("g1", 58.0, 85.0, 260.0, 20.0),
+            make_block("p2_offscreen", 10.0, -500.0, 200.0, 30.0),
+            make_block("c3_onscreen", 34.0, 120.0, 190.0, 40.0),
+            make_block("p3_overlap", 15.0, 200.0, 100.0, 50.0),
+            make_block("c4_neg", -12.5, 190.0, 140.0, 80.0),
+            make_block("d1", 100.0, 400.0, 120.0, 30.0),
+            make_block("d2", 124.0, 440.0, 150.0, 35.0),
+            make_block("orphan_only_in_layout", 5.0, 600.0, 90.0, 22.0),
+            // Duplicate layout entry: first entry must win.
+            make_block("p1", 999.0, 999.0, 1.0, 1.0),
+        ]);
+
+        let cases: Vec<(&str, Option<&PageSnapshot>, Vec<String>)> = vec![
+            ("empty", Some(&full_snap), vec![]),
+            (
+                "no_snapshot",
+                None,
+                vec!["p1".into(), "d1".into(), "missing".into()],
+            ),
+            (
+                "no_root_detached_both_selected",
+                Some(&no_root_snap),
+                vec!["d1".into(), "d2".into(), "orphan_only_in_layout".into()],
+            ),
+            (
+                "ancestor_suppresses_descendant_and_preserves_order_and_duplicates",
+                Some(&full_snap),
+                vec![
+                    "c1".into(),
+                    "p1".into(),
+                    "g1".into(),
+                    "p1".into(),
+                    "c2_hidden".into(),
+                    "missing".into(),
+                ],
+            ),
+            (
+                "offscreen_parent_with_onscreen_child_and_negative_coords",
+                Some(&full_snap),
+                vec!["p2_offscreen".into(), "p3_overlap".into()],
+            ),
+            (
+                "detached_no_ancestor_suppression",
+                Some(&full_snap),
+                vec!["d2".into(), "d1".into()],
+            ),
+        ];
+
+        for (label, snap, selected) in cases {
+            let expected = ref_block_selection_visual_rects(snap, &layout, &selected);
+            let actual = block_selection_visual_rects(snap, &layout, &selected);
+            assert_eq!(actual, expected, "case `{label}` mismatch");
+        }
+
+        // Seeded deterministic PRNG fuzzing across nested trees and random selections.
+        let mut seed: u64 = 0x5EED_2A01_CAFE_BABEu64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        for trial in 0..32 {
+            let count = 24usize;
+            let mut nodes: Vec<BlockNode> = (0..count)
+                .map(|i| make_node(&format!("n{i}"), Vec::new()))
+                .collect();
+            let mut blocks = Vec::new();
+            for i in 0..count {
+                if (next_u64() % 5) != 0 {
+                    let x = ((next_u64() % 400) as f32) - 50.0;
+                    let y = ((next_u64() % 1000) as f32) - 100.0;
+                    let w = ((next_u64() % 300) as f32) + 10.0;
+                    let h = ((next_u64() % 120) as f32) + 8.0;
+                    blocks.push(make_block(&format!("n{i}"), x, y, w, h));
+                }
+            }
+            for i in (1..count).rev() {
+                let node = nodes.remove(i);
+                let parent = (next_u64() as usize) % i;
+                nodes[parent].children.push(node);
+            }
+            let root = nodes.pop().unwrap();
+            let snap = PageSnapshot {
+                doc_id: "trial".into(),
+                root: Some(root),
+                detached: vec![make_node("n24", vec![make_node("n25", vec![])])],
+            };
+            blocks.push(make_block("n24", 10.0, 20.0, 50.0, 20.0));
+            blocks.push(make_block("n25", 30.0, 50.0, 60.0, 20.0));
+            let trial_layout = make_layout(blocks);
+            let mut selected = Vec::new();
+            for _ in 0..18 {
+                let idx = (next_u64() % 28) as usize;
+                selected.push(format!("n{idx}"));
+            }
+            let expected = ref_block_selection_visual_rects(Some(&snap), &trial_layout, &selected);
+            let actual = block_selection_visual_rects(Some(&snap), &trial_layout, &selected);
+            assert_eq!(actual, expected, "seeded trial {trial} mismatch");
+        }
+    }
 }

@@ -252,8 +252,6 @@ impl PlaygroundView {
         let FlowTextLayout::Rich(rich) = &text.layout else {
             return None;
         };
-        let page = self.page()?;
-        let (doc_text, _) = page.read_editable_text(&block.block_id).ok()?;
         let lx = wx - block.x - text.x;
         let ly = wy - block.y - text.y;
         let pt = point(px(lx), px(ly));
@@ -270,6 +268,7 @@ impl PlaygroundView {
             );
             match &deco.kind {
                 DecorationKind::ReferenceChip(r) if !r.page_id.is_empty() => {
+                    let (doc_text, _) = self.page()?.read_editable_text(&block.block_id).ok()?;
                     let match_ref = |o: usize| {
                         reference_at(&doc_text, o)
                             .filter(|(_, pid)| pid == &r.page_id)
@@ -301,6 +300,7 @@ impl PlaygroundView {
                     ));
                 }
                 DecorationKind::Link(url) if !url.is_empty() => {
+                    let (doc_text, _) = self.page()?.read_editable_text(&block.block_id).ok()?;
                     let match_link =
                         |o: usize| link_range_at(&doc_text, o).filter(|(_, _, u)| u == url);
                     let (start, end, resolved_url) = match_link(deco.source_utf16.start as usize)

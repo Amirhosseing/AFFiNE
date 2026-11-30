@@ -691,7 +691,7 @@ impl PlaygroundView {
     /// per-block paint state.
     pub(crate) fn overlay_page_layer(
         &mut self,
-        layout: &FlowLayout,
+        layout: &std::rc::Rc<FlowLayout>,
         palette: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,

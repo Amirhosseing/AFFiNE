@@ -621,4 +621,65 @@ impl PlaygroundView {
         self.overlays.open_link_field(&selection_format, now_ms);
         self.sync_link_input(before, w, cx);
     }
+
+    /// Append viewport-culled whole-block selection highlight elements using the cached
+    /// world-space selection rectangles when layout, revision, and selection ids are unchanged.
+    pub(super) fn block_selection_elements(
+        &mut self,
+        layout: &std::rc::Rc<crate::block_flow::FlowLayout>,
+        v: crate::block_flow::PageViewport,
+        palette: &crate::theme::Palette,
+        el: &mut Vec<ui::AnyElement>,
+    ) {
+        if self.editor.block_selection.is_empty() {
+            return;
+        }
+        let cache_hit = self
+            .overlays
+            .block_selection_rects_cache
+            .as_ref()
+            .is_some_and(|c| {
+                c.key.matches(self.doc_rev, layout)
+                    && c.selected_ids.as_slice() == self.editor.block_selection.as_slice()
+            });
+        if !cache_hit {
+            let rects = overlays::block_selection_visual_rects(
+                self.snapshot.as_deref(),
+                layout,
+                &self.editor.block_selection,
+            );
+            self.overlays.block_selection_rects_cache = Some(overlays::BlockSelectionRectsCache {
+                key: overlays::LayoutCacheKey::new(self.doc_rev, layout),
+                selected_ids: self.editor.block_selection.clone(),
+                rects,
+            });
+        }
+        let Some(cache) = self.overlays.block_selection_rects_cache.as_ref() else {
+            return;
+        };
+        let mut first_block = true;
+        for &r in &cache.rects {
+            if r.bottom() < v.scroll_y || r.y > v.scroll_y + v.height {
+                continue;
+            }
+            let mut d = ui::div()
+                .absolute()
+                .left(px(v.column_x + r.x))
+                .top(px(r.y - v.scroll_y))
+                .w(px(r.w.max(1.0)))
+                .h(px(r.h))
+                .rounded(px(4.0))
+                .bg(palette.brand.opacity(0.14));
+            if r.y >= v.scroll_y
+                && r.bottom() <= v.scroll_y + v.height
+                && std::mem::take(&mut first_block)
+            {
+                d = d.snapshot(
+                    "page.block_selection",
+                    Some(crate::block_flow::PAGE_SURFACE_ID),
+                );
+            }
+            el.push(d.into_any_element());
+        }
+    }
 }

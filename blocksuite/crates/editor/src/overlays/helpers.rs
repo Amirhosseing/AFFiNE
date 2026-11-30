@@ -530,6 +530,8 @@ impl Overlays {
         self.keyboard_toolbar.visible = false;
         self.keyboard_toolbar.close_transient();
         self.format_cache = None;
+        self.block_selection_rects_cache = None;
+        self.block_format_cache = None;
     }
 
     pub(super) fn in_flight(&self, now_ms: f64) -> bool {

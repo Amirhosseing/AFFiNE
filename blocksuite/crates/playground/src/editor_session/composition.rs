@@ -366,40 +366,14 @@ impl PlaygroundView {
     }
 
     pub(crate) fn local_selection_elements(
-        &self,
-        layout: &FlowLayout,
+        &mut self,
+        layout: &std::rc::Rc<FlowLayout>,
         v: PageViewport,
         palette: &Palette,
         caret_alpha: f32,
     ) -> Vec<AnyElement> {
         let mut el = Vec::new();
-        if !self.editor.block_selection.is_empty() {
-            let mut first_block = true;
-            for r in overlays::block_selection_visual_rects(
-                self.snapshot.as_deref(),
-                layout,
-                &self.editor.block_selection,
-            ) {
-                if r.bottom() < v.scroll_y || r.y > v.scroll_y + v.height {
-                    continue;
-                }
-                let mut d = div()
-                    .absolute()
-                    .left(px(v.column_x + r.x))
-                    .top(px(r.y - v.scroll_y))
-                    .w(px(r.w.max(1.0)))
-                    .h(px(r.h))
-                    .rounded(px(4.0))
-                    .bg(palette.brand.opacity(0.14));
-                if r.y >= v.scroll_y
-                    && r.bottom() <= v.scroll_y + v.height
-                    && std::mem::take(&mut first_block)
-                {
-                    d = d.snapshot("page.block_selection", Some(PAGE_SURFACE_ID));
-                }
-                el.push(d.into_any_element());
-            }
-        }
+        self.block_selection_elements(layout, v, palette, &mut el);
         let scrolled = self.overlays.scrolled_code(layout);
         let mut first_box = true;
         let mut draw = |mut r: FlowRect, color: ui::Hsla, caret: bool, apply_code_scroll: bool| {

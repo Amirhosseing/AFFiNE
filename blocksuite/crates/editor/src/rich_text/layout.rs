@@ -719,6 +719,15 @@ impl LaidOutRichParagraph {
         self.line_height
     }
 
+    pub fn block_align(&self) -> blocksuite_playground_doc::read::TextAlign {
+        use blocksuite_playground_doc::read::TextAlign as BlockAlign;
+        match self.style.align {
+            TextAlign::Left => BlockAlign::Left,
+            TextAlign::Center => BlockAlign::Center,
+            TextAlign::Right => BlockAlign::Right,
+        }
+    }
+
     /// Index of the line holding `position` and the caret's x on that line.
     pub fn caret_line_and_x(&self, position: CaretPosition) -> (usize, Pixels) {
         let offset = position.utf16_offset;

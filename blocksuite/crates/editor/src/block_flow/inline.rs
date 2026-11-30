@@ -44,6 +44,17 @@ pub enum InlineAlign {
     Right,
 }
 
+impl InlineAlign {
+    pub fn to_block_align(self) -> blocksuite_playground_doc::read::TextAlign {
+        use blocksuite_playground_doc::read::TextAlign as BlockAlign;
+        match self {
+            Self::Left => BlockAlign::Left,
+            Self::Center => BlockAlign::Center,
+            Self::Right => BlockAlign::Right,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct InlinePiece {
     pub(super) line: usize,
@@ -92,6 +103,8 @@ pub struct InlineLayout {
     pub width: f32,
     /// Distance from the top of a line to the baseline.
     pub baseline: f32,
+    /// Effective horizontal alignment applied when laying out the lines.
+    pub align: InlineAlign,
 }
 
 impl InlineLayout {
@@ -264,6 +277,7 @@ pub(super) fn layout_highlighted_code_line(
             line_height,
             width: max_width,
             baseline,
+            align: InlineAlign::Left,
         };
     }
     let shaped = shape_highlighted(window, line, style, spans, mode);
@@ -284,6 +298,7 @@ pub(super) fn layout_highlighted_code_line(
             line_height,
             width: max_width,
             baseline,
+            align: InlineAlign::Left,
         };
     }
 
@@ -342,6 +357,7 @@ pub(super) fn layout_highlighted_code_line(
         line_height,
         width: max_width,
         baseline,
+        align: InlineAlign::Left,
     }
 }
 
@@ -536,6 +552,7 @@ pub fn layout_inline(
         line_height,
         width: max_width,
         baseline,
+        align,
     }
 }
 

@@ -1,11 +1,10 @@
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, Hsla, MouseDownEvent, SharedString, TextRun,
-    Window, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, MouseDownEvent, Window, div, prelude::*, px,
 };
 
 use crate::{
     block_flow::FlowRect,
-    theme::{FONT_SANS, Palette, TYPOGRAPHY},
+    theme::{Palette, TYPOGRAPHY},
 };
 
 use super::*;
@@ -334,69 +333,7 @@ impl Overlays {
             TOOLBAR_BUTTON,
         ));
 
-        let text = prompt.input.text();
-        let (selection, reversed) = prompt.input.shown_selection();
-        let marked = prompt.input.marked_range();
-        let shown = SharedString::from(text.clone());
-        let mut font = ui::font(FONT_SANS);
-        font.weight = FontWeight::NORMAL;
-        font.fallbacks = Some(crate::default_font_fallbacks());
-        let line = window.text_system().shape_line(
-            shown.clone(),
-            px(TYPOGRAPHY.font_xs_px),
-            &[TextRun {
-                len: shown.len(),
-                font,
-                color: palette.text_primary,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }],
-            None,
-        );
-        let text_room = (field_width - 16.0).max(16.0);
-        let inner_height = TOOLBAR_BUTTON - 2.0;
-        let caret_height = 15.0;
-        let caret_top = ((inner_height - caret_height) * 0.5).round();
-        let x_at = |off: usize| f32::from(line.x_for_index(utf16_to_byte(&text, off)));
-        let text_width = f32::from(line.width());
-        let caret_x = x_at(if reversed {
-            selection.start
-        } else {
-            selection.end
-        });
-        let scroll = if text_width + 1.0 <= text_room {
-            0.0
-        } else {
-            (caret_x + 1.0 - text_room)
-                .clamp(0.0, text_width + 1.0 - text_room)
-                .round()
-        };
-
-        let mut inner = div()
-            .relative()
-            .flex_none()
-            .w(px(text_room))
-            .h(px(inner_height))
-            .overflow_hidden();
-        let strip = |from: usize, to: usize, top: f32, h: f32, color: Hsla| {
-            div()
-                .absolute()
-                .left(px((x_at(from) - scroll).round()))
-                .top(px(top))
-                .w(px((x_at(to) - x_at(from)).round().max(1.0)))
-                .h(px(h))
-                .bg(color)
-        };
-        if marked.is_none() && !selection.is_empty() {
-            inner = inner.child(strip(
-                selection.start,
-                selection.end,
-                caret_top,
-                caret_height,
-                palette.brand.opacity(0.22),
-            ));
-        }
+        let shown: ui::SharedString = prompt.input.text().into();
         let (placeholder, snap_root, snap_input, snap_apply, snap_cancel) = match &prompt.kind {
             BookmarkPromptKind::BookmarkUrl { .. } | BookmarkPromptKind::BookmarkEdit { .. } => (
                 "Paste or type a bookmark link",
@@ -427,63 +364,23 @@ impl Overlays {
                 "overlay.reference_alias_prompt.cancel",
             ),
         };
-        inner = inner.child(if text.is_empty() {
-            div()
-                .absolute()
-                .left(px(1.0))
-                .top(px(0.0))
-                .h(px(inner_height))
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .text_color(palette.placeholder)
-                .child(placeholder)
-        } else {
-            div()
-                .absolute()
-                .left(px(-scroll))
-                .top(px(0.0))
-                .h(px(inner_height))
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .text_color(palette.text_primary)
-                .child(shown)
-        });
-        if let Some(m) = &marked {
-            inner = inner.child(strip(
-                m.start,
-                m.end,
-                caret_top + caret_height - 1.0,
-                1.0,
-                palette.text_secondary,
-            ));
-            if !selection.is_empty() {
-                inner = inner
-                    .child(strip(
-                        selection.start,
-                        selection.end,
-                        caret_top,
-                        caret_height,
-                        palette.brand.opacity(0.18),
-                    ))
-                    .child(strip(
-                        selection.start,
-                        selection.end,
-                        caret_top + caret_height - 2.0,
-                        2.0,
-                        palette.brand,
-                    ));
-            }
-        }
-        inner = inner.child(
-            div()
-                .absolute()
-                .left(px((caret_x - scroll).round()))
-                .top(px(caret_top))
-                .w(px(1.0))
-                .h(px(caret_height))
-                .bg(palette.text_primary),
+        let text_room = (field_width - 16.0).max(16.0);
+        let inner_height = TOOLBAR_BUTTON - 2.0;
+        let caret_height = 15.0;
+        let caret_top = ((inner_height - caret_height) * 0.5).round();
+        let inner = paint_single_line_input_inner(
+            &prompt.input,
+            &shown,
+            SingleLineInputSpec {
+                text_room,
+                inner_height,
+                caret_height,
+                caret_top,
+                placeholder,
+                focused: true,
+            },
+            palette,
+            window,
         );
 
         let field = div()
@@ -501,7 +398,7 @@ impl Overlays {
             .text_size(px(TYPOGRAPHY.font_xs_px))
             .snapshot(snap_input, Some(snap_root))
             .snapshot_focused(true)
-            .snapshot_text(text)
+            .snapshot_text(shown)
             .child(inner);
 
         let mut apply = div()

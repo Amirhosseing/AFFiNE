@@ -407,6 +407,7 @@ impl PlaygroundView {
 
 impl ui::Render for PlaygroundView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.images.drain_pending_dropped(window);
         self.overlays.set_keyboard_toolbar_marks_disabled(
             self.table_cell.is_some() && self.editor.selection.is_none(),
         );

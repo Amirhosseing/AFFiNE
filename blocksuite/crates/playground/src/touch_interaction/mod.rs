@@ -45,9 +45,6 @@ impl PlaygroundView {
     }
 
     pub(crate) fn handle_touch_gestures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Invoked unconditionally at the start of `PlaygroundView::render` before any
-        // `paint_image` call, draining retired GPU atlas tiles across frame boundaries.
-        self.images.drain_pending_dropped(window);
         if window.active_touch_count() > 0 {
             self.cancel_flings();
         } else {
