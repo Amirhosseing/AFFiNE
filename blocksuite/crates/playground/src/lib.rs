@@ -28,6 +28,8 @@ mod view_room;
 #[cfg(target_family = "wasm")]
 pub mod wasm_crdt;
 mod wasm_crdt_core;
+#[cfg(any(target_family = "wasm", test))]
+mod wasm_pdf_state;
 #[cfg(target_family = "wasm")]
 mod wasm_preview;
 
@@ -222,12 +224,13 @@ pub struct PlaygroundView {
     pub(crate) images: image_cache::ImageStore,
     /// Rasterized PDF attachment previews keyed by attachment block id.
     pub(crate) pdf_previews: HashMap<String, block_flow::PdfPreviewPage>,
-    /// Cache key `(source_id, page_index)` for each rendered PDF attachment block.
-    pub(crate) pdf_preview_keys: HashMap<String, (String, usize)>,
-    /// Failed PDF blobs `(source_id, byte_len)` skipped on subsequent frames.
-    pub(crate) failed_pdf_blobs: BTreeSet<(String, usize)>,
+    /// Cache key `(source_id, page_index, content_hash)` for each rendered PDF attachment block.
+    pub(crate) pdf_preview_keys: HashMap<String, (String, usize, u64)>,
+    /// Failed PDF blobs `(source_id, byte_len, content_hash)` skipped on subsequent frames.
+    pub(crate) failed_pdf_blobs: BTreeSet<(String, usize, u64)>,
     /// Active 0-based page index for each embedded PDF attachment block id.
     pub(crate) pdf_page_indices: HashMap<String, usize>,
+    pub(crate) pdf_viewer: overlays::PdfViewerOverlay,
     /// Whether the user explicitly dismissed the mobile keyboard toolbar for the current focus.
     pub(crate) keyboard_toolbar_dismissed: bool,
     /// Cached per-frame software-keyboard and bottom safe-area insets (logical px).
@@ -398,6 +401,7 @@ impl PlaygroundView {
             pdf_preview_keys: HashMap::new(),
             failed_pdf_blobs: BTreeSet::new(),
             pdf_page_indices: HashMap::new(),
+            pdf_viewer: Default::default(),
             keyboard_toolbar_dismissed: false,
             ime_insets: chrome::ImeInsetsState::default(),
             table_cell: None,
@@ -8685,6 +8689,7 @@ pub(crate) mod tests {
         let _global_lock = crate::GLOBAL_PREVIEW_PROVIDER_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        block_flow::restore_native_pdf_page_provider();
         fn minimal_pdf() -> Vec<u8> {
             let mut out = b"%PDF-1.4\n".to_vec();
             let mut offsets = vec![0usize];
@@ -8755,12 +8760,19 @@ pub(crate) mod tests {
             state
         };
 
+        let flush_pdf = |s: &Session| {
+            block_flow::flush_native_pdf_previews();
+            s.platform.run_until_parked();
+        };
+
         let session = open(800, 600, PlaygroundOptions::default());
         session.view(|view, cx| view.set_document(make_pdf_doc("blob-a"), cx));
+        flush_pdf(&session);
         assert!(session.view(|view, _| view.pdf_previews.contains_key("b-pdf")));
 
         // Re-opening a fresh DocState with the same (block_id, source_id) must still render.
         session.view(|view, cx| view.set_document(make_pdf_doc("blob-a"), cx));
+        flush_pdf(&session);
         assert!(session.view(|view, _| view.pdf_previews.contains_key("b-pdf")));
 
         // Switching sourceId from "blob-a" to not-yet-downloaded "blob-b" invalidates stale "blob-a".
@@ -8786,9 +8798,14 @@ pub(crate) mod tests {
                 doc.blobs.insert("blob-b".into(), minimal_pdf().into());
             });
         });
+        flush_pdf(&session);
         assert!(session.view(|view, _| view.pdf_previews.contains_key("b-pdf")));
         assert_eq!(
-            session.view(|view, _| view.pdf_preview_keys.get("b-pdf").map(|(s, _)| s.clone())),
+            session.view(|view, _| {
+                view.pdf_preview_keys
+                    .get("b-pdf")
+                    .map(|(s, _, _)| s.clone())
+            }),
             Some("blob-b".to_string())
         );
 
@@ -8826,9 +8843,14 @@ pub(crate) mod tests {
                 cx,
             );
         });
+        flush_pdf(&session);
         assert!(session.view(|view, _| view.pdf_previews.contains_key("b-pdf")));
         assert_eq!(
-            session.view(|view, _| view.pdf_preview_keys.get("b-pdf").map(|(s, _)| s.clone())),
+            session.view(|view, _| {
+                view.pdf_preview_keys
+                    .get("b-pdf")
+                    .map(|(s, _, _)| s.clone())
+            }),
             Some("blob-c".to_string())
         );
     }
@@ -9002,7 +9024,7 @@ pub(crate) mod tests {
         struct ResetGuard;
         impl Drop for ResetGuard {
             fn drop(&mut self) {
-                block_flow::register_pdf_page_provider(None);
+                block_flow::restore_native_pdf_page_provider();
             }
         }
 
@@ -9011,6 +9033,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let _lock = PDF_PROVIDER_LOCK.lock().unwrap();
         let _guard = ResetGuard;
+        block_flow::ensure_native_preview_providers_installed();
         block_flow::register_pdf_page_provider(None);
 
         let make_doc = || {
@@ -9889,7 +9912,7 @@ pub(crate) mod tests {
         struct ResetGuard;
         impl Drop for ResetGuard {
             fn drop(&mut self) {
-                block_flow::register_pdf_page_provider(None);
+                block_flow::restore_native_pdf_page_provider();
             }
         }
 

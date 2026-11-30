@@ -647,6 +647,7 @@ mod tests {
                     is_touch: false,
                     focused_code_block: None,
                     selected_image_block: None,
+                    selected_attachment_block: None,
                     selected_bookmark_block: None,
                     selected_callout_block: None,
                     selected_latex_block: None,

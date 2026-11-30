@@ -533,3 +533,111 @@ void test('mermaid SVG with width="100%" + viewBox rasterizes at intrinsic viewB
     env.restore();
   }
 });
+
+void test('registerFont syncs fonts to mermaidWorker across restarts', () => {
+  const env = createFakeDom();
+  try {
+    installPlaygroundPreviewBridge({});
+    const bridge = globalThis.window.__playgroundPreview;
+    const fontA = new Uint8Array([1, 2, 3, 4]);
+    const fontB = new Uint8Array([5, 6, 7, 8]);
+    bridge.registerFont(fontA);
+    assert.equal(env.workers.length, 0);
+
+    bridge.requestCodePreview('mermaid', 'flowchart LR; A-->B', false, 1);
+    assert.equal(env.workers.length, 1);
+    assert.equal(env.workers[0].posted[0].op, 'register_font');
+    assert.deepEqual(
+      Array.from(env.workers[0].posted[0].fontBytes),
+      [1, 2, 3, 4]
+    );
+    assert.equal(env.workers[0].posted[1].source, 'flowchart LR; A-->B');
+
+    bridge.registerFont(fontB);
+    assert.equal(env.workers[0].posted[2].op, 'register_font');
+    assert.deepEqual(
+      Array.from(env.workers[0].posted[2].fontBytes),
+      [5, 6, 7, 8]
+    );
+
+    env.workers[0].emit('error', new Error('crash'));
+    bridge.requestCodePreview('mermaid', 'flowchart LR; C-->D', false, 1);
+    assert.equal(env.workers.length, 2);
+    assert.equal(env.workers[1].posted[0].op, 'register_font');
+    assert.equal(env.workers[1].posted[1].op, 'register_font');
+    assert.equal(env.workers[1].posted[2].source, 'flowchart LR; C-->D');
+  } finally {
+    env.restore();
+  }
+});
+
+void test('single-page PDF error dispatches deliver_pdf_page_error without poisoning other pages', () => {
+  const env = createFakeDom();
+  try {
+    const docErrors = [];
+    const pageErrors = [];
+    const pageSuccesses = [];
+    const countSuccesses = [];
+    installPlaygroundPreviewBridge({
+      deliver_pdf_error(pdfKey) {
+        docErrors.push(pdfKey);
+      },
+      deliver_pdf_page_error(pdfKey, pageIndex, scale) {
+        pageErrors.push([pdfKey, pageIndex, scale]);
+      },
+      deliver_pdf_page(pdfKey, pageIndex, pageCount, scale, wPx, hPx, rgba) {
+        pageSuccesses.push([
+          pdfKey,
+          pageIndex,
+          pageCount,
+          scale,
+          wPx,
+          hPx,
+          rgba.byteLength,
+        ]);
+      },
+      deliver_pdf_page_count(pdfKey, count) {
+        countSuccesses.push([pdfKey, count]);
+      },
+    });
+    const bridge = globalThis.window.__playgroundPreview;
+    const pdfBytes = new Uint8Array([37, 80, 68, 70]);
+
+    bridge.requestPdfPageCount('doc', pdfBytes);
+    bridge.requestPdfPage('doc', pdfBytes, 0, 1);
+    bridge.requestPdfPage('doc', pdfBytes, 1, 1);
+    bridge.requestPdfPageCount('corrupt', pdfBytes);
+
+    assert.equal(env.workers.length, 1);
+    const [reqCount, reqP0, reqP1, reqCorrupt] = env.workers[0].posted;
+
+    env.workers[0].emit('message', {
+      data: { id: reqCount.id, ok: true, result: { pageCount: 5 } },
+    });
+    env.workers[0].emit('message', {
+      data: { id: reqP0.id, ok: false, error: 'page 0 render error' },
+    });
+    env.workers[0].emit('message', {
+      data: {
+        id: reqP1.id,
+        ok: true,
+        result: {
+          pageCount: 5,
+          widthPx: 2,
+          heightPx: 2,
+          rgba: new Uint8Array(16),
+        },
+      },
+    });
+    env.workers[0].emit('message', {
+      data: { id: reqCorrupt.id, ok: false, error: 'bad xref' },
+    });
+
+    assert.deepEqual(countSuccesses, [['doc', 5]]);
+    assert.deepEqual(pageErrors, [['doc', 0, 1]]);
+    assert.deepEqual(pageSuccesses, [['doc', 1, 5, 1, 2, 2, 16]]);
+    assert.deepEqual(docErrors, ['corrupt']);
+  } finally {
+    env.restore();
+  }
+});

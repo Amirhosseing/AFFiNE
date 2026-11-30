@@ -2,11 +2,20 @@
 //! `WasmPdfPageProvider`) bridging Dedicated Web Workers (`math-worker.js`, `pdf-worker.js`)
 //! to `blocksuite-editor`'s preview cache and automatic GPUI window repaint.
 
+mod media_picker;
+
+pub(crate) use media_picker::*;
+#[allow(unused_imports)]
+pub use media_picker::{
+    deliver_picked_attachment_for, deliver_picked_image_for, deliver_picked_pdf,
+    finish_picked_media, report_oversized_picked_media,
+};
+
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
-    hash::{Hash, Hasher},
-    sync::{Arc, OnceLock, RwLock},
+    hash::Hash,
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
 use ui::{Hsla, WeakEntity};
@@ -16,20 +25,21 @@ use crate::{
     PlaygroundView,
     block_flow::{
         CodePreviewKind, CodePreviewProvider, CodePreviewResult, CodePreviewSlot,
-        MathPreviewProvider, MathRenderResult, MathRenderSlot, PdfPageCount, PdfPageProvider,
-        PdfPreviewPage, bump_latex_formula_revision, bump_preview_revision, hsla_to_css_hex,
+        MAX_SINGLE_PDF_PAGE_RGBA_BYTES, MathPreviewProvider, MathRenderResult, MathRenderSlot,
+        PdfAsyncPageResult, PdfPageCount, PdfPageProvider, PdfPreviewPage,
+        bump_latex_formula_revision, bump_preview_revision, fast_pdf_content_hash, hsla_to_css_hex,
         register_code_preview_provider, register_math_preview_provider, register_pdf_page_provider,
         rgba_pixels_to_render_image,
     },
     theme::PlaygroundTheme,
+    wasm_pdf_state::WasmPdfState,
 };
 
 const MAX_MATH_CACHE_ENTRIES: usize = 1024;
-const MAX_PDF_CACHE_ENTRIES: usize = 64;
+const MAX_PDF_STAGED_BYTES: usize = MAX_SINGLE_PDF_PAGE_RGBA_BYTES;
 const MAX_CODE_PREVIEW_CACHE_ENTRIES: usize = 128;
 
 type MathKey = (String, bool, u32, String, u32);
-type PdfPageKey = (String, usize, u32);
 type CodePreviewKey = (CodePreviewKind, String, PlaygroundTheme, u32);
 type FifoCache<K, V> = (HashMap<K, V>, VecDeque<K>);
 
@@ -62,87 +72,14 @@ extern "C" {
         dark: bool,
         dpr: f32,
     ) -> Result<(), JsValue>;
-
-    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = pickImages, catch)]
-    fn js_pick_images(request_id: f64) -> Result<(), JsValue>;
-
-    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = pickAttachments, catch)]
-    fn js_pick_attachments(request_id: f64) -> Result<(), JsValue>;
-
-    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = reconcileHtmlEmbeds, catch)]
-    fn js_reconcile_html_embeds(entries_json: &str) -> Result<(), JsValue>;
-
-    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = shieldEmbeds, catch)]
-    fn js_shield_embeds(shielded: bool) -> Result<(), JsValue>;
-}
-
-/// Active HTML embed/preview descriptor reconciled against DOM `#embed-layer` every frame.
-#[derive(serde::Serialize)]
-pub(crate) struct HtmlEmbedMount {
-    pub id: String,
-    pub html: String,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub visible: bool,
-}
-
-/// Opens the browser `<input type="file" accept="image/*">` picker via `preview-workers.js`,
-/// binding async delivery to `(request_id, view)`.
-pub(crate) fn request_host_image_picker(
-    view: WeakEntity<PlaygroundView>,
-    app: ui::AsyncApp,
-    request_id: u64,
-) {
-    PENDING_MEDIA_TARGETS.with(|slot| {
-        slot.borrow_mut().insert(request_id, (view, app));
-    });
-    if js_pick_images(request_id as f64).is_err() {
-        PENDING_MEDIA_TARGETS.with(|slot| {
-            slot.borrow_mut().remove(&request_id);
-        });
-    }
-}
-
-/// Opens the browser `<input type="file">` attachment picker via `preview-workers.js`,
-/// binding async delivery to `(request_id, view)`.
-pub(crate) fn request_host_attachment_picker(
-    view: WeakEntity<PlaygroundView>,
-    app: ui::AsyncApp,
-    request_id: u64,
-) {
-    PENDING_MEDIA_TARGETS.with(|slot| {
-        slot.borrow_mut().insert(request_id, (view, app));
-    });
-    if js_pick_attachments(request_id as f64).is_err() {
-        PENDING_MEDIA_TARGETS.with(|slot| {
-            slot.borrow_mut().remove(&request_id);
-        });
-    }
-}
-
-/// Reconciles active sandboxed HTML embed iframes in `#embed-layer` (mounts new, updates
-/// coordinates/HTML, hides offscreen, and unmounts + revokes removed entries).
-pub(crate) fn reconcile_html_embeds(entries: &[HtmlEmbedMount]) {
-    if let Ok(json) = serde_json::to_string(entries) {
-        let _ = js_reconcile_html_embeds(&json);
-    }
-}
-
-/// Toggles pointer/visibility shielding on `#embed-layer` whenever an overlay or panel opens.
-pub(crate) fn sync_embed_shield(shielded: bool) {
-    let _ = js_shield_embeds(shielded);
 }
 
 fn resolve_pdf_key(cache_key: &str, bytes: &[u8]) -> String {
+    let hash = fast_pdf_content_hash(bytes);
     if !cache_key.is_empty() {
-        return cache_key.to_string();
+        return format!("{cache_key}:{}:{hash:016x}", bytes.len());
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.len().hash(&mut h);
-    bytes.hash(&mut h);
-    format!("{:016x}", h.finish())
+    format!("{}:{hash:016x}", bytes.len())
 }
 
 fn fifo_insert<K: Clone + Eq + Hash, V>(
@@ -174,24 +111,9 @@ fn math_in_flight() -> &'static RwLock<HashSet<MathKey>> {
     SET.get_or_init(|| RwLock::new(HashSet::new()))
 }
 
-fn pdf_counts() -> &'static RwLock<HashMap<String, PdfPageCount>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, PdfPageCount>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-fn pdf_count_in_flight() -> &'static RwLock<HashSet<String>> {
-    static SET: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
-    SET.get_or_init(|| RwLock::new(HashSet::new()))
-}
-
-fn pdf_pages() -> &'static RwLock<FifoCache<PdfPageKey, PdfPreviewPage>> {
-    static CACHE: OnceLock<RwLock<FifoCache<PdfPageKey, PdfPreviewPage>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new((HashMap::new(), VecDeque::new())))
-}
-
-fn pdf_in_flight() -> &'static RwLock<HashSet<PdfPageKey>> {
-    static SET: OnceLock<RwLock<HashSet<PdfPageKey>>> = OnceLock::new();
-    SET.get_or_init(|| RwLock::new(HashSet::new()))
+fn pdf_state() -> &'static Mutex<WasmPdfState> {
+    static STATE: OnceLock<Mutex<WasmPdfState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(WasmPdfState::new(MAX_PDF_STAGED_BYTES)))
 }
 
 fn code_preview_cache() -> &'static RwLock<FifoCache<CodePreviewKey, CodePreviewResult>> {
@@ -249,9 +171,9 @@ impl CodePreviewProvider for WasmCodePreviewProvider {
 }
 
 std::thread_local! {
-    static ACTIVE_VIEW: RefCell<Option<(WeakEntity<PlaygroundView>, ui::AsyncApp)>> =
+    pub(super) static ACTIVE_VIEW: RefCell<Option<(WeakEntity<PlaygroundView>, ui::AsyncApp)>> =
         const { RefCell::new(None) };
-    static PENDING_MEDIA_TARGETS: RefCell<
+    pub(super) static PENDING_MEDIA_TARGETS: RefCell<
         HashMap<u64, (WeakEntity<PlaygroundView>, ui::AsyncApp)>,
     > = RefCell::new(HashMap::new());
 }
@@ -266,6 +188,7 @@ fn notify_active_view(refresh_pdf: bool) {
                     if refresh_pdf {
                         let attachments = view.active_pdf_attachments();
                         view.refresh_pdf_previews(&attachments);
+                        view.refresh_pdf_viewer_pages();
                     }
                     cx.notify();
                 });
@@ -317,22 +240,23 @@ struct WasmPdfPageProvider;
 impl PdfPageProvider for WasmPdfPageProvider {
     fn page_count(&self, cache_key: &str, bytes: &[u8]) -> PdfPageCount {
         let pdf_key = resolve_pdf_key(cache_key, bytes);
-        if let Ok(guard) = pdf_counts().read()
-            && let Some(&status) = guard.get(&pdf_key)
-        {
-            return status;
-        }
-        let should_request = pdf_count_in_flight()
-            .write()
-            .map(|mut set| set.insert(pdf_key.clone()))
-            .unwrap_or(false);
-        if should_request && js_request_pdf_page_count(&pdf_key, bytes).is_err() {
-            if let Ok(mut set) = pdf_count_in_flight().write() {
-                set.remove(&pdf_key);
+        let status = pdf_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .query_or_begin_count(&pdf_key);
+        match status {
+            Ok(hit) => hit,
+            Err(()) => {
+                if js_request_pdf_page_count(&pdf_key, bytes).is_err() {
+                    pdf_state()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .cancel_count_request(&pdf_key);
+                    return PdfPageCount::Invalid;
+                }
+                PdfPageCount::Pending
             }
-            return PdfPageCount::Invalid;
         }
-        PdfPageCount::Pending
     }
 
     fn render_pdf_page(
@@ -342,23 +266,49 @@ impl PdfPageProvider for WasmPdfPageProvider {
         page_index: usize,
         scale: f32,
     ) -> Option<PdfPreviewPage> {
+        match self.request_pdf_page_async(cache_key, bytes, page_index, scale) {
+            PdfAsyncPageResult::Ready(page) => Some(page),
+            PdfAsyncPageResult::Pending | PdfAsyncPageResult::Failed => None,
+        }
+    }
+
+    fn request_pdf_page_async(
+        &self,
+        cache_key: &str,
+        bytes: &[u8],
+        page_index: usize,
+        scale: f32,
+    ) -> PdfAsyncPageResult {
+        self.request_pdf_page_scoped(0, cache_key, bytes, page_index, scale)
+    }
+
+    fn request_pdf_page_scoped(
+        &self,
+        scope_id: u64,
+        cache_key: &str,
+        bytes: &[u8],
+        page_index: usize,
+        scale: f32,
+    ) -> PdfAsyncPageResult {
         let pdf_key = resolve_pdf_key(cache_key, bytes);
-        let key: PdfPageKey = (pdf_key.clone(), page_index, scale.to_bits());
-        if let Ok(guard) = pdf_pages().read()
-            && let Some(hit) = guard.0.get(&key)
-        {
-            return Some(hit.clone());
+        let (staged, should_request) = pdf_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_staged_or_begin_page(scope_id, &pdf_key, page_index, scale);
+        if let Some(res) = staged {
+            return match res {
+                Ok(hit) => PdfAsyncPageResult::Ready(hit),
+                Err(()) => PdfAsyncPageResult::Failed,
+            };
         }
-        let should_request = pdf_in_flight()
-            .write()
-            .map(|mut set| set.insert(key.clone()))
-            .unwrap_or(false);
         if should_request && js_request_pdf_page(&pdf_key, bytes, page_index, scale).is_err() {
-            if let Ok(mut set) = pdf_in_flight().write() {
-                set.remove(&key);
-            }
+            pdf_state()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cancel_page_request(scope_id, &pdf_key, page_index, scale);
+            return PdfAsyncPageResult::Failed;
         }
-        None
+        PdfAsyncPageResult::Pending
     }
 }
 
@@ -539,39 +489,58 @@ pub fn deliver_math_error(
 /// Callback invoked by `preview-workers.js` when Hayro reports a PDF's page count.
 #[wasm_bindgen]
 pub fn deliver_pdf_page_count(pdf_key: String, page_count: usize) {
-    if let Ok(mut set) = pdf_count_in_flight().write() {
-        set.remove(&pdf_key);
-    }
-    let status = if page_count > 0 {
-        PdfPageCount::Ready(page_count)
-    } else {
-        PdfPageCount::Invalid
-    };
-    if let Ok(mut guard) = pdf_counts().write() {
-        guard.insert(pdf_key, status);
-    }
+    pdf_state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .deliver_page_count(pdf_key, page_count);
     bump_preview_revision();
     notify_active_view(true);
 }
 
-/// Callback invoked by `preview-workers.js` when Hayro fails to parse/render a PDF or the PDF
-/// worker fails to load.
+/// Callback invoked by `preview-workers.js` when Hayro fails to parse a PDF's document structure
+/// (`page_count` request).
 #[wasm_bindgen]
 pub fn deliver_pdf_error(pdf_key: String) {
-    if let Ok(mut set) = pdf_count_in_flight().write() {
-        set.remove(&pdf_key);
-    }
-    if let Ok(mut set) = pdf_in_flight().write() {
-        set.retain(|(k, _, _)| k != &pdf_key);
-    }
-    if let Ok(mut guard) = pdf_counts().write() {
-        guard.insert(pdf_key, PdfPageCount::Invalid);
-    }
+    pdf_state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .deliver_doc_error(pdf_key);
     bump_preview_revision();
     notify_active_view(true);
 }
 
-/// Callback invoked by `preview-workers.js` when Hayro finishes rasterizing a PDF page.
+/// Callback invoked by `preview-workers.js` when a single PDF page rasterization fails,
+/// isolating failure to scopes waiting on that exact `(pdf_key, page_index, scale)` request.
+#[wasm_bindgen]
+pub fn deliver_pdf_page_error(pdf_key: String, page_index: usize, scale: f32) {
+    let affected = pdf_state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .deliver_page_error(&pdf_key, page_index, scale);
+    if affected {
+        bump_preview_revision();
+        notify_active_view(true);
+    }
+}
+
+pub(crate) fn prune_wasm_pdf_jobs_for_source(
+    scope_id: u64,
+    source_id: &str,
+    keep_keys: &HashSet<(usize, u32)>,
+) -> Vec<Arc<ui::RenderImage>> {
+    pdf_state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .prune_source(scope_id, source_id, keep_keys)
+}
+
+pub(crate) fn clear_wasm_pdf_scope(scope_id: u64) -> Vec<Arc<ui::RenderImage>> {
+    pdf_state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear_scope(scope_id)
+}
+
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn deliver_pdf_page(
@@ -583,160 +552,14 @@ pub fn deliver_pdf_page(
     height_px: u32,
     rgba: &[u8],
 ) {
-    let key: PdfPageKey = (pdf_key.clone(), page_index, scale.to_bits());
-    if let Ok(mut set) = pdf_in_flight().write() {
-        set.remove(&key);
-    }
-    if let Some(image) = rgba_pixels_to_render_image(width_px, height_px, rgba) {
-        if let Ok(mut counts) = pdf_counts().write() {
-            counts.insert(pdf_key, PdfPageCount::Ready(page_count));
-        }
-        if let Ok(mut pages) = pdf_pages().write() {
-            let (map, order) = &mut *pages;
-            fifo_insert(
-                map,
-                order,
-                MAX_PDF_CACHE_ENTRIES,
-                key,
-                PdfPreviewPage {
-                    page_index,
-                    page_count,
-                    image,
-                    width_pt: (width_px as f32) / scale.max(0.25),
-                    height_pt: (height_px as f32) / scale.max(0.25),
-                },
-            );
-        }
+    let delivered = pdf_state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .deliver_page_ready(
+            pdf_key, page_index, page_count, scale, width_px, height_px, rgba,
+        );
+    if delivered {
         bump_preview_revision();
         notify_active_view(true);
     }
-}
-
-fn with_media_target(
-    request_id: Option<u64>,
-    f: impl FnOnce(&mut PlaygroundView, &mut ui::Window, &mut ui::Context<PlaygroundView>) + 'static,
-) {
-    let target = if let Some(req_id) = request_id {
-        PENDING_MEDIA_TARGETS.with(|slot| slot.borrow().get(&req_id).cloned())
-    } else {
-        ACTIVE_VIEW.with(|slot| slot.borrow().clone())
-    };
-    let Some((weak, app)) = target else {
-        return;
-    };
-    let _ = app.update(|cx| {
-        let Some(entity) = weak.upgrade() else {
-            return;
-        };
-        let mut callback = Some(f);
-        for window in cx.windows() {
-            if callback.is_none() {
-                break;
-            }
-            let _ = window.update(cx, |_, win, cx| {
-                if let Some(cb) = callback.take() {
-                    entity.update(cx, |view, cx| cb(view, win, cx));
-                }
-            });
-        }
-    });
-}
-
-/// Request-bound callback invoked by `preview-workers.js` for `<input type="file" accept="image/*">`.
-#[wasm_bindgen]
-pub fn deliver_picked_image_for(request_id: f64, bytes: &[u8]) {
-    let req_id = request_id as u64;
-    if req_id == 0 || bytes.is_empty() {
-        return;
-    }
-    let payload = bytes.to_vec();
-    with_media_target(Some(req_id), move |view, win, cx| {
-        let _ = view.insert_picked_image_for_request(Some(req_id), false, &payload, "", win, cx);
-    });
-}
-
-/// Request-bound callback invoked by `preview-workers.js` for `<input type="file">` attachments.
-#[wasm_bindgen]
-pub fn deliver_picked_attachment_for(
-    request_id: f64,
-    bytes: &[u8],
-    name: String,
-    mime_type: String,
-) {
-    let req_id = request_id as u64;
-    if req_id == 0 || bytes.is_empty() {
-        return;
-    }
-    let payload = bytes.to_vec();
-    with_media_target(Some(req_id), move |view, win, cx| {
-        let _ = view.insert_picked_attachment_for_request(
-            Some(req_id),
-            false,
-            &payload,
-            &name,
-            &mime_type,
-            win,
-            cx,
-        );
-    });
-}
-
-/// Surface a size-limit toast without allocating a full `ArrayBuffer` when a picked file exceeds limits.
-#[wasm_bindgen]
-pub fn report_oversized_picked_media(request_id: f64, is_attachment: bool) {
-    let req_id = request_id as u64;
-    if req_id == 0 {
-        return;
-    }
-    let target = PENDING_MEDIA_TARGETS.with(|slot| slot.borrow().get(&req_id).cloned());
-    if let Some((weak, app)) = target {
-        let _ = app.update(|cx| {
-            if let Some(entity) = weak.upgrade() {
-                entity.update(cx, |view, cx| {
-                    if view.is_media_pick_request_valid(req_id) {
-                        let msg = if is_attachment {
-                            "Attachment exceeds 64 MB limit"
-                        } else {
-                            "Image exceeds 32 MB limit"
-                        };
-                        view.show_timed_context_toast(msg, cx);
-                    }
-                });
-            }
-        });
-    }
-}
-
-/// Complete or cancel a specific `request_id` without disturbing newer in-flight picker requests.
-#[wasm_bindgen]
-pub fn finish_picked_media(request_id: f64) {
-    let req_id = request_id as u64;
-    let removed = PENDING_MEDIA_TARGETS.with(|slot| slot.borrow_mut().remove(&req_id));
-    if let Some((weak, app)) = removed {
-        let _ = app.update(|cx| {
-            if let Some(entity) = weak.upgrade() {
-                entity.update(cx, |view, _| view.finish_media_pick(req_id));
-            }
-        });
-    }
-}
-
-/// Callback invoked by the Web host to insert an embedded PDF attachment block into the active view.
-#[wasm_bindgen]
-pub fn deliver_picked_pdf(bytes: &[u8], name: String) {
-    if bytes.is_empty() {
-        return;
-    }
-    let payload = bytes.to_vec();
-    with_media_target(None, move |view, win, cx| {
-        let _ = view.insert_picked_attachment_for_request(
-            None,
-            true,
-            &payload,
-            &name,
-            "application/pdf",
-            win,
-            cx,
-        );
-    });
 }

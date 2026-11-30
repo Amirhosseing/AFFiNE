@@ -12,9 +12,18 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
   const cachedPdfBytes = new Map();
   const mountedHtmlEmbeds = new Map();
   const registeredFonts = [];
+  let mermaidFontsSent = 0;
   let typstFontsSent = 0;
   let embedsShielded = false;
   let interactiveEmbedId = null;
+
+  function syncMermaidFonts(worker) {
+    while (mermaidFontsSent < registeredFonts.length) {
+      const fontBytes = registeredFonts[mermaidFontsSent];
+      mermaidFontsSent += 1;
+      worker.postMessage({ id: nextId++, op: 'register_font', fontBytes });
+    }
+  }
 
   function syncTypstFonts(worker) {
     while (typstFontsSent < registeredFonts.length) {
@@ -180,6 +189,20 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     }
   }
 
+  function deliverPdfCountError(pdfKey) {
+    if (typeof wasmExports.deliver_pdf_error === 'function') {
+      wasmExports.deliver_pdf_error(pdfKey);
+    }
+  }
+
+  function deliverPdfPageError(pdfKey, pageIndex, scale) {
+    if (typeof wasmExports.deliver_pdf_page_error === 'function') {
+      wasmExports.deliver_pdf_page_error(pdfKey, pageIndex, scale);
+    } else if (typeof wasmExports.deliver_pdf_error === 'function') {
+      wasmExports.deliver_pdf_error(pdfKey);
+    }
+  }
+
   function failAllPendingPdf() {
     const entries = Array.from(pendingPdf.values());
     pendingPdf.clear();
@@ -187,12 +210,19 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       pdfWorker.terminate?.();
       pdfWorker = null;
     }
-    const seenKeys = new Set();
+    const seenCountKeys = new Set();
+    const seenPageKeys = new Set();
     for (const req of entries) {
-      if (!seenKeys.has(req.pdfKey)) {
-        seenKeys.add(req.pdfKey);
-        if (typeof wasmExports.deliver_pdf_error === 'function') {
-          wasmExports.deliver_pdf_error(req.pdfKey);
+      if (req.op === 'page_count') {
+        if (!seenCountKeys.has(req.pdfKey)) {
+          seenCountKeys.add(req.pdfKey);
+          deliverPdfCountError(req.pdfKey);
+        }
+      } else {
+        const pageKey = `${req.pdfKey}:${req.pageIndex}:${req.scale}`;
+        if (!seenPageKeys.has(pageKey)) {
+          seenPageKeys.add(pageKey);
+          deliverPdfPageError(req.pdfKey, req.pageIndex, req.scale);
         }
       }
     }
@@ -274,15 +304,13 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         if (!msg || !pendingPdf.has(msg.id)) return;
         const req = pendingPdf.get(msg.id);
         pendingPdf.delete(msg.id);
-        if (!msg.ok || !msg.result) {
-          if (typeof wasmExports.deliver_pdf_error === 'function') {
-            wasmExports.deliver_pdf_error(req.pdfKey);
-          }
-          return;
-        }
         if (req.op === 'page_count') {
-          wasmExports.deliver_pdf_page_count(req.pdfKey, msg.result.pageCount ?? 0);
-        } else if (msg.result.rgba) {
+          if (!msg.ok || !msg.result) {
+            deliverPdfCountError(req.pdfKey);
+          } else {
+            wasmExports.deliver_pdf_page_count(req.pdfKey, msg.result.pageCount ?? 0);
+          }
+        } else if (msg.ok && msg.result?.rgba) {
           wasmExports.deliver_pdf_page(
             req.pdfKey,
             req.pageIndex,
@@ -292,8 +320,8 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
             msg.result.heightPx,
             msg.result.rgba
           );
-        } else if (typeof wasmExports.deliver_pdf_error === 'function') {
-          wasmExports.deliver_pdf_error(req.pdfKey);
+        } else {
+          deliverPdfPageError(req.pdfKey, req.pageIndex, req.scale);
         }
       });
     }
@@ -413,6 +441,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     if (kind === 'mermaid' && mermaidWorker) {
       mermaidWorker.terminate?.();
       mermaidWorker = null;
+      mermaidFontsSent = 0;
     } else if (kind === 'typst' && typstWorker) {
       typstWorker.terminate?.();
       typstWorker = null;
@@ -443,7 +472,9 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         mermaidWorker.addEventListener('messageerror', () =>
           failAllPendingCode('mermaid', 'mermaid worker messageerror')
         );
+        mermaidFontsSent = 0;
       }
+      syncMermaidFonts(mermaidWorker);
       return mermaidWorker;
     }
     if (!typstWorker) {
@@ -504,6 +535,9 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       const copy = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
       if (copy.byteLength === 0) return;
       registeredFonts.push(copy);
+      if (mermaidWorker) {
+        syncMermaidFonts(mermaidWorker);
+      }
       if (typstWorker) {
         syncTypstFonts(typstWorker);
       }
@@ -535,9 +569,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         ensurePdfWorker().postMessage({ id, op: 'page_count', pdfBytes: payload });
       } catch {
         pendingPdf.delete(id);
-        if (typeof wasmExports.deliver_pdf_error === 'function') {
-          wasmExports.deliver_pdf_error(pdfKey);
-        }
+        deliverPdfCountError(pdfKey);
       }
     },
     requestPdfPage(pdfKey, bytes, pageIndex, scale) {
@@ -553,9 +585,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         });
       } catch {
         pendingPdf.delete(id);
-        if (typeof wasmExports.deliver_pdf_error === 'function') {
-          wasmExports.deliver_pdf_error(pdfKey);
-        }
+        deliverPdfPageError(pdfKey, pageIndex, scale);
       }
     },
     pickImages(requestId) {

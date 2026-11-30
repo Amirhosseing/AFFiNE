@@ -237,7 +237,6 @@ impl PlaygroundView {
         self.sync_database_record_sheet_from_snapshot();
 
         let mut referenced = BTreeSet::new();
-        let mut pdf_attachments: Vec<(String, String)> = Vec::new();
         for node in self
             .snapshot
             .iter()
@@ -245,28 +244,20 @@ impl PlaygroundView {
             .flat_map(|root| root.walk())
         {
             match &node.content {
-                BlockContent::Image { source_id, .. } if !source_id.is_empty() => {
+                BlockContent::Image { source_id, .. }
+                | BlockContent::Attachment { source_id, .. }
+                    if !source_id.is_empty() =>
+                {
                     referenced.insert(source_id.clone());
-                }
-                BlockContent::Attachment {
-                    name,
-                    mime_type,
-                    source_id,
-                    embed,
-                    ..
-                } if !source_id.is_empty() => {
-                    referenced.insert(source_id.clone());
-                    if *embed
-                        && (mime_type.eq_ignore_ascii_case("application/pdf")
-                            || name.to_ascii_lowercase().ends_with(".pdf"))
-                    {
-                        pdf_attachments.push((node.id.clone(), source_id.clone()));
-                    }
                 }
                 _ => {}
             }
         }
+        let pdf_attachments = self.active_pdf_attachments();
         self.refresh_pdf_previews(&pdf_attachments);
+        if self.pdf_viewer.is_open() {
+            self.refresh_pdf_viewer_pages();
+        }
         // Fetches of blobs the page no longer references stop. An ordinary document
         // update never restarts a fetch that is already tracked.
         self.blob_fetches
@@ -445,6 +436,7 @@ impl PlaygroundView {
         // Commit any pending inline edit (table cell or Edgeless label) cleanly before switching modes.
         self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
         self.dismiss_all_database_authoring(None, cx);
+        self.close_pdf_viewer_preserving_embedded();
         if self.edgeless.authoring.editing_spatial_block().is_some() {
             self.edgeless_commit_inline_edit(window, cx);
         }
@@ -686,7 +678,6 @@ impl PlaygroundView {
         let (now_ms, utc_offset_minutes) = self.local_calendar_clock();
         let local_day =
             (now_ms.saturating_add(i64::from(utc_offset_minutes) * 60_000)).div_euclid(86_400_000);
-        let preview_rev = crate::block_flow::preview_revision();
         let equation_draft = self
             .overlays
             .equation_editor()
@@ -709,6 +700,12 @@ impl PlaygroundView {
         let focused_table = (!self.table_is_readonly())
             .then(|| self.table_cell.as_ref().map(|c| c.block_id.as_str()))
             .flatten();
+        let preview_rev = crate::block_flow::document_preview_revision(
+            &snapshot,
+            equation_draft.as_ref(),
+            &self.flow.code_preview_blocks,
+        )
+        .wrapping_add(self.pdf_viewer.preview_rev);
         fn hash_of(value: impl Hash) -> u64 {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             value.hash(&mut h);

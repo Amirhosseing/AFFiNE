@@ -231,6 +231,9 @@ fn multi_file_picker_ordering_cancel_readonly_and_capability_gating() {
     // 2. Cancelled picker + caret moved via `select_document_range` clears stale anchor;
     //    `page_readonly` and cross-page navigation reject late deliveries with 0 blob writes;
     //    host without pickers omits `/image` and `/attachment` from `SlashMenu`.
+    let _pdf_lock = crate::GLOBAL_PREVIEW_PROVIDER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let state = build_multi_media_doc();
     let platform = HeadlessPlatform::new(1280, 800, 1.0);
     let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
