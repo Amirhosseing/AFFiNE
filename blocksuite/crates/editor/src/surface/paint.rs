@@ -766,20 +766,22 @@ pub fn surface_element(
     viewport: Bounds<Pixels>,
     offset: Point<Pixels>,
 ) -> impl IntoElement {
-    let mut root = div().relative().size_full();
-    for (id, b) in layout.bounds().filter(|(_, b)| b.intersects(&viewport)) {
-        let p = b.origin + offset;
-        root = root.child(
-            div()
-                .absolute()
-                .left(p.x)
-                .top(p.y)
-                .w(b.size.width)
-                .h(b.size.height)
-                .snapshot(format!("edgeless.surface.{id}"), None),
-        );
-    }
-    root.child(
+    let markers = ui::harness::snapshot_children(|markers| {
+        for (id, b) in layout.bounds().filter(|(_, b)| b.intersects(&viewport)) {
+            let p = b.origin + offset;
+            markers.push(
+                div()
+                    .absolute()
+                    .left(p.x)
+                    .top(p.y)
+                    .w(b.size.width)
+                    .h(b.size.height)
+                    .snapshot(format_args!("edgeless.surface.{id}"), None)
+                    .into_any_element(),
+            );
+        }
+    });
+    div().relative().size_full().children(markers).child(
         canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {

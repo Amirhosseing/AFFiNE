@@ -10,6 +10,17 @@
 
 pub use frame_audit::{AuditViolation, SnapshotRect};
 
+/// Build child elements that only contribute snapshot regions.
+pub fn snapshot_children(
+    build: impl FnOnce(&mut Vec<crate::AnyElement>),
+) -> Vec<crate::AnyElement> {
+    let mut children = Vec::new();
+    if cfg!(any(test, feature = "harness")) {
+        build(&mut children);
+    }
+    children
+}
+
 #[cfg(any(test, feature = "harness"))]
 mod active {
     use crate::SharedString;

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::{
     borrow::{Borrow, Cow},
-    iter,
+    fmt, iter,
     sync::Arc,
 };
 
@@ -118,6 +118,15 @@ impl From<&str> for SharedString {
     }
 }
 
+impl From<fmt::Arguments<'_>> for SharedString {
+    fn from(args: fmt::Arguments<'_>) -> Self {
+        match args.as_str() {
+            Some(literal) => Self::new_static(literal),
+            None => fmt::format(args).into(),
+        }
+    }
+}
+
 impl From<char> for SharedString {
     #[inline]
     fn from(c: char) -> SharedString {
@@ -203,5 +212,22 @@ impl<'de> Deserialize<'de> for SharedString {
         D: serde::Deserializer<'de>,
     {
         SmolStr::deserialize(deserializer).map(SharedString)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_arguments_borrow_literals_and_render_values() {
+        let args = format_args!("a long static string for the literal path");
+        let literal = args.as_str().unwrap();
+        assert_eq!(SharedString::from(args).as_ptr(), literal.as_ptr());
+        let value = std::hint::black_box(42);
+        assert_eq!(
+            SharedString::from(format_args!("value {value}")),
+            "value 42"
+        );
     }
 }

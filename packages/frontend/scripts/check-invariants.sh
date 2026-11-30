@@ -497,6 +497,12 @@ if [ "$UI_SLOC" -gt "$UI_SLOC_CEILING" ]; then
   fail "packages/ui/ui/src SLOC ($UI_SLOC) exceeds ceiling ($UI_SLOC_CEILING)"
 fi
 
+echo "==> Checking the playground Wasm font dependencies"
+SKRIFA_VERSIONS=$(cargo tree --locked --target wasm32-unknown-unknown -p playground -e normal --prefix none \
+  | awk '$1 == "skrifa" { print $2 }' | sort -u)
+[[ -n "$SKRIFA_VERSIONS" && "$SKRIFA_VERSIONS" != *$'\n'* ]] \
+  || fail "Expected one skrifa version in the playground Wasm dependencies, found: $SKRIFA_VERSIONS"
+
 echo "==> Checking workflow YAML validity"
 if [ -f "$REPO_ROOT/.github/workflows/native-playground.yml" ] && [ -f "$REPO_ROOT/.github/workflows/build-test.yml" ]; then
   if python3 -c "import yaml" 2>/dev/null; then

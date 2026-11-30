@@ -46,12 +46,12 @@ pub fn build_edgeless_layer(
     let visible_world =
         camera.visible_world_bounds(size(px(input.viewport_width), px(input.viewport_height)));
 
-    // Record screen-space snapshot markers for fully-visible spatial items so `bs-harness audit`
-    // and tests can inspect their screen bounds without triggering false clipping violations.
-    let mut snapshot_markers: Vec<AnyElement> = Vec::new();
-    let vp_origin = point(px(0.0), px(0.0));
-    let push_marker =
-        |markers: &mut Vec<AnyElement>, id: String, rect: WorldRect, text: Option<String>| {
+    let snapshot_markers = ui::harness::snapshot_children(|markers| {
+        let vp_origin = point(px(0.0), px(0.0));
+        let push_marker = |markers: &mut Vec<AnyElement>,
+                           id: std::fmt::Arguments<'_>,
+                           rect: WorldRect,
+                           text: Option<&str>| {
             let tl = camera.world_to_screen(point(px(rect.x), px(rect.y)), vp_origin);
             let br = camera.world_to_screen(point(px(rect.right()), px(rect.bottom())), vp_origin);
             let x = f32::from(tl.x);
@@ -78,49 +78,49 @@ pub fn build_edgeless_layer(
                 markers.push(el.into_any_element());
             }
         };
-
-    for frame in &frames {
-        push_marker(
-            &mut snapshot_markers,
-            format!("edgeless.frame.{}", frame.id),
-            frame.rect,
-            Some(frame.title.clone()),
-        );
-    }
-    for layout in surfaces.iter() {
-        for (id, bounds) in layout.bounds() {
+        for frame in &frames {
             push_marker(
-                &mut snapshot_markers,
-                format!("edgeless.surface.{id}"),
-                world_rect(bounds),
+                markers,
+                format_args!("edgeless.frame.{}", frame.id),
+                frame.rect,
+                Some(frame.title.as_str()),
+            );
+        }
+        for layout in surfaces.iter() {
+            for (id, bounds) in layout.bounds() {
+                push_marker(
+                    markers,
+                    format_args!("edgeless.surface.{id}"),
+                    world_rect(bounds),
+                    None,
+                );
+            }
+        }
+        for note in &notes {
+            push_marker(
+                markers,
+                format_args!("edgeless.note.{}", note.id),
+                note.rect,
                 None,
             );
         }
-    }
-    for note in &notes {
-        push_marker(
-            &mut snapshot_markers,
-            format!("edgeless.note.{}", note.id),
-            note.rect,
-            None,
-        );
-    }
-    for et in &texts {
-        push_marker(
-            &mut snapshot_markers,
-            format!("edgeless.text.{}", et.id),
-            et.world_aabb,
-            None,
-        );
-    }
-    for sb in &surface_blocks {
-        push_marker(
-            &mut snapshot_markers,
-            format!("edgeless.block.{}", sb.id),
-            sb.world_aabb,
-            None,
-        );
-    }
+        for et in &texts {
+            push_marker(
+                markers,
+                format_args!("edgeless.text.{}", et.id),
+                et.world_aabb,
+                None,
+            );
+        }
+        for sb in &surface_blocks {
+            push_marker(
+                markers,
+                format_args!("edgeless.block.{}", sb.id),
+                sb.world_aabb,
+                None,
+            );
+        }
+    });
 
     let frame_border = theme
         .css_var("--affine-v2-edgeless-frame-border-default")

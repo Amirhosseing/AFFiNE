@@ -185,10 +185,10 @@ impl Overlays {
                     if fully_visible {
                         header = header
                             .snapshot(
-                                SharedString::from(format!(
-                                    "overlay.slash_menu.group.{}",
-                                    group.to_lowercase()
-                                )),
+                                format_args!(
+                                    "overlay.slash_menu.group.{group_id}",
+                                    group_id = group.to_lowercase()
+                                ),
                                 Some("overlay.slash_menu"),
                             )
                             .snapshot_text(group);
@@ -225,10 +225,10 @@ impl Overlays {
                     if fully_visible {
                         element = element
                             .snapshot(
-                                SharedString::from(format!(
-                                    "overlay.slash_menu.item.{}",
-                                    entry.id()
-                                )),
+                                format_args!(
+                                    "overlay.slash_menu.item.{registry_id}",
+                                    registry_id = entry.id()
+                                ),
                                 Some("overlay.slash_menu"),
                             )
                             .snapshot_focused(active)
@@ -368,7 +368,7 @@ impl Overlays {
             .opacity(progress)
             .snapshot("overlay.slash_menu", Some("root.canvas"))
             .snapshot_focused(interactive)
-            .snapshot_text(menu.query.clone());
+            .snapshot_text(menu.query.as_str());
         if interactive {
             root = root
                 .occlude()
@@ -402,7 +402,7 @@ impl Overlays {
                     .text_size(px(TYPOGRAPHY.font_xs_px))
                     .text_color(color)
                     .snapshot("overlay.slash_menu.query", Some("overlay.slash_menu"))
-                    .snapshot_text(menu.query.clone())
+                    .snapshot_text(menu.query.as_str())
                     .child(text),
             );
         }
@@ -447,7 +447,7 @@ impl Overlays {
                     .gap(px(SLASH_ICON_GAP))
                     .when(active, |el| el.bg(palette.hover))
                     .snapshot(
-                        SharedString::from(format!("overlay.slash_menu.item.{}", item.id)),
+                        format_args!("overlay.slash_menu.item.{}", item.id),
                         Some("overlay.slash_menu.submenu"),
                     )
                     .snapshot_focused(active)

@@ -411,8 +411,8 @@ impl IconPaint {
     /// Construct a zero-allocation icon paint directly from a static `ui-tokens` definition.
     pub fn from_def(icon: &'static IconDef) -> Self {
         Self {
-            key: SharedString::from(icon.name),
-            svg: SharedString::from(icon.svg),
+            key: SharedString::new_static(icon.name),
+            svg: SharedString::new_static(icon.svg),
             turn: 0.0,
         }
     }
@@ -700,5 +700,13 @@ mod tests {
             assert!(svg.contains("<path "), "{svg}");
             assert!(!svg.contains("currentColor"), "{svg}");
         }
+    }
+
+    #[test]
+    fn icon_paint_borrows_the_name_and_svg() {
+        let icon = icon_by_name("CopyIcon").unwrap();
+        let paint = IconPaint::from_def(icon);
+        assert_eq!(paint.key.as_ptr(), icon.name.as_ptr());
+        assert_eq!(paint.svg.as_ptr(), icon.svg.as_ptr());
     }
 }

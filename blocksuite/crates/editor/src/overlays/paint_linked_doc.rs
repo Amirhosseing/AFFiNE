@@ -348,7 +348,7 @@ impl Overlays {
                         "overlay.linked_doc_menu.input_mask",
                         Some("overlay.linked_doc_menu"),
                     )
-                    .snapshot_text(format!("@{}", menu.query));
+                    .snapshot_text(format_args!("@{}", menu.query));
             }
             out.push(mask.into_any_element());
         }
@@ -468,7 +468,7 @@ impl Overlays {
             .opacity(progress)
             .snapshot("overlay.linked_doc_menu", Some("root.canvas"))
             .snapshot_focused(interactive)
-            .snapshot_text(menu.query.clone());
+            .snapshot_text(menu.query.as_str());
         if interactive {
             panel = panel
                 .occlude()
@@ -523,10 +523,10 @@ impl Overlays {
                     if fully_visible {
                         hdr = hdr
                             .snapshot(
-                                SharedString::from(format!(
+                                format_args!(
                                     "overlay.linked_doc_menu.group.{}",
                                     title.to_lowercase().replace(' ', "_")
-                                )),
+                                ),
                                 Some("overlay.linked_doc_menu"),
                             )
                             .snapshot_text(title);
@@ -574,8 +574,8 @@ impl Overlays {
                             }));
                     }
                     match kind {
-                        LinkedDocRowKind::Doc(doc_idx) => {
-                            let matched = &menu.results.items[doc_idx];
+                        LinkedDocRowKind::Doc(document_index) => {
+                            let matched = &menu.results.items[document_index];
                             let icon_name = match matched.doc.mode {
                                 crate::directory::EditorDocMode::Page => "PageIcon",
                                 crate::directory::EditorDocMode::Edgeless => "EdgelessIcon",
@@ -590,13 +590,13 @@ impl Overlays {
                             if fully_visible {
                                 row = row
                                     .snapshot(
-                                        SharedString::from(format!(
-                                            "overlay.linked_doc_menu.item.{doc_idx}"
-                                        )),
+                                        format_args!(
+                                            "overlay.linked_doc_menu.item.{document_index}"
+                                        ),
                                         Some("overlay.linked_doc_menu"),
                                     )
                                     .snapshot_focused(is_selected)
-                                    .snapshot_text(display_label.clone());
+                                    .snapshot_text(display_label.as_str());
                             }
                             let title_el = if matched.title_highlights.is_empty()
                                 || matched.doc.title.is_empty()
@@ -675,19 +675,19 @@ impl Overlays {
                             );
                         }
                         LinkedDocRowKind::Journal(item) => {
-                            let j_idx = journal_vis_idx;
+                            let journal_index = journal_vis_idx;
                             journal_vis_idx += 1;
                             let text = format!("{} ({})", item.label, item.date_title);
                             if fully_visible {
                                 row = row
                                     .snapshot(
-                                        SharedString::from(format!(
-                                            "overlay.linked_doc_menu.journal.{j_idx}"
-                                        )),
+                                        format_args!(
+                                            "overlay.linked_doc_menu.journal.{journal_index}"
+                                        ),
                                         Some("overlay.linked_doc_menu"),
                                     )
                                     .snapshot_focused(is_selected)
-                                    .snapshot_text(text.clone());
+                                    .snapshot_text(text.as_str());
                             }
                             list = list.child(
                                 row.child(icon("PageIcon", 16.0, palette.brand)).child(
@@ -732,7 +732,7 @@ impl Overlays {
                                         Some("overlay.linked_doc_menu"),
                                     )
                                     .snapshot_focused(is_selected)
-                                    .snapshot_text(create_label.clone());
+                                    .snapshot_text(create_label.as_str());
                             }
                             list = list.child(
                                 row.child(icon("PlusIcon", 16.0, palette.icon)).child(
@@ -758,7 +758,7 @@ impl Overlays {
                                         Some("overlay.linked_doc_menu"),
                                     )
                                     .snapshot_focused(is_selected)
-                                    .snapshot_text(create_label.clone());
+                                    .snapshot_text(create_label.as_str());
                             }
                             list = list.child(
                                 row.child(icon("EdgelessIcon", 16.0, palette.icon)).child(

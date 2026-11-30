@@ -236,7 +236,7 @@ pub fn page_elements(
         if viewport.fully_visible(&rect) {
             element = element
                 .snapshot(block.snapshot_id.clone(), Some(PAGE_SURFACE_ID))
-                .snapshot_text(block.body.plain.clone());
+                .snapshot_text(block.body.plain.as_str());
         }
         elements.push(
             element
@@ -344,7 +344,7 @@ pub fn page_elements(
                 .bg(mark.color);
             if viewport.fully_visible(&mark.caret) {
                 caret = caret.snapshot(
-                    SharedString::from(format!("page.presence.{}.caret", mark.client_id)),
+                    format_args!("page.presence.{}.caret", mark.client_id),
                     Some(PAGE_SURFACE_ID),
                 );
             }
@@ -364,10 +364,10 @@ pub fn page_elements(
             if viewport.fully_visible(&mark.label) {
                 label = label
                     .snapshot(
-                        SharedString::from(format!("page.presence.{}.label", mark.client_id)),
+                        format_args!("page.presence.{}.label", mark.client_id),
                         Some(PAGE_SURFACE_ID),
                     )
-                    .snapshot_text(mark.name.clone());
+                    .snapshot_text(mark.name.as_str());
             }
             elements.push(
                 label
