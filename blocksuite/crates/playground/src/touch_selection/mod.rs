@@ -194,7 +194,7 @@ impl PlaygroundView {
             || self.page_scroll_fling.is_some()
             || self.code_scroll_fling.is_some()
             || self.edgeless_pan_fling.is_some()
-            || self.touch_scroll_axis_lock.is_some()
+            || self.scroll_axis_latch.locked().is_some()
             || window.active_touch_count() > 0
     }
 

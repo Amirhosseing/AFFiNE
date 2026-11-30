@@ -402,10 +402,13 @@ impl PlaygroundView {
                             .w_full()
                             .overflow_hidden()
                             .on_scroll(cx.listener(move |this, ev: &ui::ScrollEvent, _, cx| {
-                                let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
-                                let next = (this.doc_panel_scroll_y - dy).clamp(0.0, max_scroll);
-                                if (next - this.doc_panel_scroll_y).abs() > 0.1 {
-                                    this.doc_panel_scroll_y = next;
+                                let (_, dy) = blocksuite_editor::scroll::wheel_delta(ev, list_h);
+                                let mut axis = blocksuite_editor::scroll::ScrollAxis::new(
+                                    this.doc_panel_scroll_y,
+                                    max_scroll,
+                                );
+                                if axis.apply(dy) {
+                                    this.doc_panel_scroll_y = axis.offset;
                                     cx.notify();
                                 }
                                 cx.stop_propagation();
@@ -551,9 +554,11 @@ impl PlaygroundView {
         self.edgeless_element_color_picker = None;
         self.page_scroll_fling = None;
         self.code_scroll_fling = None;
+        self.popover_scroll_fling = None;
         self.edgeless_pan_fling = None;
-        self.touch_scroll_axis_lock = None;
+        self.scroll_axis_latch.reset();
         self.active_touch_owner = crate::touch_interaction::TouchStrokeOwner::None;
+        self.modal_touch_target = crate::touch_interaction::ModalTouchTarget::None;
         self.touch_long_press_anchor = None;
         self.touch_selection_menu_open = false;
         self.edgeless_readonly_selection_target = None;

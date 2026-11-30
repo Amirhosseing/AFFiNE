@@ -397,7 +397,7 @@ fn touch_swipe_on_rtl_view_tabs_lays_out_only_the_database_among_10k_paragraphs(
     touch(TouchPhase::Ended, 200.0);
     assert_eq!(
         offsets,
-        [0, 40, 80, 120],
+        [0.0, 40.0, 80.0, 120.0],
         "tab strip offset after each move"
     );
 }
@@ -428,17 +428,17 @@ fn tabs_scroll_that_stays_at_zero_after_a_reveal_lays_out_the_database_again() {
     });
     tick();
     let (revealed, max) = shown_tabs();
-    assert!(revealed > 0, "the reveal must show the last tab");
+    assert!(revealed > 0.0, "the reveal must show the last tab");
 
     // The scroll stays at the stored offset 0 and only stops the reveal. The pass that the
     // other database starts must lay out `db` again, without the reveal.
     app.update(|cx| {
         win.update(cx, |v, _, cx| {
-            assert!(v.flow.database_state.scroll_view_tabs("db", 1, max));
+            assert!(v.flow.database_state.scroll_view_tabs("db", 1.0, max));
             v.set_database_active_view("other", &other_view, cx);
         })
         .unwrap()
     });
     tick();
-    assert_eq!(shown_tabs().0, 0, "the tab strip must leave the reveal");
+    assert_eq!(shown_tabs().0, 0.0, "the tab strip must leave the reveal");
 }

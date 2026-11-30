@@ -626,12 +626,14 @@ impl PlaygroundView {
         self.layout = None;
         self.edgeless = crate::edgeless::EdgelessCanvasState::new();
         self.active_touch_owner = crate::TouchStrokeOwner::None;
+        self.modal_touch_target = crate::touch_interaction::ModalTouchTarget::None;
         self.touch_long_press_anchor = None;
-        self.touch_scroll_axis_lock = None;
+        self.scroll_axis_latch.reset();
         self.scrollbar_drag = None;
         self.edgeless_readonly_selection_target = None;
         self.page_scroll_fling = None;
         self.code_scroll_fling = None;
+        self.popover_scroll_fling = None;
         self.edgeless_pan_fling = None;
         self.touch_selection_menu_open = false;
         self.database_record_sheet = None;

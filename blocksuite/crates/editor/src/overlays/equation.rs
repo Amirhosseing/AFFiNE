@@ -551,8 +551,8 @@ impl Overlays {
         } else if caret_top_y + EQUATION_LINE_HEIGHT > editor.scroll_y + inner_h {
             editor.scroll_y = caret_top_y + EQUATION_LINE_HEIGHT - inner_h;
         }
-        editor.scroll_y = editor.scroll_y.clamp(0.0, max_scroll_y).round();
-        let scroll_y = editor.scroll_y;
+        editor.scroll_y = editor.scroll_y.clamp(0.0, max_scroll_y);
+        let scroll_y = crate::scroll::snap_device_pixel(editor.scroll_y, window.scale_factor());
 
         let mut inner = div()
             .relative()

@@ -461,8 +461,8 @@ fn touch_scroll_axis_lock_context_menu_keyboard_nav_todo_pulse_and_edgeless_zoom
         }));
     touch_page.platform.run_until_parked();
     assert_eq!(
-        touch_page.view(|v| v.touch_scroll_axis_lock),
-        Some(crate::TouchScrollAxis::Vertical)
+        touch_page.view(|v| v.scroll_axis_latch.locked()),
+        Some(blocksuite_editor::scroll::ScrollAxisLock::Vertical)
     );
     touch_page
         .headless
@@ -474,7 +474,7 @@ fn touch_scroll_axis_lock_context_menu_keyboard_nav_todo_pulse_and_edgeless_zoom
             source: ScrollSource::Touch,
         }));
     touch_page.platform.run_until_parked();
-    assert_eq!(touch_page.view(|v| v.touch_scroll_axis_lock), None);
+    assert_eq!(touch_page.view(|v| v.scroll_axis_latch.locked()), None);
 
     // Backspace in an empty paragraph below a table on Phone with soft keyboard open
     // must select the table block instead of skipping across it and deleting above-table text.

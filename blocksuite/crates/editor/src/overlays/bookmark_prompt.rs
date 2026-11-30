@@ -240,7 +240,7 @@ impl Overlays {
                     effects.edits.push(DocEdit::SetProp {
                         block_id,
                         key: "prop:url",
-                        value: Any::String(url),
+                        value: y_octo::Any::String(url),
                     });
                 }
             }

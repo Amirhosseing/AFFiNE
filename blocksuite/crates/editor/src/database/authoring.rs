@@ -104,12 +104,13 @@ pub struct KanbanDragState {
 }
 
 /// All transient authoring UI state for one `affine:database` block.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DatabaseAuthoringState {
     pub column_menu: Option<ColumnMenuState>,
     pub column_resize: Option<ColumnResizePreview>,
     pub progress_preview: Option<ProgressScrubPreview>,
     pub active_cell: Option<ActiveCellEditor>,
+    pub select_scroll_y: f32,
     pub toolbar_panel: Option<ActiveToolbarPanel>,
     pub filter_draft: FilterDraftState,
     pub calendar_drag: Option<CalendarDragState>,
@@ -120,6 +121,7 @@ impl DatabaseAuthoringState {
     pub fn dismiss_popovers(&mut self) {
         self.column_menu = None;
         self.active_cell = None;
+        self.select_scroll_y = 0.0;
         self.toolbar_panel = None;
     }
 }
@@ -356,9 +358,11 @@ pub fn handle_authoring_key(
                 });
             }
             DatabaseAuthoringKey::Backspace => {
-                if let Some(ed) = flow_state.authoring_mut(block_id).active_cell.as_mut() {
+                let auth = flow_state.authoring_mut(block_id);
+                if let Some(ed) = auth.active_cell.as_mut() {
                     if is_select {
                         ed.select_filter.pop();
+                        auth.select_scroll_y = 0.0;
                     } else {
                         ed.draft.pop();
                         ed.error = None;
@@ -370,9 +374,11 @@ pub fn handle_authoring_key(
                 });
             }
             DatabaseAuthoringKey::Text(s) => {
-                if let Some(ed) = flow_state.authoring_mut(block_id).active_cell.as_mut() {
+                let auth = flow_state.authoring_mut(block_id);
+                if let Some(ed) = auth.active_cell.as_mut() {
                     if is_select {
                         ed.select_filter.push_str(&s);
+                        auth.select_scroll_y = 0.0;
                     } else {
                         ed.draft.push_str(&s);
                         ed.error = None;

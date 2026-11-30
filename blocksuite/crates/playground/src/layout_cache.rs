@@ -6,7 +6,7 @@ use std::{
 };
 
 use blocksuite_playground_doc::read::{BlockContent, PageSnapshot};
-use ui::{Motion, MotionCurve, ScrollEvent, Window, px};
+use ui::{Motion, MotionCurve, Window};
 
 fn extract_page_snippet(snap: &PageSnapshot) -> String {
     snap.root
@@ -35,7 +35,7 @@ fn extract_page_snippet(snap: &PageSnapshot) -> String {
 
 use crate::{
     HOME_PAGE_ID, PILL_EDGELESS_X, PILL_PAGE_X, PILL_TRANSITION_MS, PlaygroundMode,
-    PlaygroundTheme, PlaygroundView, SCROLL_LINE,
+    PlaygroundTheme, PlaygroundView,
     block_flow::{FlowInput, FlowLayout, FormFactor, ImageSlot, decode_image},
     directory,
     overlays::InlineTargetEnd,
@@ -443,6 +443,7 @@ impl PlaygroundView {
         self.edgeless.authoring.reset_transient();
         self.page_scroll_fling = None;
         self.code_scroll_fling = None;
+        self.popover_scroll_fling = None;
         self.edgeless_pan_fling = None;
         self.touch_long_press_anchor = None;
         self.touch_selection_menu_open = false;
@@ -461,213 +462,6 @@ impl PlaygroundView {
             PILL_TRANSITION_MS,
         ));
         cx.notify();
-    }
-
-    pub(crate) fn on_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut ui::Context<Self>,
-    ) {
-        self.page_scroll_fling = None;
-        self.code_scroll_fling = None;
-        if event.source == ui::ScrollSource::Touch {
-            if event.touch_phase == ui::TouchPhase::Started
-                || self.active_touch_owner == crate::TouchStrokeOwner::None
-            {
-                if self.has_live_modal_touch_overlay(window, cx) {
-                    self.active_touch_owner = crate::TouchStrokeOwner::ModalOverlay;
-                    if let Some((sheet_left, sheet_top, sheet_w, _, _)) =
-                        self.record_sheet_geometry(window)
-                        && let Some(s) = self.database_record_sheet.as_mut()
-                    {
-                        let d = event.delta.pixel_delta(px(SCROLL_LINE));
-                        let x0 = f32::from(event.position.x) - f32::from(d.x);
-                        let y0 = f32::from(event.position.y) - f32::from(d.y);
-                        let in_sheet_x = x0 >= sheet_left && x0 <= sheet_left + sheet_w;
-                        if in_sheet_x && y0 >= sheet_top && y0 <= sheet_top + 68.0 {
-                            s.grabber_drag_start_y.get_or_insert(y0);
-                            s.touch_body_drag = false;
-                        }
-                    }
-                } else {
-                    let d = event.delta.pixel_delta(px(SCROLL_LINE));
-                    let x0 = f32::from(event.position.x) - f32::from(d.x);
-                    let y0 = f32::from(event.position.y) - f32::from(d.y);
-                    if self
-                        .hits_touch_image_resize_handle(x0, y0, window)
-                        .is_some()
-                    {
-                        self.active_touch_owner = crate::TouchStrokeOwner::ImageResize;
-                    } else {
-                        self.active_touch_owner = crate::TouchStrokeOwner::Page;
-                    }
-                }
-            }
-            if self.active_touch_owner == crate::TouchStrokeOwner::ImageResize {
-                return;
-            }
-            if self.active_touch_owner == crate::TouchStrokeOwner::ModalOverlay {
-                if let Some((_, _, _, _, max_scroll)) = self.record_sheet_geometry(window) {
-                    let drag_in_header = self
-                        .database_record_sheet
-                        .as_ref()
-                        .is_some_and(|s| s.grabber_drag_start_y.is_some());
-                    if !drag_in_header {
-                        let dy = f32::from(event.delta.pixel_delta(px(SCROLL_LINE)).y);
-                        if let Some(s) = self.database_record_sheet.as_mut() {
-                            s.scroll_fling = None;
-                            let next = (s.scroll_y - dy).clamp(0.0, max_scroll).round();
-                            if (next - s.scroll_y).abs() > 0.5 {
-                                s.scroll_y = next;
-                                cx.notify();
-                            }
-                        }
-                    }
-                }
-                return;
-            }
-        }
-        if self.database_record_sheet.is_some() {
-            if let Some((_, _, _, _, max_scroll)) = self.record_sheet_geometry(window) {
-                let drag_in_header = self
-                    .database_record_sheet
-                    .as_ref()
-                    .is_some_and(|s| s.grabber_drag_start_y.is_some());
-                if !drag_in_header {
-                    let dy = f32::from(event.delta.pixel_delta(px(SCROLL_LINE)).y);
-                    if let Some(s) = self.database_record_sheet.as_mut() {
-                        s.scroll_fling = None;
-                        let next = (s.scroll_y - dy).clamp(0.0, max_scroll).round();
-                        if (next - s.scroll_y).abs() > 0.5 {
-                            s.scroll_y = next;
-                            cx.notify();
-                        }
-                    }
-                }
-                return;
-            }
-            self.database_record_sheet = None;
-            cx.notify();
-        }
-        if self.overlays.bookmark_prompt().is_some()
-            || self.overlays.equation_editor().is_some()
-            || self.overlays.active_text_field().is_some()
-        {
-            return;
-        }
-        if self.touch_selection_menu_open {
-            self.touch_selection_menu_open = false;
-            cx.notify();
-        }
-        let raw_delta = event.delta.pixel_delta(px(SCROLL_LINE));
-        let (mut dx, mut dy) = (f32::from(raw_delta.x), f32::from(raw_delta.y));
-        // On Windows/Linux, Shift+wheel delivers a vertical delta with `modifiers.shift`:
-        // convert it to horizontal scroll for wide tables, code blocks, and databases.
-        if event.source != ui::ScrollSource::Touch
-            && event.modifiers.shift
-            && dx.abs() < f32::EPSILON
-            && dy.abs() > f32::EPSILON
-        {
-            dx = dy;
-            dy = 0.0;
-        }
-        // Touch scroll axis lock — once a touch drag establishes a dominant axis,
-        // suppress orthogonal jitter until the gesture ends, restarts, or pauses >160ms.
-        if event.source == ui::ScrollSource::Touch {
-            let now_ms = self.now_ms(cx);
-            if self
-                .last_touch_scroll_ms
-                .is_some_and(|prev| now_ms - prev > 160.0)
-            {
-                self.touch_scroll_axis_lock = None;
-            }
-            match event.touch_phase {
-                ui::TouchPhase::Started => {
-                    self.touch_scroll_axis_lock = None;
-                    self.last_touch_scroll_ms = Some(now_ms);
-                }
-                ui::TouchPhase::Ended | ui::TouchPhase::Cancelled => {
-                    self.touch_scroll_axis_lock = None;
-                    self.last_touch_scroll_ms = None;
-                }
-                ui::TouchPhase::Moved => {
-                    self.last_touch_scroll_ms = Some(now_ms);
-                }
-            }
-            if self.touch_scroll_axis_lock.is_none() && (dx.abs() >= 4.0 || dy.abs() >= 4.0) {
-                self.touch_scroll_axis_lock = Some(if dx.abs() > dy.abs() * 1.2 {
-                    crate::TouchScrollAxis::Horizontal
-                } else {
-                    crate::TouchScrollAxis::Vertical
-                });
-            }
-            match self.touch_scroll_axis_lock {
-                Some(crate::TouchScrollAxis::Horizontal) => dy = 0.0,
-                Some(crate::TouchScrollAxis::Vertical) => dx = 0.0,
-                None => {}
-            }
-        }
-        // Horizontal scroll over a touch database view tab strip scrolls the tab strip.
-        if dx.abs() > dy.abs()
-            && self.form_factor.is_touch_form_factor()
-            && let Some(layout) = self.flow_layout()
-        {
-            let geom = self.current_page_geometry(self.window_size.0);
-            let wx = f32::from(event.position.x) - geom.column_x;
-            let wy = f32::from(event.position.y) - crate::TOPBAR_HEIGHT + self.scroll_y;
-            if let Some(block) = layout.blocks.iter().find(|b| {
-                b.body.kind == crate::block_flow::FlowKind::Database
-                    && b.rect().contains(wx, wy)
-                    && (wy - b.y) >= 34.0
-                    && (wy - b.y) <= 82.0
-            }) {
-                let block_id = block.block_id.clone();
-                let (cur_px, max_px) = self.flow.database_view_tabs_metrics(&block_id);
-                let logical_dx = if window.layout_direction().is_rtl() {
-                    -dx
-                } else {
-                    dx
-                };
-                if max_px > 0
-                    && self.flow.database_state.scroll_view_tabs_from(
-                        &block_id,
-                        cur_px,
-                        logical_dx.round() as i32,
-                        max_px,
-                    )
-                {
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-        // A sideways scroll over an unwrapped code block or wide table scrolls it, not the page.
-        if let Some((snapshot, layout)) = self.snapshot.clone().zip(self.flow_layout()) {
-            let local_collapsed = self.flow.local_collapsed.clone();
-            let scene = self.overlay_scene(
-                &snapshot,
-                &layout,
-                window.layout_direction(),
-                None,
-                &local_collapsed,
-            );
-            if self.overlays.scroll_code(
-                &scene,
-                f32::from(event.position.x),
-                f32::from(event.position.y),
-                dx,
-                dy,
-            ) {
-                cx.notify();
-                return;
-            }
-        }
-        let target = (self.scroll_y - dy).clamp(0.0, self.max_scroll).round();
-        if target != self.scroll_y {
-            self.scroll_y = target;
-            cx.notify();
-        }
     }
 
     pub(crate) fn ensure_layout(&mut self, width: f32, window: &Window) -> Option<Rc<FlowLayout>> {

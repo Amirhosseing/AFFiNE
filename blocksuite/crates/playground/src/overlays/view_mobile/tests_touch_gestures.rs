@@ -49,9 +49,9 @@ fn touch_axis_lock_calendar_month_and_record_sheet_scroll_escape() {
         let _ = touch.frame();
     }
     assert_eq!(
-        touch.view(|v| v.touch_scroll_axis_lock),
+        touch.view(|v| v.scroll_axis_latch.locked()),
         None,
-        "lifting first vertical touch gesture must clear touch_scroll_axis_lock"
+        "lifting first vertical touch gesture must clear scroll_axis_latch"
     );
     let tid2 = TouchId(102);
     for (phase, x) in [
@@ -71,8 +71,8 @@ fn touch_axis_lock_calendar_month_and_record_sheet_scroll_escape() {
         touch.platform.run_until_parked();
     }
     assert_eq!(
-        touch.view(|v| v.touch_scroll_axis_lock),
-        Some(crate::TouchScrollAxis::Horizontal),
+        touch.view(|v| v.scroll_axis_latch.locked()),
+        Some(blocksuite_editor::scroll::ScrollAxisLock::Horizontal),
         "second independent horizontal touch drag must switch axis lock to Horizontal"
     );
     touch
@@ -86,7 +86,7 @@ fn touch_axis_lock_calendar_month_and_record_sheet_scroll_escape() {
         }));
     touch.platform.run_until_parked();
     let _ = touch.frame();
-    assert_eq!(touch.view(|v| v.touch_scroll_axis_lock), None);
+    assert_eq!(touch.view(|v| v.scroll_axis_latch.locked()), None);
 
     // 2. Phone calendar with today = 2026-12-01 and records in March 2026:
     //    header/grid/plain must show 2026-12 and next-month step must land on 2027-01.
@@ -209,7 +209,7 @@ fn touch_axis_lock_calendar_month_and_record_sheet_scroll_escape() {
     let _ = touch.frame();
     assert_eq!(
         touch.view(|v| v.flow.database_view_tabs_max_scroll("db-long")),
-        0,
+        0.0,
         "single-tab database must have view_tabs_max_scroll == 0"
     );
     touch.app.update(|cx| {
@@ -744,7 +744,7 @@ fn touch_axis_lock_calendar_month_and_record_sheet_scroll_escape() {
     let _ = touch.frame();
     let max_tabs_scroll = touch.view(|v| v.flow.database_view_tabs_max_scroll("db-tabs"));
     assert!(
-        max_tabs_scroll > 400,
+        max_tabs_scroll > 400.0,
         "10 views at 390pt must overflow horizontally, got {max_tabs_scroll}"
     );
     touch.app.update(|cx| {

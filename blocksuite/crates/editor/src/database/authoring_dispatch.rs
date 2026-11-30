@@ -366,9 +366,11 @@ pub fn handle_authoring_hit(
             if is_multi {
                 if let Some(ed) = auth.active_cell.as_mut() {
                     ed.select_filter.clear();
+                    auth.select_scroll_y = 0.0;
                 }
             } else {
                 auth.active_cell = None;
+                auth.select_scroll_y = 0.0;
             }
             Ok(AuthoringActionResult {
                 handled: true,

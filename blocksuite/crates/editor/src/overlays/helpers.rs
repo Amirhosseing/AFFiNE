@@ -349,6 +349,8 @@ impl Overlays {
     /// Hide the hovered gutter handle (e.g. when typing or scrolling).
     pub fn hide_hover(&mut self) {
         self.hovered = None;
+        self.hscroll_hovered = None;
+        self.hscroll_drag = None;
         self.handle_hot = false;
         self.handle_stretch = None;
     }
@@ -519,6 +521,8 @@ impl Overlays {
     /// replaced.
     pub fn reset(&mut self) {
         self.hovered = None;
+        self.hscroll_hovered = None;
+        self.hscroll_drag = None;
         self.handle_hot = false;
         self.handle_stretch = None;
         self.slash = None;

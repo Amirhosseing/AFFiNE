@@ -63,7 +63,10 @@ impl PlaygroundView {
             window: self.window_size,
             bottom_inset: self.ime_insets.last_bottom,
             bottom_toolbar_inset,
-            scroll_y: self.scroll_y,
+            scroll_y: blocksuite_editor::scroll::snap_device_pixel(
+                self.scroll_y,
+                self.last_scale_factor,
+            ),
             direction,
             form_factor: self.form_factor,
             is_touch: self.is_touch_host(),

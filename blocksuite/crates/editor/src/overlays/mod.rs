@@ -14,6 +14,7 @@ mod context_menu;
 mod drag;
 mod embed_url;
 mod equation;
+mod events;
 mod helpers;
 mod image_lightbox;
 mod image_toolbar;
@@ -43,7 +44,9 @@ pub use bookmark_prompt::{BookmarkPrompt, BookmarkPromptKind};
 pub use bookmark_toolbar::{BookmarkCardStyle, BookmarkToolbarAction};
 pub use callout_bar::{CALLOUT_BG_COLORS, CALLOUT_ICON_PRESETS, CalloutAction};
 pub use code_lang_picker::{
-    CODE_LANGUAGES, CodeLangPicker, display_code_language, filter_code_languages,
+    CODE_LANGUAGE_CATALOG, CODE_LANGUAGES, CodeLangPicker, CodeLanguageSpec,
+    canonical_code_language, display_code_language, filter_code_languages,
+    filter_code_languages_ordered,
 };
 pub use context_menu::{
     CONTEXT_MENU_PADDING, CONTEXT_MENU_RADIUS, CONTEXT_MENU_ROW_HEIGHT, CONTEXT_MENU_WIDTH,
@@ -63,7 +66,9 @@ pub use equation::{EquationEditor, EquationTarget};
 use helpers::typed_text;
 pub use image_lightbox::ImageLightboxState;
 pub use image_toolbar::{ImageResizeSide, ImageToolbarAction};
-use input_field::{SingleLineInputSpec, paint_single_line_input_inner};
+use input_field::{
+    SingleLineInputSpec, paint_single_line_input_inner, paint_single_line_input_inner_sized,
+};
 pub use keyboard_toolbar::{
     DEFAULT_KEYBOARD_TOOLBAR_ITEMS, HighlightColor, KEYBOARD_TOOL_PANEL_HEIGHT,
     KEYBOARD_TOOLBAR_BUTTON, KEYBOARD_TOOLBAR_HEIGHT, KeyboardToolbarAction,
@@ -92,7 +97,7 @@ pub use pdf_viewer::{
 };
 pub use scrollbar::{
     SCROLLBAR_EDGE_INSET, SCROLLBAR_HIT_WIDTH, SCROLLBAR_MIN_THUMB, SCROLLBAR_VERTICAL_INSET,
-    SCROLLBAR_WIDTH, ScrollbarDrag, ScrollbarMetrics, build_page_scrollbar,
+    SCROLLBAR_WIDTH, ScrollCodeOutcome, ScrollbarDrag, ScrollbarMetrics, build_page_scrollbar,
 };
 pub use selection_cache::{
     BlockFormatCache, BlockSelectionRectsCache, FormatCache, LayoutCacheKey,
@@ -120,7 +125,7 @@ use toolbar::{FormatToolbar, utf16_to_byte};
 
 use std::collections::{BTreeSet, HashMap};
 
-use blocksuite_playground_doc::read::{PageSnapshot, TextAlign as BlockAlign};
+use blocksuite_playground_doc::read::PageSnapshot;
 use ui::{Context, Motion, MotionCurve, Window};
 
 /// Host callbacks required by [`Overlays`] page-layer and popover builders.
@@ -132,7 +137,6 @@ pub trait OverlayHost: 'static + Sized {
         cx: &mut Context<Self>,
     );
 }
-use y_octo::Any;
 
 use crate::{
     TOPBAR_HEIGHT,
@@ -208,391 +212,7 @@ pub(super) const COPY_BUTTON_INSET: f32 = 4.0;
 /// A pointer this close to a block's row still counts as hovering it.
 pub(super) const HOVER_SLACK: f32 = 9.0;
 
-/// A document edit an overlay asks the view for. The view carries each out through the
-/// editor's document session as one undo step.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DocEdit {
-    SetProp {
-        block_id: String,
-        key: &'static str,
-        value: Any,
-    },
-    /// Reorder one or more blocks as one atomic undo step before `insert_index` in `parent_id`.
-    ReorderMany {
-        parent_id: String,
-        child_ids: Vec<String>,
-        insert_index: usize,
-    },
-    /// Insert an empty sibling paragraph below `block_id` (after a collapsed heading section).
-    InsertParagraphBelow { block_id: String },
-    Slash {
-        block_id: String,
-        command: SlashCommand,
-        /// Whether the command was typed into the block after a `/`, which goes first.
-        typed: bool,
-    },
-    /// Toggle an inline mark over the text selection.
-    Mark(&'static str),
-    /// Convert the selected block(s) via desktop `FormatToolbar`'s `Turn into ▾` dropdown.
-    TurnInto(SlashCommand),
-    /// Set or clear a rich-text `color` or `background` highlight mark over the selection.
-    ColorMark {
-        key: &'static str,
-        value: Option<&'static str>,
-    },
-    /// Align the selected blocks.
-    Align(BlockAlign),
-    /// Link the text selection to a URL, or clear its link, optionally updating display text.
-    Link {
-        url: Option<String>,
-        /// When editing an existing uniform link, preserves peer edits outside sub-ranges still
-        /// matching `expected_prev_url`.
-        expected_prev_url: Option<String>,
-        /// Original selected text when the dual-field `Text` + `Link` editor opened, used to
-        /// abort stale display-text replacement if a peer modified or partially unlinked the span.
-        expected_prev_text: Option<String>,
-        /// Optional updated display text from the dual-field `Text` + `Link` editor.
-        display_text: Option<String>,
-    },
-    /// Convert the current text selection into an inline LaTeX equation and open `EquationEditor`.
-    InlineEquationFromSelection,
-    /// Create a linked document from the current text selection and replace it with an `@reference`.
-    CreateLinkedDocFromSelection,
-    /// Execute a command from the desktop formatting toolbar's `More (...)` dropdown.
-    FormatMore(FormatMoreAction),
-    /// Commit a LaTeX equation string to a block or inline target.
-    Equation {
-        target: EquationTarget,
-        latex: String,
-    },
-    /// Insert a validated `affine:bookmark` block below `block_id`.
-    Bookmark {
-        block_id: String,
-        url: String,
-        remove_empty_block: bool,
-    },
-    /// Update `prop:caption` on `block_id` as one undo step.
-    SetCaption { block_id: String, caption: String },
-    /// Set or clear `prop:icon` (`IconData` Map `{"type":"emoji","unicode":...}` or `Null`) on a Callout.
-    SetCalloutIcon { block_id: String, unicode: String },
-    /// Update custom alias (`reference.title`) on an inline `@reference` chip as one undo step.
-    SetReferenceAlias {
-        block_id: String,
-        utf16_offset: usize,
-        page_id: String,
-        alias: Option<String>,
-    },
-}
-
-/// Something that happened to the overlays: input routed by the view, or a call of the
-/// public API (`PlaygroundView::dispatch_overlay`). Pointer positions are in window space.
-#[derive(Clone, Debug, PartialEq)]
-pub enum OverlayEvent {
-    PointerMoved {
-        x: f32,
-        y: f32,
-        /// Whether the primary button is held.
-        pressed: bool,
-    },
-    PointerUp,
-    /// Open the slash menu for a block with a filter of its own. `anchor` is a
-    /// screen-space rectangle to hang the menu from; the caret of `utf16_offset` when
-    /// absent.
-    OpenSlashMenu {
-        block_id: String,
-        utf16_offset: usize,
-        anchor: Option<FlowRect>,
-    },
-    /// Replace the slash menu's filter. `in_document` says the filter is text typed into
-    /// the block after its `/`.
-    SetSlashQuery {
-        query: String,
-        in_document: bool,
-    },
-    CloseSlashMenu,
-    SlashHover(usize),
-    SlashExecute(usize),
-    SlashSubmenuHover(usize),
-    SlashSubmenuExecute(usize),
-    SlashScroll(f32),
-    /// Set or clear the editor's text selection.
-    SetSelection(Option<ActiveSelection>),
-    Format(FormatAction),
-    /// Execute a block conversion from desktop `FormatToolbar`'s `Turn into ▾` dropdown.
-    FormatTurnInto(SlashCommand),
-    /// Apply or clear a foreground text color from desktop `FormatToolbar`'s `Highlight` palette.
-    FormatTextColor(HighlightColor),
-    /// Apply or clear a background highlight color from desktop `FormatToolbar`'s `Highlight` palette.
-    FormatBgColor(HighlightColor),
-    /// Execute a command from desktop `FormatToolbar`'s `More (...)` dropdown.
-    FormatMore(FormatMoreAction),
-    /// Focus either the `Text` or `Url` input inside the dual-field `LinkBar`.
-    FocusLinkField(LinkEditField),
-    LinkApply,
-    LinkRemove,
-    /// Text pasted into the link field.
-    Paste(String),
-    ToggleChecked(String),
-    ToggleCollapsed(String),
-    CopyCode(String),
-    /// Toggle `prop:wrap` on an `affine:code` block as one undo step.
-    ToggleCodeWrap(String),
-    /// Cycle or update `prop:language` on an `affine:code` block as one undo step.
-    SetCodeLanguage {
-        block_id: String,
-        language: String,
-    },
-    /// Open or toggle the searchable code-block language picker.
-    OpenCodeLangPicker(String),
-    /// Scroll the searchable code-block language picker list by `delta_rows`.
-    CodeLangPickerScroll(isize),
-    /// Dismiss the searchable code-block language picker.
-    CloseCodeLangPicker,
-    /// Toggle `prop:lineNumber` on an `affine:code` block as one undo step.
-    ToggleCodeLineNumber(String),
-    /// Toggle `prop:collapsed` (8-line fold) on an `affine:code` block as one undo step.
-    ToggleCodeCollapsed(String),
-    /// Select a single block into `block_selection` (e.g., first click on block LaTeX / Bookmark / Callout).
-    SelectBlock(String),
-    /// Open the fullscreen image Lightbox for `block_id`.
-    OpenImageLightbox(String),
-    /// Adjust image Lightbox zoom (`0.0` resets to `100%`).
-    ImageLightboxZoom(f32),
-    /// Pan the zoomed image inside the open Lightbox by `(dx, dy)` logical px.
-    ImageLightboxPan {
-        dx: f32,
-        dy: f32,
-    },
-    /// Begin pointer drag-pan inside the open Lightbox at window-space `(x, y)`.
-    ImageLightboxDragStart {
-        x: f32,
-        y: f32,
-    },
-    /// Continue pointer drag-pan inside the open Lightbox at window-space `(x, y)`.
-    ImageLightboxDragMove {
-        x: f32,
-        y: f32,
-    },
-    /// Finish pointer drag-pan inside the open Lightbox.
-    ImageLightboxDragEnd,
-    /// Click on the Lightbox backdrop (closes unless suppressed by an active drag).
-    ImageLightboxBackdropClick,
-    /// Scroll the touch bottom context bar (`image_toolbar` / `bookmark_toolbar` / `callout_toolbar`).
-    TouchContextBarScroll(f32),
-    /// Close the fullscreen image Lightbox.
-    CloseImageLightbox,
-    /// Open a Bookmark block's external URL.
-    OpenBookmarkUrl(String),
-    /// Execute a command from `overlay.bookmark_toolbar`.
-    BookmarkToolbarAction {
-        block_id: String,
-        action: BookmarkToolbarAction,
-    },
-    /// Execute a command from `overlay.callout_toolbar` or `overlay.callout_icon_picker`.
-    CalloutAction {
-        block_id: String,
-        action: CalloutAction,
-    },
-    /// Dismiss the Callout emoji/icon picker.
-    CloseCalloutIconPicker,
-    /// Toggle transient visual preview mode on a `mermaid`, `typst`, or `html` code block.
-    ToggleCodePreview(String),
-    /// Click or activate an external embed card (`Idle` -> `Selected` -> `Active`).
-    ExternalEmbedInteract {
-        block_id: String,
-        activate: bool,
-    },
-    DragStart(String),
-    /// Pointer press on the gutter drag handle: drag after threshold, or click to toggle block menu.
-    DragHandlePress {
-        block_id: String,
-        anchor: (f32, f32),
-    },
-    /// Click on the `+` quick-insert button beside the drag handle.
-    AddBlockBelow(String),
-    /// Begin a Page-margin marquee selection (`PageDraggingArea`) at window coordinates `(x, y)`.
-    MarqueeStart {
-        x: f32,
-        y: f32,
-    },
-    /// Toggle the `Turn into` submenu inside the open drag-handle block action menu.
-    BlockMenuToggleTurnInto,
-    /// Dismiss the drag-handle block action menu.
-    CloseBlockMenu,
-    /// Execute a command from the drag-handle block action menu.
-    BlockMenuAction {
-        block_id: String,
-        action: BlockMenuAction,
-    },
-    /// Open the `@` linked-document picker with an initial query.
-    OpenLinkedDocMenu {
-        block_id: String,
-        query: String,
-    },
-    /// Update the open `@` linked-document picker query.
-    SetLinkedDocQuery(String),
-    /// Hover a row in the open `@` linked-document picker (`0..items.len()` or `items.len()` for Create).
-    LinkedDocHover(usize),
-    /// Select a row in the open `@` linked-document picker (`0..items.len()` inserts existing doc chip;
-    /// `items.len()` creates a new linked doc and inserts its chip).
-    LinkedDocSelect(usize),
-    /// Scroll the `@` linked-document picker list vertically by `delta` px.
-    LinkedDocScroll(f32),
-    /// Expand the `@` linked-document picker to load/show all remaining documents.
-    LinkedDocExpandMore,
-    /// Dismiss the `@` linked-document picker.
-    CloseLinkedDocMenu,
-    /// Dismiss the lightweight link / `@reference` capsule.
-    CloseLinkPopup,
-    /// Execute an action from the lightweight link / `@reference` capsule.
-    LinkPopupAction(LinkPopupAction),
-    /// Create a linked document (or convert a line to a linked doc) through the host directory
-    /// and insert its `LinkedPage` inline reference chip into `block_id` as one undo step.
-    CreateLinkedDoc {
-        block_id: String,
-        title: String,
-        mode: crate::directory::EditorDocMode,
-        intent_id: Option<String>,
-    },
-    /// Open the equation editor for a block or inline latex target.
-    OpenEquationEditor {
-        target: EquationTarget,
-        initial: String,
-    },
-    /// Commit the equation editor's current LaTeX string.
-    EquationApply,
-    /// Click inside the multiline equation editor at window coordinates `(x, y)`.
-    EquationClick {
-        x: f32,
-        y: f32,
-        shift: bool,
-    },
-    /// Dismiss the equation editor without committing.
-    CloseEquationEditor,
-    /// Open the bookmark URL prompt anchored to `block_id`.
-    OpenBookmarkPrompt {
-        block_id: String,
-    },
-    /// Open the caption editor anchored to `block_id`.
-    OpenCaptionPrompt {
-        block_id: String,
-    },
-    /// Commit the bookmark URL or caption prompt (no-op if empty/invalid or unchanged).
-    BookmarkApply,
-    /// Dismiss the bookmark URL or caption prompt without mutating the document.
-    CloseBookmarkPrompt,
-    /// Select an `affine:image` block in Page mode.
-    SelectImageBlock(String),
-    /// Begin dragging an `affine:image` corner resize handle at window x `start_x`.
-    ImageResizeStart {
-        block_id: String,
-        side: ImageResizeSide,
-        start_x: f32,
-    },
-    /// Execute a command from the floating `overlay.image_toolbar`.
-    ImageToolbarAction {
-        block_id: String,
-        action: ImageToolbarAction,
-    },
-    /// Insert a decoded image blob chosen from the host file picker as an `affine:image` block.
-    InsertImageBytes {
-        bytes: Vec<u8>,
-        caption: String,
-    },
-    /// Insert an arbitrary attachment file blob under its content-addressed `sourceId`.
-    InsertAttachmentBytes {
-        name: String,
-        mime_type: String,
-        bytes: Vec<u8>,
-    },
-    /// Scroll the horizontal mobile keyboard toolbar strip by `delta_x` px.
-    KeyboardToolbarScroll(f32),
-    /// Scroll the active mobile keyboard tool panel (`+`, `Turn into`, or `Highlight`) by `delta_y` px.
-    KeyboardToolbarPanelScroll(f32),
-    /// Trigger one action button on the mobile bottom keyboard toolbar.
-    KeyboardToolbar(KeyboardToolbarAction),
-    /// Focus an `affine:table` cell in place for live `Y.Text` CRDT editing.
-    FocusTableCell {
-        block_id: String,
-        row_id: String,
-        column_id: String,
-        screen_pos: Option<(f32, f32)>,
-    },
-    /// Pointer press on an `affine:table` cell (supports click, double/triple click, Shift+click, drag).
-    TableCellMouseDown {
-        block_id: String,
-        row_id: String,
-        column_id: String,
-        screen_pos: (f32, f32),
-        click_count: usize,
-        shift: bool,
-    },
-    AttachmentPdfPage {
-        block_id: String,
-        delta: i32,
-    },
-    SelectAttachmentBlock(String),
-    AttachmentToolbarAction {
-        block_id: String,
-        action: AttachmentToolbarAction,
-    },
-    PdfViewer(PdfViewerEvent),
-    /// Open the target document of an `affine:embed-linked-doc` or `affine:embed-synced-doc` card.
-    OpenEmbedDoc {
-        page_id: String,
-    },
-    /// Switch to Edgeless mode and fit the camera to the `Frame` / `Group` referenced by an
-    /// `affine:surface-ref` card.
-    JumpToSurfaceRef {
-        reference: String,
-    },
-    /// Touch long-press at window coordinates `(x, y)` to select the ICU word under the finger.
-    LongPressWord {
-        x: f32,
-        y: f32,
-    },
-    /// Open the desktop right-click context menu at window coordinates `(x, y)`.
-    OpenContextMenu {
-        x: f32,
-        y: f32,
-    },
-    /// Dismiss the desktop right-click context menu.
-    CloseContextMenu,
-    /// Execute a command from the desktop right-click context menu.
-    ContextMenuAction(ContextMenuAction),
-}
-
-/// What the view has to do after an [`OverlayEvent`] or a key.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct OverlayEffects {
-    /// Edits to carry out, in order.
-    pub edits: Vec<DocEdit>,
-    /// Text to put on the clipboard.
-    pub clipboard: Option<String>,
-    /// Start a [`COPIED_MS`] timer on the scheduler clock and report its end with
-    /// [`Overlays::copied_expired`] and this generation.
-    pub copied_timer: Option<u64>,
-    /// Read the clipboard into the link field.
-    pub paste: bool,
-    /// Desktop context-menu command triggered via keyboard (`Enter`).
-    pub context_menu_action: Option<ContextMenuAction>,
-    /// Drag-handle block menu command triggered via keyboard (`Enter`) or click.
-    pub block_menu_action: Option<(String, BlockMenuAction)>,
-    /// Block id to select into `block_selection` when the drag-handle block menu opens.
-    pub select_block: Option<String>,
-    /// Replace `block_selection` live during Page-margin marquee selection (`PageDraggingArea`).
-    pub set_block_selection: Option<Vec<String>>,
-    /// Local-only collapse toggle for non-heading `Paragraph`/`Quote` blocks (zero CRDT write).
-    pub toggle_local_collapse: Option<String>,
-    /// External embed insertion requested by the single-line URL prompt:
-    /// `(block_id, kind, url, remove_empty_block)`.
-    pub embed_insert: Option<(String, SlashEmbedKind, String, bool)>,
-    /// Schedule a one-shot 800 ms wakeup so the Slash preview card opens without extra pointer moves.
-    pub slash_preview_timer: bool,
-    pub redraw: bool,
-    /// Whether a key was consumed.
-    pub handled: bool,
-}
+pub use events::{DocEdit, OverlayEffects, OverlayEvent};
 
 /// Everything the overlays read about the page for one event or frame.
 #[derive(Clone, Copy)]
@@ -691,6 +311,11 @@ impl OverlayScene<'_> {
 #[derive(Default)]
 pub struct Overlays {
     pub(super) hovered: Option<String>,
+    /// Wide Table/Database block whose body is under the pointer (used to reveal its horizontal
+    /// scrollbar even when `hovered` hides the outer Page drag handle inside a Database body).
+    pub(super) hscroll_hovered: Option<String>,
+    /// Active thumb drag session for a block's horizontal scrollbar.
+    pub(super) hscroll_drag: Option<scrollbar::BlockHScrollDrag>,
     /// Whether the pointer is on the hovered block's drag handle itself.
     pub(super) handle_hot: bool,
     /// Smooth 250 ms grabber hover-stretch progress (`0.0` rest -> `1.0` stretched).
@@ -718,6 +343,7 @@ pub struct Overlays {
     pub(super) equation: Option<EquationEditor>,
     pub(super) bookmark: Option<BookmarkPrompt>,
     pub(super) code_lang_picker: Option<CodeLangPicker>,
+    pub(super) recent_code_languages: Vec<String>,
     pub(super) image_lightbox: Option<ImageLightboxState>,
     pub(super) image_toolbar_rect: Option<FlowRect>,
     pub(super) attachment_toolbar_rect: Option<FlowRect>,

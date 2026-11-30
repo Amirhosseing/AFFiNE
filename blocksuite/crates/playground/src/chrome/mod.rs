@@ -129,10 +129,12 @@ impl PlaygroundView {
                 self.show_database_readonly_toast_once(cx);
             }
         }
+        let paint_scroll_y =
+            blocksuite_editor::scroll::snap_device_pixel(self.scroll_y, window.scale_factor());
         let viewport = PageViewport {
             column_x: geometry.column_x,
             height: viewport_height,
-            scroll_y: self.scroll_y,
+            scroll_y: paint_scroll_y,
         };
         let caret_alpha = self.caret_blink_alpha(self.now_ms(cx));
         let mut local = self.local_selection_elements(&layout, viewport, palette, caret_alpha);
@@ -168,16 +170,7 @@ impl PlaygroundView {
         });
         let modal_blocks_input = self.has_non_text_modal_open();
         surface
-            .children(page_elements(
-                &layout,
-                marks,
-                PageViewport {
-                    column_x: geometry.column_x,
-                    height: viewport_height,
-                    scroll_y: self.scroll_y,
-                },
-                &paint,
-            ))
+            .children(page_elements(&layout, marks, viewport, &paint))
             .children(local)
             .when(!modal_blocks_input, |el| {
                 el.child(
@@ -446,6 +439,7 @@ impl PlaygroundView {
 
 impl ui::Render for PlaygroundView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_scale_factor = window.scale_factor();
         self.images.drain_pending_dropped(window);
         self.overlays.set_keyboard_toolbar_marks_disabled(
             self.table_cell.is_some() && self.editor.selection.is_none(),

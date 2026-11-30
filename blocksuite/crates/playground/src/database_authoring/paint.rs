@@ -297,9 +297,11 @@ impl PlaygroundView {
                     _ => None,
                 })?;
         let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+        let paint_scroll_y =
+            blocksuite_editor::scroll::snap_device_pixel(self.scroll_y, window.scale_factor());
         let block_screen_origin = (
             geom.column_x + block.x,
-            TOPBAR_HEIGHT + block.y - self.scroll_y,
+            TOPBAR_HEIGHT + block.y - paint_scroll_y,
         );
         let scroll_x = block
             .body

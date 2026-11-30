@@ -40,6 +40,9 @@ impl PlaygroundView {
             window,
             cx,
         );
+        if self.overlays.is_hscroll_dragging() {
+            return;
+        }
         self.sync_link_popup_for_hover(mx, my, pressed, window, cx);
         if self.mode == PlaygroundMode::Edgeless {
             self.on_edgeless_pointer_move(event, window, cx);

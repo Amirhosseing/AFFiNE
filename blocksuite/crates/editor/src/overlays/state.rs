@@ -126,6 +126,12 @@ impl Overlays {
                 let Some(scene) = scene else {
                     return effects;
                 };
+                if let Some(redraw) = self.handle_hscroll_pointer_move(x, pressed) {
+                    effects.redraw |= redraw;
+                    if pressed {
+                        return effects;
+                    }
+                }
                 // The button was released where no release event reached the page.
                 if !pressed && (self.drag.take().is_some() || self.marquee.take().is_some()) {
                     self.drop_indicator_motion = None;
@@ -191,6 +197,11 @@ impl Overlays {
                         hover_block(scene, x, y)
                     };
                     let (world_x, world_y) = scene.screen_to_world(x, y);
+                    let hscroll_hovered = if shielded {
+                        self.hscroll_hovered.clone()
+                    } else {
+                        self.resolve_hscroll_hovered(scene, world_x, world_y)
+                    };
                     let handle_hot = !shielded
                         && !scene.page_readonly
                         && hovered
@@ -198,14 +209,21 @@ impl Overlays {
                             .and_then(|block_id| scene.layout.block(block_id))
                             .and_then(|block| paint_page::effective_drag_handle_rect(scene, block))
                             .is_some_and(|handle| handle.contains(world_x, world_y));
-                    if hovered != self.hovered || handle_hot != self.handle_hot {
+                    if hovered != self.hovered
+                        || hscroll_hovered != self.hscroll_hovered
+                        || handle_hot != self.handle_hot
+                    {
                         self.hovered = hovered;
+                        self.hscroll_hovered = hscroll_hovered;
                         self.set_handle_hot(handle_hot, now_ms);
                         effects.redraw = true;
                     }
                 }
             }
             OverlayEvent::PointerUp => {
+                if self.end_hscroll_drag() {
+                    effects.redraw = true;
+                }
                 if self.marquee.take().is_some() {
                     effects.redraw = true;
                 }
@@ -441,6 +459,9 @@ impl Overlays {
             OverlayEvent::SetCodeLanguage { .. }
             | OverlayEvent::OpenCodeLangPicker(_)
             | OverlayEvent::CodeLangPickerScroll(_)
+            | OverlayEvent::CodeLangPickerHover(_)
+            | OverlayEvent::SetBlockScrollX { .. }
+            | OverlayEvent::StartBlockHScrollDrag { .. }
             | OverlayEvent::CloseCodeLangPicker
             | OverlayEvent::ToggleCodeLineNumber(_)
             | OverlayEvent::ToggleCodeCollapsed(_)

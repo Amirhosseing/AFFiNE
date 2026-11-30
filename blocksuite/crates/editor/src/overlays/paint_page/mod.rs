@@ -206,6 +206,34 @@ impl Overlays {
                     cx,
                     &mut elements,
                 ),
+                FlowKind::Database => {
+                    let dragging = self
+                        .hscroll_drag
+                        .as_ref()
+                        .is_some_and(|d| d.block_id == block.block_id);
+                    if (hovered
+                        || self.hscroll_hovered.as_deref() == Some(block.block_id.as_str())
+                        || dragging)
+                        && !scene.is_touch
+                        && scene.form_factor == crate::block_flow::FormFactor::Desktop
+                        && let Some((bar_world, code)) =
+                            scrollbar::block_hscrollbar_world_rect(block)
+                        && viewport.intersects(&bar_world)
+                        && let Some(el) = scrollbar::build_block_hscrollbar(
+                            &block.block_id,
+                            &block.snapshot_id,
+                            viewport.to_local(&bar_world),
+                            self.code_scroll_x_for(&block.block_id, code),
+                            code.max_x,
+                            dragging,
+                            window.scale_factor(),
+                            palette,
+                            cx,
+                        )
+                    {
+                        elements.push(el);
+                    }
+                }
                 FlowKind::Image => self.push_image_controls(
                     block,
                     rect,
@@ -274,6 +302,32 @@ impl Overlays {
                     &mut elements,
                 ),
                 FlowKind::Table => {
+                    let dragging = self
+                        .hscroll_drag
+                        .as_ref()
+                        .is_some_and(|d| d.block_id == block.block_id);
+                    if (hovered
+                        || self.hscroll_hovered.as_deref() == Some(block.block_id.as_str())
+                        || dragging)
+                        && !scene.is_touch
+                        && scene.form_factor == crate::block_flow::FormFactor::Desktop
+                        && let Some((bar_world, code)) =
+                            scrollbar::block_hscrollbar_world_rect(block)
+                        && viewport.intersects(&bar_world)
+                        && let Some(el) = scrollbar::build_block_hscrollbar(
+                            &block.block_id,
+                            &block.snapshot_id,
+                            viewport.to_local(&bar_world),
+                            self.code_scroll_x_for(&block.block_id, code),
+                            code.max_x,
+                            dragging,
+                            window.scale_factor(),
+                            palette,
+                            cx,
+                        )
+                    {
+                        elements.push(el);
+                    }
                     let table_cells = scene.snapshot.block(&block.block_id).and_then(|n| match &n
                         .content
                     {

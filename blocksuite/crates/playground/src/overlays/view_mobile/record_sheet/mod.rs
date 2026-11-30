@@ -559,7 +559,10 @@ impl PlaygroundView {
             visible_rows,
             hidden_rows,
             hidden_expanded: sheet.hidden_expanded,
-            scroll_y: sheet.scroll_y.clamp(0.0, max_scroll).round(),
+            scroll_y: blocksuite_editor::scroll::snap_device_pixel(
+                sheet.scroll_y.clamp(0.0, max_scroll),
+                window.scale_factor(),
+            ),
         })
     }
 

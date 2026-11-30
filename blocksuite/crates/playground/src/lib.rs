@@ -19,6 +19,7 @@ mod image_cache;
 mod layout_cache;
 mod media_picker;
 pub mod overlays;
+mod page_scroll;
 pub mod room_client;
 
 mod showcase;
@@ -45,19 +46,14 @@ pub use view_room::register_platform_file_pickers;
 #[cfg(target_arch = "wasm32")]
 pub use view_room::wasm_main;
 
-use view_room::{BlobFetchState, RoomRuntime};
-
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    rc::Rc,
-    time::Duration,
-};
-
 use blocksuite_playground_doc::{
     awareness::{AwarenessPayload, TextRangePoint, TextSelectionState},
     read::{BlockContent, PageSnapshot},
 };
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{rc::Rc, time::Duration};
 use ui::{Motion, ScrollEvent, Task, Window, point, prelude::*, px, size};
+use view_room::{BlobFetchState, RoomRuntime};
 
 #[cfg(test)]
 pub(crate) use crate::block_flow::page_geometry;
@@ -168,7 +164,7 @@ pub(crate) const PILL_EDGELESS_X: f64 = 94.0;
 pub(crate) const PILL_TRANSITION_MS: f64 = 200.0;
 pub(crate) const THEME_TOGGLE_SIZE: f32 = 32.0;
 pub(crate) const TOPBAR_EDGE: f32 = 12.0;
-pub(crate) const SCROLL_LINE: f32 = 20.0;
+pub(crate) const SCROLL_LINE: f32 = blocksuite_editor::scroll::SCROLL_LINE_PX;
 
 /// Each test that changes the global preview providers or a preview revision holds this lock.
 /// So does each test that counts the blocks of a layout pass, because a changed revision
@@ -197,7 +193,7 @@ pub(crate) struct ImageResizeDrag {
     pub via_touch: bool,
 }
 
-pub(crate) use touch_interaction::{TouchScrollAxis, TouchStrokeOwner};
+pub(crate) use touch_interaction::{ModalTouchTarget, PopoverFlingTarget, TouchStrokeOwner};
 
 /// Interactive GPUI root view for desktop, Web canvas, and headless verification sessions.
 pub struct PlaygroundView {
@@ -269,10 +265,12 @@ pub struct PlaygroundView {
     pub(crate) database_record_sheet: Option<overlays::DatabaseRecordSheetState>,
     pub(crate) page_scroll_fling: Option<ui::InertialDecay>,
     pub(crate) code_scroll_fling: Option<(String, ui::InertialDecay)>,
+    pub(crate) popover_scroll_fling: Option<(PopoverFlingTarget, ui::InertialDecay)>,
     pub(crate) edgeless_pan_fling: Option<(ui::InertialDecay, ui::InertialDecay)>,
-    pub(crate) touch_scroll_axis_lock: Option<TouchScrollAxis>,
+    pub(crate) scroll_axis_latch: blocksuite_editor::scroll::AxisLatch,
+    pub(crate) last_scale_factor: f32,
     pub(crate) active_touch_owner: TouchStrokeOwner,
-    pub(crate) last_touch_scroll_ms: Option<f64>,
+    pub(crate) modal_touch_target: ModalTouchTarget,
     pub(crate) keep_keyboard_on_block_selection: bool,
     pub(crate) block_selection_return_caret: Option<String>,
     pub(crate) touch_long_press_anchor:
@@ -434,10 +432,12 @@ impl PlaygroundView {
             database_record_sheet: None,
             page_scroll_fling: None,
             code_scroll_fling: None,
+            popover_scroll_fling: None,
             edgeless_pan_fling: None,
-            touch_scroll_axis_lock: None,
+            scroll_axis_latch: blocksuite_editor::scroll::AxisLatch::default(),
+            last_scale_factor: 1.0,
             active_touch_owner: TouchStrokeOwner::None,
-            last_touch_scroll_ms: None,
+            modal_touch_target: ModalTouchTarget::None,
             keep_keyboard_on_block_selection: false,
             block_selection_return_caret: None,
             touch_long_press_anchor: None,

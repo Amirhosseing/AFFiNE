@@ -516,8 +516,11 @@ impl PlaygroundView {
             }
             DatabaseInlineTarget::SelectFilter { block_id, .. } => {
                 let auth = self.flow.database_state.authoring_mut(block_id);
-                if let Some(ed) = auth.active_cell.as_mut() {
+                if let Some(ed) = auth.active_cell.as_mut()
+                    && ed.select_filter != display
+                {
                     ed.select_filter = display;
+                    auth.select_scroll_y = 0.0;
                 }
             }
             DatabaseInlineTarget::FilterValue { block_id } => {

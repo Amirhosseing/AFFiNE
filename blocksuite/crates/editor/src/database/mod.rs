@@ -19,6 +19,7 @@ mod render_kanban;
 mod render_kanban_card;
 mod render_table;
 mod render_types;
+mod select_popover;
 mod sort_key;
 
 use std::collections::{BTreeSet, HashMap};
@@ -68,6 +69,7 @@ pub use query::{eval_database_filter_with_titles, sort_database_rows_with_titles
 pub use render::{DatabaseLayoutOutput, DatabasePrim, layout_database_block};
 pub use render_calendar::resolve_calendar_display_month;
 pub use render_types::DatabaseActiveCellLayout;
+pub use select_popover::{SELECT_POPOVER_MAX_HEIGHT, select_popover_max_scroll};
 
 /// Unified logical-to-physical horizontal coordinate mapper shared by `affine:table`
 /// and `affine:database` (`Table`, `Kanban`, and `Calendar` views).
@@ -135,7 +137,7 @@ impl InlineAxis {
 }
 
 /// View-layer (zero-CRDT-writeback) state for one `affine:database` block.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DatabaseUiState {
     /// Currently selected view id (mirrors `currentViewStorage` in `0.27.5`).
     pub active_view_id: Option<String>,
@@ -147,8 +149,8 @@ pub struct DatabaseUiState {
     pub calendar_hovered_day: Option<i64>,
     /// Hovered bucket key in Desktop Kanban view (reveals lane footer `+ Add` button).
     pub kanban_hovered_lane: Option<String>,
-    /// Horizontal scroll offset (whole px) for the touch database view tab strip.
-    pub view_tabs_scroll_px: i32,
+    /// Horizontal scroll offset (subpixel logical px) for the touch database view tab strip.
+    pub view_tabs_scroll_px: f32,
     /// One-shot hint set when switching `active_view_id` so the next layout pass brings the newly
     /// activated tab into view without overriding subsequent manual horizontal scrolling.
     pub reveal_active_tab: bool,
@@ -295,11 +297,11 @@ impl DatabaseFlowState {
     }
 
     /// Scroll the view tabs from their stored offset. See [`Self::scroll_view_tabs_from`].
-    pub fn scroll_view_tabs(&mut self, block_id: &str, delta_px: i32, max_px: i32) -> bool {
+    pub fn scroll_view_tabs(&mut self, block_id: &str, delta_px: f32, max_px: f32) -> bool {
         let stored = self
             .ui_states
             .get(block_id)
-            .map_or(0, |state| state.view_tabs_scroll_px);
+            .map_or(0.0, |state| state.view_tabs_scroll_px);
         self.scroll_view_tabs_from(block_id, stored, delta_px, max_px)
     }
 
@@ -310,24 +312,25 @@ impl DatabaseFlowState {
     pub fn scroll_view_tabs_from(
         &mut self,
         block_id: &str,
-        base_scroll_px: i32,
-        delta_px: i32,
-        max_px: i32,
+        base_scroll_px: f32,
+        delta_px: f32,
+        max_px: f32,
     ) -> bool {
         let state = self.ui_states.get(block_id);
         let revealing = state.is_some_and(|state| state.reveal_active_tab);
         let start = if revealing {
             base_scroll_px
         } else {
-            state.map_or(0, |state| state.view_tabs_scroll_px)
+            state.map_or(0.0, |state| state.view_tabs_scroll_px)
         };
-        let next = (start - delta_px).clamp(0, max_px.max(0));
-        if next == start && !revealing {
+        let mut axis = crate::scroll::ScrollAxis::new(start, max_px);
+        let moved = axis.apply(delta_px);
+        if !moved && !revealing {
             return false;
         }
         let entry = self.ui_states.entry(block_id.to_string()).or_default();
         entry.reveal_active_tab = false;
-        entry.view_tabs_scroll_px = next;
+        entry.view_tabs_scroll_px = axis.offset;
         self.mark_dirty(block_id);
         true
     }
@@ -722,20 +725,21 @@ mod tests {
     fn view_tabs_scroll_marks_dirty_when_offset_or_reveal_changes_and_adds_no_empty_state() {
         let mut state = DatabaseFlowState::default();
         // A scroll that stays at offset 0 on a block without view state changes nothing.
-        assert!(!state.scroll_view_tabs("db", 1, 40));
-        assert!(!state.scroll_view_tabs_from("db", 0, 1, 40));
+        assert!(!state.scroll_view_tabs("db", 1.0, 40.0));
+        assert!(!state.scroll_view_tabs_from("db", 0.0, 1.0, 40.0));
         assert_eq!((state.ui_states.len(), state.revision()), (0, 0));
 
         // A view switch starts the reveal of the active tab. The stored offset stays 0.
         state.set_active_view("db", "v-9");
         state.take_dirty_blocks();
         // (delta, changed, stored offset): the first scroll stays at 0 but stops the reveal.
-        for (step, (delta, changed, offset)) in [(1, true, 0), (1, false, 0), (-12, true, 12)]
-            .into_iter()
-            .enumerate()
+        for (step, (delta, changed, offset)) in
+            [(1.0, true, 0.0), (1.0, false, 0.0), (-12.0, true, 12.0)]
+                .into_iter()
+                .enumerate()
         {
             assert_eq!(
-                state.scroll_view_tabs("db", delta, 40),
+                state.scroll_view_tabs("db", delta, 40.0),
                 changed,
                 "step {step}"
             );
@@ -764,10 +768,10 @@ mod tests {
                 s.close_more_views("db");
             }),
             ("scroll_view_tabs", |s| {
-                s.scroll_view_tabs("db", -12, 40);
+                s.scroll_view_tabs("db", -12.0, 40.0);
             }),
             ("scroll_view_tabs_from", |s| {
-                s.scroll_view_tabs_from("db", 0, -12, 40);
+                s.scroll_view_tabs_from("db", 0.0, -12.0, 40.0);
             }),
             ("step_calendar_month", |s| {
                 s.step_calendar_month("db", (2026, 12), 1)

@@ -19,11 +19,20 @@ const FLING_FRICTION: f64 = 3.25;
 const FLING_MIN_VELOCITY: f32 = 20.0;
 const TOUCH_CONTROL_HIT_SIZE: f32 = 44.0;
 
-/// Axis lock for a single touch scroll gesture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TouchScrollAxis {
-    Horizontal,
-    Vertical,
+/// Which scrollable floating popover currently owns a touch stroke under `ModalOverlay`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ModalTouchTarget {
+    #[default]
+    None,
+    CodeLangPicker,
+    SelectPopover,
+}
+
+/// Target of an active inertial touch fling inside a scrollable floating popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PopoverFlingTarget {
+    CodeLangPicker,
+    SelectPopover(String),
 }
 
 /// Stroke-level touch ownership latched at finger-down and held until release so closing a
@@ -41,6 +50,7 @@ impl PlaygroundView {
     pub(crate) fn cancel_flings(&mut self) {
         self.page_scroll_fling = None;
         self.code_scroll_fling = None;
+        self.popover_scroll_fling = None;
         self.edgeless_pan_fling = None;
         self.pdf_viewer.scroll_fling_x = None;
         self.pdf_viewer.scroll_fling_y = None;
@@ -50,7 +60,7 @@ impl PlaygroundView {
         if window.active_touch_count() > 0 {
             self.cancel_flings();
         } else {
-            self.touch_scroll_axis_lock = None;
+            self.scroll_axis_latch.reset_touch();
         }
         let now_ms = self.now_ms(cx);
         let sheet_geom = if self.database_record_sheet.is_some() {
@@ -72,7 +82,7 @@ impl PlaygroundView {
             match (self.mode, gesture) {
                 (PlaygroundMode::Page, TouchGesture::PanStart { origin, .. }) => {
                     self.cancel_flings();
-                    self.touch_scroll_axis_lock = None;
+                    self.scroll_axis_latch.reset_touch();
                     self.touch_selection_menu_open = false;
                     self.edgeless_readonly_selection_target = None;
                     if self.image_resize_drag.as_ref().is_some_and(|d| d.via_touch)
@@ -93,13 +103,13 @@ impl PlaygroundView {
                 }
                 (_, TouchGesture::PanStart { .. } | TouchGesture::PinchStart { .. }) => {
                     self.cancel_flings();
-                    self.touch_scroll_axis_lock = None;
+                    self.scroll_axis_latch.reset_touch();
                     self.touch_selection_menu_open = false;
                     self.edgeless_readonly_selection_target = None;
                 }
                 (PlaygroundMode::Page, TouchGesture::Tap { position, count: 1 }) => {
                     self.cancel_flings();
-                    self.touch_scroll_axis_lock = None;
+                    self.scroll_axis_latch.reset_touch();
                     self.touch_selection_menu_open = false;
                     self.edgeless_readonly_selection_target = None;
                     let (x, y) = (f32::from(position.x), f32::from(position.y));
@@ -149,7 +159,7 @@ impl PlaygroundView {
                 }
                 (PlaygroundMode::Edgeless, TouchGesture::Tap { .. }) => {
                     self.cancel_flings();
-                    self.touch_scroll_axis_lock = None;
+                    self.scroll_axis_latch.reset_touch();
                     self.touch_selection_menu_open = false;
                     self.edgeless_readonly_selection_target = None;
                 }
@@ -275,7 +285,7 @@ impl PlaygroundView {
                         ..
                     },
                 ) => {
-                    self.touch_scroll_axis_lock = None;
+                    self.scroll_axis_latch.reset_touch();
                     if self.active_touch_owner == TouchStrokeOwner::ImageResize {
                         if cancelled {
                             self.cancel_image_resize_drag();
@@ -318,7 +328,7 @@ impl PlaygroundView {
                         ..
                     },
                 ) => {
-                    self.touch_scroll_axis_lock = None;
+                    self.scroll_axis_latch.reset_touch();
                     if cancelled {
                         continue;
                     }
@@ -378,8 +388,9 @@ impl PlaygroundView {
                 cx.notify();
             }
             self.touch_long_press_anchor = None;
-            self.touch_scroll_axis_lock = None;
+            self.scroll_axis_latch.reset_touch();
             self.active_touch_owner = TouchStrokeOwner::None;
+            self.modal_touch_target = ModalTouchTarget::None;
         }
     }
 
@@ -387,7 +398,50 @@ impl PlaygroundView {
         if self.pdf_viewer.is_open() {
             self.page_scroll_fling = None;
             self.code_scroll_fling = None;
+            self.popover_scroll_fling = None;
             self.step_pdf_viewer_flings(now_ms, window);
+            return;
+        }
+        if let Some((target, fling)) = self.popover_scroll_fling.clone() {
+            let next = fling.value_at(now_ms) as f32;
+            let (max_scroll, alive) = match &target {
+                PopoverFlingTarget::CodeLangPicker => {
+                    if let Some(picker) = self.overlays.code_lang_picker_mut() {
+                        let max_s = picker.max_scroll;
+                        picker.scroll_offset = next.clamp(0.0, max_s);
+                        (max_s, true)
+                    } else {
+                        (0.0, false)
+                    }
+                }
+                PopoverFlingTarget::SelectPopover(block_id) => {
+                    if let Some(db_data) = self.database_snapshot_data(block_id) {
+                        let auth = self.flow.database_state.authoring_mut(block_id);
+                        if let Some(ed) = auth
+                            .active_cell
+                            .as_ref()
+                            .filter(|e| matches!(e.col_type.as_str(), "select" | "multi-select"))
+                        {
+                            let max_s = crate::database::select_popover_max_scroll(&db_data, ed);
+                            auth.select_scroll_y = next.clamp(0.0, max_s);
+                            (max_s, true)
+                        } else {
+                            (0.0, false)
+                        }
+                    } else {
+                        (0.0, false)
+                    }
+                }
+            };
+            if !alive
+                || fling.velocity_at(now_ms).abs() <= fling.stop_velocity
+                || next <= 0.0
+                || next >= max_scroll
+            {
+                self.popover_scroll_fling = None;
+            } else {
+                window.request_animation_frame();
+            }
             return;
         }
         if self.database_record_sheet.is_some() {
@@ -398,7 +452,7 @@ impl PlaygroundView {
                     && let Some(fling) = s.scroll_fling
                 {
                     let next = fling.value_at(now_ms) as f32;
-                    let clamped = next.clamp(0.0, max_scroll).round();
+                    let clamped = next.clamp(0.0, max_scroll);
                     s.scroll_y = clamped;
                     if fling.velocity_at(now_ms).abs() <= fling.stop_velocity
                         || next <= 0.0
@@ -415,7 +469,7 @@ impl PlaygroundView {
         }
         if let Some(fling) = self.page_scroll_fling {
             let next = fling.value_at(now_ms) as f32;
-            let clamped = next.clamp(0.0, self.max_scroll).round();
+            let clamped = next.clamp(0.0, self.max_scroll);
             self.scroll_y = clamped;
             if fling.velocity_at(now_ms).abs() <= fling.stop_velocity
                 || next <= 0.0
