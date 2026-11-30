@@ -63,6 +63,30 @@ pub fn min_spatial_index(snapshot: &PageSnapshot) -> Option<String> {
     min_idx
 }
 
+/// Compute a fractional index strictly after `prev` (or the initial key when `prev` is `None`),
+/// propagating `DocError::InvalidState` instead of silently falling back to `"a0"`/`"a1"`.
+pub(super) fn next_index_after(prev: Option<&str>) -> blocksuite_playground_doc::DocResult<String> {
+    blocksuite_playground_doc::fractional_index::generate_key_between(prev, None)
+        .map_err(blocksuite_playground_doc::DocError::InvalidState)
+}
+
+/// Compute a fractional index strictly before `next` (or the initial key when `next` is `None`),
+/// propagating `DocError::InvalidState` instead of silently falling back.
+pub(super) fn prev_index_before(
+    next: Option<&str>,
+) -> blocksuite_playground_doc::DocResult<String> {
+    blocksuite_playground_doc::fractional_index::generate_key_between(None, next)
+        .map_err(blocksuite_playground_doc::DocError::InvalidState)
+}
+
+/// Compute the next fractional index strictly after all existing spatial items in `snapshot`.
+pub(super) fn next_spatial_index(
+    snapshot: &PageSnapshot,
+) -> blocksuite_playground_doc::DocResult<String> {
+    let max_idx = max_spatial_index(snapshot);
+    next_index_after(max_idx.as_deref())
+}
+
 pub(crate) fn find_surface_element<'a>(
     snapshot: &'a PageSnapshot,
     id: &str,
@@ -138,8 +162,12 @@ impl PlaygroundView {
         ids: impl IntoIterator<Item = String>,
         cx: &mut Context<Self>,
     ) {
-        self.edgeless.authoring.selection = ids.into_iter().collect();
-        self.edgeless_element_color_picker = None;
+        let next: std::collections::BTreeSet<String> = ids.into_iter().collect();
+        if self.edgeless.authoring.selection != next {
+            self.edgeless.authoring.selection = next;
+            self.dismiss_edgeless_element_popovers();
+            self.edgeless.authoring.hovered_note_slice = None;
+        }
         cx.notify();
     }
 
@@ -408,6 +436,10 @@ impl PlaygroundView {
                 return true;
             }
             "escape" => {
+                if self.dismiss_edgeless_element_popovers() {
+                    cx.notify();
+                    return true;
+                }
                 let now_ms = self.now_ms(cx);
                 self.edgeless.authoring.tool = EdgelessTool::Select;
                 self.edgeless.authoring.shape_picker_open = false;
@@ -415,6 +447,7 @@ impl PlaygroundView {
                     p.close(now_ms);
                 }
                 self.edgeless.authoring.gesture = None;
+                self.edgeless.authoring.hovered_note_slice = None;
                 self.edgeless.authoring.selection.clear();
                 cx.notify();
                 return true;
@@ -595,6 +628,18 @@ impl PlaygroundView {
                     );
                 }
                 return true;
+            }
+            "tab" if plain_no_shift => {
+                if self.edgeless_add_mindmap_node(true, cx) {
+                    return true;
+                }
+                return false;
+            }
+            "enter" if plain_no_shift => {
+                if self.edgeless_add_mindmap_node(false, cx) {
+                    return true;
+                }
+                return false;
             }
             "backspace" | "delete" => {
                 self.edgeless_delete_selection(cx);
@@ -2276,7 +2321,7 @@ mod tests {
                         page.add_surface_element(
                             &sid,
                             "rot-sq",
-                            "z8",
+                            "b08",
                             SurfaceElementSpec::Shape {
                                 shape_type: "rect".into(),
                                 xywh: "[360,120,120,120]".into(),
@@ -2301,7 +2346,7 @@ mod tests {
                         page.add_surface_element(
                             &sid,
                             "rot-rect",
-                            "z9",
+                            "b09",
                             SurfaceElementSpec::Shape {
                                 shape_type: "rect".into(),
                                 xywh: "[100,100,200,40]".into(),
@@ -2321,7 +2366,7 @@ mod tests {
                         page.add_surface_element(
                             &sid,
                             "bg-txt",
-                            "z7",
+                            "b07",
                             SurfaceElementSpec::Shape {
                                 shape_type: "rect".into(),
                                 xywh: "[500,130,80,220]".into(),
@@ -2343,7 +2388,7 @@ mod tests {
                         page.add_surface_element(
                             &sid,
                             "rot-txt",
-                            "z8",
+                            "b08",
                             SurfaceElementSpec::Text {
                                 seed: 23,
                                 text: "ABCDEFGH".into(),

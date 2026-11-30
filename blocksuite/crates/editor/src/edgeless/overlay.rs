@@ -1,18 +1,17 @@
 //! Screen-space selection frame, handles, marquee, live creation previews, and inline label editor overlay.
 
-use blocksuite_playground_doc::read::ConnectorMode;
 use ui::{
-    AnyElement, BorderStyle, Bounds, Corners, Edges, Hsla, PathBuilder, Pixels, Point, canvas, div,
-    point, prelude::*, px, size,
+    AnyElement, Bounds, Hsla, PathBuilder, Pixels, Point, canvas, div, point, prelude::*, px, size,
 };
 
 use crate::theme::{Palette, PlaygroundTheme};
 
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessCamera, EdgelessGesture, HandleKind,
-    ResizeMode, SnapGuideLine, SpatialItemKind, compute_edgeless_drag_snap, constrain_shift_square,
-    format_rotation_hud, format_size_hud, hovered_frame_for_drag, normalized_rect,
-    overlay_label::build_inline_label_editor_overlay, rotate_point_around,
+    ResizeMode, SnapGuideLine, SpatialItemKind, build_connector_preview,
+    compute_edgeless_drag_snap, constrain_shift_square, format_rotation_hud, format_size_hud,
+    hovered_frame_for_drag, normalized_rect, overlay_label::build_inline_label_editor_overlay,
+    rotate_point_around,
 };
 
 /// Screen-space selection frame, 8 resize handles, rotation handle, connector endpoint handles,
@@ -124,15 +123,17 @@ pub fn build_edgeless_authoring_overlay(
             elements.push(box_el.into_any_element());
         }
 
-        if authoring.inline_edit.is_none() {
+        if authoring.inline_edit.is_none() && !authoring.selection_is_locked() {
             // Circular endpoint drag handles for a single selected connector.
             if let Some(single) = authoring.single_selected()
                 && single.kind == SpatialItemKind::Connector
                 && single.polyline.len() >= 2
+                && let (Some(&start_pt), Some(&end_pt)) =
+                    (single.polyline.first(), single.polyline.last())
             {
                 let endpoints = [
-                    (HandleKind::ConnectorStart, single.polyline[0]),
-                    (HandleKind::ConnectorEnd, *single.polyline.last().unwrap()),
+                    (HandleKind::ConnectorStart, start_pt),
+                    (HandleKind::ConnectorEnd, end_pt),
                 ];
                 for (kind, (wx, wy)) in endpoints {
                     let sp = camera.world_to_screen(point(px(wx), px(wy)), vp_origin);
@@ -270,6 +271,23 @@ pub fn build_edgeless_authoring_overlay(
                         r_el.snapshot(HandleKind::Rotate.snapshot_id(), Some(EDGELESS_VIEWPORT_ID));
                 }
                 elements.push(r_el.into_any_element());
+            }
+
+            // Four-way `auto-complete` quick-connect arrows around a single selected unlocked Shape
+            // (suppressed for MindMap member nodes, which use MindMap `+` / `Tab` / `Enter`).
+            if authoring.gesture.is_none()
+                && let Some(single) = authoring.single_selected()
+                && single.kind == SpatialItemKind::Shape
+                && !single.in_mindmap
+            {
+                elements.extend(super::build_auto_complete_arrows(
+                    single,
+                    camera,
+                    viewport_width,
+                    viewport_height,
+                    brand,
+                    palette.panel,
+                ));
             }
         }
 
@@ -583,6 +601,35 @@ pub fn build_edgeless_authoring_overlay(
                 white,
             ));
         }
+        Some(EdgelessGesture::QuickConnect {
+            source_id,
+            direction,
+            source_world,
+            current_world,
+            target_id,
+            target_port,
+            target_world,
+            dragged,
+            ..
+        }) if *dragged => {
+            let end_w = target_world.unwrap_or(*current_world);
+            elements.push(build_connector_preview(
+                authoring.connector_mode,
+                Some(source_id.as_str()),
+                Some(direction.source_port()),
+                *source_world,
+                target_id.as_deref(),
+                *target_port,
+                end_w,
+                true,
+                target_id.is_some(),
+                &authoring.painted_items,
+                camera,
+                vp_origin,
+                brand,
+                white,
+            ));
+        }
         Some(EdgelessGesture::DrawStroke {
             highlighter,
             points_world,
@@ -593,15 +640,15 @@ pub fn build_edgeless_authoring_overlay(
                     camera.world_to_screen(point(px(wx as f32), px(wy as f32)), vp_origin)
                 })
                 .collect();
-            let width = if *highlighter {
-                (22.0 * camera.zoom).max(4.0)
-            } else {
-                (4.0 * camera.zoom).max(2.0)
-            };
+            let stroke_w = authoring.active_stroke_width(*highlighter) as f32;
+            let width = (stroke_w * camera.zoom).max(if *highlighter { 4.0 } else { 2.0 });
+            let base_color = theme
+                .css_color(authoring.active_stroke_color(*highlighter))
+                .unwrap_or(palette.text_primary);
             let color = if *highlighter {
-                ui::rgba(0x84cfff70).into()
+                base_color.opacity(0.42)
             } else {
-                palette.text_primary
+                base_color
             };
             elements.push(
                 canvas(
@@ -672,82 +719,4 @@ fn build_creation_rect_preview(
         .border_color(brand)
         .rounded(px(4.0))
         .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_connector_preview(
-    mode: ConnectorMode,
-    source_id: Option<&str>,
-    source_port: Option<[f64; 2]>,
-    source_world: (f32, f32),
-    target_id: Option<&str>,
-    target_port: Option<[f64; 2]>,
-    target_world: (f32, f32),
-    highlight_start: bool,
-    highlight_end: bool,
-    items: &[super::SpatialItemInfo],
-    camera: EdgelessCamera,
-    vp_origin: Point<Pixels>,
-    brand: Hsla,
-    white: Hsla,
-) -> AnyElement {
-    let pts_screen: Vec<Point<Pixels>> = crate::surface::preview_connector_polyline(
-        mode,
-        source_id,
-        source_port,
-        source_world,
-        target_id,
-        target_port,
-        target_world,
-        items,
-    )
-    .into_iter()
-    .map(|(wx, wy)| camera.world_to_screen(point(px(wx), px(wy)), vp_origin))
-    .collect();
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            if pts_screen.len() < 2 {
-                return;
-            }
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let mut pb = PathBuilder::stroke(px(2.0));
-            let first = point(
-                px(ox + f32::from(pts_screen[0].x)),
-                px(oy + f32::from(pts_screen[0].y)),
-            );
-            pb.move_to(first);
-            for p in &pts_screen[1..] {
-                pb.line_to(point(px(ox + f32::from(p.x)), px(oy + f32::from(p.y))));
-            }
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, brand);
-            }
-            let last_raw = *pts_screen.last().unwrap();
-            let last = point(
-                px(ox + f32::from(last_raw.x)),
-                px(oy + f32::from(last_raw.y)),
-            );
-            for (pt, highlight) in [(first, highlight_start), (last, highlight_end)] {
-                if highlight {
-                    let ring = Bounds::new(
-                        point(pt.x - px(5.0), pt.y - px(5.0)),
-                        size(px(10.0), px(10.0)),
-                    );
-                    window.paint_quad(ui::quad(
-                        ring,
-                        Corners::all(px(5.0)),
-                        white,
-                        Edges::all(px(2.0)),
-                        brand,
-                        BorderStyle::Solid,
-                    ));
-                }
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-    .into_any_element()
 }

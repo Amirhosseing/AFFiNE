@@ -6,19 +6,18 @@ use blocksuite_playground_doc::read::{BlockContent, BlockNode, NoteDisplayMode};
 use ui::Window;
 
 use crate::{
-    block_flow::{BlockFlow, FlowInput, InlineAlign, InlineBaseline, InlineStyle, layout_inline},
+    block_flow::{BlockFlow, FlowInput},
     surface::{SurfaceLayout, layout_surface_in_doc},
-    theme::FONT_SANS,
 };
 
 use super::canvas::edgeless_text_color_override;
 use super::{
-    CachedNoteFlow, CachedSurfaces, EdgelessCanvasState, EdgelessRenderInput, FRAME_TITLE_GAP,
-    FRAME_TITLE_HEIGHT, Layers, NOTE_CARD_PADDING, PaintEdgelessText, PaintFrame, PaintItem,
-    PaintNote, PaintSurfaceBlock, SpatialItemInfo, SpatialItemKind, WorldRect,
-    is_spatial_surface_block, note_border_radius, note_border_style, note_collapse, note_scale,
-    note_shadow_type, parse_xywh, prepare_surface_block, prop_bool, prop_f32,
-    resolve_edgeless_color, rotated_bounds, spatial_blocks, world_bounds, world_rect,
+    CachedNoteFlow, CachedSurfaces, EdgelessCanvasState, EdgelessRenderInput, Layers,
+    NOTE_CARD_PADDING, PaintEdgelessText, PaintFrame, PaintItem, PaintNote, PaintSurfaceBlock,
+    SpatialItemInfo, SpatialItemKind, WorldRect, is_spatial_surface_block, note_border_radius,
+    note_border_style, note_collapse, note_scale, note_shadow_type, parse_xywh,
+    prepare_surface_block, prop_bool, prop_f32, resolve_edgeless_color, rotated_bounds,
+    spatial_blocks, world_bounds, world_rect,
 };
 
 /// Collects child element ids listed as `true` in a frame block's `prop:childElementIds`.
@@ -64,6 +63,7 @@ pub fn prepare_edgeless_scene(
         let mut active_notes = Vec::new();
         let mut active_texts = Vec::new();
         let mut active_surface_blocks = Vec::new();
+        let mut next_page_order = 1usize;
 
         for child in spatial_blocks(root) {
             match &child.content {
@@ -72,76 +72,15 @@ pub fn prepare_edgeless_scene(
                         if let Some(ov) = live_overrides.get(&child.id) {
                             rect = ov.rect;
                         }
-                        let fill = child
-                            .props
-                            .get("prop:background")
-                            .and_then(|v| resolve_edgeless_color(v, input.theme))
-                            .filter(|c| !c.is_transparent());
-                        let title_text = if title.plain.is_empty() {
-                            "Frame"
-                        } else {
-                            title.plain.as_str()
-                        };
-                        let zoom = state.camera.zoom.max(0.1);
-                        let inv_zoom = 1.0 / zoom;
-                        let title_color = if input.theme.mode() == ui_tokens::ThemeMode::Dark {
-                            input.theme.palette().text_primary
-                        } else {
-                            input
-                                .theme
-                                .css_var("--affine-v2-edgeless-frame-fontColor-font")
-                                .unwrap_or(input.theme.palette().text_primary)
-                        };
-                        let title_style = InlineStyle::new(FONT_SANS, 14.0, 500.0, title_color);
-                        let max_screen_w = (rect.w * zoom).max(80.0);
-                        let inner_title_w = (max_screen_w - 8.0).max(20.0);
-                        let truncated = crate::block_flow::truncate_to_width(
-                            window,
-                            title_text,
-                            &title_style,
-                            inner_title_w,
-                        );
-                        let title_inline = Rc::new(layout_inline(
-                            &truncated.text,
-                            &title_style,
-                            max_screen_w,
-                            FRAME_TITLE_HEIGHT,
-                            InlineBaseline::Of(&title_style),
-                            InlineAlign::Left,
+                        let idx = frames.len();
+                        frames.push(super::scene_headers::prepare_paint_frame(
+                            child,
+                            title.plain.as_str(),
+                            rect,
+                            state.camera.zoom.max(0.1),
+                            input,
                             window,
                         ));
-                        let pill_screen_w = (title_inline.content_width() + 8.0)
-                            .min(max_screen_w)
-                            .max(28.0);
-                        let pill_screen_h = FRAME_TITLE_HEIGHT;
-                        let pill_world_w = pill_screen_w * inv_zoom;
-                        let pill_world_h = pill_screen_h * inv_zoom;
-                        let pill_world_gap = FRAME_TITLE_GAP * inv_zoom;
-                        let title_pill_rect = WorldRect::new(
-                            rect.x,
-                            rect.y - pill_world_h - pill_world_gap,
-                            pill_world_w,
-                            pill_world_h,
-                        );
-                        let index = child
-                            .props
-                            .get("prop:index")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("a0")
-                            .to_string();
-                        let frame_children = collect_frame_children(child);
-                        let idx = frames.len();
-                        frames.push(PaintFrame {
-                            id: child.id.clone(),
-                            title: title_text.to_string(),
-                            index,
-                            frame_children,
-                            rect,
-                            title_inline,
-                            title_pill_rect,
-                            title_pill_screen_size: (pill_screen_w, pill_screen_h),
-                            fill,
-                        });
                         spatial_order.push((child.id.clone(), PaintItem::Frame(idx)));
                     }
                 }
@@ -231,6 +170,18 @@ pub fn prepare_edgeless_scene(
                         .and_then(|v| v.as_str())
                         .unwrap_or("a0")
                         .to_string();
+                    let locked = prop_bool(child, "prop:lockedBySelf", false);
+                    let page_order_badge = (*display_mode != NoteDisplayMode::EdgelessOnly)
+                        .then(|| {
+                            let order_num = next_page_order;
+                            next_page_order += 1;
+                            state.authoring.selection.contains(&child.id).then(|| {
+                                super::scene_headers::prepare_note_order_badge(
+                                    order_num, input, window,
+                                )
+                            })
+                        })
+                        .flatten();
                     let idx = notes.len();
                     notes.push(PaintNote {
                         id: child.id.clone(),
@@ -242,6 +193,8 @@ pub fn prepare_edgeless_scene(
                         shadows,
                         fill,
                         layout,
+                        locked,
+                        page_order_badge,
                     });
                     spatial_order.push((child.id.clone(), PaintItem::Note(idx)));
                 }
@@ -393,6 +346,7 @@ pub fn prepare_edgeless_scene(
                 .surface_block_flows
                 .retain(|id, _| active_surface_blocks.contains(id));
         }
+        super::scene_headers::apply_nested_frame_title_offsets(&mut frames, state.camera.zoom);
     }
 
     let key = (input.doc_rev, input.theme, input.env_rev);
@@ -524,16 +478,25 @@ pub fn prepare_edgeless_scene(
                     .collect();
             let mut direct_parent_group: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
+            let mut mindmap_member_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for (_, elements) in &surface_nodes {
                 for el in *elements {
-                    if let blocksuite_playground_doc::read::SurfaceElementKind::Group {
-                        children,
-                        ..
-                    } = &el.kind
-                    {
-                        for cid in children {
-                            direct_parent_group.insert(cid.clone(), el.id.clone());
+                    match &el.kind {
+                        blocksuite_playground_doc::read::SurfaceElementKind::Group {
+                            children,
+                            ..
+                        } => {
+                            for cid in children {
+                                direct_parent_group.insert(cid.clone(), el.id.clone());
+                            }
                         }
+                        blocksuite_playground_doc::read::SurfaceElementKind::Mindmap(mm) => {
+                            for nid in mm.nodes.keys() {
+                                mindmap_member_ids.insert(nid.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -567,7 +530,9 @@ pub fn prepare_edgeless_scene(
                             frame_children: f.frame_children.clone(),
                             group_children: Vec::new(),
                             parent_group_id: resolve_outermost_group(&f.id),
-                            title_pill_rect: Some(f.title_pill_rect),
+                            title_pill_rect: (!f.title_hidden).then_some(f.title_pill_rect),
+                            locked: f.locked,
+                            in_mindmap: false,
                         });
                     }
                     PaintItem::Note(i) => {
@@ -587,6 +552,8 @@ pub fn prepare_edgeless_scene(
                             group_children: Vec::new(),
                             parent_group_id: resolve_outermost_group(&n.id),
                             title_pill_rect: None,
+                            locked: n.locked,
+                            in_mindmap: false,
                         });
                     }
                     PaintItem::Text(i) => {
@@ -606,6 +573,11 @@ pub fn prepare_edgeless_scene(
                             group_children: Vec::new(),
                             parent_group_id: resolve_outermost_group(&t.id),
                             title_pill_rect: None,
+                            locked: input
+                                .snapshot
+                                .block(&t.id)
+                                .is_some_and(|n| prop_bool(n, "prop:lockedBySelf", false)),
+                            in_mindmap: false,
                         });
                     }
                     PaintItem::SurfaceBlock(i) => {
@@ -625,6 +597,11 @@ pub fn prepare_edgeless_scene(
                             group_children: Vec::new(),
                             parent_group_id: resolve_outermost_group(&b.id),
                             title_pill_rect: None,
+                            locked: input
+                                .snapshot
+                                .block(&b.id)
+                                .is_some_and(|n| prop_bool(n, "prop:lockedBySelf", false)),
+                            in_mindmap: false,
                         });
                     }
                     PaintItem::Surface(l, i) => {
@@ -721,6 +698,8 @@ pub fn prepare_edgeless_scene(
                             group_children,
                             parent_group_id,
                             title_pill_rect: None,
+                            locked: el.locked_by_self,
+                            in_mindmap: mindmap_member_ids.contains(&el.id),
                         });
                     }
                 }
@@ -741,10 +720,9 @@ pub fn prepare_edgeless_scene(
     let painted_items = if !frames.is_empty()
         && painted_items.iter().any(|item| {
             item.kind == SpatialItemKind::Frame
-                && frames
-                    .iter()
-                    .find(|f| f.id == item.id)
-                    .is_some_and(|f| item.title_pill_rect != Some(f.title_pill_rect))
+                && frames.iter().find(|f| f.id == item.id).is_some_and(|f| {
+                    item.title_pill_rect != (!f.title_hidden).then_some(f.title_pill_rect)
+                })
         }) {
         let updated: Vec<SpatialItemInfo> = painted_items
             .iter()
@@ -753,7 +731,7 @@ pub fn prepare_edgeless_scene(
                 if item.kind == SpatialItemKind::Frame
                     && let Some(f) = frames.iter().find(|f| f.id == item.id)
                 {
-                    item.title_pill_rect = Some(f.title_pill_rect);
+                    item.title_pill_rect = (!f.title_hidden).then_some(f.title_pill_rect);
                 }
                 item
             })

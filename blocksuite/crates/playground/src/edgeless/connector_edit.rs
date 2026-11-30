@@ -1,7 +1,6 @@
 //! Connector creation, endpoint handle dragging/rebinding, and label geometry helpers.
 
 use blocksuite_playground_doc::{
-    fractional_index::generate_key_between,
     read::{ConnectorMode, SurfaceConnector, SurfaceElementKind, TextAlign},
     schema::{ConnectorEndpointSpec, SurfaceElementSpec},
 };
@@ -14,10 +13,7 @@ use crate::{
     theme::ThemeMode,
 };
 
-use super::{
-    EdgelessGesture, EdgelessTool, HandleKind, SpatialItemKind, find_surface_element,
-    max_spatial_index,
-};
+use super::{EdgelessGesture, EdgelessTool, HandleKind, SpatialItemKind, find_surface_element};
 
 /// Sample the routed connector polyline at `distance` (`0.0..=1.0`), matching
 /// `surface::paint`'s `route.point_at_distance(mode, distance)`.
@@ -147,12 +143,14 @@ impl PlaygroundView {
             cx.notify();
             return;
         }
-        let next_idx = self
+        let Ok(next_idx) = self
             .snapshot
             .as_deref()
-            .and_then(max_spatial_index)
-            .and_then(|m| generate_key_between(Some(&m), None).ok())
-            .unwrap_or_else(|| "a0".to_string());
+            .map(super::next_spatial_index)
+            .unwrap_or_else(|| super::next_index_after(None))
+        else {
+            return;
+        };
         let seed = (self.edgeless.authoring.next_id_seq as i32 + 31) * 89;
         let cid = self.page().map(|p| p.client_id());
         let id_opt = cid.map(|c| self.edgeless.authoring.next_id("conn", c));

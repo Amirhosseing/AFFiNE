@@ -3,6 +3,7 @@ mod export;
 mod structure;
 mod surface;
 mod surface_frame;
+mod surface_mindmap;
 mod table_cell;
 mod table_cell_ops;
 mod workspace;

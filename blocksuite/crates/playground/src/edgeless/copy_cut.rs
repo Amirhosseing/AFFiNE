@@ -3,19 +3,18 @@
 use std::collections::{BTreeSet, HashMap};
 
 use blocksuite_playground_doc::{
-    fractional_index::generate_key_between,
     read::{BlockContent, BlockNode, PageSnapshot, RichText, SurfaceElement},
-    session::PastedBlockNode,
+    session::{PastedBlockNode, any_to_normalized_json},
 };
 use serde_json::{Map, Value, json};
 use ui::{ClipboardItem, Context};
-use y_octo::{Any, SessionValue, TextDeltaOp, TextInsert};
+use y_octo::{SessionValue, TextDeltaOp, TextInsert};
 
 use crate::PlaygroundView;
 
 use super::{
-    DragItemInitial, SpatialItemKind, find_block, find_surface_element, max_spatial_index, paste,
-    paste_convert,
+    DragItemInitial, SpatialItemKind, find_block, find_surface_element, max_spatial_index,
+    next_index_after, paste, paste_convert,
 };
 
 impl PlaygroundView {
@@ -122,9 +121,10 @@ impl PlaygroundView {
 
         let mut remapped_elems: Vec<(String, Vec<(String, SessionValue)>)> =
             Vec::with_capacity(surface_elems.len());
-        for (i, (elem, new_id)) in surface_elems.iter().zip(&assigned_elem_ids).enumerate() {
-            let next_idx = generate_key_between(prev_index.as_deref(), None)
-                .unwrap_or_else(|_| format!("z{i}"));
+        for (elem, new_id) in surface_elems.iter().zip(&assigned_elem_ids) {
+            let Ok(next_idx) = next_index_after(prev_index.as_deref()) else {
+                return false;
+            };
             prev_index = Some(next_idx.clone());
             let entries = paste_convert::remap_surface_element_with_offset(
                 elem, new_id, &next_idx, dx, dy, &id_map,
@@ -274,7 +274,7 @@ fn rich_text_to_delta_json(rt: &RichText) -> Value {
             {
                 let mut attr_map = Map::new();
                 for (k, v) in attrs {
-                    attr_map.insert(k.clone(), any_to_json(v));
+                    attr_map.insert(k.clone(), any_to_normalized_json(v));
                 }
                 item.insert("attributes".to_string(), Value::Object(attr_map));
             }
@@ -282,28 +282,6 @@ fn rich_text_to_delta_json(rt: &RichText) -> Value {
         }
     }
     json!({ "delta": ops })
-}
-
-fn any_to_json(v: &Any) -> Value {
-    match v {
-        Any::Null | Any::Undefined => Value::Null,
-        Any::True => Value::Bool(true),
-        Any::False => Value::Bool(false),
-        Any::Integer(i) => json!(*i),
-        Any::BigInt64(i) => json!(*i),
-        Any::Float32(f) => {
-            serde_json::Number::from_f64(f64::from(f.0)).map_or(Value::Null, Value::Number)
-        }
-        Any::Float64(f) => serde_json::Number::from_f64(f.0).map_or(Value::Null, Value::Number),
-        Any::String(s) => Value::String(s.clone()),
-        Any::Binary(b) => Value::Array(b.iter().map(|x| json!(*x)).collect()),
-        Any::Array(arr) => Value::Array(arr.iter().map(any_to_json).collect()),
-        Any::Object(obj) => Value::Object(
-            obj.iter()
-                .map(|(k, val)| (k.clone(), any_to_json(val)))
-                .collect(),
-        ),
-    }
 }
 
 fn surface_element_to_json(el: &SurfaceElement) -> Value {

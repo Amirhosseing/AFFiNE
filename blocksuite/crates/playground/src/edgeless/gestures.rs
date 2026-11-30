@@ -9,8 +9,7 @@ use crate::{PlaygroundView, TOPBAR_HEIGHT, editor_session::DocumentSelection};
 
 use super::{
     DragItemInitial, EdgelessGesture, EdgelessTool, HandleKind, NOTE_CARD_PADDING, SpatialItemKind,
-    find_surface_element, label_editor_text_origin, layout_label_editor_paragraph, normalized_rect,
-    point_in_rotated_rect, rotate_point_around,
+    find_surface_element, normalized_rect, point_in_rotated_rect, rotate_point_around,
 };
 
 impl PlaygroundView {
@@ -21,6 +20,10 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         self.editor_focus.focus(window, cx);
+        if self.dismiss_edgeless_element_popovers() {
+            cx.notify();
+        }
+        self.edgeless.authoring.hovered_note_slice = None;
         if self.doc_panel_tab.is_some() {
             self.doc_panel_tab = None;
             cx.notify();
@@ -161,6 +164,33 @@ impl PlaygroundView {
 
         match self.edgeless.authoring.tool {
             EdgelessTool::Select => {
+                // 0. Check 4-way `auto-complete` quick-connect arrows on a single selected unlocked Shape.
+                if self.edgeless.authoring.inline_edit.is_none()
+                    && let Some(single) = self.edgeless.authoring.single_selected().cloned()
+                    && let Some(dir) = super::hit_test_auto_complete_arrow(
+                        &single,
+                        event.position,
+                        vp_origin,
+                        self.edgeless.camera,
+                    )
+                    && let Some(surface_id) = single.surface_id.clone()
+                {
+                    let src_world = dir.source_world_anchor(single.rect);
+                    self.edgeless.authoring.gesture = Some(EdgelessGesture::QuickConnect {
+                        source_id: single.id,
+                        source_surface_id: surface_id,
+                        direction: dir,
+                        source_world: src_world,
+                        start_screen: event.position,
+                        current_world: (wx, wy),
+                        target_id: None,
+                        target_port: None,
+                        target_world: None,
+                        dragged: false,
+                    });
+                    cx.notify();
+                    return;
+                }
                 // 1. Check active selection handles first.
                 let vp_w = self.window_size.0.max(1.0);
                 let vp_h = (self.window_size.1 - TOPBAR_HEIGHT).max(1.0);
@@ -455,6 +485,10 @@ impl PlaygroundView {
                 .edgeless
                 .authoring
                 .snap_connector_port(wx, wy, zoom, fixed_id.as_deref()),
+            Some(EdgelessGesture::QuickConnect { source_id, .. }) => self
+                .edgeless
+                .authoring
+                .snap_connector_port(wx, wy, zoom, Some(source_id.as_str())),
             _ => None,
         };
 
@@ -481,6 +515,32 @@ impl PlaygroundView {
         };
 
         match self.edgeless.authoring.gesture.as_mut() {
+            Some(EdgelessGesture::QuickConnect {
+                start_screen,
+                current_world,
+                target_id,
+                target_port,
+                target_world,
+                dragged,
+                ..
+            }) => {
+                let dx = f32::from(event.position.x) - f32::from(start_screen.x);
+                let dy = f32::from(event.position.y) - f32::from(start_screen.y);
+                if dx.hypot(dy) >= 5.0 {
+                    *dragged = true;
+                }
+                *current_world = (wx, wy);
+                if let Some((tid, tport, tw)) = conn_snap {
+                    *target_id = Some(tid);
+                    *target_port = Some(tport);
+                    *target_world = Some(tw);
+                } else {
+                    *target_id = None;
+                    *target_port = None;
+                    *target_world = None;
+                }
+                cx.notify();
+            }
             Some(EdgelessGesture::Pan {
                 start_screen,
                 last_screen,
@@ -623,6 +683,33 @@ impl PlaygroundView {
 
         let vp_w = self.window_size.0.max(1.0);
         let vp_h = (self.window_size.1 - TOPBAR_HEIGHT).max(1.0);
+        let next_slice_hover = if !self.is_edgeless_write_readonly()
+            && self.edgeless.authoring.gesture.is_none()
+            && self.edgeless.authoring.inline_edit.is_none()
+            && let Some(snap) = self.snapshot.as_deref()
+            && let Some(single) = self.edgeless.authoring.single_selected()
+            && single.kind == SpatialItemKind::Note
+            && !single.locked
+            && let Some(layout) = self.edgeless.cached_block_layout(&single.id, true)
+        {
+            super::hit_test_note_slice_gap(
+                snap,
+                single,
+                &layout,
+                event.position,
+                vp_origin,
+                self.edgeless.camera,
+                vp_w,
+            )
+            .map(|idx| (single.id.clone(), idx))
+        } else {
+            None
+        };
+        if self.edgeless.authoring.hovered_note_slice != next_slice_hover {
+            self.edgeless.authoring.hovered_note_slice = next_slice_hover;
+            cx.notify();
+        }
+
         let next_cursor = self.edgeless.authoring.cursor_for_pointer(
             event.position,
             vp_origin,
@@ -644,7 +731,7 @@ impl PlaygroundView {
         let ids = self.expand_selection_with_containers(&self.edgeless.authoring.selection);
         let mut out = Vec::new();
         for item in self.edgeless.authoring.painted_items.iter() {
-            if !ids.contains(&item.id) {
+            if !ids.contains(&item.id) || item.locked {
                 continue;
             }
             let mut points = None;
@@ -688,78 +775,5 @@ impl PlaygroundView {
             });
         }
         out
-    }
-
-    /// Return whether window coordinates `(sx, sy)` hit the active Edgeless inline label editor.
-    pub(crate) fn edgeless_point_in_label_editor(&self, sx: f32, sy: f32, window: &Window) -> bool {
-        let Some(ed) = self.edgeless.authoring.label_editor() else {
-            return false;
-        };
-        let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
-        let wp = self
-            .edgeless
-            .camera
-            .screen_to_world(point(px(sx), px(sy)), vp_origin);
-        let wx = f32::from(wp.x);
-        let wy = f32::from(wp.y);
-        if ed.target.rotates_in_place() {
-            point_in_rotated_rect(wx, wy, ed.world_rect, ed.effective_rotate_deg())
-        } else {
-            let pt = point(px(sx), px(sy));
-            self.edgeless_label_screen_bounds(window)
-                .is_some_and(|b| b.contains(&pt))
-                || point_in_rotated_rect(wx, wy, ed.world_rect, 0.0)
-        }
-    }
-
-    /// Hit-test the UTF-16 caret offset and whether `(sx, sy)` lies inside the painted
-    /// selection highlight of the active Edgeless label editor.
-    pub(crate) fn hit_label_editor_at(
-        &self,
-        sx: f32,
-        sy: f32,
-        window: &mut Window,
-    ) -> Option<(usize, bool)> {
-        let bounds = self.edgeless_label_layout_screen_bounds(window);
-        let ed = self.edgeless.authoring.label_editor()?;
-        let res = bounds
-            .and_then(|b| {
-                let zoom = self.edgeless.camera.zoom;
-                let laid_out = layout_label_editor_paragraph(
-                    ed,
-                    f32::from(b.size.width),
-                    zoom,
-                    self.theme,
-                    window,
-                )?;
-                let (ox, oy) = label_editor_text_origin(
-                    ed,
-                    f32::from(b.size.height),
-                    f32::from(laid_out.size().height),
-                    zoom,
-                );
-                let rot = ed.effective_rotate_deg();
-                let (ux, uy) = if rot.abs() > 1e-4 {
-                    let cx_s = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
-                    let cy_s = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
-                    rotate_point_around(sx, sy, cx_s, cy_s, -rot)
-                } else {
-                    (sx, sy)
-                };
-                let local_pt = point(px(ux) - b.origin.x - px(ox), px(uy) - b.origin.y - px(oy));
-                let off = laid_out.hit_test(local_pt).utf16_offset as usize;
-                let in_sel = !ed.composing()
-                    && !ed.input.selection.is_empty()
-                    && laid_out
-                        .selection_rects(
-                            ed.input.selection.start as u64,
-                            ed.input.selection.end as u64,
-                        )
-                        .iter()
-                        .any(|r| r.contains(&local_pt));
-                Some((off, in_sel))
-            })
-            .unwrap_or_else(|| (ed.input.text.encode_utf16().count(), false));
-        Some(res)
     }
 }

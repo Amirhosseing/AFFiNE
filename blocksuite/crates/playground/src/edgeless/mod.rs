@@ -1,21 +1,33 @@
 //! PlaygroundView glue for `blocksuite_editor::edgeless`.
 
+mod align_ops;
 mod commands;
 mod commit;
 mod connector_edit;
 mod copy_cut;
+#[cfg(test)]
+mod edgeless_guards_tests;
+#[cfg(test)]
+mod edgeless_toolbar_tests;
 mod element_toolbar;
 mod gestures;
 mod group_ops;
 mod inline_edit;
+mod label_hit;
+mod mindmap_ops;
+mod note_slicer;
 mod paste;
 pub(crate) mod paste_convert;
+mod quick_connect;
+mod remote_presence;
 mod shape_picker;
 
 pub use blocksuite_editor::edgeless::*;
 
 pub(crate) use commands::find_surface_element;
-use commands::{find_block, max_spatial_index};
+use commands::{
+    find_block, max_spatial_index, next_index_after, next_spatial_index, prev_index_before,
+};
 
 impl EdgelessToolbarHost for crate::PlaygroundView {
     fn edgeless_active_tool(&self) -> EdgelessTool {
@@ -42,9 +54,59 @@ impl EdgelessToolbarHost for crate::PlaygroundView {
     ) {
         crate::PlaygroundView::edgeless_select_tool(self, tool, window, cx);
     }
+
+    fn edgeless_set_brush_color(
+        &mut self,
+        highlighter: bool,
+        color: String,
+        _window: &mut ui::Window,
+        cx: &mut ui::Context<Self>,
+    ) {
+        if highlighter {
+            self.edgeless.authoring.highlighter_color = color;
+        } else {
+            self.edgeless.authoring.brush_color = color;
+        }
+        cx.notify();
+    }
+
+    fn edgeless_set_brush_width(
+        &mut self,
+        highlighter: bool,
+        width: f64,
+        _window: &mut ui::Window,
+        cx: &mut ui::Context<Self>,
+    ) {
+        if highlighter {
+            self.edgeless.authoring.highlighter_width = width;
+        } else {
+            self.edgeless.authoring.brush_width = width;
+        }
+        cx.notify();
+    }
 }
 
 impl crate::PlaygroundView {
+    /// True when Edgeless canvas writes and authoring mutations are disabled.
+    pub(crate) fn is_edgeless_write_readonly(&self) -> bool {
+        self.edgeless_readonly
+    }
+
+    /// True when Page-mode block writes are disabled.
+    pub(crate) fn is_page_write_readonly(&self) -> bool {
+        self.page_readonly
+    }
+
+    /// Dismiss any open `element_toolbar` color picker or secondary sub-menu popover.
+    /// Returns `true` if a popover was open and dismissed.
+    pub(crate) fn dismiss_edgeless_element_popovers(&mut self) -> bool {
+        let had = self.edgeless_element_color_picker.is_some()
+            || self.edgeless.authoring.open_sub_menu.is_some();
+        self.edgeless_element_color_picker = None;
+        self.edgeless.authoring.open_sub_menu = None;
+        had
+    }
+
     /// Transform window coordinates `(x, y)` into an inline-edited Edgeless Note/EdgelessText
     /// block's local flow coordinates `(flow_x, flow_y)` when `(x, y)` lies inside the card.
     pub(crate) fn edgeless_screen_to_spatial_flow(
@@ -76,6 +138,73 @@ impl crate::PlaygroundView {
         let flow_x = (lx - info.rect.x) / info.scale - pad;
         let flow_y = (ly - info.rect.y) / info.scale - pad;
         Some((flow_x, flow_y))
+    }
+
+    pub(super) fn create_edgeless_text_at(
+        &mut self,
+        wx: f32,
+        wy: f32,
+        window: &mut ui::Window,
+        cx: &mut ui::Context<Self>,
+    ) {
+        if self.is_edgeless_write_readonly() {
+            return;
+        }
+        let now_ms = self.now_ms(cx) as u64;
+        let Ok(next_idx) = self
+            .snapshot
+            .as_deref()
+            .map(next_spatial_index)
+            .unwrap_or_else(|| next_index_after(None))
+        else {
+            return;
+        };
+        let cid = self.page().map(|p| p.client_id());
+        let ids = cid.map(|c| {
+            (
+                self.edgeless.authoring.next_id("edgeless-text", c),
+                self.edgeless.authoring.next_id("para", c),
+            )
+        });
+        let Some((text_id, para_id)) = ids else {
+            return;
+        };
+        let text_id_clone = text_id.clone();
+        let para_id_clone = para_id.clone();
+        let commit = self.page_mut().ok().and_then(|page| {
+            page.add_edgeless_text(
+                None,
+                &text_id_clone,
+                &para_id_clone,
+                &next_idx,
+                [wx as f64, wy as f64, 160.0, 26.0],
+                "",
+                now_ms,
+            )
+            .ok()
+            .flatten()
+        });
+        if let Some(commit) = commit {
+            self.did_edgeless_doc_commit(commit, cx);
+            self.edgeless.authoring.selection.clear();
+            self.edgeless.authoring.selection.insert(text_id.clone());
+            self.edgeless.authoring.tool = EdgelessTool::Select;
+            self.edgeless.authoring.inline_edit = Some(EdgelessInlineEdit::SpatialBlock {
+                block_id: text_id,
+                is_note: false,
+                created_new: true,
+            });
+            let pt = crate::editor_session::DocPoint::new(&para_id, 0);
+            self.editor.selection = Some(crate::editor_session::DocumentSelection {
+                anchor: pt.clone(),
+                focus: pt,
+            });
+            if let Ok(page) = self.page_mut() {
+                let _ = page.stop_capturing();
+            }
+            window.notify_text_input_changed(&self.editor_focus);
+            cx.notify();
+        }
     }
 }
 

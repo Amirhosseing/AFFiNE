@@ -346,7 +346,7 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.edgeless_readonly {
+        if self.is_edgeless_write_readonly() {
             return false;
         }
         self.edgeless_readonly_selection_target = None;
@@ -364,6 +364,9 @@ impl PlaygroundView {
         else {
             return false;
         };
+        if info.locked {
+            return false;
+        }
         match info.kind {
             SpatialItemKind::Note | SpatialItemKind::EdgelessText => {
                 let is_note = info.kind == SpatialItemKind::Note;

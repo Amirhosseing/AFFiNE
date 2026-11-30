@@ -170,6 +170,8 @@ mod tests {
             group_children: vec![],
             parent_group_id: None,
             title_pill_rect: None,
+            locked: false,
+            in_mindmap: false,
         }
     }
 

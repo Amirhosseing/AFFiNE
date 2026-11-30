@@ -1,6 +1,7 @@
 //! Edgeless spatial whiteboard subsystem: camera, paint ordering, canvas rendering,
 //! interactive authoring toolbar, hit-testing, overlays, and inline label editor.
 
+mod brush_panel;
 mod camera;
 mod canvas;
 mod canvas_paint;
@@ -9,13 +10,20 @@ mod frame_membership;
 mod geometry;
 mod hit_test;
 mod label_editor;
+mod note_slicer;
 mod order;
 mod overlay;
 mod overlay_label;
+mod quick_connect;
+mod remote_presence;
 mod scene;
+mod scene_headers;
 mod snap_guides;
 mod toolbar;
 
+pub use brush_panel::{
+    BRUSH_WIDTH_TIERS, DEFAULT_BRUSH_COLOR, DEFAULT_HIGHLIGHTER_COLOR, HIGHLIGHTER_WIDTH_TIERS,
+};
 pub use camera::{
     CAMERA_TRANSITION_MS, CameraTransition, EdgelessCamera, SHAPE_PICKER_MOTION_MS,
     ShapePickerPresence, WorldRect, bg_grid_gap, parse_xywh,
@@ -28,9 +36,10 @@ pub use canvas::{
 };
 pub use canvas_paint::build_edgeless_layer;
 pub use element_toolbar::{
-    EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot, ElementToolbarSummary,
-    FILL_PALETTE, FONT_SIZE_TIERS, STROKE_PALETTE, STROKE_WIDTH_TIERS,
-    build_edgeless_element_toolbar, summarize_element_toolbar,
+    AlignOp, EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot, ElementSubMenu,
+    ElementToolbarSummary, FILL_PALETTE, FONT_SIZE_TIERS, MindmapToolbarSummary,
+    NOTE_SHADOW_PRESETS, STROKE_PALETTE, STROKE_WIDTH_TIERS, build_edgeless_element_toolbar,
+    summarize_element_toolbar,
 };
 pub use frame_membership::{
     compute_frame_membership_updates, find_frame_containing_point, hovered_frame_for_drag,
@@ -49,9 +58,19 @@ pub use label_editor::{
     EdgelessInlineEdit, EdgelessLabelEditor, LabelSplice, LabelTarget, ShapeTextStyle,
     label_editor_screen_box, utf16_len, utf16_to_byte,
 };
+pub use note_slicer::{
+    NoteSliceBoundary, build_note_slicer_overlay, compute_note_slice_boundary,
+    hit_test_note_slice_gap,
+};
 pub use order::{Layers, PaintItem};
 pub use overlay::build_edgeless_authoring_overlay;
 pub use overlay_label::{label_editor_text_origin, layout_label_editor_paragraph};
+pub use quick_connect::{
+    AUTO_COMPLETE_OFFSET_PX, AUTO_COMPLETE_SIZE_PX, QUICK_CONNECT_GAP_WORLD, QuickConnectDirection,
+    auto_complete_arrow_center, build_auto_complete_arrows, cloned_shape_world_rect,
+    hit_test_auto_complete_arrow,
+};
+pub use remote_presence::{EdgelessRemotePeer, build_remote_presence_overlay};
 pub use scene::{PreparedEdgelessScene, collect_frame_children, prepare_edgeless_scene};
 pub use snap_guides::{
     EDGELESS_SNAP_THRESHOLD_PX, EdgelessSnapResult, SnapGuideLine,
@@ -69,3 +88,4 @@ use canvas::{
     ZOOM_BAR_RADIUS, ZOOM_BTN_HEIGHT, ZOOM_BTN_RADIUS, is_spatial_surface_block,
     prepare_surface_block,
 };
+use quick_connect::build_connector_preview;

@@ -1,7 +1,6 @@
 //! Pointer-up gesture commit to `PageDocSession` (shapes, connectors, brushes, notes, frames, transforms).
 
 use blocksuite_playground_doc::{
-    fractional_index::generate_key_between,
     read::{BlockContent, SurfaceElementKind},
     schema::{ConnectorEndpointSpec, SurfaceElementSpec, map_array_any},
     session::PageDocSession,
@@ -17,7 +16,8 @@ use crate::{
 use super::{
     EdgelessGesture, EdgelessInlineEdit, EdgelessTool, HandleKind, NOTE_MIN_WIDTH, SpatialItemKind,
     WorldRect, compute_frame_membership_updates, constrain_shift_drag, constrain_shift_square,
-    max_spatial_index, normalized_rect, resized_rect_constrained, rotated_bounds,
+    next_index_after, next_spatial_index, normalized_rect, resized_rect_constrained,
+    rotated_bounds,
 };
 
 impl PlaygroundView {
@@ -389,12 +389,14 @@ impl PlaygroundView {
                     r.w = r.w.max(40.0);
                     r.h = r.h.max(32.0);
                 }
-                let next_idx = self
+                let Ok(next_idx) = self
                     .snapshot
                     .as_deref()
-                    .and_then(max_spatial_index)
-                    .and_then(|m| generate_key_between(Some(&m), None).ok())
-                    .unwrap_or_else(|| "a0".to_string());
+                    .map(next_spatial_index)
+                    .unwrap_or_else(|| next_index_after(None))
+                else {
+                    return;
+                };
                 let shape_str = shape_type.as_spec_str();
                 let seed = (self.edgeless.authoring.next_id_seq as i32 + 17) * 97;
                 let cid = self.page().map(|p| p.client_id());
@@ -448,12 +450,14 @@ impl PlaygroundView {
                     r.w = r.w.max(120.0);
                     r.h = r.h.max(80.0);
                 }
-                let next_idx = self
+                let Ok(next_idx) = self
                     .snapshot
                     .as_deref()
-                    .and_then(max_spatial_index)
-                    .and_then(|m| generate_key_between(Some(&m), None).ok())
-                    .unwrap_or_else(|| "a0".to_string());
+                    .map(next_spatial_index)
+                    .unwrap_or_else(|| next_index_after(None))
+                else {
+                    return;
+                };
                 let mut grouped_ids = std::collections::HashSet::<&str>::new();
                 if let Some(root) = self.snapshot.as_ref().and_then(|s| s.root.as_ref()) {
                     for node in root.walk() {
@@ -518,12 +522,14 @@ impl PlaygroundView {
                     r.w = r.w.max(240.0);
                     r.h = r.h.max(92.0);
                 }
-                let next_idx = self
+                let Ok(next_idx) = self
                     .snapshot
                     .as_deref()
-                    .and_then(max_spatial_index)
-                    .and_then(|m| generate_key_between(Some(&m), None).ok())
-                    .unwrap_or_else(|| "a0".to_string());
+                    .map(next_spatial_index)
+                    .unwrap_or_else(|| next_index_after(None))
+                else {
+                    return;
+                };
                 let root_id = self
                     .snapshot
                     .as_ref()
@@ -615,6 +621,27 @@ impl PlaygroundView {
                     cx,
                 );
             }
+            EdgelessGesture::QuickConnect {
+                source_id,
+                source_surface_id,
+                direction,
+                current_world,
+                target_id,
+                target_port,
+                dragged,
+                ..
+            } => {
+                self.edgeless_commit_quick_connect(
+                    &source_id,
+                    &source_surface_id,
+                    direction,
+                    current_world,
+                    target_id,
+                    target_port,
+                    dragged,
+                    cx,
+                );
+            }
             EdgelessGesture::DrawStroke {
                 highlighter,
                 points_world,
@@ -633,7 +660,12 @@ impl PlaygroundView {
                     max_x = max_x.max(x);
                     max_y = max_y.max(y);
                 }
-                let line_width = if highlighter { 22.0 } else { 4.0 };
+                let line_width = self.edgeless.authoring.active_stroke_width(highlighter);
+                let stroke_color = self
+                    .edgeless
+                    .authoring
+                    .active_stroke_color(highlighter)
+                    .to_string();
                 let half = line_width * 0.5;
                 let bx = min_x - half;
                 let by = min_y - half;
@@ -643,12 +675,14 @@ impl PlaygroundView {
                     .iter()
                     .map(|&(x, y)| vec![x - bx, y - by])
                     .collect();
-                let next_idx = self
+                let Ok(next_idx) = self
                     .snapshot
                     .as_deref()
-                    .and_then(max_spatial_index)
-                    .and_then(|m| generate_key_between(Some(&m), None).ok())
-                    .unwrap_or_else(|| "a0".to_string());
+                    .map(next_spatial_index)
+                    .unwrap_or_else(|| next_index_after(None))
+                else {
+                    return;
+                };
                 let seed = (self.edgeless.authoring.next_id_seq as i32 + 53) * 61;
                 let prefix = if highlighter { "hl" } else { "brush" };
                 let cid = self.page().map(|p| p.client_id());
@@ -679,6 +713,20 @@ impl PlaygroundView {
                                 spec.clone(),
                                 now_ms,
                             )?;
+                            page.set_surface_element_field(
+                                &surface_id,
+                                &stroke_id_clone,
+                                "color",
+                                SessionValue::Any(Any::String(stroke_color.clone())),
+                                now_ms,
+                            )?;
+                            page.set_surface_element_field(
+                                &surface_id,
+                                &stroke_id_clone,
+                                "lineWidth",
+                                SessionValue::Any(Any::Float64(line_width.into())),
+                                now_ms,
+                            )?;
                             Ok(())
                         })
                         .ok()
@@ -692,68 +740,6 @@ impl PlaygroundView {
                     }
                 }
             }
-        }
-    }
-
-    pub(super) fn create_edgeless_text_at(
-        &mut self,
-        wx: f32,
-        wy: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let now_ms = self.now_ms(cx) as u64;
-        let next_idx = self
-            .snapshot
-            .as_deref()
-            .and_then(max_spatial_index)
-            .and_then(|m| generate_key_between(Some(&m), None).ok())
-            .unwrap_or_else(|| "a0".to_string());
-        let cid = self.page().map(|p| p.client_id());
-        let ids = cid.map(|c| {
-            (
-                self.edgeless.authoring.next_id("edgeless-text", c),
-                self.edgeless.authoring.next_id("para", c),
-            )
-        });
-        let Some((text_id, para_id)) = ids else {
-            return;
-        };
-        let text_id_clone = text_id.clone();
-        let para_id_clone = para_id.clone();
-        let commit = self.page_mut().ok().and_then(|page| {
-            page.add_edgeless_text(
-                None,
-                &text_id_clone,
-                &para_id_clone,
-                &next_idx,
-                [wx as f64, wy as f64, 160.0, 26.0],
-                "",
-                now_ms,
-            )
-            .ok()
-            .flatten()
-        });
-        if let Some(commit) = commit {
-            self.did_edgeless_doc_commit(commit, cx);
-            self.edgeless.authoring.selection.clear();
-            self.edgeless.authoring.selection.insert(text_id.clone());
-            self.edgeless.authoring.tool = EdgelessTool::Select;
-            self.edgeless.authoring.inline_edit = Some(EdgelessInlineEdit::SpatialBlock {
-                block_id: text_id,
-                is_note: false,
-                created_new: true,
-            });
-            let pt = DocPoint::new(&para_id, 0);
-            self.editor.selection = Some(DocumentSelection {
-                anchor: pt.clone(),
-                focus: pt,
-            });
-            if let Ok(page) = self.page_mut() {
-                let _ = page.stop_capturing();
-            }
-            window.notify_text_input_changed(&self.editor_focus);
-            cx.notify();
         }
     }
 }

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use blocksuite_playground_doc::{fractional_index::generate_key_between, session::PastedBlockNode};
+use blocksuite_playground_doc::session::PastedBlockNode;
 use serde_json::{Map, Value};
 use ui::{Context, Window};
 use y_octo::{Any, SessionValue, TextDeltaOp, TextInsert};
@@ -112,9 +112,10 @@ impl PlaygroundView {
 
         let mut remapped_elems: Vec<(String, Vec<(String, SessionValue)>)> =
             Vec::with_capacity(surface_elems.len());
-        for (i, (elem, new_id)) in surface_elems.iter().zip(assigned_elem_ids).enumerate() {
-            let next_idx = generate_key_between(prev_index.as_deref(), None)
-                .unwrap_or_else(|_| format!("z{i}"));
+        for (elem, new_id) in surface_elems.iter().zip(assigned_elem_ids) {
+            let Ok(next_idx) = super::next_index_after(prev_index.as_deref()) else {
+                return false;
+            };
             prev_index = Some(next_idx.clone());
             let entries = remap_surface_element(elem, &new_id, &next_idx, &id_map);
             remapped_elems.push((new_id, entries));

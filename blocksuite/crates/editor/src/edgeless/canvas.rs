@@ -112,6 +112,8 @@ pub struct EdgelessCanvasState {
     pub camera_initialized: bool,
     pub drag_pan_anchor: Option<Point<Pixels>>,
     pub authoring: EdgelessAuthoringState,
+    /// Remote collaborators' Edgeless cursors and selections derived from room awareness.
+    pub remote_peers: Vec<super::EdgelessRemotePeer>,
     pub(super) surfaces: Option<CachedSurfaces>,
     pub(super) note_flows: HashMap<String, CachedNoteFlow>,
     pub(super) text_flows: HashMap<String, CachedNoteFlow>,
@@ -410,13 +412,16 @@ impl EdgelessCanvasState {
 pub(super) struct PaintFrame {
     pub(super) id: String,
     pub(super) title: String,
+    pub(super) title_hidden: bool,
     pub(super) index: String,
     pub(super) frame_children: Vec<String>,
     pub(super) rect: WorldRect,
     pub(super) title_inline: Rc<InlineLayout>,
     pub(super) title_pill_rect: WorldRect,
     pub(super) title_pill_screen_size: (f32, f32),
+    pub(super) title_pill_bg: Hsla,
     pub(super) fill: Option<Hsla>,
+    pub(super) locked: bool,
 }
 
 /// Resolved note card with its cached `FlowLayout`.
@@ -430,6 +435,10 @@ pub(super) struct PaintNote {
     pub(super) shadows: Vec<ui::BoxShadow>,
     pub(super) fill: Hsla,
     pub(super) layout: Rc<FlowLayout>,
+    pub(super) locked: bool,
+    /// Pre-laid-out 1-based Page reading-order badge, populated ONLY when this Page-visible Note
+    /// is selected (matching BlockSuite `edgeless-auto-connect`). Zero work on unselected Notes.
+    pub(super) page_order_badge: Option<Rc<InlineLayout>>,
 }
 
 /// Resolved edgeless-text block with its cached `FlowLayout` and rotation/scale.

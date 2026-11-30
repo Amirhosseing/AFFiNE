@@ -127,6 +127,7 @@ pub struct RoomAwareness {
     inner: Awareness,
     last_local_broadcast_ms: Option<u64>,
     remote_last_seen_ms: BTreeMap<u64, u64>,
+    decoded_payloads: BTreeMap<u64, AwarenessPayload>,
 }
 
 impl RoomAwareness {
@@ -136,7 +137,25 @@ impl RoomAwareness {
             inner: Awareness::new(local_client_id),
             last_local_broadcast_ms: None,
             remote_last_seen_ms: BTreeMap::new(),
+            decoded_payloads: BTreeMap::new(),
         })
+    }
+
+    fn refresh_decoded_client(&mut self, client_id: u64) {
+        let parsed = self
+            .inner
+            .get_states()
+            .get(&client_id)
+            .filter(|st| !st.is_deleted())
+            .and_then(|st| serde_json::from_str::<AwarenessPayload>(st.content()).ok());
+        match parsed {
+            Some(payload) => {
+                self.decoded_payloads.insert(client_id, payload);
+            }
+            None => {
+                self.decoded_payloads.remove(&client_id);
+            }
+        }
     }
 
     pub fn local_client_id(&self) -> u64 {
@@ -156,6 +175,8 @@ impl RoomAwareness {
         payload.validate()?;
         let json = serde_json::to_string(payload)?;
         self.inner.set_local_state(json);
+        self.decoded_payloads
+            .insert(self.inner.local_id(), payload.clone());
         self.last_local_broadcast_ms = Some(now_ms);
         Ok(self.inner.encode_update(Some(&[self.inner.local_id()]))?)
     }
@@ -176,6 +197,7 @@ impl RoomAwareness {
     /// Mark the local client offline (`null`) and return the encoded removal update.
     pub fn clear_local_state(&mut self) -> DocResult<Vec<u8>> {
         self.inner.clear_local_state();
+        self.decoded_payloads.remove(&self.inner.local_id());
         self.last_local_broadcast_ms = None;
         Ok(self.inner.encode_update(Some(&[self.inner.local_id()]))?)
     }
@@ -188,9 +210,11 @@ impl RoomAwareness {
             if cid != local_id {
                 self.remote_last_seen_ms.insert(cid, now_ms);
             }
+            self.refresh_decoded_client(cid);
         }
         for &cid in event.removed() {
             self.remote_last_seen_ms.remove(&cid);
+            self.decoded_payloads.remove(&cid);
         }
         Ok(event)
     }
@@ -200,13 +224,20 @@ impl RoomAwareness {
         Ok(self.inner.encode_update(clients)?)
     }
 
-    /// Parse a client's active BlockSuite payload if present and not deleted (`"null"`).
+    /// Borrow a client's pre-decoded active BlockSuite payload without reparsing JSON.
+    pub fn get_payload_ref(&self, client_id: u64) -> Option<&AwarenessPayload> {
+        self.decoded_payloads.get(&client_id)
+    }
+
+    /// Return a cloned copy of a client's pre-decoded active BlockSuite payload.
     pub fn get_payload(&self, client_id: u64) -> Option<AwarenessPayload> {
-        let state = self.inner.get_states().get(&client_id)?;
-        if state.is_deleted() {
-            return None;
-        }
-        serde_json::from_str::<AwarenessPayload>(state.content()).ok()
+        self.decoded_payloads.get(&client_id).cloned()
+    }
+
+    /// True if any non-local client currently has an active awareness payload.
+    pub fn has_remote_clients(&self) -> bool {
+        let local_id = self.inner.local_id();
+        self.decoded_payloads.keys().any(|&cid| cid != local_id)
     }
 
     /// List all currently active (non-deleted) remote client IDs.
@@ -258,6 +289,7 @@ impl RoomAwareness {
             let mut removals = AwarenessStates::new();
             for &cid in &expired_clients {
                 self.remote_last_seen_ms.remove(&cid);
+                self.decoded_payloads.remove(&cid);
                 let next_clock = self
                     .inner
                     .get_states()

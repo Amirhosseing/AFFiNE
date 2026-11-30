@@ -63,6 +63,20 @@ pub trait EdgelessToolbarHost: 'static + Sized {
         window: &mut Window,
         cx: &mut Context<Self>,
     );
+    fn edgeless_set_brush_color(
+        &mut self,
+        highlighter: bool,
+        color: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
+    fn edgeless_set_brush_width(
+        &mut self,
+        highlighter: bool,
+        width: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
 }
 
 /// Active tool selected in `chrome.edgeless_toolbar`.
@@ -127,9 +141,11 @@ fn zoom_bar_stacks_above_toolbar(
 
 /// Bottom screen-space creation toolbar (`chrome.edgeless_toolbar`).
 /// Concentric radii: outer `8px`, padding `4px`, buttons `4px` (`28×28`, `2px` gap).
+#[allow(clippy::too_many_arguments)]
 pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
     tool: EdgelessTool,
     shape_picker_state: Option<ShapePickerVisualState>,
+    brush_style: (&str, f64),
     viewport_width: f32,
     touch_mode: bool,
     palette: &Palette,
@@ -271,6 +287,36 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
 
     if !shadows.is_empty() {
         bar = bar.shadow(shadows.clone().into());
+    }
+
+    // When Brush or Highlighter is active, mount the color & line-width secondary panel above the bar.
+    if matches!(tool, EdgelessTool::Brush | EdgelessTool::Highlighter) {
+        let highlighter = tool == EdgelessTool::Highlighter;
+        let zoom_stacked = zoom_bar_stacks_above_toolbar(viewport_width, touch_mode, true);
+        let base_bottom = BAR_MARGIN + TOOLBAR_TOTAL_H + 8.0;
+        let target_bottom = if zoom_stacked {
+            base_bottom + zoom_bar_height(touch_mode) + 8.0
+        } else {
+            base_bottom
+        };
+        let (active_color, active_width) = brush_style;
+        let brush_sub = super::brush_panel::build_brush_panel(
+            highlighter,
+            active_color,
+            active_width,
+            viewport_width,
+            target_bottom,
+            palette,
+            theme,
+            shadows,
+            cx,
+        );
+        return div()
+            .absolute()
+            .inset_0()
+            .child(brush_sub)
+            .child(bar)
+            .into_any_element();
     }
 
     // When the Shape subpanel is open or animating in/out, mount the 5-shape sub-pill above the bar.
@@ -454,6 +500,8 @@ pub fn build_zoom_controls<V: 'static>(
     toolbar_visible: bool,
     touch_mode: bool,
     direction: ui::Direction,
+    safe_start: f32,
+    safe_bottom: f32,
     palette: &Palette,
     theme: PlaygroundTheme,
     on_out: impl Fn(&mut V, &ui::ClickEvent, &mut Window, &mut ui::Context<V>) + 'static,
@@ -505,7 +553,7 @@ pub fn build_zoom_controls<V: 'static>(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(on_fit))
         .snapshot("chrome.edgeless_zoom.fit", Some("chrome.edgeless_zoom"))
-        .snapshot_text("Fit")
+        .snapshot_text("Fit to screen")
         .child(
             canvas(
                 |_, _, _| (),
@@ -517,14 +565,15 @@ pub fn build_zoom_controls<V: 'static>(
 
     let zoom_bottom = if zoom_bar_stacks_above_toolbar(viewport_width, touch_mode, toolbar_visible)
     {
-        ZOOM_BAR_MARGIN + TOOLBAR_TOTAL_H + 8.0
+        ZOOM_BAR_MARGIN + safe_bottom + TOOLBAR_TOTAL_H + 8.0
     } else {
-        ZOOM_BAR_MARGIN
+        ZOOM_BAR_MARGIN + safe_bottom
     };
+    let zoom_start = ZOOM_BAR_MARGIN + safe_start;
     let mut bar = div().absolute().bottom(px(zoom_bottom));
     bar = match direction {
-        ui::Direction::Ltr => bar.left(px(ZOOM_BAR_MARGIN)),
-        ui::Direction::Rtl => bar.right(px(ZOOM_BAR_MARGIN)),
+        ui::Direction::Ltr => bar.left(px(zoom_start)),
+        ui::Direction::Rtl => bar.right(px(zoom_start)),
     };
     bar = bar
         .p(px(ZOOM_BAR_PAD))

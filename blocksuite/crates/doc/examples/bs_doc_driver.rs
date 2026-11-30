@@ -1475,4 +1475,183 @@ mod surface_roundtrip {
         assert_eq!(title.plain, "set");
         assert_eq!(before, page.encode_update_v1().unwrap());
     }
+
+    #[test]
+    fn mindmap_and_connector_wire_types_and_concurrent_ymap_interop_with_yjs() {
+        use blocksuite_playground_doc::schema::{
+            ConnectorEndpointSpec, MindmapNodeSpec, SurfaceElementSpec,
+        };
+        use y_octo::{Any, SessionValue};
+
+        let mut page = PageDocSession::new("test-mm-yjs", 61).unwrap();
+        page.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "Mindmap Wire Interop".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block("surface", BlockSpec::Surface, Some("root"), None, 2)
+            .unwrap();
+        page.add_surface_element(
+            "surface",
+            "mm-1",
+            "a0",
+            SurfaceElementSpec::Mindmap {
+                seed: 7,
+                style: 1,
+                layout_type: 0,
+                children: vec![(
+                    "mm-root".into(),
+                    MindmapNodeSpec {
+                        index: "a0".into(),
+                        parent: None,
+                        collapsed: false,
+                    },
+                )],
+            },
+            3,
+        )
+        .unwrap();
+        page.add_surface_element(
+            "surface",
+            "conn-1",
+            "a1",
+            SurfaceElementSpec::Connector {
+                mode: 2,
+                seed: 9,
+                source: ConnectorEndpointSpec::point(0.0, 0.0),
+                target: ConnectorEndpointSpec::point(100.0, 100.0),
+                text: None,
+                label_xywh: None,
+            },
+            4,
+        )
+        .unwrap();
+
+        let base_update = page.encode_update_v1().unwrap();
+
+        // Native mutations: incremental Y.Map child add + collapse toggle + Float64 layout/style/mode.
+        page.structural_edit(10, |p| {
+            p.apply_mindmap_children_delta(
+                "surface",
+                "mm-1",
+                &[
+                    (
+                        "native-child".into(),
+                        MindmapNodeSpec {
+                            index: "a1".into(),
+                            parent: Some("mm-root".into()),
+                            collapsed: false,
+                        },
+                    ),
+                    (
+                        "mm-root".into(),
+                        MindmapNodeSpec {
+                            index: "a0".into(),
+                            parent: None,
+                            collapsed: true,
+                        },
+                    ),
+                ],
+                &[],
+            )?;
+            p.set_surface_element_field(
+                "surface",
+                "mm-1",
+                "layoutType",
+                SessionValue::Any(Any::Float64(2.0.into())),
+                10,
+            )?;
+            p.set_surface_element_field(
+                "surface",
+                "mm-1",
+                "style",
+                SessionValue::Any(Any::Float64(3.0.into())),
+                10,
+            )?;
+            p.set_surface_element_field(
+                "surface",
+                "conn-1",
+                "mode",
+                SessionValue::Any(Any::Float64(1.0.into())),
+                10,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let native_update = page.encode_update_v1().unwrap();
+
+        // Real Node `yjs` 13.6.33 verification:
+        // 1. Concurrent Web `children.set('web-child', ...)` on `base_update`
+        // 2. Apply `native_update` on top -> verify `children instanceof Y.Map`, BOTH children survive,
+        //    and `layoutType`, `style`, `mode` all decode as JS `number` (strict `===`, never `bigint`).
+        let script = r#"
+          import * as Y from 'yjs';
+          import { readFileSync } from 'node:fs';
+          const { base, native } = JSON.parse(readFileSync(0, 'utf8'));
+          const webDoc = new Y.Doc();
+          Y.applyUpdate(webDoc, Uint8Array.from(base));
+          const elements = webDoc.getMap('blocks').get('surface').get('prop:elements').get('value');
+          const mm = elements.get('mm-1');
+          const ch = mm.get('children');
+          if (!(ch instanceof Y.Map)) throw new Error('base children is not Y.Map');
+          let observed = 0;
+          ch.observe(() => { observed += 1; });
+          webDoc.transact(() => {
+            ch.set('web-child', { index: 'a2', parent: 'mm-root' });
+          });
+          Y.applyUpdate(webDoc, Uint8Array.from(native));
+          const chAfter = mm.get('children');
+          if (!(chAfter instanceof Y.Map)) throw new Error('post-merge children is not Y.Map');
+          if (!chAfter.has('mm-root') || !chAfter.has('native-child') || !chAfter.has('web-child')) {
+            throw new Error('concurrent Y.Map children lost: ' + JSON.stringify(Array.from(chAfter.keys())));
+          }
+          if (observed < 2) throw new Error('children.observe did not fire for both web and native edits');
+          if (typeof mm.get('layoutType') !== 'number' || mm.get('layoutType') !== 2) {
+            throw new Error('layoutType not JS number 2: ' + typeof mm.get('layoutType') + ' ' + String(mm.get('layoutType')));
+          }
+          if (typeof mm.get('style') !== 'number' || mm.get('style') !== 3) {
+            throw new Error('style not JS number 3: ' + typeof mm.get('style') + ' ' + String(mm.get('style')));
+          }
+          const conn = elements.get('conn-1');
+          if (typeof conn.get('mode') !== 'number' || conn.get('mode') !== 1) {
+            throw new Error('connector mode not JS number 1: ' + typeof conn.get('mode') + ' ' + String(conn.get('mode')));
+          }
+          process.stdout.write(JSON.stringify(Array.from(Y.encodeStateAsUpdate(webDoc))));
+        "#;
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut child = Command::new("node")
+            .current_dir(project)
+            .args(["--input-type=module", "-e", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = serde_json::json!({ "base": base_update, "native": native_update });
+        serde_json::to_writer(child.stdin.take().unwrap(), &payload).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "node yjs interop failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let merged: Vec<u8> = serde_json::from_slice(&output.stdout).unwrap();
+        page.apply_remote_update_v1(&merged).unwrap();
+        let snap = page.read_page_snapshot().unwrap();
+        let BlockContent::Surface { elements, .. } = &snap.block("surface").unwrap().content else {
+            panic!("expected surface");
+        };
+        let mm_el = elements.iter().find(|e| e.id == "mm-1").unwrap();
+        let SurfaceElementKind::Mindmap(mm) = &mm_el.kind else {
+            panic!("expected mindmap");
+        };
+        assert!(mm.nodes.contains_key("mm-root"));
+        assert!(mm.nodes.contains_key("native-child"));
+        assert!(mm.nodes.contains_key("web-child"));
+    }
 }

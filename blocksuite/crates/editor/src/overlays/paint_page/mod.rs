@@ -2,9 +2,10 @@ mod controls;
 mod geometry;
 mod handle;
 
+pub(crate) use geometry::align_glyph;
 pub(super) use geometry::{
-    add_block_button_rect, align_glyph, caret_world_rect, drag_handle_rect, emit, hover_block,
-    icon, place, text_len,
+    add_block_button_rect, caret_world_rect, drag_handle_rect, emit, hover_block, icon, place,
+    text_len,
 };
 pub use geometry::{block_text, bounding_rect, find_parent, shared_alignment};
 

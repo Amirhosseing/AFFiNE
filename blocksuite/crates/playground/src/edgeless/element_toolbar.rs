@@ -3,7 +3,7 @@
 //! Connector / Text / Frame items.
 
 use blocksuite_playground_doc::read::{
-    BlockContent, NoteDisplayMode, StrokeStyle, SurfaceElementKind,
+    BlockContent, EndpointStyle, NoteDisplayMode, StrokeStyle, SurfaceElementKind,
 };
 use ui::{Context, Window};
 use y_octo::{AHashMap, Any, SessionValue};
@@ -14,6 +14,16 @@ use super::{
     DragItemInitial, EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot,
     ShapePreset, SpatialItemKind,
 };
+
+fn endpoint_style_wire(ep: EndpointStyle) -> &'static str {
+    match ep {
+        EndpointStyle::None => "None",
+        EndpointStyle::Arrow => "Arrow",
+        EndpointStyle::Triangle => "Triangle",
+        EndpointStyle::Circle => "Circle",
+        EndpointStyle::Diamond => "Diamond",
+    }
+}
 
 fn stroke_style_wire(style: StrokeStyle) -> &'static str {
     match style {
@@ -37,9 +47,25 @@ impl EdgelessElementToolbarHost for PlaygroundView {
     fn edgeless_element_action(
         &mut self,
         action: EdgelessElementAction,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            action,
+            EdgelessElementAction::Rename | EdgelessElementAction::AddConnectorLabel
+        ) {
+            if let Some(id) = self
+                .edgeless
+                .authoring
+                .single_selected()
+                .map(|s| s.id.clone())
+            {
+                self.edgeless_element_color_picker = None;
+                self.edgeless.authoring.open_sub_menu = None;
+                self.edgeless_begin_inline_edit(&id, window, cx);
+            }
+            return;
+        }
         self.apply_edgeless_element_action(action, cx);
     }
 }
@@ -52,7 +78,7 @@ impl PlaygroundView {
         action: EdgelessElementAction,
         cx: &mut Context<Self>,
     ) {
-        if self.edgeless_readonly {
+        if self.is_edgeless_write_readonly() {
             return;
         }
         match action {
@@ -63,6 +89,7 @@ impl PlaygroundView {
                     .is_some_and(|(s, sel)| {
                         *s == slot && *sel == self.edgeless.authoring.selection
                     });
+                self.edgeless.authoring.open_sub_menu = None;
                 self.edgeless_element_color_picker = if same {
                     None
                 } else {
@@ -71,29 +98,98 @@ impl PlaygroundView {
                 cx.notify();
                 return;
             }
-            EdgelessElementAction::BringForward => {
+            EdgelessElementAction::ToggleSubMenu(menu) => {
                 self.edgeless_element_color_picker = None;
+                self.edgeless.authoring.open_sub_menu =
+                    if self.edgeless.authoring.open_sub_menu == Some(menu) {
+                        None
+                    } else {
+                        Some(menu)
+                    };
+                cx.notify();
+                return;
+            }
+            EdgelessElementAction::BringToFront => {
+                self.dismiss_edgeless_element_popovers();
                 self.edgeless_reorder_selection(true, cx);
                 return;
             }
-            EdgelessElementAction::SendBackward => {
-                self.edgeless_element_color_picker = None;
+            EdgelessElementAction::SendToBack => {
+                self.dismiss_edgeless_element_popovers();
                 self.edgeless_reorder_selection(false, cx);
                 return;
             }
+            EdgelessElementAction::Copy => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_copy_selection(false, cx);
+                return;
+            }
+            EdgelessElementAction::Group => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_group_selection(cx);
+                return;
+            }
+            EdgelessElementAction::Ungroup => {
+                self.dismiss_edgeless_element_popovers();
+                if !self.edgeless_ungroup_selection(cx) {
+                    self.edgeless_ungroup_frame(cx);
+                }
+                return;
+            }
+            EdgelessElementAction::Align(op) => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_align_selection(op, cx);
+                return;
+            }
+            EdgelessElementAction::InsertFrameIntoPage => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_insert_frame_into_page(cx);
+                return;
+            }
+            EdgelessElementAction::SliceNoteAt(idx) => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_slice_selected_note(idx, cx);
+                return;
+            }
+            EdgelessElementAction::SetMindmapLayout(layout) => {
+                self.edgeless.authoring.open_sub_menu = None;
+                self.edgeless_set_mindmap_layout(layout, cx);
+                return;
+            }
+            EdgelessElementAction::SetMindmapStyle(style) => {
+                self.edgeless.authoring.open_sub_menu = None;
+                self.edgeless_set_mindmap_style(style, cx);
+                return;
+            }
+            EdgelessElementAction::ToggleMindmapCollapse => {
+                self.edgeless.authoring.open_sub_menu = None;
+                self.edgeless_toggle_mindmap_collapse(cx);
+                return;
+            }
+            EdgelessElementAction::AddMindmapChild => {
+                self.edgeless_add_mindmap_node(true, cx);
+                return;
+            }
+            EdgelessElementAction::AddMindmapSibling => {
+                self.edgeless_add_mindmap_node(false, cx);
+                return;
+            }
+            EdgelessElementAction::Rename | EdgelessElementAction::AddConnectorLabel => {
+                return;
+            }
             EdgelessElementAction::Delete => {
-                self.edgeless_element_color_picker = None;
+                self.dismiss_edgeless_element_popovers();
                 self.edgeless_delete_selection(cx);
                 return;
             }
             EdgelessElementAction::Duplicate => {
-                self.edgeless_element_color_picker = None;
+                self.dismiss_edgeless_element_popovers();
                 let initial: Vec<DragItemInitial> = self
                     .edgeless
                     .authoring
                     .painted_items
                     .iter()
-                    .filter(|i| self.edgeless.authoring.selection.contains(&i.id))
+                    .filter(|i| self.edgeless.authoring.selection.contains(&i.id) && !i.locked)
                     .map(|i| DragItemInitial {
                         id: i.id.clone(),
                         kind: i.kind,
@@ -116,19 +212,33 @@ impl PlaygroundView {
 
         if matches!(
             action,
-            EdgelessElementAction::SetFillColor(_) | EdgelessElementAction::SetStrokeColor(_)
+            EdgelessElementAction::SetFillColor(_)
+                | EdgelessElementAction::SetStrokeColor(_)
+                | EdgelessElementAction::SetTextColor(_)
         ) {
             self.edgeless_element_color_picker = None;
+        }
+        if matches!(
+            action,
+            EdgelessElementAction::SetNoteShadow(_)
+                | EdgelessElementAction::SetConnectorFrontEndpoint(_)
+                | EdgelessElementAction::SetConnectorRearEndpoint(_)
+                | EdgelessElementAction::FlipConnectorDirection
+        ) {
+            self.edgeless.authoring.open_sub_menu = None;
         }
         let Some(snapshot) = self.snapshot.clone() else {
             return;
         };
+        let is_toggle_lock = matches!(action, EdgelessElementAction::ToggleLock);
         let selected: Vec<(String, SpatialItemKind, Option<String>)> = self
             .edgeless
             .authoring
             .painted_items
             .iter()
-            .filter(|i| self.edgeless.authoring.selection.contains(&i.id))
+            .filter(|i| {
+                self.edgeless.authoring.selection.contains(&i.id) && (is_toggle_lock || !i.locked)
+            })
             .map(|i| (i.id.clone(), i.kind, i.surface_id.clone()))
             .collect();
         if selected.is_empty() {
@@ -200,6 +310,45 @@ impl PlaygroundView {
             }
         }
 
+        let next_locked = !summary.as_ref().is_some_and(|s| s.is_locked);
+        let mut flipped_connectors: Vec<(String, Any, Any)> = Vec::new();
+        if matches!(action, EdgelessElementAction::FlipConnectorDirection)
+            && let Some(root) = snapshot.root.as_ref()
+        {
+            for node in root.walk() {
+                if let BlockContent::Surface { elements, .. } = &node.content {
+                    for el in elements {
+                        if !self.edgeless.authoring.selection.contains(&el.id) {
+                            continue;
+                        }
+                        if let SurfaceElementKind::Connector(conn) = &el.kind {
+                            let ep_to_any =
+                                |ep: &blocksuite_playground_doc::read::ConnectorEndpoint| {
+                                    let mut m = AHashMap::default();
+                                    if let Some(id) = &ep.id {
+                                        m.insert("id".into(), Any::String(id.clone()));
+                                    }
+                                    if let Some([x, y]) = ep.position {
+                                        m.insert(
+                                            "position".into(),
+                                            Any::Array(vec![
+                                                Any::Float64(x.into()),
+                                                Any::Float64(y.into()),
+                                            ]),
+                                        );
+                                    }
+                                    Any::Object(Box::new(m))
+                                };
+                            flipped_connectors.push((
+                                el.id.clone(),
+                                ep_to_any(&conn.target),
+                                ep_to_any(&conn.source),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let now_ms = self.now_ms(cx) as u64;
         let Ok(page) = self.page_mut() else {
             return;
@@ -423,12 +572,141 @@ impl PlaygroundView {
                             )?;
                         }
                     }
+                    (EdgelessElementAction::SetTextColor(token), SpatialItemKind::Shape) => {
+                        if let Some(sid) = surface_id {
+                            page.set_surface_element_field(
+                                sid,
+                                id,
+                                "color",
+                                SessionValue::Any(Any::String(token.clone())),
+                                now_ms,
+                            )?;
+                        }
+                    }
+                    (
+                        EdgelessElementAction::SetTextAlign(align),
+                        SpatialItemKind::Shape | SpatialItemKind::SurfaceText,
+                    ) => {
+                        if let Some(sid) = surface_id {
+                            page.set_surface_element_field(
+                                sid,
+                                id,
+                                "textAlign",
+                                SessionValue::Any(Any::String(align.as_str().into())),
+                                now_ms,
+                            )?;
+                        }
+                    }
+                    (EdgelessElementAction::SetTextAlign(align), SpatialItemKind::EdgelessText) => {
+                        page.set_block_prop(
+                            id,
+                            "prop:textAlign",
+                            SessionValue::Any(Any::String(align.as_str().into())),
+                            now_ms,
+                        )?;
+                    }
+                    (EdgelessElementAction::SetConnectorMode(mode), SpatialItemKind::Connector) => {
+                        if let Some(sid) = surface_id {
+                            page.set_surface_element_field(
+                                sid,
+                                id,
+                                "mode",
+                                SessionValue::Any(Any::Float64((*mode as i32 as f64).into())),
+                                now_ms,
+                            )?;
+                        }
+                    }
+                    (
+                        EdgelessElementAction::SetConnectorFrontEndpoint(ep),
+                        SpatialItemKind::Connector,
+                    ) => {
+                        if let Some(sid) = surface_id {
+                            page.set_surface_element_field(
+                                sid,
+                                id,
+                                "frontEndpointStyle",
+                                SessionValue::Any(Any::String(endpoint_style_wire(*ep).into())),
+                                now_ms,
+                            )?;
+                        }
+                    }
+                    (
+                        EdgelessElementAction::SetConnectorRearEndpoint(ep),
+                        SpatialItemKind::Connector,
+                    ) => {
+                        if let Some(sid) = surface_id {
+                            page.set_surface_element_field(
+                                sid,
+                                id,
+                                "rearEndpointStyle",
+                                SessionValue::Any(Any::String(endpoint_style_wire(*ep).into())),
+                                now_ms,
+                            )?;
+                        }
+                    }
+                    (EdgelessElementAction::FlipConnectorDirection, SpatialItemKind::Connector) => {
+                        if let Some(sid) = surface_id
+                            && let Some((_, new_src, new_dst)) =
+                                flipped_connectors.iter().find(|(cid, _, _)| cid == id)
+                        {
+                            page.set_surface_element_field(
+                                sid,
+                                id,
+                                "source",
+                                SessionValue::Any(new_src.clone()),
+                                now_ms,
+                            )?;
+                            page.set_surface_element_field(
+                                sid,
+                                id,
+                                "target",
+                                SessionValue::Any(new_dst.clone()),
+                                now_ms,
+                            )?;
+                        }
+                    }
+                    (EdgelessElementAction::SetNoteShadow(shadow), SpatialItemKind::Note) => {
+                        page.set_block_prop(
+                            id,
+                            "prop:edgeless.style.shadowType",
+                            SessionValue::Any(Any::String(shadow.clone())),
+                            now_ms,
+                        )?;
+                    }
+                    (EdgelessElementAction::ToggleLock, k) if k.is_block() => {
+                        page.set_block_prop(
+                            id,
+                            "prop:lockedBySelf",
+                            SessionValue::Any(if next_locked { Any::True } else { Any::False }),
+                            now_ms,
+                        )?;
+                    }
+                    (EdgelessElementAction::ToggleLock, _) => {
+                        if let Some(sid) = surface_id {
+                            page.set_surface_element_field(
+                                sid,
+                                id,
+                                "lockedBySelf",
+                                SessionValue::Any(if next_locked { Any::True } else { Any::False }),
+                                now_ms,
+                            )?;
+                        }
+                    }
                     _ => {}
                 }
             }
             Ok(())
         });
         if let Ok(Some(commit)) = commit_res {
+            if is_toggle_lock {
+                let mut next_painted = self.edgeless.authoring.painted_items.to_vec();
+                for item in &mut next_painted {
+                    if self.edgeless.authoring.selection.contains(&item.id) {
+                        item.locked = next_locked;
+                    }
+                }
+                self.edgeless.authoring.painted_items = next_painted.into();
+            }
             self.did_edgeless_doc_commit(commit, cx);
         }
     }

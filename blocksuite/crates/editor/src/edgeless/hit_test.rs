@@ -94,6 +94,8 @@ pub struct SpatialItemInfo {
     pub group_children: Vec<String>,
     pub parent_group_id: Option<String>,
     pub title_pill_rect: Option<WorldRect>,
+    pub locked: bool,
+    pub in_mindmap: bool,
 }
 
 /// Target of an inline UTF-16 + IME label editor on the Edgeless canvas.
@@ -190,6 +192,18 @@ pub enum EdgelessGesture {
         highlighter: bool,
         points_world: Vec<(f64, f64)>,
     },
+    QuickConnect {
+        source_id: String,
+        source_surface_id: String,
+        direction: super::QuickConnectDirection,
+        source_world: (f32, f32),
+        start_screen: Point<Pixels>,
+        current_world: (f32, f32),
+        target_id: Option<String>,
+        target_port: Option<[f64; 2]>,
+        target_world: Option<(f32, f32)>,
+        dragged: bool,
+    },
     SelectLabelText {
         anchor_utf16: usize,
     },
@@ -209,6 +223,12 @@ pub struct EdgelessAuthoringState {
     pub last_shape_type: Option<ShapePreset>,
     pub connector_mode: ConnectorMode,
     pub shape_picker_open: bool,
+    pub brush_color: String,
+    pub brush_width: f64,
+    pub highlighter_color: String,
+    pub highlighter_width: f64,
+    pub open_sub_menu: Option<super::ElementSubMenu>,
+    pub hovered_note_slice: Option<(String, usize)>,
     pub selection: BTreeSet<String>,
     pub gesture: Option<EdgelessGesture>,
     pub inline_edit: Option<EdgelessInlineEdit>,
@@ -226,6 +246,12 @@ impl Default for EdgelessAuthoringState {
             last_shape_type: None,
             connector_mode: ConnectorMode::Curve,
             shape_picker_open: false,
+            brush_color: super::DEFAULT_BRUSH_COLOR.to_string(),
+            brush_width: 4.0,
+            highlighter_color: super::DEFAULT_HIGHLIGHTER_COLOR.to_string(),
+            highlighter_width: 22.0,
+            open_sub_menu: None,
+            hovered_note_slice: None,
             selection: BTreeSet::new(),
             gesture: None,
             inline_edit: None,
@@ -238,6 +264,27 @@ impl Default for EdgelessAuthoringState {
 }
 
 impl EdgelessAuthoringState {
+    pub fn active_stroke_color(&self, highlighter: bool) -> &str {
+        if highlighter {
+            &self.highlighter_color
+        } else {
+            &self.brush_color
+        }
+    }
+
+    pub fn active_stroke_width(&self, highlighter: bool) -> f64 {
+        if highlighter {
+            self.highlighter_width
+        } else {
+            self.brush_width
+        }
+    }
+
+    pub fn selection_is_locked(&self) -> bool {
+        self.painted_items
+            .iter()
+            .any(|i| self.selection.contains(&i.id) && i.locked)
+    }
     pub fn reset_transient(&mut self) {
         self.gesture = None;
         self.space_pan = false;
@@ -498,6 +545,7 @@ impl EdgelessAuthoringState {
                 | EdgelessGesture::CreateNote { .. }
                 | EdgelessGesture::CreateConnector { .. }
                 | EdgelessGesture::DragConnectorEndpoint { .. }
+                | EdgelessGesture::QuickConnect { .. }
                 | EdgelessGesture::DrawStroke { .. } => Some(CursorStyle::Crosshair),
                 EdgelessGesture::Marquee { .. } | EdgelessGesture::SelectLabelText { .. } => None,
             };
@@ -532,6 +580,9 @@ impl EdgelessAuthoringState {
         viewport_height: f32,
         camera: EdgelessCamera,
     ) -> Option<HandleKind> {
+        if self.selection_is_locked() {
+            return None;
+        }
         let sel_box = self.selection_world_box()?;
         let tl = camera.world_to_screen(point(px(sel_box.x), px(sel_box.y)), vp_origin);
         let br =
@@ -589,12 +640,10 @@ impl EdgelessAuthoringState {
         if let Some(single) = single
             && single.kind == SpatialItemKind::Connector
             && single.polyline.len() >= 2
+            && let (Some(&start_pt), Some(&end_pt)) =
+                (single.polyline.first(), single.polyline.last())
         {
-            let start_s = camera.world_to_screen(
-                point(px(single.polyline[0].0), px(single.polyline[0].1)),
-                vp_origin,
-            );
-            let end_pt = *single.polyline.last().unwrap();
+            let start_s = camera.world_to_screen(point(px(start_pt.0), px(start_pt.1)), vp_origin);
             let end_s = camera.world_to_screen(point(px(end_pt.0), px(end_pt.1)), vp_origin);
             if (px_s - f32::from(start_s.x)).hypot(py_s - f32::from(start_s.y)) <= 10.0 {
                 return Some(HandleKind::ConnectorStart);
@@ -628,33 +677,15 @@ impl EdgelessAuthoringState {
 
         // Full-length 8px edge resize bands (+/-4px perpendicular to each allowed edge).
         const EDGE_HALF: f32 = 4.0;
-        if resize_mode.allows_handle(HandleKind::N)
-            && (ry_pt - y0).abs() <= EDGE_HALF
-            && rx_pt >= x0
-            && rx_pt <= x1
-        {
-            return Some(HandleKind::N);
-        }
-        if resize_mode.allows_handle(HandleKind::S)
-            && (ry_pt - y1).abs() <= EDGE_HALF
-            && rx_pt >= x0
-            && rx_pt <= x1
-        {
-            return Some(HandleKind::S);
-        }
-        if resize_mode.allows_handle(HandleKind::W)
-            && (rx_pt - x0).abs() <= EDGE_HALF
-            && ry_pt >= y0
-            && ry_pt <= y1
-        {
-            return Some(HandleKind::W);
-        }
-        if resize_mode.allows_handle(HandleKind::E)
-            && (rx_pt - x1).abs() <= EDGE_HALF
-            && ry_pt >= y0
-            && ry_pt <= y1
-        {
-            return Some(HandleKind::E);
+        for (kind, perp, along, lo, hi) in [
+            (HandleKind::N, (ry_pt - y0).abs(), rx_pt, x0, x1),
+            (HandleKind::S, (ry_pt - y1).abs(), rx_pt, x0, x1),
+            (HandleKind::W, (rx_pt - x0).abs(), ry_pt, y0, y1),
+            (HandleKind::E, (rx_pt - x1).abs(), ry_pt, y0, y1),
+        ] {
+            if resize_mode.allows_handle(kind) && perp <= EDGE_HALF && along >= lo && along <= hi {
+                return Some(kind);
+            }
         }
 
         // Invisible outer-corner rotation hot zones (18px outward quadrant, non-overlapping with corners/edges).
@@ -789,6 +820,8 @@ mod tests {
                 group_children: Vec::new(),
                 parent_group_id: None,
                 title_pill_rect: Some(WorldRect::new(0.0, -28.0, 80.0, 22.0)),
+                locked: false,
+                in_mindmap: false,
             },
             SpatialItemInfo {
                 id: "rot_shape".into(),
@@ -805,6 +838,8 @@ mod tests {
                 group_children: Vec::new(),
                 parent_group_id: None,
                 title_pill_rect: None,
+                locked: false,
+                in_mindmap: false,
             },
             SpatialItemInfo {
                 id: "brush1".into(),
@@ -821,6 +856,8 @@ mod tests {
                 group_children: Vec::new(),
                 parent_group_id: None,
                 title_pill_rect: None,
+                locked: false,
+                in_mindmap: false,
             },
         ]
         .into();
@@ -965,6 +1002,8 @@ mod tests {
                     group_children: Vec::new(),
                     parent_group_id: None,
                     title_pill_rect: None,
+                    locked: false,
+                    in_mindmap: false,
                 });
             }
             st.painted_items = items.into();
@@ -1012,6 +1051,8 @@ mod tests {
                 group_children: Vec::new(),
                 parent_group_id: None,
                 title_pill_rect: None,
+                locked: false,
+                in_mindmap: false,
             };
 
         let rect = WorldRect::new(100.0, 100.0, 200.0, 120.0);

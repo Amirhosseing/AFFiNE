@@ -48,12 +48,22 @@ impl PlaygroundView {
         }
 
         let toolbar_visible = !self.edgeless_readonly;
+        let direction = window.layout_direction();
+        let safe = window.insets().safe_area;
+        let safe_start = f32::from(match direction {
+            ui::Direction::Ltr => safe.left,
+            ui::Direction::Rtl => safe.right,
+        })
+        .max(0.0);
+        let safe_bottom = f32::from(safe.bottom).max(0.0);
         let zoom_controls = super::build_zoom_controls(
             self.edgeless.camera.zoom,
             viewport_width,
             toolbar_visible,
             self.form_factor.is_touch_form_factor(),
-            window.layout_direction(),
+            direction,
+            safe_start,
+            safe_bottom,
             palette,
             self.theme,
             move |this: &mut Self, _, _, cx| {
@@ -77,6 +87,13 @@ impl PlaygroundView {
             },
             cx,
         );
+        // Sync deterministic Edgeless remote presence from room awareness (O(1) no-op when solo).
+        if self.state.awareness.has_remote_clients() {
+            self.edgeless.remote_peers = self.edgeless_remote_peers(palette);
+        } else if !self.edgeless.remote_peers.is_empty() {
+            self.edgeless.remote_peers.clear();
+        }
+
         let picker_stale = self
             .edgeless_element_color_picker
             .as_ref()
@@ -87,9 +104,41 @@ impl PlaygroundView {
             || picker_stale
         {
             self.edgeless_element_color_picker = None;
+            self.edgeless.authoring.open_sub_menu = None;
         }
         let open_color_picker = self.edgeless_element_color_picker.as_ref().map(|(s, _)| *s);
         let viewport_height = f32::from(vp_size.height);
+        let note_slicer = (toolbar_visible
+            && !self.is_page_write_readonly()
+            && self.edgeless.authoring.inline_edit.is_none()
+            && self.edgeless.authoring.gesture.is_none())
+        .then(|| {
+            let snap = self.snapshot.as_ref()?;
+            let single = self.edgeless.authoring.single_selected()?;
+            if single.kind != super::SpatialItemKind::Note || single.locked {
+                return None;
+            }
+            let split_idx = self
+                .edgeless
+                .authoring
+                .hovered_note_slice
+                .as_ref()
+                .filter(|(id, _)| id == &single.id)
+                .map(|(_, idx)| *idx)?;
+            let layout = self.edgeless.cached_block_layout(&single.id, true)?;
+            super::build_note_slicer_overlay(
+                snap,
+                single,
+                &layout,
+                split_idx,
+                self.edgeless.camera,
+                viewport_width,
+                viewport_height,
+                palette,
+                cx,
+            )
+        })
+        .flatten();
         let element_toolbar = (toolbar_visible
             && !self.edgeless.authoring.selection.is_empty()
             && self.form_factor != crate::block_flow::FormFactor::Phone)
@@ -120,21 +169,28 @@ impl PlaygroundView {
                     interactive: !presence.closing,
                 })
             });
+            let is_hl = self.edgeless.authoring.tool == super::EdgelessTool::Highlighter;
+            let brush_style = (
+                self.edgeless.authoring.active_stroke_color(is_hl),
+                self.edgeless.authoring.active_stroke_width(is_hl),
+            );
             let creation = super::build_edgeless_toolbar(
                 self.edgeless.authoring.tool,
                 picker_state,
+                brush_style,
                 viewport_width,
                 self.form_factor.is_touch_form_factor(),
                 palette,
                 self.theme,
                 cx,
             );
-            if let Some(el_bar) = element_toolbar {
+            if element_toolbar.is_some() || note_slicer.is_some() {
                 use ui::prelude::*;
                 ui::div()
                     .absolute()
                     .inset_0()
-                    .child(el_bar)
+                    .children(note_slicer)
+                    .children(element_toolbar)
                     .child(creation)
                     .into_any_element()
             } else {

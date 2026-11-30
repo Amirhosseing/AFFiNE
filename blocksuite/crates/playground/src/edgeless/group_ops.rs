@@ -2,9 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use blocksuite_playground_doc::{
-    fractional_index::generate_key_between, schema::SurfaceElementSpec,
-};
+use blocksuite_playground_doc::schema::SurfaceElementSpec;
 use ui::Context;
 use y_octo::{Any, SessionValue};
 
@@ -12,12 +10,13 @@ use crate::PlaygroundView;
 
 use super::{
     EdgelessTool, SpatialItemInfo, SpatialItemKind, commands::min_spatial_index, max_spatial_index,
+    mindmap_ops::plan_mindmap_deletes, next_index_after, next_spatial_index, prev_index_before,
 };
 
 impl PlaygroundView {
     /// Wrap the current non-empty Edgeless selection inside a new Frame and populate `prop:childElementIds`.
     pub(crate) fn edgeless_wrap_selection_in_frame(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.edgeless.authoring.selection.is_empty() {
+        if self.is_edgeless_write_readonly() || self.edgeless.authoring.selection.is_empty() {
             return false;
         }
         let Some(sel_box) = self.edgeless.authoring.selection_world_box() else {
@@ -37,16 +36,19 @@ impl PlaygroundView {
             .iter()
             .filter(|item| {
                 self.edgeless.authoring.selection.contains(&item.id)
+                    && !item.locked
                     && item.kind != SpatialItemKind::Frame
             })
             .map(|item| item.id.clone())
             .collect();
-        let next_idx = self
+        let Ok(next_idx) = self
             .snapshot
             .as_deref()
-            .and_then(max_spatial_index)
-            .and_then(|m| generate_key_between(Some(&m), None).ok())
-            .unwrap_or_else(|| "a0".to_string());
+            .map(next_spatial_index)
+            .unwrap_or_else(|| next_index_after(None))
+        else {
+            return false;
+        };
         let Some(cid) = self.page().map(|p| p.client_id()) else {
             return false;
         };
@@ -79,6 +81,9 @@ impl PlaygroundView {
 
     /// Group selected items (`Mod+G`) into a new `Group` surface element in one atomic undo step.
     pub(crate) fn edgeless_group_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_edgeless_write_readonly() {
+            return false;
+        }
         let members: Vec<String> = self
             .edgeless
             .authoring
@@ -86,6 +91,7 @@ impl PlaygroundView {
             .iter()
             .filter(|item| {
                 self.edgeless.authoring.selection.contains(&item.id)
+                    && !item.locked
                     && item.kind != SpatialItemKind::Frame
             })
             .map(|item| item.id.clone())
@@ -93,12 +99,14 @@ impl PlaygroundView {
         if members.len() < 2 {
             return false;
         }
-        let next_idx = self
+        let Ok(next_idx) = self
             .snapshot
             .as_deref()
-            .and_then(max_spatial_index)
-            .and_then(|m| generate_key_between(Some(&m), None).ok())
-            .unwrap_or_else(|| "a0".to_string());
+            .map(next_spatial_index)
+            .unwrap_or_else(|| next_index_after(None))
+        else {
+            return false;
+        };
         let Some(cid) = self.page().map(|p| p.client_id()) else {
             return false;
         };
@@ -136,6 +144,9 @@ impl PlaygroundView {
 
     /// Ungroup any selected `Group` elements (`Mod+Shift+G`), restoring their children to selection.
     pub(crate) fn edgeless_ungroup_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_edgeless_write_readonly() {
+            return false;
+        }
         let Some(snapshot) = self.snapshot.as_deref() else {
             return false;
         };
@@ -143,6 +154,7 @@ impl PlaygroundView {
         let mut next_selection: BTreeSet<String> = self.edgeless.authoring.selection.clone();
         for id in &self.edgeless.authoring.selection {
             if let Some((surface_id, el)) = super::find_surface_element(snapshot, id)
+                && !el.locked_by_self
                 && let blocksuite_playground_doc::read::SurfaceElementKind::Group {
                     children, ..
                 } = &el.kind
@@ -186,7 +198,7 @@ impl PlaygroundView {
         targets: &BTreeSet<String>,
         cx: &mut Context<Self>,
     ) {
-        if targets.is_empty() {
+        if self.is_edgeless_write_readonly() || targets.is_empty() {
             return;
         }
         let Some(snapshot) = self.snapshot.clone() else {
@@ -227,6 +239,9 @@ impl PlaygroundView {
         let mut block_ids: Vec<String> = Vec::new();
         let mut surface_elements: Vec<(String, String)> = Vec::new();
         for item in &selected {
+            if item.locked {
+                continue;
+            }
             if root_id.as_deref() == Some(item.id.as_str()) {
                 continue;
             }
@@ -237,6 +252,18 @@ impl PlaygroundView {
                 block_ids.push(item.id.clone());
             } else if let Some(surface_id) = &item.surface_id {
                 surface_elements.push((surface_id.clone(), item.id.clone()));
+            }
+        }
+        // Cascade MindMap node deletions: delete descendant shapes + remove from `mindmap.children`
+        // `Y.Map` + relayout surviving nodes (or delete entire MindMap when root is deleted).
+        let deleting_surface_ids: BTreeSet<String> = surface_elements
+            .iter()
+            .map(|(_, eid)| eid.clone())
+            .collect();
+        let mm_plan = plan_mindmap_deletes(&snapshot, &deleting_surface_ids);
+        for extra in mm_plan.extra_surface_elements {
+            if !surface_elements.contains(&extra) {
+                surface_elements.push(extra);
             }
         }
         let now_ms = self.now_ms(cx) as u64;
@@ -250,14 +277,26 @@ impl PlaygroundView {
             if b_refs.is_empty() && s_refs.is_empty() {
                 return None;
             }
-            page.delete_blocks_and_elements_preserving(&b_refs, &s_refs, &p_refs, now_ms)
-                .ok()
-                .flatten()
+            page.delete_blocks_and_elements_with_mindmap_updates(
+                &b_refs,
+                &s_refs,
+                &p_refs,
+                &mm_plan.mindmap_removals,
+                &mm_plan.relayout_xywh,
+                now_ms,
+            )
+            .ok()
+            .flatten()
         });
+        let removed_all: BTreeSet<String> = block_ids
+            .into_iter()
+            .chain(surface_elements.into_iter().map(|(_, eid)| eid))
+            .collect();
         self.edgeless
             .authoring
             .selection
-            .retain(|id| !targets.contains(id));
+            .retain(|id| !removed_all.contains(id));
+        self.dismiss_edgeless_element_popovers();
         if let Some(commit) = commit {
             self.did_edgeless_doc_commit(commit, cx);
         }
@@ -269,7 +308,7 @@ impl PlaygroundView {
         bring_to_front: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.edgeless.authoring.selection.is_empty() {
+        if self.is_edgeless_write_readonly() || self.edgeless.authoring.selection.is_empty() {
             return;
         }
         let Some(snapshot) = self.snapshot.clone() else {
@@ -285,9 +324,12 @@ impl PlaygroundView {
             .authoring
             .painted_items
             .iter()
-            .filter(|i| self.edgeless.authoring.selection.contains(&i.id))
+            .filter(|i| self.edgeless.authoring.selection.contains(&i.id) && !i.locked)
             .cloned()
             .collect();
+        if selected.is_empty() {
+            return;
+        }
         let now_ms = self.now_ms(cx) as u64;
         let mut updates = Vec::new();
         let ordered: Vec<SpatialItemInfo> = if bring_to_front {
@@ -297,14 +339,15 @@ impl PlaygroundView {
         };
         for item in ordered {
             let next = if bring_to_front {
-                generate_key_between(cursor.as_deref(), None).ok()
+                next_index_after(cursor.as_deref()).ok()
             } else {
-                generate_key_between(None, cursor.as_deref()).ok()
+                prev_index_before(cursor.as_deref()).ok()
             };
-            if let Some(key) = next {
-                cursor = Some(key.clone());
-                updates.push((item, key));
-            }
+            let Some(key) = next else {
+                return;
+            };
+            cursor = Some(key.clone());
+            updates.push((item, key));
         }
         if updates.is_empty() {
             return;
@@ -332,5 +375,93 @@ impl PlaygroundView {
         if let Some(commit) = commit {
             self.did_edgeless_doc_commit(commit, cx);
         }
+    }
+
+    /// Ungroup a selected `Frame` block: deletes the Frame container while keeping its children intact.
+    pub(crate) fn edgeless_ungroup_frame(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_edgeless_write_readonly() {
+            return false;
+        }
+        let Some(single) = self.edgeless.authoring.single_selected().cloned() else {
+            return false;
+        };
+        if single.kind != SpatialItemKind::Frame || single.locked {
+            return false;
+        }
+        let child_ids = single.frame_children.clone();
+        let frame_id = single.id.clone();
+        let now_ms = self.now_ms(cx) as u64;
+        let commit = self.page_mut().ok().and_then(|page| {
+            page.delete_blocks_and_elements_preserving(&[frame_id.as_str()], &[], &[], now_ms)
+                .ok()
+                .flatten()
+        });
+        if let Some(commit) = commit {
+            self.did_edgeless_doc_commit(commit, cx);
+            self.edgeless.authoring.selection = child_ids.into_iter().collect();
+            return true;
+        }
+        false
+    }
+
+    /// Insert a `affine:surface-ref` block referencing the selected Frame into the primary Page Note.
+    pub(crate) fn edgeless_insert_frame_into_page(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_edgeless_write_readonly() || self.is_page_write_readonly() {
+            return false;
+        }
+        let Some(single) = self.edgeless.authoring.single_selected().cloned() else {
+            return false;
+        };
+        if single.kind != SpatialItemKind::Frame || single.locked {
+            return false;
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return false;
+        };
+        let Some(root) = snapshot.root.as_ref() else {
+            return false;
+        };
+        let Some(note) = root.children.iter().find(|c| c.is_page_visible_note()) else {
+            return false;
+        };
+        let caption = snapshot
+            .block(&single.id)
+            .and_then(|n| match &n.content {
+                blocksuite_playground_doc::read::BlockContent::Frame { title, .. } => {
+                    Some(title.plain.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let Some(cid) = self.page().map(|p| p.client_id()) else {
+            return false;
+        };
+        let ref_id = self.edgeless.authoring.next_id("sref", cid);
+        let note_id = note.id.clone();
+        let frame_id = single.id.clone();
+        let now_ms = self.now_ms(cx) as u64;
+        let commit = self.page_mut().ok().and_then(|page| {
+            page.structural_edit(now_ms, move |page| {
+                page.add_block(
+                    &ref_id,
+                    blocksuite_playground_doc::schema::BlockSpec::SurfaceRef {
+                        reference: frame_id.clone(),
+                        ref_flavour: "affine:frame".into(),
+                        caption: caption.clone(),
+                    },
+                    Some(&note_id),
+                    None,
+                    now_ms,
+                )?;
+                Ok(())
+            })
+            .ok()
+            .flatten()
+        });
+        if let Some(commit) = commit {
+            self.did_edgeless_doc_commit(commit, cx);
+            return true;
+        }
+        false
     }
 }

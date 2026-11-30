@@ -78,9 +78,8 @@ pub use toolbar::{
 };
 pub use transform::OverlayScreenTransform;
 
-use paint_page::{
-    align_glyph, caret_world_rect, drag_handle_rect, emit, hover_block, icon, place, text_len,
-};
+pub(crate) use paint_page::align_glyph;
+use paint_page::{caret_world_rect, drag_handle_rect, emit, hover_block, icon, place, text_len};
 use toolbar::{FormatToolbar, utf16_to_byte};
 
 use std::collections::{BTreeSet, HashMap};

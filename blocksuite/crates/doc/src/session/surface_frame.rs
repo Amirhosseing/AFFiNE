@@ -30,6 +30,29 @@ impl PageDocSession {
         protected_block_ids: &[&str],
         now_ms: u64,
     ) -> DocResult<PageCommit> {
+        self.delete_blocks_and_elements_with_mindmap_updates(
+            block_ids,
+            surface_elements,
+            protected_block_ids,
+            &[],
+            &[],
+            now_ms,
+        )
+    }
+
+    /// Delete blocks and surface elements while also applying incremental MindMap `children`
+    /// removals and surviving node `xywh` relayout updates in the exact same single
+    /// `structural_edit` transaction (`1` undo step).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn delete_blocks_and_elements_with_mindmap_updates(
+        &mut self,
+        block_ids: &[&str],
+        surface_elements: &[(&str, &str)],
+        protected_block_ids: &[&str],
+        mindmap_removals: &[(String, String, Vec<String>)],
+        relayout_xywh: &[(String, String, [f64; 4])],
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
         let snap = self.read_page_snapshot()?;
         let mut all_block_ids: Vec<String> = block_ids.iter().map(|s| (*s).to_string()).collect();
         let mut all_surf: Vec<(String, String)> = surface_elements
@@ -194,12 +217,26 @@ impl PageDocSession {
             }
         }
 
+        let mindmap_removals = mindmap_removals.to_vec();
+        let relayout_xywh = relayout_xywh.to_vec();
         self.structural_edit(now_ms, move |page| {
             for (sid, eid) in &all_surf {
                 page.remove_surface_element(sid, eid, now_ms)?;
             }
             for (bid, parent_id) in &block_parent_removals {
                 page.delete_block_subtree(parent_id, bid, now_ms)?;
+            }
+            for (sid, mm_id, removes) in &mindmap_removals {
+                page.apply_mindmap_children_delta(sid, mm_id, &[], removes)?;
+            }
+            for (sid, nid, xywh) in &relayout_xywh {
+                page.set_surface_element_field(
+                    sid,
+                    nid,
+                    "xywh",
+                    SessionValue::Any(Any::String(PageDocSession::format_xywh(*xywh))),
+                    now_ms,
+                )?;
             }
 
             let collect_live = |s: &crate::read::PageSnapshot| {

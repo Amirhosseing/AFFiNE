@@ -129,18 +129,17 @@ pub fn build_edgeless_layer(
     let frame_border_active = theme
         .css_var("--affine-v2-edgeless-frame-border-active")
         .unwrap_or(palette.brand);
-    let frame_pill_bg = if theme.mode() == ui_tokens::ThemeMode::Dark {
-        palette.panel
-    } else {
-        theme
-            .css_var("--affine-v2-edgeless-frame-background-white")
-            .unwrap_or(palette.panel)
-    };
     let hovered_frame_id = super::hovered_frame_for_drag(
         &state.authoring.painted_items,
         state.authoring.gesture.as_ref(),
     );
-
+    let remote_presence_overlays = super::build_remote_presence_overlay(
+        &state.remote_peers,
+        &state.authoring.painted_items,
+        camera,
+        input.viewport_width,
+        input.viewport_height,
+    );
     let authoring_overlays = build_edgeless_authoring_overlay(
         &state.authoring,
         camera,
@@ -227,33 +226,43 @@ pub fn build_edgeless_layer(
                                     BorderStyle::Solid,
                                 ));
 
-                                // Screen-constant Frame title pill above top-left corner (`1 / zoom`).
-                                let pill = frame.title_pill_rect;
-                                let (sw, sh) = frame.title_pill_screen_size;
-                                let pill_xform = TransformationMatrix::unit()
-                                    .translate(point(ScaledPixels(pill.x), ScaledPixels(pill.y)))
-                                    .scale(size(inv_zoom, inv_zoom))
-                                    .translate(point(ScaledPixels(-pill.x), ScaledPixels(-pill.y)));
-                                window.with_paint_transformation(pill_xform, |window| {
-                                    window.paint_quad(ui::quad(
-                                        Bounds::new(
-                                            point(px(pill.x), px(pill.y)),
-                                            size(px(sw), px(sh)),
-                                        ),
-                                        Corners::all(px(4.0)),
-                                        frame_pill_bg,
-                                        Edges::all(px(1.0)),
-                                        border_color,
-                                        BorderStyle::Solid,
-                                    ));
-                                    if editing_label_id.as_deref() != Some(frame.id.as_str()) {
-                                        frame.title_inline.paint(
-                                            point(px(pill.x + 4.0), px(pill.y)),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                });
+                                // Screen-constant Frame title pill (follows frame fill, hides when empty).
+                                let is_editing_this_frame =
+                                    editing_label_id.as_deref() == Some(frame.id.as_str());
+                                if !frame.title_hidden || is_editing_this_frame {
+                                    let pill = frame.title_pill_rect;
+                                    let (sw, sh) = frame.title_pill_screen_size;
+                                    let pill_xform = TransformationMatrix::unit()
+                                        .translate(point(
+                                            ScaledPixels(pill.x),
+                                            ScaledPixels(pill.y),
+                                        ))
+                                        .scale(size(inv_zoom, inv_zoom))
+                                        .translate(point(
+                                            ScaledPixels(-pill.x),
+                                            ScaledPixels(-pill.y),
+                                        ));
+                                    window.with_paint_transformation(pill_xform, |window| {
+                                        window.paint_quad(ui::quad(
+                                            Bounds::new(
+                                                point(px(pill.x), px(pill.y)),
+                                                size(px(sw), px(sh)),
+                                            ),
+                                            Corners::all(px(4.0)),
+                                            frame.title_pill_bg,
+                                            Edges::all(px(1.0)),
+                                            border_color,
+                                            BorderStyle::Solid,
+                                        ));
+                                        if !is_editing_this_frame {
+                                            frame.title_inline.paint(
+                                                point(px(pill.x + 4.0), px(pill.y)),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
                             }
 
                             PaintItem::Surface(l, i) => surfaces[l].paint_item(
@@ -290,6 +299,53 @@ pub fn build_edgeless_layer(
                                         BorderStyle::Solid,
                                     ),
                                 };
+                                // Compact Page reading-order badge, rendered ONLY when this Page Note is selected.
+                                if let Some(ref badge_inline) = note.page_order_badge {
+                                    let inv_zoom = 1.0 / camera.zoom.max(0.1);
+                                    let badge_box = 24.0_f32;
+                                    let header_y = note.rect.y - (badge_box + 6.0) * inv_zoom;
+                                    let hdr_xform = TransformationMatrix::unit()
+                                        .translate(point(
+                                            ScaledPixels(note.rect.x),
+                                            ScaledPixels(header_y),
+                                        ))
+                                        .scale(size(inv_zoom, inv_zoom))
+                                        .translate(point(
+                                            ScaledPixels(-note.rect.x),
+                                            ScaledPixels(-header_y),
+                                        ));
+                                    window.with_paint_transformation(hdr_xform, |window| {
+                                        window.paint_quad(ui::quad(
+                                            Bounds::new(
+                                                point(px(note.rect.x), px(header_y)),
+                                                size(px(badge_box), px(badge_box)),
+                                            ),
+                                            Corners::all(px(6.0)),
+                                            palette.panel,
+                                            Edges::all(px(1.0)),
+                                            palette.border,
+                                            BorderStyle::Solid,
+                                        ));
+                                        window.paint_quad(
+                                            ui::fill(
+                                                Bounds::new(
+                                                    point(
+                                                        px(note.rect.x + 3.0),
+                                                        px(header_y + 3.0),
+                                                    ),
+                                                    size(px(18.0), px(18.0)),
+                                                ),
+                                                palette.brand.opacity(0.16),
+                                            )
+                                            .corner_radii(px(4.0)),
+                                        );
+                                        badge_inline.paint(
+                                            point(px(note.rect.x + 3.0), px(header_y + 3.0)),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
                                 window.paint_quad(ui::quad(
                                     nb,
                                     Corners::all(px(note.border_radius)),
@@ -505,6 +561,7 @@ pub fn build_edgeless_layer(
         .snapshot(EDGELESS_VIEWPORT_ID, Some("root.canvas"))
         .child(paint_canvas)
         .children(snapshot_markers)
+        .children(remote_presence_overlays)
         .children(authoring_overlays)
         .children(toolbar)
         .child(zoom_controls)
