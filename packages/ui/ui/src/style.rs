@@ -9,7 +9,7 @@ use crate::refineable::Refineable;
 use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
     CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla, Length, Pixels, Point,
     PointRefinement, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window, black, phi,
     point, px, quad, rems, size,
 };
@@ -137,137 +137,6 @@ impl ObjectFit {
     }
 }
 
-/// The minimum size of a column or row in a grid layout
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
-pub enum GridTemplateMinSize {
-    /// The column or row size may be 0
-    #[default]
-    Zero,
-    /// The column or row size can be determined by the min content
-    MinContent,
-    /// The column or row size can be determined by the max content
-    MaxContent,
-}
-
-/// A simplified representation of the grid-template-* value
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
-pub struct GridTemplate {
-    /// How this template directive should be repeated
-    pub repeat: u16,
-    /// The minimum size in the repeat(<>, minmax(_, 1fr)) equation
-    pub min_size: GridTemplateMinSize,
-}
-#[derive(Clone, Default)]
-pub struct GridTemplateRefinement {
-    pub repeat: Option<u16>,
-    pub min_size: Option<GridTemplateMinSize>,
-}
-
-impl crate::refineable::IsEmpty for GridTemplateRefinement {
-    fn is_empty(&self) -> bool {
-        let mut empty = true;
-        {
-            empty = empty && self.repeat.is_none();
-        }
-        {
-            empty = empty && self.min_size.is_none();
-        }
-        empty
-    }
-}
-
-impl crate::refineable::Refineable for GridTemplate {
-    type Refinement = GridTemplateRefinement;
-
-    fn refine(&mut self, refinement: &Self::Refinement) {
-        if let Some(ref val) = refinement.repeat {
-            self.repeat = val.clone();
-        }
-        if let Some(ref val) = refinement.min_size {
-            self.min_size = val.clone();
-        }
-    }
-
-    fn refined(mut self, refinement: Self::Refinement) -> Self {
-        self.refine(&refinement);
-        self
-    }
-
-    fn is_superset_of(&self, refinement: &Self::Refinement) -> bool {
-        let mut sup = true;
-        {
-            sup = sup && refinement.repeat.as_ref().is_none_or(|v| &self.repeat == v);
-        }
-        {
-            sup = sup
-                && refinement
-                    .min_size
-                    .as_ref()
-                    .is_none_or(|v| &self.min_size == v);
-        }
-        sup
-    }
-
-    fn subtract(&self, refinement: &Self::Refinement) -> Self::Refinement {
-        let mut out = GridTemplateRefinement::default();
-        if refinement.repeat.as_ref() != Some(&self.repeat) {
-            out.repeat = Some(self.repeat.clone());
-        }
-        if refinement.min_size.as_ref() != Some(&self.min_size) {
-            out.min_size = Some(self.min_size.clone());
-        }
-        out
-    }
-}
-
-impl crate::refineable::Refineable for GridTemplateRefinement {
-    type Refinement = GridTemplateRefinement;
-
-    fn refine(&mut self, refinement: &Self::Refinement) {
-        if let Some(ref val) = refinement.repeat {
-            self.repeat = Some(val.clone());
-        }
-        if let Some(ref val) = refinement.min_size {
-            self.min_size = Some(val.clone());
-        }
-    }
-
-    fn refined(mut self, refinement: Self::Refinement) -> Self {
-        self.refine(&refinement);
-        self
-    }
-
-    fn is_superset_of(&self, refinement: &Self::Refinement) -> bool {
-        let mut sup = true;
-        {
-            sup = sup
-                && refinement
-                    .repeat
-                    .as_ref()
-                    .is_none_or(|v| self.repeat.as_ref() == Some(v));
-        }
-        {
-            sup = sup
-                && refinement
-                    .min_size
-                    .as_ref()
-                    .is_none_or(|v| self.min_size.as_ref() == Some(v));
-        }
-        sup
-    }
-
-    fn subtract(&self, refinement: &Self::Refinement) -> Self::Refinement {
-        let mut out = GridTemplateRefinement::default();
-        if self.repeat != refinement.repeat {
-            out.repeat = self.repeat.clone();
-        }
-        if self.min_size != refinement.min_size {
-            out.min_size = self.min_size.clone();
-        }
-        out
-    }
-}
-
 /// The CSS styling that can be applied to an element via the `Styled` trait
 #[derive(Clone, Debug)]
 pub struct Style {
@@ -383,17 +252,6 @@ pub struct Style {
     /// The opacity of this element
     pub opacity: Option<f32>,
 
-    /// The grid columns of this element
-    /// Roughly equivalent to the Tailwind `grid-cols-<number>`
-    pub grid_cols: Option<GridTemplate>,
-
-    /// The row span of this element
-    /// Equivalent to the Tailwind `grid-rows-<number>`
-    pub grid_rows: Option<GridTemplate>,
-
-    /// The grid location of this element
-    pub grid_location: Option<GridLocation>,
-
     /// Inline layout direction inherited along the element tree.
     pub direction: LayoutDirection,
 
@@ -473,12 +331,6 @@ pub struct StyleRefinement {
     pub mouse_cursor: Option<CursorStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opacity: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grid_cols: Option<GridTemplate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grid_rows: Option<GridTemplate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grid_location: Option<GridLocation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<LayoutDirection>,
     #[cfg(debug_assertions)]
@@ -592,15 +444,6 @@ impl crate::refineable::IsEmpty for StyleRefinement {
             empty = empty && self.opacity.is_none();
         }
         {
-            empty = empty && self.grid_cols.is_none();
-        }
-        {
-            empty = empty && self.grid_rows.is_none();
-        }
-        {
-            empty = empty && self.grid_location.is_none();
-        }
-        {
             empty = empty && self.direction.is_none();
         }
         #[cfg(debug_assertions)]
@@ -695,15 +538,6 @@ impl crate::refineable::Refineable for Style {
         }
         if let Some(ref val) = refinement.opacity {
             self.opacity = Some(val.clone());
-        }
-        if let Some(ref val) = refinement.grid_cols {
-            self.grid_cols = Some(val.clone());
-        }
-        if let Some(ref val) = refinement.grid_rows {
-            self.grid_rows = Some(val.clone());
-        }
-        if let Some(ref val) = refinement.grid_location {
-            self.grid_location = Some(val.clone());
         }
         if let Some(ref val) = refinement.direction {
             self.direction = *val;
@@ -915,27 +749,6 @@ impl crate::refineable::Refineable for Style {
         {
             sup = sup
                 && refinement
-                    .grid_cols
-                    .as_ref()
-                    .is_none_or(|v| self.grid_cols.as_ref() == Some(v));
-        }
-        {
-            sup = sup
-                && refinement
-                    .grid_rows
-                    .as_ref()
-                    .is_none_or(|v| self.grid_rows.as_ref() == Some(v));
-        }
-        {
-            sup = sup
-                && refinement
-                    .grid_location
-                    .as_ref()
-                    .is_none_or(|v| self.grid_location.as_ref() == Some(v));
-        }
-        {
-            sup = sup
-                && refinement
                     .direction
                     .as_ref()
                     .is_none_or(|v| &self.direction == v);
@@ -1034,15 +847,6 @@ impl crate::refineable::Refineable for Style {
         if self.opacity != refinement.opacity {
             out.opacity = self.opacity.clone();
         }
-        if self.grid_cols != refinement.grid_cols {
-            out.grid_cols = self.grid_cols.clone();
-        }
-        if self.grid_rows != refinement.grid_rows {
-            out.grid_rows = self.grid_rows.clone();
-        }
-        if self.grid_location != refinement.grid_location {
-            out.grid_location = self.grid_location.clone();
-        }
         if refinement.direction.as_ref() != Some(&self.direction) {
             out.direction = Some(self.direction);
         }
@@ -1138,15 +942,6 @@ impl crate::refineable::Refineable for StyleRefinement {
         }
         if let Some(ref val) = refinement.opacity {
             self.opacity = Some(val.clone());
-        }
-        if let Some(ref val) = refinement.grid_cols {
-            self.grid_cols = Some(val.clone());
-        }
-        if let Some(ref val) = refinement.grid_rows {
-            self.grid_rows = Some(val.clone());
-        }
-        if let Some(ref val) = refinement.grid_location {
-            self.grid_location = Some(val.clone());
         }
         if let Some(ref val) = refinement.direction {
             self.direction = Some(*val);
@@ -1358,27 +1153,6 @@ impl crate::refineable::Refineable for StyleRefinement {
         {
             sup = sup
                 && refinement
-                    .grid_cols
-                    .as_ref()
-                    .is_none_or(|v| self.grid_cols.as_ref() == Some(v));
-        }
-        {
-            sup = sup
-                && refinement
-                    .grid_rows
-                    .as_ref()
-                    .is_none_or(|v| self.grid_rows.as_ref() == Some(v));
-        }
-        {
-            sup = sup
-                && refinement
-                    .grid_location
-                    .as_ref()
-                    .is_none_or(|v| self.grid_location.as_ref() == Some(v));
-        }
-        {
-            sup = sup
-                && refinement
                     .direction
                     .as_ref()
                     .is_none_or(|v| self.direction.as_ref() == Some(v));
@@ -1481,15 +1255,6 @@ impl crate::refineable::Refineable for StyleRefinement {
         if self.opacity != refinement.opacity {
             out.opacity = self.opacity.clone();
         }
-        if self.grid_cols != refinement.grid_cols {
-            out.grid_cols = self.grid_cols.clone();
-        }
-        if self.grid_rows != refinement.grid_rows {
-            out.grid_rows = self.grid_rows.clone();
-        }
-        if self.grid_location != refinement.grid_location {
-            out.grid_location = self.grid_location.clone();
-        }
         if self.direction != refinement.direction {
             out.direction = self.direction;
         }
@@ -1508,13 +1273,6 @@ impl crate::refineable::Refineable for StyleRefinement {
 impl Styled for StyleRefinement {
     fn style(&mut self) -> &mut StyleRefinement {
         self
-    }
-}
-
-impl StyleRefinement {
-    /// The grid location of this element
-    pub fn grid_location_mut(&mut self) -> &mut GridLocation {
-        self.grid_location.get_or_insert_default()
     }
 }
 
@@ -2559,9 +2317,6 @@ impl Default for Style {
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
-            grid_rows: None,
-            grid_cols: None,
-            grid_location: None,
             direction: LayoutDirection::Inherit,
 
             #[cfg(debug_assertions)]
@@ -2989,7 +2744,6 @@ impl From<Rgba> for HighlightStyle {
 
 /// Used to control how child nodes are aligned.
 /// For Flexbox it controls alignment in the cross axis
-/// For Grid it controls alignment in the block axis
 ///
 /// [MDN](https://developer.mozilla.org/en-US/docs/Web/CSS/align-items)
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -3016,30 +2770,15 @@ pub enum AlignItems {
     /// Stretch to fill the container
     Stretch,
 }
-/// Used to control how child nodes are aligned.
-/// Does not apply to Flexbox, and will be ignored if specified on a flex container
-/// For Grid it controls alignment in the inline axis
-///
-/// [MDN](https://developer.mozilla.org/en-US/docs/Web/CSS/justify-items)
-pub type JustifyItems = AlignItems;
 /// Used to control how the specified nodes is aligned.
 /// Overrides the parent Node's `AlignItems` property.
 /// For Flexbox it controls alignment in the cross axis
-/// For Grid it controls alignment in the block axis
 ///
 /// [MDN](https://developer.mozilla.org/en-US/docs/Web/CSS/align-self)
 pub type AlignSelf = AlignItems;
-/// Used to control how the specified nodes is aligned.
-/// Overrides the parent Node's `JustifyItems` property.
-/// Does not apply to Flexbox, and will be ignored if specified on a flex child
-/// For Grid it controls alignment in the inline axis
-///
-/// [MDN](https://developer.mozilla.org/en-US/docs/Web/CSS/justify-self)
-pub type JustifySelf = AlignItems;
 
 /// Sets the distribution of space between and around content items
 /// For Flexbox it controls alignment in the cross axis
-/// For Grid it controls alignment in the block axis
 ///
 /// [MDN](https://developer.mozilla.org/en-US/docs/Web/CSS/align-content)
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -3076,14 +2815,13 @@ pub enum AlignContent {
 
 /// Sets the distribution of space between and around content items
 /// For Flexbox it controls alignment in the main axis
-/// For Grid it controls alignment in the inline axis
 ///
 /// [MDN](https://developer.mozilla.org/en-US/docs/Web/CSS/justify-content)
 pub type JustifyContent = AlignContent;
 
 /// Sets the layout used for the children of this node
 ///
-/// The default values depends on on which feature flags are enabled. The order of precedence is: Flex, Grid, Block, None.
+/// The default values depends on on which feature flags are enabled. The order of precedence is: Flex, Block, None.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 // Copy of taffy::style type of the same name, to derive JsonSchema.
 pub enum Display {
@@ -3092,8 +2830,6 @@ pub enum Display {
     /// The children will follow the flexbox layout algorithm
     #[default]
     Flex,
-    /// The children will follow the CSS Grid layout algorithm
-    Grid,
     /// The children will not be laid out, and will follow absolute positioning
     None,
 }
@@ -3154,7 +2890,7 @@ pub enum FlexDirection {
 /// be displayed anyway, be clipped, or trigger the container to become a scroll container. However it also has secondary effects on layout,
 /// the main ones being:
 ///
-///   - The automatic minimum size Flexbox/CSS Grid items with non-`Visible` overflow is `0` rather than being content based
+///   - The automatic minimum size of Flexbox items with non-`Visible` overflow is `0` rather than being content based
 ///   - `Overflow::Scroll` nodes have space in the layout reserved for a scrollbar (width controlled by the `scrollbar_width` property)
 ///
 /// In Taffy, we only implement the layout related secondary effects as we are not concerned with drawing/painting. The amount of space reserved for
@@ -3164,17 +2900,17 @@ pub enum FlexDirection {
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 // Copy of taffy::style type of the same name, to derive JsonSchema.
 pub enum Overflow {
-    /// The automatic minimum size of this node as a flexbox/grid item should be based on the size of its content.
+    /// The automatic minimum size of this node as a flexbox item should be based on the size of its content.
     /// Content that overflows this node *should* contribute to the scroll region of its parent.
     #[default]
     Visible,
-    /// The automatic minimum size of this node as a flexbox/grid item should be based on the size of its content.
+    /// The automatic minimum size of this node as a flexbox item should be based on the size of its content.
     /// Content that overflows this node should *not* contribute to the scroll region of its parent.
     Clip,
-    /// The automatic minimum size of this node as a flexbox/grid item should be `0`.
+    /// The automatic minimum size of this node as a flexbox item should be `0`.
     /// Content that overflows this node should *not* contribute to the scroll region of its parent.
     Hidden,
-    /// The automatic minimum size of this node as a flexbox/grid item should be `0`. Additionally, space should be reserved
+    /// The automatic minimum size of this node as a flexbox item should be `0`. Additionally, space should be reserved
     /// for a scrollbar. The amount of space reserved is controlled by the `scrollbar_width` property.
     /// Content that overflows this node should *not* contribute to the scroll region of its parent.
     Scroll,
@@ -3239,7 +2975,6 @@ impl From<Display> for taffy::style::Display {
         match value {
             Display::Block => Self::Block,
             Display::Flex => Self::Flex,
-            Display::Grid => Self::Grid,
             Display::None => Self::None,
         }
     }

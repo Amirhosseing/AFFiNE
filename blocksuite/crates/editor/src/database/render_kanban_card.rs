@@ -580,22 +580,7 @@ pub(super) fn render_kanban_card(
                     .map_or((ratio, label), |p| format_database_progress(p.value));
                 let bar_w = (inner_w - 40.0).max(24.0);
                 let bar_y = py + 5.0;
-                prims.push(DatabasePrim::Quad {
-                    rect: FlowRect::new(inner_x, bar_y, bar_w, 8.0),
-                    fill: Some(ctx.palette.background_secondary),
-                    border: Some(ctx.palette.border),
-                    radius: 4.0,
-                    dashed: false,
-                });
-                if ratio > 0.0 {
-                    prims.push(DatabasePrim::Quad {
-                        rect: FlowRect::new(inner_x, bar_y, (bar_w * ratio).max(4.0), 8.0),
-                        fill: Some(ctx.palette.brand),
-                        border: None,
-                        radius: 4.0,
-                        dashed: false,
-                    });
-                }
+                ctx.push_progress_bar(prims, inner_x, bar_y, bar_w, ratio);
                 prims.push(ctx.single_line_clipped(
                     &label,
                     InlineStyle::new(

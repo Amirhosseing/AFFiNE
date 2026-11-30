@@ -58,16 +58,23 @@ The nine-family mean is 1,602 KiB (1.56 MiB) and the peak is 4,078 KiB (3.98 MiB
 
 Each preview capability builds independently under the unified `packages/frontend/Cargo.toml` workspace for `wasm32-unknown-unknown` with `--no-default-features --features <feature>,wasm-worker` so the main Web application pays zero upfront preview bundle cost.
 
-Production web packaging builds all four workers as standalone `cdylib` modules with `cargo rustc --profile wasm-worker-size --lib --crate-type cdylib` (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "debuginfo"`), remaps workspace and Cargo paths via `CARGO_ENCODED_RUSTFLAGS`, and post-processes every `.wasm` with Binaryen `wasm-opt -Oz --strip-debug --strip-producers`. `mermaid` and `typst` workers omit `svg-text` (the Web host renders their SVG directly), and `merman` keeps all 35 diagram families with Dagre, ELK (`layout-elk`), and Cytoscape (`layout-cytoscape`) layout engines enabled:
+Production web packaging builds each of the four workers as a standalone `cdylib` module with `cargo rustc --profile wasm-worker-size --lib --crate-type cdylib` (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "debuginfo"`).
+`CARGO_ENCODED_RUSTFLAGS` holds three flags: `--remap-path-prefix=<repository>=/src`, `--remap-path-prefix=<cargo home>=/cargo`, and `-Ctarget-feature=+simd128`.
+Binaryen then processes each `.wasm` file with `wasm-opt -Oz --strip-debug --strip-producers --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd`.
+`.github/workflows/np-mobile.yml` runs these commands.
+
+The build does not enable `relaxed-simd`, because Safari 17 and Safari 18 do not support it.
+The `mermaid` and `typst` workers omit `svg-text`, because the Web host renders their SVG directly.
+`merman` keeps all 35 diagram families and the Dagre, ELK (`layout-elk`), and Cytoscape (`layout-cytoscape`) layout engines.
 
 | Worker Feature | Profile | Stripped + `wasm-opt -Oz` Raw Size | `gzip -9` Size |
 | --- | --- | ---: | ---: |
-| `math,wasm-worker` (RaTeX + `svg-raster` outlines) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 3,159,126 B (3.01 MiB) | 1,214,695 B (1.16 MiB) |
-| `pdf,wasm-worker` (`hayro 0.9.0`, zero `resvg`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 4,201,826 B (4.01 MiB) | 1,735,013 B (1.65 MiB) |
-| `mermaid,wasm-worker` (`merman 0.11.0`, zero `svg-text`, with ELK) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 10,860,584 B (10.36 MiB) | 4,202,097 B (4.01 MiB) |
-| `typst,wasm-worker` (`typst 0.15.1`, zero `svg-text`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 19,515,404 B (18.61 MiB) | 8,187,963 B (7.81 MiB) |
+| `math,wasm-worker` (RaTeX + `svg-raster` outlines) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 3,073,023 B (2.93 MiB) | 1,198,027 B (1.14 MiB) |
+| `pdf,wasm-worker` (`hayro 0.9.0`, zero `resvg`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 3,175,888 B (3.03 MiB) | 1,521,787 B (1.45 MiB) |
+| `mermaid,wasm-worker` (`merman 0.11.0`, zero `svg-text`, with ELK) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 10,698,577 B (10.20 MiB) | 4,146,907 B (3.95 MiB) |
+| `typst,wasm-worker` (`typst 0.15.1`, zero `svg-text`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 19,354,592 B (18.46 MiB) | 8,141,108 B (7.76 MiB) |
 
-Measured on Linux x86-64 with Rust `1.98.1` and Binaryen `version_123` (`wasm-opt -Oz --strip-debug --strip-producers --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals`).
+Measured on Linux x86-64 with Rust `1.98.1` and Binaryen `version_123`, with the flags above.
 
 ## 4. Native Build and Toolchain Audit
 

@@ -2,8 +2,8 @@
 
 use crate::collections::{FxHashMap, FxHashSet, FxHasher};
 use crate::{
-    AbsoluteLength, App, AvailableSpace, DefiniteLength, Edges, GridTemplate, LayoutId, Length,
-    Pixels, Size, Style, Window,
+    AbsoluteLength, App, AvailableSpace, DefiniteLength, Edges, LayoutId, Length, Pixels, Size,
+    Style, Window,
     fast::stats::LayoutStats,
     taffy::{MeasureFn, NodeContext, TaffyLayoutEngine, ToTaffy as _},
     util::round_to_device_pixel,
@@ -1328,22 +1328,6 @@ fn layout_fingerprint(style: &Style, rem_size: Pixels, scale_factor: f32) -> u64
         each(hasher, &size.width);
         each(hasher, &size.height);
     }
-    fn placement(hasher: &mut FxHasher, placement: &crate::GridPlacement) {
-        match placement {
-            crate::GridPlacement::Line(line) => (0u8, *line).hash(hasher),
-            crate::GridPlacement::Span(span) => (1u8, *span).hash(hasher),
-            crate::GridPlacement::Auto => 2u8.hash(hasher),
-        }
-    }
-    fn template(hasher: &mut FxHasher, template: &Option<GridTemplate>) {
-        match template {
-            Some(template) => {
-                (1u8, template.repeat).hash(hasher);
-                mem::discriminant(&template.min_size).hash(hasher);
-            }
-            None => 0u8.hash(hasher),
-        }
-    }
 
     let mut hasher = FxHasher::default();
     let hasher = &mut hasher;
@@ -1384,17 +1368,5 @@ fn layout_fingerprint(style: &Style, rem_size: Pixels, scale_factor: f32) -> u64
     length(hasher, &style.flex_basis);
     style.flex_grow.to_bits().hash(hasher);
     style.flex_shrink.to_bits().hash(hasher);
-    template(hasher, &style.grid_rows);
-    template(hasher, &style.grid_cols);
-    match &style.grid_location {
-        Some(location) => {
-            1u8.hash(hasher);
-            for line in [&location.row, &location.column] {
-                placement(hasher, &line.start);
-                placement(hasher, &line.end);
-            }
-        }
-        None => 0u8.hash(hasher),
-    }
     hasher.finish()
 }

@@ -70,8 +70,6 @@ pub struct TypographyTokens {
     pub line_height_base_px: f32,
     pub editor_width_px: f32,
     pub paragraph_space_px: f32,
-    pub popover_radius_px: f32,
-    pub radii: &'static [(&'static str, f32)],
 }
 
 pub const TYPOGRAPHY: TypographyTokens = TypographyTokens {
@@ -91,10 +89,6 @@ pub const TYPOGRAPHY: TypographyTokens = TypographyTokens {
     line_height_base_px: 23.0_f32,
     editor_width_px: 944.0_f32,
     paragraph_space_px: 8.0_f32,
-    popover_radius_px: 12.0_f32,
-    radii: &[
-        ("--affine-popover-radius", 12.0_f32),
-    ],
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -1571,7 +1565,6 @@ mod tests {
         assert_strictly_sorted(DARK_THEME.colors, "DARK_THEME.colors");
         assert_strictly_sorted(LIGHT_THEME.shadows, "LIGHT_THEME.shadows");
         assert_strictly_sorted(DARK_THEME.shadows, "DARK_THEME.shadows");
-        assert_strictly_sorted(TYPOGRAPHY.radii, "TYPOGRAPHY.radii");
 
         for &(k, v) in LIGHT_THEME.colors {
             assert_eq!(LIGHT_THEME.color(k), Some(v), "LIGHT_THEME.color({k})");

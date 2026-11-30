@@ -8,28 +8,22 @@
  * IndexedDB v3 CRDT persistence across WebGPU crash fallback (`native` <-> `legacy`).
  *
  * Uses the prebuilt `/tmp/preview-wasm` bundle (`playground_bg.wasm` + 4 preview
- * `.wasm` workers) and preinstalled Chromium (never runs `playwright install`),
- * always cleaning up child processes by exact PID inside `finally`.
+ * `.wasm` workers). `chromium-harness.mjs` owns the Chromium process group and
+ * the temporary work directory.
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
 import {
-  closeSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
-  openSync,
   readFileSync,
-  readSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { extname, join, normalize, resolve } from 'node:path';
 
+import { createChromiumHarness } from './chromium-harness.mjs';
 import { stageCanaryDualShell } from './stage-canary-dual-shell.mjs';
 import { verifyZeroThirdPartyJs } from './verify-zero-third-party-js.mjs';
 
@@ -41,69 +35,6 @@ const MIME_TYPES = {
   '.wasm': 'application/wasm',
   '.ttf': 'font/ttf',
 };
-
-function isShellScriptWrapper(bin) {
-  try {
-    const fd = openSync(bin, 'r');
-    try {
-      const buf = Buffer.alloc(64);
-      const n = readSync(fd, buf, 0, buf.length, 0);
-      return n >= 2 && buf[0] === 0x23 && buf[1] === 0x21;
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return false;
-  }
-}
-
-function findChromiumBinary() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter(Boolean);
-  let wrapperFallback = null;
-  for (const bin of candidates) {
-    if (!bin || !existsSync(bin)) {
-      continue;
-    }
-    if (isShellScriptWrapper(bin)) {
-      wrapperFallback ??= bin;
-      continue;
-    }
-    return bin;
-  }
-  const pwDir = join(process.env.HOME || '', '.cache/ms-playwright');
-  if (existsSync(pwDir)) {
-    const found = execFileSync(
-      'find',
-      [pwDir, '-name', 'chrome', '-type', 'f'],
-      { encoding: 'utf8' }
-    )
-      .split('\n')
-      .map(s => s.trim())
-      .find(Boolean);
-    if (found) {
-      return found;
-    }
-  }
-  if (wrapperFallback) {
-    return wrapperFallback;
-  }
-  throw new Error('No preinstalled Chromium binary found on this machine');
-}
-
-function chromeEnv() {
-  return {
-    ...process.env,
-    DBUS_SESSION_BUS_ADDRESS: 'disabled:',
-    DBUS_SYSTEM_BUS_ADDRESS: 'disabled:',
-  };
-}
 
 function parseShellCookie(cookieHeader) {
   const raw = String(cookieHeader || '');
@@ -120,12 +51,10 @@ function parseShellCookie(cookieHeader) {
 }
 
 const wasmDirArg = process.argv[2] || '/tmp/preview-wasm';
-const tmpBase = mkdtempSync(join(tmpdir(), 'affine-dual-ci-'));
-const legacyDistDir = join(tmpBase, 'legacy-mobile-dist');
-const stagedRoot = join(tmpBase, 'static-root');
-const profileDir = join(tmpBase, 'chrome-profile');
+const harness = createChromiumHarness({ tmpPrefix: 'affine-dual-ci-' });
+const legacyDistDir = join(harness.workTmp, 'legacy-mobile-dist');
+const stagedRoot = join(harness.workTmp, 'static-root');
 mkdirSync(join(legacyDistDir, 'js'), { recursive: true });
-mkdirSync(profileDir, { recursive: true });
 
 // Build an `@affine/mobile`-shaped dist directory (`assets-manifest.json` + `index.html` + `js/mobile-legacy.js`)
 // that opens same-origin `local:workspace:<id>` IndexedDB v3 directly without Web Locks and verifies/appends CRDT updates.
@@ -366,31 +295,6 @@ const addr = server.address();
 const port = typeof addr === 'object' && addr ? addr.port : 0;
 const baseUrl = `http://127.0.0.1:${port}`;
 
-const chromeBin = findChromiumBinary();
-const chromeProc = spawn(
-  chromeBin,
-  [
-    '--headless=new',
-    '--no-sandbox',
-    '--enable-unsafe-swiftshader',
-    '--disable-dev-shm-usage',
-    '--disable-background-networking',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--password-store=basic',
-    '--use-mock-keychain',
-    '--disable-sync',
-    '--disable-extensions',
-    '--disable-component-update',
-    '--disable-dbus',
-    '--metrics-recording-only',
-    '--remote-debugging-port=0',
-    `--user-data-dir=${profileDir}`,
-    'about:blank',
-  ],
-  { stdio: ['ignore', 'ignore', 'pipe'], env: chromeEnv() }
-);
-
 /** @type {WebSocket[]} */
 const openSockets = [];
 
@@ -504,27 +408,7 @@ async function waitFor(evalJs, expr, timeoutMs = 15000) {
 }
 
 try {
-  const browserWs = await new Promise((resolveWs, rejectWs) => {
-    let stderrBuf = '';
-    const timer = setTimeout(
-      () => rejectWs(new Error(`Chromium DevTools timeout: ${stderrBuf}`)),
-      15000
-    );
-    chromeProc.stderr.on('data', chunk => {
-      stderrBuf += String(chunk);
-      const m = stderrBuf.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (m) {
-        clearTimeout(timer);
-        resolveWs(m[1]);
-      }
-    });
-    chromeProc.once('exit', code => {
-      clearTimeout(timer);
-      rejectWs(new Error(`Chromium exited early (${code}): ${stderrBuf}`));
-    });
-  });
-
-  const debugPort = new URL(browserWs).port;
+  const debugPort = await harness.launchChromium();
   const listTargets = async () =>
     (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
   const initialTargets = await listTargets();
@@ -867,39 +751,5 @@ try {
     }
   }
   server.close();
-  if (chromeProc.exitCode === null && chromeProc.signalCode === null) {
-    await new Promise(resolve => {
-      const killTimer = setTimeout(() => {
-        try {
-          chromeProc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      }, 2500);
-      chromeProc.once('exit', () => {
-        clearTimeout(killTimer);
-        resolve();
-      });
-      try {
-        chromeProc.kill('SIGTERM');
-      } catch {
-        clearTimeout(killTimer);
-        resolve();
-      }
-    });
-  }
-  try {
-    rmSync(tmpBase, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 100,
-    });
-  } catch (cleanupErr) {
-    console.warn(
-      'Warning: failed to remove temporary browser profile dir:',
-      cleanupErr
-    );
-  }
+  await harness.close();
 }

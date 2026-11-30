@@ -613,11 +613,6 @@ function generateTokensRs(nodeModulesDir) {
   const lightData = buildThemeSection(lightMerged);
   const darkData = buildThemeSection(darkMerged);
 
-  const radii = [...root.entries()]
-    .filter(([k]) => /radius/i.test(k))
-    .sort(([a], [b]) => cmpCodeUnit(a, b))
-    .map(([k, v]) => [k, parsePxStrict(v, k)]);
-
   const pickColor = (map, key) => {
     const c = resolveColorVar(map, key);
     if (!c) {
@@ -754,8 +749,6 @@ pub struct TypographyTokens {
     pub line_height_base_px: f32,
     pub editor_width_px: f32,
     pub paragraph_space_px: f32,
-    pub popover_radius_px: f32,
-    pub radii: &'static [(&'static str, f32)],
 }
 
 pub const TYPOGRAPHY: TypographyTokens = TypographyTokens {
@@ -775,10 +768,6 @@ pub const TYPOGRAPHY: TypographyTokens = TypographyTokens {
     line_height_base_px: ${formatF32(resolvedLineHeightPx)},
     editor_width_px: ${formatF32(requirePx(root, '--affine-editor-width'))},
     paragraph_space_px: ${formatF32(requirePx(root, '--affine-paragraph-space'))},
-    popover_radius_px: ${formatF32(requirePx(root, '--affine-popover-radius'))},
-    radii: &[
-${radii.map(([k, v]) => `        (${rustStr(k)}, ${formatF32(v)}),`).join('\n')}
-    ],
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -857,7 +846,6 @@ mod tests {
         assert_strictly_sorted(DARK_THEME.colors, "DARK_THEME.colors");
         assert_strictly_sorted(LIGHT_THEME.shadows, "LIGHT_THEME.shadows");
         assert_strictly_sorted(DARK_THEME.shadows, "DARK_THEME.shadows");
-        assert_strictly_sorted(TYPOGRAPHY.radii, "TYPOGRAPHY.radii");
 
         for &(k, v) in LIGHT_THEME.colors {
             assert_eq!(LIGHT_THEME.color(k), Some(v), "LIGHT_THEME.color({k})");

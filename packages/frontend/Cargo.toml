@@ -185,7 +185,7 @@ spin = { version = "0.10", default-features = false, features = ["mutex", "spin_
 sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "migrate", "runtime-tokio", "chrono"] }
 strum = { version = "0.28", features = ["derive"] }
 swash = "0.2.6"
-taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "float_layout", "content_size"] }
+taffy = { version = "=0.15.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "block_layout", "float_layout", "content_size"] }
 thiserror = "2.0.12"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ttf-parser = "0.25"

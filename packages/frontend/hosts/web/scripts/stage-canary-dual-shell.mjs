@@ -33,7 +33,7 @@ import { fileURLToPath } from 'node:url';
 
 const WEB_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const FRONTEND_ROOT = resolve(WEB_ROOT, '../..');
-const REPO_ROOT = resolve(FRONTEND_ROOT, '..');
+const REPO_ROOT = resolve(FRONTEND_ROOT, '../..');
 const WORKER_KINDS = ['mermaid', 'math', 'typst', 'pdf'];
 const MIN_REAL_WASM_BYTES = 10 * 1024;
 const PREVIEW_WORKER_REQUIRED_EXPORTS = [

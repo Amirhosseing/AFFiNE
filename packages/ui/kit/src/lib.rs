@@ -10,7 +10,6 @@ pub mod logical;
 pub mod micro_icon;
 pub mod safe_area;
 pub mod sheet;
-pub mod swipe_menu;
 pub mod virtual_list;
 
 pub use breadcrumb::{
@@ -29,5 +28,4 @@ pub use sheet::{
     SWIPE_DIALOG_CLOSE_MS, SWIPE_DIALOG_OPEN_MS, Sheet, SwipeDialog, SwipeDialogSnapshot,
     SwipeDialogState,
 };
-pub use swipe_menu::{SWIPE_MENU_SNAP_MS, SwipeMenu, SwipeMenuSnapshot, SwipeMenuState};
 pub use virtual_list::{ScrollAnchor, VirtualList, VirtualListMetrics, VirtualWindow};

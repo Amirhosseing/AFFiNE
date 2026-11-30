@@ -109,6 +109,33 @@ impl DbRenderCtx<'_> {
         }
     }
 
+    /// Pushes the 8 px progress track, and the brand fill when `ratio` is above zero.
+    pub(super) fn push_progress_bar(
+        &self,
+        prims: &mut Vec<DatabasePrim>,
+        x: f32,
+        y: f32,
+        width: f32,
+        ratio: f32,
+    ) {
+        prims.push(DatabasePrim::Quad {
+            rect: FlowRect::new(x, y, width, 8.0),
+            fill: Some(self.palette.background_secondary),
+            border: Some(self.palette.border),
+            radius: 4.0,
+            dashed: false,
+        });
+        if ratio > 0.0 {
+            prims.push(DatabasePrim::Quad {
+                rect: FlowRect::new(x, y, (width * ratio).max(4.0), 8.0),
+                fill: Some(self.palette.brand),
+                border: None,
+                radius: 4.0,
+                dashed: false,
+            });
+        }
+    }
+
     pub(super) fn inline(
         &self,
         text: &str,

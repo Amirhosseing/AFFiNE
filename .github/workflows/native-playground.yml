@@ -404,13 +404,15 @@ jobs:
       - name: Build WebAssembly bundle and run headless Chromium smoke test
         run: |
           mkdir -p artifacts ../../blocksuite/crates/playground/web/pkg
-          cargo build --locked --profile wasm-release-size -p playground --lib --target wasm32-unknown-unknown
+          WASM_RUSTFLAGS="$(printf '%s\037%s\037%s' "--remap-path-prefix=$(cd ../.. && pwd)=/src" "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" "-Ctarget-feature=+simd128")"
+          CARGO_ENCODED_RUSTFLAGS="$WASM_RUSTFLAGS" cargo build --locked --profile wasm-release-size -p playground --lib --target wasm32-unknown-unknown
           wasm-bindgen --target web --out-dir ../../blocksuite/crates/playground/web/pkg target/wasm32-unknown-unknown/wasm-release-size/playground.wasm
           wasm-opt -Oz --strip-debug --strip-producers \
             --enable-bulk-memory \
             --enable-nontrapping-float-to-int \
             --enable-sign-ext \
             --enable-mutable-globals \
+            --enable-simd \
             ../../blocksuite/crates/playground/web/pkg/playground_bg.wasm \
             -o ../../blocksuite/crates/playground/web/pkg/playground_bg.opt.wasm
           mv ../../blocksuite/crates/playground/web/pkg/playground_bg.opt.wasm ../../blocksuite/crates/playground/web/pkg/playground_bg.wasm

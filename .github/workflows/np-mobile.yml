@@ -177,25 +177,27 @@ jobs:
           mkdir -p /tmp/preview-wasm/pkg
           REPO_ROOT="$(cd ../.. && pwd)"
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-          WORKER_RUSTFLAGS="$(printf '%s\037%s' "--remap-path-prefix=${REPO_ROOT}=/src" "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo")"
+          WASM_RUSTFLAGS="$(printf '%s\037%s\037%s' "--remap-path-prefix=${REPO_ROOT}=/src" "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" "-Ctarget-feature=+simd128")"
           for kind in mermaid math typst pdf; do
-            CARGO_ENCODED_RUSTFLAGS="$WORKER_RUSTFLAGS" cargo rustc --locked --target wasm32-unknown-unknown --profile wasm-worker-size -p blocksuite-preview --lib --crate-type cdylib --no-default-features --features "${kind},wasm-worker"
+            CARGO_ENCODED_RUSTFLAGS="$WASM_RUSTFLAGS" cargo rustc --locked --target wasm32-unknown-unknown --profile wasm-worker-size -p blocksuite-preview --lib --crate-type cdylib --no-default-features --features "${kind},wasm-worker"
             wasm-opt -Oz --strip-debug --strip-producers \
               --enable-bulk-memory \
               --enable-nontrapping-float-to-int \
               --enable-sign-ext \
               --enable-mutable-globals \
+              --enable-simd \
               "target/wasm32-unknown-unknown/wasm-worker-size/blocksuite_preview.wasm" \
               -o "/tmp/preview-wasm/${kind}.wasm"
             test -s "/tmp/preview-wasm/${kind}.wasm"
           done
-          cargo build --locked --profile wasm-release-size -p playground --lib --target wasm32-unknown-unknown
+          CARGO_ENCODED_RUSTFLAGS="$WASM_RUSTFLAGS" cargo build --locked --profile wasm-release-size -p playground --lib --target wasm32-unknown-unknown
           wasm-bindgen --target web --out-dir /tmp/preview-wasm/pkg target/wasm32-unknown-unknown/wasm-release-size/playground.wasm
           wasm-opt -Oz --strip-debug --strip-producers \
             --enable-bulk-memory \
             --enable-nontrapping-float-to-int \
             --enable-sign-ext \
             --enable-mutable-globals \
+            --enable-simd \
             /tmp/preview-wasm/pkg/playground_bg.wasm \
             -o /tmp/preview-wasm/pkg/playground_bg.opt.wasm
           mv /tmp/preview-wasm/pkg/playground_bg.opt.wasm /tmp/preview-wasm/pkg/playground_bg.wasm
