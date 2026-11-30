@@ -1,11 +1,250 @@
 //! Pointer drag selection and horizontal/vertical viewport reveal for focused `affine:table` cells.
 
 use ui::{Context, MouseButton, MouseMoveEvent, Window};
+use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
 use super::TableCellDragMode;
-use crate::{PlaygroundView, TOPBAR_HEIGHT};
+use crate::{
+    PlaygroundView, TOPBAR_HEIGHT,
+    overlays::{LinkedDocMenuState, Presence},
+};
 
 impl PlaygroundView {
+    /// Detect `@`, `[[`, or `【【` typed into the focused table cell and open or sync the
+    /// `@` linked-document picker anchored to the cell caret.
+    pub(super) fn handle_table_cell_at_trigger(
+        &mut self,
+        block_id: &str,
+        row_id: &str,
+        column_id: &str,
+        splice: Option<(usize, usize, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut trigger_at_offset: Option<usize> = None;
+        if let Some((start, _, insert)) = splice
+            && !self.table_is_readonly()
+        {
+            if insert == "@" {
+                trigger_at_offset = Some(start);
+            } else if (insert == "[" || insert == "【") && start >= 1 {
+                let prev_matches = self.table_cell.as_ref().is_some_and(|c| {
+                    let units: Vec<u16> = c.input.text.encode_utf16().collect();
+                    let target_u16 = insert.encode_utf16().next();
+                    units.get(start - 1).copied() == target_u16
+                });
+                if prev_matches {
+                    let pair_start = start - 1;
+                    let now_ms = self.now_ms(cx) as u64;
+                    let replace_commit = self.page_mut().ok().and_then(|page| {
+                        page.splice_table_cell_text(
+                            block_id,
+                            row_id,
+                            column_id,
+                            pair_start as u64,
+                            2,
+                            "@",
+                            now_ms,
+                        )
+                        .ok()
+                        .flatten()
+                    });
+                    if let Some(commit) = replace_commit {
+                        self.did_table_cell_commit(block_id, commit);
+                    }
+                    if let Some(cell) = self.table_cell.as_mut() {
+                        let _ = cell.input.replace(Some(pair_start..pair_start + 2), "@");
+                    }
+                    trigger_at_offset = Some(pair_start);
+                }
+            }
+        }
+        if let Some(at_offset) = trigger_at_offset {
+            self.open_typed_table_cell_linked_doc_menu(
+                block_id.to_string(),
+                row_id.to_string(),
+                column_id.to_string(),
+                at_offset,
+                cx,
+            );
+        } else {
+            self.sync_table_cell_linked_doc_trigger(cx);
+        }
+    }
+
+    /// Open the `@` linked-doc menu anchored inside an `affine:table` cell at `at_offset`.
+    pub(crate) fn open_typed_table_cell_linked_doc_menu(
+        &mut self,
+        block_id: String,
+        row_id: String,
+        column_id: String,
+        at_offset: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let now_ms = self.now_ms(cx);
+        let calendar_now = self.local_calendar_now(cx);
+        let req = crate::directory::DocQueryRequest::new("", 50);
+        let results = self
+            .doc_directory()
+            .query_linked_docs(&req)
+            .unwrap_or_default();
+        self.overlays.set_linked_doc_menu(Some(LinkedDocMenuState {
+            block_id,
+            table_cell: Some((row_id, column_id)),
+            utf16_offset: at_offset,
+            query: String::new(),
+            query_in_document: true,
+            selected: 0,
+            scroll: 0.0,
+            reveal_selected: true,
+            expanded: false,
+            calendar_now,
+            results,
+            presence: Presence::opening(now_ms),
+            rect: None,
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn typed_table_cell_linked_doc(
+        &self,
+        block_id: &str,
+        row_id: &str,
+        column_id: &str,
+        at_offset: usize,
+    ) -> Option<(usize, usize, String)> {
+        let cell = self.table_cell.as_ref()?;
+        if cell.block_id != block_id || cell.row_id != row_id || cell.column_id != column_id {
+            return None;
+        }
+        if !cell.input.selection.is_empty() {
+            return None;
+        }
+        let caret = cell.input.focus();
+        if caret <= at_offset {
+            return None;
+        }
+        let units: Vec<u16> = cell.input.text.encode_utf16().collect();
+        if units.get(at_offset) != Some(&u16::from(b'@')) {
+            return None;
+        }
+        let query = String::from_utf16(units.get(at_offset + 1..caret)?).ok()?;
+        if query.contains('\n') || query.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some((at_offset, caret, query))
+    }
+
+    /// Synchronize an open table-cell `@` linked-doc menu with the focused cell's text and caret.
+    pub(crate) fn sync_table_cell_linked_doc_trigger(&mut self, cx: &Context<Self>) {
+        let Some((block_id, row_id, col_id, at_offset, presence)) = self
+            .overlays
+            .linked_doc_menu()
+            .filter(|m| m.query_in_document)
+            .and_then(|m| {
+                let (r, c) = m.table_cell.as_ref()?;
+                Some((
+                    m.block_id.clone(),
+                    r.clone(),
+                    c.clone(),
+                    m.utf16_offset,
+                    m.presence,
+                ))
+            })
+        else {
+            return;
+        };
+        match self.typed_table_cell_linked_doc(&block_id, &row_id, &col_id, at_offset) {
+            Some((at, _, query)) => {
+                let calendar_now = self.local_calendar_now(cx);
+                let req = crate::directory::DocQueryRequest::new(query.clone(), 50);
+                if let Ok(results) = self.doc_directory().query_linked_docs(&req) {
+                    self.overlays.set_linked_doc_menu(Some(LinkedDocMenuState {
+                        block_id,
+                        table_cell: Some((row_id, col_id)),
+                        utf16_offset: at,
+                        query,
+                        query_in_document: true,
+                        selected: 0,
+                        scroll: 0.0,
+                        reveal_selected: true,
+                        expanded: false,
+                        calendar_now,
+                        results,
+                        presence,
+                        rect: None,
+                    }));
+                }
+            }
+            None => {
+                let now_ms = self.now_ms(cx);
+                self.overlays.close_linked_doc(now_ms);
+            }
+        }
+    }
+
+    /// Insert a standard BlockSuite `LinkedPage` inline reference chip into an `affine:table` cell.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_table_cell_reference_chip(
+        &mut self,
+        block_id: &str,
+        row_id: &str,
+        column_id: &str,
+        offset: u64,
+        delete_len: u64,
+        doc_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> blocksuite_playground_doc::DocResult {
+        let now = self.now_ms(cx) as u64;
+        let attrs = TextAttributes::from([(
+            "reference".to_string(),
+            Any::Object(Box::new(
+                [
+                    ("type".to_string(), Any::String("LinkedPage".to_string())),
+                    ("pageId".to_string(), Any::String(doc_id.to_string())),
+                ]
+                .into_iter()
+                .collect(),
+            )),
+        )]);
+        let mut delta = Vec::new();
+        if offset > 0 {
+            delta.push(TextDeltaOp::Retain {
+                retain: offset,
+                format: None,
+            });
+        }
+        if delete_len > 0 {
+            delta.push(TextDeltaOp::Delete { delete: delete_len });
+        }
+        delta.push(TextDeltaOp::Insert {
+            insert: TextInsert::Text(" ".into()),
+            format: Some(attrs),
+        });
+        let page = self.page_mut()?;
+        page.stop_capturing()?;
+        let commit = page.apply_table_cell_text_delta(block_id, row_id, column_id, &delta, now)?;
+        if let Some(commit) = commit {
+            self.did_table_cell_commit(block_id, commit);
+        }
+        if let Some(cell) = self.table_cell.as_mut()
+            && cell.block_id == block_id
+            && cell.row_id == row_id
+            && cell.column_id == column_id
+        {
+            let start = offset as usize;
+            let end = (start + delete_len as usize)
+                .min(blocksuite_editor::inline_input::utf16_len(&cell.input.text));
+            let _ = cell.input.replace(Some(start..end), " ");
+        }
+        self.reveal_table_cell();
+        self.table_cell_update_anchors();
+        self.reset_caret_blink(cx);
+        window.notify_text_input_changed(&self.editor_focus);
+        window.notify_text_selection_changed(&self.editor_focus);
+        cx.notify();
+        Ok(())
+    }
     /// Mark the active table cell to be revealed vertically on the next frame and immediately
     /// scroll its wide table horizontally so the active cell and caret stay inside the viewport.
     pub(crate) fn reveal_table_cell(&mut self) {
@@ -43,7 +282,8 @@ impl PlaygroundView {
             .reveal_table_cell_x(&cell.block_id, cell_left, cell_right, caret_x, code);
     }
 
-    /// Extend the active table cell's text selection while dragging with the primary button.
+    /// Extend the active table cell's text selection or update live column-resize preview while
+    /// dragging with the primary button (0 CRDT writes until release).
     pub(crate) fn table_cell_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -51,8 +291,26 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         if event.pressed_button != Some(MouseButton::Left) {
+            if self
+                .table_cell
+                .as_ref()
+                .is_some_and(|c| c.col_resize_drag.is_some())
+            {
+                self.finish_table_col_resize_drag(window, cx);
+            }
             if let Some(cell) = self.table_cell.as_mut() {
                 cell.dragging = false;
+            }
+            return;
+        }
+        if let Some(cell) = self.table_cell.as_mut()
+            && let Some(drag) = cell.col_resize_drag.as_mut()
+        {
+            let delta = f32::from(event.position.x) - drag.start_screen_x;
+            let next = (drag.start_width + delta).clamp(60.0, 960.0).round();
+            if (drag.preview_width - next).abs() >= 0.5 {
+                drag.preview_width = next;
+                cx.notify();
             }
             return;
         }
@@ -109,5 +367,31 @@ impl PlaygroundView {
         self.reset_caret_blink(cx);
         window.notify_text_selection_changed(&self.editor_focus);
         cx.notify();
+    }
+
+    /// Commit an active table column-resize drag as 1 single CRDT Undo step on pointer release.
+    pub(crate) fn finish_table_col_resize_drag(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((block_id, drag)) = self.table_cell.as_mut().and_then(|cell| {
+            cell.col_resize_drag
+                .take()
+                .map(|d| (cell.block_id.clone(), d))
+        }) else {
+            return;
+        };
+        if (drag.preview_width - drag.start_width).abs() >= 1.0 {
+            let _ = self.table_resize_column(
+                &block_id,
+                &drag.column_id,
+                f64::from(drag.preview_width),
+                window,
+                cx,
+            );
+        } else {
+            cx.notify();
+        }
     }
 }

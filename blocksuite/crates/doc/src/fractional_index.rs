@@ -261,6 +261,45 @@ pub fn generate_key_between(a: Option<&str>, b: Option<&str>) -> Result<String, 
     }
 }
 
+const NON_ZERO_BASE_62_DIGITS: &[u8] =
+    b"123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Generate a valid `fractional-indexing@3.2.0` key strictly between `a` and `b` with a
+/// deterministic per-client jitter suffix (`0` + 8 non-zero base-62 digits), matching
+/// BlockSuite's `generateFractionalIndexingKeyBetween` so concurrent peers inserting at the
+/// exact same slot never collide on identical keys.
+pub fn generate_jittered_key_between(
+    a: Option<&str>,
+    b: Option<&str>,
+    client_id: u64,
+    counter: u64,
+) -> Result<String, String> {
+    let mut state = client_id
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(counter.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        ^ 0x94D0_49BB_1331_11EB;
+    let mut suffix = String::with_capacity(9);
+    suffix.push('0');
+    for _ in 0..8 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let idx = (z as usize) % NON_ZERO_BASE_62_DIGITS.len();
+        suffix.push(NON_ZERO_BASE_62_DIGITS[idx] as char);
+    }
+
+    let mut key = generate_key_between(a, b)?;
+    if let Some(b_str) = b {
+        while format!("{key}{suffix}").as_str() >= b_str {
+            key = generate_key_between(Some(&key), Some(b_str))?;
+        }
+    }
+    key.push_str(&suffix);
+    Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +322,17 @@ mod tests {
         // "b0" is invalid in fractional-indexing@3.2.0 ('b' requires 2 base-62 digits).
         assert!(validate_order_key("b0").is_err());
         assert!(validate_order_key("b00").is_ok());
+
+        // Jittered keys are valid, strictly ordered, distinct across peers, and respect tight bounds.
+        let ka = generate_jittered_key_between(Some("a0"), Some("a1"), 101, 0).unwrap();
+        let kb = generate_jittered_key_between(Some("a0"), Some("a1"), 202, 0).unwrap();
+        assert_ne!(ka, kb);
+        for k in [&ka, &kb] {
+            assert!(validate_order_key(k).is_ok());
+            assert!("a0" < k.as_str() && k.as_str() < "a1");
+        }
+        let tight = generate_jittered_key_between(None, Some("a001"), 101, 1).unwrap();
+        assert!(validate_order_key(&tight).is_ok());
+        assert!(tight.as_str() < "a001");
     }
 }

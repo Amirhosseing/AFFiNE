@@ -258,6 +258,24 @@ impl PlaygroundView {
         self.apply_overlay_effects(effects, window, cx);
     }
 
+    /// Schedule a one-shot 800 ms scheduler wakeup so the Slash preview card appears
+    /// automatically on desktop without requiring an extra pointer move.
+    pub(crate) fn schedule_slash_preview_timer(&mut self, cx: &mut Context<Self>) {
+        if self.is_touch_host() {
+            self.slash_preview_timer = None;
+            return;
+        }
+        let delay = Duration::from_millis(SLASH_PREVIEW_DELAY_MS as u64);
+        self.slash_preview_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.overlays.slash_menu().is_some() {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Carry out the effects of an event or key. Returns whether a key was consumed.
     pub(super) fn apply_overlay_effects(
         &mut self,
@@ -266,9 +284,25 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) -> bool {
         for edit in effects.edits {
-            if let Err(error) = self.run_overlay_edit(edit, window, cx) {
+            let res = match edit {
+                DocEdit::Slash {
+                    block_id,
+                    command,
+                    typed,
+                } if command.is_extended() => {
+                    self.run_extended_slash_command(&block_id, command, typed, window, cx)
+                }
+                other => self.run_overlay_edit(other, window, cx),
+            };
+            if let Err(error) = res {
                 eprintln!("overlay edit: {error}");
             }
+        }
+        if let Some((block_id, kind, url, remove_empty_block)) = effects.embed_insert
+            && let Err(error) =
+                self.insert_embed_after_block(&block_id, kind, url, remove_empty_block, window, cx)
+        {
+            eprintln!("overlay embed insert: {error}");
         }
         if let Some(text) = effects.clipboard {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -315,8 +349,12 @@ impl PlaygroundView {
         if let Some(block_id) = effects.toggle_local_collapse {
             self.toggle_local_collapse_state(block_id, cx);
         }
+        if effects.slash_preview_timer {
+            self.schedule_slash_preview_timer(cx);
+        }
         if self.overlays.slash_menu().is_none() {
             self.editor.slash_trigger = None;
+            self.slash_preview_timer = None;
         }
         if self.overlays.linked_doc_menu().is_none() {
             self.editor.linked_doc_trigger = None;
@@ -685,6 +723,7 @@ impl PlaygroundView {
         }
         if self.overlays.slash_menu().is_none() {
             self.editor.slash_trigger = None;
+            self.slash_preview_timer = None;
         }
         if self.overlays.linked_doc_menu().is_none() {
             self.editor.linked_doc_trigger = None;
@@ -725,7 +764,9 @@ impl PlaygroundView {
                 if self.overlays.slash_menu().is_none() {
                     self.editor.slash_trigger = None;
                 }
-                self.overlays.popovers(&scene, palette, now_ms, window, cx)
+                let mut els = self.overlays.popovers(&scene, palette, now_ms, window, cx);
+                els.extend(self.render_edgeless_table_toolbar(&layout, transform, palette, cx));
+                els
             } else {
                 let scene = self.overlay_scene_with_transform(
                     &snapshot,

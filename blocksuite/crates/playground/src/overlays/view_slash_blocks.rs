@@ -67,6 +67,7 @@ impl PlaygroundView {
         self.editor.slash_trigger = Some((block_id.clone(), position));
         self.overlays
             .open_typed_slash(block_id, slash_offset as usize, now_ms);
+        self.schedule_slash_preview_timer(cx);
         cx.notify();
     }
 
@@ -417,6 +418,18 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
+        self.duplicate_slice_after_block_with_strip(parent_id, insert_slot, slice, None, window, cx)
+    }
+
+    pub(super) fn duplicate_slice_after_block_with_strip(
+        &mut self,
+        parent_id: &str,
+        insert_slot: usize,
+        slice: &crate::clipboard::Slice,
+        strip: Option<(&str, u64, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult {
         if slice.content.is_empty() {
             return Ok(());
         }
@@ -458,6 +471,8 @@ impl PlaygroundView {
                 block.properties_with_id_map(&id_map)?,
             ));
         }
+        let dup_strip_target = strip.and_then(|(bid, _, _)| id_map.get(bid).cloned());
+        let strip_owned = strip.map(|(bid, s, len)| (bid.to_string(), s, len));
         let before = self.selection_snapshot();
         let now = self.now_ms(cx) as u64;
         let root_parent = parent_id.to_string();
@@ -467,6 +482,9 @@ impl PlaygroundView {
             .iter()
             .any(|(flavour, _, _, parent, _)| parent.is_none() && flavour == "affine:list");
         let commit = page.structural_edit(now, move |page| {
+            if let Some((ref bid, s, len)) = strip_owned {
+                page.remove_text(bid, "prop:text", s, len, now)?;
+            }
             let mut slot = insert_slot;
             for (flavour, version, target, parent, props) in entries.clone() {
                 let p = parent.as_deref().unwrap_or(&root_parent);
@@ -475,6 +493,9 @@ impl PlaygroundView {
                     slot += 1;
                 }
                 page.add_raw_block(&target, &flavour, version, props, Some(p), at, now)?;
+            }
+            if let (Some(dup_id), Some((_, s, len))) = (&dup_strip_target, &strip_owned) {
+                page.remove_text(dup_id, "prop:text", *s, *len, now)?;
             }
             if has_top_list {
                 page.correct_numbered_order_from(&root_parent, insert_slot, 1)?;

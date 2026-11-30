@@ -20,6 +20,8 @@ mod paint_slash;
 mod paint_toolbar;
 mod scrollbar;
 mod slash;
+mod slash_items;
+mod slash_preview;
 mod state;
 mod table_cell;
 mod toolbar;
@@ -46,6 +48,9 @@ pub use keyboard_toolbar::{
     is_flavour_supported,
 };
 pub use link_popup::{LinkPopupAction, LinkPopupState, LinkPopupTarget};
+pub use paint_linked_doc::{
+    LinkedDocJournalItem, LinkedDocMenuState, LinkedDocRowKind, linked_doc_journal_entries,
+};
 pub use paint_page::{block_text, bounding_rect, find_parent, shared_alignment};
 pub use paint_popovers::{PlacedPopover, Placement, PopoverSide, place_popover};
 pub use scrollbar::{
@@ -53,13 +58,14 @@ pub use scrollbar::{
     SCROLLBAR_WIDTH, ScrollbarDrag, ScrollbarMetrics, build_page_scrollbar,
 };
 pub use slash::{
-    FORMAT_TURN_INTO_IDS, OTHER_HEADINGS_SUBMENU_ID, SLASH_ITEMS, SlashCommand, SlashEntry,
-    SlashItem, SlashMenu, SlashRow, filter_slash_items, filter_slash_items_for,
-    filter_slash_items_with_caps, slash_entries_for, slash_entries_with_caps, slash_item_by_id,
-    slash_item_const, slash_rows, slash_rows_for_entries, slash_rows_for_query,
-    slash_submenu_items,
+    FORMAT_TURN_INTO_IDS, OTHER_HEADINGS_SUBMENU_ID, SLASH_ITEMS, SLASH_PREVIEW_DELAY_MS,
+    SlashCommand, SlashContext, SlashEmbedKind, SlashEntry, SlashItem, SlashMenu, SlashRow,
+    filter_slash_items, filter_slash_items_for, filter_slash_items_in_context,
+    filter_slash_items_with_caps, slash_entries_for, slash_entries_in_context,
+    slash_entries_with_caps, slash_item_by_id, slash_item_const, slash_rows,
+    slash_rows_for_entries, slash_rows_for_query, slash_submenu_items,
 };
-pub use table_cell::{InlineTableCell, TableCellDragMode};
+pub use table_cell::{InlineTableCell, TableAxisMenu, TableCellDragMode, TableColResizeDrag};
 pub use toolbar::LinkBar;
 pub use toolbar::{
     ActiveSelection, FormatAction, MarkState, SelectionFormat, ToolbarSubmenu, marks_in_range,
@@ -407,6 +413,8 @@ pub enum OverlayEvent {
     LinkedDocSelect(usize),
     /// Scroll the `@` linked-document picker list vertically by `delta` px.
     LinkedDocScroll(f32),
+    /// Expand the `@` linked-document picker to load/show all remaining documents.
+    LinkedDocExpandMore,
     /// Dismiss the `@` linked-document picker.
     CloseLinkedDocMenu,
     /// Dismiss the lightweight link / `@reference` capsule.
@@ -524,28 +532,6 @@ pub enum OverlayEvent {
     ContextMenuAction(ContextMenuAction),
 }
 
-/// Active `@` linked-document menu state populated from [`crate::directory::WorkspaceDocDirectory`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct LinkedDocMenuState {
-    pub block_id: String,
-    pub utf16_offset: usize,
-    pub query: String,
-    pub query_in_document: bool,
-    pub selected: usize,
-    pub scroll: f32,
-    pub reveal_selected: bool,
-    pub results: crate::directory::DocQueryPage,
-    pub presence: Presence,
-    pub rect: Option<FlowRect>,
-}
-
-impl LinkedDocMenuState {
-    /// Total selectable rows: matched documents plus the bottom Create row.
-    pub fn row_count(&self) -> usize {
-        self.results.items.len() + 1
-    }
-}
-
 /// What the view has to do after an [`OverlayEvent`] or a key.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OverlayEffects {
@@ -566,6 +552,11 @@ pub struct OverlayEffects {
     pub select_block: Option<String>,
     /// Local-only collapse toggle for non-heading `Paragraph`/`Quote` blocks (zero CRDT write).
     pub toggle_local_collapse: Option<String>,
+    /// External embed insertion requested by the single-line URL prompt:
+    /// `(block_id, kind, url, remove_empty_block)`.
+    pub embed_insert: Option<(String, SlashEmbedKind, String, bool)>,
+    /// Schedule a one-shot 800 ms wakeup so the Slash preview card opens without extra pointer moves.
+    pub slash_preview_timer: bool,
     pub redraw: bool,
     /// Whether a key was consumed.
     pub handled: bool,

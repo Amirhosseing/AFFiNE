@@ -242,6 +242,18 @@ impl PlaygroundView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult<bool> {
+        self.move_blocks_by_ids_with_strip(moving_ids, preserve_sel, up, None, w, cx)
+    }
+
+    pub(crate) fn move_blocks_by_ids_with_strip(
+        &mut self,
+        moving_ids: &[String],
+        preserve_sel: bool,
+        up: bool,
+        strip: Option<(&str, u64, u64)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult<bool> {
         use blocksuite_playground_doc::read::{BlockNode, slot_after_collapsed_heading};
 
         /// Find the start slot of the visible sibling unit ending at `slot` (if `parent.children[slot]`
@@ -295,34 +307,39 @@ impl PlaygroundView {
         } else {
             (slot_after_collapsed_heading(parent, last_pos + 1), false)
         };
-        if noop {
+        if noop && strip.is_none() {
             return Ok(true);
         }
 
         let page = self.page_mut()?;
-        let before = if preserve_sel {
+        let before = if preserve_sel || strip.is_some() {
             saved_sel.as_ref().and_then(|s| s.snapshot(page).ok())
         } else {
             None
         };
         page.stop_capturing()?;
         let commit = page.structural_edit(now, |page| {
-            if up {
-                for (offset, (_, id)) in indices.iter().enumerate() {
-                    page.reparent_block(
-                        id,
-                        &parent_id,
-                        &parent_id,
-                        (target_insert_slot + offset) as u64,
-                        now,
-                    )?;
-                }
-            } else {
-                // Moving downward: insert each block in reverse order right before `target_insert_slot`
-                // (shifted by 1 because removing `pos < target_insert_slot` pulls the target left by 1).
-                for (offset, (_, id)) in indices.iter().rev().enumerate() {
-                    let dest = target_insert_slot.saturating_sub(1 + offset);
-                    page.reparent_block(id, &parent_id, &parent_id, dest as u64, now)?;
+            if let Some((bid, s, len)) = strip {
+                page.remove_text(bid, "prop:text", s, len, now)?;
+            }
+            if !noop {
+                if up {
+                    for (offset, (_, id)) in indices.iter().enumerate() {
+                        page.reparent_block(
+                            id,
+                            &parent_id,
+                            &parent_id,
+                            (target_insert_slot + offset) as u64,
+                            now,
+                        )?;
+                    }
+                } else {
+                    // Moving downward: insert each block in reverse order right before `target_insert_slot`
+                    // (shifted by 1 because removing `pos < target_insert_slot` pulls the target left by 1).
+                    for (offset, (_, id)) in indices.iter().rev().enumerate() {
+                        let dest = target_insert_slot.saturating_sub(1 + offset);
+                        page.reparent_block(id, &parent_id, &parent_id, dest as u64, now)?;
+                    }
                 }
             }
             Ok(())
@@ -332,7 +349,9 @@ impl PlaygroundView {
         {
             self.page_mut()?.set_undo_selection_snapshot(before)?;
         }
-        if preserve_sel {
+        if let Some((bid, s, _)) = strip {
+            self.editor.selection = Some(DocumentSelection::caret(DocPoint::new(bid, s)));
+        } else if preserve_sel {
             self.editor.selection = saved_sel;
         }
         self.editor.last_typing = None;

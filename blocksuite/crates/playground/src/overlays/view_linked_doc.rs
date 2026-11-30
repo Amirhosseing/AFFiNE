@@ -15,8 +15,9 @@ impl PlaygroundView {
         let Some(menu) = self.overlays.linked_doc_menu() else {
             return false;
         };
-        let row_count = menu.results.items.len() + 1;
+        let row_count = menu.row_count().max(1);
         let selected = menu.selected;
+        let ctrl_nav = event.keystroke.modifiers.control && !event.keystroke.modifiers.alt;
         match event.keystroke.key.as_str() {
             "down" => {
                 let next = (selected + 1) % row_count;
@@ -24,6 +25,16 @@ impl PlaygroundView {
                 true
             }
             "up" => {
+                let next = (selected + row_count - 1) % row_count;
+                self.dispatch_overlay(OverlayEvent::LinkedDocHover(next), window, cx);
+                true
+            }
+            "n" if ctrl_nav => {
+                let next = (selected + 1) % row_count;
+                self.dispatch_overlay(OverlayEvent::LinkedDocHover(next), window, cx);
+                true
+            }
+            "p" if ctrl_nav => {
                 let next = (selected + row_count - 1) % row_count;
                 self.dispatch_overlay(OverlayEvent::LinkedDocHover(next), window, cx);
                 true
@@ -59,6 +70,7 @@ impl PlaygroundView {
         match event {
             OverlayEvent::OpenLinkedDocMenu { block_id, query } => {
                 let now_ms = self.now_ms(cx);
+                let calendar_now = self.local_calendar_now(cx);
                 let req = crate::directory::DocQueryRequest::new(query.clone(), 50);
                 let offset = self
                     .editor
@@ -69,12 +81,15 @@ impl PlaygroundView {
                 if let Ok(results) = self.doc_directory().query_linked_docs(&req) {
                     self.overlays.set_linked_doc_menu(Some(LinkedDocMenuState {
                         block_id: block_id.clone(),
+                        table_cell: None,
                         utf16_offset: offset,
                         query: query.clone(),
                         query_in_document: false,
                         selected: 0,
                         scroll: 0.0,
                         reveal_selected: true,
+                        expanded: false,
+                        calendar_now,
                         results,
                         presence: Presence::opening(now_ms),
                         rect: None,
@@ -84,10 +99,12 @@ impl PlaygroundView {
                 true
             }
             OverlayEvent::SetLinkedDocQuery(query) => {
-                if let Some((block_id, utf16_offset, query_in_document, presence)) =
+                let calendar_now = self.local_calendar_now(cx);
+                if let Some((block_id, table_cell, utf16_offset, query_in_document, presence)) =
                     self.overlays.linked_doc_menu().map(|menu| {
                         (
                             menu.block_id.clone(),
+                            menu.table_cell.clone(),
                             menu.utf16_offset,
                             menu.query_in_document,
                             menu.presence,
@@ -98,12 +115,15 @@ impl PlaygroundView {
                     if let Ok(results) = self.doc_directory().query_linked_docs(&req) {
                         self.overlays.set_linked_doc_menu(Some(LinkedDocMenuState {
                             block_id,
+                            table_cell,
                             utf16_offset,
                             query: query.clone(),
                             query_in_document,
                             selected: 0,
                             scroll: 0.0,
                             reveal_selected: true,
+                            expanded: false,
+                            calendar_now,
                             results,
                             presence,
                             rect: None,
@@ -115,7 +135,7 @@ impl PlaygroundView {
             }
             OverlayEvent::LinkedDocHover(idx) => {
                 if let Some(menu) = self.overlays.linked_doc_menu_mut() {
-                    let max_idx = menu.results.items.len();
+                    let max_idx = menu.row_count().saturating_sub(1);
                     let next = (*idx).min(max_idx);
                     if menu.selected != next {
                         menu.selected = next;
@@ -125,83 +145,173 @@ impl PlaygroundView {
                 }
                 true
             }
+            OverlayEvent::LinkedDocExpandMore => {
+                if let Some((query, cursor)) = self
+                    .overlays
+                    .linked_doc_menu()
+                    .map(|m| (m.query.clone(), m.results.next_cursor.clone()))
+                {
+                    if let Some(cursor) = cursor {
+                        let req = crate::directory::DocQueryRequest::new(query, 50)
+                            .with_cursor(Some(cursor));
+                        if let Ok(next_page) = self.doc_directory().query_linked_docs(&req)
+                            && let Some(menu) = self.overlays.linked_doc_menu_mut()
+                        {
+                            menu.results.items.extend(next_page.items);
+                            menu.results.next_cursor = next_page.next_cursor;
+                            menu.expanded = true;
+                            cx.notify();
+                        }
+                    } else if let Some(menu) = self.overlays.linked_doc_menu_mut() {
+                        menu.expanded = true;
+                        cx.notify();
+                    }
+                }
+                true
+            }
             OverlayEvent::LinkedDocSelect(idx) => {
                 let Some(menu) = self.overlays.linked_doc_menu().cloned() else {
                     return true;
                 };
+                let rows = menu.rows();
+                let Some(row_kind) = rows.get(*idx).cloned() else {
+                    return true;
+                };
+                if matches!(row_kind, LinkedDocRowKind::More) {
+                    return self.handle_linked_doc_event(
+                        &OverlayEvent::LinkedDocExpandMore,
+                        window,
+                        cx,
+                    );
+                }
+
                 let now_ms = self.now_ms(cx);
-                let visible_items = menu.results.items.len();
                 let trigger = self.editor.linked_doc_trigger.take();
-                let strip = if menu.query_in_document {
-                    let found = trigger
-                        .as_ref()
-                        .filter(|(b, _, _)| *b == menu.block_id)
-                        .and_then(|(b, pos, _)| self.typed_linked_doc(b, pos))
-                        .map(|(at, caret, _)| (at, caret - at));
-                    // Trigger `@` is gone or caret moved out of range: close without leaving a zombie `@`.
-                    if found.is_none() {
+                let (offset, delete_len) = if let Some((row_id, col_id)) = &menu.table_cell {
+                    let found = self.typed_table_cell_linked_doc(
+                        &menu.block_id,
+                        row_id,
+                        col_id,
+                        menu.utf16_offset,
+                    );
+                    if menu.query_in_document && found.is_none() {
                         self.overlays.close_linked_doc(now_ms);
                         cx.notify();
                         return true;
                     }
-                    found
+                    found.map_or((menu.utf16_offset as u64, 0), |(at, caret, _)| {
+                        (at as u64, (caret - at) as u64)
+                    })
                 } else {
-                    None
-                };
-                let offset = strip.map(|(at, _)| at).unwrap_or_else(|| {
-                    self.editor
-                        .selection
-                        .as_ref()
-                        .filter(|sel| sel.focus.block_id == menu.block_id)
-                        .map_or(0, |sel| sel.focus.offset())
-                });
-                let delete_len = strip.map_or(0, |(_, len)| len);
-                self.overlays.close_linked_doc(now_ms);
-
-                if *idx < visible_items {
-                    let doc_id = menu.results.items[*idx].doc.id.as_str().to_string();
-                    let _ = self.insert_inline_reference_chip(
-                        &menu.block_id,
-                        offset,
-                        delete_len,
-                        &doc_id,
-                        window,
-                        cx,
-                    );
-                } else {
-                    let title = if menu.query.trim().is_empty() {
-                        "Untitled".to_string()
-                    } else {
-                        menu.query.trim().to_string()
-                    };
-                    let intent_id = trigger.map(|(_, _, intent)| intent);
-                    if let Ok(summary) = self.doc_directory_mut().create_linked_doc(
-                        &title,
-                        crate::directory::EditorDocMode::Page,
-                        intent_id.as_deref(),
-                    ) {
-                        let now = self.now_ms(cx) as u64;
-                        if self
-                            .ensure_workspace_page_and_broadcast(&summary, now)
-                            .is_err()
-                        {
+                    let strip = if menu.query_in_document {
+                        let found = trigger
+                            .as_ref()
+                            .filter(|(b, _, _)| *b == menu.block_id)
+                            .and_then(|(b, pos, _)| self.typed_linked_doc(b, pos))
+                            .map(|(at, caret, _)| (at, caret - at));
+                        if found.is_none() {
+                            self.overlays.close_linked_doc(now_ms);
+                            cx.notify();
                             return true;
                         }
-                        let should_insert_chip = intent_id.as_deref().is_none_or(|intent| {
-                            !self.doc_directory().is_create_intent_linked(intent)
-                        });
-                        if should_insert_chip
-                            && self
-                                .insert_inline_reference_chip(
-                                    &menu.block_id,
-                                    offset,
-                                    delete_len,
-                                    summary.id.as_str(),
-                                    window,
-                                    cx,
-                                )
-                                .is_ok()
-                            && let Some(intent) = intent_id.as_deref()
+                        found
+                    } else {
+                        None
+                    };
+                    let off = strip.map(|(at, _)| at).unwrap_or_else(|| {
+                        self.editor
+                            .selection
+                            .as_ref()
+                            .filter(|sel| sel.focus.block_id == menu.block_id)
+                            .map_or(0, |sel| sel.focus.offset())
+                    });
+                    (off, strip.map_or(0, |(_, len)| len))
+                };
+                self.overlays.close_linked_doc(now_ms);
+
+                let (target_doc_id, effective_intent_id) = match row_kind {
+                    LinkedDocRowKind::Doc(doc_idx) => (
+                        menu.results
+                            .items
+                            .get(doc_idx)
+                            .map(|m| m.doc.id.as_str().to_string()),
+                        None,
+                    ),
+                    LinkedDocRowKind::Journal(journal) => (
+                        self.resolve_or_create_linked_doc(
+                            &journal.date_title,
+                            crate::directory::EditorDocMode::Page,
+                            None,
+                            true,
+                            cx,
+                        ),
+                        None,
+                    ),
+                    LinkedDocRowKind::CreatePage => {
+                        let title = if menu.query.trim().is_empty() {
+                            "Untitled".to_string()
+                        } else {
+                            menu.query.trim().to_string()
+                        };
+                        let intent = trigger.as_ref().map(|(_, _, intent)| intent.clone());
+                        let doc_id = self.resolve_or_create_linked_doc(
+                            &title,
+                            crate::directory::EditorDocMode::Page,
+                            intent.as_deref(),
+                            false,
+                            cx,
+                        );
+                        (doc_id, intent)
+                    }
+                    LinkedDocRowKind::CreateEdgeless => {
+                        let title = if menu.query.trim().is_empty() {
+                            "Untitled".to_string()
+                        } else {
+                            menu.query.trim().to_string()
+                        };
+                        let intent = trigger
+                            .as_ref()
+                            .map(|(_, _, intent)| format!("{intent}-edgeless"));
+                        let doc_id = self.resolve_or_create_linked_doc(
+                            &title,
+                            crate::directory::EditorDocMode::Edgeless,
+                            intent.as_deref(),
+                            false,
+                            cx,
+                        );
+                        (doc_id, intent)
+                    }
+                    LinkedDocRowKind::More => (None, None),
+                };
+
+                if let Some(doc_id) = target_doc_id {
+                    let should_insert_chip = effective_intent_id
+                        .as_deref()
+                        .is_none_or(|intent| !self.doc_directory().is_create_intent_linked(intent));
+                    if should_insert_chip {
+                        let res = if let Some((row_id, col_id)) = &menu.table_cell {
+                            self.insert_table_cell_reference_chip(
+                                &menu.block_id,
+                                row_id,
+                                col_id,
+                                offset,
+                                delete_len,
+                                &doc_id,
+                                window,
+                                cx,
+                            )
+                        } else {
+                            self.insert_inline_reference_chip(
+                                &menu.block_id,
+                                offset,
+                                delete_len,
+                                &doc_id,
+                                window,
+                                cx,
+                            )
+                        };
+                        if res.is_ok()
+                            && let Some(intent) = effective_intent_id.as_deref()
                         {
                             self.doc_directory_mut().mark_create_intent_linked(intent);
                         }
@@ -223,17 +333,9 @@ impl PlaygroundView {
                 mode,
                 intent_id,
             } => {
-                if let Ok(summary) =
-                    self.doc_directory_mut()
-                        .create_linked_doc(title, *mode, intent_id.as_deref())
+                if let Some(doc_id) =
+                    self.resolve_or_create_linked_doc(title, *mode, intent_id.as_deref(), false, cx)
                 {
-                    let now = self.now_ms(cx) as u64;
-                    if self
-                        .ensure_workspace_page_and_broadcast(&summary, now)
-                        .is_err()
-                    {
-                        return true;
-                    }
                     let now_ms = self.now_ms(cx);
                     self.editor.linked_doc_trigger = None;
                     self.overlays.close_linked_doc(now_ms);
@@ -248,14 +350,7 @@ impl PlaygroundView {
                             .filter(|sel| sel.focus.block_id == *block_id)
                             .map_or(0, |sel| sel.focus.offset());
                         if self
-                            .insert_inline_reference_chip(
-                                block_id,
-                                offset,
-                                0,
-                                summary.id.as_str(),
-                                window,
-                                cx,
-                            )
+                            .insert_inline_reference_chip(block_id, offset, 0, &doc_id, window, cx)
                             .is_ok()
                             && let Some(intent) = intent_id.as_deref()
                         {
@@ -269,6 +364,32 @@ impl PlaygroundView {
             }
             _ => false,
         }
+    }
+
+    fn resolve_or_create_linked_doc(
+        &mut self,
+        title: &str,
+        mode: crate::directory::EditorDocMode,
+        intent_id: Option<&str>,
+        reuse_exact_title: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if reuse_exact_title {
+            let req = crate::directory::DocQueryRequest::new(title, 20);
+            if let Ok(page) = self.doc_directory().query_linked_docs(&req)
+                && let Some(found) = page.items.iter().find(|m| m.doc.title == title)
+            {
+                return Some(found.doc.id.as_str().to_string());
+            }
+        }
+        let summary = self
+            .doc_directory_mut()
+            .create_linked_doc(title, mode, intent_id)
+            .ok()?;
+        let now = self.now_ms(cx) as u64;
+        self.ensure_workspace_page_and_broadcast(&summary, now)
+            .ok()?;
+        Some(summary.id.as_str().to_string())
     }
 
     /// The editor typed an `@` into paragraph or list text: open the linked-doc menu on it.
@@ -285,6 +406,7 @@ impl PlaygroundView {
             return;
         };
         let now_ms = self.now_ms(cx);
+        let calendar_now = self.local_calendar_now(cx);
         let intent_id = loop {
             let candidate = format!("at-{}", self.fresh_block_id());
             if !self.doc_directory().has_create_intent(&candidate) {
@@ -299,12 +421,15 @@ impl PlaygroundView {
             .unwrap_or_default();
         self.overlays.set_linked_doc_menu(Some(LinkedDocMenuState {
             block_id,
+            table_cell: None,
             utf16_offset: at_offset as usize,
             query: String::new(),
             query_in_document: true,
             selected: 0,
             scroll: 0.0,
             reveal_selected: true,
+            expanded: false,
+            calendar_now,
             results,
             presence: Presence::opening(now_ms),
             rect: None,
@@ -354,6 +479,14 @@ impl PlaygroundView {
 
     /// Keeps an open typed `@` linked-document menu synchronized with the document text.
     pub(crate) fn sync_linked_doc_trigger(&mut self, cx: &Context<Self>) {
+        if self
+            .overlays
+            .linked_doc_menu()
+            .is_some_and(|m| m.table_cell.is_some())
+        {
+            self.sync_table_cell_linked_doc_trigger(cx);
+            return;
+        }
         let Some((menu_block, presence)) = self
             .overlays
             .linked_doc_menu()
@@ -370,16 +503,20 @@ impl PlaygroundView {
             .and_then(|(block_id, position, _)| self.typed_linked_doc(block_id, position));
         match typed {
             Some((at, _, query)) => {
+                let calendar_now = self.local_calendar_now(cx);
                 let req = crate::directory::DocQueryRequest::new(query.clone(), 50);
                 if let Ok(results) = self.doc_directory().query_linked_docs(&req) {
                     self.overlays.set_linked_doc_menu(Some(LinkedDocMenuState {
                         block_id: menu_block,
+                        table_cell: None,
                         utf16_offset: at as usize,
                         query,
                         query_in_document: true,
                         selected: 0,
                         scroll: 0.0,
                         reveal_selected: true,
+                        expanded: false,
+                        calendar_now,
                         results,
                         presence,
                         rect: None,
@@ -395,14 +532,7 @@ impl PlaygroundView {
     }
 
     /// Ensures `summary.id` exists in `self.state.workspace` (both root metadata and 4-block
-    /// `0.27.5` child page structure: Page, Surface, Note with `[0, 0, 800, 92]`, and empty
-    /// Paragraph, with skeleton history cleared from the child page's user undo stack) and
-    /// broadcasts any newly produced root and child page CRDT updates to `self.room` if connected.
-    ///
-    /// Precondition: in full-sync workspace hosts like `playground`, `snap.root.is_none()` means
-    /// a newly created page has not been initialized yet; on-demand subdoc hosts (`S2-Client`)
-    /// must gate skeleton writes on an explicit create journal and subdoc load-complete state to
-    /// avoid conflicting with unloaded remote blocks.
+    /// `0.27.5` child page structure) and broadcasts newly produced updates to `self.room`.
     pub(crate) fn ensure_workspace_page_and_broadcast(
         &mut self,
         summary: &crate::directory::EditorDocSummary,

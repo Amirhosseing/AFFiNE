@@ -128,7 +128,9 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
-        if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
+        if (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
+            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
+        {
             return Ok(());
         }
         let now = self.now_ms(cx) as u64;

@@ -314,6 +314,8 @@ pub struct PlaygroundView {
     pub(crate) image_resize_drag: Option<ImageResizeDrag>,
     /// Timer that ends a code block's `Copied` label; a newer copy replaces it.
     pub(crate) copied_timer: Option<Task<()>>,
+    /// One-shot 800 ms timer that wakes the view to render the Slash hover/selection preview card.
+    pub(crate) slash_preview_timer: Option<Task<()>>,
     /// Active TOC Outline / DocInfo side panel tab, when open.
     pub(crate) doc_panel_tab: Option<DocPanelTab>,
     /// Vertical scroll offset for the TOC Outline heading list.
@@ -484,6 +486,7 @@ impl PlaygroundView {
             pending_media_pick: None,
             image_resize_drag: None,
             copied_timer: None,
+            slash_preview_timer: None,
             _tasks: tasks,
         };
         view.flow.database_state.mobile_readonly = view.database_readonly;

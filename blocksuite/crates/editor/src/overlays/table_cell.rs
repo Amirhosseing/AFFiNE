@@ -13,6 +13,22 @@ pub enum TableCellDragMode {
     All,
 }
 
+/// Which axis `⋯` action menu is currently open on the focused table toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableAxisMenu {
+    Row,
+    Column,
+}
+
+/// Active horizontal drag resizing a table column's width.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableColResizeDrag {
+    pub column_id: String,
+    pub start_screen_x: f32,
+    pub start_width: f32,
+    pub preview_width: f32,
+}
+
 /// Focused `affine:table` cell edited directly in place against its live `Y.Text`.
 #[derive(Clone, Debug)]
 pub struct InlineTableCell {
@@ -23,6 +39,8 @@ pub struct InlineTableCell {
     pub goal_x: Option<f32>,
     pub dragging: bool,
     pub drag_mode: TableCellDragMode,
+    pub axis_menu: Option<TableAxisMenu>,
+    pub col_resize_drag: Option<TableColResizeDrag>,
 }
 
 impl Deref for InlineTableCell {
@@ -49,6 +67,8 @@ impl InlineTableCell {
             goal_x: None,
             dragging: false,
             drag_mode: TableCellDragMode::Character,
+            axis_menu: None,
+            col_resize_drag: None,
         }
     }
 }

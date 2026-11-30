@@ -81,12 +81,15 @@ impl Overlays {
             submenu_open: false,
             submenu_selected: 0,
             query_in_document: in_document,
+            context: SlashContext::default(),
+            hover_since_ms: now_ms,
             anchor_world,
             scroll: 0.0,
             reveal_selected: true,
             presence,
             rect: None,
             submenu_rect: None,
+            preview_rect: None,
         });
     }
 
@@ -103,6 +106,13 @@ impl Overlays {
             menu.utf16_offset = slash_offset;
         }
         self.set_slash_query(query, true);
+    }
+
+    /// Update the container context (`disableWhen` flags) of an open slash menu.
+    pub fn set_slash_context(&mut self, context: SlashContext) {
+        if let Some(menu) = self.open_slash_mut() {
+            menu.context = context;
+        }
     }
 
     /// Replace the open menu's filter.
@@ -162,6 +172,7 @@ impl Overlays {
                     let shielded = [
                         self.slash_menu().and_then(|menu| menu.rect),
                         self.slash_menu().and_then(|menu| menu.submenu_rect),
+                        self.slash_menu().and_then(|menu| menu.preview_rect),
                         self.linked_doc_menu().and_then(|menu| menu.rect),
                         self.link_popup().and_then(|popup| popup.rect),
                         self.open_toolbar().and_then(|toolbar| toolbar.rect),
@@ -275,20 +286,27 @@ impl Overlays {
                 });
                 let utf16_offset = utf16_offset.min(text_len(scene, &block_id));
                 self.open_slash(block_id, utf16_offset, anchor_world, false, now_ms);
+                effects.slash_preview_timer = true;
                 effects.redraw = true;
             }
             OverlayEvent::SetSlashQuery { query, in_document } => {
-                effects.redraw = self.set_slash_query(query, in_document);
+                if self.set_slash_query(query, in_document) {
+                    if let Some(menu) = self.open_slash_mut() {
+                        menu.hover_since_ms = now_ms;
+                    }
+                    effects.slash_preview_timer = true;
+                    effects.redraw = true;
+                }
             }
             OverlayEvent::CloseSlashMenu => {
                 effects.redraw = self.close_slash(now_ms);
             }
-            OverlayEvent::SlashHover(index) => self.slash_hover(index, &mut effects),
+            OverlayEvent::SlashHover(index) => self.slash_hover(index, now_ms, &mut effects),
             OverlayEvent::SlashExecute(index) => {
                 self.execute_slash(Some(index), now_ms, &mut effects);
             }
             OverlayEvent::SlashSubmenuHover(index) => {
-                self.slash_submenu_hover(index, &mut effects);
+                self.slash_submenu_hover(index, now_ms, &mut effects);
             }
             OverlayEvent::SlashSubmenuExecute(index) => {
                 self.execute_slash_submenu(Some(index), now_ms, &mut effects);
@@ -513,6 +531,7 @@ impl Overlays {
             | OverlayEvent::SetLinkedDocQuery(_)
             | OverlayEvent::LinkedDocHover(_)
             | OverlayEvent::LinkedDocSelect(_)
+            | OverlayEvent::LinkedDocExpandMore
             | OverlayEvent::CloseLinkedDocMenu
             | OverlayEvent::CreateLinkedDoc { .. }
             | OverlayEvent::LinkPopupAction(_)

@@ -1,16 +1,77 @@
-use blocksuite_playground_doc::schema::{BlockSpec, ListType, ParagraphType};
+//! Slash `/` menu filtering, row layout, and state.
+//! Item definitions live in `slash_items.rs`; the 800 ms preview card lives in `slash_preview.rs`.
+
+use blocksuite_playground_doc::{
+    read::{ExternalEmbedKind, TextAlign as BlockAlign},
+    schema::{BlockSpec, ListType, ParagraphType},
+};
 
 use crate::block_flow::FlowRect;
 
 use super::*;
 
-/// What a slash menu item turns the anchor block into, or inserts below it.
+pub use super::slash_items::{
+    FORMAT_TURN_INTO_IDS, OTHER_HEADINGS_SUBMENU_ID, SLASH_ITEMS, SlashEntry, SlashItem,
+    slash_item_by_id, slash_item_const, slash_submenu_items,
+};
+pub use super::slash_preview::SLASH_PREVIEW_DELAY_MS;
+
+/// External embed service offered from the desktop Slash `Content & Media` group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlashEmbedKind {
+    Iframe,
+    Youtube,
+    Github,
+    Figma,
+    Loom,
+}
+
+impl SlashEmbedKind {
+    pub const fn to_external_embed_kind(self) -> ExternalEmbedKind {
+        match self {
+            Self::Iframe => ExternalEmbedKind::Iframe,
+            Self::Youtube => ExternalEmbedKind::Youtube,
+            Self::Github => ExternalEmbedKind::Github,
+            Self::Figma => ExternalEmbedKind::Figma,
+            Self::Loom => ExternalEmbedKind::Loom,
+        }
+    }
+
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            Self::Iframe => "https://example.com",
+            Self::Youtube => "https://youtube.com/watch?v=...",
+            Self::Github => "https://github.com/owner/repo",
+            Self::Figma => "https://figma.com/file/...",
+            Self::Loom => "https://loom.com/share/...",
+        }
+    }
+}
+
+/// Editor context used for BlockSuite `disableWhen` filtering inside the Slash menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlashContext {
+    /// True when the anchor block lives inside an `affine:edgeless-text` container.
+    pub in_edgeless_text: bool,
+    /// True when editing inside an Edgeless canvas container (Note or EdgelessText).
+    pub in_edgeless_canvas: bool,
+}
+
+/// What a slash menu item turns the anchor block into, inserts, or executes on the block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Paragraph(ParagraphType),
     List(ListType),
     Divider,
     Code,
+    /// Inserts an inline LaTeX equation at the caret and opens the equation editor.
+    InlineEquation,
+    /// Inserts an `affine:callout` container with an initial editable paragraph.
+    Callout,
+    /// Sets `prop:textAlign` on the anchor block.
+    Align(BlockAlign),
+    /// Toggles an inline text mark (`bold`, `italic`, `underline`, `strike`).
+    Style(&'static str),
     /// Creates a new empty document and inserts an inline `LinkedPage` reference chip at the caret.
     NewDoc,
     /// Replaces `/query` with `@` and opens the `@` linked-document picker at the caret.
@@ -21,15 +82,78 @@ pub enum SlashCommand {
     Equation,
     /// Inserts a default Table-view `affine:database` block with one initial row.
     Database,
+    /// Inserts a Kanban-view `affine:database` block with one initial row.
+    DatabaseKanban,
+    /// Inserts a Calendar-view `affine:database` block with one initial row.
+    DatabaseCalendar,
     /// Opens the host image file picker and inserts an `affine:image` block.
     Image,
     /// Opens the URL prompt and inserts an `affine:bookmark` card block.
     Bookmark,
     /// Opens the host attachment file picker and inserts an `affine:attachment` block.
     Attachment,
+    /// Opens the host attachment file picker for PDF upload.
+    Pdf,
+    /// Opens the URL prompt to insert an external embed block (`iframe`/`youtube`/`github`/`figma`/`loom`).
+    Embed(SlashEmbedKind),
+    /// Creates a Frame on the Edgeless surface and inserts an `affine:surface-ref` block.
+    EdgelessFrame,
+    /// Creates a Mind Map on the Edgeless surface and inserts an `affine:surface-ref` block.
+    EdgelessMindMap,
+    /// Inserts a formatted local date or timestamp (`Today`, `Tomorrow`, `Yesterday`, `Now`).
+    Date(KeyboardToolbarDateKind),
+    /// Moves the anchor block one slot up.
+    MoveUp,
+    /// Moves the anchor block one slot down.
+    MoveDown,
+    /// Copies the anchor block to the clipboard.
+    Copy,
+    /// Duplicates the anchor block immediately below it.
+    Duplicate,
+    /// Deletes the anchor block.
+    Delete,
 }
 
 impl SlashCommand {
+    /// Whether this command is handled by the extended executor in `view_slash_extended.rs`
+    /// rather than the core block-conversion path in `view_edits.rs`.
+    pub const fn is_extended(self) -> bool {
+        matches!(
+            self,
+            Self::InlineEquation
+                | Self::Callout
+                | Self::Align(_)
+                | Self::Style(_)
+                | Self::Pdf
+                | Self::Embed(_)
+                | Self::EdgelessFrame
+                | Self::EdgelessMindMap
+                | Self::Date(_)
+                | Self::DatabaseKanban
+                | Self::DatabaseCalendar
+                | Self::MoveUp
+                | Self::MoveDown
+                | Self::Copy
+                | Self::Duplicate
+                | Self::Delete
+        )
+    }
+
+    /// BlockSuite `disableWhen` context predicate.
+    pub const fn disabled_in(self, ctx: SlashContext) -> bool {
+        ctx.in_edgeless_text
+            && matches!(
+                self,
+                Self::Paragraph(ParagraphType::Quote)
+                    | Self::Divider
+                    | Self::Callout
+                    | Self::Table
+                    | Self::Database
+                    | Self::DatabaseKanban
+                    | Self::DatabaseCalendar
+            )
+    }
+
     pub fn block_spec(self) -> BlockSpec {
         match self {
             Self::Paragraph(paragraph_type) => BlockSpec::Paragraph {
@@ -48,6 +172,10 @@ impl SlashCommand {
                 language: None,
                 caption: String::new(),
             },
+            Self::Callout => BlockSpec::Callout {
+                icon: "\u{1F4A1}".to_string(),
+                background_color: None,
+            },
             Self::Table => BlockSpec::Table {
                 rows: vec![
                     vec![String::new(), String::new()],
@@ -57,410 +185,32 @@ impl SlashCommand {
             Self::Equation => BlockSpec::Latex {
                 latex: String::new(),
             },
-            Self::NewDoc
+            Self::InlineEquation
+            | Self::Align(_)
+            | Self::Style(_)
+            | Self::NewDoc
             | Self::LinkedDoc
             | Self::Database
+            | Self::DatabaseKanban
+            | Self::DatabaseCalendar
             | Self::Image
             | Self::Bookmark
-            | Self::Attachment => BlockSpec::Paragraph {
+            | Self::Attachment
+            | Self::Pdf
+            | Self::Embed(_)
+            | Self::EdgelessFrame
+            | Self::EdgelessMindMap
+            | Self::Date(_)
+            | Self::MoveUp
+            | Self::MoveDown
+            | Self::Copy
+            | Self::Duplicate
+            | Self::Delete => BlockSpec::Paragraph {
                 paragraph_type: ParagraphType::Text,
                 text: String::new(),
             },
         }
     }
-}
-
-/// One entry of the single authoritative editor block command registry
-/// (shared by desktop Slash menu, desktop `FormatToolbar` `Turn into`, and mobile `KeyboardToolbar`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SlashItem {
-    /// Stable id, the last segment of the row's snapshot id.
-    pub id: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-    pub group: &'static str,
-    /// Name of the generated icon.
-    pub icon: &'static str,
-    /// Lowercase search words matched by prefix, besides the title.
-    pub keywords: &'static [&'static str],
-    pub command: SlashCommand,
-    /// Required BlockSuite flavour for schema gating.
-    pub required_flavour: &'static str,
-    /// Optional desktop Slash submenu id when unfiltered (e.g. `"other_headings"` for H4–H6).
-    pub submenu: Option<&'static str>,
-}
-
-const fn slash_item(
-    id: &'static str,
-    title: &'static str,
-    description: &'static str,
-    group: &'static str,
-    icon: &'static str,
-    keywords: &'static [&'static str],
-    command: SlashCommand,
-    required_flavour: &'static str,
-    submenu: Option<&'static str>,
-) -> SlashItem {
-    SlashItem {
-        id,
-        title,
-        description,
-        group,
-        icon,
-        keywords,
-        command,
-        required_flavour,
-        submenu,
-    }
-}
-
-/// Submenu id grouping `Heading 4..6` inside the unfiltered desktop Slash menu.
-pub const OTHER_HEADINGS_SUBMENU_ID: &str = "other_headings";
-
-/// Every block command in the single authoritative registry, in menu order; items of one group
-/// are adjacent (`Basic`, `List`, `Page`, `Content & Media`). When unfiltered on desktop,
-/// `H4–H6` collapse into `Other Headings ▸`; when filtering, every heading matches flatly.
-pub const SLASH_ITEMS: [SlashItem; 22] = [
-    slash_item(
-        "text",
-        "Text",
-        "Start typing with plain text.",
-        "Basic",
-        "TextIcon",
-        &["plain"],
-        SlashCommand::Paragraph(ParagraphType::Text),
-        "affine:paragraph",
-        None,
-    ),
-    slash_item(
-        "h1",
-        "Heading 1",
-        "Headings in the largest font.",
-        "Basic",
-        "Heading1Icon",
-        &["h1", "heading1", "title"],
-        SlashCommand::Paragraph(ParagraphType::H1),
-        "affine:paragraph",
-        None,
-    ),
-    slash_item(
-        "h2",
-        "Heading 2",
-        "Headings in the 2nd font size.",
-        "Basic",
-        "Heading2Icon",
-        &["h2", "heading2"],
-        SlashCommand::Paragraph(ParagraphType::H2),
-        "affine:paragraph",
-        None,
-    ),
-    slash_item(
-        "h3",
-        "Heading 3",
-        "Headings in the 3rd font size.",
-        "Basic",
-        "Heading3Icon",
-        &["h3", "heading3"],
-        SlashCommand::Paragraph(ParagraphType::H3),
-        "affine:paragraph",
-        None,
-    ),
-    slash_item(
-        "h4",
-        "Heading 4",
-        "Headings in the 4th font size.",
-        "Basic",
-        "Heading4Icon",
-        &["h4", "heading4"],
-        SlashCommand::Paragraph(ParagraphType::H4),
-        "affine:paragraph",
-        Some(OTHER_HEADINGS_SUBMENU_ID),
-    ),
-    slash_item(
-        "h5",
-        "Heading 5",
-        "Headings in the 5th font size.",
-        "Basic",
-        "Heading5Icon",
-        &["h5", "heading5"],
-        SlashCommand::Paragraph(ParagraphType::H5),
-        "affine:paragraph",
-        Some(OTHER_HEADINGS_SUBMENU_ID),
-    ),
-    slash_item(
-        "h6",
-        "Heading 6",
-        "Headings in the 6th font size.",
-        "Basic",
-        "Heading6Icon",
-        &["h6", "heading6"],
-        SlashCommand::Paragraph(ParagraphType::H6),
-        "affine:paragraph",
-        Some(OTHER_HEADINGS_SUBMENU_ID),
-    ),
-    slash_item(
-        "code",
-        "Code Block",
-        "Code snippet with formatting.",
-        "Basic",
-        "CodeBlockIcon",
-        &["snippet", "pre"],
-        SlashCommand::Code,
-        "affine:code",
-        None,
-    ),
-    slash_item(
-        "quote",
-        "Quote",
-        "Add a blockquote for emphasis.",
-        "Basic",
-        "QuoteIcon",
-        &["blockquote"],
-        SlashCommand::Paragraph(ParagraphType::Quote),
-        "affine:paragraph",
-        None,
-    ),
-    slash_item(
-        "divider",
-        "Divider",
-        "Visually separate content.",
-        "Basic",
-        "DividerIcon",
-        &["hr", "line", "separator"],
-        SlashCommand::Divider,
-        "affine:divider",
-        None,
-    ),
-    slash_item(
-        "bulleted",
-        "Bulleted List",
-        "Create a bulleted list.",
-        "List",
-        "BulletedListIcon",
-        &["ul", "unordered"],
-        SlashCommand::List(ListType::Bulleted),
-        "affine:list",
-        None,
-    ),
-    slash_item(
-        "numbered",
-        "Numbered List",
-        "Create a numbered list.",
-        "List",
-        "NumberedListIcon",
-        &["ol", "ordered"],
-        SlashCommand::List(ListType::Numbered),
-        "affine:list",
-        None,
-    ),
-    slash_item(
-        "todo",
-        "To-do List",
-        "Add tasks to a to-do list.",
-        "List",
-        "CheckBoxCheckLinearIcon",
-        &["todo", "task", "checkbox"],
-        SlashCommand::List(ListType::Todo),
-        "affine:list",
-        None,
-    ),
-    slash_item(
-        "toggle",
-        "Toggle List",
-        "Create a collapsible list.",
-        "List",
-        "ToggleRightIcon",
-        &["collapse", "fold"],
-        SlashCommand::List(ListType::Toggle),
-        "affine:list",
-        None,
-    ),
-    slash_item(
-        "new_doc",
-        "New Doc",
-        "Start a new document.",
-        "Page",
-        "PageIcon",
-        &["subpage", "newdoc", "page"],
-        SlashCommand::NewDoc,
-        "affine:embed-linked-doc",
-        None,
-    ),
-    slash_item(
-        "linked_doc",
-        "Linked Doc",
-        "Link to another document.",
-        "Page",
-        "LinkedPageIcon",
-        &["linkedpage", "at", "mention", "doc", "duallink"],
-        SlashCommand::LinkedDoc,
-        "affine:embed-linked-doc",
-        None,
-    ),
-    slash_item(
-        "image",
-        "Image",
-        "Insert an image.",
-        "Content & Media",
-        "ImageIcon",
-        &["photo", "picture", "img"],
-        SlashCommand::Image,
-        "affine:image",
-        None,
-    ),
-    slash_item(
-        "link",
-        "Link",
-        "Add a bookmark for reference.",
-        "Content & Media",
-        "LinkIcon",
-        &["bookmark", "url", "embed"],
-        SlashCommand::Bookmark,
-        "affine:bookmark",
-        None,
-    ),
-    slash_item(
-        "attachment",
-        "Attachment",
-        "Attach a file to document.",
-        "Content & Media",
-        "AttachmentIcon",
-        &["file", "pdf", "upload"],
-        SlashCommand::Attachment,
-        "affine:attachment",
-        None,
-    ),
-    slash_item(
-        "table",
-        "Table",
-        "Create a simple table.",
-        "Content & Media",
-        "SquareIcon",
-        &["grid", "rows", "columns"],
-        SlashCommand::Table,
-        "affine:table",
-        None,
-    ),
-    slash_item(
-        "equation",
-        "Equation",
-        "Create a LaTeX equation block.",
-        "Content & Media",
-        "TeXIcon",
-        &["math", "latex", "formula", "tex"],
-        SlashCommand::Equation,
-        "affine:latex",
-        None,
-    ),
-    slash_item(
-        "database",
-        "Database",
-        "Create a table database.",
-        "Content & Media",
-        "SquareIcon",
-        &["table view", "db", "kanban", "board"],
-        SlashCommand::Database,
-        "affine:database",
-        None,
-    ),
-];
-
-const fn str_eq(a: &str, b: &str) -> bool {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < ab.len() {
-        if ab[i] != bb[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Const lookup of a built-in command in [`SLASH_ITEMS`] by its stable `id`.
-/// Used by mobile `KeyboardToolbar` and desktop `FormatToolbar` to reuse the single registry.
-pub const fn slash_item_const(id: &str) -> SlashItem {
-    let mut i = 0;
-    while i < SLASH_ITEMS.len() {
-        if str_eq(SLASH_ITEMS[i].id, id) {
-            return SLASH_ITEMS[i];
-        }
-        i += 1;
-    }
-    panic!("unknown slash_item_const id")
-}
-
-/// Block conversion commands offered by desktop `FormatToolbar`'s `Turn into ▾` dropdown,
-/// derived from the single authoritative [`SLASH_ITEMS`] registry.
-pub const FORMAT_TURN_INTO_IDS: [&str; 13] = [
-    "text", "h1", "h2", "h3", "h4", "h5", "h6", "bulleted", "numbered", "todo", "toggle", "code",
-    "quote",
-];
-
-/// Look up a built-in slash item by its stable `id` (shared by `KeyboardToolbar`).
-pub fn slash_item_by_id(id: &str) -> Option<&'static SlashItem> {
-    SLASH_ITEMS.iter().find(|item| item.id == id)
-}
-
-/// One top-level entry in the desktop Slash menu (either an executable item or a submenu trigger).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SlashEntry {
-    Item(&'static SlashItem),
-    Submenu {
-        id: &'static str,
-        title: &'static str,
-        description: &'static str,
-        group: &'static str,
-        icon: &'static str,
-    },
-}
-
-impl SlashEntry {
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Item(item) => item.id,
-            Self::Submenu { id, .. } => id,
-        }
-    }
-
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::Item(item) => item.title,
-            Self::Submenu { title, .. } => title,
-        }
-    }
-
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::Item(item) => item.description,
-            Self::Submenu { description, .. } => description,
-        }
-    }
-
-    pub const fn group(self) -> &'static str {
-        match self {
-            Self::Item(item) => item.group,
-            Self::Submenu { group, .. } => group,
-        }
-    }
-
-    pub const fn icon(self) -> &'static str {
-        match self {
-            Self::Item(item) => item.icon,
-            Self::Submenu { icon, .. } => icon,
-        }
-    }
-}
-
-/// Items belonging to a collapsed desktop Slash submenu (e.g. `H4–H6` for `"other_headings"`).
-pub fn slash_submenu_items(submenu_id: &str) -> Vec<&'static SlashItem> {
-    SLASH_ITEMS
-        .iter()
-        .filter(|item| item.submenu == Some(submenu_id))
-        .collect()
 }
 
 /// Visible top-level entries for the desktop Slash menu.
@@ -472,15 +222,39 @@ pub fn slash_entries_for(query: &str, allow_database: bool) -> Vec<SlashEntry> {
 }
 
 /// Like [`slash_entries_for`], additionally gating [`SlashCommand::Image`] and
-/// [`SlashCommand::Attachment`] on host file-picker capabilities.
+/// [`SlashCommand::Attachment`] / [`SlashCommand::Pdf`] on host file-picker capabilities.
 pub fn slash_entries_with_caps(
     query: &str,
     allow_database: bool,
     can_pick_images: bool,
     can_pick_attachments: bool,
 ) -> Vec<SlashEntry> {
-    let items =
-        filter_slash_items_with_caps(query, allow_database, can_pick_images, can_pick_attachments);
+    slash_entries_in_context(
+        query,
+        allow_database,
+        can_pick_images,
+        can_pick_attachments,
+        SlashContext::default(),
+    )
+}
+
+/// Like [`slash_entries_with_caps`], additionally applying BlockSuite `disableWhen` filtering
+/// for `context` (e.g. omitting `Quote`/`Divider`/`Callout`/`Table`/`Database` inside
+/// `affine:edgeless-text`).
+pub fn slash_entries_in_context(
+    query: &str,
+    allow_database: bool,
+    can_pick_images: bool,
+    can_pick_attachments: bool,
+    context: SlashContext,
+) -> Vec<SlashEntry> {
+    let items = filter_slash_items_in_context(
+        query,
+        allow_database,
+        can_pick_images,
+        can_pick_attachments,
+        context,
+    );
     if !query.trim().is_empty() {
         return items.into_iter().map(SlashEntry::Item).collect();
     }
@@ -568,17 +342,34 @@ pub fn filter_slash_items(query: &str) -> Vec<&'static SlashItem> {
     filter_slash_items_for(query, true)
 }
 
-/// Like [`filter_slash_items`], omitting [`SlashCommand::Database`] when `allow_database` is false.
+/// Like [`filter_slash_items`], omitting Database items when `allow_database` is false.
 pub fn filter_slash_items_for(query: &str, allow_database: bool) -> Vec<&'static SlashItem> {
     filter_slash_items_with_caps(query, allow_database, true, true)
 }
 
-/// Like [`filter_slash_items_for`], omitting `Image` / `Attachment` when the host has no picker.
+/// Like [`filter_slash_items_for`], omitting `Image` / `Attachment` / `Pdf` when the host has no picker.
 pub fn filter_slash_items_with_caps(
     query: &str,
     allow_database: bool,
     can_pick_images: bool,
     can_pick_attachments: bool,
+) -> Vec<&'static SlashItem> {
+    filter_slash_items_in_context(
+        query,
+        allow_database,
+        can_pick_images,
+        can_pick_attachments,
+        SlashContext::default(),
+    )
+}
+
+/// Full capability + `disableWhen` context filtering for Slash items.
+pub fn filter_slash_items_in_context(
+    query: &str,
+    allow_database: bool,
+    can_pick_images: bool,
+    can_pick_attachments: bool,
+    context: SlashContext,
 ) -> Vec<&'static SlashItem> {
     let needle: String = query
         .chars()
@@ -587,10 +378,13 @@ pub fn filter_slash_items_with_caps(
         .collect();
     let mut matched: Vec<&'static SlashItem> = SLASH_ITEMS
         .iter()
+        .filter(|item| !item.command.disabled_in(context))
         .filter(|item| match item.command {
-            SlashCommand::Database => allow_database,
+            SlashCommand::Database
+            | SlashCommand::DatabaseKanban
+            | SlashCommand::DatabaseCalendar => allow_database,
             SlashCommand::Image => can_pick_images,
-            SlashCommand::Attachment => can_pick_attachments,
+            SlashCommand::Attachment | SlashCommand::Pdf => can_pick_attachments,
             _ => true,
         })
         .filter(|item| {
@@ -714,6 +508,10 @@ pub struct SlashMenu {
     /// Whether an editor typed the query into the document itself; the menu then shows no
     /// query row of its own.
     pub query_in_document: bool,
+    /// Active container context for `disableWhen` filtering.
+    pub context: SlashContext,
+    /// Scheduler timestamp (ms) when the current `selected` row became active (for 800 ms preview).
+    pub hover_since_ms: f64,
     /// Explicit world-space anchor; the caret of `utf16_offset` when absent.
     pub(super) anchor_world: Option<FlowRect>,
     pub(super) scroll: f32,
@@ -723,4 +521,6 @@ pub struct SlashMenu {
     pub(super) rect: Option<FlowRect>,
     /// Screen-space box of the floating submenu as last laid out.
     pub(super) submenu_rect: Option<FlowRect>,
+    /// Screen-space box of the 800 ms preview card as last laid out.
+    pub(super) preview_rect: Option<FlowRect>,
 }

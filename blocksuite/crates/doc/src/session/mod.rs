@@ -4,6 +4,7 @@ mod structure;
 mod surface;
 mod surface_frame;
 mod table_cell;
+mod table_cell_ops;
 mod workspace;
 
 pub use surface::PastedBlockNode;
@@ -211,6 +212,7 @@ pub struct PageDocSession {
     blocks_target: TypeTarget,
     surface_element_order: RefCell<BTreeMap<String, Vec<String>>>,
     revision: Cell<u64>,
+    order_key_counter: Cell<u64>,
 }
 
 impl PageDocSession {
@@ -236,7 +238,19 @@ impl PageDocSession {
             blocks_target,
             surface_element_order: RefCell::new(BTreeMap::new()),
             revision: Cell::new(0),
+            order_key_counter: Cell::new(0),
         })
+    }
+
+    pub(super) fn next_jittered_order_key(
+        &self,
+        a: Option<&str>,
+        b: Option<&str>,
+    ) -> DocResult<String> {
+        let counter = self.order_key_counter.get();
+        self.order_key_counter.set(counter.wrapping_add(1));
+        crate::fractional_index::generate_jittered_key_between(a, b, self.client_id(), counter)
+            .map_err(DocError::InvalidState)
     }
 
     pub(super) fn session(&self) -> &DocSession<SelectionSnapshot> {

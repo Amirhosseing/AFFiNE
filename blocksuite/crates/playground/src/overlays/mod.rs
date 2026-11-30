@@ -23,8 +23,11 @@ mod tests_image_and_slash_media;
 mod tests_media_picker_and_touch;
 #[cfg(test)]
 mod tests_mouse_and_touch_resize;
+#[cfg(test)]
+mod tests_slash_linked_table;
 mod view_scrollbar;
 mod view_slash_blocks;
+mod view_slash_extended;
 mod view_table_cell;
 mod wasm_html_embeds;
 
@@ -676,7 +679,8 @@ mod tests {
         assert_eq!(ids("newdoc"), ["new_doc"]);
         assert_eq!(ids("tdl"), ["todo", "bulleted"]);
         assert_eq!(ids("do")[0], "new_doc");
-        assert_eq!(ids("h")[0], "h1");
+        assert!(ids("h").contains(&"h1"));
+        assert_eq!(ids("heading 1")[0], "h1");
         assert_eq!(ids("HEADING"), ["h1", "h2", "h3", "h4", "h5", "h6"]);
         assert_eq!(ids("heading 3"), ["h3"]);
         assert_eq!(ids("list"), ["todo", "toggle", "bulleted", "numbered"]);
@@ -700,12 +704,25 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(headers, ["Basic", "List", "Page", "Content & Media"]);
-        // BlockSuite's order: Basic (text, headings, code, quote, divider), List, Page (new doc,
-        // linked doc), then Content & Media (image, link, attachment, table, equation, database).
+        assert_eq!(
+            headers,
+            [
+                "Basic",
+                "List",
+                "Align",
+                "Style",
+                "Page",
+                "Content & Media",
+                "Edgeless Element",
+                "Date",
+                "Database",
+                "Actions"
+            ]
+        );
         assert_eq!(
             ids(""),
             [
+                // Basic
                 "text",
                 "h1",
                 "h2",
@@ -716,22 +733,60 @@ mod tests {
                 "code",
                 "quote",
                 "divider",
+                "inline_equation",
+                "callout",
+                // List
                 "bulleted",
                 "numbered",
                 "todo",
                 "toggle",
+                // Align
+                "align_left",
+                "align_center",
+                "align_right",
+                // Style
+                "style_bold",
+                "style_italic",
+                "style_underline",
+                "style_strike",
+                // Page
                 "new_doc",
                 "linked_doc",
+                // Content & Media
+                "table",
                 "image",
                 "link",
                 "attachment",
-                "table",
+                "pdf",
+                "embed_iframe",
+                "embed_youtube",
+                "embed_github",
+                "embed_figma",
+                "embed_loom",
                 "equation",
-                "database"
+                // Edgeless Element
+                "edgeless_frame",
+                "edgeless_mindmap",
+                // Date
+                "date_today",
+                "date_tomorrow",
+                "date_yesterday",
+                "date_now",
+                // Database
+                "database",
+                "database_calendar",
+                "database_kanban",
+                // Actions
+                "action_move_up",
+                "action_move_down",
+                "action_copy",
+                "action_duplicate",
+                "action_delete",
             ]
         );
         assert_eq!(rows.first().map(|(_, y, _)| *y), Some(0.0));
-        assert!(matches!(rows.last(), Some((SlashRow::Item(21), _, _))));
+        let last_idx = SLASH_ITEMS.len() - 1;
+        assert!(matches!(rows.last(), Some((SlashRow::Item(idx), _, _)) if *idx == last_idx));
         let (_, last_y, last_height) = rows[rows.len() - 1];
         assert_eq!(last_y + last_height, height);
         for pair in rows.windows(2) {
@@ -868,7 +923,7 @@ mod tests {
         session.key("up");
         let wrapped = session.frame();
         assert_no_violations(&wrapped, "slash menu scrolled");
-        assert!(element(&wrapped, "overlay.slash_menu.item.database").focused);
+        assert!(element(&wrapped, "overlay.slash_menu.item.action_delete").focused);
         assert!(
             !wrapped
                 .elements
@@ -876,7 +931,7 @@ mod tests {
         );
         let menu_bounds = element(&wrapped, "overlay.slash_menu").bounds;
         assert!(
-            element(&wrapped, "overlay.slash_menu.item.database")
+            element(&wrapped, "overlay.slash_menu.item.action_delete")
                 .bounds
                 .bottom()
                 <= menu_bounds.bottom()

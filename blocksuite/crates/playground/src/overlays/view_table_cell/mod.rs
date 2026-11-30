@@ -262,7 +262,7 @@ impl PlaygroundView {
                 splice,
             )
         };
-        if let Some((start, del, insert)) = splice {
+        if let Some((start, del, ref insert)) = splice {
             let now_ms = self.now_ms(cx) as u64;
             let commit = self.page_mut().ok().and_then(|page| {
                 page.splice_table_cell_text(
@@ -271,7 +271,7 @@ impl PlaygroundView {
                     &column_id,
                     start as u64,
                     del as u64,
-                    &insert,
+                    insert,
                     now_ms,
                 )
                 .ok()
@@ -281,6 +281,7 @@ impl PlaygroundView {
                 self.did_table_cell_commit(&block_id, commit);
             }
         }
+        self.handle_table_cell_at_trigger(&block_id, &row_id, &column_id, splice, cx);
         self.reveal_table_cell();
         self.table_cell_update_anchors();
         self.reset_caret_blink(cx);
@@ -321,7 +322,7 @@ impl PlaygroundView {
         Some(out)
     }
 
-    fn did_table_cell_commit(
+    pub(crate) fn did_table_cell_commit(
         &mut self,
         block_id: &str,
         commit: y_octo::SessionCommit<blocksuite_playground_doc::session::SelectionSnapshot>,
@@ -551,6 +552,16 @@ impl PlaygroundView {
         }
         match key {
             "escape" => {
+                if let Some(cell) = self.table_cell.as_mut() {
+                    if cell.col_resize_drag.take().is_some() {
+                        cx.notify();
+                        return true;
+                    }
+                    if cell.axis_menu.take().is_some() {
+                        cx.notify();
+                        return true;
+                    }
+                }
                 let table_block_id = self.table_cell.as_ref().map(|c| c.block_id.clone());
                 self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
                 if let Some(id) = table_block_id {

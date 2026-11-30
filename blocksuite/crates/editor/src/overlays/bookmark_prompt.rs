@@ -16,12 +16,17 @@ const BOOKMARK_CANCEL_WIDTH: f32 = 56.0;
 const BOOKMARK_PAD: f32 = 6.0;
 const BOOKMARK_GAP: f32 = 4.0;
 
-/// Mode of the single-line block prompt (`Bookmark` URL creation or `Caption` editing).
+/// Mode of the single-line block prompt (`Bookmark` URL, `Embed` URL, or `Caption` editing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BookmarkPromptKind {
     /// Insert an `affine:bookmark` card after `block_id` (optionally replacing an empty
     /// Slash-trigger paragraph).
     BookmarkUrl { remove_empty_block: bool },
+    /// Insert an external embed block (`iframe`/`youtube`/`github`/`figma`/`loom`) after `block_id`.
+    EmbedUrl {
+        kind: SlashEmbedKind,
+        remove_empty_block: bool,
+    },
     /// Edit `prop:caption` on `block_id` (`initial` skips no-op writes).
     Caption { initial: String },
 }
@@ -64,6 +69,25 @@ impl Overlays {
         self.open_single_line_prompt(
             block_id,
             BookmarkPromptKind::BookmarkUrl { remove_empty_block },
+            String::new(),
+            now_ms,
+        );
+    }
+
+    /// Open and focus the external embed URL prompt anchored to `block_id`.
+    pub fn open_embed_prompt_with(
+        &mut self,
+        block_id: String,
+        kind: SlashEmbedKind,
+        remove_empty_block: bool,
+        now_ms: f64,
+    ) {
+        self.open_single_line_prompt(
+            block_id,
+            BookmarkPromptKind::EmbedUrl {
+                kind,
+                remove_empty_block,
+            },
             String::new(),
             now_ms,
         );
@@ -143,6 +167,20 @@ impl Overlays {
                         url,
                         remove_empty_block,
                     });
+                }
+            }
+            BookmarkPromptKind::EmbedUrl {
+                kind,
+                remove_empty_block,
+            } => {
+                let (kind, remove_empty_block) = (*kind, *remove_empty_block);
+                let url = if raw.trim().starts_with('/') {
+                    String::new()
+                } else {
+                    normalize_url(&raw)
+                };
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    effects.embed_insert = Some((block_id, kind, url, remove_empty_block));
                 }
             }
             BookmarkPromptKind::Caption { initial } => {
@@ -285,6 +323,13 @@ impl Overlays {
         let (placeholder, snap_root, snap_input, snap_apply, snap_cancel) = match &prompt.kind {
             BookmarkPromptKind::BookmarkUrl { .. } => (
                 "Paste or type a bookmark link",
+                "overlay.bookmark_prompt",
+                "overlay.bookmark_prompt.input",
+                "overlay.bookmark_prompt.apply",
+                "overlay.bookmark_prompt.cancel",
+            ),
+            BookmarkPromptKind::EmbedUrl { kind, .. } => (
+                kind.placeholder(),
                 "overlay.bookmark_prompt",
                 "overlay.bookmark_prompt.input",
                 "overlay.bookmark_prompt.apply",

@@ -122,7 +122,17 @@ pub(super) fn render_editor_media_evidence(out_dir: &Path) -> Result<()> {
             utf16_offset: 0,
             anchor: None,
         })?;
-        session.overlay(OverlayEvent::SlashHover(15))?;
+        let image_idx = playground::overlays::slash_entries_in_context(
+            "",
+            true,
+            true,
+            true,
+            playground::overlays::SlashContext::default(),
+        )
+        .iter()
+        .position(|e| e.id() == "image")
+        .unwrap_or(0);
+        session.overlay(OverlayEvent::SlashHover(image_idx))?;
         session.settle(250);
         save_session_png(
             &session,

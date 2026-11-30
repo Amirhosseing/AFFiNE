@@ -14,6 +14,30 @@ use crate::{
 
 use super::*;
 
+fn slash_context_for_scene(scene: &OverlayScene<'_>, block_id: &str) -> SlashContext {
+    let in_edgeless_canvas = scene.screen_transform.is_some();
+    let mut in_edgeless_text = false;
+    if let Some(root) = scene.snapshot.root.as_ref() {
+        let mut cur = block_id.to_string();
+        loop {
+            if let Some(node) = scene.snapshot.block(&cur)
+                && node.flavour == "affine:edgeless-text"
+            {
+                in_edgeless_text = true;
+                break;
+            }
+            let Some((parent, _)) = find_parent(root, &cur) else {
+                break;
+            };
+            cur = parent.id.clone();
+        }
+    }
+    SlashContext {
+        in_edgeless_text,
+        in_edgeless_canvas,
+    }
+}
+
 impl Overlays {
     pub(super) fn render_slash<V: OverlayHost>(
         &mut self,
@@ -28,6 +52,7 @@ impl Overlays {
         };
         menu.rect = None;
         menu.submenu_rect = None;
+        menu.preview_rect = None;
         let progress = menu.presence.progress(now_ms);
         if menu.presence.closing && progress <= 0.0 {
             return out;
@@ -50,12 +75,14 @@ impl Overlays {
         let anchor = scene.world_to_screen(&anchor_world);
         let viewport = scene.popover_viewport();
 
+        menu.context = slash_context_for_scene(scene, &menu.block_id);
         let caps = self.keyboard_toolbar.capabilities;
-        let entries = slash_entries_with_caps(
+        let entries = slash_entries_in_context(
             &menu.query,
             !self.database_readonly,
             caps.can_pick_images,
             caps.can_pick_attachments,
+            menu.context,
         );
         if entries.is_empty() {
             return out;
@@ -129,6 +156,7 @@ impl Overlays {
             .h(px(list_height))
             .overflow_hidden();
         let mut submenu_row_screen_y: Option<f32> = None;
+        let mut selected_row_screen_y: Option<f32> = None;
         let list_screen_top =
             placed.rect.y + SLASH_MENU_PADDING + if show_query { SLASH_QUERY_HEIGHT } else { 0.0 };
 
@@ -173,6 +201,9 @@ impl Overlays {
                         submenu_row_screen_y = Some(list_screen_top + top);
                     }
                     let active = index == selected;
+                    if active {
+                        selected_row_screen_y = Some(list_screen_top + top);
+                    }
                     let mut element = base
                         .id(SharedString::from(format!("slash-item-{}", entry.id())))
                         .rounded(px(SLASH_MENU_RADIUS - SLASH_MENU_PADDING))
@@ -202,6 +233,17 @@ impl Overlays {
                             .snapshot_focused(active)
                             .snapshot_text(entry.title());
                     }
+                    let icon_child = match entry {
+                        SlashEntry::Item(item) => match item.command {
+                            SlashCommand::Align(align) => {
+                                align_glyph(align, palette.icon).into_any_element()
+                            }
+                            _ => icon(item.icon, 20.0, palette.icon).into_any_element(),
+                        },
+                        SlashEntry::Submenu {
+                            icon: icon_name, ..
+                        } => icon(icon_name, 20.0, palette.icon).into_any_element(),
+                    };
                     let mut row_el = element
                         .child(
                             div()
@@ -215,7 +257,7 @@ impl Overlays {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon(entry.icon(), 20.0, palette.icon)),
+                                .child(icon_child),
                         )
                         .child(
                             div()
@@ -465,25 +507,41 @@ impl Overlays {
                 );
             }
             out.push(sub_panel.into_any_element());
+        } else if interactive
+            && !scene.form_factor.is_touch_form_factor()
+            && now_ms - menu.hover_since_ms >= SLASH_PREVIEW_DELAY_MS
+            && let Some(entry) = entries.get(selected).copied()
+            && let Some((preview_el, preview_rect)) = slash_preview::render_slash_preview_card(
+                entry,
+                placed.rect,
+                selected_row_screen_y.unwrap_or(placed.rect.y),
+                viewport,
+                palette,
+                progress,
+            )
+        {
+            menu.preview_rect = Some(preview_rect);
+            out.push(preview_el);
         }
         out
     }
 
-    fn current_slash_entries(&self, query: &str) -> Vec<SlashEntry> {
+    fn current_slash_entries(&self, query: &str, context: SlashContext) -> Vec<SlashEntry> {
         let caps = self.keyboard_toolbar.capabilities;
-        slash_entries_with_caps(
+        slash_entries_in_context(
             query,
             !self.database_readonly,
             caps.can_pick_images,
             caps.can_pick_attachments,
+            context,
         )
     }
 
-    pub(super) fn slash_hover(&mut self, index: usize, effects: &mut OverlayEffects) {
-        let Some(q) = self.slash_menu().map(|m| m.query.clone()) else {
+    pub(super) fn slash_hover(&mut self, index: usize, now_ms: f64, effects: &mut OverlayEffects) {
+        let Some((q, ctx)) = self.slash_menu().map(|m| (m.query.clone(), m.context)) else {
             return;
         };
-        let entries = self.current_slash_entries(&q);
+        let entries = self.current_slash_entries(&q, ctx);
         let Some(menu) = self.open_slash_mut() else {
             return;
         };
@@ -494,19 +552,28 @@ impl Overlays {
         if menu.selected != index || menu.submenu_open != want_sub {
             menu.selected = index;
             menu.submenu_open = want_sub;
+            menu.hover_since_ms = now_ms;
             if want_sub {
                 menu.submenu_selected = 0;
             }
+            effects.slash_preview_timer = true;
             effects.redraw = true;
         }
     }
 
-    pub(super) fn slash_submenu_hover(&mut self, index: usize, effects: &mut OverlayEffects) {
+    pub(super) fn slash_submenu_hover(
+        &mut self,
+        index: usize,
+        now_ms: f64,
+        effects: &mut OverlayEffects,
+    ) {
         if let Some(menu) = self.open_slash_mut()
             && menu.submenu_open
             && menu.submenu_selected != index
         {
             menu.submenu_selected = index;
+            menu.hover_since_ms = now_ms;
+            effects.slash_preview_timer = true;
             effects.redraw = true;
         }
     }
@@ -517,10 +584,10 @@ impl Overlays {
         now_ms: f64,
         effects: &mut OverlayEffects,
     ) {
-        let Some(q) = self.slash_menu().map(|m| m.query.clone()) else {
+        let Some((q, ctx)) = self.slash_menu().map(|m| (m.query.clone(), m.context)) else {
             return;
         };
-        let entries = self.current_slash_entries(&q);
+        let entries = self.current_slash_entries(&q, ctx);
         let Some(menu) = self.open_slash_mut() else {
             return;
         };
@@ -578,10 +645,13 @@ impl Overlays {
     ) {
         let key = keystroke.key.as_str();
         let shift = keystroke.modifiers.shift;
-        let Some(q) = self.slash_menu().map(|m| m.query.clone()) else {
+        let ctrl_nav = keystroke.modifiers.control && !keystroke.modifiers.alt;
+        let nav_down = key == "down" || (ctrl_nav && key == "n");
+        let nav_up = key == "up" || (ctrl_nav && key == "p");
+        let Some((q, ctx)) = self.slash_menu().map(|m| (m.query.clone(), m.context)) else {
             return;
         };
-        let entries = self.current_slash_entries(&q);
+        let entries = self.current_slash_entries(&q, ctx);
         let Some(menu) = self.open_slash_mut() else {
             return;
         };
@@ -590,13 +660,17 @@ impl Overlays {
             effects.handled = true;
             effects.redraw = true;
             match key {
-                "down" | "up" | "tab" if sub_count > 0 => {
-                    let back = key == "up" || (key == "tab" && shift);
+                _ if (nav_down || nav_up || key == "tab") && sub_count > 0 => {
+                    let back = nav_up || (key == "tab" && shift);
                     menu.submenu_selected =
                         (menu.submenu_selected + if back { sub_count - 1 } else { 1 }) % sub_count;
+                    menu.hover_since_ms = now_ms;
+                    effects.slash_preview_timer = true;
                 }
                 "left" | "escape" => {
                     menu.submenu_open = false;
+                    menu.hover_since_ms = now_ms;
+                    effects.slash_preview_timer = true;
                 }
                 "enter" if sub_count > 0 => self.execute_slash_submenu(None, now_ms, effects),
                 _ => {
@@ -610,11 +684,13 @@ impl Overlays {
         effects.handled = true;
         effects.redraw = true;
         match key {
-            "down" | "up" | "tab" if count > 0 => {
-                let back = key == "up" || (key == "tab" && shift);
+            _ if (nav_down || nav_up || key == "tab") && count > 0 => {
+                let back = nav_up || (key == "tab" && shift);
                 menu.selected = (menu.selected + if back { count - 1 } else { 1 }) % count;
                 menu.submenu_open = false;
+                menu.hover_since_ms = now_ms;
                 menu.reveal_selected = true;
+                effects.slash_preview_timer = true;
             }
             "right"
                 if count > 0
@@ -623,6 +699,8 @@ impl Overlays {
             {
                 menu.submenu_open = true;
                 menu.submenu_selected = 0;
+                menu.hover_since_ms = now_ms;
+                effects.slash_preview_timer = true;
             }
             "enter" | "up" | "down" if count == 0 && menu.query_in_document => {
                 self.close_slash(now_ms);
@@ -644,7 +722,9 @@ impl Overlays {
                 } else {
                     menu.selected = 0;
                     menu.submenu_open = false;
+                    menu.hover_since_ms = now_ms;
                     menu.reveal_selected = true;
+                    effects.slash_preview_timer = true;
                 }
             }
             _ => match super::state::typed_text(keystroke, secondary) {
@@ -652,7 +732,9 @@ impl Overlays {
                     menu.query.push_str(&text);
                     menu.selected = 0;
                     menu.submenu_open = false;
+                    menu.hover_since_ms = now_ms;
                     menu.reveal_selected = true;
+                    effects.slash_preview_timer = true;
                 }
                 None => {
                     effects.handled = false;

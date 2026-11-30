@@ -20,13 +20,14 @@ pub enum LiveTableCell {
     Unupgraded,
 }
 
-enum ResolvedCellValue {
+pub(super) enum ResolvedCellValue {
     LiveText(TypeIdentity),
     PlainString(String),
     Empty,
 }
 
-enum CellWriteTarget {
+#[derive(Clone)]
+pub(super) enum CellWriteTarget {
     Flat {
         block_target: TypeTarget,
         flat_key: String,
@@ -184,7 +185,7 @@ impl PageDocSession {
         Ok((abs.r#type == identity).then_some(abs.index))
     }
 
-    fn resolve_live_table_cell_inner(
+    pub(super) fn resolve_live_table_cell_inner(
         &self,
         block_id: &str,
         row_id: &str,
@@ -368,8 +369,7 @@ impl PageDocSession {
                 ),
                 None => (table.rows.last().map(|r| r.order.as_str()), None),
             };
-        let order = crate::fractional_index::generate_key_between(prev_order, next_order)
-            .unwrap_or_else(|_| format!("z{new_row_id}"));
+        let order = self.next_jittered_order_key(prev_order, next_order)?;
         let col_ids: Vec<String> = table.columns.iter().map(|c| c.column_id.clone()).collect();
         let (rows_nested, _, cells_nested) = self.table_nested_map_targets(block_id)?;
         let bid = block_id.to_string();
@@ -497,8 +497,7 @@ impl PageDocSession {
             ),
             None => (table.columns.last().map(|c| c.order.as_str()), None),
         };
-        let order = crate::fractional_index::generate_key_between(prev_order, next_order)
-            .unwrap_or_else(|_| format!("z{new_col_id}"));
+        let order = self.next_jittered_order_key(prev_order, next_order)?;
         let row_ids: Vec<String> = table.rows.iter().map(|r| r.row_id.clone()).collect();
         let (_, cols_nested, cells_nested) = self.table_nested_map_targets(block_id)?;
         let bid = block_id.to_string();
@@ -610,7 +609,7 @@ impl PageDocSession {
     /// Detect whether `prop:rows`, `prop:columns`, and `prop:cells` on `block_id` use nested
     /// `Y.Map` storage (returns `Some(TypeTarget)` when no flat dotted keys exist and a nested
     /// `Y.Map` is present).
-    fn table_nested_map_targets(
+    pub(super) fn table_nested_map_targets(
         &self,
         block_id: &str,
     ) -> DocResult<(Option<TypeTarget>, Option<TypeTarget>, Option<TypeTarget>)> {
