@@ -570,9 +570,9 @@ impl<'a> FlowPass<'a> {
             };
             if shows_children && !node.children.is_empty() {
                 if is_callout {
-                    // Horizontal callout layout (`callout-block-styles.ts`):
-                    // emoji sits at `(x + 12, block_top + 10)` and child content starts on the
-                    // SAME row at `(x + 46, block_top + 10)` with width `width - 58`.
+                    // Horizontal callout layout (`callout-block-styles.ts:11`, `padding: 5px 10px`):
+                    // emoji sits at `(x + 10, block_top + 5)` and child content starts on the
+                    // SAME row at `(x + 44, block_top + 5)` with width `width - 54`.
                     let pad_top = super::rich_blocks::CALLOUT_PAD_Y;
                     let pad_x = super::rich_blocks::CALLOUT_PAD_X;
                     let content_indent = pad_x

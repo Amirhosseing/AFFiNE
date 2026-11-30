@@ -100,7 +100,8 @@ function findChromiumBinary() {
 function chromeEnv() {
   return {
     ...process.env,
-    DBUS_SESSION_BUS_ADDRESS: 'unix:path=/nonexistent/affine-no-dbus',
+    DBUS_SESSION_BUS_ADDRESS: 'disabled:',
+    DBUS_SYSTEM_BUS_ADDRESS: 'disabled:',
   };
 }
 
@@ -381,6 +382,7 @@ const chromeProc = spawn(
     '--disable-sync',
     '--disable-extensions',
     '--disable-component-update',
+    '--disable-dbus',
     '--metrics-recording-only',
     '--remote-debugging-port=0',
     `--user-data-dir=${profileDir}`,

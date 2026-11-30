@@ -8,11 +8,11 @@ use super::{
 };
 
 pub(super) const CALLOUT_MARGIN_Y: f32 = 8.0;
-pub(super) const CALLOUT_PAD_X: f32 = 12.0;
-pub(super) const CALLOUT_PAD_Y: f32 = 10.0;
+pub(super) const CALLOUT_PAD_X: f32 = 10.0;
+pub(super) const CALLOUT_PAD_Y: f32 = 5.0;
 pub(super) const CALLOUT_ICON_SLOT: f32 = 24.0;
 pub(super) const CALLOUT_CONTENT_GAP: f32 = 10.0;
-pub(super) const CALLOUT_MIN_HEIGHT: f32 = 44.0;
+pub(super) const CALLOUT_MIN_HEIGHT: f32 = 34.0;
 
 fn format_byte_size(bytes: i64) -> String {
     let b = bytes.max(0) as f64;

@@ -16,7 +16,8 @@ use super::{
     POPOVER_EDGE_MARGIN, Placement, Presence, TOOLBAR_RADIUS, emit, place, place_popover,
 };
 
-const VISIBLE_LANG_ROWS: usize = 8;
+const VISIBLE_LANG_ROWS_DESKTOP: usize = 8;
+const VISIBLE_LANG_ROWS_TOUCH: usize = 5;
 
 /// Canonical BlockSuite / Shiki language catalog `(wire_id, display_label)`.
 pub const CODE_LANGUAGES: &[(&str, &str)] = &[
@@ -101,25 +102,34 @@ pub fn filter_code_languages(query: &str) -> Vec<(&'static str, &'static str)> {
 pub struct CodeLangPicker {
     pub block_id: String,
     pub input: LinkBar,
+    pub last_query: String,
     pub selected: usize,
     pub scroll_offset: usize,
+    pub visible_rows: usize,
     pub presence: Presence,
     pub rect: Option<FlowRect>,
 }
 
 impl CodeLangPicker {
     pub fn ensure_selected_visible(&mut self, total: usize) {
+        let rows = self.visible_rows;
+        self.ensure_selected_visible_rows(total, rows);
+    }
+
+    pub fn ensure_selected_visible_rows(&mut self, total: usize, visible_rows: usize) {
+        let rows = visible_rows.max(1);
+        self.visible_rows = rows;
         if total == 0 {
             self.selected = 0;
             self.scroll_offset = 0;
             return;
         }
         self.selected = self.selected.min(total - 1);
-        let max_scroll = total.saturating_sub(VISIBLE_LANG_ROWS);
+        let max_scroll = total.saturating_sub(rows);
         if self.selected < self.scroll_offset {
             self.scroll_offset = self.selected;
-        } else if self.selected >= self.scroll_offset + VISIBLE_LANG_ROWS {
-            self.scroll_offset = self.selected + 1 - VISIBLE_LANG_ROWS;
+        } else if self.selected >= self.scroll_offset + rows {
+            self.scroll_offset = self.selected + 1 - rows;
         }
         self.scroll_offset = self.scroll_offset.min(max_scroll);
     }
@@ -142,6 +152,21 @@ impl Overlays {
 
     /// Open (or toggle off if already open for `block_id`) the searchable code language picker.
     pub fn open_code_lang_picker(&mut self, block_id: String, current_lang: &str, now_ms: f64) {
+        self.open_code_lang_picker_with_rows(
+            block_id,
+            current_lang,
+            VISIBLE_LANG_ROWS_DESKTOP,
+            now_ms,
+        );
+    }
+
+    pub(super) fn open_code_lang_picker_with_rows(
+        &mut self,
+        block_id: String,
+        current_lang: &str,
+        visible_rows: usize,
+        now_ms: f64,
+    ) {
         if self
             .code_lang_picker()
             .is_some_and(|p| p.block_id == block_id)
@@ -167,15 +192,18 @@ impl Overlays {
             .iter()
             .position(|(id, _)| *id == norm)
             .unwrap_or(0);
+        let rows = visible_rows.max(1);
         let mut picker = CodeLangPicker {
             block_id,
             input: LinkBar::new(String::new()),
+            last_query: String::new(),
             selected: initial_idx,
             scroll_offset: 0,
+            visible_rows: rows,
             presence,
             rect: None,
         };
-        picker.ensure_selected_visible(CODE_LANGUAGES.len());
+        picker.ensure_selected_visible_rows(CODE_LANGUAGES.len(), rows);
         self.code_lang_picker = Some(picker);
     }
 
@@ -216,18 +244,43 @@ impl Overlays {
         if !scene.anchor_visible(&anchor_world) {
             return None;
         }
+        let touch = scene.is_touch || scene.form_factor != crate::block_flow::FormFactor::Desktop;
+        let visible_rows = if touch {
+            VISIBLE_LANG_ROWS_TOUCH
+        } else {
+            VISIBLE_LANG_ROWS_DESKTOP
+        };
         let query = picker.input.text();
         let items = filter_code_languages(&query);
-        picker.ensure_selected_visible(items.len());
-        let max_rows = items.len().clamp(1, VISIBLE_LANG_ROWS);
-        let row_h = 26.0_f32;
-        let search_h = 28.0_f32;
+        let modality_changed = picker.visible_rows != visible_rows;
+        picker.visible_rows = visible_rows;
+        if query != picker.last_query {
+            picker.last_query = query.clone();
+            picker.selected = 0;
+            picker.scroll_offset = 0;
+        } else if items.is_empty() {
+            picker.selected = 0;
+            picker.scroll_offset = 0;
+        } else if modality_changed {
+            picker.ensure_selected_visible_rows(items.len(), visible_rows);
+        } else {
+            picker.selected = picker.selected.min(items.len() - 1);
+            picker.scroll_offset = picker
+                .scroll_offset
+                .min(items.len().saturating_sub(visible_rows.max(1)));
+        }
+        let max_rows = items.len().clamp(1, visible_rows);
+        let row_h = if touch { 44.0_f32 } else { 26.0_f32 };
+        let search_h = if touch { 40.0_f32 } else { 28.0_f32 };
         let pad = 6.0_f32;
-        let width = 196.0_f32;
+        let width = if touch { 220.0_f32 } else { 196.0_f32 };
         let height =
             (2.0 * (pad + POPOVER_BORDER) + search_h + 6.0 + max_rows as f32 * row_h).round();
         let anchor = scene.world_to_screen(&anchor_world);
-        let viewport = scene.popover_viewport();
+        let mut viewport = scene.popover_viewport();
+        if touch {
+            viewport.h = (viewport.h - 60.0).max(height + 2.0 * POPOVER_EDGE_MARGIN);
+        }
         let placed = place_popover(
             anchor,
             (width, height),
@@ -290,11 +343,7 @@ impl Overlays {
             });
 
         let mut list = div().flex().flex_col().overflow_hidden();
-        for (idx, &(wire_id, label)) in items
-            .iter()
-            .enumerate()
-            .skip(scroll_off)
-            .take(VISIBLE_LANG_ROWS)
+        for (idx, &(wire_id, label)) in items.iter().enumerate().skip(scroll_off).take(visible_rows)
         {
             let is_current = current_lang == wire_id;
             let is_sel = idx == selected_idx;
@@ -383,14 +432,21 @@ impl Overlays {
             root = root
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll(cx.listener(|view: &mut V, ev: &ScrollEvent, w, cx| {
+                .on_scroll(cx.listener(move |view: &mut V, ev: &ScrollEvent, w, cx| {
                     cx.stop_propagation();
                     let dy = match ev.delta {
                         ScrollDelta::Pixels(p) => f32::from(p.y),
-                        ScrollDelta::Lines(l) => l.y * 26.0,
+                        ScrollDelta::Lines(l) => l.y * row_h,
                     };
                     if dy.abs() > 0.1 {
-                        let rows = if dy < 0.0 { 1 } else { -1 };
+                        let scaled = (-dy / row_h).round() as isize;
+                        let rows = if scaled != 0 {
+                            scaled.clamp(-12, 12)
+                        } else if dy < 0.0 {
+                            1
+                        } else {
+                            -1
+                        };
                         view.dispatch_overlay(OverlayEvent::CodeLangPickerScroll(rows), w, cx);
                     }
                 }))
@@ -409,6 +465,21 @@ impl Overlays {
         effects: &mut super::OverlayEffects,
     ) {
         match event {
+            OverlayEvent::SetCodeLanguage { block_id, language } => {
+                self.close_code_lang_picker(now_ms);
+                effects.edits.push(super::DocEdit::SetProp {
+                    block_id: block_id.clone(),
+                    key: "prop:language",
+                    value: super::helpers::normalize_code_language(language),
+                });
+                effects.redraw = true;
+            }
+            OverlayEvent::TouchContextBarScroll(delta_x) => {
+                if delta_x.abs() > 0.1 {
+                    self.touch_bar_scroll_x = (self.touch_bar_scroll_x - delta_x).max(0.0);
+                    effects.redraw = true;
+                }
+            }
             OverlayEvent::OpenCodeLangPicker(block_id) => {
                 let current_lang = scene
                     .and_then(|s| s.snapshot.block(block_id))
@@ -419,13 +490,33 @@ impl Overlays {
                         _ => None,
                     })
                     .unwrap_or("");
-                self.open_code_lang_picker(block_id.clone(), current_lang, now_ms);
+                let visible_rows = if scene.is_some_and(|s| {
+                    s.is_touch || s.form_factor != crate::block_flow::FormFactor::Desktop
+                }) {
+                    VISIBLE_LANG_ROWS_TOUCH
+                } else {
+                    VISIBLE_LANG_ROWS_DESKTOP
+                };
+                self.open_code_lang_picker_with_rows(
+                    block_id.clone(),
+                    current_lang,
+                    visible_rows,
+                    now_ms,
+                );
                 effects.redraw = true;
             }
             OverlayEvent::CodeLangPickerScroll(delta_rows) => {
+                let visible_rows = if scene.is_some_and(|s| {
+                    s.is_touch || s.form_factor != crate::block_flow::FormFactor::Desktop
+                }) {
+                    VISIBLE_LANG_ROWS_TOUCH
+                } else {
+                    VISIBLE_LANG_ROWS_DESKTOP
+                };
                 if let Some(picker) = self.code_lang_picker_mut() {
+                    picker.visible_rows = visible_rows;
                     let total = filter_code_languages(&picker.input.text()).len();
-                    let max_scroll = total.saturating_sub(VISIBLE_LANG_ROWS);
+                    let max_scroll = total.saturating_sub(visible_rows);
                     picker.scroll_offset = picker
                         .scroll_offset
                         .saturating_add_signed(*delta_rows)
@@ -470,19 +561,7 @@ impl Overlays {
                 });
                 effects.redraw = true;
             }
-            OverlayEvent::OpenImageLightbox(block_id) => {
-                self.open_image_lightbox(block_id.clone(), now_ms);
-                effects.redraw = true;
-            }
-            OverlayEvent::ImageLightboxZoom(delta) => {
-                effects.redraw = self.set_image_lightbox_zoom(*delta);
-            }
-            OverlayEvent::ImageLightboxPan { dx, dy } => {
-                effects.redraw = self.pan_image_lightbox(*dx, *dy);
-            }
-            OverlayEvent::CloseImageLightbox => {
-                effects.redraw = self.close_image_lightbox(now_ms);
-            }
+            ev if self.handle_image_lightbox_event(ev, now_ms, effects) => {}
             OverlayEvent::CalloutAction { block_id, action } => {
                 self.handle_callout_action(block_id, action, effects);
             }

@@ -437,7 +437,19 @@ impl ui::Render for PlaygroundView {
         let viewport_height = (f32::from(viewport.height) - TOPBAR_HEIGHT)
             .max(0.0)
             .floor();
-        self.window_size = (viewport_width, f32::from(viewport.height).floor());
+        let new_window_size = (viewport_width, f32::from(viewport.height).floor());
+        #[cfg(target_family = "wasm")]
+        if self.window_size != new_window_size && self.form_factor == crate::FormFactor::Desktop {
+            if let Some(web_win) = web_sys::window() {
+                self.pointer_kind =
+                    if crate::view_room::web_is_touch_modality(&web_win, viewport_width) {
+                        crate::PointerKind::Touch
+                    } else {
+                        crate::PointerKind::Mouse
+                    };
+            }
+        }
+        self.window_size = new_window_size;
 
         let presences = self.remote_presences(&palette);
         let switcher_left = ((viewport_width - PILL_WIDTH) / 2.0).floor().max(0.0);

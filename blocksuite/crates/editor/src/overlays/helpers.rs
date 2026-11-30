@@ -662,7 +662,8 @@ impl Overlays {
         }) {
             self.link_popup = None;
         }
-        self.sync_toolbar(scene.selection, now_ms);
+        let toolbar_sel = scene.selection.filter(|_| self.block_menu().is_none());
+        self.sync_toolbar(toolbar_sel, now_ms);
         if self
             .toolbar
             .as_ref()

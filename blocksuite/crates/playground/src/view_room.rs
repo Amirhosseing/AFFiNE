@@ -428,11 +428,40 @@ impl PlaygroundView {
 }
 
 #[cfg(target_family = "wasm")]
+pub(crate) fn web_is_touch_modality(window: &web_sys::Window, viewport_width: f32) -> bool {
+    use wasm_bindgen::JsCast as _;
+    let coarse = js_sys::Reflect::get(window, &"matchMedia".into())
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        .and_then(|f| f.call1(window, &"(pointer: coarse)".into()).ok())
+        .and_then(|mql| js_sys::Reflect::get(&mql, &"matches".into()).ok())
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    if coarse {
+        return true;
+    }
+    let max_touch_points = js_sys::Reflect::get(window, &"navigator".into())
+        .ok()
+        .and_then(|nav| js_sys::Reflect::get(&nav, &"maxTouchPoints".into()).ok())
+        .and_then(|n| n.as_f64())
+        .unwrap_or(0.0);
+    max_touch_points > 0.0 && viewport_width < 768.0
+}
+
+#[cfg(target_family = "wasm")]
 fn web_options() -> PlaygroundOptions {
     let mut options = PlaygroundOptions::default();
     let Some(window) = web_sys::window() else {
         return options;
     };
+    let inner_w = window
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1280.0) as f32;
+    if web_is_touch_modality(&window, inner_w) {
+        options.pointer_kind = crate::PointerKind::Touch;
+    }
     let location = window.location();
     let Some(params) = location
         .search()
@@ -495,8 +524,6 @@ pub fn register_web_font(bytes: &[u8]) -> Result<(), wasm_bindgen::JsError> {
         .map_err(|err| wasm_bindgen::JsError::new(&format!("{err:#}")))
 }
 
-/// Opens the fullscreen playground window on the page canvas.
-///
 /// Generate a random 53-bit CRDT client id for a new live room session.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn fresh_client_id() -> u64 {
@@ -511,6 +538,8 @@ pub(crate) fn fresh_client_id() -> u64 {
     )
 }
 
+/// Opens the fullscreen playground window on the page canvas.
+///
 /// The standalone playground page calls this after it registered its fonts with
 /// [`register_web_font`]. It throws before it starts the application when the
 /// fonts miss a required family. The Web thin host (`/host/`) loads the same

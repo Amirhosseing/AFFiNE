@@ -42,8 +42,7 @@ pub use code_lang_picker::{
 };
 pub use context_menu::{
     CONTEXT_MENU_PADDING, CONTEXT_MENU_RADIUS, CONTEXT_MENU_ROW_HEIGHT, CONTEXT_MENU_WIDTH,
-    CONTEXT_TOAST_MS, ContextMenuAction, ContextMenuState, ContextToast, TOAST_MOTION_MS,
-    place_context_menu,
+    CONTEXT_TOAST_MS, ContextMenuAction, ContextMenuState, ContextToast, place_context_menu,
 };
 pub use drag::{
     ADD_BLOCK_BUTTON_GAP, ADD_BLOCK_BUTTON_SIZE, DATABASE_HEADER_HOVER_HEIGHT,
@@ -99,9 +98,7 @@ pub use toolbar::{
 pub use transform::OverlayScreenTransform;
 
 pub(crate) use paint_page::align_glyph;
-use paint_page::{
-    caret_world_rect, drag_handle_rect, emit, hover_block, icon, icon_rotated, place, text_len,
-};
+use paint_page::{caret_world_rect, emit, hover_block, icon, icon_rotated, place, text_len};
 use toolbar::{FormatToolbar, utf16_to_byte};
 
 use std::collections::{BTreeSet, HashMap};
@@ -350,6 +347,22 @@ pub enum OverlayEvent {
         dx: f32,
         dy: f32,
     },
+    /// Begin pointer drag-pan inside the open Lightbox at window-space `(x, y)`.
+    ImageLightboxDragStart {
+        x: f32,
+        y: f32,
+    },
+    /// Continue pointer drag-pan inside the open Lightbox at window-space `(x, y)`.
+    ImageLightboxDragMove {
+        x: f32,
+        y: f32,
+    },
+    /// Finish pointer drag-pan inside the open Lightbox.
+    ImageLightboxDragEnd,
+    /// Click on the Lightbox backdrop (closes unless suppressed by an active drag).
+    ImageLightboxBackdropClick,
+    /// Scroll the touch bottom context bar (`image_toolbar` / `bookmark_toolbar` / `callout_toolbar`).
+    TouchContextBarScroll(f32),
     /// Close the fullscreen image Lightbox.
     CloseImageLightbox,
     /// Open a Bookmark block's external URL.
@@ -577,6 +590,8 @@ pub struct OverlayScene<'a> {
     pub direction: ui::Direction,
     /// Explicit device form factor supplied by the host shell.
     pub form_factor: crate::block_flow::FormFactor,
+    /// True when either the form factor or active pointer input is touch (`is_touch_host()`).
+    pub is_touch: bool,
     /// Code block currently holding the caret or included in whole-block selection.
     pub focused_code_block: Option<&'a str>,
     /// Single `affine:image` block currently selected in whole-block selection, if any.
@@ -694,6 +709,8 @@ pub struct Overlays {
     pub(super) callout_toolbar_rect: Option<FlowRect>,
     pub(super) callout_icon_picker_block: Option<String>,
     pub(super) callout_icon_picker_rect: Option<FlowRect>,
+    pub(super) touch_bar_scroll_x: f32,
+    pub(super) touch_bar_block_id: Option<String>,
     pub(super) keyboard_toolbar: KeyboardToolbarState,
     pub(super) context_menu: Option<ContextMenuState>,
     pub(super) block_menu: Option<BlockMenuState>,

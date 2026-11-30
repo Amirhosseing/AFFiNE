@@ -469,6 +469,9 @@ impl super::Overlays {
         self.close_slash(now_ms);
         self.close_linked_doc(now_ms);
         self.close_context_menu(now_ms);
+        if let Some(toolbar) = self.open_toolbar_mut() {
+            toolbar.presence.close(now_ms);
+        }
         let presence = match self.block_menu.take() {
             Some(menu) => menu.presence.reopened(now_ms),
             None => Presence::opening(now_ms),

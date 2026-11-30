@@ -92,10 +92,16 @@ impl Overlays {
         let subtle = touch_browse && !hovered && !focused && !copied;
         // Left-top clickable language switcher button (`page.block.<id>.language`), capped on
         // narrow viewports so it never overlaps the first line of code or top-right buttons.
-        let touch_hit = scene.form_factor != crate::block_flow::FormFactor::Desktop;
+        let touch_hit =
+            scene.is_touch || scene.form_factor != crate::block_flow::FormFactor::Desktop;
+        let (_, pad_x) = crate::block_flow::CODE_PADDING;
+        let lang_w = if touch_hit && rect.w < 460.0 {
+            (rect.w * 0.28).clamp(64.0, 92.0)
+        } else {
+            (rect.w - 2.0 * pad_x).clamp(56.0, 124.0)
+        };
+        let lang_right = rect.x + pad_x - 4.0 + lang_w;
         if !scene.page_readonly {
-            let (_, pad_x) = crate::block_flow::CODE_PADDING;
-            let lang_w = (rect.w - 2.0 * pad_x).clamp(56.0, 124.0);
             let lang_h = if touch_hit { 44.0 } else { 24.0 };
             let lang_y = if touch_hit {
                 (rect.y - 6.0).max(0.0)
@@ -106,11 +112,12 @@ impl Overlays {
             if viewport.intersects(&lang_rect) {
                 let lang_ev = OverlayEvent::OpenCodeLangPicker(block.block_id.clone());
                 let lang_display = super::display_code_language(code_lang);
+                let lang_hover = palette.text_primary.opacity(0.07);
                 let mut lang_btn = place(viewport.to_local(&lang_rect))
                     .id(SharedString::from(format!("code-lang-{}", block.block_id)))
                     .rounded(px(4.0))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_filled))
+                    .hover(move |s| s.bg(lang_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(emit(cx, move |_: &ClickEvent| lang_ev.clone()));
                 if viewport.fully_visible(&lang_rect) {
@@ -200,17 +207,24 @@ impl Overlays {
         }
         elements.push(element.into_any_element());
 
-        let mut cursor_x = visual_copy.x - 4.0;
+        let min_left_x = if scene.page_readonly {
+            rect.x + 16.0
+        } else {
+            (lang_right + 4.0).max(rect.x + 96.0)
+        };
+        let btn_gap = if touch_hit { 2.0 } else { 4.0 };
+        let hit_h = if touch_hit { 44.0 } else { COPY_BUTTON_SIZE };
+        let hit_y = if touch_hit {
+            visual_copy.y - 8.0
+        } else {
+            visual_copy.y
+        };
+        let mut cursor_x = target.x - btn_gap;
         let wrap_w = 46.0;
-        if cursor_x - wrap_w >= rect.x + 96.0 {
+        if cursor_x - wrap_w >= min_left_x {
             cursor_x -= wrap_w;
-            let wrap_hit_h = if touch_hit { 44.0 } else { COPY_BUTTON_SIZE };
-            let wrap_hit_y = if touch_hit {
-                visual_copy.y - 8.0
-            } else {
-                visual_copy.y
-            };
-            let wrap_rect = FlowRect::new(cursor_x, wrap_hit_y, wrap_w, wrap_hit_h);
+            let visual_wrap = FlowRect::new(cursor_x, visual_copy.y, wrap_w, COPY_BUTTON_SIZE);
+            let wrap_rect = FlowRect::new(cursor_x, hit_y, wrap_w, hit_h);
             let wrap_ev = OverlayEvent::ToggleCodeWrap(block.block_id.clone());
             let wrap_pill = ui::div()
                 .flex_none()
@@ -249,7 +263,7 @@ impl Overlays {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(emit(cx, move |_: &ClickEvent| wrap_ev.clone()))
                 .child(wrap_pill);
-            if viewport.fully_visible(&visual_copy) {
+            if viewport.fully_visible(&visual_wrap) {
                 wrap_el = wrap_el
                     .snapshot(
                         SharedString::from(format!("{}.wrap", block.snapshot_id)),
@@ -259,19 +273,33 @@ impl Overlays {
                     .snapshot_text("Wrap");
             }
             elements.push(wrap_el.into_any_element());
-            cursor_x -= 4.0;
+            cursor_x -= btn_gap;
         }
 
-        // Desktop-only extra code controls: Line number (`#`), 8-line Collapse/Expand, Caption.
-        let narrow = touch_browse || rect.w < 460.0;
-        if !narrow && !scene.page_readonly {
-            let ln_w = 28.0;
-            if cursor_x - ln_w >= rect.x + 132.0 {
-                cursor_x -= ln_w;
-                let ln_rect = FlowRect::new(cursor_x, target.y, ln_w, COPY_BUTTON_SIZE);
+        // Extra code controls: Line number (`#`), 8-line Collapse/Expand, Caption.
+        let narrow_desktop = !touch_browse && rect.w < 460.0;
+        let extra_min_x = if touch_hit {
+            min_left_x
+        } else {
+            min_left_x.max(rect.x + 132.0)
+        };
+        if !narrow_desktop && !scene.page_readonly {
+            let ln_pill_w = 28.0;
+            let ln_hit_w = if touch_hit { 44.0 } else { ln_pill_w };
+            if cursor_x - ln_hit_w >= extra_min_x {
+                cursor_x -= ln_hit_w;
+                let ln_visual = FlowRect::new(
+                    cursor_x + (ln_hit_w - ln_pill_w) * 0.5,
+                    visual_copy.y,
+                    ln_pill_w,
+                    COPY_BUTTON_SIZE,
+                );
+                let ln_rect = FlowRect::new(cursor_x, hit_y, ln_hit_w, hit_h);
                 let ln_ev = OverlayEvent::ToggleCodeLineNumber(block.block_id.clone());
-                let mut ln_el = place(viewport.to_local(&ln_rect))
-                    .id(SharedString::from(format!("lineno-{}", block.block_id)))
+                let ln_pill = ui::div()
+                    .flex_none()
+                    .w(px(ln_pill_w))
+                    .h(px(COPY_BUTTON_SIZE))
                     .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
                     .bg(if code_line_number {
                         palette.brand.opacity(0.14)
@@ -287,7 +315,6 @@ impl Overlays {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
                     .hover(move |s| s.bg(hover_filled))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
@@ -296,10 +323,17 @@ impl Overlays {
                     } else {
                         palette.text_secondary
                     })
+                    .child("#");
+                let mut ln_el = place(viewport.to_local(&ln_rect))
+                    .id(SharedString::from(format!("lineno-{}", block.block_id)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(emit(cx, move |_: &ClickEvent| ln_ev.clone()))
-                    .child("#");
-                if viewport.fully_visible(&ln_rect) {
+                    .child(ln_pill);
+                if viewport.fully_visible(&ln_visual) {
                     ln_el = ln_el
                         .snapshot(
                             SharedString::from(format!("{}.line_number", block.snapshot_id)),
@@ -309,18 +343,22 @@ impl Overlays {
                         .snapshot_text("Line numbers");
                 }
                 elements.push(ln_el.into_any_element());
-                cursor_x -= 4.0;
+                cursor_x -= btn_gap;
             }
 
             if code_line_count > 8 || code_collapsed {
                 let fold_w = 56.0;
-                if cursor_x - fold_w >= rect.x + 132.0 {
+                if cursor_x - fold_w >= extra_min_x {
                     cursor_x -= fold_w;
-                    let fold_rect = FlowRect::new(cursor_x, target.y, fold_w, COPY_BUTTON_SIZE);
+                    let fold_visual =
+                        FlowRect::new(cursor_x, visual_copy.y, fold_w, COPY_BUTTON_SIZE);
+                    let fold_rect = FlowRect::new(cursor_x, hit_y, fold_w, hit_h);
                     let fold_ev = OverlayEvent::ToggleCodeCollapsed(block.block_id.clone());
                     let fold_label = if code_collapsed { "Expand" } else { "Collapse" };
-                    let mut fold_el = place(viewport.to_local(&fold_rect))
-                        .id(SharedString::from(format!("fold-{}", block.block_id)))
+                    let fold_pill = ui::div()
+                        .flex_none()
+                        .w(px(fold_w))
+                        .h(px(COPY_BUTTON_SIZE))
                         .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
                         .bg(if code_collapsed {
                             palette.brand.opacity(0.14)
@@ -336,7 +374,6 @@ impl Overlays {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
                         .hover(move |s| s.bg(hover_filled))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
@@ -345,10 +382,17 @@ impl Overlays {
                         } else {
                             palette.text_secondary
                         })
+                        .child(fold_label);
+                    let mut fold_el = place(viewport.to_local(&fold_rect))
+                        .id(SharedString::from(format!("fold-{}", block.block_id)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(emit(cx, move |_: &ClickEvent| fold_ev.clone()))
-                        .child(fold_label);
-                    if viewport.fully_visible(&fold_rect) {
+                        .child(fold_pill);
+                    if viewport.fully_visible(&fold_visual) {
                         fold_el = fold_el
                             .snapshot(
                                 SharedString::from(format!("{}.collapse", block.snapshot_id)),
@@ -358,19 +402,28 @@ impl Overlays {
                             .snapshot_text(fold_label);
                     }
                     elements.push(fold_el.into_any_element());
-                    cursor_x -= 4.0;
+                    cursor_x -= btn_gap;
                 }
             }
 
-            let cap_w = 28.0;
-            if cursor_x - cap_w >= rect.x + 132.0 {
-                cursor_x -= cap_w;
-                let cap_rect = FlowRect::new(cursor_x, target.y, cap_w, COPY_BUTTON_SIZE);
+            let cap_pill_w = 28.0;
+            let cap_hit_w = if touch_hit { 44.0 } else { cap_pill_w };
+            if cursor_x - cap_hit_w >= extra_min_x {
+                cursor_x -= cap_hit_w;
+                let cap_visual = FlowRect::new(
+                    cursor_x + (cap_hit_w - cap_pill_w) * 0.5,
+                    visual_copy.y,
+                    cap_pill_w,
+                    COPY_BUTTON_SIZE,
+                );
+                let cap_rect = FlowRect::new(cursor_x, hit_y, cap_hit_w, hit_h);
                 let cap_ev = OverlayEvent::OpenCaptionPrompt {
                     block_id: block.block_id.clone(),
                 };
-                let mut cap_el = place(viewport.to_local(&cap_rect))
-                    .id(SharedString::from(format!("code-cap-{}", block.block_id)))
+                let cap_pill = ui::div()
+                    .flex_none()
+                    .w(px(cap_pill_w))
+                    .h(px(COPY_BUTTON_SIZE))
                     .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
                     .bg(if has_caption {
                         palette.brand.opacity(0.14)
@@ -386,10 +439,7 @@ impl Overlays {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
                     .hover(move |s| s.bg(hover_filled))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(emit(cx, move |_: &ClickEvent| cap_ev.clone()))
                     .child(icon(
                         "AddTextIcon",
                         15.0,
@@ -399,7 +449,16 @@ impl Overlays {
                             palette.icon
                         },
                     ));
-                if viewport.fully_visible(&cap_rect) {
+                let mut cap_el = place(viewport.to_local(&cap_rect))
+                    .id(SharedString::from(format!("code-cap-{}", block.block_id)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(emit(cx, move |_: &ClickEvent| cap_ev.clone()))
+                    .child(cap_pill);
+                if viewport.fully_visible(&cap_visual) {
                     cap_el = cap_el
                         .snapshot(
                             SharedString::from(format!("{}.caption_btn", block.snapshot_id)),
@@ -409,20 +468,23 @@ impl Overlays {
                         .snapshot_text("Caption");
                 }
                 elements.push(cap_el.into_any_element());
-                cursor_x -= 4.0;
+                cursor_x -= btn_gap;
             }
         }
 
         if preview_kind.is_some() {
             let prev_w = 56.0;
-            if cursor_x - prev_w >= rect.x + 96.0 {
+            if cursor_x - prev_w >= min_left_x {
                 cursor_x -= prev_w;
-                let prev_rect = FlowRect::new(cursor_x, target.y, prev_w, COPY_BUTTON_SIZE);
+                let prev_visual = FlowRect::new(cursor_x, visual_copy.y, prev_w, COPY_BUTTON_SIZE);
+                let prev_rect = FlowRect::new(cursor_x, hit_y, prev_w, hit_h);
                 let in_preview = block.body.text.is_none();
                 let prev_label = if in_preview { "Code" } else { "Preview" };
                 let prev_ev = OverlayEvent::ToggleCodePreview(block.block_id.clone());
-                let mut prev_el = place(viewport.to_local(&prev_rect))
-                    .id(SharedString::from(format!("preview-{}", block.block_id)))
+                let prev_pill = ui::div()
+                    .flex_none()
+                    .w(px(prev_w))
+                    .h(px(COPY_BUTTON_SIZE))
                     .rounded(px(CODE_RADIUS - COPY_BUTTON_INSET))
                     .bg(if in_preview {
                         palette.brand.opacity(0.14)
@@ -438,7 +500,6 @@ impl Overlays {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
                     .hover(move |s| s.bg(hover_filled))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
@@ -447,10 +508,17 @@ impl Overlays {
                     } else {
                         palette.text_secondary
                     })
+                    .child(prev_label);
+                let mut prev_el = place(viewport.to_local(&prev_rect))
+                    .id(SharedString::from(format!("preview-{}", block.block_id)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(emit(cx, move |_: &ClickEvent| prev_ev.clone()))
-                    .child(prev_label);
-                if viewport.fully_visible(&prev_rect) {
+                    .child(prev_pill);
+                if viewport.fully_visible(&prev_visual) {
                     prev_el = prev_el
                         .snapshot(
                             SharedString::from(format!("{}.preview", block.snapshot_id)),

@@ -10321,14 +10321,14 @@ pub(crate) mod tests {
                 .find(|b| b.block_id == "b-callout-p")
                 .expect("callout child");
             assert!(
-                (child.rect().y - (callout.rect().y + 10.0)).abs() <= 2.0,
-                "callout child must sit on same row at top+10 (callout.y={}, child.y={})",
+                (child.rect().y - (callout.rect().y + 5.0)).abs() <= 2.0,
+                "callout child must sit on same row at top+5 (callout.y={}, child.y={})",
                 callout.rect().y,
                 child.rect().y
             );
             assert!(
-                (child.rect().x - (callout.rect().x + 46.0)).abs() <= 2.0,
-                "callout child must start at x+46 (callout.x={}, child.x={})",
+                (child.rect().x - (callout.rect().x + 44.0)).abs() <= 2.0,
+                "callout child must start at x+44 (callout.x={}, child.x={})",
                 callout.rect().x,
                 child.rect().x
             );

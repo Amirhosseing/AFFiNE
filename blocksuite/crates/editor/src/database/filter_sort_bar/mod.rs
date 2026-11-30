@@ -209,15 +209,14 @@ pub(super) fn render_active_rule_chips(
     let chip_border = ctx.palette.border.opacity(0.65);
 
     for chip in &filter_chips {
-        let label = format!("{} ×", chip.label);
         let style = InlineStyle::new(
             FONT_SANS,
             TYPOGRAPHY.font_xs_px,
             500.0,
             ctx.palette.text_primary,
         );
-        let (_, layout) = ctx.truncate_text(&label, style, 180.0, btn_h);
-        let chip_w = (layout.content_width().ceil() + 16.0).clamp(64.0, 200.0);
+        let (_, layout) = ctx.truncate_text(&chip.label, style, 166.0, btn_h);
+        let chip_w = (layout.content_width().ceil() + 34.0).clamp(68.0, 200.0);
         if cursor + chip_w > strip_right && cursor > strip_left {
             cursor = strip_left;
             y += btn_h + 4.0;
@@ -237,10 +236,25 @@ pub(super) fn render_active_rule_chips(
             clip: Some(FlowRect::new(
                 rect.x + 4.0,
                 rect.y,
-                (rect.w - 8.0).max(1.0),
+                (rect.w - 26.0).max(1.0),
                 btn_h,
             )),
         });
+        let rm_rect = FlowRect::new(rect.right() - 20.0, rect.y + 2.0, 18.0, 20.0);
+        prims.push(ctx.single_line_clipped(
+            "×",
+            InlineStyle::new(
+                FONT_SANS,
+                TYPOGRAPHY.font_xs_px,
+                600.0,
+                ctx.palette.text_secondary,
+            ),
+            rm_rect.x,
+            rm_rect.y,
+            rm_rect.w,
+            rm_rect.h,
+            InlineAlign::Center,
+        ));
         authoring_hits.push(DatabaseAuthoringHit {
             rect,
             kind: DatabaseAuthoringHitKind::ToolbarRemoveFilter {

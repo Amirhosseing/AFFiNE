@@ -35,7 +35,7 @@ fn slash_context_for_scene(scene: &OverlayScene<'_>, block_id: &str) -> SlashCon
     SlashContext {
         in_edgeless_text,
         in_edgeless_canvas,
-        flatten_submenus: scene.form_factor.is_touch_form_factor(),
+        flatten_submenus: scene.is_touch || scene.form_factor.is_touch_form_factor(),
     }
 }
 

@@ -428,3 +428,108 @@ void test('pickImages and pickAttachments bind requestId, finish on change/cance
     env.restore();
   }
 });
+
+void test('mermaid SVG with width="100%" + viewBox rasterizes at intrinsic viewBox/max-width size instead of 300x150 browser fallback', async () => {
+  const env = createFakeDom();
+  const originalBlob = globalThis.Blob;
+  const originalImage = globalThis.Image;
+  const createdBlobs = [];
+  const createdCanvases = [];
+  globalThis.Blob = class FakeBlob {
+    constructor(parts, opts) {
+      this.text = parts.join('');
+      this.type = opts?.type || '';
+      createdBlobs.push(this);
+    }
+  };
+  globalThis.Image = class FakeImage {
+    constructor() {
+      // Simulate Chromium's 300x150 default when `<svg width="100%">` lacks explicit px dimensions.
+      this.naturalWidth = 300;
+      this.naturalHeight = 150;
+      this.onload = null;
+      this.onerror = null;
+    }
+    set src(_url) {
+      const latestSvg = createdBlobs.at(-1)?.text || '';
+      const wMatch = /\bwidth="([0-9.]+)"/.exec(latestSvg);
+      const hMatch = /\bheight="([0-9.]+)"/.exec(latestSvg);
+      if (wMatch && hMatch) {
+        this.naturalWidth = Number(wMatch[1]);
+        this.naturalHeight = Number(hMatch[1]);
+      }
+      queueMicrotask(() => this.onload?.());
+    }
+  };
+  const origCreateElement = globalThis.document.createElement;
+  globalThis.document.createElement = tag => {
+    if (tag === 'canvas') {
+      const canvas = {
+        width: 0,
+        height: 0,
+        scales: [],
+        draws: [],
+        getContext() {
+          return {
+            scale(sx, sy) {
+              canvas.scales.push([sx, sy]);
+            },
+            drawImage(_img, x, y, w, h) {
+              canvas.draws.push([x, y, w, h]);
+            },
+            getImageData(_x, _y, w, h) {
+              return { data: new Uint8ClampedArray(w * h * 4) };
+            },
+          };
+        },
+      };
+      createdCanvases.push(canvas);
+      return canvas;
+    }
+    return origCreateElement(tag);
+  };
+  try {
+    const delivered = [];
+    installPlaygroundPreviewBridge({
+      deliver_code_preview(kind, source, dark, dpr, wPt, hPt, wPx, hPx, rgba) {
+        delivered.push({
+          kind,
+          source,
+          dark,
+          dpr,
+          wPt,
+          hPt,
+          wPx,
+          hPx,
+          bytes: rgba.byteLength,
+        });
+      },
+    });
+    const bridge = globalThis.window.__playgroundPreview;
+    bridge.requestCodePreview('mermaid', 'flowchart LR; A-->B-->C', false, 2);
+    assert.equal(env.workers.length, 1);
+    const reqId = env.workers[0].posted[0].id;
+    env.workers[0].emit('message', {
+      data: {
+        id: reqId,
+        ok: true,
+        result: {
+          svg: '<svg id="mermaid-1" xmlns="http://www.w3.org/2000/svg" width="100%" style="max-width: 840px;" viewBox="0 0 840 310"><g></g></svg>',
+        },
+      },
+    });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].wPt, 840);
+    assert.equal(delivered[0].hPt, 310);
+    assert.equal(delivered[0].wPx, 1680);
+    assert.equal(delivered[0].hPx, 620);
+    assert.equal(createdCanvases[0].width, 1680);
+    assert.equal(createdCanvases[0].height, 620);
+    assert.match(createdBlobs.at(-1).text, /^<svg width="840" height="310" /);
+  } finally {
+    globalThis.Blob = originalBlob;
+    globalThis.Image = originalImage;
+    env.restore();
+  }
+});

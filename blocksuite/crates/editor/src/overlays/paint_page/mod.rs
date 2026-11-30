@@ -11,6 +11,7 @@ pub(super) use geometry::{
 pub use geometry::{
     block_selection_visual_rects, block_text, bounding_rect, find_parent, shared_alignment,
 };
+pub(super) use handle::effective_drag_handle_rect;
 
 use blocksuite_playground_doc::{read::BlockContent, schema::ListType};
 use ui::{

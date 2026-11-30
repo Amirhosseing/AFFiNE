@@ -5,8 +5,8 @@
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, SharedString, div,
-    prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, ScrollEvent,
+    SharedString, div, prelude::*, px,
 };
 
 use crate::{
@@ -115,69 +115,314 @@ impl Overlays {
         let can_embed = embed_view_kind_for_url(url).is_some();
         let current_style =
             BookmarkCardStyle::from_wire(node.props.get("prop:style").and_then(|v| v.as_str()));
-        let touch = scene.form_factor != crate::block_flow::FormFactor::Desktop;
-        let btn_h = if touch { 44.0 } else { TOOLBAR_BUTTON };
+        let touch = scene.is_touch || scene.form_factor != crate::block_flow::FormFactor::Desktop;
         let vp = scene.popover_viewport();
         let pad = TOOLBAR_PADDING;
+        let chrome = 2.0 * (pad + POPOVER_BORDER);
         let max_w = (vp.w - 2.0 * POPOVER_EDGE_MARGIN).max(200.0);
-        let compact_touch = touch && max_w < 410.0;
-        let gap = if compact_touch { 1.0 } else { TOOLBAR_GAP };
-        let icon_w = if compact_touch {
-            34.0
-        } else if touch {
-            42.0
-        } else {
-            TOOLBAR_BUTTON
-        };
-        let desktop_raw = if can_embed { 462.0_f32 } else { 414.0_f32 };
-        let width = if touch { max_w } else { desktop_raw.min(max_w) }.round();
-        let height = (btn_h + 2.0 * (pad + POPOVER_BORDER)).round();
-
-        let rect = if touch {
-            FlowRect::new(
-                (vp.x + (vp.w - width) * 0.5).round(),
-                (vp.bottom() - height - POPOVER_EDGE_MARGIN).round(),
-                width,
-                height,
-            )
-        } else {
-            place_popover(
-                scene.world_to_screen(&block_world),
-                (width, height),
-                vp,
-                Placement::Above,
-                POPOVER_GAP,
-                POPOVER_EDGE_MARGIN,
-            )
-            .rect
-        };
-        self.bookmark_toolbar_rect = Some(rect);
-
+        let desktop_raw = if can_embed { 474.0_f32 } else { 426.0_f32 };
         let hover_bg = palette.hover;
         let danger = palette
             .theme
             .css_var("--affine-error-color")
             .unwrap_or(palette.icon);
+
+        if touch || max_w < desktop_raw {
+            let btn_h = if touch { 44.0_f32 } else { TOOLBAR_BUTTON };
+            let icon_w = if touch { 44.0_f32 } else { TOOLBAR_BUTTON };
+            let gap = 4.0_f32;
+            let sep_slot = 9.0_f32;
+            let make_touch_text = |suffix: &'static str,
+                                   label: &'static str,
+                                   w: f32,
+                                   accent: bool,
+                                   active: bool,
+                                   action: Option<BookmarkToolbarAction>,
+                                   cx: &mut Context<V>|
+             -> (f32, Box<dyn FnOnce(bool) -> AnyElement>) {
+                let text_col = if accent || active {
+                    palette.brand
+                } else {
+                    palette.text_primary
+                };
+                let active_bg = palette.brand.opacity(0.14);
+                let click_handler = action.map(|act| {
+                    let ev = OverlayEvent::BookmarkToolbarAction {
+                        block_id: block_id.to_string(),
+                        action: act,
+                    };
+                    emit(cx, move |_: &ClickEvent| ev.clone())
+                });
+                (
+                    w,
+                    Box::new(move |fully_visible| {
+                        let mut el = div()
+                            .id(SharedString::from(format!("bm-tb-{suffix}")))
+                            .w(px(w))
+                            .h(px(btn_h))
+                            .px(px(8.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(TYPOGRAPHY.font_xs_px))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_col)
+                            .when(active, |el| el.bg(active_bg))
+                            .child(label);
+                        if let Some(handler) = click_handler {
+                            el = el
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(handler);
+                        }
+                        if fully_visible {
+                            el = el
+                                .snapshot(
+                                    SharedString::from(format!(
+                                        "overlay.bookmark_toolbar.{suffix}"
+                                    )),
+                                    Some("overlay.bookmark_toolbar"),
+                                )
+                                .snapshot_focused(active)
+                                .snapshot_text(label);
+                        }
+                        el.into_any_element()
+                    }),
+                )
+            };
+            let make_touch_icon = |suffix: &'static str,
+                                   icon_name: &'static str,
+                                   active: bool,
+                                   is_danger: bool,
+                                   action: BookmarkToolbarAction,
+                                   cx: &mut Context<V>|
+             -> (f32, Box<dyn FnOnce(bool) -> AnyElement>) {
+                let ev = OverlayEvent::BookmarkToolbarAction {
+                    block_id: block_id.to_string(),
+                    action,
+                };
+                let click_handler = emit(cx, move |_: &ClickEvent| ev.clone());
+                let color = if is_danger {
+                    danger
+                } else if active {
+                    palette.brand
+                } else {
+                    palette.icon
+                };
+                let active_bg = palette.brand.opacity(0.14);
+                (
+                    icon_w,
+                    Box::new(move |fully_visible| {
+                        let mut el = div()
+                            .id(SharedString::from(format!("bm-tb-{suffix}")))
+                            .w(px(icon_w))
+                            .h(px(btn_h))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(active, |el| el.bg(active_bg))
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(click_handler)
+                            .child(icon(icon_name, 16.0, color));
+                        if fully_visible {
+                            el = el
+                                .snapshot(
+                                    SharedString::from(format!(
+                                        "overlay.bookmark_toolbar.{suffix}"
+                                    )),
+                                    Some("overlay.bookmark_toolbar"),
+                                )
+                                .snapshot_focused(active);
+                        }
+                        el.into_any_element()
+                    }),
+                )
+            };
+
+            let mut items: Vec<(f32, Box<dyn FnOnce(bool) -> AnyElement>)> = vec![
+                make_touch_text(
+                    "open",
+                    "Open \u{2197}",
+                    60.0,
+                    true,
+                    false,
+                    Some(BookmarkToolbarAction::Open),
+                    cx,
+                ),
+                make_touch_text(
+                    "edit",
+                    "Edit",
+                    46.0,
+                    false,
+                    false,
+                    Some(BookmarkToolbarAction::Edit),
+                    cx,
+                ),
+                make_touch_text(
+                    "inline",
+                    "Inline",
+                    52.0,
+                    false,
+                    false,
+                    Some(BookmarkToolbarAction::ConvertToInline),
+                    cx,
+                ),
+                make_touch_text("card", "Card", 48.0, false, true, None, cx),
+            ];
+            if can_embed {
+                items.push(make_touch_text(
+                    "embed",
+                    "Embed",
+                    58.0,
+                    false,
+                    false,
+                    Some(BookmarkToolbarAction::ConvertToEmbed),
+                    cx,
+                ));
+            }
+            items.push(make_touch_text(
+                "style",
+                current_style.label(),
+                68.0,
+                false,
+                false,
+                Some(BookmarkToolbarAction::SetStyle(
+                    current_style.next_in_page(),
+                )),
+                cx,
+            ));
+            items.push(make_touch_icon(
+                "caption",
+                "AddTextIcon",
+                has_caption,
+                false,
+                BookmarkToolbarAction::Caption,
+                cx,
+            ));
+            items.push(make_touch_icon(
+                "copy",
+                "CopyIcon",
+                false,
+                false,
+                BookmarkToolbarAction::Copy,
+                cx,
+            ));
+            items.push(make_touch_icon(
+                "duplicate",
+                "DuplicateIcon",
+                false,
+                false,
+                BookmarkToolbarAction::Duplicate,
+                cx,
+            ));
+
+            let content_w: f32 =
+                items.iter().map(|(w, _)| *w).sum::<f32>() + (items.len() - 1) as f32 * gap;
+            let pinned_right_w = sep_slot + icon_w + 2.0 * gap;
+            let width = (content_w + pinned_right_w + chrome).min(max_w).round();
+            let height = (btn_h + chrome).round();
+            let avail_w = (width - chrome - pinned_right_w).max(icon_w);
+            let max_scroll = (content_w - avail_w).max(0.0).ceil();
+            let scroll_key = format!("bm:{block_id}");
+            let scroll_x = self.sync_touch_bar_scroll(&scroll_key, max_scroll);
+
+            let rect = if touch {
+                FlowRect::new(
+                    (vp.x + (vp.w - width) * 0.5).round(),
+                    (vp.bottom() - height - POPOVER_EDGE_MARGIN).round(),
+                    width,
+                    height,
+                )
+            } else {
+                place_popover(
+                    scene.world_to_screen(&block_world),
+                    (width, height),
+                    vp,
+                    Placement::Above,
+                    POPOVER_GAP,
+                    POPOVER_EDGE_MARGIN,
+                )
+                .rect
+            };
+            self.bookmark_toolbar_rect = Some(rect);
+
+            let strip =
+                Self::build_touch_scroll_strip(avail_w, btn_h, gap, scroll_x, palette, items);
+            let del_btn = make_touch_icon(
+                "delete",
+                "DeleteIcon",
+                false,
+                true,
+                BookmarkToolbarAction::Delete,
+                cx,
+            )
+            .1(true);
+
+            let root = place(rect)
+                .id("bookmark-toolbar")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(|_: &MouseDownEvent, _, _| {})
+                .on_scroll(emit(cx, |event: &ScrollEvent| {
+                    let d = event.delta.pixel_delta(px(20.0));
+                    let dx = f32::from(d.x);
+                    OverlayEvent::TouchContextBarScroll(if dx != 0.0 { dx } else { f32::from(d.y) })
+                }))
+                .p(px(pad))
+                .rounded(px(TOOLBAR_RADIUS))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border)
+                .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
+                .flex()
+                .items_center()
+                .gap(px(gap))
+                .snapshot("overlay.bookmark_toolbar", Some("root.canvas"))
+                .child(strip)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(sep_slot))
+                        .h(px(btn_h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(1.0)).h(px(16.0)).bg(palette.divider)),
+                )
+                .child(del_btn);
+            return Some(root.into_any_element());
+        }
+
+        let width = desktop_raw.min(max_w).round();
+        let height = (TOOLBAR_BUTTON + chrome).round();
+        let rect = place_popover(
+            scene.world_to_screen(&block_world),
+            (width, height),
+            vp,
+            Placement::Above,
+            POPOVER_GAP,
+            POPOVER_EDGE_MARGIN,
+        )
+        .rect;
+        self.bookmark_toolbar_rect = Some(rect);
+
         let make_text_btn = |suffix: &'static str,
                              label: &'static str,
                              w: f32,
-                             touch_compact_w: f32,
                              accent: bool,
                              active: bool,
                              action: Option<BookmarkToolbarAction>,
                              cx: &mut Context<V>| {
-            let eff_w = if compact_touch {
-                touch_compact_w
-            } else if touch {
-                w.max(40.0)
-            } else {
-                w
-            };
             let mut el = div()
                 .id(SharedString::from(format!("bm-tb-{suffix}")))
                 .flex_none()
-                .w(px(eff_w))
-                .h(px(btn_h))
+                .w(px(w))
+                .h(px(TOOLBAR_BUTTON))
                 .rounded(px(4.0))
                 .flex()
                 .items_center()
@@ -230,8 +475,8 @@ impl Overlays {
             div()
                 .id(SharedString::from(format!("bm-tb-{suffix}")))
                 .flex_none()
-                .w(px(icon_w))
-                .h(px(btn_h))
+                .w(px(TOOLBAR_BUTTON))
+                .h(px(TOOLBAR_BUTTON))
                 .rounded(px(4.0))
                 .flex()
                 .items_center()
@@ -253,16 +498,11 @@ impl Overlays {
         let mut row = div()
             .flex()
             .items_center()
-            .gap(px(gap))
+            .gap(px(TOOLBAR_GAP))
             .child(make_text_btn(
                 "open",
-                if compact_touch {
-                    "Open"
-                } else {
-                    "Open \u{2197}"
-                },
+                "Open \u{2197}",
                 50.0,
-                38.0,
                 true,
                 false,
                 Some(BookmarkToolbarAction::Open),
@@ -272,7 +512,6 @@ impl Overlays {
                 "edit",
                 "Edit",
                 36.0,
-                32.0,
                 false,
                 false,
                 Some(BookmarkToolbarAction::Edit),
@@ -282,21 +521,17 @@ impl Overlays {
                 "inline",
                 "Inline",
                 40.0,
-                36.0,
                 false,
                 false,
                 Some(BookmarkToolbarAction::ConvertToInline),
                 cx,
             ))
-            .child(make_text_btn(
-                "card", "Card", 38.0, 34.0, false, true, None, cx,
-            ));
+            .child(make_text_btn("card", "Card", 38.0, false, true, None, cx));
         if can_embed {
             row = row.child(make_text_btn(
                 "embed",
                 "Embed",
                 46.0,
-                40.0,
                 false,
                 false,
                 Some(BookmarkToolbarAction::ConvertToEmbed),
@@ -306,16 +541,8 @@ impl Overlays {
         row = row
             .child(make_text_btn(
                 "style",
-                if compact_touch {
-                    match current_style {
-                        BookmarkCardStyle::List => "List",
-                        _ => "Wide",
-                    }
-                } else {
-                    current_style.label()
-                },
-                56.0,
-                36.0,
+                current_style.label(),
+                68.0,
                 false,
                 false,
                 Some(BookmarkToolbarAction::SetStyle(
@@ -338,25 +565,23 @@ impl Overlays {
                 false,
                 BookmarkToolbarAction::Copy,
                 cx,
-            ));
-        if !touch {
-            row = row.child(make_icon_btn(
+            ))
+            .child(make_icon_btn(
                 "duplicate",
                 "DuplicateIcon",
                 false,
                 false,
                 BookmarkToolbarAction::Duplicate,
                 cx,
+            ))
+            .child(make_icon_btn(
+                "delete",
+                "DeleteIcon",
+                false,
+                true,
+                BookmarkToolbarAction::Delete,
+                cx,
             ));
-        }
-        row = row.child(make_icon_btn(
-            "delete",
-            "DeleteIcon",
-            false,
-            true,
-            BookmarkToolbarAction::Delete,
-            cx,
-        ));
 
         let root = place(rect)
             .id("bookmark-toolbar")

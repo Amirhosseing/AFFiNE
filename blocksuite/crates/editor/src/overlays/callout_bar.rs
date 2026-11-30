@@ -3,8 +3,8 @@
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, SharedString, div,
-    prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, ScrollEvent,
+    SharedString, div, prelude::*, px,
 };
 
 use crate::{
@@ -157,58 +157,13 @@ impl Overlays {
             return Vec::new();
         };
 
-        let touch = scene.form_factor != crate::block_flow::FormFactor::Desktop;
+        let touch = scene.is_touch || scene.form_factor != crate::block_flow::FormFactor::Desktop;
         let btn_h = if touch { 44.0 } else { TOOLBAR_BUTTON };
+        let btn_w = if touch { 44.0 } else { TOOLBAR_BUTTON };
         let vp = scene.popover_viewport();
         let pad = TOOLBAR_PADDING;
+        let chrome = 2.0 * (pad + POPOVER_BORDER);
         let max_w = (vp.w - 2.0 * POPOVER_EDGE_MARGIN).max(200.0);
-        let compact_touch = touch && max_w < 410.0;
-        let btn_w = if compact_touch {
-            36.0
-        } else if touch {
-            44.0
-        } else {
-            TOOLBAR_BUTTON
-        };
-        let swatch = if compact_touch {
-            22.0
-        } else if touch {
-            26.0
-        } else {
-            22.0
-        };
-        let swatch_gap = if compact_touch { 3.0 } else { 4.0 };
-        let bar_gap = if compact_touch { 4.0 } else { 6.0 };
-        let raw_w = 2.0 * (pad + POPOVER_BORDER)
-            + btn_w
-            + 9.0 * swatch
-            + 8.0 * swatch_gap
-            + btn_w
-            + 2.0
-            + 4.0 * bar_gap;
-        let width = if touch { max_w } else { raw_w.min(max_w) }.round();
-        let height = (btn_h + 2.0 * (pad + POPOVER_BORDER)).round();
-
-        let rect = if touch {
-            FlowRect::new(
-                (vp.x + (vp.w - width) * 0.5).round(),
-                (vp.bottom() - height - POPOVER_EDGE_MARGIN).round(),
-                width,
-                height,
-            )
-        } else {
-            place_popover(
-                scene.world_to_screen(&block_world),
-                (width, height),
-                vp,
-                Placement::Above,
-                POPOVER_GAP,
-                POPOVER_EDGE_MARGIN,
-            )
-            .rect
-        };
-        self.callout_toolbar_rect = Some(rect);
-
         let hover_bg = palette.hover;
         let danger = palette
             .theme
@@ -253,47 +208,6 @@ impl Overlays {
             icon_btn.child(current_icon.clone())
         };
 
-        let mut swatches = div().flex().items_center().gap(px(swatch_gap));
-        for (name, css_var) in CALLOUT_BG_COLORS {
-            let selected = if name == "default" {
-                raw_bg.is_empty() || raw_bg == "default"
-            } else {
-                raw_bg == name
-            };
-            let fill = palette
-                .theme
-                .css_var(css_var)
-                .unwrap_or(palette.background_secondary);
-            let ev = OverlayEvent::CalloutAction {
-                block_id: block_id_owned.clone(),
-                action: CalloutAction::SetBackground(name.to_string()),
-            };
-            swatches = swatches.child(
-                div()
-                    .id(SharedString::from(format!("callout-bg-{name}")))
-                    .flex_none()
-                    .w(px(swatch))
-                    .h(px(swatch))
-                    .rounded(px(swatch * 0.5))
-                    .bg(fill)
-                    .border_1()
-                    .border_color(if selected {
-                        palette.brand
-                    } else {
-                        palette.border
-                    })
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(emit(cx, move |_: &ClickEvent| ev.clone()))
-                    .snapshot(
-                        SharedString::from(format!("overlay.callout_toolbar.bg.{name}")),
-                        Some("overlay.callout_toolbar"),
-                    )
-                    .snapshot_focused(selected)
-                    .snapshot_text(name),
-            );
-        }
-
         let del_ev = OverlayEvent::CalloutAction {
             block_id: block_id_owned.clone(),
             action: CalloutAction::Delete,
@@ -318,33 +232,230 @@ impl Overlays {
             .child(icon("DeleteIcon", 16.0, danger));
 
         let mut out = Vec::new();
-        let bar = place(rect)
-            .id("callout-toolbar")
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(|_: &MouseDownEvent, _, _| {})
-            .p(px(pad))
-            .rounded(px(TOOLBAR_RADIUS))
-            .bg(palette.panel)
-            .border_1()
-            .border_color(palette.border)
-            .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(bar_gap))
-            .snapshot("overlay.callout_toolbar", Some("root.canvas"))
-            .child(icon_btn)
-            .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(palette.divider))
-            .child(swatches)
-            .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(palette.divider))
-            .child(del_btn);
-        out.push(bar.into_any_element());
+        let rect = if touch {
+            let hit_box = 44.0_f32;
+            let dot = 24.0_f32;
+            let gap = 2.0_f32;
+            let sep_slot = 9.0_f32;
+            let content_w = 9.0 * hit_box + 8.0 * gap;
+            let pinned_w = 2.0 * (btn_w + sep_slot) + 4.0 * gap;
+            let width = (content_w + pinned_w + chrome).min(max_w).round();
+            let height = (btn_h + chrome).round();
+            let avail_w = (width - chrome - pinned_w).max(hit_box);
+            let max_scroll = (content_w - avail_w).max(0.0).ceil();
+            let scroll_key = format!("co:{block_id_owned}");
+            let scroll_x = self.sync_touch_bar_scroll(&scroll_key, max_scroll);
+
+            let rect = FlowRect::new(
+                (vp.x + (vp.w - width) * 0.5).round(),
+                (vp.bottom() - height - POPOVER_EDGE_MARGIN).round(),
+                width,
+                height,
+            );
+            self.callout_toolbar_rect = Some(rect);
+
+            let mut swatch_items: Vec<(f32, Box<dyn FnOnce(bool) -> AnyElement>)> = Vec::new();
+            for (name, css_var) in CALLOUT_BG_COLORS {
+                let selected = if name == "default" {
+                    raw_bg.is_empty() || raw_bg == "default"
+                } else {
+                    raw_bg == name
+                };
+                let fill = palette
+                    .theme
+                    .css_var(css_var)
+                    .unwrap_or(palette.background_secondary);
+                let border_col = if selected {
+                    palette.brand
+                } else {
+                    palette.border
+                };
+                let ev = OverlayEvent::CalloutAction {
+                    block_id: block_id_owned.clone(),
+                    action: CalloutAction::SetBackground(name.to_string()),
+                };
+                let click_handler = emit(cx, move |_: &ClickEvent| ev.clone());
+                swatch_items.push((
+                    hit_box,
+                    Box::new(move |fully_visible| {
+                        let mut el = div()
+                            .id(SharedString::from(format!("callout-bg-{name}")))
+                            .w(px(hit_box))
+                            .h(px(hit_box))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(click_handler)
+                            .child(
+                                div()
+                                    .w(px(dot))
+                                    .h(px(dot))
+                                    .rounded(px(dot * 0.5))
+                                    .bg(fill)
+                                    .border_1()
+                                    .border_color(border_col),
+                            );
+                        if fully_visible {
+                            el = el
+                                .snapshot(
+                                    SharedString::from(format!(
+                                        "overlay.callout_toolbar.bg.{name}"
+                                    )),
+                                    Some("overlay.callout_toolbar"),
+                                )
+                                .snapshot_focused(selected)
+                                .snapshot_text(name);
+                        }
+                        el.into_any_element()
+                    }),
+                ));
+            }
+            let strip = Self::build_touch_scroll_strip(
+                avail_w,
+                btn_h,
+                gap,
+                scroll_x,
+                palette,
+                swatch_items,
+            );
+            let bar = place(rect)
+                .id("callout-toolbar")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(|_: &MouseDownEvent, _, _| {})
+                .on_scroll(emit(cx, |event: &ScrollEvent| {
+                    let d = event.delta.pixel_delta(px(20.0));
+                    let dx = f32::from(d.x);
+                    OverlayEvent::TouchContextBarScroll(if dx != 0.0 { dx } else { f32::from(d.y) })
+                }))
+                .p(px(pad))
+                .rounded(px(TOOLBAR_RADIUS))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border)
+                .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
+                .flex()
+                .items_center()
+                .gap(px(gap))
+                .snapshot("overlay.callout_toolbar", Some("root.canvas"))
+                .child(icon_btn)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(sep_slot))
+                        .h(px(btn_h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(1.0)).h(px(16.0)).bg(palette.divider)),
+                )
+                .child(strip)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(sep_slot))
+                        .h(px(btn_h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(1.0)).h(px(16.0)).bg(palette.divider)),
+                )
+                .child(del_btn);
+            out.push(bar.into_any_element());
+            rect
+        } else {
+            let swatch = 22.0_f32;
+            let swatch_gap = 4.0_f32;
+            let bar_gap = 6.0_f32;
+            let raw_w =
+                chrome + btn_w + 9.0 * swatch + 8.0 * swatch_gap + btn_w + 2.0 + 4.0 * bar_gap;
+            let width = raw_w.min(max_w).round();
+            let height = (btn_h + chrome).round();
+            let rect = place_popover(
+                scene.world_to_screen(&block_world),
+                (width, height),
+                vp,
+                Placement::Above,
+                POPOVER_GAP,
+                POPOVER_EDGE_MARGIN,
+            )
+            .rect;
+            self.callout_toolbar_rect = Some(rect);
+
+            let mut swatches = div().flex().items_center().gap(px(swatch_gap));
+            for (name, css_var) in CALLOUT_BG_COLORS {
+                let selected = if name == "default" {
+                    raw_bg.is_empty() || raw_bg == "default"
+                } else {
+                    raw_bg == name
+                };
+                let fill = palette
+                    .theme
+                    .css_var(css_var)
+                    .unwrap_or(palette.background_secondary);
+                let ev = OverlayEvent::CalloutAction {
+                    block_id: block_id_owned.clone(),
+                    action: CalloutAction::SetBackground(name.to_string()),
+                };
+                swatches = swatches.child(
+                    div()
+                        .id(SharedString::from(format!("callout-bg-{name}")))
+                        .flex_none()
+                        .w(px(swatch))
+                        .h(px(swatch))
+                        .rounded(px(swatch * 0.5))
+                        .bg(fill)
+                        .border_1()
+                        .border_color(if selected {
+                            palette.brand
+                        } else {
+                            palette.border
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(emit(cx, move |_: &ClickEvent| ev.clone()))
+                        .snapshot(
+                            SharedString::from(format!("overlay.callout_toolbar.bg.{name}")),
+                            Some("overlay.callout_toolbar"),
+                        )
+                        .snapshot_focused(selected)
+                        .snapshot_text(name),
+                );
+            }
+            let bar = place(rect)
+                .id("callout-toolbar")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(|_: &MouseDownEvent, _, _| {})
+                .p(px(pad))
+                .rounded(px(TOOLBAR_RADIUS))
+                .bg(palette.panel)
+                .border_1()
+                .border_color(palette.border)
+                .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(bar_gap))
+                .snapshot("overlay.callout_toolbar", Some("root.canvas"))
+                .child(icon_btn)
+                .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(palette.divider))
+                .child(swatches)
+                .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(palette.divider))
+                .child(del_btn);
+            out.push(bar.into_any_element());
+            rect
+        };
 
         if picker_open {
-            // 6 columns × 2 rows of 30px emoji tiles + Remove button row below.
-            let picker_w = 220.0_f32;
-            let picker_h = 114.0_f32;
+            let tile = if touch { 44.0_f32 } else { 30.0_f32 };
+            let remove_h = if touch { 44.0_f32 } else { 24.0_f32 };
+            let picker_w = 2.0 * (8.0 + POPOVER_BORDER) + 6.0 * tile + 5.0 * 4.0;
+            let picker_h = 2.0 * (8.0 + POPOVER_BORDER) + 2.0 * tile + 4.0 + 4.0 + remove_h;
             let pref = if touch {
                 Placement::Above
             } else {
@@ -361,6 +472,9 @@ impl Overlays {
             self.callout_icon_picker_rect = Some(placed.rect);
             let mut grid = div().flex().flex_wrap().gap(px(4.0));
             for (idx, emoji) in CALLOUT_ICON_PRESETS.iter().enumerate() {
+                let is_cur_emoji = current_icon == *emoji;
+                let brand_tint = palette.brand.opacity(0.14);
+                let brand_border = palette.brand;
                 let ev = OverlayEvent::CalloutAction {
                     block_id: block_id_owned.clone(),
                     action: CalloutAction::SetIcon((*emoji).to_string()),
@@ -369,13 +483,16 @@ impl Overlays {
                     div()
                         .id(SharedString::from(format!("callout-emoji-{idx}")))
                         .flex_none()
-                        .w(px(30.0))
-                        .h(px(30.0))
+                        .w(px(tile))
+                        .h(px(tile))
                         .rounded(px(4.0))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
+                        .when(is_cur_emoji, |el| {
+                            el.bg(brand_tint).border_1().border_color(brand_border)
+                        })
                         .hover(move |s| s.bg(hover_bg))
                         .text_size(px(TYPOGRAPHY.font_base_px))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -396,7 +513,7 @@ impl Overlays {
                 .id("callout-emoji-remove")
                 .flex_none()
                 .w_full()
-                .h(px(24.0))
+                .h(px(remove_h))
                 .rounded(px(4.0))
                 .flex()
                 .items_center()

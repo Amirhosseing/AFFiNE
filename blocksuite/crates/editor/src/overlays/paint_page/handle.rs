@@ -37,6 +37,48 @@ const TODO_PHASE2_OFFSETS: [(f32, f32); 6] = [
     (-32.0, -16.0),
 ];
 
+/// Compute a block's gutter handle rect in world space, shifting Callout child blocks outside
+/// the Callout card's outer border so `+⋮⋮` never overlaps the Callout's `ⓘ` / emoji icon.
+pub(crate) fn effective_drag_handle_rect(
+    scene: &OverlayScene<'_>,
+    block: &crate::block_flow::FlowBlock,
+) -> Option<FlowRect> {
+    let mut base = drag_handle_rect(
+        block,
+        scene.geometry.column_x,
+        scene.window.0,
+        scene.direction,
+    )?;
+    if block.x <= 0.5 {
+        return Some(base);
+    }
+    if let Some(root) = scene.snapshot.root.as_ref() {
+        let mut cur = block.block_id.as_str();
+        let mut outer_callout_id: Option<&str> = None;
+        while let Some((parent, _)) = find_parent(root, cur) {
+            if matches!(
+                parent.content,
+                blocksuite_playground_doc::read::BlockContent::Callout { .. }
+            ) {
+                outer_callout_id = Some(parent.id.as_str());
+            }
+            cur = parent.id.as_str();
+        }
+        if let Some(callout_id) = outer_callout_id
+            && let Some(callout_block) = scene.layout.block(callout_id)
+            && let Some(callout_handle) = drag_handle_rect(
+                callout_block,
+                scene.geometry.column_x,
+                scene.window.0,
+                scene.direction,
+            )
+        {
+            base.x = callout_handle.x;
+        }
+    }
+    Some(base)
+}
+
 impl Overlays {
     /// Two-phase ringless 6-dot radial burst (`240ms` full-alpha shoot to `18px` + `360ms`
     /// fade-out to `36px`, `-90°` start angle) matching Web `components/src/icons/list.ts`.
@@ -215,8 +257,7 @@ impl Overlays {
 
         if !scene.page_readonly
             && let Some(block) = handle_block
-            && let Some(target) =
-                drag_handle_rect(block, scene.geometry.column_x, scene.window.0, direction)
+            && let Some(target) = effective_drag_handle_rect(scene, block)
             && viewport.intersects(&target)
         {
             // `+` quick-insert button immediately outside the drag handle (hidden while dragging).

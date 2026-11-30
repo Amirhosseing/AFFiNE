@@ -300,6 +300,57 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     return pdfWorker;
   }
 
+  function resolveSvgIntrinsicSize(svgText) {
+    const openMatch = /<svg\b[^>]*>/i.exec(svgText);
+    if (!openMatch) {
+      return { svg: svgText, widthPt: null, heightPt: null };
+    }
+    const openTag = openMatch[0];
+    const parsePxAttr = (name) => {
+      const m = new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, 'i').exec(openTag);
+      if (!m) return null;
+      const raw = m[1].trim();
+      if (!raw || raw.endsWith('%')) return null;
+      const n = parseFloat(raw);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    let wPt = parsePxAttr('width');
+    let hPt = parsePxAttr('height');
+    const vbMatch = /\bviewBox\s*=\s*["']\s*([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)\s*["']/i.exec(
+      openTag
+    );
+    const vbW = vbMatch ? parseFloat(vbMatch[3]) : null;
+    const vbH = vbMatch ? parseFloat(vbMatch[4]) : null;
+    const maxWMatch = /max-width\s*:\s*([0-9.]+)px/i.exec(openTag);
+    const maxWPx = maxWMatch ? parseFloat(maxWMatch[1]) : null;
+    if (!(wPt > 0 && hPt > 0) && vbW > 0 && vbH > 0) {
+      if (maxWPx > 0 && maxWPx < vbW) {
+        wPt = maxWPx;
+        hPt = vbH * (maxWPx / vbW);
+      } else {
+        wPt = vbW;
+        hPt = vbH;
+      }
+    }
+    if (!(wPt > 0 && hPt > 0)) {
+      return { svg: svgText, widthPt: null, heightPt: null };
+    }
+    const wAttr = Math.max(1, Math.round(wPt * 100) / 100);
+    const hAttr = Math.max(1, Math.round(hPt * 100) / 100);
+    let patchedTag = openTag
+      .replace(/\s+\bwidth\s*=\s*["'][^"']*["']/gi, '')
+      .replace(/\s+\bheight\s*=\s*["'][^"']*["']/gi, '');
+    patchedTag = patchedTag.replace(
+      /^<svg\b/i,
+      `<svg width="${wAttr}" height="${hAttr}"`
+    );
+    const patchedSvg =
+      svgText.slice(0, openMatch.index) +
+      patchedTag +
+      svgText.slice(openMatch.index + openTag.length);
+    return { svg: patchedSvg, widthPt: wAttr, heightPt: hAttr };
+  }
+
   async function handleCodeMessage(event) {
     const msg = event?.data;
     if (!msg || !pendingCode.has(msg.id)) return;
@@ -316,7 +367,8 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       return;
     }
     try {
-      const blob = new Blob([msg.result.svg], { type: 'image/svg+xml' });
+      const resolved = resolveSvgIntrinsicSize(msg.result.svg);
+      const blob = new Blob([resolved.svg], { type: 'image/svg+xml' });
       const url = URL.createObjectURL(blob);
       const img = new Image();
       await new Promise((resolve, reject) => {
@@ -326,8 +378,8 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       });
       URL.revokeObjectURL(url);
       const scale = Math.max(1, Math.min(4, req.dpr || 2));
-      const wPt = Math.max(1, img.naturalWidth || 320);
-      const hPt = Math.max(1, img.naturalHeight || 160);
+      const wPt = Math.max(1, resolved.widthPt || img.naturalWidth || 320);
+      const hPt = Math.max(1, resolved.heightPt || img.naturalHeight || 160);
       const canvas = document.createElement('canvas');
       canvas.width = Math.round(wPt * scale);
       canvas.height = Math.round(hPt * scale);

@@ -4,8 +4,8 @@
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, ScrollDelta, ScrollEvent,
-    SharedString, div, img, prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PinchEvent, ScrollDelta, ScrollEvent, SharedString, div, img, prelude::*, px,
 };
 
 use crate::{
@@ -23,6 +23,9 @@ pub struct ImageLightboxState {
     pub block_id: String,
     pub zoom: f32,
     pub pan: (f32, f32),
+    pub drag_origin: Option<(f32, f32)>,
+    pub drag_last: Option<(f32, f32)>,
+    pub dragged: bool,
     pub presence: Presence,
 }
 
@@ -49,6 +52,9 @@ impl Overlays {
             block_id,
             zoom: 1.0,
             pan: (0.0, 0.0),
+            drag_origin: None,
+            drag_last: None,
+            dragged: false,
             presence,
         });
     }
@@ -143,7 +149,7 @@ impl Overlays {
             return None;
         };
         let (win_w, win_h) = scene.window;
-        let touch = scene.form_factor != crate::block_flow::FormFactor::Desktop;
+        let touch = scene.is_touch || scene.form_factor != crate::block_flow::FormFactor::Desktop;
         let ctrl_h = if touch { 44.0 } else { 30.0 };
         let ctrl_min_w = if touch { 44.0 } else { 30.0 };
         let natural = render_img.size(0);
@@ -267,7 +273,7 @@ impl Overlays {
                     )),
             );
 
-        let image_el = div()
+        let mut image_el = div()
             .id("image-lightbox-viewport")
             .relative()
             .w(px(viewport_w))
@@ -278,7 +284,6 @@ impl Overlays {
                 "overlay.image_lightbox.viewport",
                 Some("overlay.image_lightbox"),
             )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -293,6 +298,22 @@ impl Overlays {
                     )
                     .child(img(render_img.clone()).w(px(img_w)).h(px(img_h))),
             );
+        if interactive {
+            image_el = image_el.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view: &mut V, ev: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    view.dispatch_overlay(
+                        OverlayEvent::ImageLightboxDragStart {
+                            x: f32::from(ev.position.x),
+                            y: f32::from(ev.position.y),
+                        },
+                        w,
+                        cx,
+                    );
+                }),
+            );
+        }
 
         let mut backdrop = place(FlowRect::new(0.0, 0.0, win_w, win_h))
             .id("image-lightbox")
@@ -322,20 +343,176 @@ impl Overlays {
         if interactive {
             backdrop = backdrop
                 .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll(cx.listener(|view: &mut V, ev: &ScrollEvent, w, cx| {
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view: &mut V, ev: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        view.dispatch_overlay(
+                            OverlayEvent::ImageLightboxDragStart {
+                                x: f32::from(ev.position.x),
+                                y: f32::from(ev.position.y),
+                            },
+                            w,
+                            cx,
+                        );
+                    }),
+                )
+                .on_mouse_move(cx.listener(|view: &mut V, ev: &MouseMoveEvent, w, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        cx.stop_propagation();
+                        view.dispatch_overlay(
+                            OverlayEvent::ImageLightboxDragMove {
+                                x: f32::from(ev.position.x),
+                                y: f32::from(ev.position.y),
+                            },
+                            w,
+                            cx,
+                        );
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|view: &mut V, _ev: &MouseUpEvent, w, cx| {
+                        view.dispatch_overlay(OverlayEvent::ImageLightboxDragEnd, w, cx);
+                    }),
+                )
+                .on_pinch(cx.listener(move |view: &mut V, ev: &PinchEvent, w, cx| {
                     cx.stop_propagation();
-                    let dy = match ev.delta {
-                        ScrollDelta::Pixels(p) => f32::from(p.y),
-                        ScrollDelta::Lines(l) => l.y * 24.0,
-                    };
-                    if dy.abs() > 0.1 {
-                        let step = if dy > 0.0 { 0.25 } else { -0.25 };
+                    let step = (ev.delta * zoom).clamp(-0.5, 0.5);
+                    if step.abs() > 0.001 {
                         view.dispatch_overlay(OverlayEvent::ImageLightboxZoom(step), w, cx);
                     }
                 }))
-                .on_click(emit(cx, |_: &ClickEvent| OverlayEvent::CloseImageLightbox));
+                .on_scroll(cx.listener(|view: &mut V, ev: &ScrollEvent, w, cx| {
+                    cx.stop_propagation();
+                    if ev.source == ui::ScrollSource::Touch {
+                        return;
+                    }
+                    let step = match ev.delta {
+                        ScrollDelta::Pixels(p) => (f32::from(p.y) / 320.0).clamp(-0.25, 0.25),
+                        ScrollDelta::Lines(l) => (l.y * 0.25).clamp(-0.5, 0.5),
+                    };
+                    if step.abs() > 0.001 {
+                        view.dispatch_overlay(OverlayEvent::ImageLightboxZoom(step), w, cx);
+                    }
+                }))
+                .on_click(emit(cx, |_: &ClickEvent| {
+                    OverlayEvent::ImageLightboxBackdropClick
+                }));
         }
         Some(backdrop.into_any_element())
+    }
+
+    /// Close the topmost transient overlay for a platform Back action.
+    /// Returns `Some(true)` when text-input focus changed, `Some(false)` when a non-input
+    /// overlay closed, or `None` when no transient overlay was open.
+    pub fn dismiss_transient_for_back(&mut self, now_ms: f64) -> Option<bool> {
+        if self.close_image_lightbox(now_ms) || self.close_callout_icon_picker() {
+            return Some(false);
+        }
+        if self.close_code_lang_picker(now_ms) {
+            return Some(true);
+        }
+        if self.bookmark_prompt().is_some() {
+            self.close_bookmark_prompt_at(now_ms);
+            return Some(true);
+        }
+        if self.link_field().is_some() {
+            self.close_link_field();
+            return Some(true);
+        }
+        if self.close_toolbar_submenu() || self.close_link_popup(now_ms) {
+            return Some(false);
+        }
+        if self.keyboard_toolbar_active_panel().is_some() {
+            self.close_keyboard_toolbar_panel();
+            return Some(false);
+        }
+        if self.close_slash(now_ms)
+            | self.close_linked_doc(now_ms)
+            | self.close_context_menu(now_ms)
+        {
+            return Some(false);
+        }
+        None
+    }
+
+    pub(super) fn handle_image_lightbox_event(
+        &mut self,
+        event: &OverlayEvent,
+        now_ms: f64,
+        effects: &mut super::OverlayEffects,
+    ) -> bool {
+        match event {
+            OverlayEvent::OpenImageLightbox(block_id) => {
+                self.open_image_lightbox(block_id.clone(), now_ms);
+                effects.redraw = true;
+            }
+            OverlayEvent::ImageLightboxZoom(delta) => {
+                effects.redraw = self.set_image_lightbox_zoom(*delta);
+            }
+            OverlayEvent::ImageLightboxPan { dx, dy } => {
+                effects.redraw = self.pan_image_lightbox(*dx, *dy);
+            }
+            OverlayEvent::ImageLightboxDragStart { x, y } => {
+                if let Some(lb) = self
+                    .image_lightbox
+                    .as_mut()
+                    .filter(|lb| !lb.presence.closing)
+                {
+                    lb.drag_origin = Some((*x, *y));
+                    lb.drag_last = Some((*x, *y));
+                    lb.dragged = false;
+                }
+            }
+            OverlayEvent::ImageLightboxDragMove { x, y } => {
+                let delta = self
+                    .image_lightbox
+                    .as_mut()
+                    .filter(|lb| !lb.presence.closing)
+                    .and_then(|lb| {
+                        let (lx, ly) = lb.drag_last?;
+                        let (dx, dy) = (*x - lx, *y - ly);
+                        if dx.hypot(dy) < 0.5 {
+                            return None;
+                        }
+                        lb.drag_last = Some((*x, *y));
+                        if lb.zoom > 1.001
+                            && lb
+                                .drag_origin
+                                .is_some_and(|(ox, oy)| (*x - ox).hypot(*y - oy) >= 4.0)
+                        {
+                            lb.dragged = true;
+                        }
+                        Some((dx, dy))
+                    });
+                if let Some((dx, dy)) = delta {
+                    effects.redraw = self.pan_image_lightbox(dx, dy);
+                }
+            }
+            OverlayEvent::ImageLightboxDragEnd => {
+                if let Some(lb) = self.image_lightbox.as_mut() {
+                    lb.drag_origin = None;
+                    lb.drag_last = None;
+                }
+            }
+            OverlayEvent::ImageLightboxBackdropClick => {
+                let was_dragged = self.image_lightbox.as_mut().is_some_and(|lb| {
+                    let d = lb.dragged;
+                    lb.dragged = false;
+                    lb.drag_origin = None;
+                    lb.drag_last = None;
+                    d
+                });
+                if !was_dragged {
+                    effects.redraw = self.close_image_lightbox(now_ms);
+                }
+            }
+            OverlayEvent::CloseImageLightbox => {
+                effects.redraw = self.close_image_lightbox(now_ms);
+            }
+            _ => return false,
+        }
+        true
     }
 }

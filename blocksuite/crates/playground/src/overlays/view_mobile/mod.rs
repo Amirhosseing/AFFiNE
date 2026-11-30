@@ -665,12 +665,6 @@ impl PlaygroundView {
             return true;
         }
         let now_ms = self.now_ms(cx);
-        if self.overlays.bookmark_prompt().is_some() {
-            self.overlays.close_bookmark_prompt_at(now_ms);
-            window.notify_text_input_changed(&self.editor_focus);
-            cx.notify();
-            return true;
-        }
         if self.overlays.equation_editor().is_some() {
             self.overlays.close_equation_editor_at(now_ms);
             self.equation_snapshot = None;
@@ -678,29 +672,15 @@ impl PlaygroundView {
             cx.notify();
             return true;
         }
-        if self.overlays.link_field().is_some() {
-            self.overlays.close_link_field();
-            window.notify_text_input_changed(&self.editor_focus);
+        if let Some(sync_input) = self.overlays.dismiss_transient_for_back(now_ms) {
+            if sync_input {
+                window.notify_text_input_changed(&self.editor_focus);
+            }
             cx.notify();
             return true;
         }
-        if self.overlays.close_toolbar_submenu() || self.overlays.close_link_popup(now_ms) {
-            cx.notify();
-            return true;
-        }
-        if self.overlays.keyboard_toolbar_active_panel().is_some() {
-            self.overlays.close_keyboard_toolbar_panel();
-            cx.notify();
-            return true;
-        }
-        let mut closed = self.overlays.close_slash(now_ms)
-            | self.overlays.close_linked_doc(now_ms)
-            | self.overlays.close_context_menu(now_ms);
         if self.touch_selection_menu_open {
             self.touch_selection_menu_open = false;
-            closed = true;
-        }
-        if closed {
             cx.notify();
             return true;
         }

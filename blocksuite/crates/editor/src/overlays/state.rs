@@ -195,14 +195,7 @@ impl Overlays {
                         && hovered
                             .as_deref()
                             .and_then(|block_id| scene.layout.block(block_id))
-                            .and_then(|block| {
-                                drag_handle_rect(
-                                    block,
-                                    scene.geometry.column_x,
-                                    scene.window.0,
-                                    scene.direction,
-                                )
-                            })
+                            .and_then(|block| paint_page::effective_drag_handle_rect(scene, block))
                             .is_some_and(|handle| handle.contains(world_x, world_y));
                     if hovered != self.hovered || handle_hot != self.handle_hot {
                         self.hovered = hovered;
@@ -239,12 +232,7 @@ impl Overlays {
                                 });
                             let handle_screen_rect = scene.and_then(|s| {
                                 let block = s.layout.block(&drag.block_id)?;
-                                let world = drag_handle_rect(
-                                    block,
-                                    s.geometry.column_x,
-                                    s.window.0,
-                                    s.direction,
-                                )?;
+                                let world = paint_page::effective_drag_handle_rect(s, block)?;
                                 Some(s.world_to_screen(&world))
                             });
                             effects.select_block = Some(drag.block_id.clone());
@@ -449,16 +437,8 @@ impl Overlays {
             OverlayEvent::ToggleCodeWrap(block_id) => {
                 super::helpers::push_toggle_code_wrap(block_id, scene, &mut effects);
             }
-            OverlayEvent::SetCodeLanguage { block_id, language } => {
-                self.close_code_lang_picker(now_ms);
-                effects.edits.push(DocEdit::SetProp {
-                    block_id,
-                    key: "prop:language",
-                    value: super::helpers::normalize_code_language(&language),
-                });
-                effects.redraw = true;
-            }
-            OverlayEvent::OpenCodeLangPicker(_)
+            OverlayEvent::SetCodeLanguage { .. }
+            | OverlayEvent::OpenCodeLangPicker(_)
             | OverlayEvent::CodeLangPickerScroll(_)
             | OverlayEvent::CloseCodeLangPicker
             | OverlayEvent::ToggleCodeLineNumber(_)
@@ -466,6 +446,11 @@ impl Overlays {
             | OverlayEvent::OpenImageLightbox(_)
             | OverlayEvent::ImageLightboxZoom(_)
             | OverlayEvent::ImageLightboxPan { .. }
+            | OverlayEvent::ImageLightboxDragStart { .. }
+            | OverlayEvent::ImageLightboxDragMove { .. }
+            | OverlayEvent::ImageLightboxDragEnd
+            | OverlayEvent::ImageLightboxBackdropClick
+            | OverlayEvent::TouchContextBarScroll(_)
             | OverlayEvent::CloseImageLightbox
             | OverlayEvent::CalloutAction { .. }
             | OverlayEvent::CloseCalloutIconPicker => {

@@ -554,7 +554,7 @@ mod tests {
             Some("https://affine.pro")
         );
 
-        // 4. Callout: min height >= 44px, icon picker + 9-color background, empty click focuses child.
+        // 4. Callout: 0.27.5 compact 34px min height (pad 5px/10px), icon picker + 9-color background, empty click focuses child.
         let callout_h = session.view(|v, _| {
             v.flow_layout()
                 .unwrap()
@@ -563,7 +563,10 @@ mod tests {
                 .body
                 .height
         });
-        assert!(callout_h >= 44.0, "callout min height must be >= 44px");
+        assert!(
+            (34.0..44.0).contains(&callout_h),
+            "single-line callout must match 0.27.5 34px metric, got {callout_h}"
+        );
         session.overlay(OverlayEvent::SelectBlock("b-callout".into()));
         let co_frame = session.settle();
         assert!(co_frame.elements.contains_key("overlay.callout_toolbar"));
@@ -786,9 +789,9 @@ mod tests {
     }
 
     #[test]
-    fn r2_concurrency_marks_readonly_conversion_and_code_scroll_guards() {
+    fn concurrent_link_marks_readonly_capsule_and_code_picker_guards() {
         let session = open(1280, 800, PlaygroundTheme::Light);
-        let mut state = DocState::new("r2-guards", 95).unwrap();
+        let mut state = DocState::new("popover-guards", 95).unwrap();
         state
             .workspace
             .create_page(HOME_PAGE_ID, "Main", 1)
@@ -1238,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_lightbox_1600x1000_zoom_200_400_reset_and_phone_360_toolbars() {
+    fn image_lightbox_aspect_zoom_wheel_drag_pan_and_pinch() {
         // Build a 1600x1000 PNG with distinct concentric rings so 200% and 400% render distinct pixels.
         let mut rgba = image::RgbaImage::new(1600, 1000);
         for y in 0..1000u32 {
@@ -1381,9 +1384,55 @@ mod tests {
             })
             .unwrap();
 
-        // Zoom to 200% (4 steps of +0.25) -> image is 2112x1320 clipped inside 1176x692 viewport!
+        // Real trackpad light swipe (12 × 4 px = 48 px) scales proportionally (~115%), never jumping to 400%!
+        for _ in 0..12 {
+            session
+                .headless
+                .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                    position: ui::point(ui::px(600.0), ui::px(400.0)),
+                    delta: ui::ScrollDelta::Pixels(ui::point(ui::px(0.0), ui::px(4.0))),
+                    modifiers: ui::Modifiers::default(),
+                    touch_phase: ui::TouchPhase::Moved,
+                    source: ui::ScrollSource::Pointer,
+                }));
+            let _ = session.frame();
+        }
+        let zoom_after_swipe = session.view(|v, _| v.overlays().image_lightbox().unwrap().zoom);
+        assert!(
+            zoom_after_swipe > 1.10 && zoom_after_swipe < 1.25,
+            "48px trackpad swipe must scale proportionally (~1.15x), got {zoom_after_swipe}"
+        );
+
+        // Real PinchEvent magnifies proportionally.
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::Pinch(ui::PinchEvent {
+                position: ui::point(ui::px(600.0), ui::px(400.0)),
+                delta: 0.20,
+                modifiers: ui::Modifiers::default(),
+                phase: ui::TouchPhase::Moved,
+            }));
+        let _ = session.frame();
+        let zoom_after_pinch = session.view(|v, _| v.overlays().image_lightbox().unwrap().zoom);
+        assert!(
+            zoom_after_pinch > zoom_after_swipe + 0.15,
+            "pinch delta +0.20 must zoom in, got {zoom_after_pinch}"
+        );
+        session.overlay(OverlayEvent::ImageLightboxZoom(0.0));
+        let _ = session.frame();
+
+        // Zoom to 200% via 4 real discrete mouse-wheel notches (`ScrollDelta::Lines(1.0)` = +25% each).
         for _ in 0..4 {
-            session.overlay(OverlayEvent::ImageLightboxZoom(0.25));
+            session
+                .headless
+                .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                    position: ui::point(ui::px(600.0), ui::px(400.0)),
+                    delta: ui::ScrollDelta::Lines(ui::point(0.0, 1.0)),
+                    modifiers: ui::Modifiers::default(),
+                    touch_phase: ui::TouchPhase::Moved,
+                    source: ui::ScrollSource::Pointer,
+                }));
+            let _ = session.frame();
         }
         let lb_200 = session.frame();
         let b_200 = element(&lb_200, "overlay.image_lightbox.image").bounds;
@@ -1409,7 +1458,58 @@ mod tests {
             })
             .unwrap();
 
-        // Zoom to 400% (8 more steps of +0.25) -> image is ~4224x2640 (strictly 2x 200%!) and pixels differ!
+        // Real pointer drag `(-180, -90)` at 200% pans the clipped image without closing Lightbox!
+        let start_x = vp_200.x + vp_200.width * 0.5;
+        let start_y = vp_200.y + vp_200.height * 0.5;
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::MouseDown(ui::MouseDownEvent {
+                button: ui::MouseButton::Left,
+                position: ui::point(ui::px(start_x), ui::px(start_y)),
+                modifiers: ui::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }));
+        let _ = session.frame();
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::MouseMove(ui::MouseMoveEvent {
+                position: ui::point(ui::px(start_x - 90.0), ui::px(start_y - 45.0)),
+                pressed_button: Some(ui::MouseButton::Left),
+                modifiers: ui::Modifiers::default(),
+            }));
+        let _ = session.frame();
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::MouseMove(ui::MouseMoveEvent {
+                position: ui::point(ui::px(start_x - 180.0), ui::px(start_y - 90.0)),
+                pressed_button: Some(ui::MouseButton::Left),
+                modifiers: ui::Modifiers::default(),
+            }));
+        let _ = session.frame();
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::MouseUp(ui::MouseUpEvent {
+                button: ui::MouseButton::Left,
+                position: ui::point(ui::px(start_x - 180.0), ui::px(start_y - 90.0)),
+                modifiers: ui::Modifiers::default(),
+                click_count: 1,
+            }));
+        let lb_panned = session.frame();
+        assert!(
+            lb_panned.elements.contains_key("overlay.image_lightbox"),
+            "dragging inside Lightbox must not dismiss it"
+        );
+        let b_panned = element(&lb_panned, "overlay.image_lightbox.image").bounds;
+        assert!(
+            ((b_panned.x - b_200.x) - (-180.0)).abs() <= 1.5
+                && ((b_panned.y - b_200.y) - (-90.0)).abs() <= 1.5,
+            "expected image origin to pan by (-180, -90), before={:?}, after={:?}",
+            (b_200.x, b_200.y),
+            (b_panned.x, b_panned.y)
+        );
+
+        // Zoom to 400% -> image is ~4224x2640 (strictly 2x 200%!) and pixels differ!
         for _ in 0..8 {
             session.overlay(OverlayEvent::ImageLightboxZoom(0.25));
         }
@@ -1457,8 +1557,10 @@ mod tests {
             "Unchanged",
             "keys while Lightbox is open must be captured without mutating page text"
         );
+    }
 
-        // Phone 360x800: Callout, Bookmark, and Image bottom toolbars fit 100% inside 360pt with Delete reachable.
+    #[test]
+    fn phone_360_touch_context_bars_44pt_hit_targets_scroll_and_back() {
         let phone = open_with_options(
             360,
             800,
@@ -1472,9 +1574,6 @@ mod tests {
             .workspace
             .create_page(HOME_PAGE_ID, "Phone", 1)
             .unwrap();
-        pstate
-            .blobs
-            .insert("blob-p".into(), img_100.as_raw().clone().into());
         let mut tiny_png = Vec::new();
         image::RgbaImage::from_pixel(64, 48, image::Rgba([80, 140, 230, 255]))
             .write_to(
@@ -1540,6 +1639,18 @@ mod tests {
                 5,
             )
             .unwrap();
+            page.add_block(
+                "b-code",
+                BlockSpec::Code {
+                    language: Some("rust".into()),
+                    text: "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10".into(),
+                    caption: String::new(),
+                },
+                Some("n"),
+                None,
+                6,
+            )
+            .unwrap();
         }
         phone.app.update(|cx| {
             phone
@@ -1547,25 +1658,41 @@ mod tests {
                 .update(cx, |v, _, cx| v.set_document(pstate, cx))
                 .unwrap();
         });
-        let _ = phone.settle();
+        let initial_phone = phone.settle();
+        assert!(
+            ui::audit_frame_snapshot(&initial_phone).is_empty(),
+            "phone 360 initial code controls audit must pass"
+        );
+        assert!(
+            initial_phone
+                .elements
+                .contains_key("page.block.b-code.line_number")
+                && initial_phone
+                    .elements
+                    .contains_key("page.block.b-code.collapse"),
+            "360pt phone code header must expose >=44pt line_number and collapse controls"
+        );
 
-        for (blk, tb_id, del_id, png_name) in [
+        for (blk, tb_id, del_id, scrolled_id, png_name) in [
             (
                 "b-co",
                 "overlay.callout_toolbar",
                 "overlay.callout_toolbar.delete",
+                "overlay.callout_toolbar.bg.grey",
                 "10-mobile-360-callout-toolbar.png",
             ),
             (
                 "b-bm",
                 "overlay.bookmark_toolbar",
                 "overlay.bookmark_toolbar.delete",
+                "overlay.bookmark_toolbar.duplicate",
                 "11-mobile-360-bookmark-toolbar.png",
             ),
             (
                 "b-im",
                 "overlay.image_toolbar",
                 "overlay.image_toolbar.delete",
+                "overlay.image_toolbar.card_view",
                 "12-mobile-360-image-toolbar.png",
             ),
         ] {
@@ -1581,7 +1708,376 @@ mod tests {
                 del.x >= tb.x && del.x + del.width <= tb.x + tb.width && del.height >= 44.0,
                 "{del_id} clipped or <44pt on 360px phone viewport: del={del:?}, tb={tb:?}"
             );
+            let prefix = format!("{tb_id}.");
+            for (id, el) in &pf.elements {
+                if id.starts_with(&prefix) {
+                    assert!(
+                        el.bounds.width >= 44.0 && el.bounds.height >= 44.0,
+                        "touch control {id} below 44x44pt: {:?}",
+                        el.bounds
+                    );
+                }
+            }
             maybe_save_evidence(&phone, png_name);
+
+            // Real horizontal scroll on the touch bar reveals trailing 44x44pt controls.
+            phone
+                .headless
+                .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                    position: ui::point(
+                        ui::px(tb.x + tb.width * 0.4),
+                        ui::px(tb.y + tb.height * 0.5),
+                    ),
+                    delta: ui::ScrollDelta::Pixels(ui::point(ui::px(-320.0), ui::px(0.0))),
+                    modifiers: ui::Modifiers::default(),
+                    touch_phase: ui::TouchPhase::Moved,
+                    source: ui::ScrollSource::Pointer,
+                }));
+            let scrolled_frame = phone.frame();
+            let trailing = element(&scrolled_frame, scrolled_id).bounds;
+            assert!(
+                trailing.width >= 44.0 && trailing.height >= 44.0,
+                "scrolled trailing control {scrolled_id} must be >=44x44pt: {trailing:?}"
+            );
         }
+
+        // Phone CodeLangPicker uses 5-row window (>=44pt rows), scrolls Go into view on Down from
+        // Python (row 4 -> row 5), commits Go on Enter, and closes on Android Back!
+        phone.overlay(OverlayEvent::SetCodeLanguage {
+            block_id: "b-code".into(),
+            language: "python".into(),
+        });
+        let _ = phone.settle();
+        phone.overlay(OverlayEvent::OpenCodeLangPicker("b-code".into()));
+        let picker_frame = phone.settle();
+        let picker_bounds = element(&picker_frame, "overlay.code_lang_picker").bounds;
+        let py_row = element(&picker_frame, "overlay.code_lang_picker.item.python").bounds;
+        assert!(
+            py_row.height >= 44.0 && picker_bounds.y + picker_bounds.height <= 740.0,
+            "touch CodeLangPicker must use >=44pt rows and clear bottom bar: row={py_row:?}, picker={picker_bounds:?}"
+        );
+        assert!(
+            !picker_frame
+                .elements
+                .contains_key("overlay.code_lang_picker.item.go"),
+            "Go (idx 5) starts below the 5-row touch window (0..5)"
+        );
+        phone.key("down");
+        let picker_down = phone.frame();
+        assert!(
+            picker_down
+                .elements
+                .contains_key("overlay.code_lang_picker.item.go"),
+            "pressing Down from Python on 5-row touch CodeLangPicker must scroll Go into view"
+        );
+        phone.key("enter");
+        let committed_lang = phone.view(|v, _| {
+            v.page_snapshot()
+                .and_then(|s| s.block("b-code"))
+                .and_then(|n| match &n.content {
+                    BlockContent::Code { language, .. } => Some(language.clone()),
+                    _ => None,
+                })
+        });
+        assert_eq!(committed_lang.as_deref(), Some("go"));
+        phone.overlay(OverlayEvent::OpenCodeLangPicker("b-code".into()));
+        let _ = phone.settle();
+        let back_consumed = phone
+            .app
+            .update(|cx| phone.window.update(cx, |v, w, cx| v.handle_back(w, cx)))
+            .unwrap();
+        assert!(back_consumed, "handle_back must close open CodeLangPicker");
+        assert!(
+            phone.view(|v, _| v.overlays().code_lang_picker().is_none()),
+            "CodeLangPicker must be closed after handle_back"
+        );
+
+        // Phone ImageLightbox: real single-finger TouchEvent pans + ScrollSource::Touch at 244%
+        // never zoom or scroll the underlying page; two-finger TouchEvent pinch zooms cleanly.
+        phone.overlay(OverlayEvent::OpenImageLightbox("b-im".into()));
+        let _ = phone.settle();
+        phone.overlay(OverlayEvent::ImageLightboxZoom(1.44));
+        let lb_before = phone.frame();
+        assert_eq!(
+            element(&lb_before, "overlay.image_lightbox.zoom_reset")
+                .text
+                .as_deref(),
+            Some("244%")
+        );
+        let page_scroll_0 = phone.view(|v, _| v.scroll_y);
+        for (idx, dy) in [-60.0_f32, -60.0, -60.0, 60.0, 60.0, 60.0]
+            .into_iter()
+            .enumerate()
+        {
+            phone
+                .headless
+                .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                    position: ui::point(ui::px(180.0), ui::px(400.0)),
+                    delta: ui::ScrollDelta::Pixels(ui::point(ui::px(0.0), ui::px(dy))),
+                    modifiers: ui::Modifiers::default(),
+                    touch_phase: ui::TouchPhase::Moved,
+                    source: ui::ScrollSource::Touch,
+                }));
+            let tid = ui::TouchId(30 + idx as u64);
+            for (phase, y) in [
+                (ui::TouchPhase::Started, 400.0_f32),
+                (ui::TouchPhase::Moved, 400.0 + dy * 0.5),
+                (ui::TouchPhase::Moved, 400.0 + dy),
+                (ui::TouchPhase::Ended, 400.0 + dy),
+            ] {
+                phone
+                    .headless
+                    .dispatch_input(ui::PlatformInput::Touch(ui::TouchEvent {
+                        id: tid,
+                        phase,
+                        position: ui::point(ui::px(180.0), ui::px(y)),
+                        predicted_position: None,
+                        force: None,
+                    }));
+                let _ = phone.frame();
+            }
+        }
+        let lb_after_pans = phone.frame();
+        assert_eq!(
+            element(&lb_after_pans, "overlay.image_lightbox.zoom_reset")
+                .text
+                .as_deref(),
+            Some("244%"),
+            "touch finger pans inside Lightbox must never change zoom"
+        );
+        assert_eq!(
+            phone.view(|v, _| v.scroll_y),
+            page_scroll_0,
+            "touch pans inside Lightbox must never scroll underlying page"
+        );
+        for (phase, dy) in [
+            (ui::TouchPhase::Started, 40.0_f32),
+            (ui::TouchPhase::Moved, 55.0),
+            (ui::TouchPhase::Moved, 75.0),
+            (ui::TouchPhase::Ended, 75.0),
+        ] {
+            for (id, y) in [(ui::TouchId(90), 400.0 - dy), (ui::TouchId(91), 400.0 + dy)] {
+                phone
+                    .headless
+                    .dispatch_input(ui::PlatformInput::Touch(ui::TouchEvent {
+                        id,
+                        phase,
+                        position: ui::point(ui::px(180.0), ui::px(y)),
+                        predicted_position: None,
+                        force: None,
+                    }));
+            }
+            let _ = phone.frame();
+        }
+        let lb_pinched = phone.frame();
+        assert_ne!(
+            element(&lb_pinched, "overlay.image_lightbox.zoom_reset")
+                .text
+                .as_deref(),
+            Some("244%"),
+            "two-finger touch pinch must adjust Lightbox zoom"
+        );
+        phone.overlay(OverlayEvent::CloseImageLightbox);
+        let _ = phone.settle();
+
+        // Desktop CodeLangPicker wheel scroll must advance scroll_offset and persist across frames
+        // instead of snapping back to the selected language on every repaint.
+        let desk = open(1280, 800, PlaygroundTheme::Light);
+        let mut dstate = DocState::new("desktop-code-picker-callout", 99).unwrap();
+        dstate
+            .workspace
+            .create_page(HOME_PAGE_ID, "CodeCallout", 1)
+            .unwrap();
+        {
+            let page = dstate.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "CodeCallout".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block("n", BlockSpec::Note { xywh: None }, Some("root"), None, 2)
+                .unwrap();
+            page.add_block(
+                "b-code",
+                BlockSpec::Code {
+                    language: Some("rust".into()),
+                    text: "fn main() {}".into(),
+                    caption: String::new(),
+                },
+                Some("n"),
+                None,
+                3,
+            )
+            .unwrap();
+            page.add_block(
+                "b-co",
+                BlockSpec::Callout {
+                    icon: "\u{1F4A1}".into(),
+                    background_color: None,
+                },
+                Some("n"),
+                None,
+                4,
+            )
+            .unwrap();
+            page.add_block(
+                "b-co-child",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "Inside callout".into(),
+                },
+                Some("b-co"),
+                None,
+                5,
+            )
+            .unwrap();
+        }
+        desk.app.update(|cx| {
+            desk.window
+                .update(cx, |v, _, cx| v.set_document(dstate, cx))
+                .unwrap();
+        });
+        let _ = desk.settle();
+        desk.overlay(OverlayEvent::OpenCodeLangPicker("b-code".into()));
+        let dp = desk.settle();
+        let dp_bounds = element(&dp, "overlay.code_lang_picker").bounds;
+        let initial_offset = desk
+            .view(|v, _| v.overlays().code_lang_picker().map(|p| p.scroll_offset))
+            .unwrap_or(0);
+        desk.headless
+            .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                position: ui::point(
+                    ui::px(dp_bounds.x + dp_bounds.width * 0.5),
+                    ui::px(dp_bounds.y + dp_bounds.height * 0.5),
+                ),
+                delta: ui::ScrollDelta::Pixels(ui::point(ui::px(0.0), ui::px(-140.0))),
+                modifiers: ui::Modifiers::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                source: ui::ScrollSource::Pointer,
+            }));
+        let _ = desk.frame();
+        let _ = desk.frame();
+        let scrolled_offset = desk
+            .view(|v, _| v.overlays().code_lang_picker().map(|p| p.scroll_offset))
+            .unwrap_or(0);
+        assert!(
+            scrolled_offset != initial_offset,
+            "CodeLangPicker wheel scroll must change scroll_offset and persist across repaints (before={initial_offset}, after={scrolled_offset})"
+        );
+        desk.key("escape");
+
+        // Hovering a Callout child block must place `+⋮⋮` drag handle outside the Callout card's left edge.
+        let co_frame = desk.settle();
+        let co_bounds = element(&co_frame, "page.block.b-co").bounds;
+        let child_bounds = element(&co_frame, "page.block.b-co-child").bounds;
+        desk.headless
+            .dispatch_input(ui::PlatformInput::MouseMove(ui::MouseMoveEvent {
+                position: ui::point(
+                    ui::px(child_bounds.x + 20.0),
+                    ui::px(child_bounds.y + child_bounds.height * 0.5),
+                ),
+                pressed_button: None,
+                modifiers: ui::Modifiers::default(),
+            }));
+        let hover_frame = desk.frame();
+        let handle_el = element(&hover_frame, "overlay.drag_handle");
+        assert!(
+            handle_el.bounds.x + handle_el.bounds.width <= co_bounds.x + 2.0,
+            "Callout child drag handle must sit in outer gutter, not overlapping Callout text: handle={:?}, callout={co_bounds:?}",
+            handle_el.bounds
+        );
+
+        // Web mobile scenario (`FormFactor::Desktop` + `PointerKind::Touch` at `390x844` without `?mobile=1`):
+        // Slash menu flattens H4-H6 into Basic (no `Other Headings`), and Bookmark toolbar stays <= 390px!
+        let web_touch = open_with_options(
+            390,
+            844,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                form_factor: FormFactor::Desktop,
+                pointer_kind: crate::PointerKind::Touch,
+                ..PlaygroundOptions::default()
+            },
+        );
+        let mut wt_state = DocState::new("web-touch-390", 101).unwrap();
+        wt_state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Touch390", 1)
+            .unwrap();
+        {
+            let page = wt_state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Touch390".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block("n", BlockSpec::Note { xywh: None }, Some("root"), None, 2)
+                .unwrap();
+            page.add_block(
+                "p1",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: String::new(),
+                },
+                Some("n"),
+                None,
+                3,
+            )
+            .unwrap();
+            page.add_block(
+                "b-bm",
+                BlockSpec::Bookmark {
+                    url: "https://affine.pro".into(),
+                    title: Some("AFFiNE".into()),
+                    description: None,
+                },
+                Some("n"),
+                None,
+                4,
+            )
+            .unwrap();
+        }
+        web_touch.app.update(|cx| {
+            web_touch
+                .window
+                .update(cx, |v, _, cx| v.set_document(wt_state, cx))
+                .unwrap();
+        });
+        let _ = web_touch.settle();
+        web_touch.overlay(OverlayEvent::OpenSlashMenu {
+            block_id: "p1".into(),
+            utf16_offset: 0,
+            anchor: None,
+        });
+        let slash_frame = web_touch.settle();
+        assert!(
+            !slash_frame
+                .elements
+                .contains_key("overlay.slash_menu.item.other_headings"),
+            "PointerKind::Touch at 390x844 must flatten H4-H6 without Desktop submenu"
+        );
+        assert!(
+            slash_frame
+                .elements
+                .contains_key("overlay.slash_menu.item.h4"),
+            "PointerKind::Touch at 390x844 must expose H4 directly in Slash menu"
+        );
+        web_touch.overlay(OverlayEvent::SelectBlock("b-bm".into()));
+        let bm_frame = web_touch.settle();
+        let bm_tb = element(&bm_frame, "overlay.bookmark_toolbar").bounds;
+        assert!(
+            bm_tb.x >= 0.0 && bm_tb.x + bm_tb.width <= 390.0,
+            "390x844 touch Bookmark toolbar must stay within viewport: {bm_tb:?}"
+        );
     }
 }
