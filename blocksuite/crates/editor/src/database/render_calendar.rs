@@ -571,6 +571,19 @@ pub(super) fn render_calendar_view(
                 .map(|ed| (ed.row_id.as_str(), ed.calendar_day_index))
         })
         .flatten();
+    // Only an active inline title editor opened inside Calendar (or an active Calendar drag)
+    // owns the pointer and hides day `+` buttons — never a cell editor left open in another view.
+    let calendar_title_editing = (!ctx.mobile_readonly)
+        && ctx
+            .ui_state
+            .authoring
+            .active_cell
+            .as_ref()
+            .is_some_and(|ed| {
+                ed.col_type == "title" && ed.error.is_none() && ed.calendar_day_index.is_some()
+            });
+    let day_plus_allowed =
+        !calendar_title_editing && ctx.ui_state.authoring.calendar_drag.is_none();
     prims.push(DbRenderCtx::hairline(
         FlowRect::new(PAD_X, grid_top_y, actual_grid_w, 1.0),
         grid_border,
@@ -622,10 +635,10 @@ pub(super) fn render_calendar_view(
                 FlowRect::new(cell_rect.x, cell_rect.bottom() - 1.0, cell_rect.w, 1.0),
                 grid_border,
             ));
-            let show_plus = is_today
-                || is_drag_target
-                || ctx.ui_state.calendar_selected_day == Some(day.day_index)
-                || ctx.ui_state.calendar_hovered_day == Some(day.day_index);
+            let show_plus = day_plus_allowed
+                && (is_today
+                    || ctx.ui_state.calendar_selected_day == Some(day.day_index)
+                    || ctx.ui_state.calendar_hovered_day == Some(day.day_index));
             super::calendar_edit::render_calendar_day_controls(
                 ctx,
                 cell_rect,

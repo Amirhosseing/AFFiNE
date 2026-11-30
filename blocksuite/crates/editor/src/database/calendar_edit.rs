@@ -138,15 +138,15 @@ pub(super) fn render_calendar_day_controls(
             icon: crate::theme::IconPaint::named("PlusIcon"),
             color: ctx.palette.brand,
         });
+        authoring_hits.push(DatabaseAuthoringHit {
+            rect: plus_rect,
+            kind: DatabaseAuthoringHitKind::CalendarAddRowOnDay { day_index },
+            scrolls_x: false,
+        });
     }
     authoring_hits.push(DatabaseAuthoringHit {
         rect: cell_rect,
         kind: DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index },
-        scrolls_x: false,
-    });
-    authoring_hits.push(DatabaseAuthoringHit {
-        rect: plus_rect,
-        kind: DatabaseAuthoringHitKind::CalendarAddRowOnDay { day_index },
         scrolls_x: false,
     });
 }

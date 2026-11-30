@@ -176,13 +176,14 @@ pub(crate) fn calendar_event_span_days(
 
 impl PlaygroundView {
     /// Edge auto-scroll helper shared by Kanban card drag and Table drag:
-    /// scrolls horizontal `code_scroll_x` near block edges (`48px`) and Page `scroll_y` near
-    /// viewport top/bottom (`56px`).
+    /// scrolls Page `scroll_y` near viewport top/bottom (`56px`) and, when `horizontal` is
+    /// true, `code_scroll_x` near block edges (`48px`).
     pub(super) fn auto_scroll_database_drag(
         &mut self,
         block_id: &str,
         pos_x: f32,
         pos_y: f32,
+        horizontal: bool,
         window: &Window,
     ) -> bool {
         let mut scrolled = false;
@@ -190,7 +191,8 @@ impl PlaygroundView {
         let vp_h = f32::from(window.viewport_size().height);
 
         // Horizontal edge auto-scroll inside the database block.
-        if let Some(layout) = self.flow_layout()
+        if horizontal
+            && let Some(layout) = self.flow_layout()
             && let Some(block) = layout.block(block_id)
             && let Some(cs) = block.body.code_scroll
             && cs.max_x > 0.0
@@ -350,7 +352,7 @@ impl PlaygroundView {
             return false;
         };
         if promoted {
-            self.auto_scroll_database_drag(&block_id, pos_x, pos_y, window);
+            self.auto_scroll_database_drag(&block_id, pos_x, pos_y, true, window);
         }
         let Some((local_x, local_y)) =
             self.database_block_local_coords(&block_id, pos_x, pos_y, window)

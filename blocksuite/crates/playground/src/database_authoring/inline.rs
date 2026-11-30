@@ -2,7 +2,13 @@
 //! `rich-text` live `Y.Text` cells, validated scalar cells, column rename, select filter, and
 //! filter value).
 
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
 use blocksuite_editor::{
+    block_flow::InlineLayout,
     database::{
         ActiveToolbarPanel, ParsedCellInput, filter_op_takes_no_arg,
         normalize_operator_for_column_type, parse_cell_draft,
@@ -132,12 +138,29 @@ impl DatabaseInlineTarget {
     }
 }
 
+pub(crate) type InlineLayoutCacheKey = (String, bool, u32, u32, u32, u32, [u32; 4]);
+
+#[derive(Clone, Default)]
+pub(crate) struct InlineLayoutCache(
+    pub(crate) RefCell<Option<(InlineLayoutCacheKey, Rc<InlineLayout>)>>,
+);
+
+impl std::fmt::Debug for InlineLayoutCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineLayoutCache")
+            .field("populated", &self.0.borrow().is_some())
+            .finish()
+    }
+}
+
 /// Active inline editing session for a database cell or popover text field, backed directly by
 /// [`AnchoredInlineInput`].
 #[derive(Clone, Debug)]
 pub(crate) struct DatabaseInlineSession {
     pub(crate) target: DatabaseInlineTarget,
     pub(crate) anchored: AnchoredInlineInput,
+    pub(crate) scroll_x: Cell<f32>,
+    pub(crate) laid_cache: InlineLayoutCache,
     pub(crate) dirty: bool,
     pub(crate) last_edit_ms: u64,
 }
@@ -322,6 +345,7 @@ impl PlaygroundView {
                 {
                     cur_mut.anchored =
                         AnchoredInlineInput::new(text, cur_mut.anchored.input.multiline);
+                    cur_mut.scroll_x.set(0.0);
                     true
                 } else {
                     false
@@ -358,6 +382,8 @@ impl PlaygroundView {
                 self.database_input = Some(DatabaseInlineSession {
                     target,
                     anchored,
+                    scroll_x: Cell::new(0.0),
+                    laid_cache: InlineLayoutCache::default(),
                     dirty: false,
                     last_edit_ms: opened_ms,
                 });

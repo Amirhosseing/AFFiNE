@@ -96,19 +96,20 @@ pub(crate) fn collect_table_column_rects(
 }
 
 impl PlaygroundView {
+    /// Start a row drag when `(local_x, local_y)` lands on a row's grip. The grip sits in the
+    /// fixed left gutter of the grid, so `local_x` is unscrolled block-local x.
     pub(super) fn maybe_start_table_row_drag(
         &mut self,
         block_id: &str,
-        _local_x: f32,
+        local_x: f32,
         local_y: f32,
-        click_x: f32,
         pos_x: f32,
         pos_y: f32,
     ) -> bool {
         let hits = self.flow.database_authoring_hits(block_id);
         let rows = collect_table_row_rects(&hits);
         let Some((row_id, row_rect)) = rows.into_iter().find(|(_, r)| {
-            local_y >= r.y && local_y <= r.bottom() && click_x >= r.x - 20.0 && click_x <= r.x - 2.0
+            local_y >= r.y && local_y <= r.bottom() && local_x >= r.x - 20.0 && local_x <= r.x - 2.0
         }) else {
             return false;
         };
@@ -134,7 +135,7 @@ impl PlaygroundView {
             target_before_row_id: None,
             drop_line_local: None,
             source_row_rect: row_rect,
-            grab_offset_x: (click_x - row_rect.x).clamp(-20.0, row_rect.w),
+            grab_offset_x: (local_x - row_rect.x).clamp(-20.0, row_rect.w),
             grab_offset_y: (local_y - row_rect.y).clamp(0.0, row_rect.h),
             pointer_screen: (pos_x, pos_y),
             row_title,
@@ -214,7 +215,9 @@ impl PlaygroundView {
             return false;
         };
         if promoted {
-            self.auto_scroll_database_drag(&block_id, pos_x, pos_y, window);
+            // A row moves vertically only: a pointer in the left gutter must not scroll the
+            // grid back to its start.
+            self.auto_scroll_database_drag(&block_id, pos_x, pos_y, false, window);
         }
         let Some((_, local_y)) = self.database_block_local_coords(&block_id, pos_x, pos_y, window)
         else {
@@ -360,7 +363,7 @@ impl PlaygroundView {
             return false;
         };
         if promoted {
-            self.auto_scroll_database_drag(&block_id, pos_x, pos_y, window);
+            self.auto_scroll_database_drag(&block_id, pos_x, pos_y, true, window);
         }
         let Some((local_x, _)) = self.database_block_local_coords(&block_id, pos_x, pos_y, window)
         else {
@@ -658,7 +661,9 @@ impl PlaygroundView {
                     let row_id = collect_table_row_rects(&hits)
                         .into_iter()
                         .find(|(_, r)| {
-                            ly >= r.y && ly <= r.bottom() && sx >= r.x - 22.0 && sx <= r.right()
+                            // The grip gutter left of the row is fixed (unscrolled `lx`); the
+                            // row itself scrolls (`sx`).
+                            ly >= r.y && ly <= r.bottom() && lx >= r.x - 22.0 && sx <= r.right()
                         })
                         .map(|(id, _)| id);
                     if resize_col.is_some() || row_id.is_some() {

@@ -1,0 +1,369 @@
+//! Narrow Calendar capsule inline editing: the caret follows a title wider than the capsule,
+//! and no day shows its `+` button while an event is edited or dragged.
+
+use blocksuite_editor::{
+    block_flow::FlowRect,
+    database::{DatabaseAuthoringHitKind, DatabasePrim},
+};
+use ui::{
+    EntityInputHandler, Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchPhase, point, px,
+};
+
+use crate::{PlaygroundOptions, PlaygroundTheme};
+
+use super::{
+    tests_dnd_motion::{mouse_down, mouse_move, mouse_up},
+    tests_inline_and_overflow::{build_roadmap_doc, rendered_view_prims},
+    tests_inline_and_popovers::open_authoring_window,
+};
+
+#[test]
+fn narrow_calendar_capsule_inline_edit_follows_caret_and_hides_day_plus_while_editing_or_dragging()
+{
+    let (state, db_id) = build_roadmap_doc();
+    let (platform, app, win, headless) = open_authoring_window(
+        1024,
+        820,
+        PlaygroundOptions {
+            theme: PlaygroundTheme::Light,
+            ..Default::default()
+        },
+        state,
+    );
+    let tick = || {
+        platform.run_until_parked();
+        headless.request_frame();
+        platform.run_until_parked();
+    };
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.set_database_active_view(&db_id, "v-cal", cx)
+        })
+        .unwrap()
+    });
+    tick();
+    headless.dispatch_input(PlatformInput::Scroll(ScrollEvent {
+        position: point(px(512.0), px(400.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    }));
+    tick();
+
+    // Screen points of the single-day week 1 capsule of `r1` and of two day cells away from it.
+    let (capsule_pt, capsule_day, day_pts, other_day_plus_pt) = app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
+            let layout = v.flow_layout().unwrap();
+            let block = layout.block(&db_id).unwrap();
+            let to_screen = |x: f32, y: f32| {
+                point(
+                    px(geom.column_x + block.x + x),
+                    px(crate::TOPBAR_HEIGHT + block.y + y - v.scroll_y),
+                )
+            };
+            let hits = v.flow.database_authoring_hits(&db_id);
+            let (day, rect) = hits
+                .iter()
+                .find_map(|h| match &h.kind {
+                    DatabaseAuthoringHitKind::CalendarDragEventStart { row_id, day_index }
+                        if row_id == "r1" =>
+                    {
+                        Some((*day_index, h.rect))
+                    }
+                    _ => None,
+                })
+                .expect("r1 capsule");
+            assert!(
+                rect.w < 140.0,
+                "week 1 capsule must be narrow, got {rect:?}"
+            );
+            let mut other_plus = point(px(0.0), px(0.0));
+            let days: Vec<_> = hits
+                .iter()
+                .filter_map(|h| match h.kind {
+                    DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index }
+                        if (day_index - day).abs() >= 2 =>
+                    {
+                        other_plus = to_screen(h.rect.x + 12.0, h.rect.y + 12.0);
+                        Some(to_screen(h.rect.x + h.rect.w * 0.5, h.rect.bottom() - 8.0))
+                    }
+                    _ => None,
+                })
+                .take(2)
+                .collect();
+            (
+                to_screen(rect.x + 18.0, rect.y + rect.h * 0.5),
+                day,
+                days,
+                other_plus,
+            )
+        })
+        .unwrap()
+    });
+    let hover = |pt: ui::Point<ui::Pixels>| {
+        mouse_move(&headless, f32::from(pt.x), f32::from(pt.y), false);
+        tick();
+    };
+    // Count of day `+` buttons painted this frame, and whether some day is hovered.
+    let plus_state = || {
+        app.update(|cx| {
+            win.update(cx, |v, w, _| {
+                let plus_rects: Vec<FlowRect> = v
+                    .flow
+                    .database_authoring_hits(&db_id)
+                    .iter()
+                    .filter(|h| {
+                        matches!(h.kind, DatabaseAuthoringHitKind::CalendarAddRowOnDay { .. })
+                    })
+                    .map(|h| h.rect)
+                    .collect();
+                let painted = rendered_view_prims(v, w, &db_id)
+                    .iter()
+                    .filter(|p| {
+                        matches!(p, DatabasePrim::Quad { rect, .. } if plus_rects.contains(rect))
+                    })
+                    .count();
+                assert_eq!(
+                    plus_rects.len(),
+                    painted,
+                    "hidden day `+` must never leave an invisible clickable hit region"
+                );
+                let hovered = v
+                    .flow
+                    .database_state
+                    .state_for(&db_id)
+                    .calendar_hovered_day
+                    .is_some();
+                (painted, hovered)
+            })
+            .unwrap()
+        })
+    };
+    hover(day_pts[0]);
+    let (idle_plus, idle_hovered) = plus_state();
+    assert!(
+        idle_hovered && idle_plus >= 1,
+        "idle hovered day must show `+`"
+    );
+
+    // 1. Edit the capsule title with text far wider than the capsule.
+    headless.simulate_click(capsule_pt);
+    tick();
+    let typed = "Calendar Long Event Title 2026";
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            let len = v
+                .database_input
+                .as_ref()
+                .expect("capsule inline input")
+                .anchored
+                .input
+                .display_text()
+                .encode_utf16()
+                .count();
+            v.replace_text_in_range(Some(0..len), typed, w, cx);
+        })
+        .unwrap()
+    });
+    tick();
+    let snap = app
+        .update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+        .unwrap();
+    let caret = &snap
+        .elements
+        .get("page.database_cell_caret")
+        .expect("capsule caret")
+        .bounds;
+    let (scrolled_x, mid_click_pt, inner_x, inner_right) = app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let session = v.database_input.as_ref().unwrap();
+            assert_eq!(session.anchored.input.display_text(), typed);
+            let (rect, (font_px, weight)) = v.database_inline_screen_box(w).unwrap();
+            let b = super::paint::InlineBoxLayout::new(
+                &session.anchored.input,
+                Some(&session.scroll_x),
+                Some(&session.laid_cache),
+                true,
+                rect,
+                font_px,
+                weight,
+                &v.theme.palette(),
+                w,
+            );
+            assert!(b.scroll_x > 0.0, "typed title must overflow the capsule");
+            assert!(
+                caret.x >= b.inner_x && caret.x + caret.width <= b.inner_right() + 0.01,
+                "caret {caret:?} must stay inside the capsule text clip [{}, {}]",
+                b.inner_x,
+                b.inner_right()
+            );
+            // Narrow-box guard (< 17.5 px width): must never panic on clamp.
+            let tiny_b = super::paint::InlineBoxLayout::new(
+                &session.anchored.input,
+                None,
+                None,
+                true,
+                blocksuite_editor::block_flow::FlowRect::new(rect.x, rect.y, 8.0, rect.h),
+                font_px,
+                weight,
+                &v.theme.palette(),
+                w,
+            );
+            assert!(tiny_b.inner_w >= super::paint::INLINE_CARET_WIDTH_PX);
+
+            // A click at the clip's right edge lands on the visible tail, the end of the text.
+            let end = typed.encode_utf16().count();
+            let tail = point(px(b.inner_right() - 1.0), px(rect.y + rect.h * 0.5));
+            assert_eq!(
+                v.database_inline_character_index_for_point(tail, w),
+                Some(end)
+            );
+            let mid_x = b.inner_x + (b.inner_w * 0.4).min(40.0);
+            (
+                b.scroll_x,
+                point(px(mid_x), px(rect.y + rect.h * 0.5)),
+                b.inner_x,
+                b.inner_right(),
+            )
+        })
+        .unwrap()
+    });
+
+    // Clicking inside the middle of the scrolled visible text repositions the caret at that
+    // character WITHOUT snapping the viewport back to the right edge on the next frame, and
+    // pressing Left steps one character left with a stable scroll_x and matching IME bounds.
+    headless.simulate_click(mid_click_pt);
+    tick();
+    let snap_mid = app
+        .update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+        .unwrap();
+    let mid_caret = &snap_mid
+        .elements
+        .get("page.database_cell_caret")
+        .expect("caret after middle click")
+        .bounds;
+    let mid_sel_off = app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let session = v.database_input.as_ref().expect("still editing capsule");
+            assert!(
+                (session.scroll_x.get() - scrolled_x).abs() < 0.01,
+                "middle click must preserve scroll_x (expected {scrolled_x}, got {})",
+                session.scroll_x.get()
+            );
+            let sel = session.anchored.input.shown_selection().0;
+            assert!(sel.start < typed.encode_utf16().count());
+            assert!(
+                mid_caret.x < inner_right - 12.0 && mid_caret.x >= inner_x,
+                "middle-clicked caret x={} must stay near click x={}, not pinned to right edge {inner_right}",
+                mid_caret.x,
+                f32::from(mid_click_pt.x)
+            );
+            let ime = v
+                .database_authoring_input_bounds(sel.clone(), w)
+                .expect("IME bounds");
+            assert!(
+                (f32::from(ime.origin.x) - mid_caret.x).abs() < 0.5,
+                "IME bounds x={} must match painted caret x={}",
+                f32::from(ime.origin.x),
+                mid_caret.x
+            );
+            sel.start
+        })
+        .unwrap()
+    });
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            let left_ev = ui::KeyDownEvent {
+                keystroke: ui::Keystroke::parse("left").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            v.database_authoring_key_down(&left_ev, w, cx);
+        })
+        .unwrap()
+    });
+    tick();
+    let snap_left = app
+        .update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+        .unwrap();
+    let left_caret = &snap_left
+        .elements
+        .get("page.database_cell_caret")
+        .expect("caret after Left arrow")
+        .bounds;
+    app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let session = v.database_input.as_ref().expect("still editing after Left");
+            let sel = session.anchored.input.shown_selection().0;
+            assert_eq!(sel.start + 1, mid_sel_off);
+            assert!(
+                (session.scroll_x.get() - scrolled_x).abs() < 0.01,
+                "Left arrow inside visible viewport must keep scroll_x stable"
+            );
+            assert!(left_caret.x < mid_caret.x);
+            let ime = v
+                .database_authoring_input_bounds(sel, w)
+                .expect("IME bounds");
+            assert!((f32::from(ime.origin.x) - left_caret.x).abs() < 0.5);
+        })
+        .unwrap()
+    });
+
+    // 2. No day shows `+` while the event is being edited (nor leaves a hidden clickable `+` hit).
+    hover(day_pts[1]);
+    assert_eq!(plus_state(), (0, true), "`+` must hide while editing");
+    let rows_before_plus_click = app.update(|cx| {
+        win.read(cx)
+            .unwrap()
+            .database_snapshot_data(&db_id)
+            .unwrap()
+            .rows
+            .len()
+    });
+    headless.simulate_click(other_day_plus_pt);
+    tick();
+    let rows_after_plus_click = app.update(|cx| {
+        win.read(cx)
+            .unwrap()
+            .database_snapshot_data(&db_id)
+            .unwrap()
+            .rows
+            .len()
+    });
+    assert_eq!(
+        rows_after_plus_click, rows_before_plus_click,
+        "clicking hidden `+` corner while editing must not create a new calendar event"
+    );
+    assert!(app.update(|cx| win.read(cx).unwrap().database_input.is_none()));
+
+    // 3. No day shows `+` while the event is dragged, neither the source nor the target day.
+    let (cx0, cy0) = (f32::from(capsule_pt.x), f32::from(capsule_pt.y));
+    let (tx, ty) = (f32::from(day_pts[0].x), f32::from(day_pts[0].y));
+    mouse_down(&headless, cx0, cy0);
+    for step in 1..=4 {
+        let t = step as f32 / 4.0;
+        mouse_move(&headless, cx0 + (tx - cx0) * t, cy0 + (ty - cy0) * t, true);
+    }
+    tick();
+    let dragging = app.update(|cx| {
+        win.read(cx)
+            .unwrap()
+            .flow
+            .database_state
+            .state_for(&db_id)
+            .authoring
+            .calendar_drag
+            .as_ref()
+            .map(|d| (d.origin_day, d.target_day))
+    });
+    assert!(
+        dragging.is_some_and(|(o, t)| o == capsule_day && t != o),
+        "capsule drag must target another day, got {dragging:?}"
+    );
+    assert_eq!(plus_state().0, 0, "`+` must hide while dragging");
+    mouse_up(&headless, tx, ty);
+    tick();
+}

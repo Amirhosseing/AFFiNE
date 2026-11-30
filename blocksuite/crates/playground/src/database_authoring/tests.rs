@@ -647,11 +647,30 @@ fn desktop_playground_mouse_drag_key_ime_and_undo_e2e_database_authoring() {
         });
     headless.simulate_click(cal_tab_pt);
     tick();
+    app.update(|cx| {
+        window_handle
+            .update(cx, |v, w, cx| {
+                let pt = screen_pt_for_db_hit(v, w, &db_id, |k| {
+                    matches!(k, DatabaseHitKind::CalendarSelectDay { day_index: 20525 })
+                });
+                let mv = MouseMoveEvent {
+                    position: pt,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                };
+                v.root_mouse_move(&mv, w, cx);
+            })
+            .unwrap();
+    });
+    tick();
     let cal_add_pt = app.update(|cx| {
         window_handle
             .update(cx, |v, w, _| {
                 screen_pt_for_auth_hit(v, w, &db_id, |k| {
-                    matches!(k, DatabaseAuthoringHitKind::CalendarAddRowOnDay { day_index } if *day_index == 20525)
+                    matches!(
+                        k,
+                        DatabaseAuthoringHitKind::CalendarAddRowOnDay { day_index: 20525 }
+                    )
                 })
             })
             .unwrap()
@@ -660,32 +679,22 @@ fn desktop_playground_mouse_drag_key_ime_and_undo_e2e_database_authoring() {
     tick();
     app.update(|cx| {
         window_handle
-            .update(cx, |v, _, _| {
+            .update(cx, |v, w, cx| {
                 let db = read_db(v, &db_id);
                 assert_eq!(db.rows.len(), 2);
-                let new_row = &db.rows[1].row_id;
-                assert_eq!(
-                    db.cells[&(new_row.clone(), "c-due".into())].as_i64(),
-                    Some(20525 * 86_400_000)
-                );
-            })
-            .unwrap();
-    });
-    app.update(|cx| {
-        window_handle
-            .update(cx, |v, w, cx| {
+                let key = (db.rows[1].row_id.clone(), "c-due".into());
+                assert_eq!(db.cells[&key].as_i64(), Some(20525 * 86_400_000));
                 v.editor_key_down(&key_event("z", None, undo_modifiers()), w, cx);
             })
             .unwrap();
     });
     tick();
-    app.update(|cx| {
-        window_handle
-            .update(cx, |v, _, _| {
-                assert_eq!(read_db(v, &db_id).rows.len(), 1);
-            })
-            .unwrap();
-    });
+    assert_eq!(
+        app.update(|cx| window_handle
+            .update(cx, |v, _, _| read_db(v, &db_id).rows.len())
+            .unwrap()),
+        1
+    );
 
     // 9. Clicking outside the database dismisses any open popover cleanly.
     let filter_btn_pt2 = app.update(|cx| {

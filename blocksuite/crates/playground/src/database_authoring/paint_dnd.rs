@@ -251,7 +251,8 @@ impl PlaygroundView {
         let palette = self.theme.palette();
         let now_ms = self.now_ms(cx);
 
-        // 1. Table row hover 6-dot drag grip & column resize hover guide line.
+        // 1. Table row hover 6-dot drag grip & column resize hover guide line. The grip sits in
+        //    the fixed left gutter of the grid, so it ignores the horizontal table scroll.
         if self.database_drag.is_none()
             && !self.is_database_write_readonly()
             && let Some(hover) = self.database_hover_table.clone()
@@ -262,7 +263,7 @@ impl PlaygroundView {
                     .into_iter()
                     .find(|(id, _)| id == rid)
                 && let Some(sr) =
-                    self.database_local_rect_to_screen(&hover.block_id, row_rect, true, window)
+                    self.database_local_rect_to_screen(&hover.block_id, row_rect, false, window)
             {
                 let dots_color = palette.icon.opacity(0.8);
                 let pill_bg = palette.hover;

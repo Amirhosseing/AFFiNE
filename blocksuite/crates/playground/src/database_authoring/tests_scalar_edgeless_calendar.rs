@@ -487,7 +487,7 @@ fn database_three_view_visual_layout_toolbar_kanban_hover_pills_and_table_header
 }
 
 #[test]
-fn calendar_add_event_hides_underlying_chip_text_clips_drop_line_and_places_first_click_caret() {
+fn title_first_click_places_mid_caret_and_calendar_add_event_opens_empty_draft() {
     let (state, db_id) = seed_authoring_doc(false);
     let (platform, app, win, headless) = open_authoring_window(
         1024,
@@ -528,7 +528,7 @@ fn calendar_add_event_hides_underlying_chip_text_clips_drop_line_and_places_firs
     headless.simulate_click(title_mid_pt);
     tick();
     app.update(|cx| {
-        win.update(cx, |v, w, _| {
+        win.update(cx, |v, _, _| {
             let sess = v.database_input.as_ref().expect("active title session");
             let text_len = sess.anchored.input.text.encode_utf16().count();
             let (sel, _) = sess.anchored.input.shown_selection();
@@ -538,34 +538,6 @@ fn calendar_add_event_hides_underlying_chip_text_clips_drop_line_and_places_firs
                 sel.start,
                 sel.end,
                 text_len
-            );
-            // Clipped local-to-screen rect clamps wide table row drop lines to the horizontal grid
-            // scroll area (`code_scroll.area`, `8..width-8`), never protruding 8px past the grid border.
-            let layout = v.flow_layout().expect("layout");
-            let block = layout.block(&db_id).expect("db block");
-            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
-            let grid_right = block.body.code_scroll.map_or(
-                geom.column_x + block.x + (block.body.width - 8.0).max(9.0),
-                |cs| geom.column_x + block.x + cs.area.right(),
-            );
-            let clipped = v
-                .database_clipped_local_rect_to_screen(
-                    &db_id,
-                    blocksuite_editor::block_flow::FlowRect::new(
-                        8.0,
-                        80.0,
-                        block.body.width + 240.0,
-                        2.0,
-                    ),
-                    true,
-                    w,
-                )
-                .expect("clipped rect");
-            assert!(
-                (clipped.right() - grid_right).abs() <= 0.5,
-                "table drop line right edge ({}) must clip cleanly to grid viewport right ({})",
-                clipped.right(),
-                grid_right
             );
         })
         .unwrap();

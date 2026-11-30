@@ -1,8 +1,9 @@
-//! Regression tests for Wave 5E R2:
+//! Overflow and inline-edit tests on one Table + Calendar database:
 //! - Desktop `"N More"` overflow view popover toggle (`true -> false`), `Escape` dismissal,
 //!   mutual exclusion with `Filter`/`Sort`/`GroupBy` toolbar panels, clicking an overflow view item
-//!   to switch active view, single-source `database_overflow_tabs` across unnamed views, and
-//!   `database_clipped_local_rect_to_screen` horizontal clipping under `scroll_x > 0`;
+//!   to switch active view, and single-source `database_overflow_tabs` across unnamed views;
+//! - Table row grip and row drag under horizontal grid scroll (`scroll_x > 0`): the grip stays in
+//!   the fixed left gutter, a row drag keeps `scroll_x`, and the drop line clips to the grid;
 //! - Multi-week Calendar event inline editing (`calendar_day_index`), aligning the inline editor
 //!   and hidden underlying chip label on whichever week segment was clicked while keeping all
 //!   other week segments' titles visible.
@@ -21,19 +22,22 @@ use ui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, Touch
 
 use crate::{HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme, room_client::DocState};
 
-use super::tests_inline_and_popovers::open_authoring_window;
+use super::{
+    tests_dnd_motion::{mouse_down, mouse_move, mouse_up},
+    tests_inline_and_popovers::open_authoring_window,
+};
 
-fn build_wave5e_r2_doc() -> (DocState, String) {
-    let mut doc = DocState::new("wave5e-r2", 88).expect("doc");
+pub(super) fn build_roadmap_doc() -> (DocState, String) {
+    let mut doc = DocState::new("db-roadmap", 88).expect("doc");
     doc.workspace.initialize_meta().unwrap();
     doc.workspace
-        .create_page(HOME_PAGE_ID, "Wave 5E R2", 1_773_000_000_000)
+        .create_page(HOME_PAGE_ID, "Roadmap", 1_773_000_000_000)
         .unwrap();
     let page = doc.workspace.ensure_page(HOME_PAGE_ID).unwrap();
     page.add_block(
         "p-root",
         BlockSpec::Page {
-            title: "Wave 5E R2".into(),
+            title: "Roadmap".into(),
         },
         None,
         None,
@@ -48,7 +52,7 @@ fn build_wave5e_r2_doc() -> (DocState, String) {
         2,
     )
     .unwrap();
-    let db_id = "db-w5e".to_string();
+    let db_id = "db-roadmap".to_string();
     let mut cells = BTreeMap::new();
     // Span `r1` across Sat 2026-03-07 .. Tue 2026-03-10 (`1_772_841_600_000` .. `1_773_100_800_000`)
     // so Calendar view renders two distinct week segments in March 2026.
@@ -63,7 +67,7 @@ fn build_wave5e_r2_doc() -> (DocState, String) {
     page.add_block(
         &db_id,
         BlockSpec::Database(DatabaseSpec {
-            title: "Wave 5E R2 Roadmap".into(),
+            title: "Release Roadmap".into(),
             columns: vec![
                 DatabaseColumnSpec {
                     id: "title".into(),
@@ -159,13 +163,64 @@ fn build_wave5e_r2_doc() -> (DocState, String) {
         4,
     )
     .unwrap();
+    page.add_block(
+        "r2",
+        BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: "Draft Notes".into(),
+        },
+        Some(&db_id),
+        None,
+        5,
+    )
+    .unwrap();
     page.stop_capturing().unwrap();
     (doc, db_id)
 }
 
+/// The database primitives the view paints for `db_id` this frame: the block is laid out again
+/// with the exact inputs the page layout used, and the authoring hits are checked to match the
+/// ones the view hit-tests against.
+pub(super) fn rendered_view_prims(
+    v: &crate::PlaygroundView,
+    w: &ui::Window,
+    db_id: &str,
+) -> Vec<DatabasePrim> {
+    let layout = v.flow_layout().expect("layout");
+    let width = layout.block(db_id).expect("db block").body.width;
+    let st = v.flow.database_state.state_for(db_id);
+    let db = v.database_snapshot_data(db_id).expect("db data");
+    let offset_at = v.utc_offset_resolver();
+    let out = blocksuite_editor::database::layout_database_block(
+        &db,
+        &st,
+        width,
+        v.theme,
+        ui::Direction::Ltr,
+        v.form_factor,
+        v.flow.database_state.mobile_readonly,
+        v.flow.database_state.clock_ms,
+        &offset_at,
+        &v.page_titles,
+        w,
+    );
+    let view_hits: Vec<FlowRect> = v
+        .flow
+        .database_authoring_hits(db_id)
+        .iter()
+        .map(|h| h.rect)
+        .collect();
+    let laid_hits: Vec<FlowRect> = out.authoring_hits.iter().map(|h| h.rect).collect();
+    assert_eq!(
+        laid_hits, view_hits,
+        "re-laid database must match the painted frame"
+    );
+    out.prims
+}
+
 #[test]
-fn more_views_popover_toggles_escapes_switches_view_and_clips_scrolled_drop_line() {
-    let (state, db_id) = build_wave5e_r2_doc();
+fn more_views_popover_toggles_escapes_and_switches_view() {
+    let (state, db_id) = build_roadmap_doc();
     let (platform, app, win, headless) = open_authoring_window(
         390,
         844,
@@ -298,32 +353,7 @@ fn more_views_popover_toggles_escapes_switches_view_and_clips_scrolled_drop_line
     });
     tick();
 
-    // 4. Horizontal scroll (`scroll_x > 0`) clips row drop indicator strictly to `code_scroll.area`.
-    app.update(|cx| {
-        win.update(cx, |v, w, cx| {
-            v.scroll_database_x(&db_id, 140.0, cx);
-            let layout = v.flow_layout().unwrap();
-            let block = layout.block(&db_id).unwrap();
-            let cs = block.body.code_scroll.expect("table code_scroll");
-            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
-            let clipped = v
-                .database_clipped_local_rect_to_screen(
-                    &db_id,
-                    FlowRect::new(8.0, 120.0, cs.area.w + cs.max_x, 2.0),
-                    true,
-                    w,
-                )
-                .expect("clipped drop line");
-            assert!(
-                (clipped.x - (geom.column_x + block.x + cs.area.x)).abs() < 0.01
-                    && (clipped.right() - (geom.column_x + block.x + cs.area.right())).abs() < 0.01,
-                "scrolled row drop line must clip strictly to table grid area: got {clipped:?}"
-            );
-        })
-        .unwrap();
-    });
-
-    // 5. Open `N More` -> click the last overflow item (`v-unnamed-kanban`) -> switches view & closes.
+    // 4. Open `N More` -> click the last overflow item (`v-unnamed-kanban`) -> switches view & closes.
     let pt = more_center();
     headless.simulate_click(pt);
     tick();
@@ -364,7 +394,7 @@ fn more_views_popover_toggles_escapes_switches_view_and_clips_scrolled_drop_line
 
 #[test]
 fn multi_week_calendar_event_inline_edit_aligns_chip_segment_and_preserves_other_week_label() {
-    let (state, db_id) = build_wave5e_r2_doc();
+    let (state, db_id) = build_roadmap_doc();
     let (platform, app, win, headless) = open_authoring_window(
         1024,
         820,
@@ -434,24 +464,7 @@ fn multi_week_calendar_event_inline_edit_aligns_chip_segment_and_preserves_other
     );
 
     let chip_label_ys = |v: &crate::PlaygroundView, w: &ui::Window| -> Vec<f32> {
-        let st = v.flow.database_state.state_for(&db_id);
-        let db = v.database_snapshot_data(&db_id).unwrap();
-        let zero_off = |_: i64| 0;
-        let titles = BTreeMap::new();
-        let out = blocksuite_editor::database::layout_database_block(
-            &db,
-            &st,
-            720.0,
-            PlaygroundTheme::Light,
-            ui::Direction::Ltr,
-            crate::FormFactor::Desktop,
-            false,
-            1_773_014_400_000,
-            &zero_off,
-            &titles,
-            w,
-        );
-        out.prims
+        rendered_view_prims(v, w, &db_id)
             .iter()
             .filter_map(|p| match p {
                 DatabasePrim::Text {
@@ -528,4 +541,120 @@ fn multi_week_calendar_event_inline_edit_aligns_chip_segment_and_preserves_other
         })
         .unwrap();
     });
+}
+
+#[test]
+fn table_row_grip_under_horizontal_scroll_stays_in_fixed_gutter_keeps_scroll_and_clips_drop_line() {
+    let (state, db_id) = build_roadmap_doc();
+    let (platform, app, win, headless) = open_authoring_window(
+        640,
+        800,
+        PlaygroundOptions {
+            theme: PlaygroundTheme::Light,
+            form_factor: crate::FormFactor::Desktop,
+            ..Default::default()
+        },
+        state,
+    );
+    let tick = || {
+        platform.run_until_parked();
+        headless.request_frame();
+        platform.run_until_parked();
+    };
+    let scroll_x = || {
+        app.update(|cx| {
+            let v = win.read(cx).unwrap();
+            v.flow_layout()
+                .and_then(|l| l.block(&db_id).and_then(|b| b.body.code_scroll))
+                .map_or(0.0, |cs| v.overlays.code_scroll_x_for(&db_id, cs))
+        })
+    };
+    let snapshot = || {
+        app.update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+            .unwrap()
+    };
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| v.scroll_database_x(&db_id, 40.0, cx))
+            .unwrap()
+    });
+    tick();
+    assert_eq!(scroll_x(), 40.0);
+
+    // Block screen origin, grid area, and unscrolled row bands of `r1` / `r2`.
+    let (origin_x, origin_y, area, r1, r2) = app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
+            let layout = v.flow_layout().unwrap();
+            let block = layout.block(&db_id).unwrap();
+            let cs = block.body.code_scroll.expect("table overflows at 640 px");
+            assert!(cs.max_x > 40.0);
+            let rows =
+                super::dnd_table::collect_table_row_rects(v.flow.database_authoring_hits(&db_id));
+            let row = |id: &str| rows.iter().find(|(r, _)| r == id).expect("row").1;
+            (
+                geom.column_x + block.x,
+                crate::TOPBAR_HEIGHT + block.y - v.scroll_y,
+                cs.area,
+                row("r1"),
+                row("r2"),
+            )
+        })
+        .unwrap()
+    });
+    let grip_x = origin_x + r1.x - 10.0;
+    let r1_y = origin_y + r1.y + r1.h * 0.5;
+
+    // 1. Hovering the left gutter paints the grip right beside the grid's fixed left edge.
+    mouse_move(&headless, grip_x, r1_y, false);
+    tick();
+    let snap = snapshot();
+    let grip = &snap
+        .elements
+        .get("overlay.table_row_drag_handle")
+        .expect("row grip painted under scroll_x = 40")
+        .bounds;
+    assert!(
+        (grip.x - (origin_x + r1.x - 18.0)).abs() < 0.5 && grip.x + grip.width <= origin_x + r1.x,
+        "grip must sit in the fixed gutter left of the row (row x {}), got {grip:?}",
+        origin_x + r1.x
+    );
+
+    // 2. Dragging the grip below `r2` reorders the row and never scrolls the grid sideways.
+    mouse_down(&headless, grip_x, r1_y);
+    let below_r2 = origin_y + r2.bottom() - 2.0;
+    for step in 1..=4 {
+        mouse_move(
+            &headless,
+            grip_x,
+            r1_y + (below_r2 - r1_y) * step as f32 / 4.0,
+            true,
+        );
+    }
+    tick();
+    assert_eq!(scroll_x(), 40.0, "a row drag must keep scroll_x");
+    let snap = snapshot();
+    assert!(snap.elements.contains_key("overlay.table_row_drag_ghost"));
+    let line = &snap
+        .elements
+        .get("overlay.table_row_drop_indicator")
+        .expect("row drop line")
+        .bounds;
+    assert!(
+        line.x >= origin_x + area.x - 0.5 && line.x + line.width <= origin_x + area.right() + 0.5,
+        "scrolled row drop line must clip to the grid area {area:?}, got {line:?}"
+    );
+    mouse_up(&headless, grip_x, below_r2);
+    tick();
+    assert_eq!(scroll_x(), 40.0);
+    let order = app.update(|cx| {
+        win.read(cx)
+            .unwrap()
+            .database_snapshot_data(&db_id)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.row_id.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(order, vec!["r2".to_string(), "r1".to_string()]);
 }

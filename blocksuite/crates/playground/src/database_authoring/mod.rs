@@ -14,19 +14,21 @@ mod tests;
 #[cfg(test)]
 mod tests_authoring_lifecycle;
 #[cfg(test)]
+mod tests_calendar_capsule_edit;
+#[cfg(test)]
 mod tests_dnd_grouped;
 #[cfg(test)]
 mod tests_dnd_lane_order;
 #[cfg(test)]
 mod tests_dnd_motion;
 #[cfg(test)]
+mod tests_inline_and_overflow;
+#[cfg(test)]
 mod tests_inline_and_popovers;
 #[cfg(test)]
 mod tests_kanban_and_richtext;
 #[cfg(test)]
 mod tests_scalar_edgeless_calendar;
-#[cfg(test)]
-mod tests_wave5e_r2;
 
 pub(crate) use dnd::DatabaseDropSettle;
 pub(crate) use dnd_table::TableHoverState;
@@ -306,14 +308,7 @@ impl PlaygroundView {
         // Left-edge Table row drag handle takes priority over EditCell so dragging rows never
         // accidentally focuses an inline text editor.
         if self.database_drag.is_none()
-            && self.maybe_start_table_row_drag(
-                block_id,
-                local_x,
-                local_y,
-                local_x + scroll_x,
-                pos_x,
-                pos_y,
-            )
+            && self.maybe_start_table_row_drag(block_id, local_x, local_y, pos_x, pos_y)
         {
             let _ = self.flow.database_state.close_more_views(block_id);
             if let Some(w) = window {

@@ -232,7 +232,19 @@ impl PlaygroundView {
         view_id: &str,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .database_input
+            .as_ref()
+            .is_some_and(|s| s.target.block_id() == block_id)
+        {
+            self.finish_database_inline_session(super::InlineTargetEnd::CommitPreedit, Some(cx));
+        }
         self.flow.database_state.set_active_view(block_id, view_id);
+        self.flow
+            .database_state
+            .authoring_mut(block_id)
+            .dismiss_popovers();
+        self.sync_database_authoring_input(None, cx);
         self.env_rev += 1;
         cx.notify();
     }

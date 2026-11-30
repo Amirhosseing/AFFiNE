@@ -4,9 +4,9 @@
 use std::ops::Range;
 
 use blocksuite_editor::{
-    block_flow::{FlowRect, InlineAlign, InlineBaseline, InlineStyle, layout_inline},
+    block_flow::FlowRect,
     database::{self, initial_cell_draft},
-    theme::{FONT_SANS, TYPOGRAPHY},
+    theme::TYPOGRAPHY,
 };
 use blocksuite_playground_doc::{
     read::{BlockContent, DatabaseCellValue, PageSnapshot, RichText},
@@ -17,7 +17,31 @@ use y_octo::{TextDeltaOp, TextInsert};
 
 use crate::{PlaygroundView, TOPBAR_HEIGHT};
 
-use super::inline::DatabaseInlineTarget;
+use super::{
+    inline::DatabaseInlineTarget,
+    paint::{INLINE_CARET_WIDTH_PX, InlineBoxLayout},
+};
+
+/// Height at or below which an in-place cell input is a compact single-line pill (a Calendar
+/// event capsule) that uses the extra-small font.
+pub(super) const COMPACT_INLINE_CELL_MAX_HEIGHT_PX: f32 = 26.0;
+
+/// Font `(size_px, weight)` of the text field inside an open database popover.
+pub(super) const POPOVER_FIELD_FONT: (f32, f32) = (TYPOGRAPHY.font_xs_px + 1.0, 400.0);
+
+/// Font `(size_px, weight)` of the in-place input of a database cell `cell_h` px tall.
+pub(super) fn inline_cell_font(target: &DatabaseInlineTarget, cell_h: f32) -> (f32, f32) {
+    if cell_h <= COMPACT_INLINE_CELL_MAX_HEIGHT_PX {
+        (TYPOGRAPHY.font_xs_px, 500.0)
+    } else if matches!(
+        target,
+        DatabaseInlineTarget::LiveRichCell { is_title: true, .. }
+    ) {
+        (TYPOGRAPHY.font_sm_px, 500.0)
+    } else {
+        (TYPOGRAPHY.font_sm_px, 400.0)
+    }
+}
 
 impl PlaygroundView {
     /// Locate the screen-space center of the first database authoring hit matching `pred`.
@@ -262,14 +286,15 @@ impl PlaygroundView {
         self.flow.database_active_cell_rect(block_id)
     }
 
-    /// Screen-space box `(rect, font_size)` of the active database inline input (cell or popover
-    /// text box), accounting for horizontal table scroll and page vertical scroll.
-    pub(crate) fn database_inline_screen_box(&self, w: &Window) -> Option<(FlowRect, f32)> {
+    /// Screen-space box `(rect, (font_size, font_weight))` of the active database inline input
+    /// (cell or popover text box), accounting for horizontal table scroll and page vertical
+    /// scroll.
+    pub(crate) fn database_inline_screen_box(&self, w: &Window) -> Option<(FlowRect, (f32, f32))> {
         let session = self.database_input.as_ref()?;
         let layout = self.flow_layout()?;
         if session.target.is_popover_field() {
             let (_, overlay) = self.database_popover_overlay(&layout, w)?;
-            return Some((overlay.text_input_rect?, TYPOGRAPHY.font_xs_px + 1.0));
+            return Some((overlay.text_input_rect?, POPOVER_FIELD_FONT));
         }
         let block_id = session.target.block_id();
         let block = layout.block(block_id)?;
@@ -285,14 +310,9 @@ impl PlaygroundView {
         let geom = self.current_page_geometry(f32::from(w.viewport_size().width));
         let screen_x = geom.column_x + block.x + cell_rect.x - scroll_x;
         let screen_y = TOPBAR_HEIGHT + block.y + cell_rect.y - self.scroll_y;
-        let font_px = if cell_rect.h <= 26.0 {
-            TYPOGRAPHY.font_xs_px
-        } else {
-            TYPOGRAPHY.font_sm_px
-        };
         Some((
             FlowRect::new(screen_x, screen_y, cell_rect.w, cell_rect.h),
-            font_px,
+            inline_cell_font(&session.target, cell_rect.h),
         ))
     }
 
@@ -336,47 +356,30 @@ impl PlaygroundView {
                 });
             }
         }
-        let (rect, font_size) = self.database_inline_screen_box(w)?;
+        let (rect, (font_size, weight)) = self.database_inline_screen_box(w)?;
         let sx = f32::from(p.x);
         let sy = f32::from(p.y);
         if !rect.contains(sx, sy) {
             return None;
         }
-        let display = session.anchored.input.display_text();
-        let weight = if matches!(
-            session.target,
-            DatabaseInlineTarget::LiveRichCell { is_title: true, .. }
-        ) {
-            500.0
-        } else {
-            400.0
-        };
-        let style = InlineStyle::new(
-            FONT_SANS,
+        let b = InlineBoxLayout::new(
+            &session.anchored.input,
+            Some(&session.scroll_x),
+            Some(&session.laid_cache),
+            false,
+            rect,
             font_size,
             weight,
-            self.theme.palette().text_primary,
-        );
-        let inner_w = (rect.w - 16.0).max(1.0);
-        let single_line = rect.h <= 34.5;
-        let lh = if single_line { rect.h } else { 20.0 };
-        let wrap_w = if single_line { f32::INFINITY } else { inner_w };
-        let text_top_y = if single_line { rect.y } else { rect.y + 6.0 };
-        let laid = layout_inline(
-            &display,
-            &style,
-            wrap_w,
-            lh,
-            InlineBaseline::Of(&style),
-            InlineAlign::Left,
+            &self.theme.palette(),
             w,
         );
-        let local_x = (sx - (rect.x + 8.0)).max(0.0);
-        let target_line = ((sy - text_top_y).max(0.0) / lh).floor() as usize;
+        let laid = &b.laid;
+        let local_x = (sx - b.screen_x(0.0)).max(0.0);
+        let target_line = ((sy - b.text_top_y).max(0.0) / b.lh).floor() as usize;
         let mut best_off = 0usize;
         let mut best_dist = f32::MAX;
         let mut u16_off = 0usize;
-        for ch in display.chars() {
+        for ch in b.display.chars() {
             let (cx, line) = laid.caret(u16_off);
             let dist = (line.abs_diff(target_line) as f32) * 10_000.0 + (cx - local_x).abs();
             if dist < best_dist {
@@ -425,39 +428,25 @@ impl PlaygroundView {
                 return Some(FlowRect::new(sx, sy, 2.0, lh).bounds(point(px(0.0), px(0.0))));
             }
         }
-        let (rect, font_size) = self.database_inline_screen_box(w)?;
-        let display = session.anchored.input.display_text();
-        let weight = if matches!(
-            session.target,
-            DatabaseInlineTarget::LiveRichCell { is_title: true, .. }
-        ) {
-            500.0
-        } else {
-            400.0
-        };
-        let style = InlineStyle::new(
-            FONT_SANS,
+        let (rect, (font_size, weight)) = self.database_inline_screen_box(w)?;
+        let b = InlineBoxLayout::new(
+            &session.anchored.input,
+            Some(&session.scroll_x),
+            Some(&session.laid_cache),
+            true,
+            rect,
             font_size,
             weight,
-            self.theme.palette().text_primary,
-        );
-        let inner_w = (rect.w - 16.0).max(1.0);
-        let single_line = rect.h <= 34.5;
-        let lh = if single_line { rect.h } else { 20.0 };
-        let wrap_w = if single_line { f32::INFINITY } else { inner_w };
-        let text_top_y = if single_line { rect.y } else { rect.y + 6.0 };
-        let laid = layout_inline(
-            &display,
-            &style,
-            wrap_w,
-            lh,
-            InlineBaseline::Of(&style),
-            InlineAlign::Left,
+            &self.theme.palette(),
             w,
         );
-        let (cx, line) = laid.caret(r.start);
-        let caret_x = (rect.x + 8.0 + cx).min(rect.right() - 2.0);
-        let caret_y = (text_top_y + line as f32 * lh).min((rect.bottom() - lh).max(rect.y));
+        let lh = b.lh;
+        let (cx, line) = b.laid.caret(r.start);
+        let caret_x = b.screen_x(cx).clamp(
+            b.inner_x,
+            (b.inner_right() - INLINE_CARET_WIDTH_PX).max(b.inner_x),
+        );
+        let caret_y = (b.text_top_y + line as f32 * lh).min((rect.bottom() - lh).max(rect.y));
         Some(FlowRect::new(caret_x, caret_y, 2.0, lh).bounds(point(px(0.0), px(0.0))))
     }
 
