@@ -443,63 +443,27 @@ impl Palette {
     }
 }
 
-/// Serialize an icon definition as a standalone monochrome SVG document for the SVG renderer.
-pub fn icon_svg(icon: &IconDef) -> String {
-    let mut svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{}" fill="none">"#,
-        icon.view_box
-    );
-    for path in icon.paths {
-        svg.push_str(r#"<path d=""#);
-        svg.push_str(path.d);
-        svg.push('"');
-        let mut attr = |name: &str, value: &str| {
-            if !value.is_empty() {
-                svg.push_str(&format!(r#" {name}="{value}""#));
-            }
-        };
-        attr(
-            "fill",
-            match path.fill {
-                "" | "currentColor" => "#000",
-                other => other,
-            },
-        );
-        attr("fill-rule", path.fill_rule);
-        attr("clip-rule", path.clip_rule);
-        attr(
-            "stroke",
-            match path.stroke {
-                "currentColor" => "#000",
-                other => other,
-            },
-        );
-        attr("stroke-linecap", path.stroke_linecap);
-        attr("stroke-linejoin", path.stroke_linejoin);
-        if path.stroke_width > 0.0 {
-            svg.push_str(&format!(r#" stroke-width="{}""#, path.stroke_width));
-        }
-        svg.push_str("/>");
-    }
-    svg.push_str("</svg>");
-    svg
-}
-
 /// An icon ready to paint through the monochrome SVG renderer.
 #[derive(Clone)]
 pub struct IconPaint {
     key: SharedString,
-    svg: Arc<str>,
+    svg: SharedString,
     turn: f32,
 }
 
 impl IconPaint {
-    pub fn new(icon: &IconDef) -> Self {
+    /// Construct a zero-allocation icon paint directly from a static `ui-tokens` definition.
+    pub fn from_def(icon: &'static IconDef) -> Self {
         Self {
-            key: SharedString::from(format!("playground-icon:{}", icon.name)),
-            svg: Arc::from(icon_svg(icon)),
+            key: SharedString::from(icon.name),
+            svg: SharedString::from(icon.svg),
             turn: 0.0,
         }
+    }
+
+    /// Return the pre-built monochrome SVG document, or `""` for a missing icon.
+    pub fn svg_str(&self) -> &str {
+        self.svg.as_ref()
     }
 
     /// Return a copy of this icon rotated clockwise by `turn` radians around its center.
@@ -510,25 +474,12 @@ impl IconPaint {
 
     /// Look a generated icon up by name from `ui-tokens`.
     pub fn named(name: &str) -> Self {
-        static CACHE: OnceLock<RwLock<HashMap<&'static str, IconPaint>>> = OnceLock::new();
         if let Some(icon) = icon_by_name(name) {
-            let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-            if let Some(hit) = cache
-                .read()
-                .ok()
-                .and_then(|map| map.get(icon.name).cloned())
-            {
-                return hit;
-            }
-            let paint = Self::new(icon);
-            if let Ok(mut map) = cache.write() {
-                map.insert(icon.name, paint.clone());
-            }
-            return paint;
+            return Self::from_def(icon);
         }
         Self {
             key: SharedString::from(format!("playground-icon:missing:{name}")),
-            svg: Arc::from(""),
+            svg: SharedString::from(""),
             turn: 0.0,
         }
     }
@@ -754,12 +705,16 @@ mod tests {
             "NumberedListIcon",
             "CheckBoxCheckLinearIcon",
             "CodeBlockIcon",
+            "MoveLeftIcon",
+            "MoveRightIcon",
+            "InvisibleIcon",
         ] {
             let icon = icon_by_name(name).unwrap_or_else(|| panic!("icon {name} is generated"));
-            let svg = icon_svg(icon);
+            let paint = IconPaint::from_def(icon);
+            let svg = paint.svg_str();
             assert!(svg.starts_with("<svg "), "{svg}");
             assert!(svg.ends_with("</svg>"), "{svg}");
-            assert_eq!(svg.matches("<path ").count(), icon.paths.len());
+            assert!(svg.contains("<path "), "{svg}");
             assert!(!svg.contains("currentColor"), "{svg}");
         }
     }

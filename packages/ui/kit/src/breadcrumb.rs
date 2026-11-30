@@ -1,4 +1,4 @@
-//! Domain-neutral single-line `Breadcrumb` layout engine and element builder.
+//! Domain-neutral single-line `Breadcrumb` layout engine.
 //!
 //! Guarantees:
 //! - Single row, no wrapping, and zero horizontal scrolling (avoids back-gesture conflict).
@@ -12,9 +12,7 @@
 //!   `rtl_x + width == viewport_width - ltr_x`.
 //! - Touch target height `>= 44.0` logical pixels.
 
-use ui::{Direction, Hsla, IntoElement, ParentElement, Styled, div, px, svg};
-
-use crate::logical::LogicalStyled;
+use ui::Direction;
 
 /// Unicode First Strong Isolate (`FSI`).
 pub const BIDI_FSI: char = '\u{2068}';
@@ -589,124 +587,4 @@ pub fn layout_breadcrumb_bar_with_measurer(
         height,
         direction: config.direction,
     }
-}
-
-/// Visual theme colors for rendering a [`BreadcrumbBarLayout`] into `ui` elements.
-#[derive(Clone, Copy, Debug)]
-pub struct BreadcrumbVisualStyle {
-    pub text_color: Hsla,
-    pub muted_color: Hsla,
-    pub current_color: Hsla,
-    pub pill_bg: Hsla,
-    pub pill_border: Hsla,
-}
-
-const CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-const CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-
-/// Render a pre-laid-out [`BreadcrumbBarLayout`] using strictly logical inline layout helpers
-/// and RTL-mirrored chevron separators.
-pub fn render_breadcrumb_bar(
-    layout: &BreadcrumbBarLayout,
-    style: BreadcrumbVisualStyle,
-) -> impl IntoElement {
-    let dir = layout.direction;
-    let mut row = div()
-        .w_full()
-        .h(px(layout.height))
-        .flex()
-        .flex_row()
-        .items_center()
-        .overflow_hidden()
-        .ps(px(12.0), dir)
-        .pe(px(12.0), dir);
-
-    if dir.is_rtl() {
-        row = row.dir_rtl();
-    } else {
-        row = row.dir_ltr();
-    }
-
-    for (idx, slot) in layout.slots.iter().enumerate() {
-        if idx > 0 {
-            row = row.child(
-                div()
-                    .w(px(14.0))
-                    .h(px(layout.height))
-                    .flex_shrink(0.0)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        svg()
-                            .data(CHEVRON_RIGHT_SVG)
-                            .mirror_in_rtl(true)
-                            .w(px(12.0))
-                            .h(px(12.0))
-                            .text_color(style.muted_color),
-                    ),
-            );
-        }
-
-        let is_pill = matches!(
-            slot.kind,
-            BreadcrumbSlotKind::Ellipsis | BreadcrumbSlotKind::Switcher
-        );
-        let text_color = if slot.is_current {
-            style.current_color
-        } else {
-            style.text_color
-        };
-
-        let mut item_el = div()
-            .w(px(slot.width))
-            .h(px(layout.height))
-            .min_w(px(MIN_TOUCH_WIDTH))
-            .flex_shrink(0.0)
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .ps(px(4.0), dir)
-            .pe(px(4.0), dir)
-            .text_color(text_color)
-            .text_size(px(13.0));
-
-        if is_pill {
-            let mut pill = div()
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(8.0))
-                .bg(style.pill_bg)
-                .border_1()
-                .border_color(style.pill_border)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap(px(4.0))
-                .child(slot.display_text.clone());
-            if dir.is_rtl() {
-                pill = pill.dir_rtl();
-            } else {
-                pill = pill.dir_ltr();
-            }
-            if slot.kind == BreadcrumbSlotKind::Switcher {
-                pill = pill.child(
-                    svg()
-                        .data(CHEVRON_DOWN_SVG)
-                        .w(px(12.0))
-                        .h(px(12.0))
-                        .text_color(text_color),
-                );
-            }
-            item_el = item_el.child(pill);
-        } else {
-            item_el = item_el.child(slot.display_text.clone());
-        }
-
-        row = row.child(item_el);
-    }
-
-    row
 }

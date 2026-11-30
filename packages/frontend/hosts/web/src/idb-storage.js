@@ -1096,23 +1096,47 @@ export function createIdbWorkspaceStorage(options) {
     const updatesStore = tx.objectStore('updates');
     let compacted = false;
     try {
-      const [currentSnapshot, currentUpdates] = await Promise.all([
-        requestToPromise(snapshotsStore.get(docId)),
-        requestToPromise(updatesStore.index('docId').getAll(docId)),
-      ]);
+      const currentSnapshot = await requestToPromise(snapshotsStore.get(docId));
       const currentSnapMs = currentSnapshot
         ? toDate(currentSnapshot.updatedAt).getTime()
         : null;
       if (currentSnapMs === expectedMs) {
-        const covered = currentUpdates.filter(
-          entry => toDate(entry.createdAt).getTime() <= cutoffMs
+        let maxCoveredMs = currentSnapMs ?? 0;
+        /** @type {Array<[string, Date | number]>} */
+        const coveredKeys = [];
+        // Under W3C IndexedDB key ordering (number < Date < string < Array),
+        // `-Infinity` as lower bound covers both numeric and Date timestamps for
+        // `docId`, while `new Date(cutoffMs)` stops scanning before later Dates.
+        const range = globalThis.IDBKeyRange.bound(
+          [docId, -Infinity],
+          [docId, new Date(cutoffMs)],
+          false,
+          false
         );
-        const nextTs = new Date(
-          Math.max(
-            currentSnapMs ?? 0,
-            ...covered.map(e => toDate(e.createdAt).getTime())
-          )
-        );
+        await new Promise((resolve, reject) => {
+          const req = updatesStore.openKeyCursor(range);
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) {
+              resolve(undefined);
+              return;
+            }
+            const key = cursor.primaryKey ?? cursor.key;
+            if (Array.isArray(key) && key.length >= 2 && key[0] === docId) {
+              const ts = toDate(key[1]).getTime();
+              if (ts <= cutoffMs) {
+                if (ts > maxCoveredMs) {
+                  maxCoveredMs = ts;
+                }
+                coveredKeys.push([docId, key[1]]);
+              }
+            }
+            cursor.continue();
+          };
+          req.onerror = () =>
+            reject(req.error || new Error('openKeyCursor failed'));
+        });
+        const nextTs = new Date(maxCoveredMs);
         await requestToPromise(
           snapshotsStore.put({
             docId,
@@ -1123,8 +1147,8 @@ export function createIdbWorkspaceStorage(options) {
             updatedAt: nextTs,
           })
         );
-        for (const entry of covered) {
-          await requestToPromise(updatesStore.delete([docId, entry.createdAt]));
+        for (const key of coveredKeys) {
+          await requestToPromise(updatesStore.delete(key));
         }
         compacted = true;
       }

@@ -6,7 +6,6 @@
 use std::{
     collections::VecDeque,
     fmt,
-    iter::FusedIterator,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, atomic::AtomicUsize},
 };
 
@@ -353,29 +352,11 @@ impl<T> PriorityQueueReceiver<T> {
 
     /// Pops an element from the priority queue blocking if necessary.
     ///
-    /// This method is best suited if you only intend to pop one element, for better performance
-    /// on large queues see [`Self::iter`].
-    ///
     /// # Errors
     ///
     /// If the sender was dropped
     pub fn pop(&mut self) -> Result<T, RecvError> {
         self.pop_inner(true).map(|e| e.unwrap())
-    }
-
-    /// Returns an iterator over the elements of the queue
-    /// this iterator will end when all elements have been consumed and will not wait for new ones.
-    pub fn try_iter(self) -> TryIter<T> {
-        TryIter {
-            receiver: self,
-            ended: false,
-        }
-    }
-
-    /// Returns an iterator over the elements of the queue
-    /// this iterator will wait for new elements if the queue is empty.
-    pub fn iter(self) -> Iter<T> {
-        Iter(self)
     }
 
     #[inline(always)]
@@ -432,35 +413,3 @@ impl<T> Drop for PriorityQueueReceiver<T> {
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
-
-#[doc(hidden)]
-pub struct Iter<T>(PriorityQueueReceiver<T>);
-impl<T> Iterator for Iter<T> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.pop().ok()
-    }
-}
-impl<T> FusedIterator for Iter<T> {}
-
-#[doc(hidden)]
-pub struct TryIter<T> {
-    receiver: PriorityQueueReceiver<T>,
-    ended: bool,
-}
-impl<T> Iterator for TryIter<T> {
-    type Item = Result<T, RecvError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.ended {
-            return None;
-        }
-
-        let res = self.receiver.try_pop();
-        self.ended = res.is_err();
-
-        res.transpose()
-    }
-}
-impl<T> FusedIterator for TryIter<T> {}

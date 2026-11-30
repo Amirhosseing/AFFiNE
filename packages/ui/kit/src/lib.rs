@@ -15,9 +15,9 @@ pub mod virtual_list;
 
 pub use breadcrumb::{
     BIDI_FSI, BIDI_PDI, BreadcrumbBarConfig, BreadcrumbBarLayout, BreadcrumbItem,
-    BreadcrumbItemKind, BreadcrumbSlotKind, BreadcrumbVisualStyle, LaidOutBreadcrumbSlot,
-    LaidOutSeparator, MIN_TOUCH_HEIGHT, MIN_TOUCH_WIDTH, bidi_isolate, layout_breadcrumb_bar,
-    layout_breadcrumb_bar_with_measurer, render_breadcrumb_bar,
+    BreadcrumbItemKind, BreadcrumbSlotKind, LaidOutBreadcrumbSlot, LaidOutSeparator,
+    MIN_TOUCH_HEIGHT, MIN_TOUCH_WIDTH, bidi_isolate, layout_breadcrumb_bar,
+    layout_breadcrumb_bar_with_measurer,
 };
 pub use logical::{LogicalEdges, LogicalStyled};
 pub use micro_icon::{

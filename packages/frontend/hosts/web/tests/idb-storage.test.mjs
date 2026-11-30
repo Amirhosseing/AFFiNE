@@ -20,6 +20,17 @@ import {
   V1_CONST_TIMESTAMP,
 } from '../src/idb-storage.js';
 
+if (!globalThis.IDBKeyRange) {
+  globalThis.IDBKeyRange = {
+    bound: (lower, upper, lowerOpen = false, upperOpen = false) => ({
+      lower,
+      upper,
+      lowerOpen,
+      upperOpen,
+    }),
+  };
+}
+
 /**
  * Deterministic key serialization matching IndexedDB scalar, Date, and compound
  * array keys for our W3C-semantics in-memory IDBFactory test harness.
@@ -334,6 +345,89 @@ function createMemoryIdbFactory() {
                   }
                   storeMeta.records.delete(serializeKey(key));
                 }),
+              openKeyCursor: range => {
+                const req = {
+                  result: null,
+                  error: null,
+                  onsuccess: null,
+                  onerror: null,
+                };
+                // W3C IndexedDB key type order: number (0) < Date (1) < string (2) < Array (3).
+                const keyTypeRank = v => {
+                  if (typeof v === 'number') return 0;
+                  if (v instanceof Date) return 1;
+                  if (typeof v === 'string') return 2;
+                  if (Array.isArray(v)) return 3;
+                  return 4;
+                };
+                const cmpVal = (a, b) => {
+                  const ra = keyTypeRank(a);
+                  const rb = keyTypeRank(b);
+                  if (ra !== rb) return ra - rb;
+                  if (ra === 0) return a < b ? -1 : a > b ? 1 : 0;
+                  if (ra === 1) {
+                    const ta = a.getTime();
+                    const tb = b.getTime();
+                    return ta < tb ? -1 : ta > tb ? 1 : 0;
+                  }
+                  if (ra === 2) return a < b ? -1 : a > b ? 1 : 0;
+                  if (ra === 3) {
+                    const len = Math.min(a.length, b.length);
+                    for (let i = 0; i < len; i += 1) {
+                      const d = cmpVal(a[i], b[i]);
+                      if (d !== 0) return d;
+                    }
+                    return a.length - b.length;
+                  }
+                  return 0;
+                };
+                const matchesRange = key => {
+                  if (!range) return true;
+                  if (range.lower !== undefined) {
+                    const c = cmpVal(key, range.lower);
+                    if (range.lowerOpen ? c <= 0 : c < 0) return false;
+                  }
+                  if (range.upper !== undefined) {
+                    const c = cmpVal(key, range.upper);
+                    if (range.upperOpen ? c >= 0 : c > 0) return false;
+                  }
+                  return true;
+                };
+                pendingOps += 1;
+                const keys = [...storeMeta.records.values()]
+                  .map(r => r.key)
+                  .filter(matchesRange)
+                  .sort(cmpVal);
+                let idx = 0;
+                const step = () => {
+                  if (finished) {
+                    pendingOps -= 1;
+                    return;
+                  }
+                  if (idx < keys.length) {
+                    const k = keys[idx];
+                    idx += 1;
+                    req.result = {
+                      key: k,
+                      primaryKey: k,
+                      continue: () => queueMicrotask(step),
+                    };
+                    req.onsuccess?.({ target: req });
+                  } else {
+                    req.result = null;
+                    req.onsuccess?.({ target: req });
+                    pendingOps -= 1;
+                    maybeComplete();
+                  }
+                };
+                const start = () => queueMicrotask(step);
+                if (rwGate) {
+                  rwGate.then(start);
+                } else {
+                  start();
+                }
+                return req;
+              },
               index(indexName) {
                 const idx = storeMeta.indexes.get(indexName);
                 if (!idx) {
@@ -1660,4 +1754,69 @@ void test('idb-storage v3 schema stays 1:1 locked to packages/common/nbstore/src
     tabBStorageBase.close();
   }
   assert.ok(raceSessions.every(s => s.freed === 1));
+});
+
+void test('compactDocWithMerged uses openKeyCursor with W3C key order across numeric and Date keys', async () => {
+  const idb = createMemoryIdbFactory();
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const storage = createIdbWorkspaceStorage({
+    flavour: 'local',
+    type: 'workspace',
+    id: 'ws-keycursor',
+    indexedDB: idb,
+    BroadcastChannelImpl: createBroadcastBus(),
+  });
+
+  // Seed both numeric and Date createdAt keys directly into the `updates` store
+  // to verify W3C IndexedDB key ordering (`number < Date < string < Array`).
+  const dbName = formatIdbName({
+    flavour: 'local',
+    type: 'workspace',
+    id: 'ws-keycursor',
+  });
+  await storage.pushDocUpdate({ docId: 'd-other', bin: enc.encode('other') });
+  const rawDb = await new Promise((resolve, reject) => {
+    const req = idb.open(dbName, IDB_SCHEMA_VERSION);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  await new Promise((resolve, reject) => {
+    const tx = rawDb.transaction(['updates'], 'readwrite');
+    const store = tx.objectStore('updates');
+    store.put({ docId: 'd-k', createdAt: 999, bin: enc.encode('num-covered') });
+    store.put({
+      docId: 'd-k',
+      createdAt: new Date(1000),
+      bin: enc.encode('date-covered'),
+    });
+    store.put({ docId: 'd-k', createdAt: 1001, bin: enc.encode('num-late') });
+    store.put({
+      docId: 'd-k',
+      createdAt: new Date(1002),
+      bin: enc.encode('date-late'),
+    });
+    tx.oncomplete = () => resolve(undefined);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+    tx.commit();
+  });
+
+  const res = await storage.compactDocWithMerged({
+    docId: 'd-k',
+    mergedBin: enc.encode('merged-up-to-1000'),
+    expectedUpdatedAt: null,
+    coveredUpTo: 1000,
+  });
+  assert.equal(res.compacted, true);
+
+  const after = await storage.getDocRaw('d-k');
+  assert.equal(dec.decode(after.snapshot), 'merged-up-to-1000');
+  const remaining = after.updates.map(u => dec.decode(u)).sort();
+  assert.deepEqual(remaining, ['date-late', 'num-late']);
+
+  const other = await storage.getDocRaw('d-other');
+  assert.equal(other.updates.length, 1);
+  assert.equal(dec.decode(other.updates[0]), 'other');
+  storage.close();
 });

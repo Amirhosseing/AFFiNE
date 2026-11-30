@@ -406,14 +406,14 @@ pub(super) fn render_column_menu_at(
                 });
             }
         }
-        let icon_name = match tag {
-            "ToggleTypeSubmenu" => column_icon_name(current_type),
-            "InsertLeft" | "InsertRight" => "PlusIcon",
-            "MoveLeft" => "ArrowLeftSmallIcon",
-            "MoveRight" => "ArrowRightSmallIcon",
-            "Hide" => "InvisibleIcon",
-            "Delete" => "DeleteIcon",
-            _ => "SquareIcon",
+        let icon = match tag {
+            "ToggleTypeSubmenu" => IconPaint::named(column_icon_name(current_type)),
+            "InsertLeft" | "InsertRight" => IconPaint::from_def(&ui_tokens::icons::PLUS),
+            "MoveLeft" => IconPaint::from_def(&ui_tokens::icons::MOVE_LEFT),
+            "MoveRight" => IconPaint::from_def(&ui_tokens::icons::MOVE_RIGHT),
+            "Hide" => IconPaint::from_def(&ui_tokens::icons::INVISIBLE),
+            "Delete" => IconPaint::from_def(&ui_tokens::icons::DELETE),
+            _ => IconPaint::from_def(&ui_tokens::icons::SQUARE),
         };
         let ink = if is_danger {
             ctx.theme
@@ -424,7 +424,7 @@ pub(super) fn render_column_menu_at(
         };
         prims.push(DatabasePrim::Icon {
             rect: FlowRect::new(row_rect.x + 6.0, row_rect.y + 7.0, 14.0, 14.0),
-            icon: IconPaint::named(icon_name),
+            icon,
             color: if is_danger { ink } else { ctx.palette.icon },
         });
         let label_w = if tag == "ToggleTypeSubmenu" {
@@ -599,5 +599,33 @@ pub(super) fn render_table_select_pills(
             )),
         });
         px_cursor += pill_w + 4.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_menu_move_and_hide_icons_are_non_empty_valid_svgs() {
+        let icons = [
+            (
+                "MoveLeft",
+                IconPaint::from_def(&ui_tokens::icons::MOVE_LEFT),
+            ),
+            (
+                "MoveRight",
+                IconPaint::from_def(&ui_tokens::icons::MOVE_RIGHT),
+            ),
+            ("Hide", IconPaint::from_def(&ui_tokens::icons::INVISIBLE)),
+        ];
+        for (action, icon) in icons {
+            let svg = icon.svg_str();
+            assert!(!svg.is_empty(), "{action} icon svg must not be empty");
+            assert!(svg.starts_with("<svg "), "{action} svg: {svg}");
+            assert!(svg.ends_with("</svg>"), "{action} svg: {svg}");
+            assert!(svg.contains("<path "), "{action} svg missing path: {svg}");
+            assert!(!svg.contains("currentColor"), "{action} svg: {svg}");
+        }
     }
 }

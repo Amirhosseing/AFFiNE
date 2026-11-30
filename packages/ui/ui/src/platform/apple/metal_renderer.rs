@@ -691,10 +691,16 @@ impl MetalRenderer {
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
-        let frame_resources = Cell::new(Some((writer.finish(), surface_textures)));
+        let frame_resources = Cell::new(Some((
+            writer.finish(),
+            surface_textures,
+            self.sprite_atlas.begin_submission(),
+        )));
         let block = RcBlock::new(
             move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                if let Some((instance_buffer, _surface_textures)) = frame_resources.take() {
+                if let Some((instance_buffer, _surface_textures, _atlas_submission)) =
+                    frame_resources.take()
+                {
                     instance_buffer_pool.lock().release(instance_buffer);
                 }
             },
@@ -751,10 +757,19 @@ impl MetalRenderer {
         })
     }
 
-    /// Renders a scene into a new offscreen texture of `size` and reads it
-    /// back, without presenting anything.
+    /// Encodes a scene into a new offscreen texture and returns `(target_texture, command_buffer, uses_shared_storage)`
+    /// without committing the command buffer.
     #[cfg(any(test, feature = "harness"))]
-    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
+    #[allow(clippy::type_complexity)]
+    pub fn encode_offscreen_frame(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<(
+        Retained<ProtocolObject<dyn MTLTexture>>,
+        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        bool,
+    )> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
         }
@@ -781,6 +796,15 @@ impl MetalRenderer {
             .context("allocating offscreen render target")?;
 
         let command_buffer = self.render_frame(scene, &target_texture, size)?;
+        Ok((target_texture, command_buffer, uses_shared_storage))
+    }
+
+    /// Renders a scene into a new offscreen texture of `size` and reads it
+    /// back, without presenting anything.
+    #[cfg(any(test, feature = "harness"))]
+    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
+        let (target_texture, command_buffer, uses_shared_storage) =
+            self.encode_offscreen_frame(scene, size)?;
 
         // Managed textures require an explicit blit synchronize before the CPU
         // can read back the rendered data. Without this, get_bytes returns
@@ -1925,6 +1949,10 @@ impl MetalHeadlessRenderer {
         let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
         let renderer = MetalRenderer::new_headless(instance_buffer_pool)?;
         Ok(Self { renderer })
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut MetalRenderer {
+        &mut self.renderer
     }
 }
 

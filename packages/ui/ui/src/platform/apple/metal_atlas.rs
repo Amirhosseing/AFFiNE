@@ -10,9 +10,20 @@ use objc2_metal::{
     MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::Mutex;
-use std::{borrow::Cow, ptr::NonNull};
+use std::{borrow::Cow, collections::BTreeSet, ptr::NonNull, sync::Arc};
 
 pub struct MetalAtlas(Mutex<AtlasState<MetalAtlasTextures>>);
+
+pub(crate) struct AtlasSubmissionGuard {
+    atlas: Arc<MetalAtlas>,
+    id: u64,
+}
+
+impl Drop for AtlasSubmissionGuard {
+    fn drop(&mut self) {
+        self.atlas.complete_submission(self.id);
+    }
+}
 
 impl MetalAtlas {
     pub(crate) fn new(
@@ -24,7 +35,37 @@ impl MetalAtlas {
             supports_shared_storage,
             monochrome_textures: AtlasTextureList::default(),
             polychrome_textures: AtlasTextureList::default(),
+            next_submission_id: 0,
+            in_flight_submissions: BTreeSet::new(),
+            deferred_removals: Vec::new(),
         })))
+    }
+
+    pub(crate) fn begin_submission(self: &Arc<Self>) -> AtlasSubmissionGuard {
+        let mut state = self.0.lock();
+        state.backend.next_submission_id += 1;
+        let id = state.backend.next_submission_id;
+        state.backend.in_flight_submissions.insert(id);
+        AtlasSubmissionGuard {
+            atlas: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn complete_submission(&self, id: u64) {
+        let mut state = self.0.lock();
+        state.backend.in_flight_submissions.remove(&id);
+        let oldest = state.backend.in_flight_submissions.first().copied();
+        let mut i = 0;
+        while i < state.backend.deferred_removals.len() {
+            let fence_id = state.backend.deferred_removals[i].0;
+            if oldest.is_none_or(|oldest| oldest > fence_id) {
+                let (_, tile) = state.backend.deferred_removals.swap_remove(i);
+                state.backend.reclaim_tile(tile);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Returns the GPU texture backing `id`, or `None` once every tile in it
@@ -44,6 +85,9 @@ struct MetalAtlasTextures {
     supports_shared_storage: bool,
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
+    next_submission_id: u64,
+    in_flight_submissions: BTreeSet<u64>,
+    deferred_removals: Vec<(u64, AtlasTile)>,
 }
 
 impl PlatformAtlas for MetalAtlas {
@@ -77,6 +121,16 @@ impl AtlasBackend for MetalAtlasTextures {
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        if let Some(&fence_id) = self.in_flight_submissions.last() {
+            self.deferred_removals.push((fence_id, tile));
+        } else {
+            self.reclaim_tile(tile);
+        }
+    }
+}
+
+impl MetalAtlasTextures {
+    fn reclaim_tile(&mut self, tile: AtlasTile) {
         let id = tile.texture_id;
 
         let textures = match id.kind {
@@ -103,9 +157,6 @@ impl AtlasBackend for MetalAtlasTextures {
             }
         }
     }
-}
-
-impl MetalAtlasTextures {
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,

@@ -168,7 +168,7 @@ pub(super) fn render_table_view(
         let add_col_rect = FlowRect::new(col_x, y, add_col_w, HEADER_HEIGHT);
         prims.push(DatabasePrim::Icon {
             rect: FlowRect::new(add_col_rect.x + 10.0, add_col_rect.y + 10.0, 14.0, 14.0),
-            icon: IconPaint::named("PlusIcon"),
+            icon: IconPaint::from_def(&ui_tokens::icons::PLUS),
             color: ctx.palette.icon,
         });
         authoring_hits.push(DatabaseAuthoringHit {
@@ -535,10 +535,10 @@ fn render_table_row(
                 };
                 prims.push(DatabasePrim::Icon {
                     rect: FlowRect::new(box_x, cell_rect.y + 8.0, 18.0, 18.0),
-                    icon: IconPaint::named(if checked {
-                        "CheckBoxCheckSolidIcon"
+                    icon: IconPaint::from_def(if checked {
+                        &ui_tokens::icons::CHECKBOX_CHECKED_SOLID
                     } else {
-                        "CheckBoxUnIcon"
+                        &ui_tokens::icons::CHECKBOX_UNCHECKED
                     }),
                     color: if checked {
                         ctx.palette.brand

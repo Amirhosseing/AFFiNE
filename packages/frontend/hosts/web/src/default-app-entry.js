@@ -707,11 +707,11 @@ function attachSelectionOverlayRuntime(host) {
  * @param {{ docId: string, getSnapshot: () => { docId: string, title: string, blocks: Array<{ text: string, depth: number }> } }} docSession
  * @returns {boolean}
  */
-function renderLocalDocScene(host, docSession) {
+function renderLocalDocScene(host, docSession, preloadedSnapshot = null) {
   if (!host?.selectionOverlay?.setScene || !docSession) {
     return false;
   }
-  const snap = docSession.getSnapshot();
+  const snap = preloadedSnapshot ?? docSession.getSnapshot();
   const title = snap.title || snap.docId || 'Untitled';
   const blocks = Array.isArray(snap.blocks) ? snap.blocks : [];
   return host.selectionOverlay.setScene({
@@ -782,11 +782,46 @@ export function resolveInitialOpenDocOptions(search) {
   };
 }
 
+/**
+ * Renders a visible canvas error state when durable `host.openDoc(...)` fails,
+ * keeping permanent DOM strictly limited to `#app-canvas`.
+ *
+ * @param {any} host
+ * @param {string} docId
+ * @param {Error} err
+ * @returns {boolean}
+ */
+function renderLocalDocErrorScene(host, docId, err) {
+  if (!host?.selectionOverlay?.setScene) {
+    return false;
+  }
+  const detail = err?.message || String(err) || 'Failed to load document';
+  return host.selectionOverlay.setScene({
+    theme: 'light',
+    selection: null,
+    paint(ctx, vw, vh) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, vw, vh);
+      ctx.fillStyle = '#991b1b';
+      ctx.fillRect(0, 0, vw, 64);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 16px -apple-system, sans-serif';
+      ctx.fillText(`Unable to open ${docId || 'document'}`, 20, 40);
+      ctx.fillStyle = '#7f1d1d';
+      ctx.font = '400 14px -apple-system, sans-serif';
+      ctx.fillText(detail.slice(0, 160), 20, 96);
+    },
+  });
+}
+
 const host = /** @type {any} */ (
   globalThis.window?.__AFFINE_WEB_HOST__ ?? globalThis.__AFFINE_WEB_HOST__
 );
 
 let firstFrameCleared = false;
+let initialDocLoaded = false;
+/** @type {Error | null} */
+let initialDocError = null;
 if (host) {
   const overlayRuntime = attachSelectionOverlayRuntime(host);
   host.onDispose?.(() => overlayRuntime.dispose());
@@ -804,8 +839,8 @@ if (host) {
       return overlayRuntime.renderCompositeFrame();
     },
   });
-  host.setDocumentRenderHook?.(docSession => {
-    renderLocalDocScene(host, docSession);
+  host.setDocumentRenderHook?.((docSession, snapshot) => {
+    renderLocalDocScene(host, docSession, snapshot ?? null);
   });
   if (host.canvas) {
     firstFrameCleared = await presentFirstFrameClear(
@@ -817,14 +852,25 @@ if (host) {
     );
   }
   if (firstFrameCleared && host.workspaceBound && host.activeDocId) {
-    try {
-      const initialOpenOpts = resolveInitialOpenDocOptions(
-        String(globalThis.window?.location?.search ?? '')
-      );
-      await host.openDoc?.(host.activeDocId, initialOpenOpts);
-    } catch {
-      // Keep first-frame presentation if Wasm hydration is unavailable in minimal mocks.
+    if (typeof host.openDoc === 'function') {
+      try {
+        const initialOpenOpts = resolveInitialOpenDocOptions(
+          String(globalThis.window?.location?.search ?? '')
+        );
+        const docSession = await host.openDoc(
+          host.activeDocId,
+          initialOpenOpts
+        );
+        initialDocLoaded = docSession !== null && docSession !== undefined;
+      } catch (err) {
+        initialDocError = err instanceof Error ? err : new Error(String(err));
+        renderLocalDocErrorScene(host, host.activeDocId, initialDocError);
+      }
+    } else {
+      initialDocLoaded = true;
     }
+  } else if (firstFrameCleared) {
+    initialDocLoaded = true;
   }
   if (firstFrameCleared) {
     host.markFirstFrameReady?.();
@@ -833,4 +879,6 @@ if (host) {
   }
 }
 
-export const defaultAppEntryReady = firstFrameCleared;
+export const defaultAppEntryCanvasReady = firstFrameCleared;
+export const defaultAppEntryDocError = initialDocError;
+export const defaultAppEntryReady = firstFrameCleared && initialDocLoaded;

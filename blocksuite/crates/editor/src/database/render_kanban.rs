@@ -218,7 +218,7 @@ pub(super) fn render_kanban_view(
             let plus_rect = FlowRect::new(plus_x, cy + 1.0, 20.0, 20.0);
             prims.push(DatabasePrim::Icon {
                 rect: FlowRect::new(plus_rect.x + 3.0, plus_rect.y + 3.0, 14.0, 14.0),
-                icon: IconPaint::named("PlusIcon"),
+                icon: IconPaint::from_def(&ui_tokens::icons::PLUS),
                 color: ctx.palette.icon,
             });
             authoring_hits.push(DatabaseAuthoringHit {
@@ -274,7 +274,7 @@ pub(super) fn render_kanban_view(
                 };
                 prims.push(DatabasePrim::Icon {
                     rect: FlowRect::new(icon_x, add_rect.y + 7.0, 14.0, 14.0),
-                    icon: IconPaint::named("PlusIcon"),
+                    icon: IconPaint::from_def(&ui_tokens::icons::PLUS),
                     color: ctx.palette.icon,
                 });
                 let text_x = if ctx.direction.is_rtl() {

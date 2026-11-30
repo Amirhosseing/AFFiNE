@@ -8,7 +8,7 @@
 mod languages;
 mod lexer;
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use ui::Hsla;
 
@@ -125,27 +125,61 @@ pub fn highlight_incremental_range(
 struct CachedHighlight {
     lang: LanguageId,
     text: String,
-    lines: Vec<HighlightedLine>,
+    lines: Arc<[HighlightedLine]>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct BlockHighlightCache {
+    entries: HashMap<String, CachedHighlight>,
+    tick: u64,
+}
+
+impl BlockHighlightCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn evict_lru_if_full(&mut self) {
+        if self.entries.len() < MAX_HIGHLIGHT_CACHE_ENTRIES {
+            return;
+        }
+        if let Some(oldest_key) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+    }
 }
 
 const MAX_HIGHLIGHT_CACHE_ENTRIES: usize = 128;
 
 thread_local! {
-    static BLOCK_HIGHLIGHT_CACHE: std::cell::RefCell<std::collections::HashMap<String, CachedHighlight>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static BLOCK_HIGHLIGHT_CACHE: std::cell::RefCell<BlockHighlightCache> =
+        std::cell::RefCell::new(BlockHighlightCache::default());
 }
 
-/// Highlight a code block by `block_id`, using [`highlight_incremental`] when the same
-/// block's text is edited without changing language.
-pub fn highlight_block_cached(block_id: &str, language: &str, text: &str) -> Vec<HighlightedLine> {
+/// Highlight a code block by `block_id`, returning a shared [`Arc<[HighlightedLine]>`]
+/// with exact source-text verification, incremental line convergence, and bounded LRU eviction.
+pub fn highlight_block_cached(
+    block_id: &str,
+    language: &str,
+    text: &str,
+) -> Arc<[HighlightedLine]> {
     let lang = resolve_language(language);
     BLOCK_HIGHLIGHT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(entry) = cache.get_mut(block_id)
+        let tick = cache.next_tick();
+        if let Some(entry) = cache.entries.get_mut(block_id)
             && entry.lang == lang
         {
+            entry.last_used = tick;
             if entry.text == text {
-                return entry.lines.clone();
+                return Arc::clone(&entry.lines);
             }
             let prev_lines: Vec<&str> = entry.text.split('\n').collect();
             let new_lines: Vec<&str> = text.split('\n').collect();
@@ -163,32 +197,34 @@ pub fn highlight_block_cached(block_id: &str, language: &str, text: &str) -> Vec
                     .rposition(|(a, b)| a != b)
                     .unwrap_or(first_changed)
             };
+            let mut buf: Vec<HighlightedLine> = entry.lines.to_vec();
             if first_changed < new_lines.len() {
                 highlight_incremental_range(
                     language,
                     &new_lines,
-                    &mut entry.lines,
+                    &mut buf,
                     first_changed,
                     last_changed,
                 );
             } else {
-                entry.lines.truncate(new_lines.len());
+                buf.truncate(new_lines.len());
             }
+            let shared: Arc<[HighlightedLine]> = Arc::from(buf);
             entry.text.clear();
             entry.text.push_str(text);
-            return entry.lines.clone();
+            entry.lines = Arc::clone(&shared);
+            return shared;
         }
 
-        if cache.len() >= MAX_HIGHLIGHT_CACHE_ENTRIES {
-            cache.clear();
-        }
-        let lines = highlight_document(language, text);
-        cache.insert(
+        cache.evict_lru_if_full();
+        let lines: Arc<[HighlightedLine]> = Arc::from(highlight_document(language, text));
+        cache.entries.insert(
             block_id.to_string(),
             CachedHighlight {
                 lang,
                 text: text.to_string(),
-                lines: lines.clone(),
+                lines: Arc::clone(&lines),
+                last_used: tick,
             },
         );
         lines
@@ -356,14 +392,32 @@ mod tests {
         let v1 = "/* comment */\nfn a() {}\nlet x = 1;\nlet y = 2;";
         let v2 = "/* comment */\nfn a() {}\nlet x = 42;\nlet y = 2;";
         let first = highlight_block_cached(block_id, "rust", v1);
+        let first_hit = highlight_block_cached(block_id, "rust", v1);
+        assert!(
+            Arc::ptr_eq(&first, &first_hit),
+            "cache hit must share Arc without cloning"
+        );
         let second = highlight_block_cached(block_id, "rust", v2);
         let expected = highlight_document("rust", v2);
         assert_eq!(first.len(), 4);
-        assert_eq!(second, expected);
+        assert_eq!(second.as_ref(), expected.as_slice());
 
         // Simultaneous non-contiguous edit on lines 0 and 2 while line 1 is unchanged.
         let v3 = "let alpha = \"hi\";\nfn a() {}\nconst Z: usize = 99;\nlet y = 2;";
         let third = highlight_block_cached(block_id, "rust", v3);
-        assert_eq!(third, highlight_document("rust", v3));
+        assert_eq!(third.as_ref(), highlight_document("rust", v3).as_slice());
+
+        // Bounded LRU eviction: inserting > 128 entries keeps hot entries warm instead of clearing all.
+        let hot_id = "test-code-block-lru-hot";
+        let hot = highlight_block_cached(hot_id, "rust", "let hot = 1;");
+        for i in 0..MAX_HIGHLIGHT_CACHE_ENTRIES + 8 {
+            let _ = highlight_block_cached(&format!("test-lru-filler-{i}"), "rust", "let x = 0;");
+            let _ = highlight_block_cached(hot_id, "rust", "let hot = 1;");
+        }
+        let hot_after = highlight_block_cached(hot_id, "rust", "let hot = 1;");
+        assert!(
+            Arc::ptr_eq(&hot, &hot_after),
+            "hot entry must survive bounded LRU eviction"
+        );
     }
 }

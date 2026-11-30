@@ -1,12 +1,15 @@
 //! Pure Filter and Sort evaluation for `affine:database` views, aligned with
 //! `0.27.5` `core/filter/filter-fn/*.ts` and `core/sort/eval.ts`.
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use blocksuite_playground_doc::read::{DatabaseCellValue, DatabaseData, DatabaseRow};
 use serde_json::Value as JsonValue;
 
-use super::resolve_rich_text_query;
+use super::{
+    resolve_rich_text_query,
+    sort_key::{parse_active_sort_rules, sort_row_refs_with_rules},
+};
 
 #[cfg(test)]
 pub(crate) fn eval_database_filter(
@@ -261,286 +264,12 @@ pub fn sort_database_rows_with_titles(
     data: &DatabaseData,
     page_titles: &BTreeMap<String, String>,
 ) -> Vec<DatabaseRow> {
-    let mut out = rows.to_vec();
-    let Some(rules) = sort
-        .and_then(|s| s.get("sortBy"))
-        .and_then(JsonValue::as_array)
-        .filter(|list| !list.is_empty())
-    else {
-        return out;
-    };
-    let parsed: Vec<(&str, bool)> = rules
-        .iter()
-        .filter_map(|rule| {
-            let col_id = rule
-                .get("ref")
-                .and_then(|r| r.get("name"))
-                .and_then(JsonValue::as_str)?;
-            let desc = rule
-                .get("desc")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
-            Some((col_id, desc))
-        })
-        .collect();
-    if parsed.is_empty() {
-        return out;
+    let rules = parse_active_sort_rules(sort);
+    if rows.len() < 2 || rules.is_empty() {
+        return rows.to_vec();
     }
-    stable_merge_sort(&mut out, |a, b| {
-        for &(col_id, desc) in &parsed {
-            let ord = compare_row_cells_with_direction(data, a, b, col_id, desc, page_titles);
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-        Ordering::Equal
-    });
-    out
-}
-
-/// Deterministic stable merge sort mirroring ECMAScript `Array.prototype.sort` (never panicking
-/// under Rust `slice::sort_by` strict-weak-order checks when `0.27.5` `compareList` returns `0`
-/// on matching shorter dot-separated prefixes).
-fn stable_merge_sort<T: Clone>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
-    let n = items.len();
-    if n < 2 {
-        return;
-    }
-    let mut buf = items.to_vec();
-    let mut width = 1_usize;
-    while width < n {
-        let mut left = 0_usize;
-        while left < n {
-            let mid = (left + width).min(n);
-            let right = (left + 2 * width).min(n);
-            let (mut i, mut j, mut k) = (left, mid, left);
-            while i < mid && j < right {
-                if cmp(&items[i], &items[j]) != Ordering::Greater {
-                    buf[k] = items[i].clone();
-                    i += 1;
-                } else {
-                    buf[k] = items[j].clone();
-                    j += 1;
-                }
-                k += 1;
-            }
-            while i < mid {
-                buf[k] = items[i].clone();
-                i += 1;
-                k += 1;
-            }
-            while j < right {
-                buf[k] = items[j].clone();
-                j += 1;
-                k += 1;
-            }
-            left += 2 * width;
-        }
-        items.clone_from_slice(&buf);
-        width *= 2;
-    }
-}
-
-fn compare_row_cells_with_direction(
-    data: &DatabaseData,
-    a: &DatabaseRow,
-    b: &DatabaseRow,
-    col_id: &str,
-    desc: bool,
-    page_titles: &BTreeMap<String, String>,
-) -> Ordering {
-    let col = data.columns.iter().find(|c| c.id == col_id);
-    let col_type = if col_id == "title" {
-        "title"
-    } else {
-        col.map_or("rich-text", |c| c.column_type.as_str())
-    };
-    let va = data.cells.get(&(a.row_id.clone(), col_id.to_string()));
-    let vb = data.cells.get(&(b.row_id.clone(), col_id.to_string()));
-
-    let ord_opt: Option<Ordering> = match col_type {
-        "number" | "progress" | "date" => compare_option_values(
-            va.and_then(DatabaseCellValue::as_f64),
-            vb.and_then(DatabaseCellValue::as_f64),
-            |x, y| x.total_cmp(&y),
-            desc,
-        ),
-        "created-time" => {
-            let na = va
-                .and_then(DatabaseCellValue::as_f64)
-                .or(a.created_at.map(|ms| ms as f64));
-            let nb = vb
-                .and_then(DatabaseCellValue::as_f64)
-                .or(b.created_at.map(|ms| ms as f64));
-            compare_option_values(na, nb, |x, y| x.total_cmp(&y), desc)
-        }
-        "checkbox" => {
-            let ba = va.and_then(DatabaseCellValue::as_bool).unwrap_or(false);
-            let bb = vb.and_then(DatabaseCellValue::as_bool).unwrap_or(false);
-            let ord = (ba as u8).cmp(&(bb as u8));
-            Some(if desc { ord.reverse() } else { ord })
-        }
-        "select" => {
-            let sa = va.and_then(|v| match v {
-                DatabaseCellValue::Text(s) if !s.is_empty() => Some(s.as_str()),
-                _ => None,
-            });
-            let sb = vb.and_then(|v| match v {
-                DatabaseCellValue::Text(s) if !s.is_empty() => Some(s.as_str()),
-                _ => None,
-            });
-            let options = col.map(|c| c.select_options()).unwrap_or_default();
-            let idx = |id: &str| {
-                options
-                    .iter()
-                    .position(|o| o.id == id)
-                    .map_or(-1_isize, |i| i as isize)
-            };
-            compare_option_values(sa, sb, |x, y| idx(x).cmp(&idx(y)), desc)
-        }
-        "multi-select" => {
-            let la = va
-                .map(DatabaseCellValue::as_string_list)
-                .filter(|v| !v.is_empty());
-            let lb = vb
-                .map(DatabaseCellValue::as_string_list)
-                .filter(|v| !v.is_empty());
-            let options = col.map(|c| c.select_options()).unwrap_or_default();
-            let idx = |id: &str| {
-                options
-                    .iter()
-                    .position(|o| o.id == id)
-                    .map_or(-1_isize, |i| i as isize)
-            };
-            compare_option_values(
-                la,
-                lb,
-                |x, y| {
-                    for (xi, yi) in x.iter().zip(y.iter()) {
-                        let o = idx(xi).cmp(&idx(yi));
-                        if o != Ordering::Equal {
-                            return o;
-                        }
-                    }
-                    x.len().cmp(&y.len())
-                },
-                desc,
-            )
-        }
-        _ => {
-            let ta = row_cell_text_with_titles(data, a, col_id, page_titles);
-            let tb = row_cell_text_with_titles(data, b, col_id, page_titles);
-            compare_option_values(
-                (!ta.is_empty()).then_some(ta),
-                (!tb.is_empty()).then_some(tb),
-                |x, y| compare_sort_string(&x, &y),
-                desc,
-            )
-        }
-    };
-    ord_opt.unwrap_or(Ordering::Equal)
-}
-
-fn compare_option_values<T>(
-    a: Option<T>,
-    b: Option<T>,
-    cmp: impl FnOnce(T, T) -> Ordering,
-    desc: bool,
-) -> Option<Ordering> {
-    match (a, b) {
-        (None, None) => Some(Ordering::Equal),
-        (None, Some(_)) => Some(Ordering::Greater),
-        (Some(_), None) => Some(Ordering::Less),
-        (Some(va), Some(vb)) => {
-            let ord = cmp(va, vb);
-            Some(if desc { ord.reverse() } else { ord })
-        }
-    }
-}
-
-/// Aligns with `0.27.5` `core/sort/eval.ts` `compareString` & `compareList`:
-/// dot-separated segments, lowercase, JS `Number.parseInt(low)` prefix integers
-/// (including `0x`/`0X` hex prefixes) sort before non-numeric segments, NFD canonical
-/// base-before-diacritic collation aligns `"École"` == `"E\u{0301}cole"` and `"École"` < `"Zulu"`,
-/// and matching shorter prefixes return `Ordering::Equal` (`compareList` line 48).
-fn compare_sort_string(a: &str, b: &str) -> Ordering {
-    for (sa, sb) in a.split('.').zip(b.split('.')) {
-        let la = sa.to_lowercase();
-        let lb = sb.to_lowercase();
-        let ord = match (js_parse_int_prefix(&la), js_parse_int_prefix(&lb)) {
-            (Some(na), Some(nb)) => na
-                .total_cmp(&nb)
-                .then_with(|| compare_nfd_collation(&la, &lb)),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => compare_nfd_collation(&la, &lb),
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
-}
-
-fn is_combining_diacritic(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-    )
-}
-
-fn compare_nfd_collation(la: &str, lb: &str) -> Ordering {
-    use unicode_normalization::UnicodeNormalization as _;
-    let primary = la
-        .nfd()
-        .filter(|&c| !is_combining_diacritic(c))
-        .cmp(lb.nfd().filter(|&c| !is_combining_diacritic(c)));
-    if primary != Ordering::Equal {
-        return primary;
-    }
-    la.nfd().cmp(lb.nfd())
-}
-
-fn js_parse_int_prefix(s: &str) -> Option<f64> {
-    let trimmed = s.trim_start();
-    let bytes = trimmed.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let (sign, mut i) = match bytes[0] {
-        b'-' => (-1.0_f64, 1_usize),
-        b'+' => (1.0_f64, 1_usize),
-        _ => (1.0_f64, 0_usize),
-    };
-    let (radix, digit_pred): (f64, fn(u8) -> Option<u8>) =
-        if i + 2 <= bytes.len() && bytes[i] == b'0' && matches!(bytes[i + 1], b'x' | b'X') {
-            i += 2;
-            (16.0, |b| match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            })
-        } else {
-            (10.0, |b| b.is_ascii_digit().then(|| b - b'0'))
-        };
-    let start = i;
-    let mut acc = 0.0_f64;
-    while i < bytes.len() {
-        let Some(d) = digit_pred(bytes[i]) else {
-            break;
-        };
-        acc = acc * radix + f64::from(d);
-        i += 1;
-    }
-    if i == start {
-        return None;
-    }
-    Some(if acc == 0.0 { 0.0 } else { sign * acc })
+    let refs: Vec<&DatabaseRow> = rows.iter().collect();
+    sort_row_refs_with_rules(&refs, &rules, data, page_titles)
 }
 
 pub(super) fn row_cell_text_with_titles(
@@ -571,7 +300,10 @@ pub(super) fn row_cell_text_with_titles(
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+
     use super::*;
+    use crate::database::sort_key::compare_sort_string;
     use blocksuite_playground_doc::read::{DatabaseColumn, RichText};
     use serde_json::json;
     use std::collections::BTreeMap;

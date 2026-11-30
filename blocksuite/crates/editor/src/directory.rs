@@ -390,6 +390,10 @@ impl InMemoryDocDirectory {
         self.snapshots.insert(id, snapshot);
     }
 
+    pub fn clear_doc_snapshot(&mut self, doc_id: &str) {
+        self.snapshots.remove(&EditorDocId::new(doc_id));
+    }
+
     /// Synchronizes the directory's documents with `docs` while preserving `next_id`,
     /// existing `intents` entries whose target documents remain present, and existing
     /// `mode` / non-zero `updated_at_ms` metadata.

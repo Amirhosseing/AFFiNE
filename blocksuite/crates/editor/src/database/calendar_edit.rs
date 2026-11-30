@@ -135,7 +135,7 @@ pub(super) fn render_calendar_day_controls(
         });
         prims.push(DatabasePrim::Icon {
             rect: FlowRect::new(plus_rect.x + 3.0, plus_rect.y + 3.0, 12.0, 12.0),
-            icon: crate::theme::IconPaint::named("PlusIcon"),
+            icon: crate::theme::IconPaint::from_def(&ui_tokens::icons::PLUS),
             color: ctx.palette.brand,
         });
         authoring_hits.push(DatabaseAuthoringHit {

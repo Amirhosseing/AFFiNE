@@ -73,6 +73,10 @@ const CORE_ICONS = [
   ['ZOOM_OUT', 'ZoomDownIcon'],
   ['PLUS', 'PlusIcon'],
   ['MINUS', 'MinusIcon'],
+  // Database column menu
+  ['MOVE_LEFT', 'MoveLeftIcon'],
+  ['MOVE_RIGHT', 'MoveRightIcon'],
+  ['INVISIBLE', 'InvisibleIcon'],
 ];
 
 /**
@@ -660,6 +664,30 @@ function parseSvgAttributes(tagText) {
   return attrs;
 }
 
+function buildMonochromeIconSvg(viewBox, paths) {
+  let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}" fill="none">`;
+  for (const p of paths) {
+    svg += `<path d="${p.d}"`;
+    const attr = (name, value) => {
+      if (value) {
+        svg += ` ${name}="${value}"`;
+      }
+    };
+    attr('fill', p.fill === '' || p.fill === 'currentColor' ? '#000' : p.fill);
+    attr('fill-rule', p.fill_rule);
+    attr('clip-rule', p.clip_rule);
+    attr('stroke', p.stroke === 'currentColor' ? '#000' : p.stroke);
+    attr('stroke-linecap', p.stroke_linecap);
+    attr('stroke-linejoin', p.stroke_linejoin);
+    if (p.stroke_width > 0) {
+      svg += ` stroke-width="${p.stroke_width}"`;
+    }
+    svg += '/>';
+  }
+  svg += '</svg>';
+  return svg;
+}
+
 function generateIconsRs(nodeModulesDir) {
   const iconsPkg = JSON.parse(
     fs.readFileSync(
@@ -737,6 +765,7 @@ function generateIconsRs(nodeModulesDir) {
       rustConstName,
       exportName,
       viewBox,
+      svg: buildMonochromeIconSvg(viewBox, paths),
       paths,
     });
   }
@@ -745,29 +774,10 @@ function generateIconsRs(nodeModulesDir) {
     cmpCodeUnit(a.exportName, b.exportName)
   );
 
-  const renderIconDef = item => {
-    const pathLines = item.paths
-      .map(
-        p =>
-          `        IconPath { d: ${rustStr(p.d)}, fill_rule: ${rustStr(
-            p.fill_rule
-          )}, clip_rule: ${rustStr(p.clip_rule)}, fill: ${rustStr(
-            p.fill
-          )}, stroke: ${rustStr(p.stroke)}, stroke_width: ${formatF32(
-            p.stroke_width
-          )}, stroke_linecap: ${rustStr(
-            p.stroke_linecap
-          )}, stroke_linejoin: ${rustStr(p.stroke_linejoin)} },`
-      )
-      .join('\n');
-    return `IconDef {
+  const renderIconDef = item => `IconDef {
     name: ${rustStr(item.exportName)},
-    view_box: ${rustStr(item.viewBox)},
-    paths: &[
-${pathLines}
-    ],
+    svg: ${rustStr(item.svg)},
 }`;
-  };
 
   const constDefs = extracted
     .map(
@@ -784,23 +794,10 @@ ${pathLines}
 // Source: @blocksuite/icons@${iconsPkg.version} (dist/lit.mjs)
 // Do not edit manually; regenerate with extract-tokens.mjs.
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct IconPath {
-    pub d: &'static str,
-    pub fill_rule: &'static str,
-    pub clip_rule: &'static str,
-    pub fill: &'static str,
-    pub stroke: &'static str,
-    pub stroke_width: f32,
-    pub stroke_linecap: &'static str,
-    pub stroke_linejoin: &'static str,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IconDef {
     pub name: &'static str,
-    pub view_box: &'static str,
-    pub paths: &'static [IconPath],
+    pub svg: &'static str,
 }
 
 ${constDefs}
@@ -832,24 +829,35 @@ mod tests {
         }
         for icon in ALL_ICONS {
             assert_eq!(icon_by_name(icon.name), Some(icon));
+            assert!(icon.svg.starts_with("<svg "), "invalid svg for {}", icon.name);
+            assert!(icon.svg.ends_with("</svg>"), "unclosed svg for {}", icon.name);
+            assert!(icon.svg.contains("<path "), "missing path in {}", icon.name);
+            assert!(!icon.svg.contains("currentColor"), "unresolved currentColor in {}", icon.name);
         }
         assert_eq!(icon_by_name("LinkIcon"), Some(&LINK));
         assert_eq!(icon_by_name("LinkedPageIcon"), Some(&LINKED_PAGE));
+        assert_eq!(icon_by_name("MoveLeftIcon"), Some(&MOVE_LEFT));
+        assert_eq!(icon_by_name("MoveRightIcon"), Some(&MOVE_RIGHT));
+        assert_eq!(icon_by_name("InvisibleIcon"), Some(&INVISIBLE));
     }
 
     #[test]
     fn drag_handle_preserves_inherited_fill_none_and_stroke_attributes() {
-        assert!(!DRAG_HANDLE.paths.is_empty());
-        let stroked: Vec<&IconPath> = DRAG_HANDLE
-            .paths
-            .iter()
-            .filter(|p| !p.stroke.is_empty())
-            .collect();
-        assert!(!stroked.is_empty(), "DRAG_HANDLE must contain stroked paths");
-        for path in stroked {
-            assert_eq!(path.fill, "none");
-            assert!((path.stroke_width - 0.5).abs() < 1e-6);
-        }
+        assert!(
+            DRAG_HANDLE.svg.contains(r#"fill="none""#),
+            "DRAG_HANDLE must preserve inherited fill=none: {}",
+            DRAG_HANDLE.svg
+        );
+        assert!(
+            DRAG_HANDLE.svg.contains(r##"stroke="#000""##),
+            "DRAG_HANDLE must contain stroked paths: {}",
+            DRAG_HANDLE.svg
+        );
+        assert!(
+            DRAG_HANDLE.svg.contains(r#"stroke-width="0.5""#),
+            "DRAG_HANDLE must preserve stroke-width=0.5: {}",
+            DRAG_HANDLE.svg
+        );
     }
 }
 `;

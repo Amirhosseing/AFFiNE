@@ -19,6 +19,7 @@ mod render_kanban;
 mod render_kanban_card;
 mod render_table;
 mod render_types;
+mod sort_key;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -438,17 +439,22 @@ pub fn filter_and_sort_view_rows(
     data: &blocksuite_playground_doc::read::DatabaseData,
     page_titles: &std::collections::BTreeMap<String, String>,
 ) -> Vec<blocksuite_playground_doc::read::DatabaseRow> {
-    let filtered: Vec<blocksuite_playground_doc::read::DatabaseRow> = data
-        .rows
-        .iter()
-        .filter(|row| {
-            view.filter
-                .as_ref()
-                .is_none_or(|f| eval_database_filter_with_titles(f, data, row, page_titles))
-        })
-        .cloned()
-        .collect();
-    sort_database_rows_with_titles(&filtered, view.sort.as_ref(), data, page_titles)
+    let sort_rules = sort_key::parse_active_sort_rules(view.sort.as_ref());
+    if view.filter.is_none() && sort_rules.is_empty() {
+        return data.rows.clone();
+    }
+    let filtered: Vec<&blocksuite_playground_doc::read::DatabaseRow> = match view.filter.as_ref() {
+        Some(f) => data
+            .rows
+            .iter()
+            .filter(|row| eval_database_filter_with_titles(f, data, row, page_titles))
+            .collect(),
+        None => data.rows.iter().collect(),
+    };
+    if sort_rules.is_empty() {
+        return filtered.into_iter().cloned().collect();
+    }
+    sort_key::sort_row_refs_with_rules(&filtered, &sort_rules, data, page_titles)
 }
 
 /// Resolve `(group_by, visible_buckets, full_unfiltered_buckets)` for `view` from the single

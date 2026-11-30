@@ -1,17 +1,17 @@
 //! WebAssembly `#[wasm_bindgen]` CRDT exports served directly from the main `playground`
 //! bundle, eliminating any redundant standalone `crdt-codec.wasm`.
 
-use std::collections::BTreeSet;
-
 use blocksuite_playground_doc::{
     client_id_from_seed, crdt_v1,
-    read::{BlockContent, BlockNode, NoteDisplayMode},
     schema::{BlockSpec, ParagraphType},
     session::PageDocSession,
     validate_client_id,
 };
-use serde::Serialize;
 use wasm_bindgen::{JsCast, prelude::*};
+
+use crate::wasm_crdt_core::{
+    append_paragraph_core, append_paragraph_with_snapshot_core, read_local_doc_snapshot_json,
+};
 
 fn collect_byte_frames(frames: &js_sys::Array) -> Result<Vec<Vec<u8>>, JsValue> {
     let len = frames.length();
@@ -49,76 +49,6 @@ pub fn extract_subdoc_ids(frames: js_sys::Array) -> Result<js_sys::Array, JsValu
         out.set(idx as u32, JsValue::from_str(&guid));
     }
     Ok(out)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SnapshotBlockDto {
-    id: String,
-    flavour: String,
-    text: String,
-    depth: usize,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LocalDocSnapshotDto {
-    doc_id: String,
-    title: String,
-    paragraphs: Vec<String>,
-    blocks: Vec<SnapshotBlockDto>,
-}
-
-fn is_visible_page_note(node: &BlockNode) -> bool {
-    matches!(
-        &node.content,
-        BlockContent::Note {
-            display_mode,
-            hidden,
-            ..
-        } if !*hidden && *display_mode != NoteDisplayMode::EdgelessOnly
-    )
-}
-
-fn node_plain_text(node: &BlockNode) -> Option<&str> {
-    match &node.content {
-        BlockContent::Paragraph { text, .. }
-        | BlockContent::List { text, .. }
-        | BlockContent::Callout { text, .. } => Some(text.plain.as_str()),
-        BlockContent::Code { text, .. } => Some(text.as_str()),
-        _ => None,
-    }
-}
-
-fn collect_note_children(
-    node: &BlockNode,
-    depth: usize,
-    visited: &mut BTreeSet<String>,
-    paragraphs: &mut Vec<String>,
-    blocks: &mut Vec<SnapshotBlockDto>,
-) {
-    for child in &node.children {
-        if !visited.insert(child.id.clone()) {
-            continue;
-        }
-        if let Some(text) = node_plain_text(child) {
-            paragraphs.push(text.to_string());
-            blocks.push(SnapshotBlockDto {
-                id: child.id.clone(),
-                flavour: child.flavour.clone(),
-                text: text.to_string(),
-                depth,
-            });
-        }
-        collect_note_children(child, depth + 1, visited, paragraphs, blocks);
-    }
-}
-
-fn collect_all_block_ids(node: &BlockNode, ids: &mut BTreeSet<String>) {
-    ids.insert(node.id.clone());
-    for child in &node.children {
-        collect_all_block_ids(child, ids);
-    }
 }
 
 /// Live WebAssembly BlockSuite document session backed by `PageDocSession` (`y-octo`).
@@ -161,44 +91,8 @@ impl WasmLocalDocSession {
     }
 
     pub fn read_snapshot_json(&self) -> Result<String, JsValue> {
-        let snapshot = self
-            .session
-            .read_page_snapshot()
-            .map_err(|err| JsValue::from_str(&err.to_string()))?;
-        let mut title = String::new();
-        let mut paragraphs = Vec::new();
-        let mut blocks = Vec::new();
-        let mut visited = BTreeSet::new();
-
-        let mut page_roots: Vec<&BlockNode> = Vec::new();
-        if let Some(root) = snapshot.root.as_ref() {
-            page_roots.push(root);
-        }
-        for node in &snapshot.detached {
-            if matches!(node.content, BlockContent::Page { .. }) {
-                page_roots.push(node);
-            }
-        }
-        for page in page_roots {
-            if title.is_empty()
-                && let BlockContent::Page { title: page_title } = &page.content
-            {
-                title = page_title.plain.clone();
-            }
-            for child in &page.children {
-                if is_visible_page_note(child) && visited.insert(child.id.clone()) {
-                    collect_note_children(child, 0, &mut visited, &mut paragraphs, &mut blocks);
-                }
-            }
-        }
-
-        serde_json::to_string(&LocalDocSnapshotDto {
-            doc_id: self.doc_id.clone(),
-            title,
-            paragraphs,
-            blocks,
-        })
-        .map_err(|err| JsValue::from_str(&err.to_string()))
+        read_local_doc_snapshot_json(&self.doc_id, &self.session)
+            .map_err(|err| JsValue::from_str(&err))
     }
 
     pub fn append_paragraph(
@@ -206,77 +100,44 @@ impl WasmLocalDocSession {
         text: String,
         now_ms: f64,
     ) -> Result<js_sys::Uint8Array, JsValue> {
-        let ts = if now_ms.is_finite() && now_ms > 0.0 {
-            now_ms as u64
-        } else {
-            1
-        };
-        let prev_sv = self
-            .session
-            .encode_state_vector_v1()
-            .map_err(|err| JsValue::from_str(&err.to_string()))?;
-        let snapshot = self
-            .session
-            .read_page_snapshot()
-            .map_err(|err| JsValue::from_str(&err.to_string()))?;
-
-        let mut existing_ids = BTreeSet::new();
-        if let Some(root) = snapshot.root.as_ref() {
-            collect_all_block_ids(root, &mut existing_ids);
-        }
-        for node in &snapshot.detached {
-            collect_all_block_ids(node, &mut existing_ids);
-        }
-
-        let mut target_note_id: Option<String> = None;
-        if let Some(root) = snapshot.root.as_ref() {
-            for child in &root.children {
-                if is_visible_page_note(child) {
-                    target_note_id = Some(child.id.clone());
-                }
-            }
-        }
-
-        let Some(note_id) = target_note_id else {
-            return Err(JsValue::from_str(&format!(
-                "Document '{}' has no initialized page note block",
-                self.doc_id
-            )));
-        };
-
-        self.edit_seq += 1;
-        let mut para_id = format!(
-            "para-native-{}-{ts}-{}",
-            self.session.client_id(),
-            self.edit_seq
-        );
-        while existing_ids.contains(&para_id) {
-            self.edit_seq += 1;
-            para_id = format!(
-                "para-native-{}-{ts}-{}",
-                self.session.client_id(),
-                self.edit_seq
-            );
-        }
-
-        self.session
-            .add_block(
-                para_id,
-                BlockSpec::Paragraph {
-                    paragraph_type: ParagraphType::Text,
-                    text,
-                },
-                Some(&note_id),
-                None,
-                ts,
-            )
-            .map_err(|err| JsValue::from_str(&err.to_string()))?;
-
-        let delta = self
-            .session
-            .encode_diff_v1(&prev_sv)
-            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let delta = append_paragraph_core(
+            &self.doc_id,
+            &mut self.session,
+            &mut self.edit_seq,
+            text,
+            now_ms,
+        )
+        .map_err(|err| JsValue::from_str(&err))?;
         Ok(js_sys::Uint8Array::from(delta.as_slice()))
+    }
+
+    /// Append a paragraph and return `{ delta: Uint8Array, snapshotJson: string }` in a single
+    /// snapshot read, avoiding redundant tree reads and JSON parses in the Web host.
+    pub fn append_paragraph_with_snapshot(
+        &mut self,
+        text: String,
+        now_ms: f64,
+    ) -> Result<js_sys::Object, JsValue> {
+        let (delta, snapshot_json) = append_paragraph_with_snapshot_core(
+            &self.doc_id,
+            &mut self.session,
+            &mut self.edit_seq,
+            text,
+            now_ms,
+        )
+        .map_err(|err| JsValue::from_str(&err))?;
+        let result = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &result,
+            &JsValue::from_str("delta"),
+            &js_sys::Uint8Array::from(delta.as_slice()).into(),
+        )?;
+        js_sys::Reflect::set(
+            &result,
+            &JsValue::from_str("snapshotJson"),
+            &JsValue::from_str(&snapshot_json),
+        )?;
+        Ok(result)
     }
 
     /// Initializes an empty `WasmLocalDocSession` with the canonical BlockSuite page tree

@@ -4265,6 +4265,10 @@ void test('openDoc and appendParagraph share pendingWrites barrier, retry failed
       this.paragraphs.push(text);
       return new TextEncoder().encode(`delta:${this.docId}:${text}`);
     }
+    append_paragraph_with_snapshot(text) {
+      const delta = this.append_paragraph(text);
+      return { delta, snapshotJson: this.read_snapshot_json() };
+    }
     initialize_page(title, firstParagraph) {
       if (this.paragraphs.length > 0) {
         throw new Error(
@@ -4957,9 +4961,117 @@ void test('openDoc and appendParagraph share pendingWrites barrier, retry failed
   const missingWasm = createdSessions.find(s => s.docId === 'doc-missing');
   assert.equal(missingWasm?.freed, 1);
 
+  // Verify getSnapshot() returns a defensive clone so caller mutation cannot poison cache.
+  const snapCopy = restoredFast.getSnapshot();
+  snapCopy.paragraphs.push('mutated-by-caller');
+  assert.ok(
+    !restoredFast.getSnapshot().paragraphs.includes('mutated-by-caller'),
+    'getSnapshot must isolate cached snapshot from caller mutation'
+  );
+
   fastSession.dispose();
   fastSession.dispose();
   host.dispose();
   const fastWasm = createdSessions.find(s => s.docId === 'doc-fast');
   assert.equal(fastWasm?.freed, 1);
+});
+
+void test('default-app-entry distinguishes canvas clear from openDoc failure and null openDoc result', async () => {
+  const prevWin = globalThis.window;
+  const prevHost = globalThis.__AFFINE_WEB_HOST__;
+  const prevDoc = globalThis.document;
+  const runCase = async (tag, openDocImpl) => {
+    const drawnText = [];
+    const fake2dCtx = {
+      fillStyle: '',
+      font: '',
+      setTransform() {},
+      save() {},
+      restore() {},
+      fillRect() {},
+      clearRect() {},
+      drawImage() {},
+      fillText(text) {
+        drawnText.push(String(text));
+      },
+      measureText(text) {
+        return { width: String(text).length * 8 };
+      },
+    };
+    const fakeCanvas = {
+      id: 'app-canvas',
+      width: 390,
+      height: 844,
+      getContext(kind) {
+        return kind === '2d' ? fake2dCtx : null;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 390, height: 844 };
+      },
+    };
+    let firstFrameReadyCalled = false;
+    const mockHost = {
+      canvas: fakeCanvas,
+      workspaceBound: true,
+      activeDocId: `doc-${tag}`,
+      onDispose() {},
+      bindCanvas() {},
+      setGraphicsRecoveryHooks() {},
+      setDocumentRenderHook() {},
+      setSelectionOverlayActive() {},
+      markFirstFrameReady() {
+        firstFrameReadyCalled = true;
+      },
+      openDoc: openDocImpl,
+    };
+    globalThis.document = {
+      createElement(elTag) {
+        return elTag === 'canvas'
+          ? { width: 390, height: 844, getContext: () => fake2dCtx }
+          : {};
+      },
+    };
+    globalThis.window = {
+      __AFFINE_WEB_HOST__: mockHost,
+      location: { search: '' },
+      devicePixelRatio: 1,
+      innerWidth: 390,
+      innerHeight: 844,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.__AFFINE_WEB_HOST__ = mockHost;
+    const entry = await import(`../src/default-app-entry.js?case=${tag}`);
+    return { entry, drawnText, firstFrameReadyCalled };
+  };
+
+  try {
+    const errCase = await runCase('broken', async () => {
+      throw new Error('corrupt-idb-payload');
+    });
+    assert.equal(errCase.entry.defaultAppEntryCanvasReady, true);
+    assert.equal(errCase.firstFrameReadyCalled, true);
+    assert.equal(errCase.entry.defaultAppEntryReady, false);
+    assert.match(
+      errCase.entry.defaultAppEntryDocError?.message ?? '',
+      /corrupt-idb-payload/
+    );
+    assert.ok(
+      errCase.drawnText.some(t => t.includes('doc-broken')) &&
+        errCase.drawnText.some(t => t.includes('corrupt-idb-payload')),
+      `expected error scene on canvas, got ${JSON.stringify(errCase.drawnText)}`
+    );
+
+    const nullCase = await runCase('missing', async () => null);
+    assert.equal(nullCase.entry.defaultAppEntryCanvasReady, true);
+    assert.equal(nullCase.firstFrameReadyCalled, true);
+    assert.equal(nullCase.entry.defaultAppEntryDocError, null);
+    assert.equal(nullCase.entry.defaultAppEntryReady, false);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.__AFFINE_WEB_HOST__ = prevHost;
+    globalThis.document = prevDoc;
+  }
 });

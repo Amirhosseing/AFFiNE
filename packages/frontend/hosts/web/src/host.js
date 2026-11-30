@@ -1814,6 +1814,9 @@ export async function bootWebHost(env = {}) {
         activeDocId = docId;
         let sessionDisposed = false;
         let sealedByOpenSeq = 0;
+        let snapshotProjectionSeq = 0;
+        /** @type {any} */
+        let cachedSnapshot = null;
         const wrapped = {
           docId,
           sealForReopen(seq) {
@@ -1830,7 +1833,10 @@ export async function bootWebHost(env = {}) {
             if (sessionDisposed) {
               throw new Error('Document session is disposed');
             }
-            return JSON.parse(wasmSession.read_snapshot_json());
+            if (cachedSnapshot === null) {
+              cachedSnapshot = JSON.parse(wasmSession.read_snapshot_json());
+            }
+            return structuredClone(cachedSnapshot);
           },
           async appendParagraph(text) {
             if (
@@ -1841,11 +1847,15 @@ export async function bootWebHost(env = {}) {
             ) {
               throw new Error('Document session is disposed');
             }
-            const delta = wasmSession.append_paragraph(
+            const appended = wasmSession.append_paragraph_with_snapshot(
               String(text),
               Date.now()
             );
-            const snapshot = JSON.parse(wasmSession.read_snapshot_json());
+            const delta = appended.delta;
+            const snapshot = JSON.parse(appended.snapshotJson);
+            snapshotProjectionSeq += 1;
+            const myProjectionSeq = snapshotProjectionSeq;
+            cachedSnapshot = snapshot;
             const writeOp = (async () => {
               if (sessionPendingWrites) {
                 sessionPendingWrites.enqueue({ docId, bin: delta });
@@ -1865,22 +1875,27 @@ export async function bootWebHost(env = {}) {
             } finally {
               inFlightSessionWrites.delete(writeOp);
             }
-            if (!sessionDisposed && activeDocSession === wrapped) {
-              documentRenderHook?.(wrapped);
+            if (
+              !sessionDisposed &&
+              activeDocSession === wrapped &&
+              snapshotProjectionSeq === myProjectionSeq
+            ) {
+              documentRenderHook?.(wrapped, structuredClone(snapshot));
             }
-            return { snapshot, delta };
+            return { snapshot: structuredClone(snapshot), delta };
           },
           dispose() {
             if (sessionDisposed) {
               return;
             }
             sessionDisposed = true;
+            cachedSnapshot = null;
             wasmSession.free?.();
           },
         };
         handedOff = true;
         activeDocSession = wrapped;
-        documentRenderHook?.(wrapped);
+        documentRenderHook?.(wrapped, wrapped.getSnapshot());
         return wrapped;
       } catch (err) {
         if (

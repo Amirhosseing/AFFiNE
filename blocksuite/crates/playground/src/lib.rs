@@ -15,6 +15,7 @@ pub mod edgeless;
 pub mod editor_session;
 #[cfg(test)]
 mod embed_preview_tests;
+mod image_cache;
 mod layout_cache;
 mod media_picker;
 pub mod overlays;
@@ -26,6 +27,7 @@ mod touch_selection;
 mod view_room;
 #[cfg(target_family = "wasm")]
 pub mod wasm_crdt;
+mod wasm_crdt_core;
 #[cfg(target_family = "wasm")]
 mod wasm_preview;
 
@@ -58,7 +60,7 @@ use ui::{Motion, ScrollEvent, Task, Window, point, prelude::*, px, size};
 #[cfg(test)]
 pub(crate) use crate::block_flow::page_geometry;
 use crate::{
-    block_flow::{BlockFlow, FlowLayout, ImageSlot},
+    block_flow::{BlockFlow, FlowLayout},
     overlays::Overlays,
     room_client::{DocState, RoomConfig, RoomProtocol},
 };
@@ -227,7 +229,7 @@ pub struct PlaygroundView {
     pub(crate) pending_sync_since_sv: BTreeMap<String, Vec<u8>>,
     /// What each referenced image shows. An entry without a pending fetch was decoded
     /// from its blob and is final.
-    pub(crate) images: HashMap<String, ImageSlot>,
+    pub(crate) images: image_cache::ImageStore,
     /// Rasterized PDF attachment previews keyed by attachment block id.
     pub(crate) pdf_previews: HashMap<String, block_flow::PdfPreviewPage>,
     /// Cache key `(source_id, page_index)` for each rendered PDF attachment block.
@@ -401,7 +403,7 @@ impl PlaygroundView {
             custom_doc_directory: None,
             preflight_renamed_title: None,
             pending_sync_since_sv: BTreeMap::new(),
-            images: HashMap::new(),
+            images: image_cache::ImageStore::new(),
             pdf_previews: HashMap::new(),
             pdf_preview_keys: HashMap::new(),
             failed_pdf_blobs: BTreeSet::new(),
@@ -2678,7 +2680,10 @@ pub(crate) mod tests {
             "the uploaded blob",
         );
         session.view(|view, _| {
-            assert!(matches!(view.images.get(source), Some(ImageSlot::Ready(_))));
+            assert!(matches!(
+                view.images.get(source),
+                Some(crate::block_flow::ImageSlot::Ready(_))
+            ));
             assert!(view.blob_fetches.is_empty());
         });
         let (snapshot, _) = session.frame();

@@ -5,8 +5,33 @@ use std::{
     rc::Rc,
 };
 
-use blocksuite_playground_doc::read::BlockContent;
+use blocksuite_playground_doc::read::{BlockContent, PageSnapshot};
 use ui::{Motion, MotionCurve, ScrollEvent, Window, px};
+
+fn extract_page_snippet(snap: &PageSnapshot) -> String {
+    snap.root
+        .as_ref()
+        .map(|root| {
+            let mut parts = Vec::new();
+            for node in root.walk() {
+                let text = match &node.content {
+                    BlockContent::Paragraph { text, .. } | BlockContent::List { text, .. } => {
+                        text.plain.trim()
+                    }
+                    BlockContent::Callout { text, .. } => text.plain.trim(),
+                    _ => "",
+                };
+                if !text.is_empty() {
+                    parts.push(text.replace("\r\n", " ").replace(['\r', '\n'], " "));
+                    if parts.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            parts.join(" ")
+        })
+        .unwrap_or_default()
+}
 
 use crate::{
     HOME_PAGE_ID, PILL_EDGELESS_X, PILL_PAGE_X, PILL_TRANSITION_MS, PlaygroundMode, PlaygroundView,
@@ -123,45 +148,38 @@ impl PlaygroundView {
                 {
                     continue;
                 }
-                let next_snap = if is_active {
-                    self.snapshot.as_deref().cloned()
-                } else {
-                    self.state
-                        .workspace
-                        .page(&page.id)
-                        .and_then(|s| s.read_page_snapshot().ok())
-                };
-                if let Some(snap) = next_snap {
+                if is_active {
+                    self.cached_page_revisions.remove(&page.id);
+                    self.default_doc_directory.clear_doc_snapshot(&page.id);
+                    if let Some(snap) = self.snapshot.as_deref() {
+                        let snippet = extract_page_snippet(snap);
+                        let next_rev =
+                            cached_preview.map_or(1, |prev| prev.revision.wrapping_add(1));
+                        self.default_doc_directory.upsert_preview(
+                            doc_id,
+                            directory::EditorDocPreview {
+                                title: page.title.clone(),
+                                snippet,
+                                updated_at_ms: page_updated_ms,
+                                revision: next_rev,
+                            },
+                        );
+                    }
+                    continue;
+                }
+                if let Some(snap) = self
+                    .state
+                    .workspace
+                    .page(&page.id)
+                    .and_then(|s| s.read_page_snapshot().ok())
+                {
                     if let Some(rev) = current_rev {
                         self.cached_page_revisions.insert(page.id.clone(), rev);
                     }
-                    let snippet = snap
-                        .root
-                        .as_ref()
-                        .map(|root| {
-                            let mut parts = Vec::new();
-                            for node in root.walk() {
-                                let text = match &node.content {
-                                    BlockContent::Paragraph { text, .. }
-                                    | BlockContent::List { text, .. } => text.plain.trim(),
-                                    BlockContent::Callout { text, .. } => text.plain.trim(),
-                                    _ => "",
-                                };
-                                if !text.is_empty() {
-                                    parts
-                                        .push(text.replace("\r\n", " ").replace(['\r', '\n'], " "));
-                                    if parts.len() >= 2 {
-                                        break;
-                                    }
-                                }
-                            }
-                            parts.join(" ")
-                        })
-                        .unwrap_or_default();
+                    let snippet = extract_page_snippet(&snap);
                     let next_rev = match cached_preview {
                         Some(prev)
-                            if !is_active
-                                && prev.title == page.title
+                            if prev.title == page.title
                                 && prev.snippet == snippet
                                 && prev.updated_at_ms == page_updated_ms
                                 && self.default_doc_directory.doc_snapshot(&doc_id).as_deref()
@@ -170,9 +188,7 @@ impl PlaygroundView {
                             prev.revision
                         }
                         Some(prev) => {
-                            if !is_active {
-                                self.env_rev += 1;
-                            }
+                            self.env_rev += 1;
                             prev.revision.wrapping_add(1)
                         }
                         None => 1,
@@ -229,14 +245,9 @@ impl PlaygroundView {
         self.refresh_pdf_previews(&pdf_attachments);
         // Fetches of blobs the page no longer references stop. An ordinary document
         // update never restarts a fetch that is already tracked.
-        let images = &mut self.images;
-        self.blob_fetches.retain(|source_id, _| {
-            let keep = referenced.contains(source_id);
-            if !keep {
-                images.remove(source_id);
-            }
-            keep
-        });
+        self.blob_fetches
+            .retain(|source_id, _| referenced.contains(source_id));
+        self.images.reconcile(&referenced);
         for source_id in referenced {
             if let Some(bytes) = self.state.blobs.get(&source_id) {
                 // Decoded once; a blob that is no image stays unavailable.

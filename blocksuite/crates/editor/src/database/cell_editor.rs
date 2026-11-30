@@ -435,7 +435,7 @@ pub(super) fn render_select_popover_at(
             if is_selected {
                 prims.push(DatabasePrim::Icon {
                     rect: FlowRect::new(row_rect.right() - 42.0, row_rect.y + 7.0, 14.0, 14.0),
-                    icon: IconPaint::named("CheckBoxCheckLinearIcon"),
+                    icon: IconPaint::from_def(&ui_tokens::icons::CHECKBOX_CHECKED_LINEAR),
                     color: ctx.palette.brand,
                 });
             }

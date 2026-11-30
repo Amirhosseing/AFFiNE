@@ -15,7 +15,7 @@ pub mod icons {
     include!("../icons.rs");
 }
 
-pub use icons::{IconDef, IconPath, icon_by_name};
+pub use icons::{IconDef, icon_by_name};
 pub use tokens::{DARK_THEME, LIGHT_THEME, Rgba, TYPOGRAPHY, ThemeMode, ThemeTokens};
 
 /// Base UI and document font family.
