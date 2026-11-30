@@ -8,13 +8,55 @@ use blocksuite_playground_doc::{
     schema::ParagraphType,
 };
 
-use crate::block_flow::{CHILD_INDENT, FlowKind, FlowRect};
+use crate::block_flow::{CHILD_INDENT, FlowKind, FlowLayout, FlowRect};
 
 use super::{OverlayScene, find_parent};
 
 /// Minimum pointer displacement (logical px) from drag-handle mouse-down before a handle
 /// press transitions from a click (block menu) into a drag gesture.
 pub const DRAG_START_THRESHOLD_PX: f32 = 4.0;
+/// Minimum pointer displacement (logical px) from a page-margin mouse-down before a plain
+/// margin click transitions into a marquee block-selection drag.
+pub const MARQUEE_START_THRESHOLD_PX: f32 = 6.0;
+/// Side of the `+` quick-insert button hit target hanging immediately left of the drag handle.
+pub const ADD_BLOCK_BUTTON_SIZE: f32 = 24.0;
+/// Gap between the `+` quick-insert button and the drag handle target.
+pub const ADD_BLOCK_BUTTON_GAP: f32 = 0.0;
+/// Top header height of a `Database` block where the outer Page-level drag handle stays active.
+pub const DATABASE_HEADER_HOVER_HEIGHT: f32 = 44.0;
+/// Duration of drag-handle hover stretch and press background expansion in ms.
+pub const HANDLE_STRETCH_MS: f64 = 250.0;
+/// Duration of drop-indicator position/width transitions in ms.
+pub const DROP_INDICATOR_MOTION_MS: f64 = 100.0;
+
+/// Distance (logical px) from the top/bottom page viewport edge that activates continuous
+/// edge auto-scrolling during block drag or page marquee selection.
+pub const EDGE_AUTO_SCROLL_THRESHOLD_PX: f32 = 50.0;
+
+/// Per-frame scroll speed factor matching BlockSuite `autoScroll` (`(50 - d) * 0.25`).
+pub const EDGE_AUTO_SCROLL_SPEED: f32 = 0.25;
+
+/// Maximum per-frame vertical scroll step (logical px) when the pointer moves past the viewport edge.
+pub const EDGE_AUTO_SCROLL_MAX_DELTA_PX: f32 = 40.0;
+
+/// Compute the vertical scroll delta (px per frame) when `pointer_y` enters or moves past the
+/// top or bottom [`EDGE_AUTO_SCROLL_THRESHOLD_PX`] band of `[viewport_top, viewport_bottom]`.
+pub fn edge_auto_scroll_delta(pointer_y: f32, viewport_top: f32, viewport_bottom: f32) -> f32 {
+    if viewport_bottom <= viewport_top {
+        return 0.0;
+    }
+    let dy_top = pointer_y - viewport_top;
+    if dy_top < EDGE_AUTO_SCROLL_THRESHOLD_PX {
+        let raw = (EDGE_AUTO_SCROLL_THRESHOLD_PX - dy_top) * EDGE_AUTO_SCROLL_SPEED;
+        return -raw.min(EDGE_AUTO_SCROLL_MAX_DELTA_PX);
+    }
+    let dy_bot = viewport_bottom - pointer_y;
+    if dy_bot < EDGE_AUTO_SCROLL_THRESHOLD_PX {
+        let raw = (EDGE_AUTO_SCROLL_THRESHOLD_PX - dy_bot) * EDGE_AUTO_SCROLL_SPEED;
+        return raw.min(EDGE_AUTO_SCROLL_MAX_DELTA_PX);
+    }
+    0.0
+}
 
 /// Single source of truth for whether a content block may accept nested child blocks.
 ///
@@ -23,15 +65,52 @@ pub const DRAG_START_THRESHOLD_PX: f32 = 4.0;
 /// `node.children` in BlockSuite (their sections are sibling-based).
 pub fn can_accept_nested_child(node: &BlockNode) -> bool {
     match &node.content {
-        BlockContent::List { .. } => true,
+        BlockContent::List { .. } | BlockContent::Callout { .. } => true,
         BlockContent::Paragraph { kind, .. } => kind.heading_level().is_none(),
         _ => false,
     }
 }
 
+fn can_nest_under_parent(target: &BlockNode, dragged: &BlockNode) -> bool {
+    if target.is_page_visible_note() {
+        return !matches!(
+            dragged.content,
+            BlockContent::Page { .. } | BlockContent::Note { .. } | BlockContent::Surface { .. }
+        );
+    }
+    // Collapsed heading sections stay at Note level so heading collapse semantics never leak
+    // into nested list/paragraph/callout containers.
+    if matches!(
+        &dragged.content,
+        BlockContent::Paragraph {
+            kind,
+            collapsed: true,
+            ..
+        } if kind.heading_level().is_some()
+    ) {
+        return false;
+    }
+    match &target.content {
+        BlockContent::Callout { .. } => matches!(
+            dragged.content,
+            BlockContent::Paragraph { .. } | BlockContent::List { .. }
+        ),
+        BlockContent::List { .. } | BlockContent::Paragraph { .. } => !matches!(
+            dragged.content,
+            BlockContent::Page { .. }
+                | BlockContent::Note { .. }
+                | BlockContent::Surface { .. }
+                | BlockContent::Database(_)
+                | BlockContent::Table(_)
+                | BlockContent::Divider
+        ),
+        _ => false,
+    }
+}
+
 /// Returns `true` when `target_parent_id` is a valid drop/reparent container for `dragged_ids`
-/// (must be a Page-visible `Note` or satisfy [`can_accept_nested_child`], and must not be one
-/// of `dragged_ids` or any descendant of them).
+/// (must be a Page-visible `Note` or satisfy [`can_accept_nested_child`], satisfy BlockSuite's
+/// parent-child flavour schema, and must not be one of `dragged_ids` or any descendant of them).
 pub fn is_valid_reparent_target(
     root: &BlockNode,
     dragged_ids: &[String],
@@ -47,13 +126,112 @@ pub fn is_valid_reparent_target(
         if dragged == target_parent_id {
             return false;
         }
-        if let Some(node) = root.walk().find(|n| n.id == *dragged)
-            && node.walk().any(|sub| sub.id == target_parent_id)
-        {
-            return false;
+        if let Some(node) = root.walk().find(|n| n.id == *dragged) {
+            if !can_nest_under_parent(target, node) {
+                return false;
+            }
+            if node.walk().any(|sub| sub.id == target_parent_id) {
+                return false;
+            }
         }
     }
     true
+}
+
+/// Return all collapsed ancestor headings in `siblings[..insert_index]` (skipping any block for
+/// which `skip_id` returns `true`, such as dragged blocks moving out of the same sibling list)
+/// whose sections cover a block inserted at `insert_index` with `inserted_heading_level` (`None`
+/// for non-headings).
+///
+/// Uses a monotonic heading-level stack so nested collapsed sections (for example a collapsed `H1`
+/// containing a collapsed `H2`) are all returned and can be expanded in one atomic undo step.
+pub fn covering_collapsed_headings_for_slot(
+    siblings: &[BlockNode],
+    insert_index: usize,
+    inserted_heading_level: Option<u8>,
+    mut skip_id: impl FnMut(&str) -> bool,
+) -> Vec<String> {
+    let mut stack: Vec<(u8, &str, bool)> = Vec::new();
+    for node in siblings.iter().take(insert_index) {
+        if skip_id(node.id.as_str()) {
+            continue;
+        }
+        if let Some(level) = node.heading_level() {
+            while stack
+                .last()
+                .is_some_and(|(top_lvl, _, _)| *top_lvl >= level)
+            {
+                stack.pop();
+            }
+            let collapsed = matches!(
+                node.content,
+                BlockContent::Paragraph {
+                    collapsed: true,
+                    ..
+                }
+            );
+            stack.push((level, node.id.as_str(), collapsed));
+        }
+    }
+    stack
+        .into_iter()
+        .filter(|(lvl, _, collapsed)| {
+            *collapsed && inserted_heading_level.is_none_or(|ins| *lvl < ins)
+        })
+        .map(|(_, id, _)| id.to_string())
+        .collect()
+}
+
+/// Active block drag-and-drop state.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct BlockDrag {
+    pub(super) block_id: String,
+    pub(super) dragged_ids: Vec<String>,
+    pub(super) start_screen: Option<(f32, f32)>,
+    pub(super) pointer_screen: Option<(f32, f32)>,
+    pub(super) moved: bool,
+    pub(super) menu_was_open_for_self: bool,
+    pub(super) slot: Option<TreeDropTarget>,
+    pub(super) press_rect_anim: super::EaseOut,
+}
+
+/// Active Page-margin marquee selection (`PageDraggingArea`) state.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PageMarquee {
+    pub(super) start_world: (f32, f32),
+    pub(super) current_world: (f32, f32),
+    pub(super) start_screen: (f32, f32),
+    pub(super) pointer_screen: (f32, f32),
+    pub(super) active: bool,
+}
+
+impl PageMarquee {
+    pub(super) fn world_rect(&self) -> FlowRect {
+        let left = self.start_world.0.min(self.current_world.0);
+        let top = self.start_world.1.min(self.current_world.1);
+        let right = self.start_world.0.max(self.current_world.0);
+        let bottom = self.start_world.1.max(self.current_world.1);
+        FlowRect::new(left, top, right - left, bottom - top)
+    }
+}
+
+/// Smooth 100 ms transition for the drop indicator line geometry `(x, y, width)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DropIndicatorMotion {
+    pub(super) from: (f32, f32, f32),
+    pub(super) to: (f32, f32, f32),
+    pub(super) progress: super::EaseOut,
+}
+
+impl DropIndicatorMotion {
+    pub(super) fn value_at(&self, now_ms: f64) -> (f32, f32, f32) {
+        let t = self.progress.value_at(now_ms) as f32;
+        (
+            self.from.0 + (self.to.0 - self.from.0) * t,
+            self.from.1 + (self.to.1 - self.from.1) * t,
+            self.from.2 + (self.to.2 - self.from.2) * t,
+        )
+    }
 }
 
 /// Resolved multi-level drop destination computed from pointer `(world_x, world_y)`.
@@ -302,6 +480,86 @@ pub fn resolve_tree_drop_target(
     })
 }
 
+fn rects_intersect_2d(a: FlowRect, b: FlowRect) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+}
+
+fn union_rect(a: FlowRect, b: FlowRect) -> FlowRect {
+    let left = a.x.min(b.x);
+    let top = a.y.min(b.y);
+    let right = a.right().max(b.right());
+    let bottom = a.bottom().max(b.bottom());
+    FlowRect::new(left, top, right - left, bottom - top)
+}
+
+fn subtree_world_rect(node: &BlockNode, laid_out: &HashMap<&str, FlowRect>) -> Option<FlowRect> {
+    let mut acc = laid_out.get(node.id.as_str()).copied()?;
+    for child in &node.children {
+        if let Some(child_rect) = subtree_world_rect(child, laid_out) {
+            acc = union_rect(acc, child_rect);
+        }
+    }
+    Some(acc)
+}
+
+fn select_marquee_in_children(
+    children: &[BlockNode],
+    laid_out: &HashMap<&str, FlowRect>,
+    rect: FlowRect,
+) -> Vec<String> {
+    let mut hits: Vec<(&BlockNode, FlowRect, FlowRect)> = Vec::new();
+    for child in children {
+        let Some(&own_rect) = laid_out.get(child.id.as_str()) else {
+            continue;
+        };
+        let Some(sub_rect) = subtree_world_rect(child, laid_out) else {
+            continue;
+        };
+        if rects_intersect_2d(rect, sub_rect) {
+            hits.push((child, own_rect, sub_rect));
+        }
+    }
+    if hits.len() == 1 {
+        let (only, own_rect, sub_rect) = hits[0];
+        if !only.children.is_empty()
+            && rect.y >= sub_rect.y
+            && rect.bottom() <= sub_rect.bottom()
+            && rect.y >= own_rect.bottom() - 2.0
+        {
+            let nested = select_marquee_in_children(&only.children, laid_out, rect);
+            if !nested.is_empty() {
+                return nested;
+            }
+        }
+    }
+    hits.into_iter()
+        .map(|(node, _, _)| node.id.clone())
+        .collect()
+}
+
+/// Resolve the top-level blocks intersected by a world-space marquee rectangle
+/// (`PageDraggingArea`), drilling into a single enclosing container when the marquee spans
+/// only its nested children and deduplicating ancestor/descendant overlaps.
+pub fn resolve_marquee_selection(
+    root: &BlockNode,
+    layout: &FlowLayout,
+    rect: FlowRect,
+) -> Vec<String> {
+    let mut laid_out: HashMap<&str, FlowRect> = HashMap::new();
+    for block in &layout.blocks {
+        if block.body.kind != FlowKind::Title {
+            laid_out.insert(block.block_id.as_str(), block.rect());
+        }
+    }
+    let mut out = Vec::new();
+    for note in &root.children {
+        if note.is_page_visible_note() {
+            out.extend(select_marquee_in_children(&note.children, &laid_out, rect));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,5 +671,46 @@ mod tests {
             &["parent".into()],
             "child"
         ));
+    }
+
+    #[test]
+    fn covering_collapsed_headings_monotonic_stack_cases() {
+        let heading = |id: &str, kind: ParagraphType, collapsed: bool| {
+            node(
+                id,
+                BlockContent::Paragraph {
+                    kind,
+                    text: RichText::default(),
+                    collapsed,
+                    text_align: None,
+                },
+                vec![],
+            )
+        };
+        let siblings = vec![
+            heading("h1-a", ParagraphType::H1, true),
+            heading("h2-b", ParagraphType::H2, true),
+            para("body-p", vec![]),
+            heading("h1-c", ParagraphType::H1, false),
+        ];
+        for (insert_idx, ins_lvl, skip, expected) in [
+            (3, None, "", vec!["h1-a", "h2-b"]),
+            (3, Some(3), "", vec!["h1-a", "h2-b"]),
+            (3, Some(2), "", vec!["h1-a"]),
+            (3, Some(1), "", vec![]),
+            (4, None, "", vec![]),
+            (3, None, "h2-b", vec!["h1-a"]),
+            (2, None, "", vec!["h1-a", "h2-b"]),
+            (1, None, "", vec!["h1-a"]),
+        ] {
+            let got = covering_collapsed_headings_for_slot(&siblings, insert_idx, ins_lvl, |id| {
+                !skip.is_empty() && id == skip
+            });
+            assert_eq!(
+                got,
+                expected.into_iter().map(str::to_string).collect::<Vec<_>>(),
+                "insert_idx={insert_idx} ins_lvl={ins_lvl:?} skip={skip}"
+            );
+        }
     }
 }

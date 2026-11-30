@@ -341,13 +341,17 @@ impl PlaygroundView {
         if let Some(block_id) = effects.select_block {
             self.select_block_for_menu(block_id, window, cx);
         }
+        if let Some(ids) = effects.set_block_selection {
+            self.set_block_selection(ids, false, window, cx);
+        }
         if let Some((block_id, action)) = effects.block_menu_action {
             if let Err(error) = self.execute_block_menu_action(&block_id, action, window, cx) {
                 eprintln!("block menu action: {error}");
             }
         }
         if let Some(block_id) = effects.toggle_local_collapse {
-            self.toggle_local_collapse_state(block_id, cx);
+            self.toggle_local_collapse_state(block_id.clone(), cx);
+            self.rehome_caret_if_hidden_by_collapse(&block_id, window, cx);
         }
         if effects.slash_preview_timer {
             self.schedule_slash_preview_timer(cx);
@@ -436,6 +440,7 @@ impl PlaygroundView {
         {
             return;
         }
+        let mut in_page_margin = false;
         if let Some(layout) = self.flow_layout() {
             let geometry = self.current_page_geometry(f32::from(window.viewport_size().width));
             let world_x = f32::from(event.position.x) - geometry.column_x;
@@ -474,6 +479,24 @@ impl PlaygroundView {
                 return;
             }
             self.dismiss_all_database_authoring(None, cx);
+            in_page_margin = event.click_count == 1
+                && !event.modifiers.shift
+                && self.is_in_page_margin(world_x, layout.width);
+            if in_page_margin
+                && layout
+                    .blocks
+                    .last()
+                    .is_some_and(|last| world_y > last.rect().bottom())
+            {
+                self.editor_focus.focus(window, cx);
+                self.arm_page_marquee(
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                    cx,
+                );
+                return;
+            }
             // Clicking a non-editable block (Bookmark, Image, Divider, Database body, Table frame)
             // or its horizontal row band selects that whole block into `block_selection` instead
             // of snapping the caret to a distant editable block.
@@ -485,6 +508,14 @@ impl PlaygroundView {
             }) {
                 self.editor_focus.focus(window, cx);
                 self.set_block_selection(vec![non_editable_id], false, window, cx);
+                if in_page_margin {
+                    self.arm_page_marquee(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }
                 return;
             }
             // Clicking empty space below the last block focuses a trailing empty paragraph or
@@ -529,6 +560,14 @@ impl PlaygroundView {
             !self.page_readonly && !suppress_kb_for_popup,
             cx,
         );
+        if in_page_margin {
+            self.arm_page_marquee(
+                f32::from(event.position.x),
+                f32::from(event.position.y),
+                window,
+                cx,
+            );
+        }
         if suppress_kb_for_popup && was_dismissed {
             self.keyboard_toolbar_dismissed = true;
         }
@@ -729,65 +768,5 @@ impl PlaygroundView {
             self.editor.linked_doc_trigger = None;
         }
         layer
-    }
-
-    /// Screen-space popovers of the Page view (plus desktop context overlays in any mode),
-    /// drawn above the whole window.
-    pub(crate) fn overlay_popovers(
-        &mut self,
-        palette: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let now_ms = self.now_ms(cx);
-        let local_collapsed = self.flow.local_collapsed.clone();
-        let mut elements = if let Some((snapshot, layout, transform)) = self.active_overlay_target()
-        {
-            if self.mode == PlaygroundMode::Edgeless {
-                let selection = (!self.edgeless_readonly && !self.editor.dragging)
-                    .then(|| self.selection_format(&layout))
-                    .flatten();
-                let scene = self.overlay_scene_with_transform(
-                    &snapshot,
-                    &layout,
-                    window.layout_direction(),
-                    selection.as_ref(),
-                    transform,
-                    &local_collapsed,
-                );
-                let input = self.link_input_state();
-                self.overlays.reconcile_edgeless(&scene, now_ms, window);
-                if input != self.link_input_state() {
-                    window.notify_text_input_changed(&self.editor_focus);
-                    window.notify_text_selection_changed(&self.editor_focus);
-                }
-                if self.overlays.slash_menu().is_none() {
-                    self.editor.slash_trigger = None;
-                }
-                let mut els = self.overlays.popovers(&scene, palette, now_ms, window, cx);
-                els.extend(self.render_edgeless_table_toolbar(&layout, transform, palette, cx));
-                els
-            } else {
-                let scene = self.overlay_scene_with_transform(
-                    &snapshot,
-                    &layout,
-                    window.layout_direction(),
-                    None,
-                    transform,
-                    &local_collapsed,
-                );
-                self.overlays.popovers(&scene, palette, now_ms, window, cx)
-            }
-        } else {
-            Vec::new()
-        };
-        elements.extend(self.overlays.context_overlays(
-            self.window_size,
-            palette,
-            now_ms,
-            window,
-            cx,
-        ));
-        elements
     }
 }

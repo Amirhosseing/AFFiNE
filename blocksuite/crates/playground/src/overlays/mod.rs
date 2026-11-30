@@ -25,10 +25,13 @@ mod tests_media_picker_and_touch;
 mod tests_mouse_and_touch_resize;
 #[cfg(test)]
 mod tests_slash_linked_table;
+#[cfg(test)]
+mod tests_tree_dnd_and_marquee;
 mod view_scrollbar;
 mod view_slash_blocks;
 mod view_slash_extended;
 mod view_table_cell;
+mod view_tree_dnd;
 mod wasm_html_embeds;
 
 pub use blocksuite_editor::overlays::*;

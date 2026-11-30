@@ -1,15 +1,17 @@
 mod controls;
 mod geometry;
+mod handle;
 
 pub(super) use geometry::{
-    align_glyph, caret_world_rect, drag_handle_rect, emit, hover_block, icon, place, text_len,
+    add_block_button_rect, align_glyph, caret_world_rect, drag_handle_rect, emit, hover_block,
+    icon, place, text_len,
 };
 pub use geometry::{block_text, bounding_rect, find_parent, shared_alignment};
 
 use blocksuite_playground_doc::{read::BlockContent, schema::ListType};
 use ui::{
     AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Window, canvas,
-    div, point, prelude::*, px, size,
+    point, prelude::*, px, size,
 };
 
 use crate::{
@@ -70,24 +72,7 @@ impl Overlays {
         let layout = scene.layout;
         let mut elements = Vec::new();
 
-        // The dragged blocks are dimmed to ~0.45 opacity where they still sit.
-        if let Some(drag) = self.drag.as_ref().filter(|d| d.moved) {
-            for dragged_id in &drag.dragged_ids {
-                if let Some(block) = layout.block(dragged_id) {
-                    let rect = block.rect();
-                    if viewport.intersects(&rect) {
-                        elements.push(
-                            place(viewport.to_local(&rect))
-                                .rounded(px(4.0))
-                                .bg(palette.background.opacity(0.55))
-                                .border_1()
-                                .border_color(palette.border.opacity(0.6))
-                                .into_any_element(),
-                        );
-                    }
-                }
-            }
-        }
+        self.push_drag_source_feedback(scene, viewport, palette, now_ms, &mut elements);
 
         let hover_filled = palette
             .theme
@@ -193,72 +178,15 @@ impl Overlays {
                         );
                     }
                     elements.push(element.into_any_element());
-                    // Closed-form radial pulse burst when a to-do checkbox transitions unchecked -> checked.
-                    if kind == ListType::Todo
-                        && let Some(pulse) = self.todo_pulses.get(&block.block_id)
-                    {
-                        let p = pulse.value_at(now_ms) as f32;
-                        if p < 1.0 {
-                            let pad = 8.0;
-                            let burst_rect = FlowRect::new(
-                                target.x - pad,
-                                target.y - pad,
-                                target.w + 2.0 * pad,
-                                target.h + 2.0 * pad,
-                            );
-                            let brand = palette.brand;
-                            elements.push(
-                                place(viewport.to_local(&burst_rect))
-                                    .child(
-                                        canvas(
-                                            |_, _, _| (),
-                                            move |bounds, _, window, _| {
-                                                let cx = f32::from(bounds.origin.x)
-                                                    + f32::from(bounds.size.width) * 0.5;
-                                                let cy = f32::from(bounds.origin.y)
-                                                    + f32::from(bounds.size.height) * 0.5;
-                                                let alpha = ((1.0 - p) * 0.80).clamp(0.0, 1.0);
-                                                let ring_r = 7.5 + 7.0 * p;
-                                                let stroke_w = (2.0 * (1.0 - p)).max(0.75);
-                                                let ring_bounds = ui::Bounds::new(
-                                                    point(px(cx - ring_r), px(cy - ring_r)),
-                                                    size(px(ring_r * 2.0), px(ring_r * 2.0)),
-                                                );
-                                                window.paint_quad(ui::quad(
-                                                    ring_bounds,
-                                                    ui::Corners::all(px(ring_r)),
-                                                    ui::transparent_black(),
-                                                    ui::Edges::all(px(stroke_w)),
-                                                    brand.opacity(alpha),
-                                                    ui::BorderStyle::Solid,
-                                                ));
-                                                let dot_r = (2.1 * (1.0 - p * 0.55)).max(0.8);
-                                                let orbit = 9.0 + 7.5 * p;
-                                                for idx in 0..6 {
-                                                    let angle =
-                                                        (idx as f32) * std::f32::consts::TAU / 6.0;
-                                                    let (sin_a, cos_a) = angle.sin_cos();
-                                                    let dx = cx + cos_a * orbit;
-                                                    let dy = cy + sin_a * orbit;
-                                                    window.paint_quad(ui::quad(
-                                                        ui::Bounds::new(
-                                                            point(px(dx - dot_r), px(dy - dot_r)),
-                                                            size(px(dot_r * 2.0), px(dot_r * 2.0)),
-                                                        ),
-                                                        ui::Corners::all(px(dot_r)),
-                                                        brand.opacity(alpha),
-                                                        ui::Edges::all(px(0.0)),
-                                                        ui::transparent_black(),
-                                                        ui::BorderStyle::Solid,
-                                                    ));
-                                                }
-                                            },
-                                        )
-                                        .size_full(),
-                                    )
-                                    .into_any_element(),
-                            );
-                        }
+                    if kind == ListType::Todo {
+                        self.push_todo_burst(
+                            &block.block_id,
+                            target,
+                            viewport,
+                            palette,
+                            now_ms,
+                            &mut elements,
+                        );
                     }
                 }
                 FlowKind::Code => self.push_code_controls(
@@ -516,163 +444,15 @@ impl Overlays {
             }
         }
 
-        // Gutter handle of the hovered block, or of the block being dragged.
-        let dragging = self.drag.is_some();
-        let handle_block = self
-            .drag
-            .as_ref()
-            .map(|drag| drag.block_id.as_str())
-            .or(self.hovered.as_deref())
-            .and_then(|block_id| layout.block(block_id));
-        if !scene.page_readonly
-            && let Some(block) = handle_block
-            && let Some(target) = drag_handle_rect(
-                block,
-                scene.geometry.column_x,
-                scene.window.0,
-                direction,
-                block.has_gutter_chevron,
-            )
-            && viewport.intersects(&target)
-        {
-            let block_id = block.block_id.clone();
-            let mut element = place(viewport.to_local(&target))
-                .id("drag-handle")
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
-                        view.dispatch_overlay(
-                            OverlayEvent::DragHandlePress {
-                                block_id: block_id.clone(),
-                                anchor: (f32::from(ev.position.x), f32::from(ev.position.y)),
-                            },
-                            window,
-                            cx,
-                        );
-                        cx.stop_propagation();
-                    }),
-                );
-            element = if dragging {
-                element.cursor_grabbing()
-            } else {
-                element.cursor_grab()
-            };
-            if viewport.fully_visible(&target) {
-                element = element
-                    .snapshot("overlay.drag_handle", Some(PAGE_SURFACE_ID))
-                    .snapshot_focused(dragging)
-                    .snapshot_text(block.block_id.clone());
-            }
-            // BlockSuite's Page-mode grabber: a 4 × 12 px bar while the pointer is on the
-            // block's row, narrowing to a 2 × 12 px vertical bar when hovered or dragged.
-            let theme = palette.theme;
-            let grip = if dragging || self.handle_hot {
-                let color = theme
-                    .css_var("--affine-v2-icon-secondary")
-                    .unwrap_or(palette.icon);
-                div()
-                    .flex_none()
-                    .w(px(DRAG_GRABBER_HOT_WIDTH))
-                    .h(px(DRAG_GRABBER_HEIGHT))
-                    .rounded(px(1.0))
-                    .bg(color)
-            } else {
-                div()
-                    .flex_none()
-                    .w(px(DRAG_GRABBER_WIDTH))
-                    .h(px(DRAG_GRABBER_HEIGHT))
-                    .rounded(px(1.0))
-                    .bg(palette.placeholder)
-            };
-            elements.push(element.child(grip).into_any_element());
-        }
-
-        if let Some(slot) = self.tree_drop_target()
-            && self.drag.as_ref().is_some_and(|d| d.moved)
-        {
-            let line = FlowRect::new(
-                slot.indicator_world_x,
-                slot.indicator_world_y - DROP_INDICATOR_THICKNESS / 2.0,
-                slot.indicator_world_width.max(0.0),
-                DROP_INDICATOR_THICKNESS,
-            );
-            if viewport.intersects(&line) {
-                let mut element = place(viewport.to_local(&line))
-                    .rounded(px(DROP_INDICATOR_THICKNESS / 2.0))
-                    .bg(palette.brand);
-                if viewport.fully_visible(&line) {
-                    element = element.snapshot("overlay.drop_indicator", Some(PAGE_SURFACE_ID));
-                }
-                elements.push(element.into_any_element());
-            }
-        }
-
-        // Semi-transparent floating block summary preview tracking the pointer during block drag.
-        if let Some(drag) = self.drag.as_ref().filter(|d| d.moved)
-            && let Some((sx, sy)) = drag.pointer_screen
-        {
-            let raw_text = scene
-                .snapshot
-                .block(&drag.block_id)
-                .and_then(block_text)
-                .map_or("", |rt| rt.plain.as_str());
-            let trimmed = raw_text.trim();
-            let summary = if trimmed.is_empty() {
-                "Block".to_string()
-            } else if trimmed.chars().count() > 38 {
-                let head: String = trimmed.chars().take(37).collect();
-                format!("{head}…")
-            } else {
-                trimmed.to_string()
-            };
-            let count = drag.dragged_ids.len();
-            let ghost_w = 248.0_f32;
-            let ghost_h = 34.0_f32;
-            let gx = (sx + 14.0).clamp(4.0, (scene.window.0 - ghost_w - 4.0).max(4.0));
-            let top_offset = (scene.window.1 - viewport.height - scene.bottom_inset).max(0.0);
-            let gy =
-                (sy - top_offset - 14.0).clamp(4.0, (viewport.height - ghost_h - 4.0).max(4.0));
-            let mut ghost = div()
-                .absolute()
-                .left(px(gx.round()))
-                .top(px(gy.round()))
-                .w(px(ghost_w))
-                .h(px(ghost_h))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .bg(palette.background.opacity(0.92))
-                .border_1()
-                .border_color(palette.brand.opacity(0.65))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .snapshot("overlay.block_drag_ghost", None)
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(12.0))
-                        .text_color(palette.text_primary.opacity(0.9))
-                        .overflow_hidden()
-                        .child(summary),
-                );
-            if count > 1 {
-                ghost = ghost.child(
-                    div()
-                        .flex_none()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(10.0))
-                        .bg(palette.brand)
-                        .text_size(px(10.0))
-                        .text_color(palette.on_accent)
-                        .child(format!("{count} blocks")),
-                );
-            }
-            elements.push(ghost.into_any_element());
-        }
+        self.push_handle_and_drag_layers(
+            scene,
+            viewport,
+            palette,
+            now_ms,
+            window,
+            cx,
+            &mut elements,
+        );
 
         (paint, elements)
     }

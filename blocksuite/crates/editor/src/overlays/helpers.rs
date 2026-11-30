@@ -143,7 +143,202 @@ impl Overlays {
             moved: anchor.is_none(),
             menu_was_open_for_self,
             slot: None,
+            press_rect_anim: super::EaseOut::with_duration(
+                0.0,
+                1.0,
+                now_ms,
+                super::HANDLE_STRETCH_MS,
+            ),
         });
+        self.drop_indicator_motion = None;
+    }
+
+    pub(super) fn handle_marquee_start(
+        &mut self,
+        scene: &super::OverlayScene<'_>,
+        x: f32,
+        y: f32,
+        now_ms: f64,
+        effects: &mut super::OverlayEffects,
+    ) {
+        self.close_slash(now_ms);
+        self.close_linked_doc(now_ms);
+        self.close_link_popup(now_ms);
+        self.close_context_menu(now_ms);
+        self.close_block_menu(now_ms);
+        self.drag = None;
+        self.drop_indicator_motion = None;
+        let world = scene.screen_to_world(x, y);
+        self.marquee = Some(super::PageMarquee {
+            start_world: world,
+            current_world: world,
+            start_screen: (x, y),
+            pointer_screen: (x, y),
+            active: false,
+        });
+        effects.redraw = true;
+    }
+
+    pub(super) fn handle_marquee_move(
+        &mut self,
+        scene: &super::OverlayScene<'_>,
+        x: f32,
+        y: f32,
+        effects: &mut super::OverlayEffects,
+    ) {
+        let Some(marquee) = self.marquee.as_mut() else {
+            return;
+        };
+        marquee.pointer_screen = (x, y);
+        marquee.current_world = scene.screen_to_world(x, y);
+        if !marquee.active
+            && (x - marquee.start_screen.0).hypot(y - marquee.start_screen.1)
+                > super::MARQUEE_START_THRESHOLD_PX
+        {
+            marquee.active = true;
+        }
+        if marquee.active
+            && let Some(root) = scene.snapshot.root.as_ref()
+        {
+            let selected =
+                super::resolve_marquee_selection(root, scene.layout, marquee.world_rect());
+            effects.set_block_selection = Some(selected);
+            effects.redraw = true;
+        }
+    }
+
+    /// Recompute pure drop-target or marquee-selection geometry after a per-frame edge auto-scroll
+    /// step, without dispatching overlay events or triggering re-entrant notifications during render.
+    pub fn refresh_edge_scroll_geometry(
+        &mut self,
+        scene: &super::OverlayScene<'_>,
+        now_ms: f64,
+    ) -> Option<Vec<String>> {
+        if let Some(marquee) = self.marquee.as_mut().filter(|m| m.active) {
+            let (px, py) = marquee.pointer_screen;
+            marquee.current_world = scene.screen_to_world(px, py);
+            let root = scene.snapshot.root.as_ref()?;
+            return Some(super::resolve_marquee_selection(
+                root,
+                scene.layout,
+                marquee.world_rect(),
+            ));
+        }
+        if let Some(drag) = self.drag.as_mut().filter(|d| d.moved)
+            && let Some((px, py)) = drag.pointer_screen
+        {
+            let (world_x, world_y) = scene.screen_to_world(px, py);
+            let slot = super::resolve_tree_drop_target(scene, &drag.dragged_ids, world_x, world_y);
+            let visible_slot = slot
+                .as_ref()
+                .filter(|s| {
+                    !scene
+                        .snapshot
+                        .root
+                        .as_ref()
+                        .is_some_and(|root| s.is_noop_for(root, &drag.dragged_ids))
+                })
+                .cloned();
+            drag.slot = slot;
+            self.update_drop_indicator_motion(visible_slot.as_ref(), now_ms);
+        }
+        None
+    }
+
+    /// Hide the hovered gutter handle (e.g. when typing or scrolling).
+    pub fn hide_hover(&mut self) {
+        self.hovered = None;
+        self.handle_hot = false;
+        self.handle_stretch = None;
+    }
+
+    /// Whether a Page-margin marquee drag (`PageDraggingArea`) is currently in progress.
+    pub fn marquee_active(&self) -> bool {
+        self.marquee.is_some()
+    }
+
+    /// Screen-space Y coordinate of the active pointer when an edge-scrollable gesture
+    /// (`BlockDrag` after threshold or `PageMarquee` after threshold) is running.
+    pub fn edge_scroll_pointer(&self) -> Option<(f32, f32)> {
+        if let Some(drag) = self.drag.as_ref().filter(|d| d.moved) {
+            return drag.pointer_screen;
+        }
+        if let Some(marquee) = self.marquee.as_ref().filter(|m| m.active) {
+            return Some(marquee.pointer_screen);
+        }
+        None
+    }
+
+    /// Current grabber hover-stretch progress in `[0.0, 1.0]`.
+    pub fn handle_stretch_progress(&self, now_ms: f64) -> f32 {
+        if self.drag.is_some() {
+            return 1.0;
+        }
+        self.handle_stretch
+            .map_or(if self.handle_hot { 1.0 } else { 0.0 }, |m| {
+                m.value_at(now_ms) as f32
+            })
+    }
+
+    pub(super) fn set_handle_hot(&mut self, hot: bool, now_ms: f64) {
+        if hot == self.handle_hot {
+            return;
+        }
+        let from = self.handle_stretch_progress(now_ms) as f64;
+        let to = if hot { 1.0 } else { 0.0 };
+        self.handle_hot = hot;
+        self.handle_stretch = Some(super::EaseOut::with_duration(
+            from,
+            to,
+            now_ms,
+            super::HANDLE_STRETCH_MS,
+        ));
+    }
+
+    pub(super) fn update_drop_indicator_motion(
+        &mut self,
+        slot: Option<&super::TreeDropTarget>,
+        now_ms: f64,
+    ) {
+        let Some(slot) = slot else {
+            self.drop_indicator_motion = None;
+            return;
+        };
+        let to = (
+            slot.indicator_world_x,
+            slot.indicator_world_y,
+            slot.indicator_world_width,
+        );
+        if let Some(prev) = self.drop_indicator_motion {
+            if (prev.to.0 - to.0).abs() < 0.5
+                && (prev.to.1 - to.1).abs() < 0.5
+                && (prev.to.2 - to.2).abs() < 0.5
+            {
+                return;
+            }
+            let from = prev.value_at(now_ms);
+            self.drop_indicator_motion = Some(super::DropIndicatorMotion {
+                from,
+                to,
+                progress: super::EaseOut::with_duration(
+                    0.0,
+                    1.0,
+                    now_ms,
+                    super::DROP_INDICATOR_MOTION_MS,
+                ),
+            });
+        } else {
+            self.drop_indicator_motion = Some(super::DropIndicatorMotion {
+                from: to,
+                to,
+                progress: super::EaseOut::with_duration(
+                    1.0,
+                    1.0,
+                    now_ms,
+                    super::DROP_INDICATOR_MOTION_MS,
+                ),
+            });
+        }
     }
 
     /// Whether database creation/editing is restricted (e.g. mobile read-only mode).
@@ -224,9 +419,13 @@ impl Overlays {
     pub fn reset(&mut self) {
         self.hovered = None;
         self.handle_hot = false;
+        self.handle_stretch = None;
         self.slash = None;
         self.toolbar = None;
         self.drag = None;
+        self.drop_indicator_motion = None;
+        self.marquee = None;
+        self.last_scroll_y = None;
         self.chevrons.clear();
         self.todo_pulses.clear();
         self.linked_doc = None;
@@ -245,6 +444,14 @@ impl Overlays {
     pub(super) fn in_flight(&self, now_ms: f64) -> bool {
         !self.chevrons.is_empty()
             || !self.todo_pulses.is_empty()
+            || self.handle_stretch.is_some_and(|m| !m.is_finished(now_ms))
+            || self
+                .drop_indicator_motion
+                .is_some_and(|m| !m.progress.is_finished(now_ms))
+            || self
+                .drag
+                .as_ref()
+                .is_some_and(|d| !d.press_rect_anim.is_finished(now_ms))
             || self
                 .slash
                 .as_ref()
@@ -276,5 +483,113 @@ impl Overlays {
                 .block_menu
                 .as_ref()
                 .is_some_and(|menu| menu.presence.in_flight(now_ms) || menu.presence.closing)
+    }
+
+    /// Drop state that no longer matches the page, and finished transitions.
+    pub(super) fn reconcile(&mut self, scene: &super::OverlayScene<'_>, now_ms: f64) {
+        let layout = scene.layout;
+        if self
+            .last_scroll_y
+            .is_some_and(|prev| (scene.scroll_y - prev).abs() > 0.5)
+            && self.drag.is_none()
+            && self.marquee.is_none()
+        {
+            self.hide_hover();
+        }
+        self.last_scroll_y = Some(scene.scroll_y);
+        if self.handle_stretch.is_some_and(|m| m.is_finished(now_ms)) {
+            self.handle_stretch = None;
+        }
+        if self
+            .drop_indicator_motion
+            .is_some_and(|m| m.progress.is_finished(now_ms))
+            && self.drag.is_none()
+        {
+            self.drop_indicator_motion = None;
+        }
+        self.chevrons.retain(|block_id, motion| {
+            !motion.is_finished(now_ms) && layout.block(block_id).is_some()
+        });
+        self.todo_pulses.retain(|block_id, motion| {
+            !motion.is_finished(now_ms) && layout.block(block_id).is_some()
+        });
+        self.code_scroll.retain(|block_id, scroll| {
+            match layout
+                .block(block_id)
+                .and_then(|block| block.body.code_scroll)
+            {
+                Some(code) => {
+                    *scroll = scroll.clamp(0.0, code.max_x);
+                    (*scroll - code.initial_x).abs() > f32::EPSILON
+                }
+                None => false,
+            }
+        });
+        if self
+            .hovered
+            .as_ref()
+            .is_some_and(|block_id| layout.block(block_id).is_none())
+        {
+            self.hovered = None;
+        }
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| layout.block(&drag.block_id).is_none())
+        {
+            self.drag = None;
+        }
+        if self
+            .copied
+            .as_ref()
+            .is_some_and(|(block_id, _)| layout.block(block_id).is_none())
+        {
+            self.copied = None;
+        }
+        if self.slash.as_ref().is_some_and(|menu| {
+            menu.presence.gone(now_ms) || layout.block(&menu.block_id).is_none()
+        }) {
+            self.slash = None;
+        }
+        if self.linked_doc.as_ref().is_some_and(|menu| {
+            menu.presence.gone(now_ms) || layout.block(&menu.block_id).is_none()
+        }) {
+            self.linked_doc = None;
+        }
+        if self.link_popup.as_ref().is_some_and(|popup| {
+            popup.presence.gone(now_ms) || layout.block(popup.target.block_id()).is_none()
+        }) {
+            self.link_popup = None;
+        }
+        self.sync_toolbar(scene.selection, now_ms);
+        if self
+            .toolbar
+            .as_ref()
+            .is_some_and(|toolbar| toolbar.presence.gone(now_ms))
+        {
+            self.toolbar = None;
+        }
+        if self.equation.as_ref().is_some_and(|editor| {
+            editor.presence.gone(now_ms) || layout.block(editor.target.block_id()).is_none()
+        }) {
+            self.equation = None;
+        }
+        if self.bookmark.as_ref().is_some_and(|prompt| {
+            prompt.presence.gone(now_ms) || layout.block(&prompt.block_id).is_none()
+        }) {
+            self.bookmark = None;
+        }
+        if self
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| menu.presence.gone(now_ms))
+        {
+            self.context_menu = None;
+        }
+        if self.block_menu.as_ref().is_some_and(|menu| {
+            menu.presence.gone(now_ms) || layout.block(&menu.block_id).is_none()
+        }) {
+            self.block_menu = None;
+        }
     }
 }

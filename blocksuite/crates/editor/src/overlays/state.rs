@@ -59,6 +59,8 @@ impl Overlays {
         self.close_equation_editor_at(now_ms);
         self.close_bookmark_prompt_at(now_ms);
         self.drag = None;
+        self.drop_indicator_motion = None;
+        self.marquee = None;
     }
 
     pub(super) fn open_slash(
@@ -148,10 +150,13 @@ impl Overlays {
                     return effects;
                 };
                 // The button was released where no release event reached the page.
-                if !pressed && self.drag.take().is_some() {
+                if !pressed && (self.drag.take().is_some() || self.marquee.take().is_some()) {
+                    self.drop_indicator_motion = None;
                     effects.redraw = true;
                 }
-                if let Some(drag) = self.drag.as_mut() {
+                if self.marquee.is_some() {
+                    self.handle_marquee_move(scene, x, y, &mut effects);
+                } else if let Some(drag) = self.drag.as_mut() {
                     if !drag.moved
                         && let Some((sx, sy)) = drag.start_screen
                         && (x - sx).hypot(y - sy) >= DRAG_START_THRESHOLD_PX
@@ -164,7 +169,18 @@ impl Overlays {
                         let (world_x, world_y) = scene.screen_to_world(x, y);
                         let slot =
                             resolve_tree_drop_target(scene, &drag.dragged_ids, world_x, world_y);
+                        let visible_slot = slot
+                            .as_ref()
+                            .filter(|s| {
+                                !scene
+                                    .snapshot
+                                    .root
+                                    .as_ref()
+                                    .is_some_and(|root| s.is_noop_for(root, &drag.dragged_ids))
+                            })
+                            .cloned();
                         drag.slot = slot;
+                        self.update_drop_indicator_motion(visible_slot.as_ref(), now_ms);
                         effects.redraw = true;
                     }
                 } else {
@@ -204,19 +220,22 @@ impl Overlays {
                                     scene.geometry.column_x,
                                     scene.window.0,
                                     scene.direction,
-                                    block.has_gutter_chevron,
                                 )
                             })
                             .is_some_and(|handle| handle.contains(world_x, world_y));
                     if hovered != self.hovered || handle_hot != self.handle_hot {
                         self.hovered = hovered;
-                        self.handle_hot = handle_hot;
+                        self.set_handle_hot(handle_hot, now_ms);
                         effects.redraw = true;
                     }
                 }
             }
             OverlayEvent::PointerUp => {
+                if self.marquee.take().is_some() {
+                    effects.redraw = true;
+                }
                 if let Some(drag) = self.drag.take() {
+                    self.drop_indicator_motion = None;
                     if !drag.moved
                         && let Some(anchor) = drag.start_screen
                     {
@@ -244,7 +263,6 @@ impl Overlays {
                                     s.geometry.column_x,
                                     s.window.0,
                                     s.direction,
-                                    block.has_gutter_chevron,
                                 )?;
                                 Some(s.world_to_screen(&world))
                             });
@@ -353,7 +371,7 @@ impl Overlays {
                     if !*checked {
                         self.todo_pulses.insert(
                             block_id.clone(),
-                            EaseOut::with_duration(0.0, 1.0, now_ms, TODO_PULSE_MS),
+                            Motion::new(0.0, 1.0, MotionCurve::Linear, now_ms, TODO_PULSE_MS),
                         );
                     } else {
                         self.todo_pulses.remove(&block_id);
@@ -455,6 +473,18 @@ impl Overlays {
             OverlayEvent::DragHandlePress { block_id, anchor } => {
                 self.start_drag_with_anchor(block_id, Vec::new(), Some(anchor), now_ms);
                 effects.redraw = true;
+            }
+            OverlayEvent::AddBlockBelow(block_id) => {
+                self.close_block_menu(now_ms);
+                effects
+                    .edits
+                    .push(DocEdit::InsertParagraphBelow { block_id });
+                effects.redraw = true;
+            }
+            OverlayEvent::MarqueeStart { x, y } => {
+                if let Some(scene) = scene {
+                    self.handle_marquee_start(scene, x, y, now_ms, &mut effects);
+                }
             }
             OverlayEvent::BlockMenuToggleTurnInto => {
                 if let Some(menu) = self.block_menu_mut() {
@@ -567,10 +597,18 @@ impl Overlays {
         let key = keystroke.key.as_str();
         let shift = keystroke.modifiers.shift;
 
-        if key == "escape" && self.drag.take().is_some() {
-            effects.handled = true;
-            effects.redraw = true;
-            return effects;
+        if key == "escape" {
+            let cancelled_drag = self.drag.take().is_some();
+            let cancelled_marquee = self.marquee.take();
+            if cancelled_drag || cancelled_marquee.is_some() {
+                self.drop_indicator_motion = None;
+                if cancelled_marquee.is_some_and(|m| m.active) {
+                    effects.set_block_selection = Some(Vec::new());
+                }
+                effects.handled = true;
+                effects.redraw = true;
+                return effects;
+            }
         }
 
         if let Some((close, action)) = self
@@ -696,95 +734,11 @@ impl Overlays {
         }
 
         self.slash_key_down(keystroke, secondary, now_ms, &mut effects);
+        if !effects.handled && self.hovered.is_some() && typed_text(keystroke, secondary).is_some()
+        {
+            self.hide_hover();
+            effects.redraw = true;
+        }
         effects
-    }
-
-    /// Drop state that no longer matches the page, and finished transitions.
-    pub(super) fn reconcile(&mut self, scene: &OverlayScene<'_>, now_ms: f64) {
-        let layout = scene.layout;
-        self.chevrons.retain(|block_id, motion| {
-            !motion.is_finished(now_ms) && layout.block(block_id).is_some()
-        });
-        self.todo_pulses.retain(|block_id, motion| {
-            !motion.is_finished(now_ms) && layout.block(block_id).is_some()
-        });
-        self.code_scroll.retain(|block_id, scroll| {
-            match layout
-                .block(block_id)
-                .and_then(|block| block.body.code_scroll)
-            {
-                Some(code) => {
-                    *scroll = scroll.clamp(0.0, code.max_x);
-                    (*scroll - code.initial_x).abs() > f32::EPSILON
-                }
-                None => false,
-            }
-        });
-        if self
-            .hovered
-            .as_ref()
-            .is_some_and(|block_id| layout.block(block_id).is_none())
-        {
-            self.hovered = None;
-        }
-        if self
-            .drag
-            .as_ref()
-            .is_some_and(|drag| layout.block(&drag.block_id).is_none())
-        {
-            self.drag = None;
-        }
-        if self
-            .copied
-            .as_ref()
-            .is_some_and(|(block_id, _)| layout.block(block_id).is_none())
-        {
-            self.copied = None;
-        }
-        if self.slash.as_ref().is_some_and(|menu| {
-            menu.presence.gone(now_ms) || layout.block(&menu.block_id).is_none()
-        }) {
-            self.slash = None;
-        }
-        if self.linked_doc.as_ref().is_some_and(|menu| {
-            menu.presence.gone(now_ms) || layout.block(&menu.block_id).is_none()
-        }) {
-            self.linked_doc = None;
-        }
-        if self.link_popup.as_ref().is_some_and(|popup| {
-            popup.presence.gone(now_ms) || layout.block(popup.target.block_id()).is_none()
-        }) {
-            self.link_popup = None;
-        }
-        self.sync_toolbar(scene.selection, now_ms);
-        if self
-            .toolbar
-            .as_ref()
-            .is_some_and(|toolbar| toolbar.presence.gone(now_ms))
-        {
-            self.toolbar = None;
-        }
-        if self.equation.as_ref().is_some_and(|editor| {
-            editor.presence.gone(now_ms) || layout.block(editor.target.block_id()).is_none()
-        }) {
-            self.equation = None;
-        }
-        if self.bookmark.as_ref().is_some_and(|prompt| {
-            prompt.presence.gone(now_ms) || layout.block(&prompt.block_id).is_none()
-        }) {
-            self.bookmark = None;
-        }
-        if self
-            .context_menu
-            .as_ref()
-            .is_some_and(|menu| menu.presence.gone(now_ms))
-        {
-            self.context_menu = None;
-        }
-        if self.block_menu.as_ref().is_some_and(|menu| {
-            menu.presence.gone(now_ms) || layout.block(&menu.block_id).is_none()
-        }) {
-            self.block_menu = None;
-        }
     }
 }

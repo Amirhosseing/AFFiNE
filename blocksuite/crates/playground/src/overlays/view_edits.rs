@@ -262,6 +262,9 @@ impl PlaygroundView {
                 child_ids,
                 insert_index,
             } => self.run_reorder_many(&parent_id, child_ids, insert_index, window, cx),
+            DocEdit::InsertParagraphBelow { block_id } => {
+                self.insert_paragraph_below(&block_id, window, cx)
+            }
             DocEdit::SetProp {
                 block_id,
                 key,

@@ -1,9 +1,9 @@
 //! PlaygroundView glue for desktop Page-mode thin scrollbar thumb dragging, track clicks,
 //! and window-root pointer move/up dispatch.
 
-use ui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window};
+use ui::{AnyElement, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window};
 
-use crate::{PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT};
+use crate::{PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT, theme::Palette};
 
 use super::{OverlayEvent, ScrollbarDrag, ScrollbarMetrics};
 
@@ -31,29 +31,6 @@ impl PlaygroundView {
             f32::from(event.position.y),
             event.pressed_button == Some(MouseButton::Left),
         );
-        if self.mode == PlaygroundMode::Page && pressed && self.overlays.dragged_block().is_some() {
-            let vp_h = f32::from(window.viewport_size().height);
-            let max_scroll = self.max_scroll;
-            let edge = 56.0_f32;
-            if max_scroll > 0.0 {
-                let delta = if my < TOPBAR_HEIGHT + edge {
-                    let ratio = ((TOPBAR_HEIGHT + edge - my) / edge).clamp(0.15, 1.0);
-                    -14.0 * ratio
-                } else if my > vp_h - edge {
-                    let ratio = ((my - (vp_h - edge)) / edge).clamp(0.15, 1.0);
-                    14.0 * ratio
-                } else {
-                    0.0
-                };
-                if delta.abs() > 0.1 {
-                    let next = (self.scroll_y + delta).clamp(0.0, max_scroll);
-                    if (next - self.scroll_y).abs() > 0.1 {
-                        self.scroll_y = next;
-                        cx.notify();
-                    }
-                }
-            }
-        }
         self.dispatch_overlay(
             OverlayEvent::PointerMoved {
                 x: mx,
@@ -77,7 +54,10 @@ impl PlaygroundView {
         {
             return;
         }
-        if self.mode == PlaygroundMode::Page && self.overlays.dragged_block().is_none() {
+        if self.mode == PlaygroundMode::Page
+            && self.overlays.dragged_block().is_none()
+            && !self.overlays.marquee_active()
+        {
             if self
                 .table_cell
                 .as_ref()
@@ -197,5 +177,65 @@ impl PlaygroundView {
             cx.notify();
         }
         true
+    }
+
+    /// Screen-space popovers of the Page view (plus desktop context overlays in any mode),
+    /// drawn above the whole window.
+    pub(crate) fn overlay_popovers(
+        &mut self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let now_ms = self.now_ms(cx);
+        let local_collapsed = self.flow.local_collapsed.clone();
+        let mut elements = if let Some((snapshot, layout, transform)) = self.active_overlay_target()
+        {
+            if self.mode == PlaygroundMode::Edgeless {
+                let selection = (!self.edgeless_readonly && !self.editor.dragging)
+                    .then(|| self.selection_format(&layout))
+                    .flatten();
+                let scene = self.overlay_scene_with_transform(
+                    &snapshot,
+                    &layout,
+                    window.layout_direction(),
+                    selection.as_ref(),
+                    transform,
+                    &local_collapsed,
+                );
+                let input = self.link_input_state();
+                self.overlays.reconcile_edgeless(&scene, now_ms, window);
+                if input != self.link_input_state() {
+                    window.notify_text_input_changed(&self.editor_focus);
+                    window.notify_text_selection_changed(&self.editor_focus);
+                }
+                if self.overlays.slash_menu().is_none() {
+                    self.editor.slash_trigger = None;
+                }
+                let mut els = self.overlays.popovers(&scene, palette, now_ms, window, cx);
+                els.extend(self.render_edgeless_table_toolbar(&layout, transform, palette, cx));
+                els
+            } else {
+                let scene = self.overlay_scene_with_transform(
+                    &snapshot,
+                    &layout,
+                    window.layout_direction(),
+                    None,
+                    transform,
+                    &local_collapsed,
+                );
+                self.overlays.popovers(&scene, palette, now_ms, window, cx)
+            }
+        } else {
+            Vec::new()
+        };
+        elements.extend(self.overlays.context_overlays(
+            self.window_size,
+            palette,
+            now_ms,
+            window,
+            cx,
+        ));
+        elements
     }
 }

@@ -377,7 +377,7 @@ impl<'a> FlowPass<'a> {
         inherited_align: BlockAlign,
     ) {
         let mut collapsed_heading: Option<u8> = None;
-        for node in nodes {
+        for (idx, node) in nodes.iter().enumerate() {
             if let Some(level) = collapsed_heading {
                 match node.heading_level() {
                     Some(next) if next <= level => collapsed_heading = None,
@@ -514,12 +514,13 @@ impl<'a> FlowPass<'a> {
                 &node.content,
                 BlockContent::Callout { text, .. } if !text.plain.trim().is_empty()
             );
+            let next_sibling = nodes[idx + 1..].iter().find(|n| !n.is_edgeless_only());
             self.blocks.push(FlowBlock {
                 block_id: node.id.clone(),
                 snapshot_id: SharedString::from(format!("page.block.{}", node.id)),
                 x: block_x,
                 y: self.y,
-                has_gutter_chevron: node_has_gutter_chevron(body.kind, node),
+                has_gutter_chevron: node_has_gutter_chevron(body.kind, node, next_sibling),
                 body: body.clone(),
             });
             self.y += body.height;

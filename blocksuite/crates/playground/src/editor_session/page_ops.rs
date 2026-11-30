@@ -171,10 +171,13 @@ impl PlaygroundView {
                         break;
                     }
                 }
-                if let Some(dest) = first_pos
-                    .checked_sub(1)
-                    .and_then(|idx| parent.children.get(idx))
-                    .filter(|b| crate::overlays::can_accept_nested_child(b))
+                if let Some(root) = snapshot.root.as_ref()
+                    && let Some(dest) = first_pos
+                        .checked_sub(1)
+                        .and_then(|idx| parent.children.get(idx))
+                        .filter(|b| {
+                            crate::overlays::is_valid_reparent_target(root, &top[i..end], &b.id)
+                        })
                 {
                     plans.push((
                         parent.id.clone(),

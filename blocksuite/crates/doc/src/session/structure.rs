@@ -270,8 +270,8 @@ impl PageDocSession {
         {
             return Err(DocError::InvalidState("invalid block destination".into()));
         }
-        // When moving upward within the same parent, the post-insert old gap shifts right by 1.
-        let old_gap_after = if old_parent_id == new_parent_id && new_index <= index {
+        // When moving strictly upward within the same parent, the post-insert old gap shifts right by 1.
+        let old_gap_after = if old_parent_id == new_parent_id && new_index < index {
             index as usize + 1
         } else {
             index as usize

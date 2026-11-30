@@ -347,13 +347,23 @@ impl FlowRect {
 pub(super) fn node_has_gutter_chevron(
     kind: FlowKind,
     node: &blocksuite_playground_doc::read::BlockNode,
+    next_sibling: Option<&blocksuite_playground_doc::read::BlockNode>,
 ) -> bool {
     use blocksuite_playground_doc::{
         read::BlockContent,
         schema::{ListType, ParagraphType},
     };
-    if node.heading_level().is_some() {
-        return true;
+    if let Some(level) = node.heading_level() {
+        let collapsed = matches!(
+            node.content,
+            BlockContent::Paragraph {
+                collapsed: true,
+                ..
+            }
+        );
+        return collapsed
+            || !node.children.is_empty()
+            || next_sibling.is_some_and(|next| next.heading_level().is_none_or(|n| n > level));
     }
     if matches!(
         kind,

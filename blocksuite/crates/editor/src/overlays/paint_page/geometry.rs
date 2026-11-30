@@ -10,9 +10,42 @@ use crate::{
 };
 
 use super::{
-    CONTROL_HIT_SIZE, DRAG_HANDLE_MIN_X, DRAG_HANDLE_SIZE, HOVER_SLACK, OverlayEvent, OverlayHost,
-    OverlayScene,
+    ADD_BLOCK_BUTTON_GAP, ADD_BLOCK_BUTTON_SIZE, CONTROL_HIT_SIZE, DATABASE_HEADER_HOVER_HEIGHT,
+    DRAG_HANDLE_MIN_X, DRAG_HANDLE_SIZE, HOVER_SLACK, OverlayEvent, OverlayHost, OverlayScene,
 };
+
+/// Hit target of the `+` quick-insert button hanging immediately outside the drag handle.
+pub(crate) fn add_block_button_rect(
+    handle: FlowRect,
+    column_x: f32,
+    window_width: f32,
+    direction: ui::Direction,
+) -> Option<FlowRect> {
+    let x = match direction {
+        ui::Direction::Ltr => {
+            let wanted = handle.x - ADD_BLOCK_BUTTON_GAP - ADD_BLOCK_BUTTON_SIZE;
+            let min_x = DRAG_HANDLE_MIN_X - column_x;
+            if wanted < min_x {
+                return None;
+            }
+            wanted
+        }
+        ui::Direction::Rtl => {
+            let wanted = handle.right() + ADD_BLOCK_BUTTON_GAP;
+            let max_x = window_width - DRAG_HANDLE_MIN_X - column_x - ADD_BLOCK_BUTTON_SIZE;
+            if wanted > max_x {
+                return None;
+            }
+            wanted
+        }
+    };
+    Some(FlowRect::new(
+        x,
+        (handle.y + (handle.h - ADD_BLOCK_BUTTON_SIZE) / 2.0).round(),
+        ADD_BLOCK_BUTTON_SIZE,
+        ADD_BLOCK_BUTTON_SIZE,
+    ))
+}
 
 /// Hit target of a block's gutter handle in world space, `None` where the gutter has no
 /// room for it. The handle hangs left of the block on its first line; a block with a
@@ -23,12 +56,12 @@ pub(crate) fn drag_handle_rect(
     column_x: f32,
     window_width: f32,
     direction: ui::Direction,
-    has_gutter_chevron: bool,
 ) -> Option<FlowRect> {
     let body = &block.body;
     if body.kind == FlowKind::Title {
         return None;
     }
+    let has_gutter_chevron = block.has_gutter_chevron;
     let center_y = match &body.text {
         Some(text) if body.kind != FlowKind::Code => text.y + text.layout.line_height() / 2.0,
         _ => (body.height / 2.0).min(18.0),
@@ -209,6 +242,8 @@ pub(crate) fn hover_block(scene: &OverlayScene<'_>, x: f32, y: f32) -> Option<St
                 }
                 if distance == 0.0 && nearest == 0.0 && block.x > prev.x {
                     let gutter = DRAG_HANDLE_SIZE
+                        + ADD_BLOCK_BUTTON_SIZE
+                        + ADD_BLOCK_BUTTON_GAP
                         + if block.has_gutter_chevron {
                             CONTROL_HIT_SIZE
                         } else {
@@ -225,7 +260,21 @@ pub(crate) fn hover_block(scene: &OverlayScene<'_>, x: f32, y: f32) -> Option<St
             best = Some((distance, block));
         }
     }
-    best.map(|(_, block)| block.block_id.clone())
+    best.and_then(|(_, block)| {
+        // Inside a Database table body (below its title/header band), hide the outer Page-level
+        // drag handle so row interactions stay unobstructed (matching Web `insideDatabaseTable`).
+        if block.body.kind == FlowKind::Database {
+            let rect = block.rect();
+            let in_body_x = match scene.direction {
+                ui::Direction::Ltr => world_x >= rect.x,
+                ui::Direction::Rtl => world_x <= rect.right(),
+            };
+            if in_body_x && world_y > rect.y + DATABASE_HEADER_HOVER_HEIGHT {
+                return None;
+            }
+        }
+        Some(block.block_id.clone())
+    })
 }
 
 /// World-space caret box of a UTF-16 offset in a block; the block's top-left corner for a

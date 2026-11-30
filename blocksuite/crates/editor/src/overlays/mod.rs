@@ -34,9 +34,14 @@ pub use context_menu::{
     CONTEXT_TOAST_MS, ContextMenuAction, ContextMenuState, ContextToast, place_context_menu,
 };
 pub use drag::{
-    DRAG_START_THRESHOLD_PX, TreeDropTarget, can_accept_nested_child, is_valid_reparent_target,
-    resolve_tree_drop_target,
+    ADD_BLOCK_BUTTON_GAP, ADD_BLOCK_BUTTON_SIZE, DATABASE_HEADER_HOVER_HEIGHT,
+    DRAG_START_THRESHOLD_PX, DROP_INDICATOR_MOTION_MS, EDGE_AUTO_SCROLL_MAX_DELTA_PX,
+    EDGE_AUTO_SCROLL_SPEED, EDGE_AUTO_SCROLL_THRESHOLD_PX, HANDLE_STRETCH_MS,
+    MARQUEE_START_THRESHOLD_PX, TreeDropTarget, can_accept_nested_child,
+    covering_collapsed_headings_for_slot, edge_auto_scroll_delta, is_valid_reparent_target,
+    resolve_marquee_selection, resolve_tree_drop_target,
 };
+use drag::{BlockDrag, DropIndicatorMotion, PageMarquee};
 pub use equation::{EquationEditor, EquationTarget};
 pub use image_toolbar::{ImageResizeSide, ImageToolbarAction};
 pub use keyboard_toolbar::{
@@ -160,8 +165,8 @@ pub(super) const DRAG_GRABBER_HOT_WIDTH: f32 = 2.0;
 pub(super) const DRAG_GRABBER_HEIGHT: f32 = 12.0;
 /// Closest the drag handle comes to the left window edge.
 pub const DRAG_HANDLE_MIN_X: f32 = 4.0;
-/// Thickness of the drop indicator line.
-pub const DROP_INDICATOR_THICKNESS: f32 = 2.0;
+/// Thickness of the drop indicator line (aligned with BlockSuite `3px`).
+pub const DROP_INDICATOR_THICKNESS: f32 = 3.0;
 /// Side of the hit target of a to-do box, a toggle chevron and a heading chevron.
 pub const CONTROL_HIT_SIZE: f32 = 24.0;
 pub(super) const COPY_BUTTON_SIZE: f32 = 28.0;
@@ -258,17 +263,6 @@ impl Presence {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct BlockDrag {
-    pub(super) block_id: String,
-    pub(super) dragged_ids: Vec<String>,
-    pub(super) start_screen: Option<(f32, f32)>,
-    pub(super) pointer_screen: Option<(f32, f32)>,
-    pub(super) moved: bool,
-    pub(super) menu_was_open_for_self: bool,
-    pub(super) slot: Option<TreeDropTarget>,
-}
-
 /// A document edit an overlay asks the view for. The view carries each out through the
 /// editor's document session as one undo step.
 #[derive(Clone, Debug, PartialEq)]
@@ -284,6 +278,8 @@ pub enum DocEdit {
         child_ids: Vec<String>,
         insert_index: usize,
     },
+    /// Insert an empty sibling paragraph below `block_id` (after a collapsed heading section).
+    InsertParagraphBelow { block_id: String },
     Slash {
         block_id: String,
         command: SlashCommand,
@@ -389,6 +385,13 @@ pub enum OverlayEvent {
     DragHandlePress {
         block_id: String,
         anchor: (f32, f32),
+    },
+    /// Click on the `+` quick-insert button beside the drag handle.
+    AddBlockBelow(String),
+    /// Begin a Page-margin marquee selection (`PageDraggingArea`) at window coordinates `(x, y)`.
+    MarqueeStart {
+        x: f32,
+        y: f32,
     },
     /// Toggle the `Turn into` submenu inside the open drag-handle block action menu.
     BlockMenuToggleTurnInto,
@@ -550,6 +553,8 @@ pub struct OverlayEffects {
     pub block_menu_action: Option<(String, BlockMenuAction)>,
     /// Block id to select into `block_selection` when the drag-handle block menu opens.
     pub select_block: Option<String>,
+    /// Replace `block_selection` live during Page-margin marquee selection (`PageDraggingArea`).
+    pub set_block_selection: Option<Vec<String>>,
     /// Local-only collapse toggle for non-heading `Paragraph`/`Quote` blocks (zero CRDT write).
     pub toggle_local_collapse: Option<String>,
     /// External embed insertion requested by the single-line URL prompt:
@@ -659,13 +664,21 @@ pub struct Overlays {
     pub(super) hovered: Option<String>,
     /// Whether the pointer is on the hovered block's drag handle itself.
     pub(super) handle_hot: bool,
+    /// Smooth 250 ms grabber hover-stretch progress (`0.0` rest -> `1.0` stretched).
+    pub(super) handle_stretch: Option<EaseOut>,
     pub(super) slash: Option<SlashMenu>,
     toolbar: Option<FormatToolbar>,
-    pub(super) drag: Option<BlockDrag>,
+    drag: Option<BlockDrag>,
+    /// Smooth 100 ms transition for the drop indicator line geometry.
+    drop_indicator_motion: Option<DropIndicatorMotion>,
+    /// Active Page-margin marquee selection (`PageDraggingArea`).
+    marquee: Option<PageMarquee>,
+    /// Last observed `scroll_y` to auto-hide the gutter drag handle on scroll.
+    pub(super) last_scroll_y: Option<f32>,
     /// Chevrons in flight by block id: `0.0` collapsed to `1.0` expanded.
     pub(super) chevrons: HashMap<String, EaseOut>,
-    /// Active to-do checkbox radial pulse animations by block id (`0.0 -> 1.0`).
-    pub(super) todo_pulses: HashMap<String, EaseOut>,
+    /// Active to-do checkbox 2-phase radial burst animations by block id (linear `0.0 -> 1.0`).
+    pub(super) todo_pulses: HashMap<String, Motion>,
     /// Sideways scroll of unwrapped code blocks by block id.
     pub(super) code_scroll: HashMap<String, f32>,
     /// Code block whose copy button reads `Copied`, with the generation of its timer.

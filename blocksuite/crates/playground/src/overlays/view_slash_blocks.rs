@@ -256,6 +256,18 @@ impl PlaygroundView {
                 old_parents.push((cid.clone(), old_parent.id.clone()));
             }
         }
+        // If dropping into a sibling slot covered by one or more collapsed ancestor headings,
+        // expand every covering heading in the same undo step so dropped blocks stay visible.
+        let first_dragged_level = child_ids
+            .first()
+            .and_then(|id| snapshot.block(id))
+            .and_then(|n| n.heading_level());
+        let headings_to_expand = covering_collapsed_headings_for_slot(
+            &parent_node.children,
+            insert_index,
+            first_dragged_level,
+            |id| dragged_set.contains(id),
+        );
         let before = self.selection_snapshot();
         let now = self.now_ms(cx) as u64;
         let page = self.page_mut()?;
@@ -285,6 +297,14 @@ impl PlaygroundView {
                     page.reparent_block(cid, old_parent_id, parent_id, raw_target as u64, now)?;
                     live_children.insert(raw_target, cid.clone());
                 }
+            }
+            for hid in &headings_to_expand {
+                page.set_block_prop(
+                    hid,
+                    "prop:collapsed",
+                    y_octo::SessionValue::Any(y_octo::Any::False),
+                    now,
+                )?;
             }
             Ok(())
         })?;
