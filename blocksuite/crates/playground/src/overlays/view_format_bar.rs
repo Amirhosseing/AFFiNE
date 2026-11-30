@@ -15,7 +15,7 @@ use crate::{
 
 use super::{
     BlockFormatCache, BlockMenuAction, EquationTarget, FormatCache, FormatMoreAction,
-    LayoutCacheKey, MarkState, OverlayEvent, SelectionFormat, bounding_rect, marks_in_range,
+    LayoutCacheKey, MarkState, OverlayEvent, SelectionFormat, marks_in_range,
 };
 
 fn slice_utf16(text: &str, start: usize, end: usize) -> String {
@@ -132,7 +132,7 @@ impl PlaygroundView {
         }
         let (marks, align, selected_text) = self.overlays.format_cache.as_ref()?.value.clone()?;
         Some(SelectionFormat {
-            anchor_world: bounding_rect(&self.selection_rects(layout))?,
+            anchor_world: self.text_selection_geometry(layout)?.bounds()?,
             marks,
             align,
             selected_text,

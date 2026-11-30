@@ -20,6 +20,10 @@ use super::{
     find_parent,
 };
 
+thread_local! {
+    static LINK_HIT_TEXT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn sanitize_external_url(raw: &str) -> Option<String> {
     let clean = sanitize_url(raw)?;
     if clean.starts_with('#') {
@@ -242,6 +246,18 @@ impl PlaygroundView {
             })
     }
 
+    /// How many times the calling thread read the CRDT text of a block to resolve the link
+    /// or the reference under a pointer. Text without one under the pointer adds nothing.
+    pub fn link_hit_text_reads() -> u64 {
+        LINK_HIT_TEXT_READS.with(std::cell::Cell::get)
+    }
+
+    /// CRDT text of `block_id`, which locates the link or the reference under a pointer.
+    fn link_hit_text(&self, block_id: &str) -> Option<blocksuite_playground_doc::read::RichText> {
+        LINK_HIT_TEXT_READS.with(|reads| reads.set(reads.get() + 1));
+        Some(self.page()?.read_editable_text(block_id).ok()?.0)
+    }
+
     fn link_or_ref_in_block(
         &self,
         block: &FlowBlock,
@@ -268,7 +284,7 @@ impl PlaygroundView {
             );
             match &deco.kind {
                 DecorationKind::ReferenceChip(r) if !r.page_id.is_empty() => {
-                    let (doc_text, _) = self.page()?.read_editable_text(&block.block_id).ok()?;
+                    let doc_text = self.link_hit_text(&block.block_id)?;
                     let match_ref = |o: usize| {
                         reference_at(&doc_text, o)
                             .filter(|(_, pid)| pid == &r.page_id)
@@ -300,7 +316,7 @@ impl PlaygroundView {
                     ));
                 }
                 DecorationKind::Link(url) if !url.is_empty() => {
-                    let (doc_text, _) = self.page()?.read_editable_text(&block.block_id).ok()?;
+                    let doc_text = self.link_hit_text(&block.block_id)?;
                     let match_link =
                         |o: usize| link_range_at(&doc_text, o).filter(|(_, _, u)| u == url);
                     let (start, end, resolved_url) = match_link(deco.source_utf16.start as usize)

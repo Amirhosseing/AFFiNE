@@ -531,6 +531,7 @@ impl Overlays {
         self.keyboard_toolbar.close_transient();
         self.format_cache = None;
         self.block_selection_rects_cache = None;
+        self.text_selection_rects_cache = None;
         self.block_format_cache = None;
     }
 

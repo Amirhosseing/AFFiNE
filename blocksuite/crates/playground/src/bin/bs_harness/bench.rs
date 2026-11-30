@@ -7,11 +7,80 @@ use blocksuite_playground_doc::{
 };
 use playground::{PlaygroundMode, PlaygroundOptions};
 use serde::Serialize;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use super::*;
+
+/// Whether `CountingAllocator` counts. It is off outside `allocations_of`, so the timed
+/// benchmarks pay one relaxed load for each allocation and touch no thread-local storage.
+static COUNT_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Allocation calls and requested bytes that the thread counted.
+    static THREAD_ALLOCATIONS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Allocation calls and requested bytes of the calling thread while `work` runs.
+fn allocations_of(work: impl FnOnce()) -> (u64, u64) {
+    struct Counting;
+    impl Drop for Counting {
+        fn drop(&mut self) {
+            COUNT_ALLOCATIONS.store(false, Ordering::Relaxed);
+        }
+    }
+    let before = THREAD_ALLOCATIONS.with(Cell::get);
+    COUNT_ALLOCATIONS.store(true, Ordering::Relaxed);
+    let _counting = Counting;
+    work();
+    let after = THREAD_ALLOCATIONS.with(Cell::get);
+    (after.0 - before.0, after.1 - before.1)
+}
+
+/// The system allocator with per-thread totals, so a benchmark can assert that a path
+/// allocates nothing. The totals depend on the work only, not on timing.
+struct CountingAllocator;
+
+fn record_allocation(bytes: usize) {
+    if !COUNT_ALLOCATIONS.load(Ordering::Relaxed) {
+        return;
+    }
+    // A thread that is shutting down has no totals left. Its allocations stay uncounted.
+    let _ = THREAD_ALLOCATIONS.try_with(|totals| {
+        let (calls, total) = totals.get();
+        totals.set((calls + 1, total + bytes as u64));
+    });
+}
+
+// SAFETY: Every call goes to `System` with its arguments unchanged, and the totals are a
+// `Cell` in thread-local storage that needs no allocation.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_allocation(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_allocation(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_allocation(new_size);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[derive(Serialize)]
 pub(super) struct TimingStat {
@@ -360,6 +429,119 @@ pub(super) fn bench_page(session: &HeadlessSession) -> Result<(TimingStat, Timin
     Ok((cold, edits, work))
 }
 
+/// A selection that does not change must cost a steady frame no geometry pass: the first
+/// frame computes the rectangles, and every later frame reads them from the cache.
+pub(super) fn bench_selection_steady_frames(session: &HeadlessSession) -> Result<()> {
+    use playground::overlays::selection_geometry_work;
+    const COUNT: usize = 10_000;
+    const FRAMES: usize = 10;
+    let doc = probe_doc(std::iter::repeat_n("An editable paragraph.", COUNT - 2))?;
+    session.update(|v, _, cx| v.set_document(doc, cx))?;
+    session.headless_win.request_frame();
+    let last = format!("p{}", COUNT - 3);
+    for whole_blocks in [true, false] {
+        let label = if whole_blocks { "block" } else { "text" };
+        if whole_blocks {
+            // The first select-all takes the text of the block, the second every block.
+            session.select("p0", 0)?;
+            session.key("a", false, true);
+            session.key("a", false, true);
+        } else {
+            session.update(|v, w, cx| {
+                v.select_document_range(
+                    DocumentSelection {
+                        anchor: DocPoint::new("p0", 0),
+                        focus: DocPoint::new(last.as_str(), 22),
+                    },
+                    w,
+                    cx,
+                );
+            })?;
+        }
+        // Every paragraph is selected: its block, or its text from `p0:0` to the end of the
+        // last paragraph.
+        let covers_all = session.update(|v, _, _| {
+            if whole_blocks {
+                v.block_selection().len() == COUNT - 2
+            } else {
+                let at = |point: &DocPoint, id: &str, offset: u64| {
+                    point.block_id == id && point.offset() == offset
+                };
+                v.document_selection()
+                    .is_some_and(|sel| at(&sel.anchor, "p0", 0) && at(&sel.focus, &last, 22))
+            }
+        })?;
+        anyhow::ensure!(
+            covers_all,
+            "the {label} selection does not cover the {} paragraphs from p0:0 to {last}:22",
+            COUNT - 2
+        );
+        let before = selection_geometry_work();
+        session.update(|_, w, _| w.refresh())?;
+        session.headless_win.request_frame();
+        let first = selection_geometry_work();
+        let first_work = if whole_blocks {
+            first.block_lookups - before.block_lookups
+        } else {
+            first.text_span_blocks - before.text_span_blocks
+        };
+        // One pass over the layout: the title and every paragraph for a block selection,
+        // every paragraph for a text selection.
+        let expected_work = if whole_blocks { COUNT - 1 } else { COUNT - 2 } as u64;
+        anyhow::ensure!(
+            first_work == expected_work,
+            "the first frame of the {label} selection passed {first_work} blocks, not {expected_work}"
+        );
+        let mut frames = Vec::with_capacity(FRAMES);
+        for _ in 0..FRAMES {
+            let t = ui::clock_now();
+            session.update(|_, w, _| w.refresh())?;
+            session.headless_win.request_frame();
+            let _ = session.image()?;
+            frames.push(t.elapsed().as_secs_f64() * 1000.);
+        }
+        let steady = selection_geometry_work();
+        anyhow::ensure!(
+            steady == first,
+            "{FRAMES} steady {label} selection frames added geometry work: {first:?} -> {steady:?}"
+        );
+        let frames = timing_stat(frames);
+        println!(
+            "10k blocks, {label} selection: first frame {first_work} block passes, {FRAMES} steady frames 0, frame+readback median/p95 {:.3}/{:.3} ms",
+            frames.median, frames.p95
+        );
+    }
+    Ok(())
+}
+
+/// Reading the revision stamp of a tracked preview source borrows the source text.
+pub(super) fn bench_code_preview_revision_lookups() -> Result<()> {
+    use playground::block_flow::{
+        CodePreviewKind, bump_code_preview_revision, code_preview_revision,
+    };
+    const LOOKUPS: u64 = 1_000;
+    let source = format!("graph TD;\n{}", "  A --> B;\n".repeat(512));
+    bump_code_preview_revision(CodePreviewKind::Mermaid, &source);
+    let mut stamps = 0;
+    let (calls, bytes) = allocations_of(|| {
+        for _ in 0..LOOKUPS {
+            stamps += code_preview_revision(CodePreviewKind::Mermaid, &source);
+            stamps += code_preview_revision(CodePreviewKind::Typst, &source);
+        }
+    });
+    anyhow::ensure!(stamps == LOOKUPS, "tracked source read {stamps} stamps");
+    anyhow::ensure!(
+        calls == 0,
+        "{LOOKUPS} hit and {LOOKUPS} miss lookups of a {} B source allocated {bytes} B in {calls} calls",
+        source.len()
+    );
+    println!(
+        "code preview revision: {LOOKUPS} hits + {LOOKUPS} misses of a {} B source, 0 allocations",
+        source.len()
+    );
+    Ok(())
+}
+
 pub(super) fn bench_edgeless_1k() -> Result<(TimingStat, u64)> {
     use blocksuite_playground_doc::{
         client_id_from_seed,
@@ -562,13 +744,14 @@ pub(super) fn run_bench(
         frame_times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
     }
 
-    let headless_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let exe = std::env::current_exe().context("resolving the path of the bs-harness binary")?;
+    let headless_bin = std::fs::metadata(&exe)
+        .with_context(|| format!("reading the size of {}", exe.display()))?
+        .len();
 
     let (cold, edits, work) = bench_page(&session)?;
+    bench_selection_steady_frames(&session)?;
+    bench_code_preview_revision_lookups()?;
     let (edgeless_ms, edgeless_relayouts) = bench_edgeless_1k()?;
     let metrics = PerfMetricsV1 {
         schema_version: 1,

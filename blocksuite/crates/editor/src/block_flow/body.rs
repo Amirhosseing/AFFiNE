@@ -174,6 +174,8 @@ pub struct FlowText {
     pub x: f32,
     pub y: f32,
     pub layout: FlowTextLayout,
+    /// UTF-16 length of the block's plain text: where a selection that leaves the block ends.
+    pub plain_utf16_len: usize,
 }
 
 /// Interactive Prev/Next hit targets of an embedded PDF attachment block, relative to the block.
@@ -420,17 +422,15 @@ impl BlockBody {
             let scroll = state.code_scroll_x.clamp(0.0, scroll_cfg.max_x);
             let shifted = point(origin.x - px(scroll), origin.y);
             let split_y = scroll_cfg.area.y;
-            let (fixed, scrolled): (Vec<_>, Vec<_>) = self
-                .prims
-                .iter()
-                .enumerate()
-                .partition(|(idx, prim)| *idx == 0 || prim_top_y(prim) < split_y);
-            for (_, prim) in fixed {
+            // Two passes over the prims in place: the fixed ones, then the scrolled ones.
+            let fixed = |idx: usize, prim: &Prim| idx == 0 || prim_top_y(prim) < split_y;
+            let prims = || self.prims.iter().enumerate();
+            for (_, prim) in prims().filter(|(idx, prim)| fixed(*idx, prim)) {
                 self.paint_single_prim(prim, origin, state, window, cx);
             }
             let bounds = scroll_cfg.area.bounds(origin);
             window.with_local_paint_mask(ui::ContentMask { bounds }, |window| {
-                for (_, prim) in scrolled {
+                for (_, prim) in prims().filter(|(idx, prim)| !fixed(*idx, prim)) {
                     self.paint_single_prim(prim, shifted, state, window, cx);
                 }
             });

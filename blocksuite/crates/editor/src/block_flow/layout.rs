@@ -774,6 +774,7 @@ impl<'a> FlowPass<'a> {
                 x: 0.0,
                 y: 0.0,
                 layout: FlowTextLayout::Plain(layout),
+                plain_utf16_len: crate::inline_input::utf16_len(text),
             }),
             prefix: None,
             code_scroll: None,

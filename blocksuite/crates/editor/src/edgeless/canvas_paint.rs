@@ -5,8 +5,7 @@ use ui::{
     SharedString, TransformationMatrix, Window, canvas, div, point, prelude::*, px, size,
 };
 
-use crate::block_flow::{BlockPaint, FlowLayout, FlowRect};
-use crate::editor_session::DocumentSelection;
+use crate::block_flow::{BlockPaint, FlowRect};
 
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessCanvasState, EdgelessInlineEdit, EdgelessRenderInput,
@@ -154,7 +153,11 @@ pub fn build_edgeless_layer(
         .as_ref()
         .and_then(|(editing_id, is_note, sel, focus)| {
             let layout = state.cached_block_layout(editing_id, *is_note)?;
-            let sel_rects = spatial_selection_rects(sel, &layout);
+            let sel_rects = crate::overlays::text_selection_rects(
+                sel,
+                &layout,
+                crate::overlays::TextSelectionStyle::EDGELESS,
+            );
             let caret = sel
                 .empty()
                 .then(|| {
@@ -566,38 +569,4 @@ pub fn build_edgeless_layer(
         .children(toolbar)
         .child(zoom_controls)
         .into_any_element()
-}
-
-fn spatial_selection_rects(sel: &DocumentSelection, layout: &FlowLayout) -> Vec<FlowRect> {
-    let mut out = Vec::new();
-    if sel.empty() {
-        return out;
-    }
-    let Some((start, end, a, b, _)) = sel.ordered(layout) else {
-        return out;
-    };
-    for block in &layout.blocks[a..=b] {
-        let from = if start.block_id == block.block_id {
-            start.offset()
-        } else {
-            0
-        };
-        let to = if end.block_id == block.block_id {
-            end.offset()
-        } else {
-            block.body.plain.encode_utf16().count() as u64
-        };
-        if let Some(t) = &block.body.text {
-            for (line, x0, x1) in t.layout.selection_spans(from as usize, to as usize) {
-                let top = block.y + t.y + line as f32 * t.layout.line_height();
-                out.push(FlowRect::new(
-                    block.x + t.x + x0,
-                    top,
-                    (x1 - x0).max(2.0),
-                    t.layout.line_height(),
-                ));
-            }
-        }
-    }
-    out
 }

@@ -414,6 +414,7 @@ impl ui::Render for PlaygroundView {
         self.sync_keyboard_toolbar_state();
         window.set_touch_gestures_enabled(true);
         self.handle_touch_gestures(window, cx);
+        self.release_ended_selection_caches();
         let kb_inset = self.effective_ime_bottom(window);
         let eff_bottom = f32::from(window.insets().effective().bottom)
             .max(kb_inset)

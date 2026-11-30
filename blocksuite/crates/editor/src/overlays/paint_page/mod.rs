@@ -4,11 +4,14 @@ mod handle;
 mod media_controls;
 
 pub(crate) use geometry::align_glyph;
+pub use geometry::{
+    SelectionGeometryWork, TextSelectionStyle, block_selection_visual_rects, block_text,
+    block_text_spans, bounding_rect, find_parent, selection_geometry_work, text_selection_rects,
+};
 pub(super) use geometry::{
     add_block_button_rect, caret_world_rect, drag_handle_rect, emit, hover_block, icon,
     icon_rotated, place, text_len,
 };
-pub use geometry::{block_selection_visual_rects, block_text, bounding_rect, find_parent};
 pub(super) use handle::effective_drag_handle_rect;
 
 use blocksuite_playground_doc::{read::BlockContent, schema::ListType};

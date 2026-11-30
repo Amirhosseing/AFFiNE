@@ -6,6 +6,7 @@ use ui::{App, Context, Div, Hsla, Window, canvas, div, point, prelude::*, px, si
 use crate::{
     TOPBAR_HEIGHT,
     block_flow::{FlowBlock, FlowKind, FlowLayout, FlowRect},
+    editor_session::DocumentSelection,
     theme::IconPaint,
 };
 
@@ -304,6 +305,123 @@ pub fn bounding_rect(rects: &[FlowRect]) -> Option<FlowRect> {
     Some(FlowRect::new(left, top, right - left, bottom - top))
 }
 
+/// Running totals of selection geometry passes on this thread. A frame that reuses cached
+/// rectangles adds nothing, which the benchmarks assert.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionGeometryWork {
+    /// Layout blocks indexed for whole-block selection boxes.
+    pub block_lookups: u64,
+    /// Blocks whose selected line boxes were computed.
+    pub text_span_blocks: u64,
+}
+
+thread_local! {
+    static SELECTION_GEOMETRY_WORK: std::cell::Cell<SelectionGeometryWork> = const {
+        std::cell::Cell::new(SelectionGeometryWork {
+            block_lookups: 0,
+            text_span_blocks: 0,
+        })
+    };
+}
+
+/// The totals of the calling thread.
+pub fn selection_geometry_work() -> SelectionGeometryWork {
+    SELECTION_GEOMETRY_WORK.with(std::cell::Cell::get)
+}
+
+fn record_selection_geometry_work(record: impl FnOnce(&mut SelectionGeometryWork)) {
+    SELECTION_GEOMETRY_WORK.with(|work| {
+        let mut totals = work.get();
+        record(&mut totals);
+        work.set(totals);
+    });
+}
+
+/// What differs between the surfaces that paint a text selection from one geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSelectionStyle {
+    /// Smallest width of a selected line box. Without one, a box keeps its measured width.
+    pub min_width: Option<f32>,
+    /// Whether an empty editable block inside a multi-block selection gets a 1 px marker.
+    pub marks_empty_blocks: bool,
+}
+
+impl TextSelectionStyle {
+    /// Page selections keep the measured widths and mark the empty blocks they cross.
+    pub const PAGE: Self = Self {
+        min_width: None,
+        marks_empty_blocks: true,
+    };
+    /// Edgeless inline editing keeps every line box at least 2 px wide and skips empty blocks.
+    pub const EDGELESS: Self = Self {
+        min_width: Some(2.0),
+        marks_empty_blocks: false,
+    };
+}
+
+/// World-space line boxes of the UTF-16 source range `start..end` of `block`, each at least
+/// `min_width` wide. Without an `end` the range runs to the end of the block's plain text.
+pub fn block_text_spans(
+    block: &FlowBlock,
+    start: u64,
+    end: Option<u64>,
+    min_width: Option<f32>,
+) -> Vec<FlowRect> {
+    let Some(text) = &block.body.text else {
+        return Vec::new();
+    };
+    let end = end.map_or(text.plain_utf16_len, |end| end as usize);
+    let line_height = text.layout.line_height();
+    text.layout
+        .selection_spans(start as usize, end)
+        .into_iter()
+        .map(|(line, x0, x1)| {
+            FlowRect::new(
+                block.x + text.x + x0,
+                block.y + text.y + line as f32 * line_height,
+                min_width.map_or(x1 - x0, |min_width| (x1 - x0).max(min_width)),
+                line_height,
+            )
+        })
+        .collect()
+}
+
+/// World-space line boxes of the text selection `sel`, in paint order: the selected glyph
+/// runs of every block from the first to the last selected one.
+pub fn text_selection_rects(
+    sel: &DocumentSelection,
+    layout: &FlowLayout,
+    style: TextSelectionStyle,
+) -> Vec<FlowRect> {
+    let mut out = Vec::new();
+    if sel.empty() {
+        return out;
+    }
+    let Some((start, end, a, b, _)) = sel.ordered(layout) else {
+        return out;
+    };
+    record_selection_geometry_work(|work| work.text_span_blocks += (b - a + 1) as u64);
+    for block in &layout.blocks[a..=b] {
+        let from = if start.block_id == block.block_id {
+            start.offset()
+        } else {
+            0
+        };
+        let to = (end.block_id == block.block_id).then(|| end.offset());
+        let runs = block_text_spans(block, from, to, style.min_width);
+        if runs.is_empty()
+            && style.marks_empty_blocks
+            && a != b
+            && block.editable()
+            && block.body.plain.is_empty()
+        {
+            out.push(FlowRect::new(block.x, block.y, 1.0, block.body.height));
+        }
+        out.extend(runs);
+    }
+    out
+}
+
 /// World-space selection highlight boxes for `block_selection`.
 ///
 /// Each selected block expands to cover its currently visible nested subtree (omitting
@@ -321,6 +439,7 @@ pub fn block_selection_visual_rects(
         return Vec::new();
     }
 
+    record_selection_geometry_work(|work| work.block_lookups += layout.blocks.len() as u64);
     let mut layout_bounds: HashMap<&str, (f32, f32, f32, f32)> =
         HashMap::with_capacity(layout.blocks.len());
     for block in &layout.blocks {

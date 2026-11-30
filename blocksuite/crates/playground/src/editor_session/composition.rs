@@ -277,59 +277,52 @@ impl PlaygroundView {
         }
     }
     pub(super) fn world_spans(block: &FlowBlock, r: Range<u64>) -> Vec<FlowRect> {
-        let Some(t) = &block.body.text else {
-            return Vec::new();
-        };
-        t.layout
-            .selection_spans(r.start as usize, r.end as usize)
-            .into_iter()
-            .map(|(line, a, b)| {
-                FlowRect::new(
-                    block.x + t.x + a,
-                    block.y + t.y + line as f32 * t.layout.line_height(),
-                    b - a,
-                    t.layout.line_height(),
-                )
-            })
-            .collect()
+        overlays::block_text_spans(block, r.start, Some(r.end), None)
     }
     /// Selected glyph runs and the paragraph breaks between them for an arbitrary `sel`.
     pub(crate) fn selection_rects_for(
         sel: &DocumentSelection,
         layout: &FlowLayout,
     ) -> Vec<FlowRect> {
-        let mut out = Vec::new();
-        if sel.empty() {
-            return out;
-        }
-        let Some((start, end, a, b, _)) = sel.ordered(layout) else {
-            return out;
-        };
+        overlays::text_selection_rects(sel, layout, overlays::TextSelectionStyle::PAGE)
+    }
 
-        for block in &layout.blocks[a..=b] {
-            let from = if start.block_id == block.block_id {
-                start.offset()
-            } else {
-                0
-            };
-            let to = if end.block_id == block.block_id {
-                end.offset()
-            } else {
-                block.body.plain.encode_utf16().count() as u64
-            };
-            let runs = Self::world_spans(block, from..to);
-            let first = runs.first().copied().unwrap_or(FlowRect::new(
-                block.x,
-                block.y,
-                1.0,
-                block.body.height,
-            ));
-            if runs.is_empty() && a != b && block.editable() && block.body.plain.is_empty() {
-                out.push(first);
-            }
-            out.extend(runs);
+    /// Release what the caches hold for a text selection or a block selection that ended.
+    /// This runs at the start of every frame. Thus the release depends neither on the code
+    /// that changed the selection nor on the consumers that read it in that frame.
+    pub(crate) fn release_ended_selection_caches(&mut self) {
+        let selection = &self.editor.selection;
+        if selection.as_ref().is_none_or(DocumentSelection::empty) {
+            self.overlays.text_selection_rects_cache = None;
+            self.overlays.format_cache = None;
         }
-        out
+        if self.editor.block_selection.is_empty() {
+            self.overlays.block_selection_rects_cache = None;
+            self.overlays.block_format_cache = None;
+        }
+    }
+
+    /// World-space geometry of the editor's non-empty text selection, computed again only
+    /// when the selection, the document revision or the layout changed.
+    pub(crate) fn text_selection_geometry(
+        &mut self,
+        layout: &std::rc::Rc<FlowLayout>,
+    ) -> Option<&overlays::TextSelectionRectsCache> {
+        let selection = self.editor.selection.as_ref().filter(|sel| !sel.empty())?;
+        let fresh = self
+            .overlays
+            .text_selection_rects_cache
+            .as_ref()
+            .is_some_and(|cache| cache.matches(self.doc_rev, layout, selection));
+        if !fresh {
+            self.overlays.text_selection_rects_cache =
+                Some(overlays::TextSelectionRectsCache::new(
+                    overlays::LayoutCacheKey::new(self.doc_rev, layout),
+                    selection.clone(),
+                    Self::selection_rects_for(selection, layout),
+                ));
+        }
+        self.overlays.text_selection_rects_cache.as_ref()
     }
 
     /// Selected glyph runs and the paragraph breaks between them, in page coordinates.
@@ -357,7 +350,8 @@ impl PlaygroundView {
     }
 
     /// Selection highlight rectangles in page coordinates after horizontal code-block
-    /// scroll translation and clipping — shared by selection painting and hit-testing.
+    /// scroll translation and clipping, for hit-testing and the touch selection handles.
+    /// Selection painting reads `text_selection_geometry` instead.
     pub(crate) fn painted_selection_rects(&self, layout: &FlowLayout) -> Vec<FlowRect> {
         let Some(sel) = &self.editor.selection else {
             return Vec::new();
@@ -376,10 +370,10 @@ impl PlaygroundView {
         self.block_selection_elements(layout, v, palette, &mut el);
         let scrolled = self.overlays.scrolled_code(layout);
         let mut first_box = true;
-        let mut draw = |mut r: FlowRect, color: ui::Hsla, caret: bool, apply_code_scroll: bool| {
+        let mut draw = |mut r: FlowRect, color: ui::Hsla, caret: bool| {
             // Inside a sideways-scrolled code block the text sits left of its layout, and
             // what scrolled out of the code area is not painted.
-            if apply_code_scroll && let Some(code) = ScrolledCode::containing(&scrolled, &r) {
+            if let Some(code) = ScrolledCode::containing(&scrolled, &r) {
                 let shown = if caret { code.caret(r) } else { code.span(r) };
                 let Some(shown) = shown else {
                     return;
@@ -413,22 +407,25 @@ impl PlaygroundView {
             for mut rect in Self::world_spans(block, r.start..total_end) {
                 rect.y += rect.h - 1.0;
                 rect.h = 1.0;
-                draw(rect, palette.text_secondary, false, true);
+                draw(rect, palette.text_secondary, false);
             }
             if !pre.selected.is_empty() {
                 let sel_start = r.start + pre.selected.start as u64;
                 let sel_end = (r.start + pre.selected.end as u64).min(total_end);
                 for rect in Self::world_spans(block, sel_start..sel_end) {
-                    draw(rect, palette.brand.opacity(0.18), false, true);
+                    draw(rect, palette.brand.opacity(0.18), false);
                     let mut thick = rect;
                     thick.y += thick.h - 2.0;
                     thick.h = 2.0;
-                    draw(thick, palette.brand, false, true);
+                    draw(thick, palette.brand, false);
                 }
             }
-        } else if !self.native_suppresses_gpu_caret_and_selection {
-            for r in self.painted_selection_rects(layout) {
-                draw(r, palette.brand.opacity(0.22), false, false);
+        } else if !self.native_suppresses_gpu_caret_and_selection
+            && let Some(geometry) = self.text_selection_geometry(layout)
+        {
+            // Only the line boxes inside the viewport reach the code-scroll clipping.
+            for r in geometry.visible(v.scroll_y, v.scroll_y + v.height) {
+                draw(r, palette.brand.opacity(0.22), false);
             }
         }
         // While an overlay text field (link bar or equation editor) or in-place table cell
@@ -449,7 +446,7 @@ impl PlaygroundView {
                 .block(&p.block_id)
                 .and_then(|b| b.caret_rect(p.caret))
         {
-            draw(rect, palette.text_primary.opacity(caret_alpha), true, true);
+            draw(rect, palette.text_primary.opacity(caret_alpha), true);
         }
         // Focused empty paragraph or Heading 1-6 placeholder (suppressed while composing
         // or unfocused so non-focused renders and style-oracle baselines stay unchanged).
@@ -766,5 +763,480 @@ impl PlaygroundView {
             ),
             size(px(r.w), px(r.h)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use blocksuite_playground_doc::schema::{BlockSpec, ListType, ParagraphType};
+    use ui::{
+        AppContext as _, Application, Bounds, HeadlessPlatform, WindowBounds, WindowHandle,
+        WindowOptions, point, px, size,
+    };
+    use y_octo::{Any, SessionValue, TextDeltaOp, TextInsert};
+
+    use crate::{
+        DocState, HOME_PAGE_ID, PlaygroundOptions, PlaygroundView,
+        block_flow::{FlowLayout, FlowRect},
+        editor_session::{DocPoint, DocumentSelection},
+        overlays::{self, TextSelectionStyle},
+        theme::register_bundled_fonts,
+    };
+
+    /// Line boxes from the full UTF-16 length of every block that is not the last selected
+    /// one, with the Page rules (`mark_empty`) or the Edgeless rules (2 px minimum width).
+    fn measured_selection_rects(
+        sel: &DocumentSelection,
+        layout: &FlowLayout,
+        mark_empty: bool,
+    ) -> Vec<FlowRect> {
+        let mut out = Vec::new();
+        if sel.empty() {
+            return out;
+        }
+        let Some((start, end, a, b, _)) = sel.ordered(layout) else {
+            return out;
+        };
+        for block in &layout.blocks[a..=b] {
+            let from = if start.block_id == block.block_id {
+                start.offset()
+            } else {
+                0
+            };
+            let to = if end.block_id == block.block_id {
+                end.offset()
+            } else {
+                block.body.plain.encode_utf16().count() as u64
+            };
+            let mut runs = Vec::new();
+            if let Some(t) = &block.body.text {
+                for (line, x0, x1) in t.layout.selection_spans(from as usize, to as usize) {
+                    let width = if mark_empty {
+                        x1 - x0
+                    } else {
+                        (x1 - x0).max(2.0)
+                    };
+                    runs.push(FlowRect::new(
+                        block.x + t.x + x0,
+                        block.y + t.y + line as f32 * t.layout.line_height(),
+                        width,
+                        t.layout.line_height(),
+                    ));
+                }
+            }
+            if mark_empty
+                && runs.is_empty()
+                && a != b
+                && block.editable()
+                && block.body.plain.is_empty()
+            {
+                out.push(FlowRect::new(block.x, block.y, 1.0, block.body.height));
+            }
+            out.extend(runs);
+        }
+        out
+    }
+
+    fn bits(rects: &[FlowRect]) -> Vec<[u32; 4]> {
+        rects
+            .iter()
+            .map(|r| [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()])
+            .collect()
+    }
+
+    /// A page with the text shapes that selection geometry tells apart: empty blocks, soft
+    /// wraps, bidirectional and astral text, an embed that the plain text leaves out,
+    /// right-to-left code, nested lists, and code with blank and trailing lines, also folded.
+    fn selection_doc() -> DocState {
+        let mut doc = DocState::new("selection-geometry", 47).expect("doc");
+        doc.workspace
+            .create_page(HOME_PAGE_ID, "Selection geometry", 0)
+            .expect("page");
+        let page = doc.workspace.page_mut(HOME_PAGE_ID).expect("page");
+        let mut add = |id: &str, spec: BlockSpec, parent: Option<&str>| {
+            page.add_block(id, spec, parent, None, 0).expect("block");
+        };
+        let paragraph = |text: &str| BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: text.into(),
+        };
+        let list = |text: &str| BlockSpec::List {
+            list_type: ListType::Bulleted,
+            text: text.into(),
+            checked: false,
+            order: None,
+        };
+        let code = |text: &str| BlockSpec::Code {
+            text: text.into(),
+            language: Some("rust".into()),
+            caption: String::new(),
+        };
+        add(
+            "root",
+            BlockSpec::Page {
+                title: "Selection geometry".into(),
+            },
+            None,
+        );
+        add("note", BlockSpec::Note { xywh: None }, Some("root"));
+        add("empty-0", paragraph(""), Some("note"));
+        add("plain", paragraph("alpha beta gamma"), Some("note"));
+        add(
+            "wrap",
+            paragraph(&"wrap this line ".repeat(24)),
+            Some("note"),
+        );
+        add(
+            "bidi",
+            paragraph("abc שלום עולם def مرحبا 😀 中文"),
+            Some("note"),
+        );
+        add("embed", paragraph("ABC"), Some("note"));
+        add("code-rtl", code("אבגד"), Some("note"));
+        add("code-blank", code("fn a() {}\n\n    b();\n"), Some("note"));
+        add("empty-1", paragraph(""), Some("note"));
+        add("item", list("parent item"), Some("note"));
+        add("item-child", list("child item"), Some("item"));
+        add("item-empty", list(""), Some("item"));
+        add("code-fold", code(&"let x = 1;\n\n".repeat(9)), Some("note"));
+        add("divider", BlockSpec::Divider, Some("note"));
+        add("tail", paragraph("tail"), Some("note"));
+        page.set_block_prop(
+            "code-fold",
+            "prop:collapsed",
+            SessionValue::Any(Any::True),
+            0,
+        )
+        .expect("fold");
+        let embed = [
+            TextDeltaOp::Retain {
+                retain: 1,
+                format: None,
+            },
+            TextDeltaOp::Insert {
+                insert: TextInsert::Embed(vec![Any::True]),
+                format: None,
+            },
+        ];
+        page.apply_text_delta("embed", "prop:text", &embed, 0)
+            .expect("embed");
+        doc
+    }
+
+    /// A headless window of `width` x `height` px that shows a view with `options`.
+    fn open_view(
+        options: PlaygroundOptions,
+        width: u32,
+        height: u32,
+    ) -> (
+        ui::ApplicationHandle,
+        WindowHandle<PlaygroundView>,
+        ui::HeadlessWindow,
+    ) {
+        let platform = HeadlessPlatform::new(width, height, 1.0);
+        let handle: Rc<RefCell<Option<WindowHandle<PlaygroundView>>>> = Rc::default();
+        let handle_out = handle.clone();
+        let app = Application::with_platform(platform.clone()).run_embedded(move |cx| {
+            register_bundled_fonts(cx).expect("fonts");
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(width as f32), px(height as f32)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|cx| PlaygroundView::with_options(options, cx)),
+                )
+                .expect("open window");
+            *handle_out.borrow_mut() = Some(window);
+        });
+        let window = handle.borrow_mut().take().expect("window");
+        let headless = platform
+            .windows()
+            .into_iter()
+            .next()
+            .expect("headless window");
+        (app, window, headless)
+    }
+
+    /// Run `f` on the showcase page, then on `selection_doc`.
+    fn with_view(mut f: impl FnMut(&ui::ApplicationHandle, &WindowHandle<PlaygroundView>)) {
+        let (app, window, headless) = open_view(PlaygroundOptions::default(), 960, 640);
+        headless.request_frame();
+        f(&app, &window);
+        app.update(|cx| {
+            window
+                .update(cx, |view, _, cx| view.set_document(selection_doc(), cx))
+                .expect("set document");
+        });
+        headless.request_frame();
+        f(&app, &window);
+    }
+
+    #[test]
+    fn text_selection_rects_match_measured_page_and_edgeless_boxes_bit_for_bit() {
+        // The two shapes where the measured boxes differ from a plausible shortcut: a layout
+        // with more source units than the plain text, and a box with a negative width.
+        let mut embeds = 0;
+        let mut negative_widths = 0;
+        with_view(|app, window| {
+            app.update(|cx| {
+                window
+                    .update(cx, |view, _, _| {
+                        let layout = view.flow_layout().expect("layout");
+                        if let Some(text) = layout.block("embed").and_then(|b| b.body.text.as_ref())
+                        {
+                            assert_eq!(text.plain_utf16_len, 3);
+                            assert_ne!(
+                                text.layout.selection_spans(0, 3),
+                                text.layout.selection_spans(0, 4),
+                                "the embed is a laid-out unit that the plain text leaves out"
+                            );
+                            embeds += 1;
+                        }
+                        let points: Vec<Vec<DocPoint>> = layout
+                            .blocks
+                            .iter()
+                            .map(|block| {
+                                let len = block.body.plain.encode_utf16().count() as u64;
+                                let mut offsets =
+                                    vec![0, 1, 2, len / 2, len.saturating_sub(1), len];
+                                offsets.retain(|offset| *offset <= len);
+                                offsets.sort_unstable();
+                                offsets.dedup();
+                                offsets
+                                    .into_iter()
+                                    .map(|offset| DocPoint::new(&block.block_id, offset))
+                                    .collect()
+                            })
+                            .collect();
+                        let mut compared = 0;
+                        for (index, starts) in points.iter().enumerate() {
+                            // Ends in the same block, the next three, and the last one.
+                            let ends = points[index..]
+                                .iter()
+                                .take(4)
+                                .chain(points.last())
+                                .flatten();
+                            for (anchor, focus) in starts
+                                .iter()
+                                .flat_map(|a| ends.clone().map(move |f| (a, f)))
+                            {
+                                let sel = DocumentSelection {
+                                    anchor: anchor.clone(),
+                                    focus: focus.clone(),
+                                };
+                                let cases = [
+                                    (TextSelectionStyle::PAGE, true),
+                                    (TextSelectionStyle::EDGELESS, false),
+                                ];
+                                for (style, mark_empty) in cases {
+                                    let rects =
+                                        overlays::text_selection_rects(&sel, &layout, style);
+                                    assert_eq!(
+                                        bits(&rects),
+                                        bits(&measured_selection_rects(&sel, &layout, mark_empty)),
+                                        "{anchor:?}..{focus:?} with {style:?}"
+                                    );
+                                    if mark_empty {
+                                        negative_widths +=
+                                            rects.iter().filter(|rect| rect.w < 0.0).count();
+                                    }
+                                }
+                                compared += 1;
+                            }
+                        }
+                        assert!(compared > 200, "compared {compared} selections");
+                    })
+                    .expect("compare");
+            });
+        });
+        assert_eq!(embeds, 1, "the page with the embed paragraph was compared");
+        assert!(
+            negative_widths > 0,
+            "no Page box of right-to-left code kept a negative width"
+        );
+    }
+
+    #[test]
+    fn text_selection_geometry_serves_the_toolbar_anchor_from_its_cache_and_follows_its_key() {
+        let mut showcase = true;
+        with_view(|app, window| {
+            if std::mem::take(&mut showcase) {
+                return;
+            }
+            app.update(|cx| {
+                window
+                    .update(cx, |view, w, cx| {
+                        let work = || overlays::selection_geometry_work().text_span_blocks;
+                        let layout = view.flow_layout().expect("layout");
+                        let range = |from: u64| DocumentSelection {
+                            anchor: DocPoint::new("plain", from),
+                            focus: DocPoint::new("bidi", 5),
+                        };
+                        view.select_document_range(range(2), w, cx);
+                        let expected = PlaygroundView::selection_rects_for(&range(2), &layout);
+                        assert!(expected.len() > 3);
+
+                        // One pass over the three selected blocks fills the cache. The
+                        // toolbar anchor then reads the cache.
+                        let before = work();
+                        let geometry = view.text_selection_geometry(&layout).expect("geometry");
+                        assert_eq!(geometry.bounds(), overlays::bounding_rect(&expected));
+                        let visible: Vec<FlowRect> = geometry.visible(f32::MIN, f32::MAX).collect();
+                        assert_eq!(bits(&visible), bits(&expected));
+                        assert_eq!(work(), before + 3);
+                        for _ in 0..3 {
+                            let format = view.selection_format(&layout).expect("format");
+                            assert_eq!(
+                                Some(format.anchor_world),
+                                overlays::bounding_rect(&expected)
+                            );
+                            assert!(view.text_selection_geometry(&layout).is_some());
+                        }
+                        assert_eq!(work(), before + 3);
+
+                        // Each part of the key starts one new pass: the selection (with its
+                        // affinity), the document revision, and the layout instance.
+                        view.select_document_range(range(3), w, cx);
+                        assert!(view.text_selection_geometry(&layout).is_some());
+                        assert_eq!(work(), before + 6);
+                        let mut upstream = range(3);
+                        upstream.focus.caret.affinity = crate::rich_text::WrapAffinity::Upstream;
+                        view.editor.selection = Some(upstream.clone());
+                        assert!(view.text_selection_geometry(&layout).is_some());
+                        assert_eq!(work(), before + 9);
+                        view.doc_rev += 1;
+                        assert!(view.text_selection_geometry(&layout).is_some());
+                        assert_eq!(work(), before + 12);
+                        let relaid = Rc::new(FlowLayout {
+                            blocks: layout
+                                .blocks
+                                .iter()
+                                .map(|block| crate::block_flow::FlowBlock {
+                                    block_id: block.block_id.clone(),
+                                    snapshot_id: block.snapshot_id.clone(),
+                                    x: block.x + 7.0,
+                                    y: block.y,
+                                    has_gutter_chevron: block.has_gutter_chevron,
+                                    body: Rc::clone(&block.body),
+                                })
+                                .collect(),
+                            width: layout.width,
+                            height: layout.height,
+                            direction: layout.direction,
+                            stats: Default::default(),
+                        });
+                        let moved = view.text_selection_geometry(&relaid).expect("moved");
+                        let moved: Vec<FlowRect> = moved.visible(f32::MIN, f32::MAX).collect();
+                        assert_eq!(work(), before + 15);
+                        assert_eq!(
+                            bits(&moved),
+                            bits(&PlaygroundView::selection_rects_for(&upstream, &relaid))
+                        );
+
+                        // A caret has no geometry. A reset drops the cache.
+                        view.editor.selection =
+                            Some(DocumentSelection::caret(DocPoint::new("plain", 1)));
+                        assert!(view.text_selection_geometry(&layout).is_none());
+                        view.editor.selection = Some(range(2));
+                        assert!(view.text_selection_geometry(&layout).is_some());
+                        view.overlays.reset();
+                        assert!(view.overlays.text_selection_rects_cache.is_none());
+                    })
+                    .expect("verify");
+            });
+        });
+    }
+
+    #[test]
+    fn selection_caches_are_released_on_the_frame_after_their_selection_ends() {
+        type Change = fn(&mut PlaygroundView, &mut ui::Window, &mut ui::Context<PlaygroundView>);
+        // What a frame holds: text rectangles, text format, block rectangles, block format.
+        const TEXT: [bool; 4] = [true, true, false, false];
+        const BLOCKS: [bool; 4] = [false, false, true, true];
+        const NOTHING: [bool; 4] = [false; 4];
+
+        // The host draws the caret and the selection, as on iOS. Thus no painting code
+        // reads the text selection geometry.
+        let mut options = PlaygroundOptions::for_form_factor(crate::FormFactor::Phone);
+        options.native_selection_ui = true;
+        options.native_suppresses_gpu_caret_and_selection = true;
+        let (app, window, headless) = open_view(options, 390, 844);
+        app.update(|cx| {
+            window
+                .update(cx, |view, _, cx| view.set_document(selection_doc(), cx))
+                .expect("set document");
+        });
+        headless.request_frame();
+        let held_after = |change: Change| {
+            app.update(|cx| window.update(cx, change).expect("change"));
+            headless.request_frame();
+            app.update(|cx| {
+                window
+                    .update(cx, |view, _, _| {
+                        [
+                            view.overlays.text_selection_rects_cache.is_some(),
+                            view.overlays.format_cache.is_some(),
+                            view.overlays.block_selection_rects_cache.is_some(),
+                            view.overlays.block_format_cache.is_some(),
+                        ]
+                    })
+                    .expect("caches")
+            })
+        };
+
+        let select_text: Change = |view, w, cx| {
+            let range = DocumentSelection {
+                anchor: DocPoint::new("plain", 0),
+                focus: DocPoint::new("wrap", 25),
+            };
+            view.select_document_range(range, w, cx);
+        };
+        let steps: [(&str, Change, [bool; 4]); 8] = [
+            ("text range", select_text, TEXT),
+            (
+                "caret",
+                |view, w, cx| {
+                    let caret = DocumentSelection::caret(DocPoint::new("plain", 1));
+                    view.select_document_range(caret, w, cx);
+                },
+                NOTHING,
+            ),
+            ("text range", select_text, TEXT),
+            (
+                "cleared body selection",
+                |view, w, cx| view.clear_body_selection(w, cx),
+                NOTHING,
+            ),
+            ("text range", select_text, TEXT),
+            (
+                "selection field without a value",
+                |view, _, cx| {
+                    view.editor.selection = None;
+                    cx.notify();
+                },
+                NOTHING,
+            ),
+            (
+                "block selection",
+                |view, w, cx| {
+                    view.set_block_selection(vec!["plain".into(), "wrap".into()], false, w, cx);
+                },
+                BLOCKS,
+            ),
+            (
+                "empty block selection",
+                |view, w, cx| view.set_block_selection(Vec::new(), false, w, cx),
+                NOTHING,
+            ),
+        ];
+        for (step, change, held) in steps {
+            assert_eq!(held_after(change), held, "the frame after: {step}");
+        }
     }
 }

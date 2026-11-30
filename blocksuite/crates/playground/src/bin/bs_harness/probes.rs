@@ -547,6 +547,54 @@ fn probe_table_cell_o1_keystroke() -> Result<()> {
     Ok(())
 }
 
+/// Hovering text reads the CRDT text of a block only where the pointer is on a link or a
+/// reference.
+fn probe_link_hover_text_reads() -> Result<()> {
+    use playground::PlaygroundView;
+    use y_octo::{Any, TextAttributes};
+    const HOVERS: usize = 100;
+    let plain = "Plain words without any link. ".repeat(40);
+    let linked = format!("A link before {plain}");
+    let mut doc = probe_doc([plain.as_str(), linked.as_str()])?;
+    let mut link = TextAttributes::new();
+    link.insert("link".into(), Any::String("https://affine.pro".into()));
+    doc.workspace
+        .page_mut(playground::HOME_PAGE_ID)
+        .context("probe page")?
+        .format_text("p1", "prop:text", 2, 4, link, 1)?;
+    let s = start_headless_session(1280, 800, PlaygroundOptions::default())?;
+    s.view(|v, cx| v.set_document(doc, cx))?;
+    s.frame()?;
+
+    let hover = |id: &str, offset: u64| -> Result<u64> {
+        let at = s.caret(id, offset)?;
+        let before = PlaygroundView::link_hit_text_reads();
+        s.pointer_move(f32::from(at.x) + 2.0, f32::from(at.y), false);
+        Ok(PlaygroundView::link_hit_text_reads() - before)
+    };
+    // Text off the link reads nothing, also in the paragraph that holds the link.
+    let mut reads = hover("p1", 40)?;
+    for step in 0..HOVERS {
+        reads += hover("p0", 3 + step as u64 * 7)?;
+    }
+    anyhow::ensure!(
+        reads == 0,
+        "hovers over text without a link under the pointer read CRDT text {reads} times"
+    );
+
+    let on_link = hover("p1", 3)?;
+    anyhow::ensure!(on_link >= 1, "a hover on a link read no text");
+    s.settle(playground::overlays::LINK_HOVER_DELAY_MS as u64 + 50);
+    anyhow::ensure!(
+        s.frame()?.elements.contains_key("overlay.link_popup"),
+        "a hover on a link opened no link popup"
+    );
+    println!(
+        "P11 {HOVERS} hovers over a paragraph without a link and 1 beside a link: 0 text reads; a hover on the link read the text {on_link} time(s) and opened the popup"
+    );
+    Ok(())
+}
+
 pub(super) fn run_probes() -> Result<()> {
     let s = start_headless_session(640, 720, Default::default())?;
     probe_geometry(&s)?;
@@ -554,5 +602,6 @@ pub(super) fn run_probes() -> Result<()> {
     probe_input(&s)?;
     probe_anchor(&s)?;
     probe_table_cell_o1_keystroke()?;
+    probe_link_hover_text_reads()?;
     replay_editing()
 }

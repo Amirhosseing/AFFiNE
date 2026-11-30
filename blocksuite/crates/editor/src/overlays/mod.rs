@@ -76,7 +76,10 @@ pub use motion::{EaseOut, Presence, ease_out_cubic};
 pub use paint_linked_doc::{
     LinkedDocJournalItem, LinkedDocMenuState, LinkedDocRowKind, linked_doc_journal_entries,
 };
-pub use paint_page::{block_selection_visual_rects, block_text, bounding_rect, find_parent};
+pub use paint_page::{
+    SelectionGeometryWork, TextSelectionStyle, block_selection_visual_rects, block_text,
+    block_text_spans, bounding_rect, find_parent, selection_geometry_work, text_selection_rects,
+};
 pub use paint_popovers::{PlacedPopover, Placement, PopoverSide, place_popover};
 pub use scrollbar::{
     SCROLLBAR_EDGE_INSET, SCROLLBAR_HIT_WIDTH, SCROLLBAR_MIN_THUMB, SCROLLBAR_VERTICAL_INSET,
@@ -84,6 +87,7 @@ pub use scrollbar::{
 };
 pub use selection_cache::{
     BlockFormatCache, BlockSelectionRectsCache, FormatCache, LayoutCacheKey,
+    TextSelectionRectsCache,
 };
 pub use slash::{
     FORMAT_TURN_INTO_IDS, OTHER_HEADINGS_SUBMENU_ID, SLASH_ITEMS, SLASH_PREVIEW_DELAY_MS,
@@ -715,6 +719,7 @@ pub struct Overlays {
     pub(super) database_readonly: bool,
     pub format_cache: Option<FormatCache>,
     pub block_selection_rects_cache: Option<BlockSelectionRectsCache>,
+    pub text_selection_rects_cache: Option<TextSelectionRectsCache>,
     pub block_format_cache: Option<BlockFormatCache>,
 }
 

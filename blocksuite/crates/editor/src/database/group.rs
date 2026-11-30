@@ -1,7 +1,10 @@
 //! Pure GroupBy evaluation for `affine:database` Table & Kanban views, aligned with
 //! `0.27.5` `core/group-by/{define,trait,compare-date-keys}.ts` and `renderer/number-group.ts`.
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+};
 
 use blocksuite_playground_doc::{
     read::{DatabaseCellValue, DatabaseData, DatabaseGroupBy, DatabaseGroupProperty, DatabaseRow},
@@ -246,6 +249,30 @@ pub(crate) fn group_database_rows(
     )
 }
 
+/// Group keys in the order they were first seen, each with its place in that order.
+#[derive(Default)]
+struct FirstSeenKeys(HashMap<String, usize>);
+
+impl FirstSeenKeys {
+    fn note(&mut self, key: &str) {
+        if !self.0.contains_key(key) {
+            self.0.insert(key.to_string(), self.0.len());
+        }
+    }
+
+    fn rank(&self, key: &str) -> Option<usize> {
+        self.0.get(key).copied()
+    }
+
+    fn into_ordered(self) -> Vec<String> {
+        let mut keys = vec![String::new(); self.0.len()];
+        for (key, rank) in self.0 {
+            keys[rank] = key;
+        }
+        keys
+    }
+}
+
 /// Group rows into ordered buckets, expanding `@reference` chips via `page_titles`.
 pub fn group_database_rows_with_titles(
     rows: &[DatabaseRow],
@@ -269,28 +296,26 @@ pub fn group_database_rows_with_titles(
     let hide_empty = group_by.hide_empty.unwrap_or(default_hide_empty);
 
     let mut key_meta: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
-    let mut default_keys: Vec<String> = Vec::new();
+    let mut default_keys = FirstSeenKeys::default();
     let no_value_key = UNGROUPS_KEY.to_string();
     let no_value_label = format!("No {col_name}");
     key_meta.insert(no_value_key.clone(), (no_value_label, None));
 
     // `0.27.5` `define.ts`: every non-boolean matcher seeds `defaultKeys` with `[ungroups, ...]`.
     if col_type != "checkbox" {
-        default_keys.push(no_value_key.clone());
+        default_keys.note(&no_value_key);
     }
 
     if matches!(col_type, "select" | "multi-select")
         && let Some(col) = col
     {
         for opt in col.select_options() {
-            if !default_keys.contains(&opt.id) {
-                default_keys.push(opt.id.clone());
-            }
+            default_keys.note(&opt.id);
             key_meta.insert(opt.id, (opt.value, Some(opt.color)));
         }
     } else if col_type == "checkbox" {
-        default_keys.push("true".to_string());
-        default_keys.push("false".to_string());
+        default_keys.note("true");
+        default_keys.note("false");
         key_meta.insert(
             "true".to_string(),
             (
@@ -311,10 +336,10 @@ pub fn group_database_rows_with_titles(
     let is_number = col_type == "number" || group_by.name == "number";
 
     let mut bucket_rows: BTreeMap<String, Vec<DatabaseRow>> = BTreeMap::new();
+    let mut cell_key = (String::new(), group_by.column_id.clone());
     for row in rows {
-        let cell = data
-            .cells
-            .get(&(row.row_id.clone(), group_by.column_id.clone()));
+        cell_key.0.clone_from(&row.row_id);
+        let cell = data.cells.get(&cell_key);
         let keys: Vec<String> = match (col_type, cell) {
             ("select", Some(DatabaseCellValue::Text(id))) if !id.is_empty() => vec![id.clone()],
             ("multi-select", Some(val)) => {
@@ -335,9 +360,7 @@ pub fn group_database_rows_with_titles(
                     let (k, label) =
                         date_group_key_and_label(ts, &group_by.name, now_ms, offset_at_ms);
                     key_meta.entry(k.clone()).or_insert_with(|| (label, None));
-                    if !default_keys.contains(&k) {
-                        default_keys.push(k.clone());
-                    }
+                    default_keys.note(&k);
                     vec![k]
                 } else {
                     vec![no_value_key.clone()]
@@ -347,9 +370,7 @@ pub fn group_database_rows_with_titles(
                 if let Some(n) = val.as_f64() {
                     let (k, label) = number_group_key_and_label(n);
                     key_meta.entry(k.clone()).or_insert_with(|| (label, None));
-                    if !default_keys.contains(&k) {
-                        default_keys.push(k.clone());
-                    }
+                    default_keys.note(&k);
                     vec![k]
                 } else {
                     vec![no_value_key.clone()]
@@ -364,9 +385,7 @@ pub fn group_database_rows_with_titles(
                     key_meta
                         .entry(k.clone())
                         .or_insert_with(|| (label.clone(), None));
-                    if !default_keys.contains(&k) {
-                        default_keys.push(k.clone());
-                    }
+                    default_keys.note(&k);
                     vec![k]
                 }
             }
@@ -376,9 +395,7 @@ pub fn group_database_rows_with_titles(
             if !key_meta.contains_key(&key) {
                 key_meta.insert(key.clone(), (key.clone(), None));
             }
-            if !default_keys.contains(&key) {
-                default_keys.push(key.clone());
-            }
+            default_keys.note(&key);
             bucket_rows.entry(key).or_default().push(row.clone());
         }
     }
@@ -388,31 +405,40 @@ pub fn group_database_rows_with_titles(
         // `0.27.5` `trait.ts:96-98`: Date groups sort chronologically via `compareDateKeys`
         // (`Ungroups` last on ascending), ignoring manual `groupProperties` key order while
         // still honoring `groupProperties[].hide` and `manuallyCardSort` below.
-        let mut keys = default_keys;
+        let mut keys = default_keys.into_ordered();
         keys.sort_by(|a, b| compare_date_keys(&group_by.name, sort_asc, a, b));
         keys
     } else {
-        let manual_order: Vec<&str> = group_properties.iter().map(|g| g.key.as_str()).collect();
-        let mut keys: Vec<String> = Vec::with_capacity(default_keys.len());
-        for key in &manual_order {
-            if default_keys.iter().any(|k| k == key) && !keys.iter().any(|k| k == key) {
-                keys.push((*key).to_string());
+        // Manually ordered keys come first, each once, then the others as first seen.
+        let mut placed = vec![false; default_keys.0.len()];
+        let mut order = Vec::with_capacity(placed.len());
+        for property in group_properties {
+            if let Some(rank) = default_keys.rank(&property.key)
+                && !std::mem::replace(&mut placed[rank], true)
+            {
+                order.push(rank);
             }
         }
-        for key in default_keys {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
+        order.extend((0..placed.len()).filter(|&rank| !placed[rank]));
+        let mut by_rank = default_keys.into_ordered();
+        let mut keys: Vec<String> = order
+            .into_iter()
+            .map(|rank| std::mem::take(&mut by_rank[rank]))
+            .collect();
         if !sort_asc {
             keys.reverse();
         }
         keys
     };
 
+    let mut properties: HashMap<&str, &DatabaseGroupProperty> =
+        HashMap::with_capacity(group_properties.len());
+    for property in group_properties {
+        properties.entry(property.key.as_str()).or_insert(property);
+    }
     let mut buckets = Vec::new();
     for key in ordered_keys {
-        let gp = group_properties.iter().find(|p| p.key == key);
+        let gp = properties.get(key.as_str()).copied();
         if gp.is_some_and(|p| p.hide) {
             continue;
         }
@@ -421,14 +447,18 @@ pub fn group_database_rows_with_titles(
             continue;
         }
         if let Some(gp) = gp
+            && group_rows.len() > 1
             && !gp.manually_card_sort.is_empty()
         {
-            let order = &gp.manually_card_sort;
-            group_rows.sort_by_key(|r| {
-                order
-                    .iter()
-                    .position(|id| id == &r.row_id)
-                    .unwrap_or(usize::MAX)
+            // The first place of a card id in the manual order ranks the card. Cards
+            // without a place keep their order behind the ranked ones.
+            let mut ranks: HashMap<&str, usize> =
+                HashMap::with_capacity(gp.manually_card_sort.len());
+            for (rank, id) in gp.manually_card_sort.iter().enumerate() {
+                ranks.entry(id.as_str()).or_insert(rank);
+            }
+            group_rows.sort_by_cached_key(|r| {
+                ranks.get(r.row_id.as_str()).copied().unwrap_or(usize::MAX)
             });
         }
         let (label, color) = key_meta
@@ -511,6 +541,163 @@ mod tests {
                 delta: vec![],
             },
             created_at: None,
+        }
+    }
+
+    /// Bucket keys with their row ids as the linear scans over the key and card orders
+    /// produced them, for multi-select cells.
+    fn linear_scan_buckets(
+        options: &[String],
+        cells: &[(String, Vec<String>)],
+        properties: &[DatabaseGroupProperty],
+        descending: bool,
+        hide_empty: bool,
+    ) -> Vec<(String, Vec<String>)> {
+        let mut default_keys = vec![UNGROUPS_KEY.to_string()];
+        for option in options {
+            if !default_keys.contains(option) {
+                default_keys.push(option.clone());
+            }
+        }
+        let mut bucket_rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (row_id, list) in cells {
+            let keys = if list.is_empty() {
+                vec![UNGROUPS_KEY.to_string()]
+            } else {
+                list.clone()
+            };
+            for key in keys {
+                if !default_keys.contains(&key) {
+                    default_keys.push(key.clone());
+                }
+                bucket_rows.entry(key).or_default().push(row_id.clone());
+            }
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for property in properties {
+            if default_keys.contains(&property.key) && !keys.contains(&property.key) {
+                keys.push(property.key.clone());
+            }
+        }
+        for key in default_keys {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        if descending {
+            keys.reverse();
+        }
+        let mut buckets = Vec::new();
+        for key in keys {
+            let property = properties.iter().find(|p| p.key == key);
+            if property.is_some_and(|p| p.hide) {
+                continue;
+            }
+            let mut rows = bucket_rows.remove(&key).unwrap_or_default();
+            if hide_empty && rows.is_empty() {
+                continue;
+            }
+            if let Some(property) = property
+                && !property.manually_card_sort.is_empty()
+            {
+                rows.sort_by_key(|row_id| {
+                    property
+                        .manually_card_sort
+                        .iter()
+                        .position(|id| id == row_id)
+                        .unwrap_or(usize::MAX)
+                });
+            }
+            buckets.push((key, rows));
+        }
+        buckets
+    }
+
+    #[test]
+    fn manual_group_and_card_orders_match_linear_scans_across_seeded_databases() {
+        let mut seed = 0x51CE_3A00_D0C5_EED5_u64;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % bound
+        };
+        for trial in 0..96 {
+            let key_count = 1 + next(12);
+            // Option ids and cell keys overlap in part, and the empty string is a key too.
+            let key = |n: usize| {
+                if n == 0 {
+                    String::new()
+                } else {
+                    format!("k{n}")
+                }
+            };
+            let options: Vec<String> = (0..next(key_count + 1)).map(|_| key(next(8))).collect();
+            let rows: Vec<DatabaseRow> =
+                (0..next(40)).map(|i| make_row(&format!("r{i}"))).collect();
+            let row_cells: Vec<(String, Vec<String>)> = rows
+                .iter()
+                .map(|row| {
+                    let list = (0..next(4)).map(|_| key(next(key_count + 2))).collect();
+                    (row.row_id.clone(), list)
+                })
+                .collect();
+            let properties: Vec<DatabaseGroupProperty> = (0..next(key_count + 4))
+                .map(|_| DatabaseGroupProperty {
+                    key: if next(6) == 0 {
+                        UNGROUPS_KEY.to_string()
+                    } else {
+                        key(next(key_count + 3))
+                    },
+                    hide: next(5) == 0,
+                    // Repeated and unknown card ids: the first place of an id ranks it.
+                    manually_card_sort: (0..next(30)).map(|_| format!("r{}", next(48))).collect(),
+                })
+                .collect();
+            let (descending, hide_empty) = (next(2) == 0, next(2) == 0);
+
+            let data = DatabaseData {
+                title: RichText::default(),
+                columns: vec![DatabaseColumn {
+                    id: "col-tags".into(),
+                    column_type: "multi-select".into(),
+                    name: "Tags".into(),
+                    data: json!({"options": options
+                        .iter()
+                        .map(|id| json!({"id": id, "value": id, "color": "gray"}))
+                        .collect::<Vec<_>>()}),
+                }],
+                views: vec![],
+                cells: row_cells
+                    .iter()
+                    .filter(|(_, list)| !list.is_empty())
+                    .map(|(row_id, list)| {
+                        (
+                            (row_id.clone(), "col-tags".to_string()),
+                            DatabaseCellValue::MultiSelect(list.clone()),
+                        )
+                    })
+                    .collect(),
+                rows: rows.clone(),
+            };
+            let group_by = DatabaseGroupBy {
+                kind: "groupBy".into(),
+                column_id: "col-tags".into(),
+                name: "multi-select".into(),
+                hide_empty: Some(hide_empty),
+                sort: descending.then(|| "desc".to_string()),
+            };
+            let actual: Vec<(String, Vec<String>)> =
+                group_database_rows(&rows, &group_by, &properties, &data, 0, &|_| 0)
+                    .into_iter()
+                    .map(|bucket| {
+                        let ids = bucket.rows.into_iter().map(|row| row.row_id).collect();
+                        (bucket.key, ids)
+                    })
+                    .collect();
+            let expected =
+                linear_scan_buckets(&options, &row_cells, &properties, descending, hide_empty);
+            assert_eq!(actual, expected, "seeded trial {trial}");
         }
     }
 

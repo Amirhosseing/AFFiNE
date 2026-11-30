@@ -166,17 +166,57 @@ pub fn code_preview_supported(kind: CodePreviewKind) -> bool {
     }
 }
 
-fn code_preview_revisions() -> &'static RwLock<(
-    HashMap<(CodePreviewKind, String), u64>,
-    VecDeque<(CodePreviewKind, String)>,
-)> {
-    static REVS: OnceLock<
-        RwLock<(
-            HashMap<(CodePreviewKind, String), u64>,
-            VecDeque<(CodePreviewKind, String)>,
-        )>,
-    > = OnceLock::new();
-    REVS.get_or_init(|| RwLock::new((HashMap::new(), VecDeque::new())))
+/// Most `(kind, source)` revision stamps kept at once, across all kinds.
+const CODE_PREVIEW_REVISION_CAPACITY: usize = 1024;
+
+/// Revision stamps per `(kind, source)`: one table per kind, so a lookup borrows the source
+/// text, and one first-in first-out order across the kinds that bounds them together. A
+/// table and the order share the text of a source.
+#[derive(Default)]
+struct CodePreviewRevisions {
+    by_kind: [HashMap<Arc<str>, u64>; 3],
+    order: VecDeque<(CodePreviewKind, Arc<str>)>,
+}
+
+impl CodePreviewRevisions {
+    /// Index of the table of `kind`. A new kind does not compile until it has a table here.
+    fn slot(kind: CodePreviewKind) -> usize {
+        match kind {
+            CodePreviewKind::Mermaid => 0,
+            CodePreviewKind::Typst => 1,
+            CodePreviewKind::Html => 2,
+        }
+    }
+
+    fn get(&self, kind: CodePreviewKind, source: &str) -> u64 {
+        self.by_kind[Self::slot(kind)]
+            .get(source)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Advance the stamp of `(kind, source)`. A new source evicts the oldest stamps down to
+    /// the capacity. A source that is already tracked keeps its place in the order.
+    fn bump(&mut self, kind: CodePreviewKind, source: &str) {
+        if let Some(revision) = self.by_kind[Self::slot(kind)].get_mut(source) {
+            *revision = revision.wrapping_add(1);
+            return;
+        }
+        while self.order.len() >= CODE_PREVIEW_REVISION_CAPACITY {
+            let Some((oldest_kind, oldest)) = self.order.pop_front() else {
+                break;
+            };
+            self.by_kind[Self::slot(oldest_kind)].remove(&oldest);
+        }
+        let key: Arc<str> = Arc::from(source);
+        self.order.push_back((kind, key.clone()));
+        self.by_kind[Self::slot(kind)].insert(key, 1);
+    }
+}
+
+fn code_preview_revisions() -> &'static RwLock<CodePreviewRevisions> {
+    static REVS: OnceLock<RwLock<CodePreviewRevisions>> = OnceLock::new();
+    REVS.get_or_init(RwLock::default)
 }
 
 /// Per-source revision stamp (`0` before any async worker delivery) so resolving one background
@@ -188,30 +228,16 @@ pub fn code_preview_revision(kind: CodePreviewKind, source: &str) -> u64 {
     }
     code_preview_revisions()
         .read()
-        .ok()
-        .and_then(|g| g.0.get(&(kind, trimmed.to_string())).copied())
-        .unwrap_or(0)
+        .map_or(0, |revisions| revisions.get(kind, trimmed))
 }
 
 /// Bumps the per-source revision stamp for `(kind, source)` and increments [`bump_preview_revision`].
 pub fn bump_code_preview_revision(kind: CodePreviewKind, source: &str) -> u64 {
     let trimmed = source.trim();
     if !trimmed.is_empty()
-        && let Ok(mut guard) = code_preview_revisions().write()
+        && let Ok(mut revisions) = code_preview_revisions().write()
     {
-        let (map, order) = &mut *guard;
-        let key = (kind, trimmed.to_string());
-        let next = map.get(&key).copied().unwrap_or(0).wrapping_add(1);
-        if !map.contains_key(&key) {
-            while map.len() >= 1024 {
-                let Some(oldest) = order.pop_front() else {
-                    break;
-                };
-                map.remove(&oldest);
-            }
-            order.push_back(key.clone());
-        }
-        map.insert(key, next);
+        revisions.bump(kind, trimmed);
     }
     bump_preview_revision()
 }
@@ -402,5 +428,107 @@ impl<'a> FlowPass<'a> {
         };
         self.push_caption(&mut body, caption);
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The previous single-table store: `String` keys and one order of `(kind, source)`.
+    #[derive(Default)]
+    struct ReferenceRevisions {
+        map: HashMap<(CodePreviewKind, String), u64>,
+        order: VecDeque<(CodePreviewKind, String)>,
+    }
+
+    impl ReferenceRevisions {
+        fn get(&self, kind: CodePreviewKind, source: &str) -> u64 {
+            self.map
+                .get(&(kind, source.to_string()))
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn bump(&mut self, kind: CodePreviewKind, source: &str) {
+            let key = (kind, source.to_string());
+            let next = self.map.get(&key).copied().unwrap_or(0).wrapping_add(1);
+            if !self.map.contains_key(&key) {
+                while self.map.len() >= CODE_PREVIEW_REVISION_CAPACITY {
+                    let Some(oldest) = self.order.pop_front() else {
+                        break;
+                    };
+                    self.map.remove(&oldest);
+                }
+                self.order.push_back(key.clone());
+            }
+            self.map.insert(key, next);
+        }
+    }
+
+    #[test]
+    fn code_preview_revisions_match_the_single_table_store_and_share_source_text() {
+        const KINDS: [CodePreviewKind; 3] = [
+            CodePreviewKind::Mermaid,
+            CodePreviewKind::Typst,
+            CodePreviewKind::Html,
+        ];
+        let mut revisions = CodePreviewRevisions::default();
+        let mut reference = ReferenceRevisions::default();
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        // Three passes over more sources than the capacity holds, with repeats of tracked
+        // sources in between, so eviction, re-insertion and in-place updates all occur.
+        for step in 0..3 * (CODE_PREVIEW_REVISION_CAPACITY + 300) {
+            let kind = KINDS[next() % 3];
+            let source = if next() % 4 == 0 {
+                format!("source {}", next() % 64)
+            } else {
+                format!("source {}", step % (CODE_PREVIEW_REVISION_CAPACITY + 300))
+            };
+            revisions.bump(kind, &source);
+            reference.bump(kind, &source);
+            let tracked: usize = revisions.by_kind.iter().map(HashMap::len).sum();
+            assert_eq!(
+                tracked,
+                reference.map.len(),
+                "tracked stamps at step {step}"
+            );
+            assert_eq!(revisions.order.len(), reference.order.len());
+            assert!(tracked <= CODE_PREVIEW_REVISION_CAPACITY);
+            for probe in 0..8 {
+                let probe_kind = KINDS[(step + probe) % 3];
+                let probe_source = format!("source {}", (step + probe * 97) % 1400);
+                assert_eq!(
+                    revisions.get(probe_kind, &probe_source),
+                    reference.get(probe_kind, &probe_source),
+                    "stamp of {probe_kind:?} `{probe_source}` at step {step}"
+                );
+            }
+        }
+        let order: Vec<(CodePreviewKind, &str)> = revisions
+            .order
+            .iter()
+            .map(|(kind, source)| (*kind, &**source))
+            .collect();
+        let reference_order: Vec<(CodePreviewKind, &str)> = reference
+            .order
+            .iter()
+            .map(|(kind, source)| (*kind, source.as_str()))
+            .collect();
+        assert_eq!(order, reference_order);
+
+        // One allocation for a tracked source: its table and its order entry point at it.
+        let (kind, source) = revisions.order.back().expect("tracked source");
+        let (key, _) = revisions.by_kind[CodePreviewRevisions::slot(*kind)]
+            .get_key_value(&**source)
+            .expect("stamp of the newest source");
+        assert!(Arc::ptr_eq(key, source));
+        assert_eq!(Arc::strong_count(key), 2);
     }
 }
