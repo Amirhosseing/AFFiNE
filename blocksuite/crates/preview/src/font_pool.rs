@@ -221,10 +221,10 @@ impl FontPool {
     fn sync_generic_families(&mut self) {}
 }
 
-#[cfg(feature = "svg-text")]
+#[cfg(any(feature = "svg-text", feature = "typst"))]
 pub(crate) struct SharedFontBytes(pub(crate) Arc<[u8]>);
 
-#[cfg(feature = "svg-text")]
+#[cfg(any(feature = "svg-text", feature = "typst"))]
 impl AsRef<[u8]> for SharedFontBytes {
     fn as_ref(&self) -> &[u8] {
         &self.0

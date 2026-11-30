@@ -20,29 +20,18 @@ const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
-/// Shader variant for backends with storage buffer support: the shared shader
-/// logic plus the storage-buffer instance transport.
-const STORAGE_BUFFER_SHADERS: &str = concat!(
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_storage.wgsl"),
-);
+/// Shared WGSL shader logic stored once in `.rodata` and combined with the
+/// active backend transport at shader-module creation time.
+const COMMON_SHADERS: &str = include_str!("shaders.wgsl");
 
-/// Shader variant for WebGL2, which has no storage buffers: the shared shader
-/// logic plus the texture-based instance transport.
-const WEBGL_SHADERS: &str = concat!(
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_webgl.wgsl"),
-);
+/// Storage-buffer instance transport for backends with storage buffer support.
+const STORAGE_TRANSPORT_SHADERS: &str = include_str!("shaders_storage.wgsl");
 
-/// Subpixel text rendering requires dual-source blending, which WebGL2 lacks, so
-/// this variant only ever runs with the storage-buffer transport. The `enable`
-/// directive must precede all declarations.
-const SUBPIXEL_SHADERS: &str = concat!(
-    "enable dual_source_blending;\n",
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_storage.wgsl"),
-    include_str!("shaders_subpixel.wgsl"),
-);
+/// Texture-based instance transport for WebGL2, which has no storage buffers.
+const WEBGL_TRANSPORT_SHADERS: &str = include_str!("shaders_webgl.wgsl");
+
+/// Subpixel text rendering extension requiring dual-source blending.
+const SUBPIXEL_EXTRA_SHADERS: &str = include_str!("shaders_subpixel.wgsl");
 
 fn least_common_multiple(left: u64, right: u64) -> u64 {
     let mut first = left;
@@ -721,20 +710,36 @@ impl WgpuRendererCore {
         let dual_source_blending =
             dual_source_blending && device_has_feature && !uses_webgl_instance_data;
 
-        let shader_source = if uses_webgl_instance_data {
-            WEBGL_SHADERS
+        let transport_shaders = if uses_webgl_instance_data {
+            WEBGL_TRANSPORT_SHADERS
         } else {
-            STORAGE_BUFFER_SHADERS
+            STORAGE_TRANSPORT_SHADERS
         };
+        let mut shader_source =
+            String::with_capacity(COMMON_SHADERS.len() + transport_shaders.len());
+        shader_source.push_str(COMMON_SHADERS);
+        shader_source.push_str(transport_shaders);
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gpui_shaders"),
-            source: crate::platform::wgpu::fast::rounded_clip::shader_source(shader_source),
+            source: crate::platform::wgpu::fast::rounded_clip::shader_source(&shader_source),
         });
+        drop(shader_source);
 
         let subpixel_shader_module = if dual_source_blending {
+            const ENABLE_DIRECTIVE: &str = "enable dual_source_blending;\n";
+            let mut subpixel_source = String::with_capacity(
+                ENABLE_DIRECTIVE.len()
+                    + COMMON_SHADERS.len()
+                    + STORAGE_TRANSPORT_SHADERS.len()
+                    + SUBPIXEL_EXTRA_SHADERS.len(),
+            );
+            subpixel_source.push_str(ENABLE_DIRECTIVE);
+            subpixel_source.push_str(COMMON_SHADERS);
+            subpixel_source.push_str(STORAGE_TRANSPORT_SHADERS);
+            subpixel_source.push_str(SUBPIXEL_EXTRA_SHADERS);
             Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpui_subpixel_shaders"),
-                source: crate::platform::wgpu::fast::rounded_clip::shader_source(SUBPIXEL_SHADERS),
+                source: crate::platform::wgpu::fast::rounded_clip::shader_source(&subpixel_source),
             }))
         } else {
             None

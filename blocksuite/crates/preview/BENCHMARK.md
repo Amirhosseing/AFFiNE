@@ -58,14 +58,14 @@ The nine-family mean is 1,602 KiB (1.56 MiB) and the peak is 4,078 KiB (3.98 MiB
 
 Each preview capability builds independently under the unified `packages/frontend/Cargo.toml` workspace for `wasm32-unknown-unknown` with `--no-default-features --features <feature>,wasm-worker` so the main Web application pays zero upfront preview bundle cost.
 
-Production web packaging strips DWARF debug info (`debug = 0`) and post-processes every `.wasm` with Binaryen `wasm-opt -Oz --strip-debug --strip-producers`, selecting `opt-level = 3` (`--profile wasm-release`) for latency-sensitive `math` (`svg-raster` outline-only) and `pdf` (pure `hayro`, zero `resvg`/`usvg`) and `opt-level = "s"` (`--profile wasm-release-size`) for `mermaid` and `typst` (`svg-text`) so `typst` keeps comfortable headroom under Cloudflare Workers' 25 MiB single-asset limit without `opt-level = "z"` runtime slowdowns:
+Production web packaging builds all four workers as standalone `cdylib` modules with `cargo rustc --profile wasm-worker-size --lib --crate-type cdylib` (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "debuginfo"`), remaps workspace and Cargo paths via `CARGO_ENCODED_RUSTFLAGS`, and post-processes every `.wasm` with Binaryen `wasm-opt -Oz --strip-debug --strip-producers`. `mermaid` and `typst` workers omit `svg-text` (the Web host renders their SVG directly), and `merman` keeps all 35 diagram families on Dagre and Cytoscape with ELK disabled:
 
-| Worker Feature | Profile | Stripped + `wasm-opt -Oz` Raw Size | `gzip -9` Size | `brotli -q 11` Size |
-| --- | --- | ---: | ---: | ---: |
-| `math,wasm-worker` (RaTeX + `svg-raster` outlines) | `wasm-release` (`opt-level = 3`) | 3,891,848 B (3.71 MiB) | 1,494,340 B (1.43 MiB) | 1,118,553 B (1.07 MiB) |
-| `pdf,wasm-worker` (`hayro 0.9.0`, zero `resvg`) | `wasm-release` (`opt-level = 3`) | 4,169,271 B (3.98 MiB) | 1,828,122 B (1.74 MiB) | 1,462,210 B (1.39 MiB) |
-| `mermaid,wasm-worker` (`merman 0.11.0` + `svg-text`) | `wasm-release-size` (`opt-level = "s"`) | 15,509,926 B (14.79 MiB) | 5,859,601 B (5.59 MiB) | 4,269,645 B (4.07 MiB) |
-| `typst,wasm-worker` (`typst 0.15.1` + `svg-text`) | `wasm-release-size` (`opt-level = "s"`) | 21,509,557 B (20.51 MiB) | 8,273,986 B (7.89 MiB) | 6,214,687 B (5.93 MiB) |
+| Worker Feature | Profile | Stripped + `wasm-opt -Oz` Raw Size | `gzip -9` Size |
+| --- | --- | ---: | ---: |
+| `math,wasm-worker` (RaTeX + `svg-raster` outlines) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 3,162,430 B (3.02 MiB) | 1,214,867 B (1.16 MiB) |
+| `pdf,wasm-worker` (`hayro 0.9.0`, zero `resvg`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 4,205,280 B (4.01 MiB) | 1,735,130 B (1.65 MiB) |
+| `mermaid,wasm-worker` (`merman 0.11.0`, zero `svg-text`, no ELK) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 9,790,598 B (9.34 MiB) | 3,811,139 B (3.63 MiB) |
+| `typst,wasm-worker` (`typst 0.15.1`, zero `svg-text`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 19,526,781 B (18.62 MiB) | 8,187,644 B (7.81 MiB) |
 
 Measured on Linux x86-64 with Rust `1.98.1` and Binaryen `version_123` (`wasm-opt -Oz --strip-debug --strip-producers --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals`).
 

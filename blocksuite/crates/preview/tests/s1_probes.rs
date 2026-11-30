@@ -5,7 +5,8 @@
     feature = "mermaid",
     feature = "math",
     feature = "typst",
-    feature = "pdf"
+    feature = "pdf",
+    feature = "svg-text"
 ))]
 
 use std::path::PathBuf;

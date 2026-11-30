@@ -1,6 +1,6 @@
 #[cfg(feature = "pdf")]
 use std::collections::HashMap;
-#[cfg(any(feature = "mermaid", feature = "typst"))]
+#[cfg(any(all(feature = "mermaid", feature = "svg-text"), feature = "typst"))]
 use std::sync::Arc;
 
 #[cfg(feature = "typst")]
@@ -9,9 +9,17 @@ use sha2::{Digest, Sha256};
 use crate::cache::{CacheLimits, PinnedPixelCache};
 use crate::error::PreviewError;
 use crate::font_pool::FontPool;
-#[cfg(any(feature = "mermaid", feature = "math", feature = "typst"))]
+#[cfg(any(
+    all(feature = "mermaid", feature = "svg-text"),
+    feature = "math",
+    all(feature = "typst", feature = "svg-text")
+))]
 use crate::svg_raster::RasterOptions;
-#[cfg(any(feature = "mermaid", feature = "typst", feature = "pdf"))]
+#[cfg(any(
+    all(feature = "mermaid", feature = "svg-text"),
+    all(feature = "typst", feature = "svg-text"),
+    feature = "pdf"
+))]
 use crate::svg_raster::RgbaImageBuffer;
 #[cfg(feature = "svg-raster")]
 use crate::svg_raster::SvgRasterizer;
@@ -191,7 +199,7 @@ impl PreviewEngine {
     ///
     /// Fails with [`PreviewError::MissingGlyphFont`] when any non-ignorable glyph in
     /// the SVG `<text>` elements is uncovered by the registered [`FontPool`].
-    #[cfg(feature = "mermaid")]
+    #[cfg(all(feature = "mermaid", feature = "svg-text"))]
     pub fn render_mermaid_rgba(
         &mut self,
         source: &str,
@@ -203,7 +211,7 @@ impl PreviewEngine {
 
     /// Renders a Mermaid diagram to RGBA8 pixels in lenient mode, allowing missing
     /// glyphs to fall back when the host has no additional script fonts to register.
-    #[cfg(feature = "mermaid")]
+    #[cfg(all(feature = "mermaid", feature = "svg-text"))]
     pub fn render_mermaid_rgba_lenient(
         &mut self,
         source: &str,
@@ -213,7 +221,7 @@ impl PreviewEngine {
         self.render_mermaid_rgba_internal(source, options, scale_factor, true)
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(all(feature = "mermaid", feature = "svg-text"))]
     fn render_mermaid_rgba_internal(
         &mut self,
         source: &str,
@@ -303,7 +311,7 @@ impl PreviewEngine {
     ///
     /// Consecutive page renders for the same source, date, font generation, and
     /// registered virtual inputs reuse the cached compiled `PagedDocument`.
-    #[cfg(feature = "typst")]
+    #[cfg(all(feature = "typst", feature = "svg-text"))]
     pub fn compile_typst_page_rgba(
         &mut self,
         source: &str,
@@ -430,14 +438,14 @@ fn parse_package_spec(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "mermaid")]
+    #[cfg(all(feature = "mermaid", feature = "svg-text"))]
     use super::*;
-    #[cfg(all(feature = "mermaid", feature = "typst"))]
+    #[cfg(all(feature = "mermaid", feature = "typst", feature = "svg-text"))]
     use crate::PreviewDate;
-    #[cfg(feature = "mermaid")]
+    #[cfg(all(feature = "mermaid", feature = "svg-text"))]
     use crate::test_support::build_test_cjk_ttf;
 
-    #[cfg(all(feature = "mermaid", feature = "typst"))]
+    #[cfg(all(feature = "mermaid", feature = "typst", feature = "svg-text"))]
     #[test]
     fn persistent_engine_supports_multi_font_cjk_mermaid_and_typst_packages() {
         let mut engine = PreviewEngine::default();
@@ -507,7 +515,7 @@ mod tests {
         assert_ne!(p0.sha256(), p1.sha256());
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(all(feature = "mermaid", feature = "svg-text"))]
     #[test]
     fn register_font_signals_missing_cjk_and_invalidates_mermaid_pixel_cache() {
         let mut engine = PreviewEngine::default();
@@ -540,7 +548,7 @@ mod tests {
         assert!(cjk_ok.count_non_transparent_pixels() > 100);
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(all(feature = "mermaid", feature = "svg-text"))]
     #[test]
     fn mermaid_options_all_fields_participate_in_pixel_cache_key() {
         let mut engine = PreviewEngine::default();
@@ -576,7 +584,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&img_id_a, &img_id_b));
     }
 
-    #[cfg(feature = "mermaid")]
+    #[cfg(all(feature = "mermaid", feature = "svg-text"))]
     #[test]
     fn variation_selector_default_ignorable_passes_and_lenient_mode_falls_back() {
         let mut engine = PreviewEngine::default();

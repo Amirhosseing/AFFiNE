@@ -173,7 +173,7 @@ pollster = "0.4.0"
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng", "small_rng", "thread_rng"] }
 raw-window-handle = "0.6"
 regex = { version = "1.5", default-features = false, features = ["std", "perf"] }
-resvg = { version = "0.46.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+resvg = { version = "0.46.0", default-features = false, features = ["raster-images"] }
 rustc-hash = "2.1.0"
 seahash = "4.1"
 semver = { version = "1.0", features = ["serde"] }
@@ -239,10 +239,6 @@ opt-level = "s"
 [profile.dev.package.merman-core]
 opt-level = "s"
 [profile.dev.package.merman-editor-core]
-opt-level = "s"
-[profile.dev.package.merman-elk-layered]
-opt-level = "s"
-[profile.dev.package.merman-layout-elk]
 opt-level = "s"
 [profile.dev.package.merman-markup]
 opt-level = "s"
@@ -316,10 +312,6 @@ opt-level = 0
 opt-level = 0
 [profile.test.package.merman-editor-core]
 opt-level = 0
-[profile.test.package.merman-elk-layered]
-opt-level = 0
-[profile.test.package.merman-layout-elk]
-opt-level = 0
 [profile.test.package.merman-markup]
 opt-level = 0
 [profile.test.package.merman-model]
@@ -364,10 +356,6 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.merman-editor-core]
 opt-level = "z"
-[profile.release.package.merman-elk-layered]
-opt-level = "z"
-[profile.release.package.merman-layout-elk]
-opt-level = "z"
 [profile.release.package.merman-markup]
 opt-level = "z"
 [profile.release.package.merman-model]
@@ -404,3 +392,14 @@ debug = 0
 [profile.wasm-release-size]
 inherits = "wasm-release"
 opt-level = "s"
+lto = false
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.wasm-worker-size]
+inherits = "release"
+debug = 0
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"

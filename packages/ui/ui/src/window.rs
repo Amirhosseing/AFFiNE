@@ -4594,7 +4594,11 @@ impl Window {
     /// Paint the given `Path` into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    pub fn paint_path(&mut self, mut path: Path<Pixels>, color: impl Into<Background>) {
+    pub fn paint_path(
+        &mut self,
+        path: impl std::borrow::Borrow<Path<Pixels>>,
+        color: impl Into<Background>,
+    ) {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -4602,16 +4606,13 @@ impl Window {
         let transformation = self.active_gpu_transformation();
         let local_content_mask = self.active_local_content_mask();
         let opacity = self.element_opacity();
-        path.content_mask = content_mask;
         let color: Background = color.into();
-        path.color = color.scale(scale_factor).opacity(opacity);
-        self.next_frame
-            .scene
-            .insert_primitive(path.scale_transformed(
-                scale_factor,
-                transformation,
-                local_content_mask,
-            ));
+        let mut scaled =
+            path.borrow()
+                .scale_transformed(scale_factor, transformation, local_content_mask);
+        scaled.content_mask = content_mask.scale(scale_factor);
+        scaled.color = color.scale(scale_factor).opacity(opacity);
+        self.next_frame.scene.insert_primitive(scaled);
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.

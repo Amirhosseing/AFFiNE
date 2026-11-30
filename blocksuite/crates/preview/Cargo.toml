@@ -10,10 +10,10 @@ workspace = "../../../packages/frontend"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = ["mermaid", "math", "typst", "pdf"]
+default = ["mermaid", "math", "typst", "pdf", "svg-text"]
 svg-raster = ["dep:resvg", "dep:usvg"]
 svg-text = ["svg-raster", "resvg/text", "resvg/raster-images", "usvg/text"]
-mermaid = ["dep:merman", "svg-text"]
+mermaid = ["dep:merman"]
 math = [
     "dep:ratex-parser",
     "dep:ratex-layout",
@@ -26,7 +26,6 @@ typst = [
     "dep:typst",
     "dep:typst-layout",
     "dep:typst-svg",
-    "svg-text",
 ]
 pdf = ["dep:hayro"]
 wasm-worker = ["dep:wasm-bindgen"]
@@ -38,8 +37,8 @@ sha2 = "0.10"
 thiserror.workspace = true
 ttf-parser.workspace = true
 
-# Mermaid
-merman = { version = "0.11.0", optional = true }
+# Mermaid (all 35 diagram families on Dagre and Cytoscape; ELK disabled)
+merman = { version = "0.11.0", default-features = false, features = ["all-diagrams", "svg", "layout-cytoscape"], optional = true }
 
 # LaTeX Math (pure in-memory RaTeX parser/layout + embedded KaTeX TTF bytes, zero ratex-unicode-font)
 ratex-parser = { version = "0.1.16", optional = true }

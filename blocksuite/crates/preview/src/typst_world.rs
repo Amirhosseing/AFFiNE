@@ -16,7 +16,9 @@ use typst_svg::SvgOptions;
 use crate::PreviewDate;
 use crate::error::PreviewError;
 use crate::font_pool::{FontPool, SharedFontBytes};
-use crate::svg_raster::{RasterOptions, RgbaImageBuffer, SvgRasterizer};
+use crate::svg_raster::RgbaImageBuffer;
+#[cfg(feature = "svg-text")]
+use crate::svg_raster::{RasterOptions, SvgRasterizer};
 
 /// Layout metrics and SVG output for a compiled Typst page.
 #[derive(Debug, Clone, PartialEq)]
@@ -203,6 +205,7 @@ impl InMemoryTypstWorld {
     }
 
     /// Compiles Typst markup and rasterizes the resulting SVG into an RGBA8 buffer.
+    #[cfg(feature = "svg-text")]
     pub fn compile_rgba(
         &mut self,
         source: &str,
@@ -306,6 +309,7 @@ mod tests {
     use super::*;
     use crate::test_support::build_test_font_pool;
 
+    #[cfg(feature = "svg-text")]
     #[test]
     fn compiles_native_typst_block_and_in_memory_include_without_io() {
         let pool = build_test_font_pool();

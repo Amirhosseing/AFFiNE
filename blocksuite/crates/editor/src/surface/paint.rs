@@ -734,11 +734,11 @@ impl Item {
                 if let Some(hole) = self.path_cutout {
                     for bounds in outside_rect(path.bounds, hole.ui()) {
                         window.with_local_paint_mask(ui::ContentMask { bounds }, |window| {
-                            window.paint_path(path.clone(), *color);
+                            window.paint_path(path, *color);
                         });
                     }
                 } else {
-                    window.paint_path(path.clone(), *color);
+                    window.paint_path(path, *color);
                 }
             }
             if !suppress_label && let Some(label) = &self.label {

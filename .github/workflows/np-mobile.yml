@@ -175,23 +175,22 @@ jobs:
       - name: Build and verify main playground Wasm bundle and 4 preview Wasm workers
         run: |
           mkdir -p /tmp/preview-wasm/pkg
+          REPO_ROOT="$(cd ../.. && pwd)"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          WORKER_RUSTFLAGS="$(printf '%s\037%s' "--remap-path-prefix=${REPO_ROOT}=/src" "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo")"
           for kind in mermaid math typst pdf; do
-            case "$kind" in
-              mermaid|typst) wasm_profile="wasm-release-size" ;;
-              *) wasm_profile="wasm-release" ;;
-            esac
-            cargo build --locked --profile "$wasm_profile" -p blocksuite-preview --no-default-features --features "${kind},wasm-worker" --target wasm32-unknown-unknown
+            CARGO_ENCODED_RUSTFLAGS="$WORKER_RUSTFLAGS" cargo rustc --locked --target wasm32-unknown-unknown --profile wasm-worker-size -p blocksuite-preview --lib --crate-type cdylib --no-default-features --features "${kind},wasm-worker"
             wasm-opt -Oz --strip-debug --strip-producers \
               --enable-bulk-memory \
               --enable-nontrapping-float-to-int \
               --enable-sign-ext \
               --enable-mutable-globals \
-              "target/wasm32-unknown-unknown/${wasm_profile}/blocksuite_preview.wasm" \
+              "target/wasm32-unknown-unknown/wasm-worker-size/blocksuite_preview.wasm" \
               -o "/tmp/preview-wasm/${kind}.wasm"
             test -s "/tmp/preview-wasm/${kind}.wasm"
           done
-          cargo build --locked --profile wasm-release -p playground --target wasm32-unknown-unknown
-          wasm-bindgen --target web --out-dir /tmp/preview-wasm/pkg target/wasm32-unknown-unknown/wasm-release/playground.wasm
+          cargo build --locked --profile wasm-release-size -p playground --lib --target wasm32-unknown-unknown
+          wasm-bindgen --target web --out-dir /tmp/preview-wasm/pkg target/wasm32-unknown-unknown/wasm-release-size/playground.wasm
           wasm-opt -Oz --strip-debug --strip-producers \
             --enable-bulk-memory \
             --enable-nontrapping-float-to-int \
@@ -326,8 +325,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/frontend -> target
-          key: np-mobile-ios-host-v3
-          shared-key: np-mobile-ios-host-v3
+          key: np-mobile-ios-host-v4
+          shared-key: np-mobile-ios-host-v4
           add-rust-environment-hash-key: false
           cache-on-failure: true
 
@@ -337,17 +336,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_INCREMENTAL: '0'
         run: |
-          IOS_OPT0_PKGS=(
-            wgpu-core wgpu-hal naga
-            hayro hayro-interpret hayro-syntax hayro-font hayro-svg
-            resvg usvg tiny-skia cosmic-text swash skrifa
-          )
-          IOS_DEV_CFG=()
-          for pkg in "${IOS_OPT0_PKGS[@]}"; do
-            IOS_DEV_CFG+=(--config "profile.dev.package.${pkg}.opt-level=0")
-          done
           cargo check --locked --config 'profile.dev.package."*".opt-level=0' -p ui -p affine-ios-host --target aarch64-apple-ios
-          cargo build --locked "${IOS_DEV_CFG[@]}" -p affine-ios-host --target aarch64-apple-ios-sim
+          cargo build --locked -p affine-ios-host --target aarch64-apple-ios-sim
           test -s target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a
           IOS_LIB_BYTES=$(stat -f '%z' target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a)
           echo "iOS staticlib libaffine_ios_host.a bytes: ${IOS_LIB_BYTES}"

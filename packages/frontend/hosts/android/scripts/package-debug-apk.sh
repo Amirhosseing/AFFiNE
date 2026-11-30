@@ -73,7 +73,16 @@ echo "==> Linking AndroidManifest.xml with aapt2"
   --target-sdk-version 35 \
   -o "$WORK_DIR/unaligned.apk"
 
-cp "$ARM64_SO" "$WORK_DIR/apk_root/lib/arm64-v8a/libaffine_android_host.so"
+LLVM_STRIP="$NDK_BIN/llvm-strip"
+if [ ! -x "$LLVM_STRIP" ]; then
+  echo "ERROR: NDK llvm-strip not found at $LLVM_STRIP" >&2
+  exit 1
+fi
+
+STAGED_SO="$WORK_DIR/apk_root/lib/arm64-v8a/libaffine_android_host.so"
+cp "$ARM64_SO" "$STAGED_SO"
+"$LLVM_STRIP" --strip-unneeded "$STAGED_SO"
+test -s "$STAGED_SO"
 cp "$WORK_DIR/dex/classes.dex" "$WORK_DIR/apk_root/classes.dex"
 for extra_dex in "$WORK_DIR"/dex/classes*.dex; do
   cp "$extra_dex" "$WORK_DIR/apk_root/"

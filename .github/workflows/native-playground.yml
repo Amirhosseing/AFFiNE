@@ -404,8 +404,8 @@ jobs:
       - name: Build WebAssembly bundle and run headless Chromium smoke test
         run: |
           mkdir -p artifacts ../../blocksuite/crates/playground/web/pkg
-          cargo build --locked --profile wasm-release -p playground --target wasm32-unknown-unknown
-          wasm-bindgen --target web --out-dir ../../blocksuite/crates/playground/web/pkg target/wasm32-unknown-unknown/wasm-release/playground.wasm
+          cargo build --locked --profile wasm-release-size -p playground --lib --target wasm32-unknown-unknown
+          wasm-bindgen --target web --out-dir ../../blocksuite/crates/playground/web/pkg target/wasm32-unknown-unknown/wasm-release-size/playground.wasm
           wasm-opt -Oz --strip-debug --strip-producers \
             --enable-bulk-memory \
             --enable-nontrapping-float-to-int \

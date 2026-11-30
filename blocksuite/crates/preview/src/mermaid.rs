@@ -8,11 +8,12 @@ use merman::svg::{
     DeterministicTextMeasurer, MeasurementProfileId, SvgPipeline, TextMeasurementPolicy,
     TextMeasurementProfile, TextMeasurementProfileIdentity, TextMeasurer, TextStyle,
 };
-use merman::{RenderOutput, RenderRequest, Renderer, SvgEnvironment, SvgRequest};
+use merman::{RenderRequest, Renderer, SvgEnvironment, SvgRequest};
 
 use crate::PreviewDate;
 use crate::error::PreviewError;
 use crate::font_pool::FontPool;
+#[cfg(feature = "svg-text")]
 use crate::svg_raster::{RasterOptions, RgbaImageBuffer, SvgRasterizer};
 
 /// Built-in high-contrast Mermaid palette aligned with AFFiNE Light and Dark tokens.
@@ -688,13 +689,13 @@ impl MermaidRenderer {
         let request = RenderRequest::svg(&effective_source, OperationControl::new(), svg_request);
         let renderer = Renderer::new().with_runtime_policy(runtime);
         let output = renderer
-            .render(request)
+            .render_svg_data(request)
             .map_err(|err| PreviewError::Mermaid(err.to_string()))?;
 
         match output {
-            RenderOutput::Svg(Some(document)) => {
+            Some(raw_svg) => {
                 let svg = normalize_class_svg_nested_generics(
-                    patch_dark_gantt_grid_stroke(document.svg().to_string(), options.theme),
+                    patch_dark_gantt_grid_stroke(raw_svg, options.theme),
                     is_class_diagram,
                 );
                 if svg.contains("<foreignObject") {
@@ -705,17 +706,15 @@ impl MermaidRenderer {
                 }
                 Ok(svg)
             }
-            RenderOutput::Svg(None) => Err(PreviewError::Mermaid(
+            None => Err(PreviewError::Mermaid(
                 "source did not contain a Mermaid diagram".to_string(),
-            )),
-            _ => Err(PreviewError::Mermaid(
-                "unexpected non-SVG output from Mermaid renderer".to_string(),
             )),
         }
     }
 
     /// Renders Mermaid source to `resvg`-safe SVG using `rasterizer.font_pool()`
     /// glyph metrics and rasterizes it into RGBA8 pixels.
+    #[cfg(feature = "svg-text")]
     pub fn render_rgba(
         &self,
         source: &str,
@@ -731,14 +730,111 @@ impl MermaidRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "svg-text")]
     use crate::font_pool::FontPool;
     use crate::test_support::build_test_font_pool;
 
     struct MermaidCase {
         name: &'static str,
         source: &'static str,
+        #[cfg_attr(not(feature = "svg-text"), allow(dead_code))]
         has_cjk: bool,
     }
+
+    const ALL_35_DIAGRAM_FAMILIES: &[(&str, &str)] = &[
+        ("flowchart", "flowchart TD\n  A[Start] --> B[End]"),
+        ("graph", "graph LR\n  A[Parse] --> B[Emit]"),
+        (
+            "sequence",
+            "sequenceDiagram\n  User->>Host: Request\n  Host-->>User: Reply",
+        ),
+        (
+            "class",
+            "classDiagram\n  class Engine {\n    +render()\n  }",
+        ),
+        ("state", "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Ready"),
+        ("er", "erDiagram\n  WORKSPACE ||--o{ DOCUMENT : contains"),
+        (
+            "gantt",
+            "gantt\n  title Plan\n  dateFormat YYYY-MM-DD\n  section Core\n  Build :done, a1, 2026-01-01, 2d",
+        ),
+        ("pie", "pie title Share\n  \"A\" : 60\n  \"B\" : 40"),
+        (
+            "gitGraph",
+            "gitGraph\n  commit id: \"init\"\n  branch feat\n  checkout feat\n  commit id: \"slim\"",
+        ),
+        (
+            "journey",
+            "journey\n  title Flow\n  section Step\n    Open: 5: User",
+        ),
+        ("mindmap", "mindmap\n  root((App))\n    Editor\n    Preview"),
+        (
+            "timeline",
+            "timeline\n  title History\n  2025 : Start\n  2026 : Ship",
+        ),
+        (
+            "quadrantChart",
+            "quadrantChart\n  title Matrix\n  x-axis Low --> High\n  y-axis Low --> High\n  Item: [0.3, 0.8]",
+        ),
+        (
+            "requirementDiagram",
+            "requirementDiagram\n  requirement r1 {\n    id: 1\n    text: Fast\n    risk: low\n    verifymethod: test\n  }\n  element e1 {\n    type: mod\n  }\n  e1 - satisfies -> r1",
+        ),
+        (
+            "c4",
+            "C4Context\n  Person(u, \"User\")\n  System(s, \"App\")\n  Rel(u, s, \"Uses\")",
+        ),
+        ("sankey", "sankey-beta\nWasm,Code,60\nWasm,Data,40"),
+        (
+            "xychart",
+            "xychart-beta\n  title \"Time\"\n  x-axis [v1, v2]\n  y-axis \"s\" 0 --> 100\n  bar [80, 40]",
+        ),
+        ("block", "block-beta\n  columns 2\n  a[\"UI\"] b[\"Core\"]"),
+        ("packet", "packet-beta\n  0-7: \"Op\"\n  8-31: \"Len\""),
+        ("kanban", "kanban\n  Todo\n    id1[Slim]"),
+        (
+            "architecture",
+            "architecture-beta\n  group web(cloud)[Web]\n  service app(server)[App] in web\n  service worker(server)[Worker] in web\n  app:R --> L:worker",
+        ),
+        (
+            "radar",
+            "radar-beta\n  title Metrics\n  axis A, B, C\n  curve c1{80, 90, 85}",
+        ),
+        (
+            "treemap",
+            "treemap-beta\n\"Root\"\n  \"UI\": 40\n  \"Core\": 60",
+        ),
+        ("zenuml", "zenuml\n  @Actor User\n  User->App: open()"),
+        ("info", "info"),
+        ("ishikawa", "ishikawa\n  Root\n    Branch\n      Leaf"),
+        ("agentflow", "agentflow-beta\n  A[Planner] --> B[Builder]"),
+        (
+            "cynefin",
+            "cynefin-beta\n  clear\n    \"Standard\"\n  complicated\n    \"LTO\"",
+        ),
+        (
+            "eventModeling",
+            "eventmodeling\ntf 01 ui Shop.Cart\ntf 02 cmd Ordering.AddItem ->> 01 { sku: \"SKU-1\" }",
+        ),
+        ("railroad", "railroad-beta\n  entry = terminal(\"a\") ;"),
+        (
+            "swimlane",
+            "swimlane-beta LR\n  subgraph Lane[\"Client\"]\n    A[Click] --> B[Render]\n  end",
+        ),
+        ("treeView", "treeView-beta\n  \"root\"\n    \"child\""),
+        (
+            "usecase",
+            "usecase-beta\n  User --> Login\n  actor User\n  Login[Sign in]",
+        ),
+        (
+            "venn",
+            "venn-beta\n  set A[\"Web\"]\n  set B[\"Native\"]\n  union A,B[\"Shared\"]",
+        ),
+        (
+            "wardley",
+            "wardley-beta\n  title Map\n  component Core [0.8, 0.7]\n  component Host [0.6, 0.5]\n  Core -> Host",
+        ),
+    ];
 
     const CORPUS: &[MermaidCase] = &[
         MermaidCase {
@@ -788,6 +884,7 @@ mod tests {
         },
     ];
 
+    #[cfg(feature = "svg-text")]
     fn unclip_nested_svgs(svg: &str) -> String {
         let s = svg
             .replace("overflow: hidden", "overflow: visible")
@@ -809,6 +906,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "svg-text")]
     fn count_clipped_pixels(svg: &str, pool: &FontPool) -> usize {
         let r = SvgRasterizer::new(pool);
         let opts = RasterOptions::with_scale(2.0);
@@ -833,6 +931,7 @@ mod tests {
     #[test]
     fn renders_all_diagram_families_without_foreign_object_and_deterministically() {
         let pool = build_test_font_pool();
+        #[cfg(feature = "svg-text")]
         let rasterizer = SvgRasterizer::new(&pool);
         let renderer = MermaidRenderer::new();
         let opts = MermaidOptions {
@@ -843,28 +942,55 @@ mod tests {
             theme: None,
         };
 
+        assert_eq!(ALL_35_DIAGRAM_FAMILIES.len(), 35);
+        for &(name, source) in ALL_35_DIAGRAM_FAMILIES {
+            let svg = renderer
+                .render_svg_with_fonts(source, &opts, &pool)
+                .unwrap_or_else(|err| panic!("diagram family {name} failed: {err}"));
+            let svg_second = renderer
+                .render_svg_with_fonts(source, &opts, &pool)
+                .unwrap_or_else(|err| panic!("diagram family {name} second render failed: {err}"));
+            assert_eq!(
+                svg, svg_second,
+                "diagram family {name} was non-deterministic"
+            );
+            assert!(svg.contains("<svg"), "diagram family {name} missing <svg");
+            assert!(
+                !svg.contains("<foreignObject"),
+                "diagram family {name} emitted forbidden <foreignObject>"
+            );
+        }
+
         for case in CORPUS {
             let svg = renderer
                 .render_svg_with_fonts(case.source, &opts, &pool)
                 .unwrap_or_else(|err| panic!("case {} failed: {err}", case.name));
+            let svg_second = renderer
+                .render_svg_with_fonts(case.source, &opts, &pool)
+                .unwrap_or_else(|err| panic!("case {} second render failed: {err}", case.name));
+            assert_eq!(svg, svg_second);
             assert!(!svg.contains("<foreignObject"));
             assert!(svg.contains("<text"));
 
-            let first = rasterizer.rasterize(&svg, 2.0).unwrap();
-            let second = rasterizer.rasterize(&svg, 2.0).unwrap();
-            assert_eq!(first.sha256(), second.sha256());
-            assert!(first.count_non_transparent_pixels() > 100);
+            #[cfg(feature = "svg-text")]
+            {
+                let first = rasterizer.rasterize(&svg, 2.0).unwrap();
+                let second = rasterizer.rasterize(&svg, 2.0).unwrap();
+                assert_eq!(first.sha256(), second.sha256());
+                assert!(first.count_non_transparent_pixels() > 100);
 
-            if case.has_cjk {
-                let empty_rasterizer = SvgRasterizer::new(&FontPool::new());
-                assert!(matches!(
-                    empty_rasterizer.rasterize(&svg, 2.0),
-                    Err(PreviewError::MissingGlyphFont(_))
-                ));
+                if case.has_cjk {
+                    let empty_rasterizer = SvgRasterizer::new(&FontPool::new());
+                    assert!(matches!(
+                        empty_rasterizer.rasterize(&svg, 2.0),
+                        Err(PreviewError::MissingGlyphFont(_))
+                    ));
+                }
             }
         }
     }
 
+    #[cfg(feature = "svg-text")]
     #[test]
     fn font_pool_width_callback_wraps_long_labels_and_generics_with_zero_clipped_pixels() {
         let inter_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
@@ -1004,6 +1130,7 @@ mod tests {
         assert!(extract_today_x(&late) > extract_today_x(&early) + 20.0);
     }
 
+    #[cfg(feature = "svg-text")]
     #[test]
     fn distinct_cjk_labels_render_distinct_raster_pixels() {
         let pool = build_test_font_pool();
