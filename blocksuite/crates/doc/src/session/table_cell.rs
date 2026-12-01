@@ -7,7 +7,7 @@ use y_octo::{
     TypePath, TypeTarget,
 };
 
-use crate::{DocError, DocResult};
+use crate::DocResult;
 
 use super::{PageCommit, PageDocSession};
 
@@ -204,19 +204,17 @@ impl PageDocSession {
             return Ok(None);
         }
 
-        if !self.live_table_axis_contains(
-            &block_entries,
-            "prop:rows.",
-            "prop:rows",
-            "rowId",
-            row_id,
-        )? || !self.live_table_axis_contains(
-            &block_entries,
-            "prop:columns.",
-            "prop:columns",
-            "columnId",
-            column_id,
-        )? {
+        if !self
+            .table_axis_keys(&block_entries, true, false)?
+            .active()
+            .values()
+            .any(|id| id == row_id)
+            || !self
+                .table_axis_keys(&block_entries, false, false)?
+                .active()
+                .values()
+                .any(|id| id == column_id)
+        {
             return Ok(None);
         }
 
@@ -296,59 +294,6 @@ impl PageDocSession {
         )))
     }
 
-    /// Check whether a table row/column axis contains `target_id` using the exact same flat-first
-    /// precedence and effective-ID resolution as `read_table`: if any flat `prop:<axis>.<k>.<field>`
-    /// key exists, the legacy nested `prop:<axis>` map is ignored completely.
-    fn live_table_axis_contains(
-        &self,
-        block_entries: &BTreeMap<String, SessionReadValue>,
-        flat_prefix: &str,
-        nested_key: &str,
-        id_field: &str,
-        target_id: &str,
-    ) -> DocResult<bool> {
-        let mut flat_ids: BTreeMap<&str, String> = BTreeMap::new();
-        for (key, value) in block_entries {
-            if let Some(rest) = key.strip_prefix(flat_prefix)
-                && let Some((axis_key, field)) = rest.rsplit_once('.')
-            {
-                let entry = flat_ids
-                    .entry(axis_key)
-                    .or_insert_with(|| axis_key.to_string());
-                if field == id_field
-                    && let SessionReadValue::Any(Any::String(s)) = value
-                    && !s.is_empty()
-                {
-                    *entry = s.clone();
-                }
-            }
-        }
-        if !flat_ids.is_empty() {
-            return Ok(flat_ids.values().any(|id| id == target_id));
-        }
-        if let Some(SessionReadValue::Map(map_id)) = block_entries.get(nested_key) {
-            for (key, value) in self
-                .session
-                .read_map(&TypeTarget::Identity(map_id.clone()))?
-            {
-                let SessionReadValue::Map(item_map) = value else {
-                    continue;
-                };
-                let effective_id = match self
-                    .session
-                    .get_map_value(&TypeTarget::Identity(item_map), id_field)?
-                {
-                    Some(SessionReadValue::Any(Any::String(s))) if !s.is_empty() => s,
-                    _ => key,
-                };
-                if effective_id == target_id {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
     /// Insert a new row after `after_row_id` (or at the end when `None`) in one atomic undo step,
     /// preserving the table block's existing storage format (nested `Y.Map` vs flat dotted keys).
     pub fn insert_table_row(
@@ -361,11 +306,7 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
-        if new_row_id.is_empty() || table.rows.iter().any(|r| r.row_id == new_row_id) {
-            return Err(DocError::InvalidState(format!(
-                "duplicate or empty table row id: {new_row_id}"
-            )));
-        }
+        self.validate_table_axis_id(block_id, &table, true, new_row_id)?;
         let (prev_order, next_order) =
             match after_row_id.and_then(|id| table.rows.iter().position(|r| r.row_id == id)) {
                 Some(idx) => (
@@ -440,45 +381,7 @@ impl PageDocSession {
         if table.rows.len() <= 1 || !table.rows.iter().any(|r| r.row_id == row_id) {
             return Ok(None);
         }
-        let (rows_nested, _, cells_nested) = self.table_nested_map_targets(block_id)?;
-        let block_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
-        let flat_keys: Vec<String> = self
-            .session
-            .read_map(&block_target)?
-            .into_iter()
-            .map(|(k, _)| k)
-            .filter(|k| {
-                k.starts_with(&format!("prop:rows.{row_id}."))
-                    || k.starts_with(&format!("prop:cells.{row_id}:"))
-            })
-            .collect();
-        let nested_cell_keys: Vec<String> = match &cells_nested {
-            Some(cells_target) => self
-                .session
-                .read_map(cells_target)?
-                .into_iter()
-                .map(|(k, _)| k)
-                .filter(|k| k.starts_with(&format!("{row_id}:")))
-                .collect(),
-            None => Vec::new(),
-        };
-        let bid = block_id.to_string();
-        let rid = row_id.to_string();
-        self.structural_edit(now_ms, move |page| {
-            let target = TypeTarget::Path(TypePath::root("blocks").key(&bid));
-            for key in &flat_keys {
-                page.session.map_remove(&target, key)?;
-            }
-            if let Some(rows_target) = &rows_nested {
-                page.session.map_remove(rows_target, &rid)?;
-            }
-            if let Some(cells_target) = &cells_nested {
-                for key in &nested_cell_keys {
-                    page.session.map_remove(cells_target, key)?;
-                }
-            }
-            Ok(())
-        })
+        self.remove_table_axes(block_id, [row_id].into(), Default::default(), now_ms)
     }
 
     /// Insert a new column after `after_col_id` (or at the end when `None`) in one atomic undo
@@ -493,11 +396,7 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
-        if new_col_id.is_empty() || table.columns.iter().any(|c| c.column_id == new_col_id) {
-            return Err(DocError::InvalidState(format!(
-                "duplicate or empty table column id: {new_col_id}"
-            )));
-        }
+        self.validate_table_axis_id(block_id, &table, false, new_col_id)?;
         let (prev_order, next_order) = match after_col_id
             .and_then(|id| table.columns.iter().position(|c| c.column_id == id))
         {
@@ -573,47 +472,7 @@ impl PageDocSession {
         if table.columns.len() <= 1 || !table.columns.iter().any(|c| c.column_id == column_id) {
             return Ok(None);
         }
-        let (_, cols_nested, cells_nested) = self.table_nested_map_targets(block_id)?;
-        let block_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
-        let suffix = format!(":{column_id}.text");
-        let flat_keys: Vec<String> = self
-            .session
-            .read_map(&block_target)?
-            .into_iter()
-            .map(|(k, _)| k)
-            .filter(|k| {
-                k.starts_with(&format!("prop:columns.{column_id}."))
-                    || (k.starts_with("prop:cells.") && k.ends_with(&suffix))
-            })
-            .collect();
-        let nested_suffix = format!(":{column_id}");
-        let nested_cell_keys: Vec<String> = match &cells_nested {
-            Some(cells_target) => self
-                .session
-                .read_map(cells_target)?
-                .into_iter()
-                .map(|(k, _)| k)
-                .filter(|k| k.ends_with(&nested_suffix))
-                .collect(),
-            None => Vec::new(),
-        };
-        let bid = block_id.to_string();
-        let cid = column_id.to_string();
-        self.structural_edit(now_ms, move |page| {
-            let target = TypeTarget::Path(TypePath::root("blocks").key(&bid));
-            for key in &flat_keys {
-                page.session.map_remove(&target, key)?;
-            }
-            if let Some(cols_target) = &cols_nested {
-                page.session.map_remove(cols_target, &cid)?;
-            }
-            if let Some(cells_target) = &cells_nested {
-                for key in &nested_cell_keys {
-                    page.session.map_remove(cells_target, key)?;
-                }
-            }
-            Ok(())
-        })
+        self.remove_table_axes(block_id, Default::default(), [column_id].into(), now_ms)
     }
 
     /// Detect whether `prop:rows`, `prop:columns`, and `prop:cells` on `block_id` use nested

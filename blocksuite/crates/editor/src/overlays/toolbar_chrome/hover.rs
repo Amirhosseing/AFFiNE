@@ -298,6 +298,9 @@ impl Overlays {
                     if self.table_hover.row_id != rid || self.table_hover.column_id != cid {
                         changed = true;
                     }
+                    let pointer = Some((x, y - scene.topbar_height));
+                    changed |= self.table_hover.pointer != pointer;
+                    self.table_hover.pointer = pointer;
                     self.table_hover.block_id = Some(bid);
                     self.table_hover.row_id = rid;
                     self.table_hover.column_id = cid;

@@ -562,7 +562,7 @@ impl SnapshotReader<'_> {
                 text: self.rich_text(entries.get("prop:text"))?,
                 background_color: Self::callout_background(props),
             },
-            "affine:table" => BlockContent::Table(self.read_table(entries)?),
+            "affine:table" => BlockContent::Table(self.read_table(id, entries)?),
             "affine:attachment" => BlockContent::Attachment {
                 name: string(entries.get("prop:name")).unwrap_or_default(),
                 size: number(entries.get("prop:size")).map_or(0, |v| v as i64),

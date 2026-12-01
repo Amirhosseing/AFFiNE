@@ -5,16 +5,15 @@ use std::collections::HashSet;
 
 use y_octo::{Any, SessionValue, TypePath, TypeTarget};
 
-use crate::{DocError, DocResult};
+use crate::{DocError, DocResult, read::TableData};
 
 use super::{PageCommit, PageDocSession};
 
 fn reject_duplicate_axis_ids(
     kind: &str,
-    existing: impl IntoIterator<Item = String>,
+    mut seen: HashSet<String>,
     incoming: &[String],
 ) -> DocResult {
-    let mut seen: HashSet<String> = existing.into_iter().collect();
     for id in incoming {
         if id.is_empty() || !seen.insert(id.clone()) {
             return Err(DocError::InvalidState(format!(
@@ -23,6 +22,33 @@ fn reject_duplicate_axis_ids(
         }
     }
     Ok(())
+}
+
+impl TableData {
+    /// Count consecutive empty axes at the end. Keep one row and one column.
+    pub fn empty_table_tail(&self, rows: bool) -> usize {
+        let occupied: HashSet<_> = self
+            .cells
+            .iter()
+            .filter(|(_, cell)| !cell.text.is_empty())
+            .map(|((row, col), _)| if rows { row } else { col })
+            .collect();
+        if rows {
+            self.rows
+                .iter()
+                .skip(1)
+                .rev()
+                .take_while(|r| !occupied.contains(&r.row_id))
+                .count()
+        } else {
+            self.columns
+                .iter()
+                .skip(1)
+                .rev()
+                .take_while(|c| !occupied.contains(&c.column_id))
+                .count()
+        }
+    }
 }
 
 impl PageDocSession {
@@ -42,12 +68,9 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
-        reject_duplicate_axis_ids("row", table.rows.iter().map(|r| r.row_id.clone()), row_ids)?;
-        reject_duplicate_axis_ids(
-            "column",
-            table.columns.iter().map(|c| c.column_id.clone()),
-            column_ids,
-        )?;
+        let (used_rows, used_cols) = self.reserved_table_axis_ids(block_id, &table)?;
+        reject_duplicate_axis_ids("row", used_rows, row_ids)?;
+        reject_duplicate_axis_ids("column", used_cols, column_ids)?;
         let rows = self.orders_after(table.rows.last().map(|r| r.order.clone()), row_ids)?;
         let columns =
             self.orders_after(table.columns.last().map(|c| c.order.clone()), column_ids)?;
@@ -110,6 +133,113 @@ impl PageDocSession {
                         SessionValue::Text(Vec::new()),
                     )?,
                 };
+            }
+            Ok(())
+        })
+    }
+
+    /// Recheck the current document on release before removing empty trailing axes.
+    pub fn trim_empty_table_tail(
+        &mut self,
+        block_id: &str,
+        rows: usize,
+        cols: usize,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        let Some(table) = self.read_table_block(block_id)? else {
+            return Ok(None);
+        };
+        let rows = rows.min(table.empty_table_tail(true));
+        let cols = cols.min(table.empty_table_tail(false));
+        self.remove_table_axes(
+            block_id,
+            table
+                .rows
+                .iter()
+                .rev()
+                .take(rows)
+                .map(|r| r.row_id.as_str())
+                .collect(),
+            table
+                .columns
+                .iter()
+                .rev()
+                .take(cols)
+                .map(|c| c.column_id.as_str())
+                .collect(),
+            now_ms,
+        )
+    }
+
+    /// Copy one axis, its dimensions, colors and rich cell text into the adjacent slot.
+    pub fn duplicate_table_axis(
+        &mut self,
+        block_id: &str,
+        row: bool,
+        source: &str,
+        target: &str,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        let Some(table) = self.read_table_block(block_id)? else {
+            return Ok(None);
+        };
+        let (bg, width) = if row {
+            let Some(r) = table.rows.iter().find(|r| r.row_id == source) else {
+                return Ok(None);
+            };
+            (r.background_color.as_deref(), None)
+        } else {
+            let Some(c) = table.columns.iter().find(|c| c.column_id == source) else {
+                return Ok(None);
+            };
+            (c.background_color.as_deref(), c.width)
+        };
+        let (_, columns, cells) = self.table_nested_map_targets(block_id)?;
+        let block = TypeTarget::Path(TypePath::root("blocks").key(block_id));
+        self.structural_edit(now_ms, |page| {
+            if row {
+                page.insert_table_row(block_id, Some(source), target, now_ms)?;
+            } else {
+                page.insert_table_column(block_id, Some(source), target, now_ms)?;
+            }
+            if let Some(bg) = bg {
+                page.set_table_axis_background(block_id, row, target, Some(bg), now_ms)?;
+            }
+            if let Some(width) = width {
+                let value = SessionValue::Any(Any::Float64(width.into()));
+                if columns.is_some() {
+                    let column = TypeTarget::Path(
+                        TypePath::root("blocks")
+                            .key(block_id)
+                            .key("prop:columns")
+                            .key(target),
+                    );
+                    page.session.map_set(&column, "width".into(), value)?;
+                } else {
+                    page.session
+                        .map_set(&block, format!("prop:columns.{target}.width"), value)?;
+                }
+            }
+            for ((rid, cid), cell) in &table.cells {
+                if cell.text.is_empty() || (if row { rid } else { cid }) != source {
+                    continue;
+                }
+                let key = if row {
+                    format!("{target}:{cid}")
+                } else {
+                    format!("{rid}:{target}")
+                };
+                let text = SessionValue::Text(cell.text.delta.clone());
+                if let Some(cells) = &cells {
+                    page.session.map_set(
+                        cells,
+                        key,
+                        SessionValue::Map(vec![("text".into(), text)]),
+                    )?;
+                } else {
+                    page.session
+                        .map_set(&block, format!("prop:cells.{key}.text"), text)?;
+                }
             }
             Ok(())
         })
@@ -208,6 +338,62 @@ mod tests {
             .unwrap()
             .unwrap();
         page
+    }
+
+    #[test]
+    fn axis_duplicates_keep_rich_text_in_independent_shared_cells() {
+        use y_octo::{TextAttributes, TextDeltaOp, TextInsert};
+        for row in [true, false] {
+            let mut page = seed_table();
+            let mut marks = TextAttributes::default();
+            marks.insert("bold".into(), Any::True);
+            let delta = vec![TextDeltaOp::Insert {
+                insert: TextInsert::Text("kept".into()),
+                format: Some(marks),
+            }];
+            page.set_block_prop(
+                "tbl",
+                "prop:cells.row-0:col-0.text",
+                SessionValue::Text(delta.clone()),
+                10,
+            )
+            .unwrap();
+            let source = if row { "row-0" } else { "col-0" };
+            page.set_table_axis_background("tbl", row, source, Some("blue"), 11)
+                .unwrap();
+            page.set_table_column_width("tbl", "col-0", 185.0, 12)
+                .unwrap();
+            page.duplicate_table_axis("tbl", row, source, "copy", 13)
+                .unwrap()
+                .unwrap();
+            let copy = if row {
+                ("copy".into(), "col-0".into())
+            } else {
+                ("row-0".into(), "copy".into())
+            };
+            let table = page.read_table_block("tbl").unwrap().unwrap();
+            assert_eq!(table.cells[&copy].text.delta, delta);
+            if row {
+                assert_eq!(table.rows[1].background_color.as_deref(), Some("blue"));
+            } else {
+                assert_eq!(
+                    (
+                        table.columns[1].width,
+                        table.columns[1].background_color.as_deref()
+                    ),
+                    (Some(185.0), Some("blue"))
+                );
+            }
+            page.splice_table_cell_text("tbl", &copy.0, &copy.1, 0, 4, "edited", 14)
+                .unwrap();
+            assert_eq!(
+                page.read_table_block("tbl").unwrap().unwrap().cells
+                    [&("row-0".into(), "col-0".into())]
+                    .text
+                    .delta,
+                delta
+            );
+        }
     }
 
     #[test]

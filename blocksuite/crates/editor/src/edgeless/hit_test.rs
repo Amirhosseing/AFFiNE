@@ -100,6 +100,7 @@ pub struct SpatialItemInfo {
 
 /// Interactive authoring state owned by `EdgelessCanvasState`.
 pub struct EdgelessAuthoringState {
+    pub element_panel_anchor: Option<(super::EdgelessCamera, BTreeSet<String>)>,
     pub tool: EdgelessTool,
     pub last_shape_type: Option<ShapePreset>,
     pub connector_mode: ConnectorMode,
@@ -133,6 +134,7 @@ pub struct EdgelessAuthoringState {
 impl Default for EdgelessAuthoringState {
     fn default() -> Self {
         Self {
+            element_panel_anchor: None,
             tool: EdgelessTool::default(),
             last_shape_type: None,
             connector_mode: ConnectorMode::Curve,

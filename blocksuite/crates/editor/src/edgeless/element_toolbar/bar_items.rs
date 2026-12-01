@@ -56,6 +56,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
     color_triggers: &mut Vec<(ElementColorSlot, FlowRect)>,
     cx: &mut Context<V>,
 ) -> ui::Div {
+    let show_tooltips = open_sub.is_none() && open_color_picker.is_none();
     if summary.has_frame_actions {
         cursor.place(54.0);
         cursor.place(64.0);
@@ -68,6 +69,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 54.0,
                 false,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::Rename,
                 cx,
@@ -79,6 +81,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 64.0,
                 false,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::InsertFrameIntoPage,
                 cx,
@@ -90,6 +93,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 58.0,
                 false,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::Ungroup,
                 cx,
@@ -106,6 +110,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 64.0,
                 false,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::InsertGroupIntoPage,
                 cx,
@@ -117,6 +122,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 54.0,
                 false,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::Rename,
                 cx,
@@ -128,6 +134,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 58.0,
                 false,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::Ungroup,
                 cx,
@@ -143,6 +150,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             62.0,
             open_sub == Some(ElementSubMenu::MindmapStyle),
             true,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MindmapStyle),
             cx,
@@ -155,6 +163,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             62.0,
             open_sub == Some(ElementSubMenu::MindmapLayout),
             true,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MindmapLayout),
             cx,
@@ -168,6 +177,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 54.0,
                 mm.collapsed,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::ToggleMindmapCollapse,
                 cx,
@@ -176,7 +186,16 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
     }
 
     if let Some(sb) = &summary.surface_block {
-        bar = append_media_toolbar_items(bar, sb, open_sub, palette, cursor, sub_triggers, cx);
+        bar = append_media_toolbar_items(
+            bar,
+            sb,
+            open_sub,
+            show_tooltips,
+            palette,
+            cursor,
+            sub_triggers,
+            cx,
+        );
     }
 
     if summary.has_shape_type {
@@ -187,6 +206,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             "Switch shape",
             shape_preset_icon(summary.shape_preset),
             open_sub == Some(ElementSubMenu::ShapeType),
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::ShapeType),
             cx,
@@ -202,6 +222,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             "chrome.edgeless_element_toolbar.fill",
             "Fill color",
             active,
+            show_tooltips,
             palette,
             ElementColorSlot::Fill,
             move |bounds, window| {
@@ -232,6 +253,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             "chrome.edgeless_element_toolbar.stroke",
             "Border color",
             active,
+            show_tooltips,
             palette,
             ElementColorSlot::Stroke,
             move |bounds, window| {
@@ -258,6 +280,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
         bar = bar.child(stroke_style_btn(
             summary.stroke_style,
             next_stroke_style(summary.stroke_style),
+            show_tooltips,
             palette,
             cx,
         ));
@@ -272,6 +295,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             44.0,
             open_sub == Some(ElementSubMenu::LineWidth),
             true,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::LineWidth),
             cx,
@@ -294,6 +318,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 "SquareIcon"
             },
             summary.scribbled,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleRoughStyle,
             cx,
@@ -308,6 +333,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             "Connector shape",
             connector_mode_icon(summary.connector_mode),
             open_sub == Some(ElementSubMenu::ConnectorMode),
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::ConnectorMode),
             cx,
@@ -321,6 +347,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             48.0,
             open_sub == Some(ElementSubMenu::ConnectorCaps),
             true,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::ConnectorCaps),
             cx,
@@ -335,6 +362,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             "Add text",
             "AddTextIcon",
             false,
+            show_tooltips,
             palette,
             EdgelessElementAction::AddText,
             cx,
@@ -346,6 +374,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
         bar = bar.child(text_color_btn(
             open_color_picker == Some(ElementColorSlot::Text),
             summary.text_color,
+            show_tooltips,
             palette,
             cx,
         ));
@@ -360,6 +389,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             44.0,
             open_sub == Some(ElementSubMenu::FontSize),
             true,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::FontSize),
             cx,
@@ -371,6 +401,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
         bar = bar.child(align_action_btn(
             summary.text_align,
             open_sub == Some(ElementSubMenu::TextAlign),
+            show_tooltips,
             palette,
             cx,
         ));
@@ -391,6 +422,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             56.0,
             style_open,
             true,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::NoteStyle),
             cx,
@@ -404,6 +436,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             54.0,
             open_sub == Some(ElementSubMenu::NoteScale),
             true,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::NoteScale),
             cx,
@@ -424,6 +457,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             96.0,
             summary.note_in_page,
             false,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleNoteDisplayMode,
             cx,

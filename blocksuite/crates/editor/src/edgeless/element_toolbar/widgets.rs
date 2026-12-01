@@ -160,6 +160,7 @@ pub(super) fn icon_action_btn<V: EdgelessElementToolbarHost>(
     label: &'static str,
     icon_name: &'static str,
     active: bool,
+    show_tooltips: bool,
     palette: &Palette,
     action: EdgelessElementAction,
     cx: &mut Context<V>,
@@ -194,7 +195,7 @@ pub(super) fn icon_action_btn<V: EdgelessElementToolbarHost>(
             .w(px(ICON_SIZE))
             .h(px(ICON_SIZE)),
         );
-    attach_tooltip(btn, label, palette)
+    btn.when(show_tooltips, |btn| attach_tooltip(btn, label, palette))
 }
 
 /// 24 px high button with custom canvas glyph (e.g. `⋮ More`, stroke style, lock icon) firing
@@ -205,6 +206,7 @@ pub(super) fn custom_icon_btn<V: EdgelessElementToolbarHost>(
     snap_id: &'static str,
     label: &'static str,
     width: f32,
+    show_tooltips: bool,
     palette: &Palette,
     action: EdgelessElementAction,
     child: impl IntoElement,
@@ -231,7 +233,7 @@ pub(super) fn custom_icon_btn<V: EdgelessElementToolbarHost>(
         .snapshot(snap_id, Some("chrome.edgeless_element_toolbar"))
         .snapshot_text(label)
         .child(child);
-    attach_tooltip(btn, label, palette)
+    btn.when(show_tooltips, |btn| attach_tooltip(btn, label, palette))
 }
 
 /// 24×24 swatch trigger button (active = primary ring, no blue background) firing on release.
@@ -241,6 +243,7 @@ pub(super) fn swatch_btn<V: EdgelessElementToolbarHost>(
     snap_id: &'static str,
     label: &'static str,
     active: bool,
+    show_tooltips: bool,
     palette: &Palette,
     slot: ElementColorSlot,
     paint: impl Fn(Bounds<ui::Pixels>, &mut Window) + 'static,
@@ -294,7 +297,7 @@ pub(super) fn swatch_btn<V: EdgelessElementToolbarHost>(
             .w(px(22.0))
             .h(px(22.0)),
         );
-    attach_tooltip(btn, label, palette)
+    btn.when(show_tooltips, |btn| attach_tooltip(btn, label, palette))
 }
 
 /// Compact 24 px high label/dropdown button firing on release; active state uses primary color
@@ -307,6 +310,7 @@ pub(super) fn text_action_btn<V: EdgelessElementToolbarHost>(
     width: f32,
     active: bool,
     has_chevron: bool,
+    show_tooltips: bool,
     palette: &Palette,
     action: EdgelessElementAction,
     cx: &mut Context<V>,
@@ -319,6 +323,8 @@ pub(super) fn text_action_btn<V: EdgelessElementToolbarHost>(
     };
     let chevron_col = if active { palette.brand } else { palette.icon };
     let tip = label.clone();
+    let unlock = action == EdgelessElementAction::ToggleLock;
+    let icon_color = palette.icon;
     let mut btn = div()
         .id(id)
         .flex_none()
@@ -342,16 +348,29 @@ pub(super) fn text_action_btn<V: EdgelessElementToolbarHost>(
         }))
         .snapshot(snap_id, Some("chrome.edgeless_element_toolbar"))
         .snapshot_text(label.clone())
+        .when(unlock, |btn| {
+            btn.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        IconPaint::named("UnlockIcon").paint(bounds, icon_color, window, cx);
+                    },
+                )
+                .w(px(ICON_SIZE))
+                .h(px(ICON_SIZE)),
+            )
+        })
         .child(label);
     if has_chevron {
         btn = btn.child(chevron_down_glyph(chevron_col));
     }
-    attach_tooltip(btn, tip, palette)
+    btn.when(show_tooltips, |btn| attach_tooltip(btn, tip, palette))
 }
 
 pub(super) fn stroke_style_btn<V: EdgelessElementToolbarHost>(
     style: StrokeStyle,
     next_style: StrokeStyle,
+    show_tooltips: bool,
     palette: &Palette,
     cx: &mut Context<V>,
 ) -> ui::Stateful<ui::Div> {
@@ -403,6 +422,7 @@ pub(super) fn stroke_style_btn<V: EdgelessElementToolbarHost>(
         "chrome.edgeless_element_toolbar.stroke_style",
         style_label,
         BTN_SIZE,
+        show_tooltips,
         palette,
         EdgelessElementAction::SetStrokeStyle(next_style),
         glyph,
@@ -413,6 +433,7 @@ pub(super) fn stroke_style_btn<V: EdgelessElementToolbarHost>(
 pub(super) fn align_action_btn<V: EdgelessElementToolbarHost>(
     align: TextAlign,
     active: bool,
+    show_tooltips: bool,
     palette: &Palette,
     cx: &mut Context<V>,
 ) -> ui::Stateful<ui::Div> {
@@ -427,6 +448,7 @@ pub(super) fn align_action_btn<V: EdgelessElementToolbarHost>(
         "chrome.edgeless_element_toolbar.text_align",
         label,
         BTN_SIZE,
+        show_tooltips,
         palette,
         EdgelessElementAction::ToggleSubMenu(super::ElementSubMenu::TextAlign),
         align_glyph(align, icon_color),
@@ -437,6 +459,7 @@ pub(super) fn align_action_btn<V: EdgelessElementToolbarHost>(
 pub(super) fn text_color_btn<V: EdgelessElementToolbarHost>(
     active: bool,
     text_color: Hsla,
+    show_tooltips: bool,
     palette: &Palette,
     cx: &mut Context<V>,
 ) -> ui::Stateful<ui::Div> {
@@ -479,5 +502,7 @@ pub(super) fn text_color_btn<V: EdgelessElementToolbarHost>(
         .snapshot_text("A")
         .child("A")
         .child(div().w(px(13.0)).h(px(2.5)).rounded(px(1.0)).bg(text_color));
-    attach_tooltip(btn, "Text color", palette)
+    btn.when(show_tooltips, |btn| {
+        attach_tooltip(btn, "Text color", palette)
+    })
 }

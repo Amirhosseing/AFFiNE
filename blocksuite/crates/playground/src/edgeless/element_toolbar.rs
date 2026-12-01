@@ -117,6 +117,36 @@ impl EdgelessElementToolbarHost for PlaygroundView {
 }
 
 impl PlaygroundView {
+    pub(crate) fn reset_canvas_tool_panels(&mut self) {
+        self.dismiss_edgeless_element_popovers();
+        self.edgeless.authoring.element_panel_anchor = None;
+        self.edgeless.authoring.shape_picker_open = false;
+        self.edgeless_shape_picker_presence = None;
+    }
+
+    pub(super) fn sync_element_panel(&mut self, viewport: ui::Size<ui::Pixels>) {
+        let state = &self.edgeless.authoring;
+        if state.open_sub_menu.is_none() && self.edgeless_element_color_picker.is_none() {
+            self.edgeless.authoring.element_panel_anchor = None;
+            return;
+        }
+        if state
+            .element_panel_anchor
+            .as_ref()
+            .is_none_or(|(camera, selection)| {
+                *camera != self.edgeless.camera || *selection != state.selection
+            })
+            || state.gesture.is_some()
+            || state.inline_edit.is_some()
+            || state.selection_world_aabb().is_none_or(|bounds| {
+                !bounds.intersects(self.edgeless.camera.visible_world_bounds(viewport))
+            })
+        {
+            self.dismiss_edgeless_element_popovers();
+            self.edgeless.authoring.element_panel_anchor = None;
+        }
+    }
+
     /// Apply one floating `Element Toolbar` action across the current Edgeless selection
     /// in a single atomic, undoable `structural_edit` transaction.
     pub fn apply_edgeless_element_action(
@@ -133,6 +163,15 @@ impl PlaygroundView {
                 None,
                 Some(cx),
             );
+        }
+        if matches!(
+            action,
+            EdgelessElementAction::ToggleColorPicker(_) | EdgelessElementAction::ToggleSubMenu(_)
+        ) {
+            self.edgeless.authoring.element_panel_anchor = Some((
+                self.edgeless.camera,
+                self.edgeless.authoring.selection.clone(),
+            ));
         }
         match action {
             EdgelessElementAction::ToggleColorPicker(slot) => {

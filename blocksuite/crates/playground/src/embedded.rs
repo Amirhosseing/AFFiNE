@@ -97,6 +97,7 @@ impl PlaygroundView {
         if was_editing_spatial || self.edgeless.authoring.label_editor().is_some() {
             self.edgeless_commit_inline_edit_inner(window.as_deref_mut(), cx);
         }
+        self.reset_canvas_tool_panels();
         self.edgeless.authoring.reset_transient();
         let selection_invalid_for_target = was_editing_spatial
             || target == PlaygroundMode::Edgeless

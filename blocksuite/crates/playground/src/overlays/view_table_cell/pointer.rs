@@ -301,29 +301,49 @@ impl PlaygroundView {
         if let Some(drag) = self.overlays.table_hover.add_drag.as_mut() {
             let dx = f32::from(event.position.x) - drag.start_screen.0;
             let dy = f32::from(event.position.y) - drag.start_screen.1;
-            // Only travel along the bar's own axis turns the press into a drag, so a small
-            // sideways slip still releases as a plain click.
             drag.moved |= match drag.kind {
                 Kind::Row => dy.abs() > 4.0,
                 Kind::Column => dx.abs() > 4.0,
-                Kind::Both => dx.abs() > 4.0 || dy.abs() > 4.0,
+                Kind::Both => dx.abs().max(dy.abs()) > 4.0,
             };
-            // Once the pointer moved, the counts follow the distance: forward travel adds at
-            // least one, and travel backward or back to the press point adds nothing.
             if drag.moved {
-                let count = |d: f32, step: f32| {
-                    if d <= 4.0 {
-                        0
-                    } else {
-                        ((d / step).floor() as usize).clamp(1, 20)
+                let table = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.block(&drag.block_id))
+                    .and_then(|n| match &n.content {
+                        blocksuite_playground_doc::read::BlockContent::Table(t) => Some(t),
+                        _ => None,
+                    });
+                let count = |distance: f32, step: f32, row: bool| {
+                    if distance.abs() <= 4.0 {
+                        return 0;
                     }
+                    if distance > 0.0 {
+                        return ((distance / step).floor() as isize).clamp(1, 20);
+                    }
+                    let Some(table) = table else { return 0 };
+                    let limit = table.empty_table_tail(row);
+                    if row {
+                        return -(((-distance / 36.0).floor() as usize).min(limit) as isize);
+                    }
+                    let mut extent = 0.0;
+                    -(table
+                        .columns
+                        .iter()
+                        .rev()
+                        .take(limit)
+                        .take_while(|col| {
+                            extent += col.width.unwrap_or(120.0).max(60.0).round() as f32;
+                            extent <= -distance
+                        })
+                        .count() as isize)
                 };
-                let (rows, cols) = (count(dy, 36.0), count(dx, 80.0));
                 (drag.preview_rows, drag.preview_cols) = match drag.kind {
-                    Kind::Row => (rows, 0),
-                    Kind::Column => (0, cols),
-                    Kind::Both if dx < -4.0 || dy < -4.0 || rows + cols == 0 => (0, 0),
-                    Kind::Both => (rows, cols),
+                    Kind::Row => (count(dy, 36.0, true), 0),
+                    Kind::Column => (0, count(dx, 80.0, false)),
+                    Kind::Both if dx.min(dy) < -4.0 && dx.max(dy) > 4.0 => (0, 0),
+                    Kind::Both => (count(dy, 36.0, true), count(dx, 80.0, false)),
                 };
             }
             cx.notify();
@@ -433,19 +453,30 @@ impl PlaygroundView {
             cx.notify();
             return;
         }
-        let row_ids = self.fresh_table_axis_ids(&drag.block_id, "row", drag.preview_rows);
-        let column_ids = self.fresh_table_axis_ids(&drag.block_id, "col", drag.preview_cols);
+        let row_ids =
+            self.fresh_table_axis_ids(&drag.block_id, "row", drag.preview_rows.max(0) as usize);
+        let column_ids =
+            self.fresh_table_axis_ids(&drag.block_id, "col", drag.preview_cols.max(0) as usize);
         let now_ms = self.now_ms(cx) as u64;
         let res = self.page_mut().and_then(|page| {
+            if drag.preview_rows < 0 || drag.preview_cols < 0 {
+                return page.trim_empty_table_tail(
+                    &drag.block_id,
+                    drag.preview_rows.unsigned_abs(),
+                    drag.preview_cols.unsigned_abs(),
+                    now_ms,
+                );
+            }
             page.append_table_rows_and_columns(&drag.block_id, &row_ids, &column_ids, now_ms)
         });
         match res {
             Ok(Some(commit)) => {
                 self.did_table_cell_commit(&drag.block_id, commit);
+                self.sync_table_cell_from_snapshot();
                 window.notify_text_input_changed(&self.editor_focus);
             }
             Ok(None) => {}
-            Err(err) => eprintln!("table append rows and columns: {err}"),
+            Err(err) => eprintln!("resize table: {err}"),
         }
         cx.notify();
     }

@@ -76,6 +76,12 @@ const CORE_ICONS = [
   // Database column menu & record peek
   ['CENTER_PEEK', 'CenterPeekIcon'],
   ['MOVE_LEFT', 'MoveLeftIcon'],
+  ['ARROW_UP_BIG_TOP', 'ArrowUpBigTopIcon'],
+  ['ARROW_UP_BIG', 'ArrowUpBigIcon'],
+  ['ARROW_DOWN_BIG', 'ArrowDownBigIcon'],
+  ['ARROW_DOWN_BIG_BOTTOM', 'ArrowDownBigBottomIcon'],
+  ['LOCK', 'LockIcon'],
+  ['UNLOCK', 'UnlockIcon'],
   ['MOVE_RIGHT', 'MoveRightIcon'],
   ['INVISIBLE', 'InvisibleIcon'],
   // Code toolbar, captions & filterable menus

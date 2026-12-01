@@ -5,6 +5,7 @@ mod surface;
 mod surface_frame;
 mod surface_mindmap;
 mod table_append;
+mod table_axes;
 mod table_cell;
 mod table_cell_ops;
 mod workspace;
@@ -213,6 +214,7 @@ pub struct PageDocSession {
     undo_stack_id: UndoStackId,
     blocks_target: TypeTarget,
     surface_element_order: RefCell<BTreeMap<String, Vec<String>>>,
+    table_extra_axis_ids: RefCell<BTreeMap<String, (u64, Vec<String>, Vec<String>)>>,
     revision: Cell<u64>,
     order_key_counter: Cell<u64>,
     last_text_deletion: Option<(String, u64)>,
@@ -240,6 +242,7 @@ impl PageDocSession {
             undo_stack_id,
             blocks_target,
             surface_element_order: RefCell::new(BTreeMap::new()),
+            table_extra_axis_ids: RefCell::new(BTreeMap::new()),
             revision: Cell::new(0),
             order_key_counter: Cell::new(0),
             last_text_deletion: None,

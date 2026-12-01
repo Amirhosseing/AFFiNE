@@ -584,3 +584,86 @@ fn narrow_390px_wrapped_element_toolbar_more_menu_anchors_to_more_button() {
         );
     }
 }
+
+#[test]
+fn element_toolbar_tracks_visible_selection_and_closes_panels_when_the_context_changes() {
+    use super::{EdgelessElementAction, ElementColorSlot, ElementSubMenu};
+    let (_platform, app, win, hw) = start_edgeless_toolbar_view();
+    let frame = || {
+        hw.request_frame();
+        app.update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+            .unwrap()
+    };
+    for (change, visible) in [
+        ("pan", true),
+        ("zoom", true),
+        ("partial", true),
+        ("outside", false),
+        ("selection", true),
+        ("page", true),
+    ] {
+        app.update(|cx| {
+            win.update(cx, |v, _, cx| {
+                v.set_edgeless_camera(0.0, 0.0, 1.0, cx);
+                v.edgeless_set_selection(["shape-a".into()], cx);
+            })
+        })
+        .unwrap();
+        let _ = frame();
+        for action in [
+            EdgelessElementAction::ToggleSubMenu(ElementSubMenu::More),
+            EdgelessElementAction::ToggleColorPicker(ElementColorSlot::Fill),
+        ] {
+            app.update(|cx| {
+                win.update(cx, |v, _, cx| {
+                    v.set_edgeless_camera(0.0, 0.0, 1.0, cx);
+                    v.edgeless_set_selection(["shape-a".into()], cx);
+                    v.apply_edgeless_element_action(action.clone(), cx);
+                })
+            })
+            .unwrap();
+            let _ = frame();
+            app.update(|cx| {
+                win.update(cx, |v, w, cx| {
+                    assert!(
+                        v.edgeless.authoring.open_sub_menu.is_some()
+                            || v.edgeless_element_color_picker().is_some()
+                    );
+                    match change {
+                        "pan" => v.set_edgeless_camera(10.0, 0.0, 1.0, cx),
+                        "zoom" => v.set_edgeless_camera(0.0, 0.0, 1.2, cx),
+                        "partial" => v.set_edgeless_camera(555.0, 0.0, 1.0, cx),
+                        "outside" => v.set_edgeless_camera(1000.0, 0.0, 1.0, cx),
+                        "selection" => v.edgeless_set_selection(["shape-b".into()], cx),
+                        _ => {
+                            v.set_mode(crate::PlaygroundMode::Page, w, cx);
+                            v.set_mode_immediate(crate::PlaygroundMode::Edgeless, cx);
+                            v.set_edgeless_camera(0.0, 0.0, 1.0, cx);
+                        }
+                    }
+                })
+            })
+            .unwrap();
+            let snap = frame();
+            assert_eq!(
+                snap.elements
+                    .contains_key("chrome.edgeless_element_toolbar"),
+                visible,
+                "{change}"
+            );
+            app.update(|cx| {
+                win.update(cx, |v, _, _| {
+                    assert!(
+                        v.edgeless.authoring.open_sub_menu.is_none()
+                            && v.edgeless_element_color_picker().is_none(),
+                        "{change}"
+                    );
+                    if !visible {
+                        assert!(v.edgeless.authoring.toolbar_hitboxes.is_empty());
+                    }
+                })
+            })
+            .unwrap();
+        }
+    }
+}

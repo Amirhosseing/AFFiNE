@@ -15,7 +15,254 @@ use crate::{
     theme::Palette,
 };
 
+const TABLE_BG_SWATCHES: [(&str, Option<&str>, u32); 6] = [
+    ("Default", None, 0xffffff),
+    (
+        "Gray",
+        Some("var(--affine-background-secondary-color)"),
+        0xefeff0,
+    ),
+    ("Blue", Some("var(--affine-tag-blue)"), 0xdbeafe),
+    ("Green", Some("var(--affine-tag-green)"), 0xdcfce7),
+    ("Yellow", Some("var(--affine-tag-yellow)"), 0xfef9c3),
+    ("Red", Some("var(--affine-tag-red)"), 0xfee2e2),
+];
+
 impl PlaygroundView {
+    pub(super) fn table_axis_swatches(
+        &self,
+        is_row: bool,
+        palette: &Palette,
+        cx: &ui::Context<Self>,
+    ) -> ui::Div {
+        use ui::{MouseButton, SharedString};
+        let mut swatches = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(6.0))
+            .py(px(4.0));
+        for (name, css_var, hex) in TABLE_BG_SWATCHES {
+            swatches = swatches.child(
+                div()
+                    .id(SharedString::from(format!("tbl-bg-{name}")))
+                    .flex_none()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(4.0))
+                    .bg(ui::rgb(hex))
+                    .border_1()
+                    .border_color(palette.border)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        let _ = this.table_set_axis_background(is_row, css_var, win, cx);
+                    }))
+                    .snapshot(
+                        SharedString::from(format!(
+                            "overlay.table_toolbar.axis_menu.bg_{}",
+                            name.to_lowercase()
+                        )),
+                        Some("overlay.table_toolbar.axis_menu"),
+                    )
+                    .snapshot_text(name),
+            );
+        }
+        swatches
+    }
+
+    pub(super) fn table_axis_preview(
+        &self,
+        block: &crate::block_flow::FlowBlock,
+        viewport: PageViewport,
+        width: f32,
+        palette: &Palette,
+    ) -> Option<ui::AnyElement> {
+        use blocksuite_editor::overlays::TableAxisMenu;
+
+        let drag = self
+            .overlays
+            .table_hover
+            .add_drag
+            .as_ref()
+            .filter(|d| d.moved && d.block_id == block.block_id);
+        let axis = self
+            .table_cell
+            .as_ref()
+            .filter(|c| c.block_id == block.block_id)
+            .and_then(|c| c.axis_menu.map(|axis| (c, axis)));
+        if drag.is_none() && axis.is_none() {
+            return None;
+        }
+        let cells = &block.body.table_cells;
+        let first = cells.first()?;
+        let ox = viewport.column_x + block.x - self.overlays.code_scroll_x(&block.block_id);
+        let oy = block.y - viewport.scroll_y;
+        let mut rects = Vec::new();
+        let mut dashed = false;
+        let mut id = "overlay.table_toolbar.axis_selection";
+        if let Some((cell, axis)) = axis {
+            rects.extend(
+                cells
+                    .iter()
+                    .filter(|hit| match axis {
+                        TableAxisMenu::Row => hit.row_id == cell.row_id,
+                        TableAxisMenu::Column => hit.column_id == cell.column_id,
+                    })
+                    .map(|c| c.rect),
+            );
+        } else if let Some(drag) = drag {
+            let rows = drag.preview_rows;
+            let cols = drag.preview_cols;
+            let last = cells.last()?;
+            if rows < 0 || cols < 0 {
+                id = "overlay.table_hover.trim_preview";
+                let table = self.snapshot.as_ref()?.block(&block.block_id)?;
+                let BlockContent::Table(table) = &table.content else {
+                    return None;
+                };
+                let row_ids: std::collections::HashSet<_> = table
+                    .rows
+                    .iter()
+                    .rev()
+                    .take(rows.unsigned_abs())
+                    .map(|r| &r.row_id)
+                    .collect();
+                let col_ids: std::collections::HashSet<_> = table
+                    .columns
+                    .iter()
+                    .rev()
+                    .take(cols.unsigned_abs())
+                    .map(|c| &c.column_id)
+                    .collect();
+                rects.extend(
+                    cells
+                        .iter()
+                        .filter(|c| row_ids.contains(&c.row_id) || col_ids.contains(&c.column_id))
+                        .map(|c| c.rect),
+                );
+            } else {
+                id = "overlay.table_hover.grow_preview";
+                dashed = true;
+                let rtl = self.flow_layout()?.direction == ui::Direction::Rtl;
+                let added_width = cols as f32 * 120.0;
+                let offset = if rtl { added_width } else { 0.0 };
+                let start = if rtl { first.rect.x } else { last.rect.right() };
+                let mut columns: Vec<_> = cells
+                    .iter()
+                    .take_while(|c| c.row_id == first.row_id)
+                    .map(|c| (c.rect.x + offset, c.rect.w))
+                    .collect();
+                for col in 0..cols {
+                    let x = start + col as f32 * 120.0;
+                    columns.push((x, 120.0));
+                    rects.extend(
+                        cells
+                            .iter()
+                            .filter(|c| c.column_id == first.column_id)
+                            .map(|c| FlowRect::new(x, c.rect.y, 120.0, c.rect.h)),
+                    );
+                }
+                for row in 0..rows {
+                    let y = last.rect.bottom() + row as f32 * 36.0;
+                    rects.extend(columns.iter().map(|&(x, w)| FlowRect::new(x, y, w, 36.0)));
+                }
+            }
+        }
+        let left = (viewport.column_x + block.x).max(0.0);
+        let right = if dashed {
+            width
+        } else {
+            width.min(viewport.column_x + block.x + block.body.width)
+        };
+        rects.retain_mut(|r| {
+            let x = (ox + r.x).max(left);
+            let y = (oy + r.y).max(0.0);
+            *r = FlowRect::new(
+                x,
+                y,
+                (ox + r.right()).min(right) - x,
+                (oy + r.bottom()).min(viewport.height) - y,
+            );
+            r.w > 0.0 && r.h > 0.0
+        });
+        let first = rects.first()?;
+        let (x, y, r, b) = rects.iter().fold(
+            (first.x, first.y, first.right(), first.bottom()),
+            |(x, y, r, b), c| (x.min(c.x), y.min(c.y), r.max(c.right()), b.max(c.bottom())),
+        );
+        let ink = palette.brand;
+        Some(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(r - x))
+                .h(px(b - y))
+                .snapshot(id, Some("root.canvas"))
+                .child(
+                    ui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            for cell in &rects {
+                                window.paint_quad(ui::quad(
+                                    cell.translated(-x, -y).bounds(bounds.origin),
+                                    ui::Corners::all(px(0.0)),
+                                    ink.opacity(0.12),
+                                    ui::Edges::all(px(if dashed { 1.0 } else { 0.0 })),
+                                    ink.opacity(0.6),
+                                    if dashed {
+                                        ui::BorderStyle::Dashed
+                                    } else {
+                                        ui::BorderStyle::Solid
+                                    },
+                                ));
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Mount the axis menu when editing a table cell inside an Edgeless Note.
+    pub(crate) fn render_edgeless_table_toolbar(
+        &self,
+        layout: &FlowLayout,
+        transform: Option<blocksuite_editor::overlays::OverlayScreenTransform>,
+        palette: &Palette,
+        cx: &mut ui::Context<Self>,
+    ) -> Vec<ui::AnyElement> {
+        let mut out = Vec::new();
+        if self.table_is_readonly() || self.database_record_sheet.is_some() {
+            return out;
+        }
+        let Some(cell) = self.table_cell.as_ref() else {
+            return out;
+        };
+        let Some(axis_menu) = cell.axis_menu else {
+            return out;
+        };
+        let Some(block) = layout.block(&cell.block_id) else {
+            return out;
+        };
+        let Some(t) = transform else {
+            return out;
+        };
+        let screen = t.rect_to_screen(&FlowRect::new(block.x, block.y, block.body.width, 40.0));
+        out.push(self.build_table_axis_menu(
+            axis_menu,
+            screen.x,
+            (screen.y + 8.0).max(self.topbar_height() + 8.0),
+            self.window_size.1,
+            self.window_size.0,
+            palette,
+            cx,
+        ));
+        out
+    }
+
     /// Splice any active table cell IME preedit into a cloned snapshot using `split_delta` so
     /// all existing formatting marks (bold, code, link, chips) left and right of the preedit
     /// stay 100% intact.

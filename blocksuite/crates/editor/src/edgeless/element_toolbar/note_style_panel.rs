@@ -84,6 +84,11 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
 
     // 1. Background color swatches (9 Note colors).
     panel = panel.child(section_title("Background", palette));
+    let swatch_border = if theme == PlaygroundTheme::Dark {
+        palette.text_secondary
+    } else {
+        border_col
+    };
     let mut color_row = div().flex().items_center().gap(px(4.0));
     for swatch in NOTE_BACKGROUND_PALETTES {
         let color = swatch.resolve_hsla(theme);
@@ -155,8 +160,8 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
                                 ),
                                 Corners::all(px(side * 0.5)),
                                 swatch_bg,
-                                Edges::all(px(0.5)),
-                                border_col,
+                                Edges::all(px(1.0)),
+                                swatch_border,
                                 BorderStyle::Solid,
                             ));
                             if is_transparent {

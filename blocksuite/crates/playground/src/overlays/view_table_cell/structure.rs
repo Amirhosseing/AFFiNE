@@ -6,6 +6,31 @@ use ui::Window;
 use crate::PlaygroundView;
 
 impl PlaygroundView {
+    pub(super) fn open_table_axis_menu_for(
+        &mut self,
+        block_id: String,
+        row_id: String,
+        column_id: String,
+        kind: blocksuite_editor::overlays::TableAxisMenu,
+        window: &mut Window,
+        cx: &mut ui::Context<Self>,
+    ) {
+        let same_cell = self.table_cell.as_ref().is_some_and(|c| {
+            c.block_id == block_id && c.row_id == row_id && c.column_id == column_id
+        });
+        if !same_cell {
+            self.focus_table_cell(block_id, row_id, column_id, None, window, cx);
+        }
+        if let Some(cell) = self.table_cell.as_mut() {
+            cell.axis_menu = if same_cell && cell.axis_menu == Some(kind) {
+                None
+            } else {
+                Some(kind)
+            };
+        }
+        cx.notify();
+    }
+
     pub(crate) fn table_is_readonly(&self) -> bool {
         (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
             || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
@@ -225,6 +250,30 @@ impl PlaygroundView {
         window.notify_text_selection_changed(&self.editor_focus);
         cx.notify();
         true
+    }
+
+    pub(super) fn duplicate_table_axis(
+        &mut self,
+        row: bool,
+        window: &mut Window,
+        cx: &mut ui::Context<Self>,
+    ) {
+        if self.table_is_readonly() {
+            return;
+        }
+        let Some(cell) = &self.table_cell else { return };
+        let block = cell.block_id.clone();
+        let source = if row { &cell.row_id } else { &cell.column_id }.clone();
+        let target = self.fresh_table_axis_id(&block, if row { "row" } else { "col" });
+        let now = self.now_ms(cx) as u64;
+        let result = self
+            .page_mut()
+            .and_then(|p| p.duplicate_table_axis(&block, row, &source, &target, now));
+        if let Some(commit) = Self::unwrap_table_op("duplicate axis", result) {
+            self.did_table_cell_commit(&block, commit);
+            window.notify_text_input_changed(&self.editor_focus);
+            cx.notify();
+        }
     }
 
     /// Insert a new row immediately after the focused table cell's row (1 atomic undo step).

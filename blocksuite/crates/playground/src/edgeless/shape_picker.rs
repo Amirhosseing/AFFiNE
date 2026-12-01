@@ -103,25 +103,14 @@ impl PlaygroundView {
             self.edgeless.remote_peers.clear();
         }
 
-        let picker_stale = self
-            .edgeless_element_color_picker
-            .as_ref()
-            .is_some_and(|(_, sel)| *sel != self.edgeless.authoring.selection);
-        if self.edgeless.authoring.selection.is_empty()
-            || self.edgeless.authoring.inline_edit.is_some()
-            || self.edgeless.authoring.gesture.is_some()
-            || picker_stale
-        {
-            self.edgeless_element_color_picker = None;
-            self.edgeless.authoring.open_sub_menu = None;
-        }
-        let open_color_picker = self.edgeless_element_color_picker.as_ref().map(|(s, _)| *s);
         let viewport_height = f32::from(vp_size.height);
         if !self.edgeless.authoring.selection.is_empty()
             && let Some(snap) = self.snapshot.as_ref()
         {
             super::sync_selection_from_snapshot(&mut self.edgeless.authoring, snap);
         }
+        self.sync_element_panel(vp_size);
+        let open_color_picker = self.edgeless_element_color_picker();
         let note_slicer = (toolbar_visible
             && !self.is_page_write_readonly()
             && self.edgeless.authoring.inline_edit.is_none()

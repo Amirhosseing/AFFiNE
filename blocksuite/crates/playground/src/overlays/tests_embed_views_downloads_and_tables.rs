@@ -108,6 +108,109 @@ mod tests {
         }
     }
 
+    #[test]
+    fn imported_table_appends_past_physical_logical_and_cell_only_axis_ids() {
+        for nested in [false, true] {
+            for row in [true, false] {
+                for source in ["descriptor", "logical", "cell", "descriptor-and-cell"] {
+                    let (prefix, group, field, other, other_field) = if row {
+                        ("row", "rows", "rowId", "columns", "columnId")
+                    } else {
+                        ("col", "columns", "columnId", "rows", "rowId")
+                    };
+                    let taken = format!("{prefix}-native-5e-1");
+                    let physical = if source.starts_with("descriptor") {
+                        &taken
+                    } else {
+                        "imported"
+                    };
+                    let logical = if source == "logical" { &taken } else { "alias" };
+                    let cell_axis = if source.ends_with("cell") {
+                        taken.as_str()
+                    } else {
+                        logical
+                    };
+                    let (rid, cid) = if row {
+                        (cell_axis, "other")
+                    } else {
+                        ("other", cell_axis)
+                    };
+                    let cell = format!("{rid}:{cid}");
+                    let val = |s: &str| SessionValue::Any(Any::String(s.to_owned()));
+                    let session = open_page(800, PlaygroundOptions::default(), |state| {
+                        let props = if nested {
+                            let entry = |key: &str, field: &str, id: &str| {
+                                SessionValue::Map(vec![(
+                                    key.into(),
+                                    SessionValue::Map(vec![
+                                        (field.into(), val(id)),
+                                        ("order".into(), val("a0")),
+                                    ]),
+                                )])
+                            };
+                            vec![
+                                (format!("prop:{group}"), entry(physical, field, logical)),
+                                (
+                                    format!("prop:{other}"),
+                                    entry("other", other_field, "other"),
+                                ),
+                                (
+                                    "prop:cells".into(),
+                                    SessionValue::Map(vec![(
+                                        cell.clone(),
+                                        SessionValue::Map(vec![("text".into(), val("kept"))]),
+                                    )]),
+                                ),
+                            ]
+                        } else {
+                            vec![
+                                (format!("prop:{group}.{physical}.{field}"), val(logical)),
+                                (format!("prop:{group}.{physical}.order"), val("a0")),
+                                (format!("prop:{other}.other.order"), val("a0")),
+                                (format!("prop:{other}.other.{other_field}"), val("other")),
+                                (format!("prop:cells.{cell}.text"), val("kept")),
+                            ]
+                        };
+                        home(state)
+                            .add_raw_block("t", "affine:table", 1, props, Some("n"), None, 3)
+                            .unwrap();
+                    });
+                    session.view(|v, _| {
+                        let fresh = v.fresh_table_axis_id("t", prefix);
+                        assert_eq!(
+                            fresh,
+                            format!("{prefix}-native-5e-2"),
+                            "{source}, nested={nested}"
+                        );
+                        let page = v.page_mut().unwrap();
+                        let append = |page: &mut PageDocSession, id: String| {
+                            let ids = [id];
+                            if row {
+                                page.append_table_rows_and_columns("t", &ids, &[], 4)
+                            } else {
+                                page.append_table_rows_and_columns("t", &[], &ids, 4)
+                            }
+                        };
+                        assert!(append(page, taken.clone()).is_err());
+                        assert!(append(page, fresh.clone()).unwrap().is_some());
+                        let table = page.read_table_block("t").unwrap().unwrap();
+                        assert_eq!(
+                            table.cells[&(rid.to_owned(), cid.to_owned())].text.plain,
+                            "kept"
+                        );
+                        if row {
+                            assert!(table.rows.iter().any(|r| r.row_id == *logical));
+                            assert!(table.rows.iter().any(|r| r.row_id == fresh));
+                        } else {
+                            assert!(table.columns.iter().any(|c| c.column_id == *logical));
+                            assert!(table.columns.iter().any(|c| c.column_id == fresh));
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     /// The single inline mark `name` of a paragraph's text.
     fn inline_mark(node: &BlockNode, name: &str) -> Option<Any> {
         let BlockContent::Paragraph { text, .. } = &node.content else {
@@ -845,6 +948,29 @@ mod tests {
         })
     }
 
+    fn table_edge(session: &Session, bar: &str) -> (f32, f32) {
+        session.view(|v, _| {
+            let layout = v.flow_layout().unwrap();
+            let block = layout.block("t").unwrap();
+            let first = &block.body.table_cells.first().unwrap().rect;
+            let last = &block.body.table_cells.last().unwrap().rect;
+            let x = if bar.ends_with("add_row") {
+                (first.x + last.right()) * 0.5
+            } else {
+                last.right() - 2.0
+            };
+            let y = if bar.ends_with("add_col") {
+                first.y + 2.0
+            } else {
+                last.bottom() - 2.0
+            };
+            (
+                v.current_page_geometry(1280.0).column_x + block.x + x,
+                crate::TOPBAR_HEIGHT + block.y + y - v.scroll_y,
+            )
+        })
+    }
+
     fn center(frame: &ui::FrameSnapshot, id: &str) -> (f32, f32) {
         let b = element(frame, id).bounds;
         (b.x + b.width * 0.5, b.y + b.height * 0.5)
@@ -982,7 +1108,7 @@ mod tests {
                 let written = session.written();
                 let can_undo = || session.view(|v, _| v.page().is_some_and(|p| p.can_undo()));
                 let could_undo = can_undo();
-                let (x, y) = cell_center(&session, 0, 0);
+                let (x, y) = table_edge(&session, bar);
                 session.pointer(x, y, false);
                 let frame = session.settle();
                 let (bx, by) = center(&frame, bar);
@@ -1000,6 +1126,14 @@ mod tests {
                     session.pointer(bx + dx * 0.5, by + dy * 0.5, true);
                     session.pointer(bx + dx, by + dy, true);
                 }
+                assert_eq!(
+                    session
+                        .frame()
+                        .elements
+                        .contains_key("overlay.table_hover.grow_preview"),
+                    far_tip.is_some(),
+                    "{case}"
+                );
                 assert_eq!(
                     tip(&session.frame()).as_deref(),
                     far_tip,
@@ -1051,9 +1185,323 @@ mod tests {
     }
 
     #[test]
+    fn table_pills_follow_hover_while_a_different_cell_has_focus() {
+        let session = open_page(800, PlaygroundOptions::default(), |state| {
+            add(home(state), "t", table(&[["a0", "b0"], ["a1", "b1"]]));
+        });
+        let (x, y) = cell_center(&session, 0, 0);
+        session.press(x, y, 1);
+        session.release(x, y);
+        for (row, col) in [(1, 0), (0, 1), (1, 1)] {
+            let (x, y) = cell_center(&session, row, col);
+            session.pointer(x, y, false);
+            let frame = session.settle();
+            assert!((center(&frame, "overlay.table_hover.col_pill").0 - x).abs() <= 1.0);
+            assert!((center(&frame, "overlay.table_hover.row_pill").1 - y).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn table_reverse_drag_stops_at_content_and_undo_restores_the_tail() {
+        for (bar, dx, dy, rows, cols) in [
+            ("add_row", 0.0, -250.0, 2, 2),
+            ("add_col", -300.0, 0.0, 4, 1),
+            ("add_corner", -300.0, -250.0, 2, 1),
+        ] {
+            let session = open_page(800, PlaygroundOptions::default(), |state| {
+                add(
+                    home(state),
+                    "t",
+                    table(&[["keep", ""], [" ", ""], ["", ""], ["", ""]]),
+                );
+            });
+            let id = format!("overlay.table_hover.{bar}");
+            let before = table_data(&session);
+            let (x, y) = table_edge(&session, &id);
+            session.pointer(x, y, false);
+            let frame = session.settle();
+            for other in ["add_row", "add_col", "add_corner"] {
+                assert_eq!(
+                    frame
+                        .elements
+                        .contains_key(&format!("overlay.table_hover.{other}")),
+                    other == bar
+                );
+            }
+            let (x, y) = center(&frame, &id);
+            session.press(x, y, 1);
+            session.pointer(x + dx, y + dy, true);
+            let frame = session.frame();
+            assert!(
+                frame
+                    .elements
+                    .contains_key("overlay.table_hover.trim_preview")
+            );
+            assert_eq!(table_data(&session), before);
+            session.release(x + dx, y + dy);
+            let after = table_data(&session);
+            assert_eq!((after.rows.len(), after.columns.len()), (rows, cols));
+            session.undo();
+            assert_eq!(table_data(&session), before);
+        }
+    }
+
+    fn imported_alias_table(nested: bool) -> Session {
+        open_page(800, PlaygroundOptions::default(), |state| {
+            let mut props = Vec::new();
+            let val = |s: &str| SessionValue::Any(Any::String(s.to_owned()));
+            for (group, field) in [("rows", "rowId"), ("columns", "columnId")] {
+                let mut entries = Vec::new();
+                for (key, id, order) in [
+                    ("tail", "keep", "a0"),
+                    ("imported", "tail", "a1"),
+                    ("imported.more", "", "a2"),
+                ] {
+                    let attrs = [(field, id), ("order", order), ("backgroundColor", "blue")];
+                    if nested {
+                        entries.push((
+                            key.into(),
+                            SessionValue::Map(attrs.map(|(k, v)| (k.into(), val(v))).into()),
+                        ));
+                    } else {
+                        props.extend(
+                            attrs.map(|(k, v)| (format!("prop:{group}.{key}.{k}"), val(v))),
+                        );
+                    }
+                }
+                if nested {
+                    props.push((format!("prop:{group}"), SessionValue::Map(entries)));
+                }
+            }
+            let cells = [
+                ("keep:keep", "Important"),
+                ("tail:keep", ""),
+                ("keep:tail", ""),
+            ];
+            if nested {
+                props.push((
+                    "prop:cells".into(),
+                    SessionValue::Map(
+                        cells
+                            .map(|(key, text)| {
+                                (
+                                    key.into(),
+                                    SessionValue::Map(vec![("text".into(), val(text))]),
+                                )
+                            })
+                            .into(),
+                    ),
+                ));
+            } else {
+                props
+                    .extend(cells.map(|(key, text)| (format!("prop:cells.{key}.text"), val(text))));
+                props.push(("prop:cells.orphan:tail.backgroundColor".into(), val("blue")));
+            }
+            home(state)
+                .add_raw_block("t", "affine:table", 1, props, Some("n"), None, 3)
+                .unwrap();
+        })
+    }
+
+    #[test]
+    fn imported_table_pointer_deletes_preserve_aliased_content_after_reopen_and_undo() {
+        for nested in [false, true] {
+            for (control, row, col, menu) in [
+                ("add_row", true, false, false),
+                ("add_col", false, true, false),
+                ("add_corner", true, true, false),
+                ("row_pill", true, false, true),
+                ("col_pill", false, true, true),
+            ] {
+                let session = imported_alias_table(nested);
+                let before = table_data(&session);
+                let id = format!("overlay.table_hover.{control}");
+                let (x, y) = if menu {
+                    cell_center(&session, 1, 1)
+                } else {
+                    table_edge(&session, &id)
+                };
+                session.pointer(x, y, false);
+                let frame = session.settle();
+                if menu {
+                    session.click(&frame, &id);
+                    session.click(&session.settle(), "overlay.table_toolbar.axis_menu.delete");
+                } else {
+                    let (x, y) = center(&frame, &id);
+                    let rx = if col { x - 300.0 } else { x };
+                    let ry = if row { y - 100.0 } else { y };
+                    session.press(x, y, 1);
+                    session.pointer(rx, ry, true);
+                    assert!(
+                        session
+                            .frame()
+                            .elements
+                            .contains_key("overlay.table_hover.trim_preview")
+                    );
+                    session.release(rx, ry);
+                }
+                session.settle();
+                let after = table_data(&session);
+                let retained = |id: &str, selected: bool| {
+                    !selected || id == "keep" || (menu && id == "imported.more")
+                };
+                let mut expected = before.clone();
+                expected.rows.retain(|r| retained(&r.row_id, row));
+                expected.columns.retain(|c| retained(&c.column_id, col));
+                expected
+                    .cells
+                    .retain(|(r, c), _| retained(r, row) && retained(c, col));
+                assert_eq!(after, expected, "{control}, nested={nested}");
+                session.view(|v, _| {
+                    let page = v.page().unwrap();
+                    let mut cold = PageDocSession::new(page.guid(), 123).unwrap();
+                    cold.apply_remote_update_v1(&page.encode_update_v1().unwrap())
+                        .unwrap();
+                    let actual = cold.read_table_block("t").unwrap().unwrap();
+                    assert_eq!(actual, expected);
+                    assert_eq!(
+                        actual.cells[&("keep".into(), "keep".into())].text.plain,
+                        "Important"
+                    );
+                    let (rows, cols) = cold.reserved_table_axis_ids("t", &actual).unwrap();
+                    assert_eq!(rows.contains("imported"), !row);
+                    assert_eq!(cols.contains("imported"), !col);
+                    assert_eq!(rows.contains("orphan"), !nested && !col);
+                });
+                session.undo();
+                assert_eq!(table_data(&session), before);
+            }
+        }
+    }
+
+    #[test]
+    fn imported_table_axis_edits_use_descriptor_keys_and_reject_reserved_ids() {
+        for nested in [false, true] {
+            let session = imported_alias_table(nested);
+            session.view(|v, _| {
+                let page = v.page_mut().unwrap();
+                let before = page.encode_update_v1().unwrap();
+                for id in ["imported", "keep"] {
+                    assert!(page.insert_table_row("t", None, id, 10).is_err());
+                    assert!(page.insert_table_row_before("t", None, id, 10).is_err());
+                    assert!(page.insert_table_column("t", None, id, 10).is_err());
+                    assert!(page.insert_table_column_before("t", None, id, 10).is_err());
+                    for row in [false, true] {
+                        assert!(page.duplicate_table_axis("t", row, "tail", id, 10).is_err());
+                    }
+                }
+                assert_eq!(page.encode_update_v1().unwrap(), before);
+                page.set_table_column_width("t", "tail", 180.0, 11)
+                    .unwrap()
+                    .unwrap();
+                for row in [true, false] {
+                    page.set_table_axis_background("t", row, "tail", Some("red"), 12)
+                        .unwrap()
+                        .unwrap();
+                    page.move_table_axis("t", row, "tail", true, 13)
+                        .unwrap()
+                        .unwrap();
+                    page.duplicate_table_axis("t", row, "keep", "copy", 14)
+                        .unwrap()
+                        .unwrap();
+                    page.clear_table_axis("t", row, "tail", 15).unwrap();
+                }
+                let data = page.read_table_block("t").unwrap().unwrap();
+                assert_eq!(data.rows[0].row_id, "tail");
+                assert_eq!(data.columns[0].column_id, "tail");
+                assert_eq!(data.columns[0].width, Some(180.0));
+                assert_eq!(data.rows[0].background_color.as_deref(), Some("red"));
+                assert_eq!(data.columns[0].background_color.as_deref(), Some("red"));
+                for row in ["keep", "copy"] {
+                    for col in ["keep", "copy"] {
+                        assert_eq!(
+                            data.cells[&(row.into(), col.into())].text.plain,
+                            "Important"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn column_drag_preview_matches_the_committed_cells_in_both_directions() {
+        for direction in [ui::Direction::Ltr, ui::Direction::Rtl] {
+            let session = open_page(800, PlaygroundOptions::default(), |state| {
+                add(home(state), "t", table(&[["A", "B"], ["C", "D"]]));
+            });
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |_, w, cx| {
+                        w.set_root_layout_direction(direction);
+                        cx.notify();
+                    })
+                    .unwrap()
+            });
+            session.settle();
+            assert_eq!(
+                session.view(|v, _| v.flow_layout().unwrap().direction),
+                direction
+            );
+            for growing in [true, false] {
+                let id = "overlay.table_hover.add_col";
+                let (x, y) = table_edge(&session, id);
+                session.pointer(x, y, false);
+                let (x, y) = center(&session.settle(), id);
+                let rx = x + if growing { 85.0 } else { -125.0 };
+                let before = table_data(&session);
+                let index = if growing {
+                    before.columns.len()
+                } else {
+                    before.columns.len() - 1
+                };
+                let expected_center = || cell_center(&session, 0, index).0;
+                let old = (!growing).then(expected_center);
+                session.press(x, y, 1);
+                session.pointer(rx, y, true);
+                let frame = session.frame();
+                let preview = if growing {
+                    "overlay.table_hover.grow_preview"
+                } else {
+                    "overlay.table_hover.trim_preview"
+                };
+                let band = element(&frame, preview).bounds;
+                session.release(rx, y);
+                session.settle();
+                assert_eq!(band.width, 120.0);
+                assert_eq!(band.height, 72.0);
+                assert_eq!(
+                    band.x + band.width * 0.5,
+                    old.unwrap_or_else(expected_center)
+                );
+                assert_eq!(band.y + 18.0, cell_center(&session, 0, 0).1);
+                assert_eq!(
+                    table_data(&session).columns.len(),
+                    if growing { 3 } else { 2 }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn table_axis_pill_menus_act_on_real_clicks() {
         type Check = fn(&TableData, &TableData) -> bool;
-        let cases: [(&str, &str, Check); 14] = [
+        let cases: [(&str, &str, Check); 16] = [
+            ("row_pill", "duplicate", |b, a| {
+                a.rows.len() == 3
+                    && b.columns.iter().all(|c| {
+                        a.cells[&(a.rows[2].row_id.clone(), c.column_id.clone())]
+                            == b.cells[&(b.rows[1].row_id.clone(), c.column_id.clone())]
+                    })
+            }),
+            ("col_pill", "duplicate", |b, a| {
+                a.columns.len() == 3
+                    && b.rows.iter().all(|r| {
+                        a.cells[&(r.row_id.clone(), a.columns[2].column_id.clone())]
+                            == b.cells[&(r.row_id.clone(), b.columns[1].column_id.clone())]
+                    })
+            }),
             ("row_pill", "insert_before", |b, a| {
                 a.rows.len() == 3 && a.rows[0] == b.rows[0] && a.rows[2] == b.rows[1]
             }),
@@ -1122,6 +1570,15 @@ mod tests {
                     .elements
                     .contains_key("overlay.table_toolbar.axis_menu"),
                 "{case}: the pill opens its menu"
+            );
+            let band = element(&frame, "overlay.table_toolbar.axis_selection").bounds;
+            assert_eq!(
+                (band.width, band.height),
+                if pill == "row_pill" {
+                    (240.0, 36.0)
+                } else {
+                    (120.0, 72.0)
+                }
             );
             session.click(&frame, &format!("overlay.table_toolbar.axis_menu.{item}"));
             let _ = session.settle();
@@ -1451,7 +1908,7 @@ mod tests {
 
         let s1 = open_with_state(initial);
         let click_bar = |session: &Session, bar_id: &str| {
-            let (cx_pt, cy_pt) = cell_center(session, 0, 0);
+            let (cx_pt, cy_pt) = table_edge(session, bar_id);
             session.pointer(cx_pt, cy_pt, false);
             let frame = session.settle();
             let (bx, by) = center(&frame, bar_id);

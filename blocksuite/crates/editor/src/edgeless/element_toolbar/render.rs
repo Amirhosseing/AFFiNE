@@ -98,9 +98,14 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     if authoring.inline_edit.is_some() || authoring.gesture.is_some() {
         return None;
     }
+    let sel_box = authoring.selection_world_aabb()?;
+    if !sel_box
+        .intersects(camera.visible_world_bounds(ui::size(px(viewport_width), px(viewport_height))))
+    {
+        return None;
+    }
     let summary =
         summarize_element_toolbar(snapshot, authoring, theme, palette, can_download_blob)?;
-    let sel_box = authoring.selection_world_aabb()?;
     let vp_origin = point(px(0.0), px(0.0));
     let tl = camera.world_to_screen(point(px(sel_box.x), px(sel_box.y)), vp_origin);
     let br = camera.world_to_screen(point(px(sel_box.right()), px(sel_box.bottom())), vp_origin);
@@ -130,6 +135,8 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     let (panel_bg, border_col, shadows) = toolbar_chrome_tokens(palette, theme);
     let open_sub = authoring.open_sub_menu;
     let vp_rect = FlowRect::new(0.0, 0.0, viewport_width, viewport_height);
+
+    let show_tooltips = open_sub.is_none() && open_color_picker.is_none();
 
     if summary.is_locked {
         let bar_w = 132.0_f32;
@@ -167,6 +174,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
             118.0,
             false,
             false,
+            show_tooltips,
             palette,
             EdgelessElementAction::ToggleLock,
             cx,
@@ -253,7 +261,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     if summary.can_draw_connector {
         end_widths.push(BTN_SIZE);
     }
-    end_widths.push(42.0);
+    end_widths.push(BTN_SIZE);
 
     let mut item_widths: Vec<f32> = Vec::with_capacity(24);
     let mut push_group = |widths: &[f32]| {
@@ -362,6 +370,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
                 64.0,
                 false,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::ReleaseFromGroup,
                 cx,
@@ -376,6 +385,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
                 52.0,
                 false,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::WrapInFrame,
                 cx,
@@ -390,6 +400,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
                 52.0,
                 false,
                 false,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::Group,
                 cx,
@@ -404,6 +415,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
                 58.0,
                 open_sub == Some(ElementSubMenu::Align),
                 true,
+                show_tooltips,
                 palette,
                 EdgelessElementAction::ToggleSubMenu(ElementSubMenu::Align),
                 cx,
@@ -437,19 +449,20 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
             "Draw connector",
             "ConnectorCIcon",
             false,
+            show_tooltips,
             palette,
             EdgelessElementAction::DrawConnector,
             cx,
         ));
     }
-    cursor.place(42.0);
-    bar = bar.child(text_action_btn(
+    cursor.place(BTN_SIZE);
+    bar = bar.child(icon_action_btn(
         "el-tb-lock",
         "chrome.edgeless_element_toolbar.lock",
-        "Lock".to_string(),
-        42.0,
+        "Lock",
+        "LockIcon",
         false,
-        false,
+        show_tooltips,
         palette,
         EdgelessElementAction::ToggleLock,
         cx,
@@ -467,6 +480,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         "chrome.edgeless_element_toolbar.more",
         "More",
         BTN_SIZE,
+        show_tooltips,
         palette,
         EdgelessElementAction::ToggleSubMenu(ElementSubMenu::More),
         more_vertical_glyph(more_icon_col),

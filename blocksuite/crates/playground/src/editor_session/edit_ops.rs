@@ -40,6 +40,10 @@ impl PlaygroundView {
 
     pub(crate) fn fresh_table_axis_id(&mut self, block_id: &str, prefix: &str) -> String {
         let client = self.state.awareness.local_client_id();
+        let page = self
+            .page_id
+            .as_deref()
+            .and_then(|id| self.state.workspace.page(id));
         let seq = self
             .table_axis_ids
             .entry(block_id.to_owned())
@@ -52,29 +56,30 @@ impl PlaygroundView {
                             _ => None,
                         });
                 let native = format!("native-{client:x}-");
-                table
-                    .into_iter()
-                    .flat_map(|t| {
-                        t.rows
-                            .iter()
-                            .map(|r| r.row_id.as_str())
-                            .chain(t.columns.iter().map(|c| c.column_id.as_str()))
-                    })
-                    .filter_map(|id| {
+                let mut best = String::new();
+                if let (Some(page), Some(table)) = (page, table) {
+                    let _ = page.visit_reserved_table_axis_ids(block_id, table, |id| {
                         #[cfg(test)]
                         tests::AXIS_VISITS.set(tests::AXIS_VISITS.get() + 1);
-                        let id = id
-                            .strip_prefix("row-")
-                            .or_else(|| id.strip_prefix("col-"))?;
-                        let digits = id.strip_prefix(&native)?;
-                        digits
+                        let Some(id) = id.strip_prefix("row-").or_else(|| id.strip_prefix("col-"))
+                        else {
+                            return;
+                        };
+                        let Some(digits) = id.strip_prefix(&native) else {
+                            return;
+                        };
+                        if digits
                             .bytes()
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                            .then_some(digits)
-                    })
-                    .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
-                    .unwrap_or_default()
-                    .to_owned()
+                            && (digits.len() > best.len()
+                                || (digits.len() == best.len() && digits > best.as_str()))
+                        {
+                            best.clear();
+                            best.push_str(digits);
+                        }
+                    });
+                }
+                best
             });
         // Increment the stored hexadecimal suffix. Imported IDs can fill a whole machine word.
         let head = seq.trim_end_matches('f').len();

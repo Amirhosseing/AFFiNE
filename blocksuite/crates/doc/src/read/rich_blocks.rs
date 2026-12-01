@@ -131,12 +131,16 @@ impl SnapshotReader<'_> {
 
     pub(super) fn read_table(
         &self,
+        block_id: &str,
         entries: &BTreeMap<String, SessionReadValue>,
     ) -> DocResult<TableData> {
         let session = self.page.inner();
         let mut flat_rows: BTreeMap<String, TableRow> = BTreeMap::new();
         let mut flat_cols: BTreeMap<String, TableColumn> = BTreeMap::new();
         let mut cells: BTreeMap<(String, String), TableCell> = BTreeMap::new();
+        let mut non_text_flat_cells: Vec<(&str, &str)> = Vec::new();
+        let mut raw_extra_rows: Vec<String> = Vec::new();
+        let mut raw_extra_cols: Vec<String> = Vec::new();
 
         for (key, value) in entries {
             if let Some(rest) = key.strip_prefix("prop:rows.")
@@ -196,26 +200,44 @@ impl SnapshotReader<'_> {
                     _ => {}
                 }
             } else if let Some(rest) = key.strip_prefix("prop:cells.")
-                && let Some(cell_key) = rest.strip_suffix(".text")
+                && let Some((cell_key, field)) = rest.rsplit_once('.')
                 && let Some((row_id, col_id)) = cell_key.split_once(':')
             {
-                let text = self.rich_text(Some(value))?;
-                cells.insert((row_id.to_string(), col_id.to_string()), TableCell { text });
+                if field == "text" {
+                    let text = self.rich_text(Some(value))?;
+                    cells.insert((row_id.to_string(), col_id.to_string()), TableCell { text });
+                } else {
+                    non_text_flat_cells.push((row_id, col_id));
+                }
             }
         }
 
-        let mut rows: Vec<TableRow> = flat_rows.into_values().collect();
+        let mut rows: Vec<TableRow> = flat_rows
+            .into_iter()
+            .map(|(phys, row)| {
+                if phys != row.row_id {
+                    raw_extra_rows.push(phys);
+                }
+                row
+            })
+            .collect();
+        let shadowed_rows =
+            !rows.is_empty() && matches!(entries.get("prop:rows"), Some(SessionReadValue::Map(_)));
         if rows.is_empty()
             && let Some(SessionReadValue::Map(rows_id)) = entries.get("prop:rows")
         {
             for (key, value) in session.read_map(&TypeTarget::Identity(rows_id.clone()))? {
                 let SessionReadValue::Map(row_map) = value else {
+                    raw_extra_rows.push(key);
                     continue;
                 };
                 let target = TypeTarget::Identity(row_map);
                 let row_id = string(session.get_map_value(&target, "rowId")?.as_ref())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(key);
+                    .unwrap_or_else(|| key.clone());
+                if row_id != key {
+                    raw_extra_rows.push(key);
+                }
                 let order =
                     string(session.get_map_value(&target, "order")?.as_ref()).unwrap_or_default();
                 let background_color =
@@ -229,18 +251,32 @@ impl SnapshotReader<'_> {
         }
         rows.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.row_id.cmp(&b.row_id)));
 
-        let mut columns: Vec<TableColumn> = flat_cols.into_values().collect();
+        let mut columns: Vec<TableColumn> = flat_cols
+            .into_iter()
+            .map(|(phys, col)| {
+                if phys != col.column_id {
+                    raw_extra_cols.push(phys);
+                }
+                col
+            })
+            .collect();
+        let shadowed_cols = !columns.is_empty()
+            && matches!(entries.get("prop:columns"), Some(SessionReadValue::Map(_)));
         if columns.is_empty()
             && let Some(SessionReadValue::Map(cols_id)) = entries.get("prop:columns")
         {
             for (key, value) in session.read_map(&TypeTarget::Identity(cols_id.clone()))? {
                 let SessionReadValue::Map(col_map) = value else {
+                    raw_extra_cols.push(key);
                     continue;
                 };
                 let target = TypeTarget::Identity(col_map);
                 let column_id = string(session.get_map_value(&target, "columnId")?.as_ref())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(key);
+                    .unwrap_or_else(|| key.clone());
+                if column_id != key {
+                    raw_extra_cols.push(key);
+                }
                 let order =
                     string(session.get_map_value(&target, "order")?.as_ref()).unwrap_or_default();
                 let width =
@@ -261,6 +297,8 @@ impl SnapshotReader<'_> {
                 .then_with(|| a.column_id.cmp(&b.column_id))
         });
 
+        let shadowed_cells = !cells.is_empty()
+            && matches!(entries.get("prop:cells"), Some(SessionReadValue::Map(_)));
         if cells.is_empty()
             && let Some(SessionReadValue::Map(cells_id)) = entries.get("prop:cells")
         {
@@ -281,6 +319,42 @@ impl SnapshotReader<'_> {
                 };
                 cells.insert((row_id.to_string(), col_id.to_string()), TableCell { text });
             }
+        }
+
+        if !shadowed_rows && !shadowed_cols && !shadowed_cells {
+            use std::collections::HashSet;
+            let known_rows: HashSet<&str> = rows.iter().map(|r| r.row_id.as_str()).collect();
+            let known_cols: HashSet<&str> = columns.iter().map(|c| c.column_id.as_str()).collect();
+            let mut extra_rows = Vec::new();
+            let mut extra_cols = Vec::new();
+            let mut seen_rows: HashSet<String> = HashSet::new();
+            let mut seen_cols: HashSet<String> = HashSet::new();
+            let add_extra = |known: &HashSet<&str>,
+                             seen: &mut HashSet<String>,
+                             out: &mut Vec<String>,
+                             id: &str| {
+                if !known.contains(id) && !seen.contains(id) {
+                    let owned = id.to_owned();
+                    seen.insert(owned.clone());
+                    out.push(owned);
+                }
+            };
+            for id in &raw_extra_rows {
+                add_extra(&known_rows, &mut seen_rows, &mut extra_rows, id);
+            }
+            for id in &raw_extra_cols {
+                add_extra(&known_cols, &mut seen_cols, &mut extra_cols, id);
+            }
+            for (r, c) in cells.keys() {
+                add_extra(&known_rows, &mut seen_rows, &mut extra_rows, r);
+                add_extra(&known_cols, &mut seen_cols, &mut extra_cols, c);
+            }
+            for (r, c) in non_text_flat_cells {
+                add_extra(&known_rows, &mut seen_rows, &mut extra_rows, r);
+                add_extra(&known_cols, &mut seen_cols, &mut extra_cols, c);
+            }
+            self.page
+                .cache_table_extra_axis_ids(block_id, extra_rows, extra_cols);
         }
 
         Ok(TableData {
@@ -313,7 +387,7 @@ impl crate::session::PageDocSession {
             raw: BTreeMap::new(),
             visited: std::collections::BTreeSet::new(),
         };
-        Ok(Some(reader.read_table(&entries)?))
+        Ok(Some(reader.read_table(block_id, &entries)?))
     }
 }
 

@@ -3,7 +3,7 @@
 //! row/column reorder, and row/column clear — all as single atomic undo steps preserving both
 //! flat dotted-key and nested `Y.Map` table schemas.
 
-use y_octo::{Any, SessionReadValue, SessionValue, TextDeltaOp, TypePath, TypeTarget};
+use y_octo::{Any, SessionValue, TextDeltaOp, TypePath, TypeTarget};
 
 use crate::{DocError, DocResult};
 
@@ -127,11 +127,7 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
-        if new_row_id.is_empty() || table.rows.iter().any(|r| r.row_id == new_row_id) {
-            return Err(DocError::InvalidState(format!(
-                "duplicate or empty table row id: {new_row_id}"
-            )));
-        }
+        self.validate_table_axis_id(block_id, &table, true, new_row_id)?;
         let (prev_order, next_order) = match before_row_id {
             Some(id) => {
                 let idx = table
@@ -215,11 +211,7 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
-        if new_col_id.is_empty() || table.columns.iter().any(|c| c.column_id == new_col_id) {
-            return Err(DocError::InvalidState(format!(
-                "duplicate or empty table column id: {new_col_id}"
-            )));
-        }
+        self.validate_table_axis_id(block_id, &table, false, new_col_id)?;
         let (prev_order, next_order) = match before_col_id {
             Some(id) => {
                 let idx = table
@@ -301,37 +293,16 @@ impl PageDocSession {
         width: f64,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        let Some(table) = self.read_table_block(block_id)? else {
-            return Ok(None);
-        };
-        if !table.columns.iter().any(|c| c.column_id == column_id) {
-            return Ok(None);
-        }
-        let clamped = width.clamp(60.0, 960.0).round();
-        let (_, cols_nested, _) = self.table_nested_map_targets(block_id)?;
-        let bid = block_id.to_string();
-        let cid = column_id.to_string();
-        self.structural_edit(now_ms, move |page| {
-            let block_target = TypeTarget::Path(TypePath::root("blocks").key(&bid));
-            if let Some(cols_target) = &cols_nested {
-                if let Some(SessionReadValue::Map(item_id)) =
-                    page.session.get_map_value(cols_target, &cid)?
-                {
-                    page.session.map_set(
-                        &TypeTarget::Identity(item_id),
-                        "width".to_string(),
-                        SessionValue::Any(Any::from(clamped)),
-                    )?;
-                }
-            } else {
-                page.session.map_set(
-                    &block_target,
-                    format!("prop:columns.{cid}.width"),
-                    SessionValue::Any(Any::from(clamped)),
-                )?;
-            }
-            Ok(())
-        })
+        self.set_table_axis_field(
+            block_id,
+            false,
+            column_id,
+            "width",
+            Some(SessionValue::Any(Any::from(
+                width.clamp(60.0, 960.0).round(),
+            ))),
+            now_ms,
+        )
     }
 
     /// Set or clear `backgroundColor` on a table row or column (`is_row == true` for row).
@@ -343,60 +314,14 @@ impl PageDocSession {
         background_color: Option<&str>,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        let Some(table) = self.read_table_block(block_id)? else {
-            return Ok(None);
-        };
-        let exists = if is_row {
-            table.rows.iter().any(|r| r.row_id == axis_id)
-        } else {
-            table.columns.iter().any(|c| c.column_id == axis_id)
-        };
-        if !exists {
-            return Ok(None);
-        }
-        let (rows_nested, cols_nested, _) = self.table_nested_map_targets(block_id)?;
-        let nested = if is_row { rows_nested } else { cols_nested };
-        let prefix = if is_row { "prop:rows" } else { "prop:columns" };
-        let bid = block_id.to_string();
-        let aid = axis_id.to_string();
-        let bg = background_color.map(str::to_string);
-        self.structural_edit(now_ms, move |page| {
-            let block_target = TypeTarget::Path(TypePath::root("blocks").key(&bid));
-            if let Some(axis_target) = &nested {
-                if let Some(SessionReadValue::Map(item_id)) =
-                    page.session.get_map_value(axis_target, &aid)?
-                {
-                    let target = TypeTarget::Identity(item_id);
-                    match &bg {
-                        Some(val) => {
-                            page.session.map_set(
-                                &target,
-                                "backgroundColor".to_string(),
-                                SessionValue::Any(Any::String(val.clone())),
-                            )?;
-                        }
-                        None => {
-                            page.session.map_remove(&target, "backgroundColor")?;
-                        }
-                    }
-                }
-            } else {
-                let key = format!("{prefix}.{aid}.backgroundColor");
-                match &bg {
-                    Some(val) => {
-                        page.session.map_set(
-                            &block_target,
-                            key,
-                            SessionValue::Any(Any::String(val.clone())),
-                        )?;
-                    }
-                    None => {
-                        page.session.map_remove(&block_target, &key)?;
-                    }
-                }
-            }
-            Ok(())
-        })
+        self.set_table_axis_field(
+            block_id,
+            is_row,
+            axis_id,
+            "backgroundColor",
+            background_color.map(|v| SessionValue::Any(Any::String(v.to_owned()))),
+            now_ms,
+        )
     }
 
     /// Move a table row (`is_row == true`) or column (`is_row == false`) one position earlier
@@ -444,32 +369,14 @@ impl PageDocSession {
             (prev, next)
         };
         let new_order = self.next_jittered_order_key(prev_order, next_order)?;
-        let (rows_nested, cols_nested, _) = self.table_nested_map_targets(block_id)?;
-        let nested = if is_row { rows_nested } else { cols_nested };
-        let prefix = if is_row { "prop:rows" } else { "prop:columns" };
-        let bid = block_id.to_string();
-        let aid = axis_id.to_string();
-        self.structural_edit(now_ms, move |page| {
-            let block_target = TypeTarget::Path(TypePath::root("blocks").key(&bid));
-            if let Some(axis_target) = &nested {
-                if let Some(SessionReadValue::Map(item_id)) =
-                    page.session.get_map_value(axis_target, &aid)?
-                {
-                    page.session.map_set(
-                        &TypeTarget::Identity(item_id),
-                        "order".to_string(),
-                        SessionValue::Any(Any::String(new_order)),
-                    )?;
-                }
-            } else {
-                page.session.map_set(
-                    &block_target,
-                    format!("{prefix}.{aid}.order"),
-                    SessionValue::Any(Any::String(new_order)),
-                )?;
-            }
-            Ok(())
-        })
+        self.set_table_axis_field(
+            block_id,
+            is_row,
+            axis_id,
+            "order",
+            Some(SessionValue::Any(Any::String(new_order))),
+            now_ms,
+        )
     }
 
     /// Clear text in every cell of a table row (`is_row == true`) or column (`is_row == false`)

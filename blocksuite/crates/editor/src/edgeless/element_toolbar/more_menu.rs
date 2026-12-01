@@ -103,7 +103,7 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
         MoreMenuItem {
             id: "bring_to_front",
             label: "Bring to front",
-            icon: "MoveRightIcon",
+            icon: "ArrowUpBigTopIcon",
             shortcut: None,
             action: EdgelessElementAction::BringToFront,
             destructive: false,
@@ -111,7 +111,7 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
         MoreMenuItem {
             id: "bring_forward",
             label: "Bring forward",
-            icon: "MoveRightIcon",
+            icon: "ArrowUpBigIcon",
             shortcut: None,
             action: EdgelessElementAction::BringForward,
             destructive: false,
@@ -119,7 +119,7 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
         MoreMenuItem {
             id: "send_backward",
             label: "Send backward",
-            icon: "MoveLeftIcon",
+            icon: "ArrowDownBigIcon",
             shortcut: None,
             action: EdgelessElementAction::SendBackward,
             destructive: false,
@@ -127,7 +127,7 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
         MoreMenuItem {
             id: "send_to_back",
             label: "Send to back",
-            icon: "MoveLeftIcon",
+            icon: "ArrowDownBigBottomIcon",
             shortcut: None,
             action: EdgelessElementAction::SendToBack,
             destructive: false,

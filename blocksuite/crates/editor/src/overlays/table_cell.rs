@@ -43,8 +43,8 @@ pub struct TableAddDrag {
     pub block_id: String,
     pub kind: TableAddDragKind,
     pub start_screen: (f32, f32),
-    pub preview_rows: usize,
-    pub preview_cols: usize,
+    pub preview_rows: isize,
+    pub preview_cols: isize,
     pub moved: bool,
 }
 
@@ -54,6 +54,7 @@ pub struct TableHoverState {
     pub block_id: Option<String>,
     pub row_id: Option<String>,
     pub column_id: Option<String>,
+    pub pointer: Option<(f32, f32)>,
     pub hover_since_ms: f64,
     pub add_drag: Option<TableAddDrag>,
 }

@@ -409,9 +409,11 @@ fn simple_table_hover_affordances_and_axis_pills_replace_text_bar() {
         by_id(&f_hover, "overlay.table_toolbar").is_none(),
         "desktop Simple Table must not mount legacy +Row/-Col text toolbar"
     );
-    assert!(by_id(&f_hover, "overlay.table_hover.add_col").is_some());
-    assert!(by_id(&f_hover, "overlay.table_hover.add_row").is_some());
-    assert!(by_id(&f_hover, "overlay.table_hover.add_corner").is_some());
+    let active = ["add_col", "add_row", "add_corner"]
+        .into_iter()
+        .filter(|id| by_id(&f_hover, &format!("overlay.table_hover.{id}")).is_some())
+        .count();
+    assert!(active <= 1, "only the nearby edge can be active");
     let col_pill = by_id(&f_hover, "overlay.table_hover.col_pill").expect("top 28x16 col pill");
     assert!(by_id(&f_hover, "overlay.table_hover.row_pill").is_some());
 
