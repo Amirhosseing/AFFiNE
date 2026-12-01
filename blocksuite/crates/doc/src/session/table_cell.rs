@@ -7,7 +7,7 @@ use y_octo::{
     TypePath, TypeTarget,
 };
 
-use crate::DocResult;
+use crate::{DocError, DocResult};
 
 use super::{PageCommit, PageDocSession};
 
@@ -361,6 +361,11 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
+        if new_row_id.is_empty() || table.rows.iter().any(|r| r.row_id == new_row_id) {
+            return Err(DocError::InvalidState(format!(
+                "duplicate or empty table row id: {new_row_id}"
+            )));
+        }
         let (prev_order, next_order) =
             match after_row_id.and_then(|id| table.rows.iter().position(|r| r.row_id == id)) {
                 Some(idx) => (
@@ -488,6 +493,11 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
+        if new_col_id.is_empty() || table.columns.iter().any(|c| c.column_id == new_col_id) {
+            return Err(DocError::InvalidState(format!(
+                "duplicate or empty table column id: {new_col_id}"
+            )));
+        }
         let (prev_order, next_order) = match after_col_id
             .and_then(|id| table.columns.iter().position(|c| c.column_id == id))
         {

@@ -24,6 +24,62 @@ use super::{
     },
 };
 
+/// Deterministic flex-wrap cursor mirroring Taffy's row breaks inside `chrome.edgeless_element_toolbar`,
+/// so trigger anchor rects (including wrapped `More`) align with laid-out button coordinates on Frame 1.
+pub(super) struct ToolbarFlowCursor {
+    origin_x: f32,
+    bar_top: f32,
+    bar_h: f32,
+    inner_max: f32,
+    wraps: bool,
+    row_x: f32,
+    row_idx: usize,
+}
+
+impl ToolbarFlowCursor {
+    pub(super) fn new(
+        origin_x: f32,
+        bar_top: f32,
+        bar_h: f32,
+        inner_max: f32,
+        wraps: bool,
+    ) -> Self {
+        Self {
+            origin_x,
+            bar_top,
+            bar_h,
+            inner_max,
+            wraps,
+            row_x: 0.0,
+            row_idx: 0,
+        }
+    }
+
+    pub(super) fn place(&mut self, w: f32) -> FlowRect {
+        let needed = if self.row_x == 0.0 { w } else { BAR_GAP + w };
+        if self.wraps && self.row_x > 0.0 && self.row_x + needed > self.inner_max + 0.01 {
+            self.row_idx += 1;
+            self.row_x = 0.0;
+        }
+        let x = self.origin_x
+            + if self.row_x == 0.0 {
+                0.0
+            } else {
+                self.row_x + BAR_GAP
+            };
+        self.row_x = if self.row_x == 0.0 {
+            w
+        } else {
+            self.row_x + BAR_GAP + w
+        };
+        FlowRect::new(x, self.bar_top, w, self.bar_h)
+    }
+
+    fn row_count(&self) -> usize {
+        self.row_idx + 1
+    }
+}
+
 /// Build the floating Edgeless `Element Toolbar` and return `(element, hitboxes)` so the canvas
 /// can isolate hover cursor and wheel/pointer events over the toolbar and any open sub-popover.
 #[allow(clippy::too_many_arguments)]
@@ -225,25 +281,18 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     } else {
         content_w.ceil()
     };
+    let inner_max = (bar_w - 2.0 * BAR_PAD_X - 1.0).max(BTN_SIZE);
     let rows = if wraps {
-        let inner_max = (bar_w - 2.0 * BAR_PAD_X - 1.0).max(BTN_SIZE);
-        let mut actual_rows = 1usize;
-        let mut row_used = 0.0_f32;
+        let mut probe = ToolbarFlowCursor::new(0.0, 0.0, BAR_HEIGHT, inner_max, true);
         for &w in &item_widths {
-            let needed = if row_used == 0.0 { w } else { BAR_GAP + w };
-            if row_used > 0.0 && row_used + needed > inner_max + 0.01 {
-                actual_rows += 1;
-                row_used = w;
-            } else {
-                row_used += needed;
-            }
+            probe.place(w);
         }
-        actual_rows as f32
+        probe.row_count() as f32
     } else {
         1.0
     };
     let bar_h = if wraps {
-        rows * BTN_SIZE + (rows - 1.0) * 6.0 + 12.0
+        rows * BTN_SIZE + (rows - 1.0) * BAR_GAP + 12.0 + 1.0
     } else {
         BAR_HEIGHT
     };
@@ -281,16 +330,21 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         Some(EDGELESS_VIEWPORT_ID),
     );
 
-    let mut cursor_x = placed.rect.x + BAR_PAD_X;
-    let bar_top = placed.rect.y;
+    let mut cursor = ToolbarFlowCursor::new(
+        placed.rect.x + 0.5 + BAR_PAD_X,
+        placed.rect.y,
+        bar_h,
+        inner_max,
+        wraps,
+    );
     let mut sub_triggers: Vec<(ElementSubMenu, FlowRect)> = Vec::new();
     let mut color_triggers: Vec<(ElementColorSlot, FlowRect)> = Vec::new();
     let mut has_any_prior = false;
 
-    let maybe_sep = |b: ui::Div, cx_pos: &mut f32, had: &mut bool| -> ui::Div {
+    let maybe_sep = |b: ui::Div, cur: &mut ToolbarFlowCursor, had: &mut bool| -> ui::Div {
         if *had {
-            *cx_pos += SEP_W + BAR_GAP;
-            b.child(toolbar_separator(border_col))
+            cur.place(SEP_W);
+            b.child(toolbar_separator(border_col, wraps))
         } else {
             *had = true;
             b
@@ -300,6 +354,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     if !start_widths.is_empty() {
         has_any_prior = true;
         if summary.can_release_from_group {
+            cursor.place(64.0);
             bar = bar.child(text_action_btn(
                 "el-tb-release-group",
                 "chrome.edgeless_element_toolbar.release_from_group",
@@ -311,9 +366,9 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
                 EdgelessElementAction::ReleaseFromGroup,
                 cx,
             ));
-            cursor_x += 64.0 + BAR_GAP;
         }
         if summary.can_wrap_frame {
+            cursor.place(52.0);
             bar = bar.child(text_action_btn(
                 "el-tb-wrap-frame",
                 "chrome.edgeless_element_toolbar.frame",
@@ -325,9 +380,9 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
                 EdgelessElementAction::WrapInFrame,
                 cx,
             ));
-            cursor_x += 52.0 + BAR_GAP;
         }
         if summary.can_group {
+            cursor.place(52.0);
             bar = bar.child(text_action_btn(
                 "el-tb-group",
                 "chrome.edgeless_element_toolbar.group",
@@ -339,13 +394,9 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
                 EdgelessElementAction::Group,
                 cx,
             ));
-            cursor_x += 52.0 + BAR_GAP;
         }
         if summary.can_align {
-            sub_triggers.push((
-                ElementSubMenu::Align,
-                FlowRect::new(cursor_x, bar_top, 58.0, bar_h),
-            ));
+            sub_triggers.push((ElementSubMenu::Align, cursor.place(58.0)));
             bar = bar.child(text_action_btn(
                 "el-tb-align",
                 "chrome.edgeless_element_toolbar.align",
@@ -357,12 +408,11 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
                 EdgelessElementAction::ToggleSubMenu(ElementSubMenu::Align),
                 cx,
             ));
-            cursor_x += 58.0 + BAR_GAP;
         }
     }
 
     if !type_widths.is_empty() {
-        bar = maybe_sep(bar, &mut cursor_x, &mut has_any_prior);
+        bar = maybe_sep(bar, &mut cursor, &mut has_any_prior);
         bar = append_per_type_items(
             bar,
             &summary,
@@ -371,17 +421,16 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
             palette,
             panel_bg,
             border_col,
-            &mut cursor_x,
-            bar_top,
-            bar_h,
+            &mut cursor,
             &mut sub_triggers,
             &mut color_triggers,
             cx,
         );
     }
 
-    bar = maybe_sep(bar, &mut cursor_x, &mut has_any_prior);
+    bar = maybe_sep(bar, &mut cursor, &mut has_any_prior);
     if summary.can_draw_connector {
+        cursor.place(BTN_SIZE);
         bar = bar.child(icon_action_btn(
             "el-tb-draw-connector",
             "chrome.edgeless_element_toolbar.draw_connector",
@@ -392,8 +441,8 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::DrawConnector,
             cx,
         ));
-        cursor_x += BTN_SIZE + BAR_GAP;
     }
+    cursor.place(42.0);
     bar = bar.child(text_action_btn(
         "el-tb-lock",
         "chrome.edgeless_element_toolbar.lock",
@@ -405,13 +454,9 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         EdgelessElementAction::ToggleLock,
         cx,
     ));
-    cursor_x += 42.0 + BAR_GAP;
 
-    bar = maybe_sep(bar, &mut cursor_x, &mut has_any_prior);
-    sub_triggers.push((
-        ElementSubMenu::More,
-        FlowRect::new(cursor_x, bar_top, BTN_SIZE, bar_h),
-    ));
+    bar = maybe_sep(bar, &mut cursor, &mut has_any_prior);
+    sub_triggers.push((ElementSubMenu::More, cursor.place(BTN_SIZE)));
     let more_icon_col = if open_sub == Some(ElementSubMenu::More) {
         palette.brand
     } else {

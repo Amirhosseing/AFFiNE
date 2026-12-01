@@ -294,6 +294,7 @@ impl PlaygroundView {
         row_id: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.overlays.hide_hover();
         self.database_record_sheet = Some(DatabaseRecordSheetState {
             block_id: block_id.into(),
             row_id: row_id.into(),

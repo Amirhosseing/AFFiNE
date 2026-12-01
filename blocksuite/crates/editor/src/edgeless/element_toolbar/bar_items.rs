@@ -9,9 +9,10 @@ use super::{
     EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot, ElementSubMenu,
     ElementToolbarSummary, ShapePreset,
     media_toolbar::append_media_toolbar_items,
+    render::ToolbarFlowCursor,
     widgets::{
-        BAR_GAP, BTN_SIZE, align_action_btn, icon_action_btn, stroke_style_btn, swatch_btn,
-        text_action_btn, text_color_btn,
+        BTN_SIZE, align_action_btn, icon_action_btn, stroke_style_btn, swatch_btn, text_action_btn,
+        text_color_btn,
     },
 };
 
@@ -50,14 +51,15 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
     palette: &Palette,
     panel_bg: Hsla,
     border_col: Hsla,
-    cursor_x: &mut f32,
-    bar_top: f32,
-    bar_h: f32,
+    cursor: &mut ToolbarFlowCursor,
     sub_triggers: &mut Vec<(ElementSubMenu, FlowRect)>,
     color_triggers: &mut Vec<(ElementColorSlot, FlowRect)>,
     cx: &mut Context<V>,
 ) -> ui::Div {
     if summary.has_frame_actions {
+        cursor.place(54.0);
+        cursor.place(64.0);
+        cursor.place(58.0);
         bar = bar
             .child(text_action_btn(
                 "el-tb-rename",
@@ -92,8 +94,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 EdgelessElementAction::Ungroup,
                 cx,
             ));
-        *cursor_x += 54.0 + 64.0 + 58.0 + 3.0 * BAR_GAP;
     } else if summary.has_group_actions {
+        cursor.place(64.0);
+        cursor.place(54.0);
+        cursor.place(58.0);
         bar = bar
             .child(text_action_btn(
                 "el-tb-insert-group-page",
@@ -128,14 +132,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 EdgelessElementAction::Ungroup,
                 cx,
             ));
-        *cursor_x += 64.0 + 54.0 + 58.0 + 3.0 * BAR_GAP;
     }
 
     if let Some(mm) = &summary.mindmap {
-        sub_triggers.push((
-            ElementSubMenu::MindmapStyle,
-            FlowRect::new(*cursor_x, bar_top, 62.0, bar_h),
-        ));
+        sub_triggers.push((ElementSubMenu::MindmapStyle, cursor.place(62.0)));
         bar = bar.child(text_action_btn(
             "el-tb-mm-style",
             "chrome.edgeless_element_toolbar.mindmap_style",
@@ -147,11 +147,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MindmapStyle),
             cx,
         ));
-        *cursor_x += 62.0 + BAR_GAP;
-        sub_triggers.push((
-            ElementSubMenu::MindmapLayout,
-            FlowRect::new(*cursor_x, bar_top, 62.0, bar_h),
-        ));
+        sub_triggers.push((ElementSubMenu::MindmapLayout, cursor.place(62.0)));
         bar = bar.child(text_action_btn(
             "el-tb-mm-layout",
             "chrome.edgeless_element_toolbar.mindmap_layout",
@@ -163,8 +159,8 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MindmapLayout),
             cx,
         ));
-        *cursor_x += 62.0 + BAR_GAP;
         if mm.has_children {
+            cursor.place(54.0);
             bar = bar.child(text_action_btn(
                 "el-tb-mm-fold",
                 "chrome.edgeless_element_toolbar.mindmap_collapse",
@@ -176,30 +172,15 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 EdgelessElementAction::ToggleMindmapCollapse,
                 cx,
             ));
-            *cursor_x += 54.0 + BAR_GAP;
         }
     }
 
     if let Some(sb) = &summary.surface_block {
-        bar = append_media_toolbar_items(
-            bar,
-            sb,
-            open_sub,
-            palette,
-            cursor_x,
-            bar_top,
-            bar_h,
-            BAR_GAP,
-            sub_triggers,
-            cx,
-        );
+        bar = append_media_toolbar_items(bar, sb, open_sub, palette, cursor, sub_triggers, cx);
     }
 
     if summary.has_shape_type {
-        sub_triggers.push((
-            ElementSubMenu::ShapeType,
-            FlowRect::new(*cursor_x, bar_top, BTN_SIZE, bar_h),
-        ));
+        sub_triggers.push((ElementSubMenu::ShapeType, cursor.place(BTN_SIZE)));
         bar = bar.child(icon_action_btn(
             "el-tb-shape-type",
             "chrome.edgeless_element_toolbar.shape_type",
@@ -210,14 +191,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::ShapeType),
             cx,
         ));
-        *cursor_x += BTN_SIZE + BAR_GAP;
     }
 
     if summary.has_fill {
-        color_triggers.push((
-            ElementColorSlot::Fill,
-            FlowRect::new(*cursor_x, bar_top, BTN_SIZE, bar_h),
-        ));
+        color_triggers.push((ElementColorSlot::Fill, cursor.place(BTN_SIZE)));
         let active = open_color_picker == Some(ElementColorSlot::Fill);
         let fill = summary.fill_color;
         bar = bar.child(swatch_btn(
@@ -244,14 +221,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             },
             cx,
         ));
-        *cursor_x += BTN_SIZE + BAR_GAP;
     }
 
     if summary.has_stroke {
-        color_triggers.push((
-            ElementColorSlot::Stroke,
-            FlowRect::new(*cursor_x, bar_top, BTN_SIZE, bar_h),
-        ));
+        color_triggers.push((ElementColorSlot::Stroke, cursor.place(BTN_SIZE)));
         let active = open_color_picker == Some(ElementColorSlot::Stroke);
         let stroke = summary.stroke_color;
         bar = bar.child(swatch_btn(
@@ -278,24 +251,20 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             },
             cx,
         ));
-        *cursor_x += BTN_SIZE + BAR_GAP;
     }
 
     if summary.has_stroke_style {
+        cursor.place(BTN_SIZE);
         bar = bar.child(stroke_style_btn(
             summary.stroke_style,
             next_stroke_style(summary.stroke_style),
             palette,
             cx,
         ));
-        *cursor_x += BTN_SIZE + BAR_GAP;
     }
 
     if summary.has_stroke_width {
-        sub_triggers.push((
-            ElementSubMenu::LineWidth,
-            FlowRect::new(*cursor_x, bar_top, 44.0, bar_h),
-        ));
+        sub_triggers.push((ElementSubMenu::LineWidth, cursor.place(44.0)));
         bar = bar.child(text_action_btn(
             "el-tb-stroke-width",
             "chrome.edgeless_element_toolbar.stroke_width",
@@ -307,10 +276,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::LineWidth),
             cx,
         ));
-        *cursor_x += 44.0 + BAR_GAP;
     }
 
     if summary.has_rough_style {
+        cursor.place(BTN_SIZE);
         bar = bar.child(icon_action_btn(
             "el-tb-rough",
             "chrome.edgeless_element_toolbar.rough_style",
@@ -329,14 +298,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleRoughStyle,
             cx,
         ));
-        *cursor_x += BTN_SIZE + BAR_GAP;
     }
 
     if summary.has_connector_props {
-        sub_triggers.push((
-            ElementSubMenu::ConnectorMode,
-            FlowRect::new(*cursor_x, bar_top, BTN_SIZE, bar_h),
-        ));
+        sub_triggers.push((ElementSubMenu::ConnectorMode, cursor.place(BTN_SIZE)));
         bar = bar.child(icon_action_btn(
             "el-tb-conn-mode",
             "chrome.edgeless_element_toolbar.connector_mode",
@@ -347,12 +312,8 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::ConnectorMode),
             cx,
         ));
-        *cursor_x += BTN_SIZE + BAR_GAP;
 
-        sub_triggers.push((
-            ElementSubMenu::ConnectorCaps,
-            FlowRect::new(*cursor_x, bar_top, 48.0, bar_h),
-        ));
+        sub_triggers.push((ElementSubMenu::ConnectorCaps, cursor.place(48.0)));
         bar = bar.child(text_action_btn(
             "el-tb-conn-caps",
             "chrome.edgeless_element_toolbar.connector_caps",
@@ -364,10 +325,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::ConnectorCaps),
             cx,
         ));
-        *cursor_x += 48.0 + BAR_GAP;
     }
 
     if summary.can_add_text {
+        cursor.place(BTN_SIZE);
         bar = bar.child(icon_action_btn(
             "el-tb-add-text",
             "chrome.edgeless_element_toolbar.add_text",
@@ -378,28 +339,20 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::AddText,
             cx,
         ));
-        *cursor_x += BTN_SIZE + BAR_GAP;
     }
 
     if summary.has_text_color {
-        color_triggers.push((
-            ElementColorSlot::Text,
-            FlowRect::new(*cursor_x, bar_top, BTN_SIZE, bar_h),
-        ));
+        color_triggers.push((ElementColorSlot::Text, cursor.place(BTN_SIZE)));
         bar = bar.child(text_color_btn(
             open_color_picker == Some(ElementColorSlot::Text),
             summary.text_color,
             palette,
             cx,
         ));
-        *cursor_x += BTN_SIZE + BAR_GAP;
     }
 
     if summary.has_font_size {
-        sub_triggers.push((
-            ElementSubMenu::FontSize,
-            FlowRect::new(*cursor_x, bar_top, 44.0, bar_h),
-        ));
+        sub_triggers.push((ElementSubMenu::FontSize, cursor.place(44.0)));
         bar = bar.child(text_action_btn(
             "el-tb-font-size",
             "chrome.edgeless_element_toolbar.font_size",
@@ -411,21 +364,16 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::FontSize),
             cx,
         ));
-        *cursor_x += 44.0 + BAR_GAP;
     }
 
     if summary.has_text_align {
-        sub_triggers.push((
-            ElementSubMenu::TextAlign,
-            FlowRect::new(*cursor_x, bar_top, BTN_SIZE, bar_h),
-        ));
+        sub_triggers.push((ElementSubMenu::TextAlign, cursor.place(BTN_SIZE)));
         bar = bar.child(align_action_btn(
             summary.text_align,
             open_sub == Some(ElementSubMenu::TextAlign),
             palette,
             cx,
         ));
-        *cursor_x += BTN_SIZE + BAR_GAP;
     }
 
     if summary.has_note_shadow {
@@ -433,14 +381,9 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             open_sub,
             Some(ElementSubMenu::NoteStyle | ElementSubMenu::NoteShadow)
         );
-        sub_triggers.push((
-            ElementSubMenu::NoteStyle,
-            FlowRect::new(*cursor_x, bar_top, 56.0, bar_h),
-        ));
-        sub_triggers.push((
-            ElementSubMenu::NoteShadow,
-            FlowRect::new(*cursor_x, bar_top, 56.0, bar_h),
-        ));
+        let note_style_rect = cursor.place(56.0);
+        sub_triggers.push((ElementSubMenu::NoteStyle, note_style_rect));
+        sub_triggers.push((ElementSubMenu::NoteShadow, note_style_rect));
         bar = bar.child(text_action_btn(
             "el-tb-note-style",
             "chrome.edgeless_element_toolbar.note_style",
@@ -452,12 +395,8 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::NoteStyle),
             cx,
         ));
-        *cursor_x += 56.0 + BAR_GAP;
 
-        sub_triggers.push((
-            ElementSubMenu::NoteScale,
-            FlowRect::new(*cursor_x, bar_top, 54.0, bar_h),
-        ));
+        sub_triggers.push((ElementSubMenu::NoteScale, cursor.place(54.0)));
         bar = bar.child(text_action_btn(
             "el-tb-note-scale",
             "chrome.edgeless_element_toolbar.note_scale",
@@ -469,10 +408,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleSubMenu(ElementSubMenu::NoteScale),
             cx,
         ));
-        *cursor_x += 54.0 + BAR_GAP;
     }
 
     if summary.has_note_display {
+        cursor.place(96.0);
         let label = if summary.note_in_page {
             "Displayed in Page"
         } else {
@@ -489,7 +428,6 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             EdgelessElementAction::ToggleNoteDisplayMode,
             cx,
         ));
-        *cursor_x += 96.0 + BAR_GAP;
     }
 
     bar

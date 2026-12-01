@@ -9,7 +9,7 @@ use blocksuite_playground_doc::{
 };
 
 use super::{
-    EdgelessElementAction, edgeless_toolbar_tests::start_edgeless_toolbar_view,
+    EdgelessElementAction, ElementSubMenu, edgeless_toolbar_tests::start_edgeless_toolbar_view,
     find_surface_element,
 };
 
@@ -527,4 +527,135 @@ fn multi_select_step_reorder_and_bounded_release_from_group() {
         })
     })
     .unwrap();
+}
+
+#[test]
+fn edgeless_element_toolbar_actions_commit_and_close_active_caption_edit() {
+    let (platform, app, win, hw) = start_edgeless_toolbar_view();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let commit = v
+                .page_mut()
+                .unwrap()
+                .structural_edit(100, |page| {
+                    page.add_block(
+                        "bm-cap",
+                        BlockSpec::Bookmark {
+                            url: "https://affine.pro".into(),
+                            title: Some("AFFiNE".into()),
+                            description: None,
+                        },
+                        Some("surf"),
+                        None,
+                        100,
+                    )?;
+                    page.set_block_xywh("bm-cap", [80.0, 260.0, 320.0, 120.0], 100)?;
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            v.did_edgeless_doc_commit(commit, cx);
+            v.edgeless_set_selection(["bm-cap".into()], cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+
+    let mut expected_caption = String::new();
+    for (label, action, chunk, expect_duplicate) in [
+        (
+            "More menu toggle",
+            EdgelessElementAction::ToggleSubMenu(ElementSubMenu::More),
+            "Canvas",
+            false,
+        ),
+        (
+            "Bring to front",
+            EdgelessElementAction::BringToFront,
+            " caption",
+            false,
+        ),
+        (
+            "Duplicate",
+            EdgelessElementAction::Duplicate,
+            " final",
+            true,
+        ),
+    ] {
+        expected_caption.push_str(chunk);
+        app.update(|cx| {
+            win.update(cx, |v, window, cx| {
+                v.edgeless_set_selection(["bm-cap".into()], cx);
+                super::EdgelessElementToolbarHost::edgeless_element_action(
+                    v,
+                    EdgelessElementAction::MediaCaption,
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    v.active_caption_editor().map(|ed| ed.block_id.as_str()),
+                    Some("bm-cap"),
+                    "{label}: caption editor must open"
+                );
+                let _ = v.caption_editor_input(window, cx, |ed| {
+                    ed.input.mark(None, chunk, None);
+                });
+                super::EdgelessElementToolbarHost::edgeless_element_action(
+                    v,
+                    action.clone(),
+                    window,
+                    cx,
+                );
+                assert!(
+                    v.active_caption_editor().is_none(),
+                    "{label}: toolbar action must close active caption editor"
+                );
+            })
+        })
+        .unwrap();
+        hw.request_frame();
+
+        if expect_duplicate {
+            hw.dispatch_input(ui::PlatformInput::KeyDown(ui::KeyDownEvent {
+                keystroke: ui::Keystroke {
+                    modifiers: ui::Modifiers::default(),
+                    key: "x".into(),
+                    key_char: Some("x".into()),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }));
+            platform.run_until_parked();
+            app.update(|cx| {
+                win.update(cx, |v, _, _| {
+                    let snap = v.page_snapshot().unwrap();
+                    let orig = snap.block("bm-cap").unwrap();
+                    assert_eq!(
+                        orig.props.get("prop:caption").and_then(|v| v.as_str()),
+                        Some(expected_caption.as_str()),
+                        "original caption must be committed and stay untouched after Duplicate"
+                    );
+                    assert!(
+                        !v.edgeless.authoring.selection.contains("bm-cap"),
+                        "Duplicate must move selection to the new block"
+                    );
+                    let dup_id = v
+                        .edgeless
+                        .authoring
+                        .selection
+                        .iter()
+                        .next()
+                        .expect("duplicate selected");
+                    assert_eq!(
+                        snap.block(dup_id)
+                            .and_then(|b| b.props.get("prop:caption"))
+                            .and_then(|v| v.as_str()),
+                        Some(expected_caption.as_str()),
+                        "duplicated block must inherit the committed caption"
+                    );
+                })
+            })
+            .unwrap();
+        }
+    }
 }

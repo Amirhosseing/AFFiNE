@@ -507,15 +507,19 @@ impl PlaygroundView {
         let palette = self.theme.palette();
         let mut out = Vec::new();
 
-        // Snapshot anchor + pointer shield so clicks inside the popover never fall through to
-        // underlying block horizontal scrollbars or page controls.
-        out.push(
-            div()
+        // Snapshot anchor + pointer shield so clicks inside the popover (or its open submenu)
+        // never fall through to underlying block horizontal scrollbars or page controls.
+        for (idx, rect) in [Some(bounds), overlay.submenu_bounds]
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let mut shield = div()
                 .absolute()
-                .left(px(bounds.x))
-                .top(px(bounds.y))
-                .w(px(bounds.w))
-                .h(px(bounds.h))
+                .left(px(rect.x))
+                .top(px(rect.y))
+                .w(px(rect.w))
+                .h(px(rect.h))
                 .on_mouse_down(
                     ui::MouseButton::Left,
                     cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
@@ -528,10 +532,12 @@ impl PlaygroundView {
                             cx.stop_propagation();
                         }
                     }),
-                )
-                .snapshot("overlay.database_popover", None)
-                .into_any_element(),
-        );
+                );
+            if idx == 0 {
+                shield = shield.snapshot("overlay.database_popover", None);
+            }
+            out.push(shield.into_any_element());
+        }
         let hovered_item_rect = match &self.database_hover.target {
             Some(super::hover::DatabaseHoverTargetKind::PopoverItem { rect, .. }) => Some(*rect),
             _ => None,
@@ -676,7 +682,7 @@ impl PlaygroundView {
             .rev()
             .find(|h| h.rect.contains(screen_x, screen_y))
             .cloned();
-        let inside_popover = hit.is_some() || overlay.bounds.contains(screen_x, screen_y);
+        let inside_popover = hit.is_some() || overlay.contains(screen_x, screen_y);
         if !inside_popover {
             return false;
         }
@@ -764,6 +770,9 @@ impl PlaygroundView {
         if let Ok(res) = outcome
             && res.handled
         {
+            if self.database_block_has_popover(&block_id) {
+                self.overlays.hide_hover();
+            }
             self.editor_focus.focus(window, cx);
             if res.doc_mutated {
                 self.sync_after_database_mutation(before_sv, cx);

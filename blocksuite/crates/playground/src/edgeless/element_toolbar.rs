@@ -78,6 +78,13 @@ impl EdgelessElementToolbarHost for PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !matches!(action, EdgelessElementAction::MediaCaption) && self.caption_editor.is_some() {
+            self.finish_inline_targets(
+                crate::overlays::InlineTargetEnd::CommitPreedit,
+                Some(window),
+                Some(cx),
+            );
+        }
         if matches!(
             action,
             EdgelessElementAction::Rename
@@ -119,6 +126,13 @@ impl PlaygroundView {
     ) {
         if self.is_edgeless_write_readonly() {
             return;
+        }
+        if !matches!(action, EdgelessElementAction::MediaCaption) && self.caption_editor.is_some() {
+            self.finish_inline_targets(
+                crate::overlays::InlineTargetEnd::CommitPreedit,
+                None,
+                Some(cx),
+            );
         }
         match action {
             EdgelessElementAction::ToggleColorPicker(slot) => {

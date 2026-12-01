@@ -353,6 +353,7 @@ fn table_undo_deleted_ref_filter_and_lifecycle_closures() {
                 &db_id,
                 hit.rect.x - 220.0 + 8.0,
                 hit.rect.y + 8.0,
+                1,
                 Some(w),
                 cx,
             );

@@ -25,10 +25,82 @@ impl PlaygroundView {
                 self.state.awareness.local_client_id(),
                 self.editor.next_id
             );
-            if self.page_snapshot().is_none_or(|s| s.block(&id).is_none()) {
+            let taken = self.page().is_some_and(|page| {
+                page.inner()
+                    .get_map_value(page.blocks_target(), &id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
+            if !taken {
                 return id;
             }
         }
+    }
+
+    pub(crate) fn fresh_table_axis_id(&mut self, block_id: &str, prefix: &str) -> String {
+        let client = self.state.awareness.local_client_id();
+        let seq = self
+            .table_axis_ids
+            .entry(block_id.to_owned())
+            .or_insert_with(|| {
+                let table =
+                    self.snapshot
+                        .as_deref()
+                        .and_then(|s| match &s.block(block_id)?.content {
+                            BlockContent::Table(t) => Some(t),
+                            _ => None,
+                        });
+                let native = format!("native-{client:x}-");
+                table
+                    .into_iter()
+                    .flat_map(|t| {
+                        t.rows
+                            .iter()
+                            .map(|r| r.row_id.as_str())
+                            .chain(t.columns.iter().map(|c| c.column_id.as_str()))
+                    })
+                    .filter_map(|id| {
+                        #[cfg(test)]
+                        tests::AXIS_VISITS.set(tests::AXIS_VISITS.get() + 1);
+                        let id = id
+                            .strip_prefix("row-")
+                            .or_else(|| id.strip_prefix("col-"))?;
+                        let digits = id.strip_prefix(&native)?;
+                        digits
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                            .then_some(digits)
+                    })
+                    .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+        // Increment the stored hexadecimal suffix. Imported IDs can fill a whole machine word.
+        let head = seq.trim_end_matches('f').len();
+        let zeros = seq.len() - head;
+        seq.truncate(head);
+        let digit = match seq.pop() {
+            None => '1',
+            Some('9') => 'a',
+            Some(c) => char::from(c as u8 + 1),
+        };
+        seq.push(digit);
+        seq.extend(std::iter::repeat_n('0', zeros));
+        #[cfg(test)]
+        tests::AXIS_PROBES.set(tests::AXIS_PROBES.get() + 1);
+        format!("{prefix}-native-{client:x}-{seq}")
+    }
+
+    pub(crate) fn fresh_table_axis_ids(
+        &mut self,
+        block_id: &str,
+        prefix: &str,
+        count: usize,
+    ) -> Vec<String> {
+        (0..count)
+            .map(|_| self.fresh_table_axis_id(block_id, prefix))
+            .collect()
     }
 
     /// Handle `Alt/Ctrl+Backspace`, `Alt/Ctrl+Delete`, and macOS `Cmd+Backspace` (delete to
@@ -390,6 +462,11 @@ mod tests {
     use blocksuite_playground_doc::schema::{BlockSpec, ListType, ParagraphType};
     use ui::{AppContext, EntityInputHandler, KeyDownEvent, Keystroke};
 
+    thread_local! {
+        pub(super) static AXIS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static AXIS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn key_event(key: &str, modifiers: Modifiers) -> KeyDownEvent {
         KeyDownEvent {
             keystroke: Keystroke {
@@ -400,6 +477,124 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         }
+    }
+
+    fn reopen_table(rows: usize) -> DocState {
+        use y_octo::{Any, SessionValue};
+
+        let mut state = DocState::new("table-ids", 17).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Page", 1)
+            .unwrap();
+        let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        page.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "Page".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block(
+            "note",
+            BlockSpec::Note { xywh: None },
+            Some("root"),
+            None,
+            2,
+        )
+        .unwrap();
+        page.add_block("p", paragraph(), Some("note"), None, 3)
+            .unwrap();
+        let value = |s: &str| SessionValue::Any(Any::String(s.to_owned()));
+        let mut props: Vec<_> = (1..=rows)
+            .map(|i| {
+                let id = format!("row-native-11-{i:x}");
+                (format!("prop:rows.{id}.order"), value("a0"))
+            })
+            .collect();
+        props.push(("prop:columns.c.order".into(), value("a0")));
+        props.push(("prop:cells.row-native-11-1:c.text".into(), value("kept")));
+        page.add_raw_block("t", "affine:table", 1, props, Some("note"), None, 4)
+            .unwrap();
+        state
+    }
+
+    #[test]
+    fn reopened_large_table_keeps_cell_and_bounds_block_and_axis_allocation_work() {
+        let platform = ui::HeadlessPlatform::new(1280, 800, 1.0);
+        let app = ui::Application::with_platform(platform).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        let win = app
+            .update(|cx| {
+                cx.open_window(ui::WindowOptions::default(), |_, cx| {
+                    cx.new(PlaygroundView::new)
+                })
+            })
+            .unwrap();
+        let rows = 8192;
+        let state = reopen_table(rows);
+        app.update(|cx| {
+            win.update(cx, |view, w, cx| {
+                view.set_document(state, cx);
+                AXIS_VISITS.set(0);
+                AXIS_PROBES.set(0);
+                view.editor.selection = Some(DocumentSelection::caret(DocPoint::new("p", 0)));
+                view.edit_key("enter", false, w, cx).unwrap();
+                assert_eq!(view.editor.next_id, 1);
+                assert!(view.page_snapshot().unwrap().block("native-11-1").is_some());
+                assert_eq!((AXIS_VISITS.get(), AXIS_PROBES.get()), (0, 0));
+
+                let row_ids = view.fresh_table_axis_ids("t", "row", 2);
+                let col_ids = view.fresh_table_axis_ids("t", "col", 1);
+                assert_eq!(AXIS_VISITS.get(), rows + 1);
+                assert_eq!(AXIS_PROBES.get(), row_ids.len() + col_ids.len());
+                assert_eq!(row_ids, ["row-native-11-2001", "row-native-11-2002"]);
+                assert_eq!(col_ids, ["col-native-11-2003"]);
+                let commit = view
+                    .page_mut()
+                    .unwrap()
+                    .append_table_rows_and_columns("t", &row_ids, &col_ids, 5)
+                    .unwrap()
+                    .unwrap();
+                view.did_table_cell_commit("t", commit);
+                assert_eq!(view.fresh_table_axis_id("t", "row"), "row-native-11-2004");
+                assert_eq!((AXIS_VISITS.get(), AXIS_PROBES.get()), (rows + 1, 4));
+                let BlockContent::Table(table) =
+                    &view.page_snapshot().unwrap().block("t").unwrap().content
+                else {
+                    panic!("expected table");
+                };
+                assert_eq!((table.rows.len(), table.columns.len()), (rows + 2, 2));
+                assert_eq!(
+                    table.cells[&("row-native-11-1".into(), "c".into())]
+                        .text
+                        .plain,
+                    "kept"
+                );
+
+                view.page_mut()
+                    .unwrap()
+                    .set_block_prop(
+                        "t",
+                        "prop:rows.imported.rowId",
+                        y_octo::SessionValue::Any(y_octo::Any::String(
+                            "col-native-11-ffffffffffffffff".into(),
+                        )),
+                        6,
+                    )
+                    .unwrap();
+                view.refresh_document();
+                assert_eq!(
+                    view.fresh_table_axis_id("t", "col"),
+                    "col-native-11-10000000000000000"
+                );
+            })
+            .unwrap()
+        });
     }
 
     #[test]

@@ -94,14 +94,16 @@ pub(super) fn isolate_floating_chrome(el: ui::Div) -> ui::Div {
 }
 
 /// Full-height `0.5px` vertical separator inside a `4px` slot between action groups.
-pub(super) fn toolbar_separator(border_col: Hsla) -> ui::Div {
+pub(super) fn toolbar_separator(border_col: Hsla, wrapped: bool) -> ui::Div {
+    let h = if wrapped { BTN_SIZE } else { BAR_HEIGHT - 1.0 };
     div()
+        .flex_none()
         .w(px(SEP_W))
-        .h(px(BAR_HEIGHT - 1.0))
+        .h(px(h))
         .flex()
         .items_center()
         .justify_center()
-        .child(div().w(px(0.5)).h(px(BAR_HEIGHT - 1.0)).bg(border_col))
+        .child(div().w(px(0.5)).h(px(h)).bg(border_col))
 }
 
 /// Small downward chevron drawn inside dropdown trigger buttons (`EditorChevronDown`).
@@ -166,6 +168,7 @@ pub(super) fn icon_action_btn<V: EdgelessElementToolbarHost>(
     let hover_bg = palette.hover;
     let btn = div()
         .id(id)
+        .flex_none()
         .w(px(BTN_SIZE))
         .h(px(BTN_SIZE))
         .rounded(px(BTN_RADIUS))
@@ -210,6 +213,7 @@ pub(super) fn custom_icon_btn<V: EdgelessElementToolbarHost>(
     let hover_bg = palette.hover;
     let btn = div()
         .id(id)
+        .flex_none()
         .w(px(width))
         .h(px(BTN_SIZE))
         .rounded(px(BTN_RADIUS))
@@ -246,6 +250,7 @@ pub(super) fn swatch_btn<V: EdgelessElementToolbarHost>(
     let brand = palette.brand;
     let btn = div()
         .id(id)
+        .flex_none()
         .w(px(BTN_SIZE))
         .h(px(BTN_SIZE))
         .rounded(px(BTN_RADIUS))
@@ -316,6 +321,7 @@ pub(super) fn text_action_btn<V: EdgelessElementToolbarHost>(
     let tip = label.clone();
     let mut btn = div()
         .id(id)
+        .flex_none()
         .w(px(width))
         .h(px(BTN_SIZE))
         .px(px(4.0))
@@ -442,6 +448,7 @@ pub(super) fn text_color_btn<V: EdgelessElementToolbarHost>(
     };
     let btn = div()
         .id("el-tb-text-color")
+        .flex_none()
         .w(px(BTN_SIZE))
         .h(px(BTN_SIZE))
         .rounded(px(BTN_RADIUS))

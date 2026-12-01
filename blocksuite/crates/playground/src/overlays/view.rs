@@ -519,18 +519,15 @@ impl PlaygroundView {
             }) {
                 self.dismiss_all_database_authoring(Some(&block_id), cx);
                 let prev_slot = self.database_input.as_ref().map(|s| s.target.clone());
-                let consumed = if dismissed_calendar_block.as_deref() == Some(block_id.as_str()) {
-                    let _ = self.try_click_database_authoring(
-                        &block_id,
-                        local_x,
-                        local_y,
-                        Some(window),
-                        cx,
-                    );
-                    true
-                } else {
-                    self.click_database_point(&block_id, local_x, local_y, Some(window), cx)
-                };
+                let consumed = self.dispatch_database_page_mouse_down(
+                    &block_id,
+                    local_x,
+                    local_y,
+                    event.click_count,
+                    dismissed_calendar_block.as_deref() == Some(block_id.as_str()),
+                    window,
+                    cx,
+                );
                 if self.database_input.as_ref().is_some_and(|s| {
                     !s.target.is_popover_field()
                         && prev_slot.as_ref().is_none_or(|p| !p.same_slot(&s.target))

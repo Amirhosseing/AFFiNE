@@ -81,6 +81,7 @@ impl PlaygroundView {
 
     /// Re-read the shown page from the workspace and bring images in line with the blobs.
     pub(crate) fn refresh_document(&mut self) {
+        self.table_axis_ids.clear();
         self.dirty_text = None;
         let pages = self.state.workspace.list_pages().ok();
         if let Some(ref pages) = pages {

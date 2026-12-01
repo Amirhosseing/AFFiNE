@@ -614,6 +614,8 @@ pub fn layout_database_block(
     authoring_hits.extend(view_auth_hits);
 
     let popover_anchor = if ui_state.authoring.column_menu.is_some()
+        || ui_state.authoring.row_menu.is_some()
+        || ui_state.authoring.lane_menu.is_some()
         || ui_state
             .authoring
             .active_cell

@@ -3,7 +3,7 @@
 //! new row title at once and one undo removes the row with its typed title, and an open database
 //! popover hides the page block hover under it.
 
-use blocksuite_editor::database::DatabaseAuthoringHitKind;
+use blocksuite_editor::database::{ActiveToolbarPanel, ColumnMenuState, DatabaseAuthoringHitKind};
 use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
 use ui::{point, px};
 
@@ -306,10 +306,27 @@ fn open_database_popover_hides_the_page_block_hover_under_it() {
     }
     let w = RegressionWindow::open_doc((doc, db_id));
     let hovered = || w.read(|v| v.overlays.hovered_block().map(str::to_string));
-    // The bottom of the last row's menu hangs below the database, over the paragraph.
+    // The last row's menu hangs below the database, overlapping the paragraph below it.
     w.open_row_menu("r2");
     let b = w.popover_bounds();
-    let (x, y) = (b.x + b.w * 0.5, b.bottom() - 6.0);
+    let p_after = w.app.update(|cx| {
+        w.win
+            .update(cx, |_, win, _| {
+                win.frame_snapshot()
+                    .elements
+                    .get("page.block.p-after")
+                    .expect("p-after bounds")
+                    .bounds
+            })
+            .unwrap()
+    });
+    let overlap_top = b.y.max(p_after.y);
+    let overlap_bottom = b.bottom().min(p_after.y + p_after.height);
+    assert!(
+        overlap_bottom > overlap_top + 2.0,
+        "row menu must overlap p-after (popover={b:?}, p_after={p_after:?})"
+    );
+    let (x, y) = (b.x + b.w * 0.5, (overlap_top + overlap_bottom) * 0.5);
     w.app.update(|cx| {
         w.win
             .update(cx, |v, _, cx| v.dismiss_all_database_authoring(None, cx))
@@ -324,11 +341,263 @@ fn open_database_popover_hides_the_page_block_hover_under_it() {
         "with the menu closed, the point hovers the paragraph"
     );
     w.open_row_menu("r2");
+    assert_eq!(
+        hovered(),
+        None,
+        "opening a database popover must immediately clear existing page block hover before pointer move"
+    );
     mouse_move(&w.headless, x, y, false);
     w.tick();
     assert_eq!(
         hovered(),
         None,
         "a pointer on the row menu shows no block handle under it"
+    );
+    // Moving the pointer OUTSIDE the popover onto the underlying paragraph must also keep page
+    // block hover suppressed while any database popover is open.
+    let outside_x = (b.right() + 40.0).min(p_after.x + p_after.width - 8.0);
+    mouse_move(&w.headless, outside_x, y, false);
+    w.tick();
+    assert_eq!(
+        hovered(),
+        None,
+        "a pointer outside an open database popover must not light up underlying page block handles"
+    );
+
+    // ColumnMenu + Type submenu and Filter/Sort/GroupBy toolbar panels must all shield underlying
+    // page block hover and route hover inside the popover itself.
+    let panels: [(&str, Box<dyn Fn(&mut crate::PlaygroundView, &str)>); 4] = [
+        (
+            "ColumnMenuTypeSubmenu",
+            Box::new(|v, db| {
+                let auth = v.flow.database_state.authoring_mut(db);
+                auth.dismiss_popovers();
+                auth.column_menu = Some(ColumnMenuState {
+                    column_id: "c-status".into(),
+                    rename_draft: "Status".into(),
+                    type_submenu_open: true,
+                });
+            }),
+        ),
+        (
+            "Filter",
+            Box::new(|v, db| {
+                let auth = v.flow.database_state.authoring_mut(db);
+                auth.dismiss_popovers();
+                auth.toolbar_panel = Some(ActiveToolbarPanel::Filter);
+            }),
+        ),
+        (
+            "Sort",
+            Box::new(|v, db| {
+                let auth = v.flow.database_state.authoring_mut(db);
+                auth.dismiss_popovers();
+                auth.toolbar_panel = Some(ActiveToolbarPanel::Sort);
+            }),
+        ),
+        (
+            "GroupBy",
+            Box::new(|v, db| {
+                let auth = v.flow.database_state.authoring_mut(db);
+                auth.dismiss_popovers();
+                auth.toolbar_panel = Some(ActiveToolbarPanel::GroupBy);
+            }),
+        ),
+    ];
+
+    for (label, open_panel) in panels {
+        let db_id = w.db_id.clone();
+        w.app.update(|cx| {
+            w.win
+                .update(cx, |v, _, cx| {
+                    open_panel(v, &db_id);
+                    cx.notify();
+                })
+                .unwrap()
+        });
+        w.tick();
+        let (bounds, submenu) = w.app.update(|cx| {
+            w.win
+                .update(cx, |v, win, _| {
+                    let layout = v.flow_layout().unwrap();
+                    let (_, ov) = v.database_popover_overlay(&layout, win).expect(label);
+                    (ov.bounds, ov.submenu_bounds)
+                })
+                .unwrap()
+        });
+        let probe = submenu.unwrap_or(bounds);
+        if label == "ColumnMenuTypeSubmenu" {
+            assert!(
+                submenu.is_some(),
+                "ColumnMenu with type_submenu_open must expose submenu_bounds"
+            );
+        }
+        mouse_move(
+            &w.headless,
+            probe.x + probe.w * 0.5,
+            probe.y + probe.h * 0.5,
+            false,
+        );
+        w.tick();
+        assert_eq!(
+            hovered(),
+            None,
+            "{label}: pointer inside popover/submenu must not hover underlying blocks"
+        );
+        let in_popover_hover = w.read(|v| {
+            matches!(
+                v.database_hover.target,
+                Some(
+                    super::hover::DatabaseHoverTargetKind::PopoverItem { .. }
+                        | super::hover::DatabaseHoverTargetKind::PopoverBackground
+                )
+            )
+        });
+        assert!(
+            in_popover_hover,
+            "{label}: pointer inside popover/submenu must resolve popover hover target"
+        );
+    }
+}
+
+#[test]
+fn row_menu_and_lane_menu_anchors_follow_kanban_non_first_column_and_table_row() {
+    let w = RegressionWindow::open();
+    let db_id = w.db_id.clone();
+
+    // 1. Table view: opening r2's RowMenu anchors beside r2's title-cell `...` button, not the
+    //    default `block.x + 16.0` fallback.
+    let (block_left, r2_menu_btn_x) = w.app.update(|cx| {
+        w.win
+            .update(cx, |v, win, _| {
+                let layout = v.flow_layout().unwrap();
+                let geom = v.current_page_geometry(f32::from(win.viewport_size().width));
+                let block = layout.block(&db_id).unwrap();
+                let title = v
+                    .flow
+                    .database_authoring_hits(&db_id)
+                    .iter()
+                    .find(|h| {
+                        matches!(
+                            &h.kind,
+                            DatabaseAuthoringHitKind::EditCell {
+                                row_id,
+                                col_type,
+                                ..
+                            } if row_id == "r2" && col_type == "title"
+                        )
+                    })
+                    .expect("r2 title")
+                    .rect;
+                let (_, menu_r) = table_row_ops_rects(title);
+                (geom.column_x + block.x, geom.column_x + block.x + menu_r.x)
+            })
+            .unwrap()
+    });
+    w.open_row_menu("r2");
+    let table_pop = w.popover_bounds();
+    assert!(
+        (table_pop.x - r2_menu_btn_x).abs() <= 24.0,
+        "Table RowMenu must anchor near r2 menu button (btn_x={r2_menu_btn_x}, pop={table_pop:?}, block_left={block_left})"
+    );
+
+    // 2. Kanban view: switch to Kanban and open RowMenu on a card in a non-first lane, plus
+    //    LaneMenu on that same non-first lane. Both must anchor in that lane's X column.
+    w.app.update(|cx| {
+        w.win
+            .update(cx, |v, _, cx| {
+                v.set_database_active_view(&db_id, "v-kanban", cx);
+            })
+            .unwrap()
+    });
+    w.tick();
+
+    let (second_lane_card_row, card_menu_screen_x, second_lane_key, lane_menu_screen_x) =
+        w.app.update(|cx| {
+            w.win
+                .update(cx, |v, win, _| {
+                    let layout = v.flow_layout().unwrap();
+                    let geom = v.current_page_geometry(f32::from(win.viewport_size().width));
+                    let block = layout.block(&db_id).unwrap();
+                    let hits = v.flow.database_authoring_hits(&db_id);
+                    let mut lanes: Vec<(f32, String, blocksuite_editor::block_flow::FlowRect)> =
+                        hits.iter()
+                            .filter_map(|h| match &h.kind {
+                                DatabaseAuthoringHitKind::KanbanLaneDropTarget {
+                                    bucket_key,
+                                    ..
+                                } => Some((h.rect.x, bucket_key.clone(), h.rect)),
+                                _ => None,
+                            })
+                            .collect();
+                    lanes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let (first_x, _, _) = lanes.first().expect("first kanban lane").clone();
+                    let (_, bucket_key, lane_rect) = lanes
+                        .into_iter()
+                        .find(|(lx, _, _)| *lx > first_x + 150.0)
+                        .expect("non-first kanban lane");
+                    let card = hits
+                        .iter()
+                        .find_map(|h| match &h.kind {
+                            DatabaseAuthoringHitKind::KanbanCardDragRegion {
+                                row_id,
+                                origin_bucket_key,
+                                ..
+                            } if origin_bucket_key == &bucket_key => Some((row_id.clone(), h.rect)),
+                            _ => None,
+                        })
+                        .expect("card in non-first kanban lane");
+                    let (_, card_menu_r) = super::hover::kanban_card_ops_rects(card.1);
+                    let (_, lane_menu_r) = super::hover::kanban_lane_header_ops_rects(lane_rect);
+                    (
+                        card.0,
+                        geom.column_x + block.x + card_menu_r.x,
+                        bucket_key,
+                        geom.column_x + block.x + lane_menu_r.x,
+                    )
+                })
+                .unwrap()
+        });
+
+    w.app.update(|cx| {
+        w.win
+            .update(cx, |v, _, cx| {
+                let auth = v.flow.database_state.authoring_mut(&db_id);
+                auth.dismiss_popovers();
+                auth.row_menu = Some(blocksuite_editor::database::RowMenuState {
+                    row_id: second_lane_card_row.clone(),
+                    is_kanban: true,
+                });
+                cx.notify();
+            })
+            .unwrap()
+    });
+    w.tick();
+    let kanban_row_pop = w.popover_bounds();
+    assert!(
+        kanban_row_pop.x > block_left + 180.0
+            && (kanban_row_pop.x - card_menu_screen_x).abs() <= 40.0,
+        "Kanban non-first column card RowMenu must anchor to its card (btn_x={card_menu_screen_x}, pop={kanban_row_pop:?}, block_left={block_left})"
+    );
+
+    w.app.update(|cx| {
+        w.win
+            .update(cx, |v, _, cx| {
+                let auth = v.flow.database_state.authoring_mut(&db_id);
+                auth.dismiss_popovers();
+                auth.lane_menu = Some(blocksuite_editor::database::LaneMenuState {
+                    column_id: "c-status".into(),
+                    bucket_key: second_lane_key.clone(),
+                });
+                cx.notify();
+            })
+            .unwrap()
+    });
+    w.tick();
+    let kanban_lane_pop = w.popover_bounds();
+    assert!(
+        kanban_lane_pop.x > block_left + 180.0
+            && (kanban_lane_pop.x - lane_menu_screen_x).abs() <= 40.0,
+        "Kanban non-first column LaneMenu must anchor to its lane header (btn_x={lane_menu_screen_x}, pop={kanban_lane_pop:?}, block_left={block_left})"
     );
 }

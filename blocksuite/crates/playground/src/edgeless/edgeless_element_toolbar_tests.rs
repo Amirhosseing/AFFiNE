@@ -409,3 +409,180 @@ fn dark_mode_default_brush_color_writes_theme_object_and_renders_bright_ink() {
             .expect("save png failed");
     }
 }
+
+#[test]
+fn narrow_390px_wrapped_element_toolbar_more_menu_anchors_to_more_button() {
+    use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType, SurfaceElementSpec};
+    use ui::{point, px};
+
+    let platform = ui::HeadlessPlatform::new(390, 800, 1.0);
+    let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
+        crate::register_bundled_fonts(cx).unwrap();
+    });
+    let mut doc = crate::room_client::DocState::new("narrow-more-menu", 205).unwrap();
+    doc.workspace
+        .create_page(crate::HOME_PAGE_ID, "Narrow Toolbar", 1)
+        .unwrap();
+    {
+        let page = doc.workspace.ensure_page(crate::HOME_PAGE_ID).unwrap();
+        page.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "Narrow Toolbar".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block("surf", BlockSpec::Surface, Some("root"), None, 2)
+            .unwrap();
+        page.add_block(
+            "note-main",
+            BlockSpec::Note {
+                xywh: Some("[40,260,260,120]".into()),
+            },
+            Some("root"),
+            None,
+            3,
+        )
+        .unwrap();
+        page.add_block(
+            "note-p1",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "Narrow note".into(),
+            },
+            Some("note-main"),
+            None,
+            4,
+        )
+        .unwrap();
+        page.add_block(
+            "bm-narrow",
+            BlockSpec::Bookmark {
+                url: "https://affine.pro".into(),
+                title: Some("AFFiNE".into()),
+                description: None,
+            },
+            Some("surf"),
+            None,
+            5,
+        )
+        .unwrap();
+        page.set_block_xywh("bm-narrow", [40.0, 260.0, 280.0, 110.0], 5)
+            .unwrap();
+        page.add_surface_element(
+            "surf",
+            "shape-a",
+            "a1",
+            SurfaceElementSpec::Shape {
+                seed: 1,
+                shape_type: "rect".into(),
+                xywh: "[60,260,180,100]".into(),
+                filled: true,
+                text: Some("Box".into()),
+            },
+            6,
+        )
+        .unwrap();
+    }
+    let win = app
+        .update(|cx| {
+            cx.open_window(ui::WindowOptions::default(), |_window, cx| {
+                cx.new(|cx| {
+                    let mut view = crate::PlaygroundView::with_options(
+                        crate::PlaygroundOptions {
+                            theme: PlaygroundTheme::Light,
+                            mode: crate::PlaygroundMode::Edgeless,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                    view.set_document(doc, cx);
+                    view.set_edgeless_camera(0.0, 0.0, 1.0, cx);
+                    view
+                })
+            })
+        })
+        .unwrap();
+    let hw = platform.windows().into_iter().next().unwrap();
+    hw.request_frame();
+
+    for (label, target_id, expect_wrapped) in [
+        ("Bookmark", "bm-narrow", true),
+        ("Shape", "shape-a", true),
+        ("Note", "note-main", false),
+    ] {
+        app.update(|cx| {
+            win.update(cx, |v, _, cx| {
+                v.edgeless_set_selection([target_id.into()], cx);
+                v.apply_edgeless_element_action(
+                    super::EdgelessElementAction::ToggleSubMenu(super::ElementSubMenu::More),
+                    cx,
+                );
+            })
+        })
+        .unwrap();
+        hw.request_frame();
+
+        let (tb, more_btn, more_menu, menu_in_hitbox) = app
+            .update(|cx| {
+                win.update(cx, |v, w, _| {
+                    let snap = w.frame_snapshot().clone();
+                    let tb = snap
+                        .elements
+                        .get("chrome.edgeless_element_toolbar")
+                        .expect("toolbar")
+                        .bounds;
+                    let more_btn = snap
+                        .elements
+                        .get("chrome.edgeless_element_toolbar.more")
+                        .expect("more button")
+                        .bounds;
+                    let more_menu = snap
+                        .elements
+                        .get("chrome.edgeless_element_toolbar.more_menu")
+                        .expect("more menu")
+                        .bounds;
+                    let vp_origin = point(px(0.0), px(crate::TOPBAR_HEIGHT));
+                    let menu_center = point(
+                        px(more_menu.x + more_menu.width * 0.5),
+                        px(more_menu.y + more_menu.height * 0.5),
+                    );
+                    let in_hitbox = v
+                        .edgeless
+                        .authoring
+                        .point_in_toolbar(menu_center, vp_origin);
+                    (tb, more_btn, more_menu, in_hitbox)
+                })
+            })
+            .unwrap();
+
+        if expect_wrapped {
+            assert!(
+                more_btn.y > tb.y + 30.0,
+                "{label}: expected More button to wrap onto row 2 at 390px (tb={tb:?}, more_btn={more_btn:?})"
+            );
+            assert!(
+                (more_menu.x - more_btn.x).abs() <= 1.5,
+                "{label}: More menu must anchor to wrapped More button x (more_btn.x={}, more_menu.x={})",
+                more_btn.x,
+                more_menu.x
+            );
+        } else {
+            assert!(
+                more_menu.x >= 8.0 && more_menu.x + more_menu.width <= 382.5,
+                "{label}: More menu must stay within narrow viewport (more_menu={more_menu:?})"
+            );
+        }
+        assert!(
+            more_menu.y >= tb.y + tb.height - 0.5 || more_menu.y + more_menu.height <= tb.y + 0.5,
+            "{label}: More menu must not overlap wrapped toolbar rows (tb={tb:?}, more_menu={more_menu:?})"
+        );
+        assert!(
+            menu_in_hitbox,
+            "{label}: More menu bounds must be registered in toolbar_hitboxes"
+        );
+    }
+}

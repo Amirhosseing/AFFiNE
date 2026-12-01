@@ -1,11 +1,29 @@
 //! Growing an `affine:table` at its end: new rows after the last row and new columns after the
 //! last column, with their cells, in one undo step.
 
+use std::collections::HashSet;
+
 use y_octo::{Any, SessionValue, TypePath, TypeTarget};
 
-use crate::DocResult;
+use crate::{DocError, DocResult};
 
 use super::{PageCommit, PageDocSession};
+
+fn reject_duplicate_axis_ids(
+    kind: &str,
+    existing: impl IntoIterator<Item = String>,
+    incoming: &[String],
+) -> DocResult {
+    let mut seen: HashSet<String> = existing.into_iter().collect();
+    for id in incoming {
+        if id.is_empty() || !seen.insert(id.clone()) {
+            return Err(DocError::InvalidState(format!(
+                "duplicate or empty table {kind} id: {id}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 impl PageDocSession {
     /// Append `row_ids` after the last row and `column_ids` after the last column of `block_id`,
@@ -24,6 +42,12 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
+        reject_duplicate_axis_ids("row", table.rows.iter().map(|r| r.row_id.clone()), row_ids)?;
+        reject_duplicate_axis_ids(
+            "column",
+            table.columns.iter().map(|c| c.column_id.clone()),
+            column_ids,
+        )?;
         let rows = self.orders_after(table.rows.last().map(|r| r.order.clone()), row_ids)?;
         let columns =
             self.orders_after(table.columns.last().map(|c| c.order.clone()), column_ids)?;
@@ -137,5 +161,121 @@ impl PageDocSession {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::BlockSpec;
+
+    fn seed_table() -> PageDocSession {
+        let mut page = PageDocSession::new("page-table-dup", 17).expect("page");
+        page.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "Table Guard".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block(
+            "note",
+            BlockSpec::Note { xywh: None },
+            Some("root"),
+            None,
+            2,
+        )
+        .unwrap();
+        page.add_block(
+            "tbl",
+            BlockSpec::Table {
+                rows: vec![vec!["a0".into(), "b0".into()]],
+            },
+            Some("note"),
+            None,
+            3,
+        )
+        .unwrap();
+        page.append_table_rows_and_columns("tbl", &["row-native-11-1".into()], &[], 4)
+            .unwrap()
+            .unwrap();
+        let table = page.read_table_block("tbl").unwrap().unwrap();
+        let col0 = table.columns[0].column_id.clone();
+        page.splice_table_cell_text("tbl", "row-native-11-1", &col0, 0, 0, "kept", 5)
+            .unwrap()
+            .unwrap();
+        page
+    }
+
+    #[test]
+    fn table_axis_mutations_reject_duplicate_or_existing_ids_without_overwriting_cells() {
+        let mut page = seed_table();
+        let before = page.read_table_block("tbl").unwrap().unwrap();
+        let existing_row = "row-native-11-1".to_string();
+        let existing_col = before.columns[0].column_id.clone();
+        assert_eq!(before.rows.len(), 2);
+        assert_eq!(
+            before
+                .cells
+                .get(&(existing_row.clone(), existing_col.clone()))
+                .map(|c| c.text.plain.as_str()),
+            Some("kept")
+        );
+
+        let append_cases: [(&str, Vec<String>, Vec<String>); 4] = [
+            ("existing row", vec![existing_row.clone()], vec![]),
+            ("existing col", vec![], vec![existing_col.clone()]),
+            (
+                "in-batch dup rows",
+                vec!["row-dup".into(), "row-dup".into()],
+                vec![],
+            ),
+            (
+                "in-batch dup cols",
+                vec![],
+                vec!["col-dup".into(), "col-dup".into()],
+            ),
+        ];
+        for (label, rows, cols) in append_cases {
+            let err = page
+                .append_table_rows_and_columns("tbl", &rows, &cols, 10)
+                .expect_err(label);
+            assert!(
+                matches!(err, DocError::InvalidState(_)),
+                "{label}: expected InvalidState, got {err:?}"
+            );
+        }
+
+        assert!(matches!(
+            page.insert_table_row("tbl", None, &existing_row, 11),
+            Err(DocError::InvalidState(_))
+        ));
+        assert!(matches!(
+            page.insert_table_column("tbl", None, &existing_col, 12),
+            Err(DocError::InvalidState(_))
+        ));
+        assert!(matches!(
+            page.insert_table_row_before("tbl", None, &existing_row, 13),
+            Err(DocError::InvalidState(_))
+        ));
+        assert!(matches!(
+            page.insert_table_column_before("tbl", None, &existing_col, 14),
+            Err(DocError::InvalidState(_))
+        ));
+
+        let after = page.read_table_block("tbl").unwrap().unwrap();
+        assert_eq!(after.rows.len(), 2);
+        assert_eq!(after.columns.len(), before.columns.len());
+        assert_eq!(
+            after
+                .cells
+                .get(&(existing_row, existing_col))
+                .map(|c| c.text.plain.as_str()),
+            Some("kept"),
+            "rejected duplicate axis writes must never clear existing cell text"
+        );
     }
 }

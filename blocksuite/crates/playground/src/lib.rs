@@ -145,6 +145,8 @@ pub struct PlaygroundView {
     pub(crate) origin_time: ui::scheduler::Instant,
     pub(crate) pill_motion: Option<Motion>,
     pub(crate) editor: editor_session::EditorSession,
+    /// Last native axis suffix per table in the current page.
+    table_axis_ids: HashMap<String, String>,
     pub(crate) editor_focus: ui::FocusHandle,
     pub(crate) reading_anchor: Option<(String, f32)>,
     pub(crate) state: DocState,
@@ -331,6 +333,7 @@ impl PlaygroundView {
             state,
             room,
             editor: Default::default(),
+            table_axis_ids: HashMap::new(),
             editor_focus: cx.focus_handle(),
             reading_anchor: None,
             page_id: None,

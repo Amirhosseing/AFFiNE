@@ -181,6 +181,7 @@ impl PlaygroundView {
         block_id: &str,
         local_x: f32,
         local_y: f32,
+        click_count: usize,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -340,6 +341,17 @@ impl PlaygroundView {
                 return true;
             }
             DatabaseAuthoringHitKind::CalendarDragEventStart { row_id, day_index } => {
+                if click_count >= 2 {
+                    let pos = ui::point(ui::px(pos_x), ui::px(pos_y));
+                    return self.begin_calendar_event_inline_edit(
+                        block_id,
+                        row_id,
+                        *day_index,
+                        Some(pos),
+                        window,
+                        cx,
+                    );
+                }
                 let (span_days, event_title) = self
                     .database_snapshot_data(block_id)
                     .map(|db| {
@@ -521,6 +533,9 @@ impl PlaygroundView {
         match outcome {
             Ok(res) if res.handled => {
                 let mut window = window;
+                if self.database_block_has_popover(block_id) {
+                    self.overlays.hide_hover();
+                }
                 if let Some(w) = window.as_deref_mut() {
                     self.editor_focus.focus(w, cx);
                 }

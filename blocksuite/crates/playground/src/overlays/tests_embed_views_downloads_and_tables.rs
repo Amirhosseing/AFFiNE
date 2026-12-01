@@ -936,4 +936,149 @@ mod tests {
             "no color applied outside the menu"
         );
     }
+
+    #[test]
+    fn reopened_table_bars_and_axis_menus_insert_without_overwriting_cell_text() {
+        let open_with_state = |state: DocState| -> Session {
+            let s = open_with_options(1280, 800, PlaygroundOptions::default());
+            s.app.update(|cx| {
+                s.window
+                    .update(cx, |v, _, cx| v.set_document(state, cx))
+                    .unwrap();
+            });
+            let _ = s.settle();
+            s
+        };
+
+        // 1. First session with fixed client_id=17: add a row via bottom add bar and write "kept".
+        let mut initial = DocState::new("reopen-table-p0", 17).unwrap();
+        initial
+            .workspace
+            .create_page(HOME_PAGE_ID, "Table Reopen", 1)
+            .unwrap();
+        {
+            let page = initial.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Table Reopen".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                2,
+            )
+            .unwrap();
+            page.add_block("t", table(&[["a0", "b0"]]), Some("note"), None, 3)
+                .unwrap();
+        }
+
+        let s1 = open_with_state(initial);
+        let click_bar = |session: &Session, bar_id: &str| {
+            let (cx_pt, cy_pt) = cell_center(session, 0, 0);
+            session.pointer(cx_pt, cy_pt, false);
+            let frame = session.settle();
+            let (bx, by) = center(&frame, bar_id);
+            session.pointer(bx, by, false);
+            let _ = session.frame();
+            session.press(bx, by, 1);
+            session.release(bx, by);
+            let _ = session.settle();
+        };
+
+        click_bar(&s1, "overlay.table_hover.add_row");
+        let after_first = table_data(&s1);
+        assert_eq!(after_first.rows.len(), 2);
+        let added_row_id = after_first.rows[1].row_id.clone();
+        let first_col_id = after_first.columns[0].column_id.clone();
+        let (rx, ry) = cell_center(&s1, 1, 0);
+        s1.press(rx, ry, 1);
+        s1.release(rx, ry);
+        let _ = s1.settle();
+        s1.type_text("kept");
+        let _ = s1.settle();
+        assert_eq!(
+            table_data(&s1).cells[&(added_row_id.clone(), first_col_id.clone())]
+                .text
+                .plain,
+            "kept"
+        );
+
+        // Reopen a brand-new PlaygroundView on the SAME document and awareness client (client_id=17),
+        // resetting view-local `id_counter` back to 0.
+        let reopened_state = s1.view(|v, _| {
+            std::mem::replace(
+                &mut v.state,
+                DocState::new("reopen-table-placeholder", 99).unwrap(),
+            )
+        });
+
+        let s2 = open_with_state(reopened_state);
+        let before_second = table_data(&s2);
+        assert_eq!(before_second.rows.len(), 2);
+        assert_eq!(
+            before_second.cells[&(added_row_id.clone(), first_col_id.clone())]
+                .text
+                .plain,
+            "kept"
+        );
+
+        // 2. Reopened view clicks bottom add_row, right add_col, and corner add_corner:
+        //    each must allocate fresh unoccupied axis IDs and preserve "kept".
+        for (bar, want_dims) in [
+            ("overlay.table_hover.add_row", (3, 2)),
+            ("overlay.table_hover.add_col", (3, 3)),
+            ("overlay.table_hover.add_corner", (4, 4)),
+        ] {
+            click_bar(&s2, bar);
+            let cur = table_data(&s2);
+            assert_eq!(
+                (cur.rows.len(), cur.columns.len()),
+                want_dims,
+                "{bar} on reopened view must append without colliding"
+            );
+            assert_eq!(
+                cur.cells[&(added_row_id.clone(), first_col_id.clone())]
+                    .text
+                    .plain,
+                "kept",
+                "{bar} on reopened view must never overwrite existing cell content"
+            );
+        }
+
+        let state =
+            s2.view(|v, _| std::mem::replace(&mut v.state, DocState::new("closed", 99).unwrap()));
+        let s3 = open_with_state(state);
+        for (pill, action, dims) in [
+            ("row_pill", "insert_before", (5, 4)),
+            ("col_pill", "insert_after", (5, 5)),
+            ("row_pill", "insert_after", (6, 5)),
+            ("col_pill", "insert_before", (6, 6)),
+        ] {
+            s3.key("escape");
+            let (x, y) = cell_center(&s3, 0, 0);
+            s3.pointer(x, y, false);
+            s3.click(&s3.settle(), &format!("overlay.table_hover.{pill}"));
+            s3.click(
+                &s3.settle(),
+                &format!("overlay.table_toolbar.axis_menu.{action}"),
+            );
+            let _ = s3.settle();
+            let cur = table_data(&s3);
+            assert_eq!((cur.rows.len(), cur.columns.len()), dims);
+            assert_eq!(
+                cur.cells[&(added_row_id.clone(), first_col_id.clone())]
+                    .text
+                    .plain,
+                "kept"
+            );
+        }
+    }
 }

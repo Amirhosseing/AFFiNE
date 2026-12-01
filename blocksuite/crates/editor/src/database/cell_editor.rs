@@ -180,9 +180,7 @@ pub fn parse_date_input_ms(raw: &str, offset_at_ms: &dyn Fn(i64) -> i32) -> Opti
         return None;
     }
     let day_idx = days_from_civil(y, m, d);
-    let utc_midnight = day_idx * 86_400_000;
-    let offset_min = offset_at_ms(utc_midnight);
-    Some(utc_midnight - i64::from(offset_min) * 60_000)
+    Some(super::day_index_to_local_midnight_ms(day_idx, offset_at_ms))
 }
 
 fn days_in_month_local(year: i32, month: u32) -> u32 {

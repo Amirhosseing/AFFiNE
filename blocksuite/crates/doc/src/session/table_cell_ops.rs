@@ -127,6 +127,11 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
+        if new_row_id.is_empty() || table.rows.iter().any(|r| r.row_id == new_row_id) {
+            return Err(DocError::InvalidState(format!(
+                "duplicate or empty table row id: {new_row_id}"
+            )));
+        }
         let (prev_order, next_order) = match before_row_id {
             Some(id) => {
                 let idx = table
@@ -210,6 +215,11 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
+        if new_col_id.is_empty() || table.columns.iter().any(|c| c.column_id == new_col_id) {
+            return Err(DocError::InvalidState(format!(
+                "duplicate or empty table column id: {new_col_id}"
+            )));
+        }
         let (prev_order, next_order) = match before_col_id {
             Some(id) => {
                 let idx = table

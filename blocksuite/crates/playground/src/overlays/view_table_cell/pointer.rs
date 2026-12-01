@@ -433,12 +433,8 @@ impl PlaygroundView {
             cx.notify();
             return;
         }
-        let row_ids: Vec<String> = (0..drag.preview_rows)
-            .map(|_| format!("row-{}", self.fresh_block_id()))
-            .collect();
-        let column_ids: Vec<String> = (0..drag.preview_cols)
-            .map(|_| format!("col-{}", self.fresh_block_id()))
-            .collect();
+        let row_ids = self.fresh_table_axis_ids(&drag.block_id, "row", drag.preview_rows);
+        let column_ids = self.fresh_table_axis_ids(&drag.block_id, "col", drag.preview_cols);
         let now_ms = self.now_ms(cx) as u64;
         let res = self.page_mut().and_then(|page| {
             page.append_table_rows_and_columns(&drag.block_id, &row_ids, &column_ids, now_ms)

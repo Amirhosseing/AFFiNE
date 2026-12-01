@@ -657,4 +657,153 @@ mod tests {
             "page must not scroll while bookmark prompt is open"
         );
     }
+
+    #[test]
+    fn unwrapped_code_block_hscrollbar_hover_click_drag_and_wrap_hides_it() {
+        let s = open_with_options(1280, 800, PlaygroundOptions::default());
+        let mut state = DocState::new("wide-code-hscroll", 4).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Wide Code", 1)
+            .unwrap();
+        {
+            let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Wide Code".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                2,
+            )
+            .unwrap();
+            let long_line = format!("let wide = \"{}\";", "abcdefghij".repeat(24));
+            page.add_block(
+                "c1",
+                BlockSpec::Code {
+                    language: Some("rust".into()),
+                    text: long_line,
+                    caption: String::new(),
+                },
+                Some("note"),
+                None,
+                3,
+            )
+            .unwrap();
+        }
+        s.app.update(|cx| {
+            s.window
+                .update(cx, |v, _, cx| v.set_document(state, cx))
+                .unwrap();
+        });
+        let f = s.settle();
+        let cb = element(&f, "page.block.c1").bounds;
+        s.pointer(cb.x + cb.width * 0.5, cb.y + cb.height * 0.5, false);
+        let f = s.settle();
+        let bar = element(&f, "page.block.c1.hscrollbar").bounds;
+        assert!(
+            bar.height >= 23.5,
+            "code hscrollbar must be 24px tall, got {}",
+            bar.height
+        );
+
+        for dy in [3.0_f32, 12.0, 20.0] {
+            s.pointer(bar.x + bar.width * 0.5, bar.y + dy, false);
+            let next = s.frame();
+            assert!(
+                next.elements.contains_key("page.block.c1.hscrollbar"),
+                "code hscrollbar vanished at dy={dy}"
+            );
+        }
+
+        for (fx, expect_gt) in [(0.9_f32, true), (0.1, false)] {
+            let cx_pt = bar.x + bar.width * fx;
+            let cy_pt = bar.y + 8.0;
+            s.pointer(cx_pt, cy_pt, false);
+            let _ = s.frame();
+            s.headless
+                .dispatch_input(ui::PlatformInput::MouseDown(ui::MouseDownEvent {
+                    button: ui::MouseButton::Left,
+                    position: ui::point(ui::px(cx_pt), ui::px(cy_pt)),
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            s.platform.run_until_parked();
+            let _ = s.frame();
+            s.headless
+                .dispatch_input(ui::PlatformInput::MouseUp(ui::MouseUpEvent {
+                    button: ui::MouseButton::Left,
+                    position: ui::point(ui::px(cx_pt), ui::px(cy_pt)),
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                }));
+            s.platform.run_until_parked();
+            let _ = s.frame();
+            let sx = s.view(|v, _| v.overlays().code_scroll_x("c1"));
+            if expect_gt {
+                assert!(sx > 50.0, "click at 90% must scroll code right, got {sx}");
+            } else {
+                assert!(sx < 150.0, "click at 10% must scroll code back, got {sx}");
+            }
+        }
+
+        // Thumb drag advances scroll_x continuously and persists on release.
+        let bx = bar.x + 12.0;
+        let by = bar.y + 8.0;
+        s.pointer(bx, by, false);
+        let _ = s.frame();
+        s.headless
+            .dispatch_input(ui::PlatformInput::MouseDown(ui::MouseDownEvent {
+                button: ui::MouseButton::Left,
+                position: ui::point(ui::px(bx), ui::px(by)),
+                modifiers: ui::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }));
+        s.platform.run_until_parked();
+        let _ = s.frame();
+        let after_press = s.view(|v, _| v.overlays().code_scroll_x("c1"));
+        for step in 1..=5 {
+            s.headless
+                .dispatch_input(ui::PlatformInput::MouseMove(ui::MouseMoveEvent {
+                    position: ui::point(ui::px(bx + 40.0 * step as f32), ui::px(by)),
+                    pressed_button: Some(ui::MouseButton::Left),
+                    modifiers: ui::Modifiers::default(),
+                }));
+            s.platform.run_until_parked();
+            let _ = s.frame();
+        }
+        let after_drag = s.view(|v, _| v.overlays().code_scroll_x("c1"));
+        s.headless
+            .dispatch_input(ui::PlatformInput::MouseUp(ui::MouseUpEvent {
+                button: ui::MouseButton::Left,
+                position: ui::point(ui::px(bx + 200.0), ui::px(by)),
+                modifiers: ui::Modifiers::default(),
+                click_count: 1,
+            }));
+        s.platform.run_until_parked();
+        let _ = s.frame();
+        assert!(
+            after_drag > after_press + 100.0,
+            "dragging code hscrollbar thumb must advance scroll_x (press={after_press}, drag={after_drag})"
+        );
+
+        // Enabling code wrap removes the horizontal scrollbar.
+        s.overlay(OverlayEvent::ToggleCodeWrap("c1".into()));
+        let wrapped = s.settle();
+        assert!(
+            !wrapped.elements.contains_key("page.block.c1.hscrollbar"),
+            "wrapped code block must hide horizontal scrollbar"
+        );
+    }
 }

@@ -40,7 +40,7 @@ impl PlaygroundView {
             return false;
         };
         let before_row = self.table_cell.as_ref().map(|c| c.row_id.clone());
-        let new_row_id = format!("row-{}", self.fresh_block_id());
+        let new_row_id = self.fresh_table_axis_id(&block_id, "row");
         let now_ms = self.now_ms(cx) as u64;
         let res = self.page_mut().and_then(|page| {
             page.insert_table_row_before(&block_id, before_row.as_deref(), &new_row_id, now_ms)
@@ -68,7 +68,7 @@ impl PlaygroundView {
             return false;
         };
         let before_col = self.table_cell.as_ref().map(|c| c.column_id.clone());
-        let new_col_id = format!("col-{}", self.fresh_block_id());
+        let new_col_id = self.fresh_table_axis_id(&block_id, "col");
         let now_ms = self.now_ms(cx) as u64;
         let res = self.page_mut().and_then(|page| {
             page.insert_table_column_before(&block_id, before_col.as_deref(), &new_col_id, now_ms)
@@ -240,14 +240,12 @@ impl PlaygroundView {
             return false;
         };
         let after_row = self.table_cell.as_ref().map(|c| c.row_id.clone());
-        let new_row_id = format!("row-{}", self.fresh_block_id());
+        let new_row_id = self.fresh_table_axis_id(&block_id, "row");
         let now_ms = self.now_ms(cx) as u64;
-        let commit = self.page_mut().ok().and_then(|page| {
+        let res = self.page_mut().and_then(|page| {
             page.insert_table_row(&block_id, after_row.as_deref(), &new_row_id, now_ms)
-                .ok()
-                .flatten()
         });
-        let Some(commit) = commit else {
+        let Some(commit) = Self::unwrap_table_op("insert_row_after", res) else {
             return false;
         };
         self.did_table_cell_commit(&block_id, commit);
@@ -305,14 +303,12 @@ impl PlaygroundView {
             return false;
         };
         let after_col = self.table_cell.as_ref().map(|c| c.column_id.clone());
-        let new_col_id = format!("col-{}", self.fresh_block_id());
+        let new_col_id = self.fresh_table_axis_id(&block_id, "col");
         let now_ms = self.now_ms(cx) as u64;
-        let commit = self.page_mut().ok().and_then(|page| {
+        let res = self.page_mut().and_then(|page| {
             page.insert_table_column(&block_id, after_col.as_deref(), &new_col_id, now_ms)
-                .ok()
-                .flatten()
         });
-        let Some(commit) = commit else {
+        let Some(commit) = Self::unwrap_table_op("insert_column_after", res) else {
             return false;
         };
         self.did_table_cell_commit(&block_id, commit);

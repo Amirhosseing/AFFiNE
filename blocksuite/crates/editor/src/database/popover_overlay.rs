@@ -26,6 +26,8 @@ use super::{
 pub struct DatabasePopoverOverlay {
     /// Outer popover card bounds in screen space.
     pub bounds: FlowRect,
+    /// Optional floating submenu bounds in screen space (e.g. column type submenu).
+    pub submenu_bounds: Option<FlowRect>,
     /// Paint primitives in screen space (absolute window coordinates).
     pub prims: Vec<DatabasePrim>,
     /// Interactive hit targets in screen space.
@@ -33,6 +35,13 @@ pub struct DatabasePopoverOverlay {
     /// Screen-space rect of the popover's active text field (column rename, select filter, or
     /// filter value input), used by `InlineBoxPaint` for live caret/selection/IME rendering.
     pub text_input_rect: Option<FlowRect>,
+}
+
+impl DatabasePopoverOverlay {
+    /// Whether `(x, y)` in screen coordinates falls inside this popover or its open submenu.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.bounds.contains(x, y) || self.submenu_bounds.is_some_and(|r| r.contains(x, y))
+    }
 }
 
 /// Lay out whichever floating popover is currently open for one `affine:database` block in
@@ -139,7 +148,9 @@ pub fn layout_database_popover_overlay(
     let mut prims = Vec::new();
     let mut hits = Vec::new();
 
-    let (bounds, text_input_rect) = if !mobile_readonly && let Some(menu) = &auth.column_menu {
+    let (bounds, submenu_bounds, text_input_rect) = if !mobile_readonly
+        && let Some(menu) = &auth.column_menu
+    {
         let size = column_ops::measure_column_menu_size(&ctx, menu);
         let placed = place_popover(
             anchor_screen,
@@ -149,7 +160,7 @@ pub fn layout_database_popover_overlay(
             4.0,
             8.0,
         );
-        let input_rect = column_ops::render_column_menu_at(
+        let (input_rect, submenu_rect) = column_ops::render_column_menu_at(
             &ctx,
             menu,
             placed.rect,
@@ -157,7 +168,7 @@ pub fn layout_database_popover_overlay(
             &mut prims,
             &mut hits,
         );
-        (placed.rect, Some(input_rect))
+        (placed.rect, submenu_rect, Some(input_rect))
     } else if !mobile_readonly && let Some(menu) = &auth.row_menu {
         let size = super::row_ops::measure_row_menu_size();
         let placed = place_popover(
@@ -169,7 +180,7 @@ pub fn layout_database_popover_overlay(
             8.0,
         );
         super::row_ops::render_row_menu_at(&ctx, menu, placed.rect, &mut prims, &mut hits);
-        (placed.rect, None)
+        (placed.rect, None, None)
     } else if !mobile_readonly && let Some(menu) = &auth.lane_menu {
         let size = super::row_ops::measure_lane_menu_size(&ctx, menu);
         let placed = place_popover(
@@ -181,7 +192,7 @@ pub fn layout_database_popover_overlay(
             8.0,
         );
         super::row_ops::render_lane_menu_at(&ctx, menu, placed.rect, &mut prims, &mut hits);
-        (placed.rect, None)
+        (placed.rect, None, None)
     } else if !mobile_readonly
         && let Some(ed) = auth
             .active_cell
@@ -199,7 +210,7 @@ pub fn layout_database_popover_overlay(
         );
         let input_rect =
             select_popover::render_select_popover_at(&ctx, ed, placed.rect, &mut prims, &mut hits);
-        (placed.rect, input_rect)
+        (placed.rect, None, input_rect)
     } else if !mobile_readonly && let Some(panel) = auth.toolbar_panel {
         let size = filter_sort_bar::measure_toolbar_panel_size(&ctx, active_view, panel);
         let placed = place_popover(
@@ -218,7 +229,7 @@ pub fn layout_database_popover_overlay(
             &mut prims,
             &mut hits,
         );
-        (placed.rect, input_rect)
+        (placed.rect, None, input_rect)
     } else if has_more_views {
         if overflow_tabs.is_empty() {
             return None;
@@ -242,13 +253,14 @@ pub fn layout_database_popover_overlay(
             &mut prims,
             &mut hits,
         );
-        (placed.rect, None)
+        (placed.rect, None, None)
     } else {
         return None;
     };
 
     Some(DatabasePopoverOverlay {
         bounds,
+        submenu_bounds,
         prims,
         hits,
         text_input_rect,

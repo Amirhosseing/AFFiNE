@@ -403,3 +403,117 @@ fn narrow_calendar_capsule_inline_edit_follows_caret_and_hides_day_plus_while_ed
     mouse_up(&headless, tx, ty);
     tick();
 }
+
+#[test]
+fn fast_double_click_on_calendar_event_without_intermediate_frame_enters_inline_edit() {
+    let (state, db_id) = build_roadmap_doc();
+    let (platform, app, win, headless) = open_authoring_window(
+        1024,
+        820,
+        PlaygroundOptions {
+            theme: PlaygroundTheme::Light,
+            ..Default::default()
+        },
+        state,
+    );
+    let tick = || {
+        platform.run_until_parked();
+        headless.request_frame();
+        platform.run_until_parked();
+    };
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.set_database_active_view(&db_id, "v-cal", cx)
+        })
+        .unwrap()
+    });
+    tick();
+    headless.dispatch_input(PlatformInput::Scroll(ScrollEvent {
+        position: point(px(512.0), px(400.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    }));
+    tick();
+
+    let (capsule_pt, capsule_day) = app.update(|cx| {
+        win.update(cx, |v, w, _| {
+            let geom = v.current_page_geometry(f32::from(w.viewport_size().width));
+            let layout = v.flow_layout().unwrap();
+            let block = layout.block(&db_id).unwrap();
+            let (day, rect) = v
+                .flow
+                .database_authoring_hits(&db_id)
+                .iter()
+                .find_map(|h| match &h.kind {
+                    DatabaseAuthoringHitKind::CalendarDragEventStart { row_id, day_index }
+                        if row_id == "r1" =>
+                    {
+                        Some((*day_index, h.rect))
+                    }
+                    _ => None,
+                })
+                .expect("r1 capsule");
+            (
+                point(
+                    px(geom.column_x + block.x + rect.x + 18.0),
+                    px(crate::TOPBAR_HEIGHT + block.y + rect.y + rect.h * 0.5 - v.scroll_y),
+                ),
+                day,
+            )
+        })
+        .unwrap()
+    });
+
+    // Click 1 (click_count = 1) followed IMMEDIATELY by Click 2 (click_count = 2) with ZERO
+    // render frame in between, reproducing a fast 20-35ms browser double-click before RecordPeek
+    // mounts in the hit-test tree.
+    let send_press_release = |click_count: usize| {
+        headless.dispatch_input(PlatformInput::MouseDown(ui::MouseDownEvent {
+            button: ui::MouseButton::Left,
+            position: capsule_pt,
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        }));
+        headless.dispatch_input(PlatformInput::MouseUp(ui::MouseUpEvent {
+            button: ui::MouseButton::Left,
+            position: capsule_pt,
+            modifiers: Modifiers::default(),
+            click_count,
+        }));
+        platform.run_until_parked();
+    };
+    send_press_release(1);
+    assert!(
+        app.update(|cx| win.read(cx).unwrap().database_record_sheet().is_some()),
+        "click 1 arms RecordPeek before any intermediate frame"
+    );
+    // Intentionally NO `headless.request_frame()` between click 1 and click 2!
+    send_press_release(2);
+    tick();
+
+    app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            assert!(
+                v.database_record_sheet().is_none(),
+                "fast double-click must dismiss pending RecordPeek"
+            );
+            let db_state = v.flow.database_state.state_for(&db_id);
+            let active = db_state
+                .authoring
+                .active_cell
+                .as_ref()
+                .expect("fast double-click must open Calendar inline title edit");
+            assert_eq!(active.row_id, "r1");
+            assert_eq!(active.col_type, "title");
+            assert_eq!(active.calendar_day_index, Some(capsule_day));
+            assert!(
+                v.database_input.is_some(),
+                "database inline input session must be active"
+            );
+        })
+        .unwrap()
+    });
+}

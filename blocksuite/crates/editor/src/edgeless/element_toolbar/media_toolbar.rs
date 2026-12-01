@@ -16,6 +16,7 @@ use crate::{
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessElementAction, EdgelessElementToolbarHost, ElementSubMenu,
     SurfaceBlockKind, SurfaceBlockToolbarSummary, prop_f32,
+    render::ToolbarFlowCursor,
     widgets::{
         BTN_SIZE, icon_action_btn, isolate_floating_chrome, text_action_btn, toolbar_chrome_tokens,
     },
@@ -152,18 +153,15 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
     sb: &SurfaceBlockToolbarSummary,
     open_sub: Option<ElementSubMenu>,
     palette: &Palette,
-    cursor_x: &mut f32,
-    bar_top: f32,
-    bar_h: f32,
-    gap: f32,
+    cursor: &mut ToolbarFlowCursor,
     trigger_rects: &mut Vec<(ElementSubMenu, FlowRect)>,
     cx: &mut Context<V>,
 ) -> ui::Div {
     let mut advance = |w: f32, menu: Option<ElementSubMenu>| {
+        let rect = cursor.place(w);
         if let Some(m) = menu {
-            trigger_rects.push((m, FlowRect::new(*cursor_x, bar_top, w, bar_h)));
+            trigger_rects.push((m, rect));
         }
-        *cursor_x += w + gap;
     };
 
     match sb.kind {

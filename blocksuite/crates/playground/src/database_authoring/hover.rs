@@ -295,7 +295,7 @@ impl PlaygroundView {
         // 1. Popover isolation: an open database popover always captures hover first and blocks
         //    any underlying Table / Kanban / Calendar hover or cursor from bleeding through.
         if let Some((pop_block, overlay)) = self.database_popover_overlay(&layout, window)
-            && overlay.bounds.contains(pos_x, pos_y)
+            && overlay.contains(pos_x, pos_y)
         {
             let (target, cursor) = if let Some((idx, hit)) = overlay
                 .hits

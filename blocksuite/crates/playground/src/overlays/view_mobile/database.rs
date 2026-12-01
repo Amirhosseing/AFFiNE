@@ -354,17 +354,68 @@ impl PlaygroundView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_database_page_mouse_down(
+        &mut self,
+        block_id: &str,
+        local_x: f32,
+        local_y: f32,
+        click_count: usize,
+        dismissed_calendar: bool,
+        window: &mut ui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if dismissed_calendar {
+            let _ = self.try_click_database_authoring(
+                block_id,
+                local_x,
+                local_y,
+                click_count,
+                Some(window),
+                cx,
+            );
+            true
+        } else {
+            self.click_database_point_with_count(
+                block_id,
+                local_x,
+                local_y,
+                click_count,
+                Some(window),
+                cx,
+            )
+        }
+    }
+
     /// Dispatch a block-local click `(local_x, local_y)` against a laid-out `affine:database` block.
     pub fn click_database_point(
         &mut self,
         block_id: &str,
         local_x: f32,
         local_y: f32,
+        window: Option<&mut ui::Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.click_database_point_with_count(block_id, local_x, local_y, 1, window, cx)
+    }
+
+    pub(crate) fn click_database_point_with_count(
+        &mut self,
+        block_id: &str,
+        local_x: f32,
+        local_y: f32,
+        click_count: usize,
         mut window: Option<&mut ui::Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.try_click_database_authoring(block_id, local_x, local_y, window.as_deref_mut(), cx)
-        {
+        if self.try_click_database_authoring(
+            block_id,
+            local_x,
+            local_y,
+            click_count,
+            window.as_deref_mut(),
+            cx,
+        ) {
             return true;
         }
         let hits = self.flow.database_hits(block_id);
@@ -414,6 +465,9 @@ impl PlaygroundView {
             }
             database::DatabaseHitKind::ToggleMoreViews => {
                 self.flow.database_state.toggle_more_views(block_id);
+                if self.flow.database_state.state_for(block_id).more_views_open {
+                    self.overlays.hide_hover();
+                }
                 cx.notify();
                 true
             }

@@ -318,7 +318,7 @@ pub(super) fn render_column_menu_at(
     viewport: FlowRect,
     prims: &mut Vec<DatabasePrim>,
     hits: &mut Vec<DatabaseAuthoringHit>,
-) -> FlowRect {
+) -> (FlowRect, Option<FlowRect>) {
     let col = ctx.data.columns.iter().find(|c| c.id == menu.column_id);
     let current_type = col.map_or("rich-text", |c| c.column_type.as_str());
     let (is_title, rows) = column_menu_rows(ctx, menu);
@@ -466,6 +466,7 @@ pub(super) fn render_column_menu_at(
         ry += row_h;
     }
 
+    let mut submenu_rect = None;
     if menu.type_submenu_open && !is_title {
         let sub_w = 164.0_f32;
         let sub_types: Vec<(&str, &str)> = COLUMN_TYPES
@@ -484,6 +485,7 @@ pub(super) fn render_column_menu_at(
             .min((viewport.bottom() - 8.0 - sub_h).max(viewport.y + 8.0))
             .max(viewport.y + 8.0);
         let sub_rect = FlowRect::new(sub_x, sub_y, sub_w, sub_h);
+        submenu_rect = Some(sub_rect);
         prims.push(DatabasePrim::Quad {
             rect: sub_rect,
             fill: Some(ctx.palette.panel),
@@ -543,7 +545,7 @@ pub(super) fn render_column_menu_at(
         }
     }
 
-    input_rect
+    (input_rect, submenu_rect)
 }
 
 /// Paint horizontal select / multi-select tag pills inside a Table view cell.

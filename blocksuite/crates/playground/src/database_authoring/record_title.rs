@@ -167,7 +167,42 @@ impl PlaygroundView {
         else {
             return false;
         };
-        let Some(db) = self.database_snapshot_data(&block_id) else {
+        self.begin_calendar_event_inline_edit(
+            &block_id,
+            &row_id,
+            day_index,
+            Some(pos),
+            Some(window),
+            cx,
+        )
+    }
+
+    /// True when `block_id` currently has any floating database popover open.
+    pub(crate) fn database_block_has_popover(&self, block_id: &str) -> bool {
+        let st = self.flow.database_state.state_for(block_id);
+        let a = &st.authoring;
+        st.more_views_open
+            || a.column_menu.is_some()
+            || a.row_menu.is_some()
+            || a.lane_menu.is_some()
+            || a.toolbar_panel.is_some()
+            || a.active_cell
+                .as_ref()
+                .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select"))
+    }
+
+    /// Close any pending `RecordPeek` and start in-place title editing on the Calendar event
+    /// capsule `(row_id, day_index)` of `block_id`.
+    pub(crate) fn begin_calendar_event_inline_edit(
+        &mut self,
+        block_id: &str,
+        row_id: &str,
+        day_index: i64,
+        pos: Option<Point<Pixels>>,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(db) = self.database_snapshot_data(block_id) else {
             return false;
         };
         let Some(row) = db.rows.iter().find(|r| r.row_id == row_id) else {
@@ -179,10 +214,11 @@ impl PlaygroundView {
             .find(|c| c.column_type == "title")
             .map_or_else(|| "title".to_string(), |c| c.id.clone());
         self.close_database_record_sheet(cx);
-        let auth = self.flow.database_state.authoring_mut(&block_id);
+        self.database_drag = None;
+        let auth = self.flow.database_state.authoring_mut(block_id);
         auth.dismiss_popovers();
         auth.active_cell = Some(database::ActiveCellEditor {
-            row_id,
+            row_id: row_id.to_string(),
             column_id: title_col_id,
             col_type: "title".to_string(),
             draft: row.title.plain.clone(),
@@ -190,9 +226,13 @@ impl PlaygroundView {
             select_filter: String::new(),
             calendar_day_index: Some(day_index),
         });
-        self.editor_focus.focus(window, cx);
-        self.sync_database_authoring_input(Some(window), cx);
-        self.place_database_inline_caret_at_point(pos, window, cx);
+        if let Some(w) = window.as_deref_mut() {
+            self.editor_focus.focus(w, cx);
+        }
+        self.sync_database_authoring_input(window.as_deref_mut(), cx);
+        if let (Some(p), Some(w)) = (pos, window) {
+            self.place_database_inline_caret_at_point(p, w, cx);
+        }
         self.clear_database_hover(cx);
         cx.notify();
         true

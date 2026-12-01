@@ -153,9 +153,7 @@ pub(super) fn render_calendar_day_controls(
 
 /// Compute local midnight UTC epoch milliseconds for civil `day_index` using `offset_at_ms`.
 pub fn day_index_to_local_midnight_ms(day_index: i64, offset_at_ms: &dyn Fn(i64) -> i32) -> i64 {
-    let utc_midnight = day_index.saturating_mul(86_400_000);
-    let offset_min = offset_at_ms(utc_midnight);
-    utc_midnight.saturating_sub(i64::from(offset_min) * 60_000)
+    local_wall_ms_to_utc_ms(day_index.saturating_mul(86_400_000), offset_at_ms)
 }
 
 /// Convert local wall-clock epoch milliseconds (`day_index * 86_400_000 + time of day`) to a UTC
@@ -389,7 +387,42 @@ pub(crate) fn format_calendar_month_title(year: i32, month: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_calendar_month_title, local_wall_ms_to_utc_ms};
+    use super::{
+        day_index_to_local_midnight_ms, format_calendar_month_title, local_day_index,
+        local_wall_ms_to_utc_ms,
+    };
+
+    #[test]
+    fn day_index_to_local_midnight_preserves_day_across_sydney_dst_transitions() {
+        // Australia/Sydney 2026-2027: AEDT (+660) from 2026-10-03T16:00Z until 2027-04-03T16:00Z,
+        // AEST (+600) outside that window.
+        let sydney = |utc_ms: i64| {
+            if (1_791_043_200_000..1_806_768_000_000).contains(&utc_ms) {
+                660
+            } else {
+                600
+            }
+        };
+        let hour = 3_600_000_i64;
+        // (civil day index, expected local midnight UTC ms)
+        // 20729 = 2026-10-03 (AEST), 20730 = 2026-10-04 (spring-forward day), 20731 = 2026-10-05 (AEDT),
+        // 20912 = 2027-04-04 (fall-back day).
+        let cases = [
+            (20_729_i64, 20_729 * 86_400_000 - 10 * hour),
+            (20_730_i64, 20_730 * 86_400_000 - 10 * hour),
+            (20_731_i64, 20_731 * 86_400_000 - 11 * hour),
+            (20_912_i64, 20_912 * 86_400_000 - 11 * hour),
+        ];
+        for (day, want_utc) in cases {
+            let utc = day_index_to_local_midnight_ms(day, &sydney);
+            assert_eq!(utc, want_utc, "day={day}");
+            assert_eq!(
+                local_day_index(utc, &sydney),
+                day,
+                "local midnight must round-trip to civil day {day}"
+            );
+        }
+    }
 
     #[test]
     fn local_wall_time_resolves_new_york_dst_gap_forward_and_overlap_to_first_occurrence() {
