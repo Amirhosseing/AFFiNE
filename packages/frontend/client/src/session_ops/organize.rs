@@ -1,6 +1,8 @@
 //! Journal binding, favorites, and folder placement in the `db$docProperties` and `db$folders`
 //! workspace tables.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{Value, json};
 
 use affine_store::{
@@ -147,36 +149,7 @@ impl WorkspaceSession {
                 .and_then(|table| table.list_rows::<FolderRow>().ok())
                 .unwrap_or_default()
         };
-        let mut to_delete_folders = std::collections::BTreeSet::new();
-        to_delete_folders.insert(folder_id.to_string());
-        loop {
-            let mut added = false;
-            for row in &all_rows {
-                if row.folder_type == "folder"
-                    && row
-                        .parent_id
-                        .as_deref()
-                        .is_some_and(|pid| to_delete_folders.contains(pid))
-                    && to_delete_folders.insert(row.id.clone())
-                {
-                    added = true;
-                }
-            }
-            if !added {
-                break;
-            }
-        }
-        let target_ids: Vec<String> = all_rows
-            .iter()
-            .filter(|row| {
-                to_delete_folders.contains(&row.id)
-                    || row
-                        .parent_id
-                        .as_deref()
-                        .is_some_and(|pid| to_delete_folders.contains(pid))
-            })
-            .map(|row| row.id.clone())
-            .collect();
+        let target_ids = subtree_row_ids(&all_rows, folder_id);
         let mut deleted = Vec::with_capacity(target_ids.len());
         for row_id in target_ids {
             if self.soft_delete_folder_row(&row_id, now_ms)? {
@@ -184,5 +157,122 @@ impl WorkspaceSession {
             }
         }
         Ok(deleted)
+    }
+}
+
+/// Returns, in table order, the IDs of `folder_id`, of every folder below it, and of every row
+/// whose parent is one of those folders.
+///
+/// One pass indexes child folders by `parent_id`, and a walk from `folder_id` visits each folder
+/// once, so cycles end and the cost is `O(N log N)` for any tree shape or row order.
+fn subtree_row_ids(rows: &[FolderRow], folder_id: &str) -> Vec<String> {
+    let mut child_folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for row in rows {
+        if row.folder_type == "folder"
+            && let Some(parent_id) = row.parent_id.as_deref()
+        {
+            child_folders
+                .entry(parent_id)
+                .or_default()
+                .push(row.id.as_str());
+        }
+    }
+    let mut folders = BTreeSet::from([folder_id]);
+    let mut pending = vec![folder_id];
+    while let Some(parent_id) = pending.pop() {
+        for &child_id in child_folders.get(parent_id).into_iter().flatten() {
+            if folders.insert(child_id) {
+                pending.push(child_id);
+            }
+        }
+    }
+    rows.iter()
+        .filter(|row| {
+            folders.contains(row.id.as_str())
+                || row
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|parent_id| folders.contains(parent_id))
+        })
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, parent_id: Option<&str>, folder_type: &str) -> FolderRow {
+        FolderRow {
+            id: id.into(),
+            parent_id: parent_id.map(Into::into),
+            data: if folder_type == "doc" { "doc-1" } else { id }.into(),
+            folder_type: folder_type.into(),
+            index: "a0".into(),
+        }
+    }
+
+    #[test]
+    fn subtree_row_ids_cover_cycles_orphans_repeated_placements_and_unknown_roots() {
+        let cases: [(&str, Vec<FolderRow>, &str, &[&str]); 5] = [
+            (
+                "reverse-ordered chain",
+                vec![
+                    row("f3", Some("f2"), "folder"),
+                    row("l3", Some("f3"), "doc"),
+                    row("f2", Some("f1"), "folder"),
+                    row("f1", None, "folder"),
+                    row("other", None, "folder"),
+                ],
+                "f1",
+                &["f3", "l3", "f2", "f1"],
+            ),
+            (
+                "cycle",
+                vec![
+                    row("a", Some("b"), "folder"),
+                    row("b", Some("a"), "folder"),
+                    row("leaf", Some("b"), "doc"),
+                ],
+                "a",
+                &["a", "b", "leaf"],
+            ),
+            (
+                "orphan outside subtree",
+                vec![
+                    row("root", None, "folder"),
+                    row("orphan", Some("missing"), "folder"),
+                    row("orphan-leaf", Some("orphan"), "doc"),
+                ],
+                "root",
+                &["root"],
+            ),
+            (
+                "same doc placed in several folders",
+                vec![
+                    row("p", None, "folder"),
+                    row("c1", Some("p"), "folder"),
+                    row("c2", Some("p"), "folder"),
+                    row("link-1", Some("c1"), "doc"),
+                    row("link-2", Some("c2"), "doc"),
+                    row("link-out", None, "doc"),
+                    row("doc-child", Some("link-1"), "folder"),
+                ],
+                "p",
+                &["p", "c1", "c2", "link-1", "link-2"],
+            ),
+            (
+                "unknown start id",
+                vec![
+                    row("f1", None, "folder"),
+                    row("stray", Some("ghost"), "doc"),
+                ],
+                "ghost",
+                &["stray"],
+            ),
+        ];
+        for (name, rows, start, expected) in cases {
+            assert_eq!(subtree_row_ids(&rows, start), expected, "{name}");
+        }
     }
 }

@@ -70,6 +70,8 @@ impl FolderPlacement {
 pub struct FolderForest {
     revision: u64,
     folders: BTreeMap<String, FolderRow>,
+    /// Valid child folder IDs per parent (`None` for roots), sorted by `(index, id)`.
+    child_folder_ids: BTreeMap<Option<String>, Vec<String>>,
     folder_chains: BTreeMap<String, Vec<FolderSegment>>,
     placements_by_doc: BTreeMap<String, Vec<FolderPlacement>>,
     placements_by_link: BTreeMap<String, FolderPlacement>,
@@ -98,6 +100,20 @@ impl FolderForest {
                 folders.insert(row.id.clone(), row.clone());
                 folder_chains.insert(row.id.clone(), chain);
             }
+        }
+
+        let mut child_folder_ids: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+        for row in folders.values() {
+            child_folder_ids
+                .entry(row.parent_id.clone())
+                .or_default()
+                .push(row.id.clone());
+        }
+        for ids in child_folder_ids.values_mut() {
+            ids.sort_by(|a, b| {
+                let (a, b) = (&folders[a], &folders[b]);
+                a.index.cmp(&b.index).then_with(|| a.id.cmp(&b.id))
+            });
         }
 
         // Collect valid `"doc"` leaf links, deduplicating identical `(parent_id, doc_id)` pairs.
@@ -156,6 +172,7 @@ impl FolderForest {
         Self {
             revision,
             folders,
+            child_folder_ids,
             folder_chains,
             placements_by_doc,
             placements_by_link,
@@ -198,13 +215,12 @@ impl FolderForest {
 
     /// Return direct child folders of `parent_id` (`None` for root folders) sorted by `(index, id)`.
     pub fn child_folders(&self, parent_id: Option<&str>) -> Vec<&FolderRow> {
-        let mut children: Vec<&FolderRow> = self
-            .folders
-            .values()
-            .filter(|r| r.parent_id.as_deref() == parent_id)
-            .collect();
-        children.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.id.cmp(&b.id)));
-        children
+        self.child_folder_ids
+            .get(&parent_id.map(str::to_owned))
+            .into_iter()
+            .flatten()
+            .map(|id| &self.folders[id])
+            .collect()
     }
 
     /// True pre-order DFS traversal of the sanitized folder tree with exact depth (`0, 1, 2, ...`).

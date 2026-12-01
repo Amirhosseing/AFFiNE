@@ -198,12 +198,15 @@ fn delete_draft_snapshot_failure_rolls_back_state_and_preserves_blobs() {
             self.inner.load_snapshot()
         }
 
-        fn save_snapshot(&mut self, snapshot: &DraftStoreSnapshot) -> DraftStoreResult<()> {
+        fn commit(
+            &mut self,
+            delta: &DraftStoreDelta,
+        ) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
             if self.fail_next_save {
                 self.fail_next_save = false;
                 return Err(DraftStoreError::Backend("simulated disk full".into()));
             }
-            self.inner.save_snapshot(snapshot)
+            self.inner.commit(delta)
         }
 
         fn put_blob(&mut self, hash: &ContentHash, bytes: &[u8]) -> DraftStoreResult<()> {
@@ -285,7 +288,10 @@ fn gc_second_snapshot_failure_reopen_reattaches_and_restores_missing_blob() {
             self.inner.load_snapshot()
         }
 
-        fn save_snapshot(&mut self, snapshot: &DraftStoreSnapshot) -> DraftStoreResult<()> {
+        fn commit(
+            &mut self,
+            delta: &DraftStoreDelta,
+        ) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
             if let Some(remaining) = self.fail_on_save_countdown.as_mut() {
                 if *remaining == 0 {
                     self.fail_on_save_countdown = None;
@@ -295,7 +301,7 @@ fn gc_second_snapshot_failure_reopen_reattaches_and_restores_missing_blob() {
                 }
                 *remaining -= 1;
             }
-            self.inner.save_snapshot(snapshot)
+            self.inner.commit(delta)
         }
 
         fn put_blob(&mut self, hash: &ContentHash, bytes: &[u8]) -> DraftStoreResult<()> {
@@ -379,14 +385,17 @@ fn import_one_way_rolls_back_on_second_blob_or_snapshot_failure_and_retries_clea
             self.inner.load_snapshot()
         }
 
-        fn save_snapshot(&mut self, snapshot: &DraftStoreSnapshot) -> DraftStoreResult<()> {
+        fn commit(
+            &mut self,
+            delta: &DraftStoreDelta,
+        ) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
             if self.fail_next_save {
                 self.fail_next_save = false;
                 return Err(DraftStoreError::Backend(
                     "simulated final import snapshot failure".into(),
                 ));
             }
-            self.inner.save_snapshot(snapshot)
+            self.inner.commit(delta)
         }
 
         fn put_blob(&mut self, hash: &ContentHash, bytes: &[u8]) -> DraftStoreResult<()> {
@@ -528,7 +537,7 @@ fn disk_backend_atomic_sync_and_corrupt_blob_sha256_healing() {
     );
     assert_eq!(store.read_attachment(&hash).unwrap(), payload);
 
-    // Concurrent multi-thread `save_snapshot` calls use unique per-save temp files and never corrupt JSON.
+    // Independent handles append to the same log.
     let handles: Vec<_> = (0..8)
         .map(|idx| {
             let dir_clone = dir.clone();
@@ -551,7 +560,219 @@ fn disk_backend_atomic_sync_and_corrupt_blob_sha256_healing() {
         h.join().unwrap();
     }
     let reopened = ComposerDraftStore::open(DiskDraftBackend::open(&dir).unwrap()).unwrap();
-    assert!(!reopened.list_drafts().is_empty());
+    assert_eq!(reopened.draft_count(), 9);
+    for idx in 0..8 {
+        assert!(reopened.get_draft(&format!("concurrent-{idx}")).is_some());
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn disk_compaction_preserves_peer_drafts_and_refreshes_the_writer() {
+    let dir = std::env::temp_dir().join(format!("affine-draft-peer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let open = || ComposerDraftStore::open(DiskDraftBackend::open(&dir).unwrap()).unwrap();
+    let log_path = dir.join("composer-drafts.log");
+
+    let mut writer = open();
+    let mut peer = open();
+    peer.upsert_draft("peer", "ws", None, "Peer", "Kept", 1)
+        .unwrap();
+    writer
+        .upsert_draft("mine", "ws", None, "Mine", "Body", 2)
+        .unwrap();
+    let before = open();
+    assert!(before.get_draft("peer").is_some());
+    assert!(before.get_draft("mine").is_some());
+    assert!(std::fs::metadata(&log_path).unwrap().len() > 0);
+
+    // Leave a torn record before the write that compacts the log.
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .unwrap()
+        .write_all(b"\n{\"drafts\":")
+        .unwrap();
+    writer
+        .upsert_draft("mine", "ws", None, "Mine", "x".repeat(300_000), 3)
+        .unwrap();
+    assert!(writer.get_draft("peer").is_some());
+    assert_eq!(writer.state, open().state);
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+
+    // The peer draft now comes from the snapshot. Add a peer draft to the log as well.
+    peer.upsert_draft("new", "ws", None, "New", "Kept", 4)
+        .unwrap();
+    writer
+        .upsert_draft("mine", "ws", None, "Mine", "y".repeat(400_000), 5)
+        .unwrap();
+    assert!(writer.get_draft("peer").is_some());
+    assert!(writer.get_draft("new").is_some());
+    assert_eq!(writer.state, open().state);
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn disk_compaction_keeps_the_last_update_or_delete_for_the_same_key() {
+    for delete_last in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "affine-draft-order-{delete_last}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || ComposerDraftStore::open(DiskDraftBackend::open(&dir).unwrap()).unwrap();
+        let mut writer = open();
+        writer
+            .upsert_draft("shared", "ws", None, "Original", "Body", 1)
+            .unwrap();
+        let mut peer = open();
+        let update = |store: &mut ComposerDraftStore<DiskDraftBackend>| {
+            store
+                .upsert_draft("shared", "ws", None, "Updated", "Body", 2)
+                .unwrap();
+        };
+        if delete_last {
+            update(&mut writer);
+            peer.delete_draft("shared").unwrap();
+        } else {
+            writer.delete_draft("shared").unwrap();
+            update(&mut peer);
+        }
+        let expected = if delete_last { None } else { Some("Updated") };
+        let title = |store: &ComposerDraftStore<DiskDraftBackend>| {
+            store.get_draft("shared").map(|draft| draft.title.clone())
+        };
+        assert_eq!(title(&open()).as_deref(), expected);
+        writer
+            .upsert_draft("trigger", "ws", None, "Trigger", "x".repeat(300_000), 3)
+            .unwrap();
+        assert_eq!(title(&writer).as_deref(), expected);
+        assert_eq!(writer.state, open().state);
+        assert_eq!(
+            std::fs::metadata(dir.join("composer-drafts.log"))
+                .unwrap()
+                .len(),
+            0
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Memory backend whose next commit fails, for rollback checks on every mutation.
+#[derive(Clone, Debug)]
+struct FailNextCommitBackend {
+    inner: MemoryDraftBackend,
+    fail_next_commit: bool,
+}
+
+impl DraftStorageBackend for FailNextCommitBackend {
+    fn namespace(&self) -> &str {
+        self.inner.namespace()
+    }
+
+    fn load_snapshot(&self) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
+        self.inner.load_snapshot()
+    }
+
+    fn commit(&mut self, delta: &DraftStoreDelta) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
+        if std::mem::take(&mut self.fail_next_commit) {
+            return Err(DraftStoreError::Backend("simulated commit failure".into()));
+        }
+        self.inner.commit(delta)
+    }
+
+    fn put_blob(&mut self, hash: &ContentHash, bytes: &[u8]) -> DraftStoreResult<()> {
+        self.inner.put_blob(hash, bytes)
+    }
+
+    fn get_blob(&self, hash: &ContentHash) -> DraftStoreResult<Option<Vec<u8>>> {
+        self.inner.get_blob(hash)
+    }
+
+    fn delete_blob(&mut self, hash: &ContentHash) -> DraftStoreResult<bool> {
+        self.inner.delete_blob(hash)
+    }
+}
+
+#[test]
+fn failed_commit_restores_state_for_upsert_attach_delete_and_import() {
+    type Op = fn(&mut ComposerDraftStore<FailNextCommitBackend>) -> DraftStoreResult<()>;
+    let cases: [(&str, Op); 5] = [
+        ("upsert existing", |s| {
+            s.upsert_draft("d1", "ws-1", None, "Edited", "Edited body", 500)
+                .map(drop)
+        }),
+        ("upsert new", |s| {
+            s.upsert_draft("d9", "ws-1", None, "New", "New body", 500)
+                .map(drop)
+        }),
+        ("attach new blob", |s| {
+            s.attach_bytes("d2", "n.png", "image/png", b"new-bytes", 500)
+                .map(drop)
+        }),
+        ("delete draft", |s| s.delete_draft("d1").map(drop)),
+        ("import", |s| {
+            let source = WebDesktopLegacyDraftImporter::new(
+                "https://app.affine.pro",
+                vec![LegacyDraftRecord {
+                    source_key: "web-1".into(),
+                    workspace_id: "ws-1".into(),
+                    target_doc_id: None,
+                    title: "Imported".into(),
+                    body_markdown: "Imported body".into(),
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                    attachments: vec![LegacyDraftAttachment {
+                        filename: "s.png".into(),
+                        mime_type: "image/png".into(),
+                        bytes: b"shared".to_vec(),
+                    }],
+                }],
+            );
+            s.import_one_way(&source).map(drop)
+        }),
+    ];
+    for (name, op) in cases {
+        let backend = FailNextCommitBackend {
+            inner: MemoryDraftBackend::new("local://rollback-drafts").unwrap(),
+            fail_next_commit: false,
+        };
+        let mut store = ComposerDraftStore::open(backend).unwrap();
+        store
+            .upsert_draft("d1", "ws-1", None, "Draft 1", "Body 1", 100)
+            .unwrap();
+        store
+            .upsert_draft("d2", "ws-1", None, "Draft 2", "Body 2", 200)
+            .unwrap();
+        store
+            .attach_bytes("d1", "s.png", "image/png", b"shared", 110)
+            .unwrap();
+        let before = store.state.clone();
+        let blobs_before = store.backend().inner.blob_count();
+
+        store.backend.fail_next_commit = true;
+        assert!(
+            op(&mut store).is_err(),
+            "{name}: commit failure must surface"
+        );
+        assert_eq!(store.state, before, "{name}: memory state must roll back");
+        assert_eq!(
+            store.backend().inner.blob_count(),
+            blobs_before,
+            "{name}: blobs written for the failed commit must be removed"
+        );
+        let reopened = ComposerDraftStore::open(store.backend().clone()).unwrap();
+        assert_eq!(reopened.state, before, "{name}: persisted state must match");
+
+        op(&mut store).unwrap();
+        let reopened = ComposerDraftStore::open(store.backend().clone()).unwrap();
+        assert_eq!(reopened.state, store.state, "{name}: retry must persist");
+    }
 }

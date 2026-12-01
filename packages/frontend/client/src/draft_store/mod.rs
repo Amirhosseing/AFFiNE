@@ -109,6 +109,57 @@ pub struct DraftStoreSnapshot {
     pub imported_sources: BTreeSet<String>,
 }
 
+/// Keyed change set that [`DraftStorageBackend::commit`] persists atomically.
+///
+/// A `None` value removes the draft or attachment record. Every entry holds an absolute value,
+/// so a replay of a delta that a snapshot already contains does not change the snapshot.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftStoreDelta {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drafts: BTreeMap<String, Option<ComposerDraft>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attachments: BTreeMap<ContentHash, Option<AttachmentMeta>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub imported_sources: BTreeSet<String>,
+}
+
+impl DraftStoreDelta {
+    pub fn is_empty(&self) -> bool {
+        self.drafts.is_empty() && self.attachments.is_empty() && self.imported_sources.is_empty()
+    }
+
+    /// Applies every entry of the delta to `snapshot`.
+    pub fn apply_to(&self, snapshot: &mut DraftStoreSnapshot) {
+        for (draft_id, draft) in &self.drafts {
+            match draft {
+                Some(draft) => snapshot.drafts.insert(draft_id.clone(), draft.clone()),
+                None => snapshot.drafts.remove(draft_id),
+            };
+        }
+        for (hash, meta) in &self.attachments {
+            match meta {
+                Some(meta) => snapshot.attachments.insert(hash.clone(), meta.clone()),
+                None => snapshot.attachments.remove(hash),
+            };
+        }
+        snapshot
+            .imported_sources
+            .extend(self.imported_sources.iter().cloned());
+    }
+
+    /// Returns the staged attachment record for `hash`, seeded from `base` on first access.
+    fn attachment_mut(
+        &mut self,
+        base: &DraftStoreSnapshot,
+        hash: &ContentHash,
+    ) -> &mut Option<AttachmentMeta> {
+        self.attachments
+            .entry(hash.clone())
+            .or_insert_with(|| base.attachments.get(hash).cloned())
+    }
+}
+
 /// Pluggable persistence backend for [`ComposerDraftStore`].
 pub trait DraftStorageBackend {
     /// Physical namespace identifier (e.g. `local://composer-drafts` or filesystem path).
@@ -117,8 +168,8 @@ pub trait DraftStorageBackend {
     /// Load the latest persisted metadata snapshot.
     fn load_snapshot(&self) -> DraftStoreResult<Option<DraftStoreSnapshot>>;
 
-    /// Persist metadata snapshot atomically.
-    fn save_snapshot(&mut self, snapshot: &DraftStoreSnapshot) -> DraftStoreResult<()>;
+    /// Persist `delta` atomically. Return the latest full state if the backend reloads it.
+    fn commit(&mut self, delta: &DraftStoreDelta) -> DraftStoreResult<Option<DraftStoreSnapshot>>;
 
     /// Store raw attachment bytes under their SHA-256 content hash.
     fn put_blob(&mut self, hash: &ContentHash, bytes: &[u8]) -> DraftStoreResult<()>;
@@ -131,6 +182,8 @@ pub trait DraftStorageBackend {
 }
 
 mod backends;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod disk_tests;
 mod importers;
 #[cfg(test)]
 mod tests;
@@ -226,6 +279,17 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
             .ok_or_else(|| DraftStoreError::AttachmentNotFound(hash.as_str().to_string()))
     }
 
+    /// Update the in-memory state after the backend accepts the change.
+    fn commit(&mut self, delta: DraftStoreDelta) -> DraftStoreResult<()> {
+        if !delta.is_empty() {
+            match self.backend.commit(&delta)? {
+                Some(snapshot) => self.state = snapshot,
+                None => delta.apply_to(&mut self.state),
+            }
+        }
+        Ok(())
+    }
+
     /// Create or update a local draft (preserving existing attachment references).
     pub fn upsert_draft(
         &mut self,
@@ -237,32 +301,30 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
         now_ms: i64,
     ) -> DraftStoreResult<ComposerDraft> {
         let draft_id = draft_id.into();
-        let mut next_state = self.state.clone();
-        let entry = if let Some(existing) = next_state.drafts.get_mut(&draft_id) {
-            existing.workspace_id = workspace_id.into();
-            existing.target_doc_id = target_doc_id;
-            existing.title = title.into();
-            existing.body_markdown = body_markdown.into();
-            existing.updated_at_ms = now_ms;
-            existing.clone()
-        } else {
-            let created = ComposerDraft {
-                draft_id: draft_id.clone(),
-                workspace_id: workspace_id.into(),
-                target_doc_id,
-                title: title.into(),
-                body_markdown: body_markdown.into(),
-                attachment_hashes: Vec::new(),
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-                imported_from: None,
+        let (attachment_hashes, created_at_ms, imported_from) =
+            match self.state.drafts.get(&draft_id) {
+                Some(existing) => (
+                    existing.attachment_hashes.clone(),
+                    existing.created_at_ms,
+                    existing.imported_from.clone(),
+                ),
+                None => (Vec::new(), now_ms, None),
             };
-            next_state.drafts.insert(draft_id, created.clone());
-            created
+        let draft = ComposerDraft {
+            draft_id: draft_id.clone(),
+            workspace_id: workspace_id.into(),
+            target_doc_id,
+            title: title.into(),
+            body_markdown: body_markdown.into(),
+            attachment_hashes,
+            created_at_ms,
+            updated_at_ms: now_ms,
+            imported_from,
         };
-        self.backend.save_snapshot(&next_state)?;
-        self.state = next_state;
-        Ok(entry)
+        let mut delta = DraftStoreDelta::default();
+        delta.drafts.insert(draft_id, Some(draft.clone()));
+        self.commit(delta)?;
+        Ok(draft)
     }
 
     /// Attach bytes to a draft using SHA-256 content addressing and deduplication.
@@ -276,14 +338,16 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
         bytes: &[u8],
         now_ms: i64,
     ) -> DraftStoreResult<(ContentHash, bool)> {
-        if !self.state.drafts.contains_key(draft_id) {
+        let Some(draft) = self.state.drafts.get(draft_id) else {
             return Err(DraftStoreError::DraftNotFound(draft_id.to_string()));
-        }
+        };
         let hash = ContentHash::of_bytes(bytes);
-        let already_attached = self.state.drafts[draft_id]
-            .attachment_hashes
-            .iter()
-            .any(|h| h == &hash);
+        let attached_draft = (!draft.attachment_hashes.contains(&hash)).then(|| {
+            let mut draft = draft.clone();
+            draft.attachment_hashes.push(hash.clone());
+            draft.updated_at_ms = now_ms;
+            draft
+        });
 
         let blob_present = self.backend.get_blob(&hash)?.is_some();
         let had_live_meta = self
@@ -296,70 +360,59 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
             self.backend.put_blob(&hash, bytes)?;
         }
 
-        let mut next_state = self.state.clone();
-        let filename = filename.into();
-        let mime_type = mime_type.into();
-        match next_state.attachments.get_mut(&hash) {
-            Some(meta) => {
-                if meta.ref_count == 0 {
-                    meta.mime_type = mime_type;
-                    meta.filename = filename;
-                    meta.byte_len = bytes.len();
-                }
-            }
-            None => {
-                next_state.attachments.insert(
-                    hash.clone(),
-                    AttachmentMeta {
-                        hash: hash.clone(),
-                        mime_type,
-                        filename,
-                        byte_len: bytes.len(),
-                        ref_count: 0,
-                    },
-                );
-            }
+        let mut delta = DraftStoreDelta::default();
+        let mut meta = self
+            .state
+            .attachments
+            .get(&hash)
+            .cloned()
+            .unwrap_or_else(|| AttachmentMeta {
+                hash: hash.clone(),
+                mime_type: String::new(),
+                filename: String::new(),
+                byte_len: 0,
+                ref_count: 0,
+            });
+        if meta.ref_count == 0 {
+            meta.mime_type = mime_type.into();
+            meta.filename = filename.into();
+            meta.byte_len = bytes.len();
         }
-
-        if !already_attached {
-            if let Some(meta) = next_state.attachments.get_mut(&hash) {
-                meta.ref_count += 1;
-            }
-            if let Some(draft) = next_state.drafts.get_mut(draft_id) {
-                draft.attachment_hashes.push(hash.clone());
-                draft.updated_at_ms = now_ms;
-            }
+        if let Some(draft) = attached_draft {
+            meta.ref_count += 1;
+            delta.drafts.insert(draft_id.to_string(), Some(draft));
         }
+        delta.attachments.insert(hash.clone(), Some(meta));
 
-        if let Err(err) = self.backend.save_snapshot(&next_state) {
+        if let Err(err) = self.commit(delta) {
             if !blob_present && !had_live_meta {
                 let _ = self.backend.delete_blob(&hash);
             }
             return Err(err);
         }
-        self.state = next_state;
         Ok((hash, was_deduplicated))
     }
 
-    /// Delete a draft, persist the updated snapshot first, and then GC unreferenced blobs.
+    /// Delete a draft, persist the change first, and then GC unreferenced blobs.
     ///
-    /// Committing the metadata snapshot before deleting unreferenced blobs ensures that if
-    /// `save_snapshot` fails, both `self.state` and all attachment blobs remain untouched so no
-    /// persisted draft can ever be left with dangling attachment hashes.
+    /// Committing the metadata before deleting unreferenced blobs ensures that if the commit
+    /// fails, both `self.state` and all attachment blobs remain untouched so no persisted draft
+    /// can ever be left with dangling attachment hashes.
     ///
     /// Returns the number of unreferenced attachment blobs reclaimed.
     pub fn delete_draft(&mut self, draft_id: &str) -> DraftStoreResult<usize> {
-        let mut next_state = self.state.clone();
-        let Some(removed) = next_state.drafts.remove(draft_id) else {
+        let Some(removed) = self.state.drafts.get(draft_id) else {
             return Err(DraftStoreError::DraftNotFound(draft_id.to_string()));
         };
-        for hash in removed.attachment_hashes {
-            if let Some(meta) = next_state.attachments.get_mut(&hash) {
+        let mut delta = DraftStoreDelta::default();
+        for hash in &removed.attachment_hashes {
+            if let Some(meta) = delta.attachment_mut(&self.state, hash) {
                 meta.ref_count = meta.ref_count.saturating_sub(1);
             }
         }
-        self.backend.save_snapshot(&next_state)?;
-        self.state = next_state;
+        delta.attachments.retain(|_, meta| meta.is_some());
+        delta.drafts.insert(draft_id.to_string(), None);
+        self.commit(delta)?;
         self.gc_unreferenced_attachments()
     }
 
@@ -373,19 +426,14 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
             .map(|(h, _)| h.clone())
             .collect();
         let mut reclaimed = 0usize;
-        let mut next_state = self.state.clone();
+        let mut delta = DraftStoreDelta::default();
         for hash in dead {
             if self.backend.delete_blob(&hash)? {
-                next_state.attachments.remove(&hash);
                 reclaimed += 1;
-            } else {
-                next_state.attachments.remove(&hash);
             }
+            delta.attachments.insert(hash, None);
         }
-        if next_state.attachments.len() != self.state.attachments.len() {
-            self.backend.save_snapshot(&next_state)?;
-            self.state = next_state;
-        }
+        self.commit(delta)?;
         Ok(reclaimed)
     }
 
@@ -393,8 +441,8 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
     ///
     /// Re-running the same source skips already-imported records without duplicating drafts
     /// or inflating attachment reference counts. Candidate drafts, attachment reference counts,
-    /// and import fingerprints are staged on a copy and published to `self.state` only after
-    /// `save_snapshot` succeeds.
+    /// and import fingerprints are staged in one delta and published to `self.state` only after
+    /// the backend commits it.
     pub fn import_one_way(
         &mut self,
         source: &dyn DraftImportSource,
@@ -402,13 +450,15 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
         let origin = source.origin_id().to_string();
         let records = source.collect_drafts()?;
         let mut report = DraftImportReport::default();
-        let mut next_state = self.state.clone();
         let mut newly_written_blobs: Vec<ContentHash> = Vec::new();
 
-        let step_result: DraftStoreResult<()> = (|| {
+        let staged: DraftStoreResult<DraftStoreDelta> = (|| {
+            let mut delta = DraftStoreDelta::default();
             for rec in records {
                 let fingerprint = format!("{origin}::{}", rec.source_key);
-                if next_state.imported_sources.contains(&fingerprint) {
+                if self.state.imported_sources.contains(&fingerprint)
+                    || delta.imported_sources.contains(&fingerprint)
+                {
                     report.skipped_already_imported += 1;
                     continue;
                 }
@@ -445,7 +495,8 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
                             newly_written_blobs.push(hash.clone());
                         }
                     }
-                    if let Some(meta) = next_state.attachments.get_mut(&hash) {
+                    let staged_meta = delta.attachment_mut(&self.state, &hash);
+                    if let Some(meta) = staged_meta.as_mut() {
                         let had_live_ref = meta.ref_count > 0 && blob_present;
                         if meta.ref_count == 0 {
                             meta.mime_type = att.mime_type;
@@ -459,38 +510,31 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
                             report.stored_attachments += 1;
                         }
                     } else {
-                        next_state.attachments.insert(
-                            hash.clone(),
-                            AttachmentMeta {
-                                hash: hash.clone(),
-                                mime_type: att.mime_type,
-                                filename: att.filename,
-                                byte_len: att.bytes.len(),
-                                ref_count: 1,
-                            },
-                        );
+                        *staged_meta = Some(AttachmentMeta {
+                            hash: hash.clone(),
+                            mime_type: att.mime_type,
+                            filename: att.filename,
+                            byte_len: att.bytes.len(),
+                            ref_count: 1,
+                        });
                         report.stored_attachments += 1;
                     }
                     draft.attachment_hashes.push(hash);
                 }
 
-                next_state.drafts.insert(draft_id, draft);
-                next_state.imported_sources.insert(fingerprint);
+                delta.drafts.insert(draft_id, Some(draft));
+                delta.imported_sources.insert(fingerprint);
                 report.imported_drafts += 1;
             }
-
-            self.backend.save_snapshot(&next_state)?;
-            Ok(())
+            Ok(delta)
         })();
 
-        if let Err(err) = step_result {
+        if let Err(err) = staged.and_then(|delta| self.commit(delta)) {
             for hash in newly_written_blobs {
                 let _ = self.backend.delete_blob(&hash);
             }
             return Err(err);
         }
-
-        self.state = next_state;
         Ok(report)
     }
 }

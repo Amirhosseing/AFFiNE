@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    ContentHash, DraftStorageBackend, DraftStoreError, DraftStoreResult, DraftStoreSnapshot,
+    ContentHash, DraftStorageBackend, DraftStoreDelta, DraftStoreError, DraftStoreResult,
+    DraftStoreSnapshot,
 };
 
 /// Deterministic in-memory backend (used on `wasm32` and in tests).
@@ -49,9 +50,13 @@ impl DraftStorageBackend for MemoryDraftBackend {
         Ok(self.snapshot.clone())
     }
 
-    fn save_snapshot(&mut self, snapshot: &DraftStoreSnapshot) -> DraftStoreResult<()> {
-        self.snapshot = Some(snapshot.clone());
-        Ok(())
+    fn commit(&mut self, delta: &DraftStoreDelta) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
+        let snapshot = self.snapshot.get_or_insert_with(|| DraftStoreSnapshot {
+            namespace: self.namespace.clone(),
+            ..DraftStoreSnapshot::default()
+        });
+        delta.apply_to(snapshot);
+        Ok(None)
     }
 
     fn put_blob(&mut self, hash: &ContentHash, bytes: &[u8]) -> DraftStoreResult<()> {
@@ -113,7 +118,23 @@ fn write_synced_atomic(
     Ok(())
 }
 
-/// Native filesystem backend storing drafts in an isolated directory (`composer-drafts.json` + `blobs/<sha256>`).
+/// Smallest commit log that the disk backend folds into `composer-drafts.json`.
+#[cfg(not(target_family = "wasm"))]
+const COMPACT_MIN_LOG_BYTES: u64 = 256 * 1024;
+
+#[cfg(not(target_family = "wasm"))]
+fn backend_err(err: impl std::fmt::Display) -> DraftStoreError {
+    DraftStoreError::Backend(err.to_string())
+}
+
+/// Native filesystem backend storing drafts in an isolated directory.
+///
+/// `composer-drafts.json` holds a full [`DraftStoreSnapshot`] and `composer-drafts.log` holds
+/// one JSON [`DraftStoreDelta`] per line, committed after it. A commit appends one line and
+/// syncs it, so it writes the touched records only. When the log grows past the snapshot (and
+/// past [`COMPACT_MIN_LOG_BYTES`]), the backend writes a new snapshot and empties the log, so
+/// the full rewrite occurs once per snapshot-sized volume of commits. A directory without a log
+/// (the single-file layout) loads as the snapshot alone.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug)]
 pub struct DiskDraftBackend {
@@ -127,8 +148,7 @@ impl DiskDraftBackend {
         let root_dir = root_dir.into();
         let namespace = root_dir.to_string_lossy().into_owned();
         validate_isolated_namespace(&namespace)?;
-        std::fs::create_dir_all(root_dir.join("blobs"))
-            .map_err(|e| DraftStoreError::Backend(e.to_string()))?;
+        std::fs::create_dir_all(root_dir.join("blobs")).map_err(backend_err)?;
         Ok(Self {
             root_dir,
             namespace,
@@ -143,6 +163,10 @@ impl DiskDraftBackend {
         self.root_dir.join("composer-drafts.json")
     }
 
+    fn log_path(&self) -> std::path::PathBuf {
+        self.root_dir.join("composer-drafts.log")
+    }
+
     fn blob_path(&self, hash: &ContentHash) -> DraftStoreResult<std::path::PathBuf> {
         let raw = hash.as_str();
         if !ContentHash::is_valid_hex(raw)
@@ -154,6 +178,57 @@ impl DiskDraftBackend {
         }
         Ok(self.root_dir.join("blobs").join(raw))
     }
+
+    /// Writes `next` as the new snapshot and then empties the log.
+    ///
+    /// A crash between the two steps leaves log lines that the snapshot already contains, and
+    /// their replay does not change it.
+    fn compact(&self, next: &DraftStoreSnapshot, log: &std::fs::File) -> DraftStoreResult<()> {
+        let tmp = self
+            .root_dir
+            .join(unique_tmp_filename("composer-drafts.json"));
+        write_synced_atomic(&tmp, &self.snapshot_path(), |file| {
+            use std::io::Write as _;
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer(&mut writer, next)?;
+            writer.flush()
+        })?;
+        log.set_len(0)
+            .and_then(|()| log.sync_data())
+            .map_err(backend_err)
+    }
+
+    /// Reads the snapshot and replays all valid log lines while the caller holds the log lock.
+    fn read_snapshot(
+        &self,
+        log: Option<&std::fs::File>,
+    ) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let base = match std::fs::read(self.snapshot_path()) {
+            Ok(raw) => Some(serde_json::from_slice(&raw).map_err(backend_err)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(backend_err(err)),
+        };
+        let mut bytes = Vec::new();
+        if let Some(mut log) = log {
+            log.seek(SeekFrom::Start(0)).map_err(backend_err)?;
+            log.read_to_end(&mut bytes).map_err(backend_err)?;
+        }
+        if base.is_none() && bytes.is_empty() {
+            return Ok(None);
+        }
+        let mut snapshot = base.unwrap_or_else(|| DraftStoreSnapshot {
+            namespace: self.namespace.clone(),
+            ..DraftStoreSnapshot::default()
+        });
+        for line in bytes.split(|&b| b == b'\n') {
+            if let Ok(delta) = serde_json::from_slice::<DraftStoreDelta>(line) {
+                delta.apply_to(&mut snapshot);
+            }
+        }
+        Ok(Some(snapshot))
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -163,27 +238,52 @@ impl DraftStorageBackend for DiskDraftBackend {
     }
 
     fn load_snapshot(&self) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
-        let path = self.snapshot_path();
-        if !path.exists() {
-            return Ok(None);
+        match std::fs::File::open(self.log_path()) {
+            Ok(log) => {
+                log.lock_shared().map_err(backend_err)?;
+                self.read_snapshot(Some(&log))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => self.read_snapshot(None),
+            Err(err) => Err(backend_err(err)),
         }
-        let raw =
-            std::fs::read_to_string(&path).map_err(|e| DraftStoreError::Backend(e.to_string()))?;
-        let parsed =
-            serde_json::from_str(&raw).map_err(|e| DraftStoreError::Backend(e.to_string()))?;
-        Ok(Some(parsed))
     }
 
-    fn save_snapshot(&mut self, snapshot: &DraftStoreSnapshot) -> DraftStoreResult<()> {
-        let tmp = self
-            .root_dir
-            .join(unique_tmp_filename("composer-drafts.json"));
-        write_synced_atomic(&tmp, &self.snapshot_path(), |file| {
-            use std::io::Write as _;
-            let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, snapshot)?;
-            writer.flush()
-        })
+    /// Appends one synced line. The exclusive lock protects the append and any compaction.
+    fn commit(&mut self, delta: &DraftStoreDelta) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        let mut line = vec![b'\n'];
+        serde_json::to_writer(&mut line, delta).map_err(backend_err)?;
+        line.push(b'\n');
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.log_path())
+            .map_err(backend_err)?;
+        log.lock().map_err(backend_err)?;
+        let prior_len = log.seek(SeekFrom::End(0)).map_err(backend_err)?;
+        if let Err(err) = log.write_all(&line).and_then(|()| log.sync_data()) {
+            let _ = log.set_len(prior_len);
+            return Err(backend_err(err));
+        }
+        #[cfg(unix)]
+        if prior_len == 0
+            && let Ok(dir) = std::fs::File::open(&self.root_dir)
+        {
+            let _ = dir.sync_all();
+        }
+        let log_len = prior_len + line.len() as u64;
+        let snapshot_len = std::fs::metadata(self.snapshot_path()).map_or(0, |m| m.len());
+        if log_len > snapshot_len.max(COMPACT_MIN_LOG_BYTES)
+            && let Ok(Some(snapshot)) = self.read_snapshot(Some(&log))
+        {
+            // The synced line is already in the replay. Keep it durable if compaction fails.
+            let _ = self.compact(&snapshot, &log);
+            return Ok(Some(snapshot));
+        }
+        Ok(None)
     }
 
     fn put_blob(&mut self, hash: &ContentHash, bytes: &[u8]) -> DraftStoreResult<()> {
@@ -214,7 +314,7 @@ impl DraftStorageBackend for DiskDraftBackend {
         if !path.exists() {
             return Ok(None);
         }
-        let bytes = std::fs::read(&path).map_err(|e| DraftStoreError::Backend(e.to_string()))?;
+        let bytes = std::fs::read(&path).map_err(backend_err)?;
         if ContentHash::of_bytes(&bytes) != *hash {
             let _ = std::fs::remove_file(&path);
             return Ok(None);
@@ -227,7 +327,7 @@ impl DraftStorageBackend for DiskDraftBackend {
         if !path.exists() {
             return Ok(false);
         }
-        std::fs::remove_file(&path).map_err(|e| DraftStoreError::Backend(e.to_string()))?;
+        std::fs::remove_file(&path).map_err(backend_err)?;
         Ok(true)
     }
 }
@@ -269,11 +369,11 @@ impl DraftStorageBackend for LocalDraftBackend {
         }
     }
 
-    fn save_snapshot(&mut self, snapshot: &DraftStoreSnapshot) -> DraftStoreResult<()> {
+    fn commit(&mut self, delta: &DraftStoreDelta) -> DraftStoreResult<Option<DraftStoreSnapshot>> {
         match self {
-            Self::Memory(b) => b.save_snapshot(snapshot),
+            Self::Memory(b) => b.commit(delta),
             #[cfg(not(target_family = "wasm"))]
-            Self::Disk(b) => b.save_snapshot(snapshot),
+            Self::Disk(b) => b.commit(delta),
             Self::Unavailable { reason, .. } => Err(DraftStoreError::Backend(reason.clone())),
         }
     }
