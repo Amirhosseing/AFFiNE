@@ -640,6 +640,16 @@ impl FlowInput<'_> {
         self.utc_offset_at
             .map_or(self.utc_offset_minutes, |f| f(utc_ms))
     }
+
+    /// The logical start alignment of [`FlowInput::direction`], which blocks without their own
+    /// `prop:textAlign` inherit.
+    pub(super) fn start_align(&self) -> blocksuite_playground_doc::read::TextAlign {
+        use blocksuite_playground_doc::read::TextAlign;
+        match self.direction {
+            ui::Direction::Ltr => TextAlign::Left,
+            ui::Direction::Rtl => TextAlign::Right,
+        }
+    }
 }
 
 /// Counters of the latest [`BlockFlow::layout`] pass.

@@ -32,6 +32,22 @@ impl PlaygroundView {
             .map(|b| b.block_id.as_str())
     }
 
+    /// Single selected `EmbedLinkedDoc`, `EmbedSyncedDoc`, or `ExternalEmbed` block id in Page mode.
+    pub(crate) fn selected_embed_block_id<'a>(&self, layout: &'a FlowLayout) -> Option<&'a str> {
+        if self.editor.selection.is_some() || self.editor.block_selection.len() != 1 {
+            return None;
+        }
+        layout
+            .block(&self.editor.block_selection[0])
+            .filter(|b| {
+                matches!(
+                    b.body.kind,
+                    FlowKind::EmbedLinkedDoc | FlowKind::EmbedSyncedDoc | FlowKind::ExternalEmbed
+                )
+            })
+            .map(|b| b.block_id.as_str())
+    }
+
     /// Single selected `affine:callout` block id in Page mode, if any.
     pub(crate) fn selected_callout_block_id<'a>(&self, layout: &'a FlowLayout) -> Option<&'a str> {
         if self.editor.selection.is_some() || self.editor.block_selection.len() != 1 {
@@ -94,6 +110,10 @@ impl PlaygroundView {
             }
             OverlayEvent::BookmarkToolbarAction { block_id, action } => {
                 self.run_bookmark_toolbar_action(block_id, *action, window, cx);
+                true
+            }
+            OverlayEvent::EmbedToolbarAction { block_id, action } => {
+                self.run_embed_toolbar_action(block_id, *action, window, cx);
                 true
             }
             _ => false,

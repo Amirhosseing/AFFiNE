@@ -105,6 +105,7 @@ impl PlaygroundView {
             DocEdit::CreateLinkedDocFromSelection => {
                 self.run_create_linked_doc_from_selection(window, cx)
             }
+            DocEdit::CreateTableFromSelection => self.run_create_table_from_selection(window, cx),
             DocEdit::FormatMore(action) => self.run_format_more(action, window, cx),
             DocEdit::Equation { target, latex } => {
                 self.equation_snapshot = None;
@@ -466,7 +467,10 @@ impl PlaygroundView {
         }
         if matches!(
             command,
-            SlashCommand::Image | SlashCommand::Bookmark | SlashCommand::Attachment
+            SlashCommand::Image
+                | SlashCommand::Bookmark
+                | SlashCommand::Attachment
+                | SlashCommand::Pdf
         ) {
             return self.run_media_slash_command(block_id, node, command, strip, window, cx);
         }
@@ -766,13 +770,9 @@ impl PlaygroundView {
     }
 }
 
-/// What a slash command does to the document, and where it leaves the caret.
 #[derive(Clone)]
 enum SlashPlan {
-    /// Convert the block itself.
     Convert { caret: DocPoint },
-    /// Add the new block below a block that cannot be converted.
     Insert { caret: DocPoint },
-    /// Add a divider below the block, and an empty paragraph after it when `trailing`.
     Divider { trailing: bool, caret: DocPoint },
 }

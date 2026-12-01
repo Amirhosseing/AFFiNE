@@ -435,6 +435,7 @@ fn note_style_panel_exposes_six_shadows_border_radius_auto_height_and_scale() {
                 &v.edgeless.authoring,
                 PlaygroundTheme::Light,
                 &PlaygroundTheme::Light.palette(),
+                |id| v.can_download_blob(id),
             )
             .unwrap();
             assert_eq!(sum.note_shadow, "--affine-note-shadow-float");

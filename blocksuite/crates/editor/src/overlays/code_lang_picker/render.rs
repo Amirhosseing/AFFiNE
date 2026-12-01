@@ -400,6 +400,13 @@ impl Overlays {
                 s
             }
         };
+        // Screen y of the list top: border, padding, search box, and separator above it.
+        let list_top = placed.rect.y
+            + 0.5
+            + PICKER_PADDING
+            + search_h
+            + 2.0 * PICKER_SEP_MARGIN
+            + PICKER_SEP_HEIGHT;
         let mut root = place(placed.rect)
             .id("code-lang-picker")
             .flex()
@@ -423,9 +430,15 @@ impl Overlays {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_scroll(cx.listener(move |view: &mut V, ev: &ScrollEvent, w, cx| {
                     cx.stop_propagation();
-                    let (_, dy) = wheel_delta(ev, list_h.max(row_h));
-                    if dy != 0.0 {
-                        view.dispatch_overlay(OverlayEvent::CodeLangPickerScroll(dy), w, cx);
+                    let (_, delta_y) = wheel_delta(ev, list_h.max(row_h));
+                    if delta_y != 0.0 {
+                        let list_y = f32::from(ev.position.y) - list_top;
+                        let pointer_y = (0.0..list_h).contains(&list_y).then_some(list_y);
+                        view.dispatch_overlay(
+                            OverlayEvent::CodeLangPickerScroll { delta_y, pointer_y },
+                            w,
+                            cx,
+                        );
                     }
                 }))
                 .on_mouse_down_out(emit(cx, |_: &MouseDownEvent| {

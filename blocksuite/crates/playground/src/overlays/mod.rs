@@ -7,6 +7,7 @@ mod view_caption_paint;
 mod view_context_menu;
 mod view_edits;
 mod view_embed_controls;
+mod view_embed_toolbar;
 mod view_format_bar;
 mod view_link_popup;
 mod view_linked_doc;
@@ -27,9 +28,13 @@ mod tests_e1;
 #[cfg(test)]
 mod tests_e2_treednd_edgeless;
 #[cfg(test)]
+mod tests_embed_views_downloads_and_tables;
+#[cfg(test)]
 mod tests_image_and_slash_media;
 #[cfg(test)]
 mod tests_inline_caption_and_code_toolbar;
+#[cfg(test)]
+mod tests_link_popup_and_block_submenus;
 #[cfg(test)]
 mod tests_media_picker_and_touch;
 #[cfg(test)]
@@ -59,6 +64,7 @@ mod wasm_html_embeds;
 pub use blocksuite_editor::overlays::*;
 pub(crate) use view_caption::normalize_caption_paste;
 pub(crate) use view_context_menu::{ContextTargetKind, ContextTargetSnapshot};
+pub(crate) use view_link_popup::LinkHoverPending;
 pub use view_share_ingest::{SharedNoteBlockItem, SharedNoteBlockKind};
 pub(crate) use view_table_cell::InlineTargetEnd;
 
@@ -371,7 +377,7 @@ mod tests {
         }
 
         /// State vector of the page: equal before and after means nothing was written.
-        fn written(&self) -> Vec<u8> {
+        pub(super) fn written(&self) -> Vec<u8> {
             self.view(|view, _| {
                 view.document()
                     .workspace
@@ -419,7 +425,7 @@ mod tests {
             self.platform.run_until_parked();
         }
 
-        fn press(&self, x: f32, y: f32, click_count: usize) {
+        pub(super) fn press(&self, x: f32, y: f32, click_count: usize) {
             self.pointer(x, y, false);
             self.headless
                 .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
@@ -432,7 +438,7 @@ mod tests {
             self.platform.run_until_parked();
         }
 
-        fn release(&self, x: f32, y: f32) {
+        pub(super) fn release(&self, x: f32, y: f32) {
             self.headless
                 .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
                     button: MouseButton::Left,
@@ -1091,6 +1097,50 @@ mod tests {
     }
 
     #[test]
+    fn typed_file_slash_commands_keep_their_text_on_hosts_without_a_file_picker() {
+        use blocksuite_editor::overlays::{SlashCommand, filter_slash_items_with_caps};
+        let session = open(1280, 800, PlaygroundTheme::Light);
+        for (index, (query, command)) in [
+            ("image", SlashCommand::Image),
+            ("attachment", SlashCommand::Attachment),
+            ("pdf", SlashCommand::Pdf),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let block = format!("t-file-{query}");
+            empty_paragraph(&session, &block, 2 + index as u64);
+            session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+                &block, 0,
+            ))));
+            session.frame();
+            session.insert(&format!("/{query}"));
+            let (image_ok, attachment_ok) =
+                session.view(|view, _| (view.can_pick_images(), view.can_pick_attachments()));
+            assert!(
+                !image_ok && !attachment_ok,
+                "headless host has no file picker"
+            );
+            let menu_ids: Vec<_> = filter_slash_items_with_caps(query, true, false, false)
+                .iter()
+                .map(|item| item.id)
+                .collect();
+            assert!(
+                !menu_ids.contains(&query),
+                "`/{query}` is filtered out: {menu_ids:?}"
+            );
+            let written = session.written();
+            session.update(|view, window, cx| {
+                view.run_slash_command(&block, command, true, window, cx)
+                    .expect("run slash command");
+                assert!(view.pending_media_pick.is_none());
+            });
+            assert_eq!(session.text(&block).plain, format!("/{query}"));
+            assert_eq!(session.written(), written, "`/{query}` writes nothing");
+        }
+    }
+
+    #[test]
     fn typing_a_slash_filters_in_the_document_and_runs_as_one_undo_step() {
         let session = open(1280, 800, PlaygroundTheme::Light);
         empty_paragraph(&session, "t-empty", 2);
@@ -1378,16 +1428,17 @@ mod tests {
 
         let toolbar = element(&frame, "overlay.format_toolbar");
         assert_eq!(toolbar.opacity, 1.0);
-        assert_eq!((toolbar.corner_radius, toolbar.padding), (8.0, 4.0));
-        // Above the selection's first line with the popover gap, centered on it.
+        assert_eq!(toolbar.corner_radius, 8.0);
+        // Above the selection's first line with the ToolbarChrome offset (10px), centered on it.
         let selection = element(&frame, "page.selection").bounds;
-        assert_eq!(toolbar.bounds.bottom() + POPOVER_GAP, selection.y);
+        assert_eq!(toolbar.bounds.bottom() + TOOLBAR_CHROME_OFFSET, selection.y);
         assert!((center(toolbar.bounds).0 - center(selection).0).abs() <= 1.0);
         for action in FormatAction::ALL {
             let button = element(&frame, &format!("overlay.format_toolbar.{}", action.id()));
             assert!(button.interactive, "{action:?}");
             assert!(
-                button.bounds.width >= 28.0 && button.bounds.height >= 28.0,
+                button.bounds.width >= TOOLBAR_CHROME_BTN
+                    && button.bounds.height >= TOOLBAR_CHROME_BTN,
                 "{action:?}"
             );
             assert_eq!(button.corner_radius, 4.0, "{action:?}");
@@ -1397,10 +1448,10 @@ mod tests {
                 "{action:?}"
             );
         }
-        // Buttons sit edge to edge, so the pointer never falls between two of them.
+        // Buttons within a ToolbarChrome group are separated by a 4px inner gap.
         let bold = element(&frame, "overlay.format_toolbar.bold").bounds;
         let italic = element(&frame, "overlay.format_toolbar.italic").bounds;
-        assert_eq!(bold.right(), italic.x);
+        assert_eq!(bold.right() + 4.0, italic.x);
 
         // Every mark toggles on, shows as active, and one undo takes it off again.
         for (action, read) in [
@@ -1444,17 +1495,26 @@ mod tests {
             Some(BlockContent::Paragraph { text_align, .. }) => text_align,
             _ => None,
         };
+        let open_align = || {
+            let f = session.frame();
+            if f.elements.contains_key("overlay.format_toolbar.align_menu") {
+                f
+            } else {
+                session.click(&f, "overlay.format_toolbar.align");
+                session.frame()
+            }
+        };
         assert_eq!(align(), None);
-        session.click(&session.frame(), "overlay.format_toolbar.align_center");
+        session.click(&open_align(), "overlay.format_toolbar.align_center");
         assert_eq!(align(), Some(BlockAlign::Center));
-        let centered = session.frame();
+        let centered = open_align();
         assert!(element(&centered, "overlay.format_toolbar.align_center").focused);
         assert!(!element(&centered, "overlay.format_toolbar.align_left").focused);
         session.undo();
         assert_eq!(align(), None);
-        session.click(&session.frame(), "overlay.format_toolbar.align_right");
+        session.click(&open_align(), "overlay.format_toolbar.align_right");
         assert_eq!(align(), Some(BlockAlign::Right));
-        session.click(&session.frame(), "overlay.format_toolbar.align_left");
+        session.click(&open_align(), "overlay.format_toolbar.align_left");
         assert_eq!(align(), Some(BlockAlign::Left));
 
         // The link field opens attached to the toolbar and takes the keyboard.
@@ -1474,7 +1534,7 @@ mod tests {
         assert!(!linking.elements.contains_key("page.local_caret"));
         let grown = element(&linking, "overlay.format_toolbar").bounds;
         let single = element(&before, "overlay.format_toolbar").bounds;
-        assert_eq!(grown.height, single.height + 64.0);
+        assert_eq!(grown.height, single.height + 63.0);
         assert!(
             field.bounds.y
                 >= element(&linking, "overlay.format_toolbar.bold")
@@ -1573,12 +1633,13 @@ mod tests {
         assert_no_violations(&frame, "cross-block toolbar");
         let toolbar = element(&frame, "overlay.format_toolbar").bounds;
         let first = element(&frame, "page.block.showcase-numbered-1").bounds;
-        assert_eq!(toolbar.bottom() + POPOVER_GAP, first.y);
+        assert_eq!(toolbar.bottom() + TOOLBAR_CHROME_OFFSET, first.y);
         session.click(&frame, "overlay.format_toolbar.bold");
         assert!(bold("showcase-numbered-1", 6, 10) && bold("showcase-numbered-2", 0, 6));
         assert!(!bold("showcase-numbered-1", 0, 6));
         assert!(element(&session.frame(), "overlay.format_toolbar.bold").focused);
         // Alignment reaches every selected block, and all of it is one undo step each.
+        session.click(&session.frame(), "overlay.format_toolbar.align");
         session.click(&session.frame(), "overlay.format_toolbar.align_right");
         let aligned = |id: &str| match session.node(id).map(|node| node.content) {
             Some(BlockContent::List { text_align, .. }) => text_align,
@@ -1629,15 +1690,15 @@ mod tests {
         assert_no_violations(&frame, "flipped toolbar");
         let toolbar = element(&frame, "overlay.format_toolbar").bounds;
         let selection = element(&frame, "page.selection").bounds;
-        assert!(selection.y - TOPBAR_HEIGHT < toolbar.height + 2.0 * POPOVER_GAP);
-        assert_eq!(toolbar.y, selection.bottom() + POPOVER_GAP);
+        assert!(selection.y - TOPBAR_HEIGHT < toolbar.height + 2.0 * TOOLBAR_CHROME_OFFSET);
+        assert_eq!(toolbar.y, selection.bottom() + TOOLBAR_CHROME_OFFSET);
 
         // Scrolled back, the same selection has room above again.
         session.scroll(640.0, 400.0, 0.0, block_y);
         let frame = session.settle();
         let toolbar = element(&frame, "overlay.format_toolbar").bounds;
         let selection = element(&frame, "page.selection").bounds;
-        assert_eq!(toolbar.bottom() + POPOVER_GAP, selection.y);
+        assert_eq!(toolbar.bottom() + TOOLBAR_CHROME_OFFSET, selection.y);
     }
 
     #[test]
@@ -2535,12 +2596,22 @@ mod tests {
         paragraph("t-b", "B", "showcase-note", 2);
         let frame = select(("t-a", 0), ("t-b", 1));
         assert_no_violations(&frame, "toolbar over an empty block");
-        assert!(element(&frame, "overlay.format_toolbar.align_left").focused);
-        session.click(&frame, "overlay.format_toolbar.align_center");
+        let open_align = |f: &FrameSnapshot| {
+            if f.elements.contains_key("overlay.format_toolbar.align_menu") {
+                f.clone()
+            } else {
+                session.click(f, "overlay.format_toolbar.align");
+                session.frame()
+            }
+        };
+        let align_menu = open_align(&frame);
+        assert!(element(&align_menu, "overlay.format_toolbar.align_left").focused);
+        session.click(&align_menu, "overlay.format_toolbar.align_center");
         for id in ["t-a", "t-empty", "t-b"] {
             assert_eq!(aligned(id), Some(BlockAlign::Center), "{id}");
         }
-        assert!(element(&session.frame(), "overlay.format_toolbar.align_center").focused);
+        let centered_menu = open_align(&session.frame());
+        assert!(element(&centered_menu, "overlay.format_toolbar.align_center").focused);
         session.undo();
         for id in ["t-a", "t-empty", "t-b"] {
             assert_eq!(aligned(id), None, "{id}");
@@ -2556,8 +2627,9 @@ mod tests {
             .expect("align the empty paragraph");
         });
         let frame = select(("t-a", 0), ("t-b", 1));
+        let mixed_menu = open_align(&frame);
         for id in ["align_left", "align_center", "align_right"] {
-            assert!(!element(&frame, &format!("overlay.format_toolbar.{id}")).focused);
+            assert!(!element(&mixed_menu, &format!("overlay.format_toolbar.{id}")).focused);
         }
 
         // A child that sets no alignment shows its parent's, as it is drawn.
@@ -2573,8 +2645,9 @@ mod tests {
         });
         assert_eq!(aligned("t-child"), None);
         let frame = select(("t-child", 0), ("t-child", 5));
-        assert!(element(&frame, "overlay.format_toolbar.align_right").focused);
-        assert!(!element(&frame, "overlay.format_toolbar.align_left").focused);
+        let child_menu = open_align(&frame);
+        assert!(element(&child_menu, "overlay.format_toolbar.align_right").focused);
+        assert!(!element(&child_menu, "overlay.format_toolbar.align_left").focused);
     }
 
     #[test]

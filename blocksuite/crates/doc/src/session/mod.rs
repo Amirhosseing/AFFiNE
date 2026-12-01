@@ -4,6 +4,7 @@ mod structure;
 mod surface;
 mod surface_frame;
 mod surface_mindmap;
+mod table_append;
 mod table_cell;
 mod table_cell_ops;
 mod workspace;
@@ -712,12 +713,8 @@ impl PageDocSession {
         caption: &str,
         now_ms: u64,
     ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
-        self.set_block_prop(
-            block_id,
-            "prop:caption",
-            SessionValue::Any(Any::String(caption.to_string())),
-            now_ms,
-        )
+        let value = SessionValue::Any(Any::String(caption.to_string()));
+        self.set_block_prop(block_id, "prop:caption", value, now_ms)
     }
 
     pub(super) fn unique_children_with_dups(

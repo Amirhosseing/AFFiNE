@@ -579,6 +579,7 @@ fn e2_edgeless_zoom_bar_bottom_left_fit_motion_and_element_toolbar_undo() {
                 &v.edgeless.authoring,
                 PlaygroundTheme::Light,
                 &PlaygroundTheme::Light.palette(),
+                |id| v.can_download_blob(id),
             )
             .expect("summary");
             assert_eq!(summary.fill_color, expected_blue);
@@ -1575,6 +1576,7 @@ mod block_menu_and_edgeless_toolbar_tests {
                     &v.edgeless.authoring,
                     PlaygroundTheme::Light,
                     &PlaygroundTheme::Light.palette(),
+                    |id| v.can_download_blob(id),
                 )
                 .expect("Brush element must produce ElementToolbarSummary");
                 assert!(brush_summary.has_stroke && brush_summary.has_stroke_width);
@@ -1588,6 +1590,7 @@ mod block_menu_and_edgeless_toolbar_tests {
                     &v.edgeless.authoring,
                     PlaygroundTheme::Light,
                     &PlaygroundTheme::Light.palette(),
+                    |id| v.can_download_blob(id),
                 )
                 .expect("EdgelessText summary");
                 assert!(et_summary.has_stroke);

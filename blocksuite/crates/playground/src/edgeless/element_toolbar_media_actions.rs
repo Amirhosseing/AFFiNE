@@ -17,22 +17,11 @@ use crate::{
 
 use super::{EdgelessElementAction, SpatialItemInfo, SpatialItemKind, prop_f32};
 
-/// Host-observable media/attachment download payload dispatched from Edgeless or Page toolbars.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DownloadedMedia {
-    pub block_id: String,
-    pub source_id: String,
-    pub filename: String,
-    pub mime_type: String,
-    pub bytes: Vec<u8>,
-}
-
-/// Runtime timer and media download hook owned by `PlaygroundView`.
+/// Runtime timer state owned by `PlaygroundView` for Edgeless quick-connect previews.
 #[derive(Default)]
 pub(crate) struct EdgelessHostRuntime {
     pub(crate) quick_connect_hover_timer: Option<ui::Task<()>>,
     pub(crate) quick_connect_hover_gen: u64,
-    pub(crate) on_media_download: Option<Box<dyn FnMut(&DownloadedMedia)>>,
 }
 
 /// Caption of a captioned canvas block, empty when it has none.
@@ -76,57 +65,7 @@ fn find_parent_block_id(snapshot: &PageSnapshot, block_id: &str) -> Option<Strin
     None
 }
 
-fn infer_image_ext_and_mime(bytes: &[u8]) -> (&'static str, &'static str) {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        ("png", "image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        ("jpg", "image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        ("gif", "image/gif")
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        ("webp", "image/webp")
-    } else if bytes.starts_with(b"BM") {
-        ("bmp", "image/bmp")
-    } else {
-        ("bin", "application/octet-stream")
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn trigger_web_download(filename: &str, mime_type: &str, bytes: &[u8]) {
-    use wasm_bindgen::JsCast;
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let Some(document) = window.document() else {
-        return;
-    };
-    let array = js_sys::Uint8Array::from(bytes);
-    let parts = js_sys::Array::of1(&array.into());
-    let bag = web_sys::BlobPropertyBag::new();
-    bag.set_type(mime_type);
-    let Ok(blob) = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag) else {
-        return;
-    };
-    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
-        return;
-    };
-    if let Ok(el) = document.create_element("a")
-        && let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>()
-    {
-        anchor.set_href(&url);
-        anchor.set_download(filename);
-        anchor.click();
-    }
-    let _ = web_sys::Url::revoke_object_url(&url);
-}
-
 impl PlaygroundView {
-    /// Install a host callback invoked whenever a media or attachment download is triggered.
-    pub fn set_on_media_download(&mut self, callback: impl FnMut(&DownloadedMedia) + 'static) {
-        self.edgeless_runtime.on_media_download = Some(Box::new(callback));
-    }
-
     pub(super) fn apply_edgeless_media_action(
         &mut self,
         action: &EdgelessElementAction,
@@ -269,7 +208,8 @@ impl PlaygroundView {
                 self.apply_edgeless_media_reload(node, &block_id, cx);
             }
             EdgelessElementAction::MediaDownload => {
-                self.apply_edgeless_media_download(node, &block_id, cx);
+                self.edgeless.authoring.open_sub_menu = None;
+                self.download_media_block(&block_id, cx);
             }
             _ => {}
         }
@@ -465,62 +405,6 @@ impl PlaygroundView {
             }
         }
         self.env_rev = self.env_rev.wrapping_add(1);
-        cx.notify();
-    }
-
-    fn apply_edgeless_media_download(
-        &mut self,
-        node: &BlockNode,
-        block_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.edgeless.authoring.open_sub_menu = None;
-        let (source_id, name_opt, mime_opt) = match &node.content {
-            BlockContent::Attachment {
-                source_id,
-                name,
-                mime_type,
-                ..
-            } if !source_id.is_empty() => (
-                source_id.clone(),
-                (!name.is_empty()).then(|| name.clone()),
-                (!mime_type.is_empty()).then(|| mime_type.clone()),
-            ),
-            BlockContent::Image {
-                source_id, caption, ..
-            } if !source_id.is_empty() => (
-                source_id.clone(),
-                (!caption.is_empty()).then(|| caption.clone()),
-                None,
-            ),
-            _ => return,
-        };
-        let Some(bytes) = self
-            .state
-            .blobs
-            .get(&source_id)
-            .map(|b| b.as_slice().to_vec())
-        else {
-            return;
-        };
-        let (inferred_ext, inferred_mime) = infer_image_ext_and_mime(&bytes);
-        let mime_type = mime_opt.unwrap_or_else(|| inferred_mime.to_string());
-        let filename = match name_opt {
-            Some(n) => n,
-            None => format!("{source_id}.{inferred_ext}"),
-        };
-        #[cfg(target_arch = "wasm32")]
-        trigger_web_download(&filename, &mime_type, &bytes);
-        let payload = DownloadedMedia {
-            block_id: block_id.to_string(),
-            source_id,
-            filename,
-            mime_type,
-            bytes,
-        };
-        if let Some(cb) = self.edgeless_runtime.on_media_download.as_mut() {
-            cb(&payload);
-        }
         cx.notify();
     }
 }

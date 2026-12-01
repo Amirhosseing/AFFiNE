@@ -1,0 +1,939 @@
+//! Deterministic tests for embed view conversions, image downloads through a host channel,
+//! `Create Table` from a block selection, table growth from real clicks and drags on the hover
+//! add bars (and its cancellation), the axis pill menus and block toolbar dropdown rows under
+//! real clicks, toolbar tooltips beside open dropdowns, table column resize handles, read-only
+//! embed cards, and the `Highlight` dropdown placement, scroll and clipped row hits.
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use blocksuite_playground_doc::{
+        read::{BlockContent, BlockNode, ExternalEmbedKind, TableData},
+        schema::{BlockSpec, ParagraphType},
+        session::PageDocSession,
+    };
+    use y_octo::{Any, SessionValue, TextDeltaOp};
+
+    use crate::{
+        DownloadedBlob, HOME_PAGE_ID, PlaygroundOptions,
+        overlays::{
+            ActiveSelection, EmbedToolbarAction, FormatAction, ImageToolbarAction, OverlayEvent,
+        },
+        room_client::DocState,
+    };
+
+    use super::super::tests::{Session, element, open_with_options};
+
+    fn tiny_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(48, 32, image::Rgba([40, 120, 220, 255]));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("png encode");
+        out
+    }
+
+    /// A page with a note `n` whose blocks `build` adds, in a 1280 px wide window.
+    fn open_page(
+        height: u32,
+        options: PlaygroundOptions,
+        build: impl FnOnce(&mut DocState),
+    ) -> Session {
+        let session = open_with_options(1280, height, options);
+        let mut state = DocState::new("embed-views-tables", 94).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Page", 1)
+            .unwrap();
+        {
+            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "page-root",
+                BlockSpec::Page {
+                    title: "Page".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block(
+                "n",
+                BlockSpec::Note {
+                    xywh: Some("[0,0,800,600]".into()),
+                },
+                Some("page-root"),
+                None,
+                2,
+            )
+            .unwrap();
+        }
+        build(&mut state);
+        session.view(|v, cx| v.set_document(state, cx));
+        let _ = session.settle();
+        session
+    }
+
+    fn home(state: &mut DocState) -> &mut PageDocSession {
+        state.workspace.page_mut(HOME_PAGE_ID).unwrap()
+    }
+
+    fn add(page: &mut PageDocSession, id: &str, spec: BlockSpec) {
+        page.add_block(id, spec, Some("n"), None, 3).unwrap();
+    }
+
+    fn paragraph(text: &str) -> BlockSpec {
+        BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: text.into(),
+        }
+    }
+
+    fn table(rows: &[[&str; 2]]) -> BlockSpec {
+        BlockSpec::Table {
+            rows: rows
+                .iter()
+                .map(|r| r.iter().map(|c| c.to_string()).collect())
+                .collect(),
+        }
+    }
+
+    /// The single inline mark `name` of a paragraph's text.
+    fn inline_mark(node: &BlockNode, name: &str) -> Option<Any> {
+        let BlockContent::Paragraph { text, .. } = &node.content else {
+            return None;
+        };
+        text.delta.iter().find_map(|op| match op {
+            TextDeltaOp::Insert {
+                format: Some(f), ..
+            } => f.get(name).cloned(),
+            _ => None,
+        })
+    }
+
+    fn object_field(value: &Any, key: &str) -> Option<Any> {
+        match value {
+            Any::Object(map) => map.get(key).cloned(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn embed_view_conversions_keep_targets_and_undo_in_one_step() {
+        let session = open_page(800, PlaygroundOptions::default(), |state| {
+            let page = home(state);
+            add(
+                page,
+                "e-linked",
+                BlockSpec::EmbedLinkedDoc {
+                    page_id: "doc-a".into(),
+                    style: "horizontal".into(),
+                    caption: "Linked caption".into(),
+                },
+            );
+            page.set_block_prop(
+                "e-linked",
+                "prop:params",
+                SessionValue::Any(Any::Object(Box::new(
+                    [("mode".to_string(), Any::String("edgeless".into()))]
+                        .into_iter()
+                        .collect(),
+                ))),
+                4,
+            )
+            .unwrap();
+            add(
+                page,
+                "e-synced",
+                BlockSpec::EmbedSyncedDoc {
+                    page_id: "doc-b".into(),
+                    caption: "Synced caption".into(),
+                },
+            );
+            add(
+                page,
+                "e-ext",
+                BlockSpec::ExternalEmbed {
+                    kind: ExternalEmbedKind::Youtube,
+                    url: "https://www.youtube.com/watch?v=abc".into(),
+                    title: Some("Clip".into()),
+                    description: Some("A short clip".into()),
+                    html: None,
+                    caption: "Embed caption".into(),
+                },
+            );
+        });
+        type Check = fn(&BlockNode);
+        let cases: [(&str, EmbedToolbarAction, Check); 6] = [
+            ("e-linked", EmbedToolbarAction::ConvertToEmbed, |n| {
+                assert!(matches!(&n.content,
+                    BlockContent::EmbedSyncedDoc { page_id, caption }
+                        if page_id == "doc-a" && caption == "Linked caption"));
+                assert_eq!(n.props["prop:params"]["mode"], "edgeless");
+            }),
+            ("e-synced", EmbedToolbarAction::ConvertToCard, |n| {
+                assert!(matches!(&n.content,
+                    BlockContent::EmbedLinkedDoc { page_id, caption, .. }
+                        if page_id == "doc-b" && caption == "Synced caption"));
+            }),
+            ("e-linked", EmbedToolbarAction::ConvertToInline, |n| {
+                let reference = inline_mark(n, "reference").expect("@reference chip");
+                assert_eq!(
+                    object_field(&reference, "type"),
+                    Some(Any::String("LinkedPage".into()))
+                );
+                assert_eq!(
+                    object_field(&reference, "pageId"),
+                    Some(Any::String("doc-a".into()))
+                );
+                let params = object_field(&reference, "params").expect("params kept");
+                assert_eq!(
+                    object_field(&params, "mode"),
+                    Some(Any::String("edgeless".into()))
+                );
+            }),
+            ("e-synced", EmbedToolbarAction::ConvertToInline, |n| {
+                let reference = inline_mark(n, "reference").expect("@reference chip");
+                assert_eq!(
+                    object_field(&reference, "pageId"),
+                    Some(Any::String("doc-b".into()))
+                );
+            }),
+            ("e-ext", EmbedToolbarAction::ConvertToCard, |n| {
+                assert!(matches!(&n.content,
+                    BlockContent::Bookmark { url, title, description, caption }
+                        if url == "https://www.youtube.com/watch?v=abc"
+                            && title.as_deref() == Some("Clip")
+                            && description.as_deref() == Some("A short clip")
+                            && caption == "Embed caption"));
+            }),
+            ("e-ext", EmbedToolbarAction::ConvertToInline, |n| {
+                let BlockContent::Paragraph { text, .. } = &n.content else {
+                    panic!("Inline view is a paragraph");
+                };
+                assert_eq!(text.plain, "Clip");
+                assert_eq!(
+                    inline_mark(n, "link"),
+                    Some(Any::String("https://www.youtube.com/watch?v=abc".into()))
+                );
+            }),
+        ];
+        for (block, action, check) in cases {
+            let original = session.node(block).expect("embed block");
+            let slot = session
+                .node("n")
+                .unwrap()
+                .children
+                .iter()
+                .position(|c| c.id == block)
+                .unwrap();
+            session.overlay(OverlayEvent::SelectBlock(block.into()));
+            let _ = session.settle();
+            session.overlay(OverlayEvent::EmbedToolbarAction {
+                block_id: block.into(),
+                action,
+            });
+            let _ = session.settle();
+            assert!(
+                session.node(block).is_none(),
+                "{block} {action:?} replaces the block"
+            );
+            let converted = session.node("n").unwrap().children[slot].clone();
+            check(&converted);
+            assert_eq!(
+                session.view(|v, _| v.editor.block_selection.clone()),
+                vec![converted.id.clone()],
+                "{block} {action:?} selects the new block"
+            );
+
+            session.undo();
+            let restored = session.node("n").unwrap().children[slot].clone();
+            assert_eq!(
+                restored.id, block,
+                "one undo restores {block} after {action:?}"
+            );
+            assert_eq!(restored.content, original.content);
+            assert_eq!(session.node("n").unwrap().children.len(), 3);
+        }
+    }
+
+    #[test]
+    fn image_download_needs_bytes_and_a_host_channel() {
+        let png = tiny_png();
+        let bytes = png.clone();
+        let session = open_page(800, PlaygroundOptions::default(), move |state| {
+            state.blobs.insert("blob-img".into(), bytes.into());
+            add(
+                home(state),
+                "img",
+                BlockSpec::Image {
+                    source_id: "blob-img".into(),
+                    caption: "Chart".into(),
+                    width: 240.0,
+                    height: 160.0,
+                    xywh: None,
+                },
+            );
+        });
+        session.overlay(OverlayEvent::SelectBlock("img".into()));
+        let frame = session.settle();
+        assert!(frame.elements.contains_key("overlay.image_toolbar"));
+        assert!(
+            !frame
+                .elements
+                .contains_key("overlay.image_toolbar.download"),
+            "a native host without a download callback hides Download"
+        );
+        session.overlay(OverlayEvent::ImageToolbarAction {
+            block_id: "img".into(),
+            action: ImageToolbarAction::Download,
+        });
+        assert_eq!(
+            session.view(|v, _| v.overlays().context_toast_message().map(str::to_string)),
+            None,
+            "no confirmation when nothing received the bytes"
+        );
+
+        let received: Rc<RefCell<Vec<DownloadedBlob>>> = Rc::default();
+        let sink = received.clone();
+        session.view(|v, cx| {
+            v.set_on_blob_download(Some(Box::new(move |blob| sink.borrow_mut().push(blob))));
+            cx.notify();
+        });
+        let frame = session.settle();
+        session.click(&frame, "overlay.image_toolbar.download");
+        let got = received.borrow().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].bytes, png);
+        assert_eq!(got[0].filename, "Chart.png");
+        assert_eq!(got[0].mime_type, "image/png");
+        assert_eq!(
+            session.view(|v, _| v.overlays().context_toast_message().map(str::to_string)),
+            Some("Image downloaded".to_string())
+        );
+    }
+
+    #[test]
+    fn create_table_from_block_selection_inserts_below_and_focuses_first_cell() {
+        let session = open_page(800, PlaygroundOptions::default(), |state| {
+            let page = home(state);
+            add(page, "p1", paragraph("Hello"));
+            add(page, "p2", paragraph("World"));
+        });
+        session.overlay(OverlayEvent::SelectBlock("p1".into()));
+        let frame = session.settle();
+        session.click(&frame, "overlay.format_toolbar.create_table");
+        let _ = session.settle();
+        let children = session.node("n").unwrap().children;
+        assert_eq!(children.len(), 3);
+        assert_eq!(children[0].id, "p1");
+        assert_eq!(children[2].id, "p2");
+        let BlockContent::Table(data) = &children[1].content else {
+            panic!("a table goes right below the selected block");
+        };
+        let focus = session.view(|v, _| {
+            v.table_cell
+                .as_ref()
+                .map(|c| (c.block_id.clone(), c.row_id.clone(), c.column_id.clone()))
+        });
+        assert_eq!(
+            focus,
+            Some((
+                children[1].id.clone(),
+                data.rows[0].row_id.clone(),
+                data.columns[0].column_id.clone()
+            ))
+        );
+        assert!(session.view(|v, _| v.editor.block_selection.is_empty()));
+    }
+
+    fn table_data(session: &Session) -> TableData {
+        match session.node("t").unwrap().content {
+            BlockContent::Table(t) => t,
+            _ => panic!("table"),
+        }
+    }
+
+    /// Screen center of cell (`row`, `col`) of table `t`.
+    fn cell_center(session: &Session, row: usize, col: usize) -> (f32, f32) {
+        let data = table_data(session);
+        let (rid, cid) = (&data.rows[row].row_id, &data.columns[col].column_id);
+        session.view(|v, _| {
+            let layout = v.flow_layout().unwrap();
+            let block = layout.block("t").unwrap();
+            let hit = block
+                .body
+                .table_cells
+                .iter()
+                .find(|c| &c.row_id == rid && &c.column_id == cid)
+                .unwrap();
+            let geom = v.current_page_geometry(1280.0);
+            (
+                geom.column_x + block.x + hit.rect.x + hit.rect.w * 0.5,
+                crate::TOPBAR_HEIGHT + block.y + hit.rect.y + hit.rect.h * 0.5 - v.scroll_y,
+            )
+        })
+    }
+
+    fn center(frame: &ui::FrameSnapshot, id: &str) -> (f32, f32) {
+        let b = element(frame, id).bounds;
+        (b.x + b.width * 0.5, b.y + b.height * 0.5)
+    }
+
+    #[test]
+    fn table_hover_add_bars_append_on_a_real_click_or_forward_drag_and_cancel_back_or_backward() {
+        let session = open_page(800, PlaygroundOptions::default(), |state| {
+            add(home(state), "t", table(&[["a0", "b0"], ["a1", "b1"]]));
+        });
+        let before = table_data(&session);
+        let tip = |frame: &ui::FrameSnapshot| {
+            frame
+                .elements
+                .get("overlay.table_hover.drag_tip")
+                .and_then(|e| e.text.clone())
+        };
+        // (bar, pointer travel after the press, back to the press point before the release,
+        // drag tip at the far point, rows × columns after the release)
+        let cases: [(&str, (f32, f32), bool, Option<&str>, (usize, usize)); 14] = [
+            (
+                "overlay.table_hover.add_row",
+                (0.0, 0.0),
+                false,
+                None,
+                (3, 2),
+            ),
+            (
+                "overlay.table_hover.add_col",
+                (0.0, 0.0),
+                false,
+                None,
+                (2, 3),
+            ),
+            (
+                "overlay.table_hover.add_corner",
+                (0.0, 0.0),
+                false,
+                None,
+                (3, 3),
+            ),
+            (
+                "overlay.table_hover.add_row",
+                (0.0, 80.0),
+                false,
+                Some("+2 row"),
+                (4, 2),
+            ),
+            (
+                "overlay.table_hover.add_col",
+                (170.0, 0.0),
+                false,
+                Some("+2 col"),
+                (2, 4),
+            ),
+            (
+                "overlay.table_hover.add_corner",
+                (170.0, 80.0),
+                false,
+                Some("2×2"),
+                (4, 4),
+            ),
+            (
+                "overlay.table_hover.add_row",
+                (0.0, 80.0),
+                true,
+                Some("+2 row"),
+                (2, 2),
+            ),
+            (
+                "overlay.table_hover.add_col",
+                (170.0, 0.0),
+                true,
+                Some("+2 col"),
+                (2, 2),
+            ),
+            (
+                "overlay.table_hover.add_corner",
+                (170.0, 80.0),
+                true,
+                Some("2×2"),
+                (2, 2),
+            ),
+            // A drag away from the table adds nothing.
+            (
+                "overlay.table_hover.add_row",
+                (0.0, -72.0),
+                false,
+                None,
+                (2, 2),
+            ),
+            (
+                "overlay.table_hover.add_col",
+                (-72.0, 0.0),
+                false,
+                None,
+                (2, 2),
+            ),
+            // A forward drag shorter than one step still adds one.
+            (
+                "overlay.table_hover.add_col",
+                (40.0, 0.0),
+                false,
+                Some("+1 col"),
+                (2, 3),
+            ),
+            (
+                "overlay.table_hover.add_corner",
+                (5.0, 5.0),
+                false,
+                Some("1×1"),
+                (3, 3),
+            ),
+            // A sideways slip along the row bar is still a click.
+            (
+                "overlay.table_hover.add_row",
+                (8.0, 1.0),
+                false,
+                None,
+                (3, 2),
+            ),
+        ];
+        for focused in [false, true] {
+            if focused {
+                let (x, y) = cell_center(&session, 0, 0);
+                session.press(x, y, 1);
+                session.release(x, y);
+                assert!(
+                    session.view(|v, _| v.table_cell.is_some()),
+                    "the cell takes focus"
+                );
+            }
+            for (bar, (dx, dy), back, far_tip, dims) in cases {
+                let case = format!("{bar} {dx}x{dy} back={back} focused={focused}");
+                let written = session.written();
+                let can_undo = || session.view(|v, _| v.page().is_some_and(|p| p.can_undo()));
+                let could_undo = can_undo();
+                let (x, y) = cell_center(&session, 0, 0);
+                session.pointer(x, y, false);
+                let frame = session.settle();
+                let (bx, by) = center(&frame, bar);
+                // Crossing the gap from the cell onto the bar keeps the bars mounted.
+                for t in [0.25_f32, 0.5, 0.75, 1.0] {
+                    session.pointer(x + (bx - x) * t, y + (by - y) * t, false);
+                    let frame = session.frame();
+                    assert!(
+                        frame.elements.contains_key(bar),
+                        "{case}: {bar} stays at {t}"
+                    );
+                }
+                session.press(bx, by, 1);
+                if (dx, dy) != (0.0, 0.0) {
+                    session.pointer(bx + dx * 0.5, by + dy * 0.5, true);
+                    session.pointer(bx + dx, by + dy, true);
+                }
+                assert_eq!(
+                    tip(&session.frame()).as_deref(),
+                    far_tip,
+                    "{case}: held tip"
+                );
+                let (rx, ry) = if back {
+                    session.pointer(bx, by, true);
+                    assert_eq!(tip(&session.frame()), None, "{case}: no tip back home");
+                    (bx, by)
+                } else {
+                    (bx + dx, by + dy)
+                };
+                assert_eq!(
+                    session.written(),
+                    written,
+                    "{case}: 0 writes before release"
+                );
+                session.release(rx, ry);
+                let _ = session.settle();
+                let after = table_data(&session);
+                assert_eq!((after.rows.len(), after.columns.len()), dims, "{case}");
+                assert!(
+                    session.view(|v, _| v.overlays.table_hover.add_drag.is_none()),
+                    "{case}: the release ends the press"
+                );
+                if dims == (2, 2) {
+                    assert_eq!(
+                        session.written(),
+                        written,
+                        "{case}: a cancelled drag writes 0"
+                    );
+                    assert_eq!(
+                        can_undo(),
+                        could_undo,
+                        "{case}: a cancelled drag leaves no undo step"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    after.rows[..2],
+                    before.rows[..],
+                    "{case}: rows append at the end"
+                );
+                assert_eq!(after.columns[..2], before.columns[..], "{case}");
+                session.undo();
+                assert_eq!(table_data(&session), before, "{case}: one undo step");
+            }
+        }
+    }
+
+    #[test]
+    fn table_axis_pill_menus_act_on_real_clicks() {
+        type Check = fn(&TableData, &TableData) -> bool;
+        let cases: [(&str, &str, Check); 14] = [
+            ("row_pill", "insert_before", |b, a| {
+                a.rows.len() == 3 && a.rows[0] == b.rows[0] && a.rows[2] == b.rows[1]
+            }),
+            ("row_pill", "insert_after", |b, a| {
+                a.rows.len() == 3 && a.rows[..2] == b.rows[..]
+            }),
+            ("row_pill", "move_earlier", |b, a| {
+                a.rows[0].row_id == b.rows[1].row_id && a.rows[1].row_id == b.rows[0].row_id
+            }),
+            ("row_pill", "move_later", |b, a| a == b),
+            ("row_pill", "clear", |b, a| {
+                let k = |r: usize, c: usize, t: &TableData| {
+                    t.cells[&(t.rows[r].row_id.clone(), t.columns[c].column_id.clone())]
+                        .text
+                        .plain
+                        .clone()
+                };
+                k(1, 0, a).is_empty() && k(1, 1, a).is_empty() && k(0, 0, a) == k(0, 0, b)
+            }),
+            ("row_pill", "delete", |b, a| {
+                a.rows.len() == 1 && a.rows[0] == b.rows[0]
+            }),
+            ("row_pill", "bg_blue", |_, a| {
+                a.rows[1].background_color.is_some()
+            }),
+            ("col_pill", "insert_before", |b, a| {
+                a.columns.len() == 3 && a.columns[0] == b.columns[0] && a.columns[2] == b.columns[1]
+            }),
+            ("col_pill", "insert_after", |b, a| {
+                a.columns.len() == 3 && a.columns[..2] == b.columns[..]
+            }),
+            ("col_pill", "move_earlier", |b, a| {
+                a.columns[0].column_id == b.columns[1].column_id
+            }),
+            ("col_pill", "move_later", |b, a| a == b),
+            ("col_pill", "clear", |b, a| {
+                let k = |r: usize, c: usize, t: &TableData| {
+                    t.cells[&(t.rows[r].row_id.clone(), t.columns[c].column_id.clone())]
+                        .text
+                        .plain
+                        .clone()
+                };
+                k(0, 1, a).is_empty() && k(1, 1, a).is_empty() && k(0, 0, a) == k(0, 0, b)
+            }),
+            ("col_pill", "delete", |b, a| {
+                a.columns.len() == 1 && a.columns[0] == b.columns[0]
+            }),
+            ("col_pill", "bg_blue", |_, a| {
+                a.columns[1].background_color.is_some()
+            }),
+        ];
+        let session = open_page(800, PlaygroundOptions::default(), |state| {
+            add(home(state), "t", table(&[["a0", "b0"], ["a1", "b1"]]));
+        });
+        let before = table_data(&session);
+        for (pill, item, check) in cases {
+            let case = format!("{pill} {item}");
+            session.key("escape");
+            let (x, y) = cell_center(&session, 1, 1);
+            session.pointer(x, y, false);
+            let frame = session.settle();
+            session.click(&frame, &format!("overlay.table_hover.{pill}"));
+            let frame = session.settle();
+            assert!(
+                frame
+                    .elements
+                    .contains_key("overlay.table_toolbar.axis_menu"),
+                "{case}: the pill opens its menu"
+            );
+            session.click(&frame, &format!("overlay.table_toolbar.axis_menu.{item}"));
+            let _ = session.settle();
+            let after = table_data(&session);
+            assert!(check(&before, &after), "{case}: {after:?}");
+            if after != before {
+                session.undo();
+                assert_eq!(table_data(&session), before, "{case}: one undo step");
+            }
+        }
+    }
+
+    #[test]
+    fn block_toolbar_dropdowns_hide_tooltips_and_rows_act_on_real_clicks() {
+        let png = tiny_png();
+        let session = open_page(800, PlaygroundOptions::default(), move |state| {
+            state.blobs.insert("blob-img".into(), png.into());
+            let page = home(state);
+            add(
+                page,
+                "bm",
+                BlockSpec::Bookmark {
+                    url: "https://affine.pro".into(),
+                    title: Some("AFFiNE".into()),
+                    description: None,
+                },
+            );
+            add(
+                page,
+                "e-linked",
+                BlockSpec::EmbedLinkedDoc {
+                    page_id: "doc-a".into(),
+                    style: "horizontal".into(),
+                    caption: String::new(),
+                },
+            );
+            add(
+                page,
+                "e-ext",
+                BlockSpec::ExternalEmbed {
+                    kind: ExternalEmbedKind::Youtube,
+                    url: "https://www.youtube.com/watch?v=abc".into(),
+                    title: Some("Clip".into()),
+                    description: None,
+                    html: None,
+                    caption: String::new(),
+                },
+            );
+            add(
+                page,
+                "img",
+                BlockSpec::Image {
+                    source_id: "blob-img".into(),
+                    caption: String::new(),
+                    width: 240.0,
+                    height: 160.0,
+                    xywh: None,
+                },
+            );
+        });
+        // (block, toolbar button, dropdown, row)
+        let cases = [
+            (
+                "bm",
+                "bookmark_toolbar.card",
+                "bookmark_toolbar.view_menu",
+                "bookmark_toolbar.inline",
+            ),
+            (
+                "bm",
+                "bookmark_toolbar.style",
+                "bookmark_toolbar.style_menu",
+                "bookmark_toolbar.style.list",
+            ),
+            (
+                "bm",
+                "bookmark_toolbar.more",
+                "bookmark_toolbar.more_menu",
+                "bookmark_toolbar.duplicate",
+            ),
+            (
+                "e-linked",
+                "embed_toolbar.view",
+                "embed_toolbar.view_menu",
+                "embed_toolbar.view.embed",
+            ),
+            (
+                "e-linked",
+                "embed_toolbar.style",
+                "embed_toolbar.style_menu",
+                "embed_toolbar.style.list",
+            ),
+            (
+                "e-linked",
+                "embed_toolbar.more",
+                "embed_toolbar.more_menu",
+                "embed_toolbar.more.duplicate",
+            ),
+            (
+                "e-ext",
+                "embed_toolbar.view",
+                "embed_toolbar.view_menu",
+                "embed_toolbar.view.card",
+            ),
+            (
+                "e-ext",
+                "embed_toolbar.more",
+                "embed_toolbar.more_menu",
+                "embed_toolbar.more.duplicate",
+            ),
+            (
+                "img",
+                "image_toolbar.more",
+                "image_toolbar.more_menu",
+                "image_toolbar.duplicate",
+            ),
+        ];
+        let before = session.node("n").unwrap().children;
+        for (block, button, menu, row) in cases {
+            let (button, menu, row) = (
+                format!("overlay.{button}"),
+                format!("overlay.{menu}"),
+                format!("overlay.{row}"),
+            );
+            session.overlay(OverlayEvent::SelectBlock(block.into()));
+            let frame = session.settle();
+            session.click(&frame, &button);
+            let frame = session.settle();
+            assert!(frame.elements.contains_key(&menu), "{button} opens {menu}");
+            let (bx, by) = center(&frame, &button);
+            session.pointer(bx, by + 1.0, false);
+            let frame = session.settle();
+            assert!(
+                !frame.elements.contains_key("overlay.toolbar_tooltip"),
+                "{button}: no tooltip beside {menu}"
+            );
+            session.click(&frame, &row);
+            let frame = session.settle();
+            assert!(!frame.elements.contains_key(&menu), "{row} closes {menu}");
+            assert_ne!(
+                session.node("n").unwrap().children,
+                before,
+                "{row} edits the page"
+            );
+            session.undo();
+            assert_eq!(
+                session.node("n").unwrap().children,
+                before,
+                "{row}: one undo step"
+            );
+        }
+    }
+
+    #[test]
+    fn column_resize_handle_of_a_hovered_table_focuses_that_table() {
+        let session = open_page(800, PlaygroundOptions::default(), |state| {
+            add(home(state), "t", table(&[["a0", "b0"], ["a1", "b1"]]));
+        });
+        let card = session.view(|v, _| {
+            let layout = v.flow_layout().unwrap();
+            let block = layout.block("t").unwrap();
+            let geom = v.current_page_geometry(1280.0);
+            (
+                geom.column_x + block.x + 20.0,
+                crate::TOPBAR_HEIGHT + block.y + 12.0,
+            )
+        });
+        session.pointer(card.0, card.1, false);
+        let frame = session.settle();
+        let (_, handle) = frame
+            .elements
+            .iter()
+            .find(|(id, _)| id.starts_with("overlay.table_col_resize."))
+            .expect("hovering a table shows its column resize handles");
+        let (x, y) = (
+            handle.bounds.x + handle.bounds.width * 0.5,
+            handle.bounds.y + handle.bounds.height * 0.5,
+        );
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::MouseDown(ui::MouseDownEvent {
+                button: ui::MouseButton::Left,
+                position: ui::point(ui::px(x), ui::px(y)),
+                modifiers: ui::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }));
+        session.platform.run_until_parked();
+        let (focused, dragging) = session.view(|v, _| {
+            (
+                v.table_cell.as_ref().map(|c| c.block_id.clone()),
+                v.table_cell
+                    .as_ref()
+                    .is_some_and(|c| c.col_resize_drag.is_some()),
+            )
+        });
+        assert_eq!(focused.as_deref(), Some("t"));
+        assert!(dragging);
+    }
+
+    #[test]
+    fn read_only_linked_doc_card_opens_its_page_on_a_single_click() {
+        let options = PlaygroundOptions {
+            page_readonly: true,
+            ..PlaygroundOptions::default()
+        };
+        let session = open_page(800, options, |state| {
+            state.workspace.create_page("doc-a", "Target", 2).unwrap();
+            add(
+                home(state),
+                "e-linked",
+                BlockSpec::EmbedLinkedDoc {
+                    page_id: "doc-a".into(),
+                    style: "horizontal".into(),
+                    caption: String::new(),
+                },
+            );
+        });
+        let frame = session.settle();
+        session.click(&frame, "page.block.e-linked.embed_card");
+        let _ = session.settle();
+        assert_eq!(
+            session
+                .view(|v, _| v.last_opened_embed_doc.clone())
+                .as_deref(),
+            Some("doc-a")
+        );
+    }
+
+    #[test]
+    fn highlight_dropdown_starts_at_its_button_scrolls_to_the_last_row_and_clips_row_hits() {
+        let session = open_page(420, PlaygroundOptions::default(), |state| {
+            add(home(state), "p1", paragraph("Hello world"));
+        });
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection {
+            block_id: "p1".into(),
+            start_utf16: 0,
+            end_utf16: 5,
+        })));
+        let _ = session.settle();
+        session.overlay(OverlayEvent::Format(FormatAction::Highlight));
+        let frame = session.settle();
+        let button = element(&frame, "overlay.format_toolbar.highlight").bounds;
+        let menu = element(&frame, "overlay.format_toolbar.highlight_menu").bounds;
+        assert_eq!(
+            menu.x, button.x,
+            "the menu starts at the left edge of `A ▾`"
+        );
+        assert!(
+            menu.y + menu.height <= 420.0,
+            "the menu stays inside the window"
+        );
+        let last = "overlay.format_toolbar.highlight.background.grey";
+        assert!(
+            frame
+                .elements
+                .get(last)
+                .is_none_or(|row| row.bounds.y + row.bounds.height > menu.y + menu.height),
+            "the last row starts below the fold"
+        );
+
+        session.overlay(OverlayEvent::HighlightMenuScroll(-2_000.0));
+        let frame = session.settle();
+        let menu = element(&frame, "overlay.format_toolbar.highlight_menu").bounds;
+        let row = element(&frame, last).bounds;
+        assert!(
+            row.y >= menu.y && row.y + row.height <= menu.y + menu.height,
+            "scrolling reveals `{last}` inside the menu"
+        );
+
+        // The rows scrolled out above the menu take no clicks.
+        let written = session.written();
+        session
+            .headless
+            .simulate_click(ui::point(ui::px(menu.x + 40.0), ui::px(menu.y - 2.0)));
+        session.platform.run_until_parked();
+        let _ = session.settle();
+        assert_eq!(
+            session.written(),
+            written,
+            "no color applied outside the menu"
+        );
+    }
+}

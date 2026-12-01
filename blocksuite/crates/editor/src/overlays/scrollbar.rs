@@ -209,14 +209,17 @@ pub const HSCROLLBAR_HOVER_HEIGHT: f32 = 8.0;
 /// Minimum horizontal scrollbar thumb width in logical pixels.
 pub const HSCROLLBAR_MIN_THUMB: f32 = 32.0;
 
-/// Compute the world-space `24px` interactive hitbox rect and scroll metrics for a wide
-/// `affine:table` or `affine:database` block's bottom horizontal scrollbar.
+/// Compute the world-space `24px` interactive hitbox rect and scroll metrics for the bottom
+/// horizontal scrollbar of a wide `affine:table`, `affine:database`, or unwrapped `affine:code`
+/// block.
 pub(super) fn block_hscrollbar_world_rect(
     block: &crate::block_flow::FlowBlock,
 ) -> Option<(crate::block_flow::FlowRect, crate::block_flow::CodeScroll)> {
     if !matches!(
         block.body.kind,
-        crate::block_flow::FlowKind::Table | crate::block_flow::FlowKind::Database
+        crate::block_flow::FlowKind::Table
+            | crate::block_flow::FlowKind::Database
+            | crate::block_flow::FlowKind::Code
     ) {
         return None;
     }
@@ -237,7 +240,7 @@ pub(super) fn block_hscrollbar_world_rect(
 }
 
 /// Build a hover-revealed `4 -> 8px` horizontal scrollbar along the bottom edge of a wide
-/// `affine:table` or `affine:database` (Table / Kanban) block.
+/// `affine:table`, `affine:database` (Table / Kanban), or unwrapped `affine:code` block.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_block_hscrollbar<V: super::OverlayHost>(
     block_id: &str,
@@ -346,6 +349,50 @@ pub struct ScrollCodeOutcome {
 }
 
 impl super::Overlays {
+    /// Push the horizontal scrollbar of a wide block while the pointer is on it or drags it, on
+    /// desktop pointers only.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_block_hscrollbar<V: super::OverlayHost>(
+        &self,
+        block: &crate::block_flow::FlowBlock,
+        hovered: bool,
+        scene: &super::OverlayScene<'_>,
+        viewport: crate::block_flow::PageViewport,
+        scale_factor: f32,
+        palette: &Palette,
+        cx: &mut Context<V>,
+        elements: &mut Vec<AnyElement>,
+    ) {
+        let dragging = self
+            .hscroll_drag
+            .as_ref()
+            .is_some_and(|d| d.block_id == block.block_id);
+        let revealed =
+            hovered || dragging || self.hscroll_hovered.as_deref() == Some(block.block_id.as_str());
+        if !revealed
+            || scene.is_touch
+            || scene.form_factor != crate::block_flow::FormFactor::Desktop
+        {
+            return;
+        }
+        if let Some((bar_world, code)) = block_hscrollbar_world_rect(block)
+            && viewport.intersects(&bar_world)
+            && let Some(el) = build_block_hscrollbar(
+                &block.block_id,
+                &block.snapshot_id,
+                viewport.to_local(&bar_world),
+                self.code_scroll_x_for(&block.block_id, code),
+                code.max_x,
+                dragging,
+                scale_factor,
+                palette,
+                cx,
+            )
+        {
+            elements.push(el);
+        }
+    }
+
     /// Whether a horizontal block scrollbar thumb drag is currently active.
     pub fn is_hscroll_dragging(&self) -> bool {
         self.hscroll_drag.is_some()

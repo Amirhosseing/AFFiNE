@@ -35,6 +35,8 @@ impl Overlays {
         self.close_code_lang_picker(now_ms);
         self.close_code_more_menu(now_ms);
         self.callout_icon_picker_block = None;
+        self.block_submenu = None;
+        self.hovered_tooltip = None;
         self.drag = None;
         self.drop_indicator_motion = None;
         self.marquee = None;
@@ -196,6 +198,9 @@ impl Overlays {
                         self.set_handle_hot(handle_hot, now_ms);
                         effects.redraw = true;
                     }
+                    if self.sync_hover_affordances(scene, x, y, now_ms) {
+                        effects.redraw = true;
+                    }
                 }
             }
             OverlayEvent::PointerUp => {
@@ -305,9 +310,19 @@ impl Overlays {
                     effects.redraw = true;
                 }
             }
+            OverlayEvent::HighlightMenuScroll(delta) => {
+                // Clamped to the menu when it is laid out.
+                self.highlight_menu_scroll = (self.highlight_menu_scroll - delta).max(0.0);
+                effects.redraw = true;
+            }
             // The selection is the editor's; the view sets it there.
             OverlayEvent::SetSelection(_) => {}
-            OverlayEvent::Format(action) => self.format(action, &mut effects),
+            OverlayEvent::Format(action) => {
+                self.format(action, &mut effects);
+                if self.toolbar_submenu().is_some() {
+                    self.hovered_tooltip = None;
+                }
+            }
             OverlayEvent::FormatTurnInto(command) => {
                 self.close_toolbar_submenu();
                 effects.edits.push(DocEdit::TurnInto(command));
@@ -363,7 +378,7 @@ impl Overlays {
             }
             OverlayEvent::SetCodeLanguage { .. }
             | OverlayEvent::OpenCodeLangPicker(_)
-            | OverlayEvent::CodeLangPickerScroll(_)
+            | OverlayEvent::CodeLangPickerScroll { .. }
             | OverlayEvent::CodeLangPickerHover(_)
             | OverlayEvent::SetBlockScrollX { .. }
             | OverlayEvent::StartBlockHScrollDrag { .. }
@@ -480,10 +495,24 @@ impl Overlays {
             OverlayEvent::CloseLinkPopup => {
                 effects.redraw = self.close_link_popup(now_ms);
             }
-            OverlayEvent::CloseContextMenu => {
-                effects.redraw = self.close_context_menu(now_ms);
+            OverlayEvent::CloseContextMenu => effects.redraw = self.close_context_menu(now_ms),
+            OverlayEvent::SetToolbarTooltip(tip) => {
+                // A tooltip never shows beside an open dropdown.
+                let tip = tip
+                    .filter(|_| self.block_submenu.is_none() && self.toolbar_submenu().is_none());
+                if self.hovered_tooltip != tip {
+                    self.hovered_tooltip = tip;
+                    effects.redraw = true;
+                }
             }
-            OverlayEvent::OpenLinkedDocMenu { .. }
+            OverlayEvent::ToggleBlockSubmenu(sub) => {
+                self.block_submenu = (self.block_submenu.as_ref() != Some(&sub)).then_some(sub);
+                self.hovered_tooltip = None;
+                effects.redraw = true;
+            }
+            OverlayEvent::EmbedToolbarAction { .. }
+            | OverlayEvent::CloseBlockSubmenu
+            | OverlayEvent::OpenLinkedDocMenu { .. }
             | OverlayEvent::SetLinkedDocQuery(_)
             | OverlayEvent::LinkedDocHover(_)
             | OverlayEvent::LinkedDocSelect(_)
@@ -695,7 +724,8 @@ impl Overlays {
             return effects;
         }
 
-        if key == "escape" && self.close_toolbar_submenu() {
+        if key == "escape" && (self.close_toolbar_submenu() || self.block_submenu.take().is_some())
+        {
             effects.handled = true;
             effects.redraw = true;
             return effects;

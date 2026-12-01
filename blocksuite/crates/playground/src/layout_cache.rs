@@ -470,10 +470,26 @@ impl PlaygroundView {
         cx.notify();
     }
 
+    /// [`crate::block_flow::snapshot_has_math`] of `snapshot`, walked once per page and document
+    /// revision and reused in O(1) by every other frame.
+    pub(crate) fn snapshot_has_math_cached(&mut self, snapshot: &PageSnapshot) -> bool {
+        match &self.flow.has_math_cache {
+            Some((page_id, rev, has_math)) if *page_id == self.page_id && *rev == self.doc_rev => {
+                *has_math
+            }
+            _ => {
+                let has_math = crate::block_flow::snapshot_has_math(snapshot);
+                self.flow.has_math_cache = Some((self.page_id.clone(), self.doc_rev, has_math));
+                has_math
+            }
+        }
+    }
+
     pub(crate) fn ensure_layout(&mut self, width: f32, window: &Window) -> Option<Rc<FlowLayout>> {
         use std::hash::{Hash, Hasher};
 
         let snapshot = self.snapshot.clone()?;
+        let has_math = self.snapshot_has_math_cached(&snapshot);
         let is_rtl = window.layout_direction().is_rtl();
         let (now_ms, utc_offset_minutes) = self.local_calendar_clock();
         let local_day =
@@ -501,7 +517,7 @@ impl PlaygroundView {
             .then(|| self.table_cell.as_ref().map(|c| c.block_id.as_str()))
             .flatten();
         let preview_rev = crate::block_flow::document_preview_revision(
-            &snapshot,
+            has_math,
             equation_draft.as_ref(),
             &self.flow.code_preview_blocks,
         )

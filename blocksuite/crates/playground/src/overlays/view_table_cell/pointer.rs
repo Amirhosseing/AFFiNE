@@ -3,7 +3,7 @@
 use ui::{Context, MouseButton, MouseMoveEvent, Window};
 use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
-use super::TableCellDragMode;
+use super::{TableAddDragKind as Kind, TableCellDragMode};
 use crate::{
     PlaygroundView, TOPBAR_HEIGHT,
     overlays::{LinkedDocMenuState, Presence},
@@ -282,8 +282,8 @@ impl PlaygroundView {
             .reveal_table_cell_x(&cell.block_id, cell_left, cell_right, caret_x, code);
     }
 
-    /// Extend the active table cell's text selection or update live column-resize preview while
-    /// dragging with the primary button (0 CRDT writes until release).
+    /// Extend the active table cell's text selection, update live column-resize preview, or
+    /// update Simple Table hover add-bar drag preview (0 CRDT writes until release).
     pub(crate) fn table_cell_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -291,16 +291,42 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         if event.pressed_button != Some(MouseButton::Left) {
-            if self
-                .table_cell
-                .as_ref()
-                .is_some_and(|c| c.col_resize_drag.is_some())
-            {
-                self.finish_table_col_resize_drag(window, cx);
-            }
+            self.finish_table_add_drag(window, cx);
+            self.finish_table_col_resize_drag(window, cx);
             if let Some(cell) = self.table_cell.as_mut() {
                 cell.dragging = false;
             }
+            return;
+        }
+        if let Some(drag) = self.overlays.table_hover.add_drag.as_mut() {
+            let dx = f32::from(event.position.x) - drag.start_screen.0;
+            let dy = f32::from(event.position.y) - drag.start_screen.1;
+            // Only travel along the bar's own axis turns the press into a drag, so a small
+            // sideways slip still releases as a plain click.
+            drag.moved |= match drag.kind {
+                Kind::Row => dy.abs() > 4.0,
+                Kind::Column => dx.abs() > 4.0,
+                Kind::Both => dx.abs() > 4.0 || dy.abs() > 4.0,
+            };
+            // Once the pointer moved, the counts follow the distance: forward travel adds at
+            // least one, and travel backward or back to the press point adds nothing.
+            if drag.moved {
+                let count = |d: f32, step: f32| {
+                    if d <= 4.0 {
+                        0
+                    } else {
+                        ((d / step).floor() as usize).clamp(1, 20)
+                    }
+                };
+                let (rows, cols) = (count(dy, 36.0), count(dx, 80.0));
+                (drag.preview_rows, drag.preview_cols) = match drag.kind {
+                    Kind::Row => (rows, 0),
+                    Kind::Column => (0, cols),
+                    Kind::Both if dx < -4.0 || dy < -4.0 || rows + cols == 0 => (0, 0),
+                    Kind::Both => (rows, cols),
+                };
+            }
+            cx.notify();
             return;
         }
         if let Some(cell) = self.table_cell.as_mut()
@@ -369,7 +395,7 @@ impl PlaygroundView {
         cx.notify();
     }
 
-    /// Commit an active table column-resize drag as 1 single CRDT Undo step on pointer release.
+    /// Commit an active table column-resize drag on pointer release.
     pub(crate) fn finish_table_col_resize_drag(
         &mut self,
         window: &mut Window,
@@ -393,5 +419,37 @@ impl PlaygroundView {
         } else {
             cx.notify();
         }
+    }
+
+    /// Commit an active Simple Table hover add-bar or corner press on pointer release: append
+    /// its rows and columns at the end of the table in one undo step, wherever the focused cell
+    /// is. A press without movement appends one row, one column, or both.
+    pub(crate) fn finish_table_add_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.overlays.table_hover.add_drag.take() else {
+            return;
+        };
+        if self.table_is_readonly() {
+            cx.notify();
+            return;
+        }
+        let row_ids: Vec<String> = (0..drag.preview_rows)
+            .map(|_| format!("row-{}", self.fresh_block_id()))
+            .collect();
+        let column_ids: Vec<String> = (0..drag.preview_cols)
+            .map(|_| format!("col-{}", self.fresh_block_id()))
+            .collect();
+        let now_ms = self.now_ms(cx) as u64;
+        let res = self.page_mut().and_then(|page| {
+            page.append_table_rows_and_columns(&drag.block_id, &row_ids, &column_ids, now_ms)
+        });
+        match res {
+            Ok(Some(commit)) => {
+                self.did_table_cell_commit(&drag.block_id, commit);
+                window.notify_text_input_changed(&self.editor_focus);
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("table append rows and columns: {err}"),
+        }
+        cx.notify();
     }
 }

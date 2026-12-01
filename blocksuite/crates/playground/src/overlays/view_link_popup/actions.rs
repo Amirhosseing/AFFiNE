@@ -116,6 +116,8 @@ impl PlaygroundView {
                             },
                             align: None,
                             selected_text: None,
+                            current_turn_into_id: None,
+                            can_create_table: false,
                         };
                         self.overlays
                             .open_link_field_for_block(&fmt, Some(block_id), now_ms);

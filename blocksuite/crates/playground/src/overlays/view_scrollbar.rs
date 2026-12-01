@@ -74,10 +74,11 @@ impl PlaygroundView {
             && self.overlays.dragged_block().is_none()
             && !self.overlays.marquee_active()
         {
-            if self
-                .table_cell
-                .as_ref()
-                .is_some_and(|c| c.dragging || c.col_resize_drag.is_some())
+            if self.overlays.table_hover.add_drag.is_some()
+                || self
+                    .table_cell
+                    .as_ref()
+                    .is_some_and(|c| c.dragging || c.col_resize_drag.is_some())
             {
                 self.table_cell_mouse_move(event, window, cx);
                 return;
@@ -120,13 +121,8 @@ impl PlaygroundView {
         {
             self.finish_image_resize_drag(window, cx);
         }
-        if self
-            .table_cell
-            .as_ref()
-            .is_some_and(|c| c.col_resize_drag.is_some())
-        {
-            self.finish_table_col_resize_drag(window, cx);
-        }
+        self.finish_table_add_drag(window, cx);
+        self.finish_table_col_resize_drag(window, cx);
         if let Some(cell) = self.table_cell.as_mut() {
             cell.dragging = false;
         }

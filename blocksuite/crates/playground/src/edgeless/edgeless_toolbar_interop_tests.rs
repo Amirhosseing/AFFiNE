@@ -139,6 +139,7 @@ fn edgeless_toolbar_line_width_font_size_and_note_in_page_offset() {
                     &v.edgeless.authoring,
                     PlaygroundTheme::Light,
                     &PlaygroundTheme::Light.palette(),
+                    |id| v.can_download_blob(id),
                 )
                 .unwrap();
                 assert!(summary.is_highlighter_width);
@@ -299,6 +300,7 @@ fn edgeless_toolbar_line_width_font_size_and_note_in_page_offset() {
                     &v.edgeless.authoring,
                     PlaygroundTheme::Light,
                     &PlaygroundTheme::Light.palette(),
+                    |id| v.can_download_blob(id),
                 )
                 .unwrap();
                 assert!(!s.has_font_size);

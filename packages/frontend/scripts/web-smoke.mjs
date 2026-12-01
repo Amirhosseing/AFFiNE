@@ -414,11 +414,12 @@ async function checkLinkField(cdp) {
       `Unable to select in the second showcase block: ${JSON.stringify(paragraph)}`
     );
   }
-  // The 14-button desktop toolbar is 481 px wide and centered 46 px above the selected
-  // line; its ninth button (Link, +277 px from left edge) opens the dual-field Text+URL
-  // editor with keyboard/IME focus starting in the empty URL field.
+  // A selection in one paragraph shows the full desktop toolbar with `Create Table`:
+  // 490 px wide and 37 px tall, centered on the selection 10 px above the selected line.
+  // Its `Link` button (center 299 px from the left edge, 18 px from the top) opens the
+  // dual-field Text+URL editor with keyboard/IME focus starting in the empty URL field.
   const midX = (from[0] + to[0]) / 2;
-  const link = [midX - 240.5 + 277, 243 - 46 + 19];
+  const link = [midX - 245 + 299, 243 - 10 - 37 + 18];
   await mouse('mouseMoved', link, 0);
   await mouse('mousePressed', link, 1);
   await mouse('mouseReleased', link, 0);
@@ -462,12 +463,14 @@ async function checkLinkField(cdp) {
   // Dual-field LinkBar: clicking the Text row mirrors the selected paragraph slice, and
   // clicking back to the URL row restores focus to the typed/pasted URL.
   const selectedSlice = paragraph.value.slice(paragraph.offset, paragraph.end);
-  const textFieldPt = [midX, 243 - 8 - 102 + 5 + 32 + 14];
+  // With both fields open the toolbar is 100 px tall: the Text row starts 37 px and the
+  // URL row 65 px below its top edge, and each row is 28 px tall.
+  const textFieldPt = [midX, 243 - 10 - 100 + 37 + 14];
   await mouse('mouseMoved', textFieldPt, 0);
   await mouse('mousePressed', textFieldPt, 1);
   await mouse('mouseReleased', textFieldPt, 0);
   await waitValue(selectedSlice);
-  const urlFieldPt = [midX - 40, 243 - 8 - 102 + 5 + 64 + 14];
+  const urlFieldPt = [midX - 40, 243 - 10 - 100 + 65 + 14];
   await mouse('mouseMoved', urlFieldPt, 0);
   await mouse('mousePressed', urlFieldPt, 1);
   await mouse('mouseReleased', urlFieldPt, 0);

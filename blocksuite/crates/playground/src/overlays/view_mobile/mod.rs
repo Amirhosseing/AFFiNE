@@ -35,6 +35,8 @@ mod tests_retest_fixes;
 #[cfg(test)]
 mod tests_sync;
 #[cfg(test)]
+mod tests_toolbar_chrome;
+#[cfg(test)]
 mod tests_touch_gestures;
 #[cfg(test)]
 mod tests_touch_ux;

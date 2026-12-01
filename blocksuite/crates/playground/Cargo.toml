@@ -67,6 +67,7 @@ web-sys = { workspace = true, features = [
     "Element",
     "HtmlAnchorElement",
     "HtmlCanvasElement",
+    "HtmlElement",
     "Location",
     "MessageEvent",
     "RequestInit",

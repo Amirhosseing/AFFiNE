@@ -2,7 +2,7 @@
 //! caption click, corner resize handles), `affine:bookmark` (selection, double-click open),
 //! and `affine:callout` (icon picker trigger).
 
-use blocksuite_playground_doc::read::{BlockContent, TextAlign as BlockAlign};
+use blocksuite_playground_doc::read::BlockContent;
 use ui::{AnyElement, ClickEvent, Context, MouseButton, SharedString, prelude::*, px};
 
 use crate::{
@@ -32,7 +32,8 @@ impl Overlays {
         };
         let img_world = img_local.translated(rect.x, rect.y);
         let selected = scene.selected_image_block == Some(block.block_id.as_str());
-        let resizable = selected && !scene.page_readonly && block.body.is_resizable_image();
+        let show_frame = selected && block.body.is_resizable_image();
+        let resizable = show_frame && !scene.page_readonly;
 
         if viewport.intersects(&img_world) {
             let card_rect = FlowRect::new(
@@ -47,7 +48,7 @@ impl Overlays {
             let mut card = place(viewport.to_local(&card_rect))
                 .id(SharedString::from(format!("image-card-{}", block.block_id)))
                 .cursor_pointer()
-                .when(resizable, |el| el.border_2().border_color(palette.brand))
+                .when(show_frame, |el| el.border_2().border_color(palette.brand))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(emit(cx, move |ev: &ClickEvent| {
                     if ev.click_count() >= 2 && can_lightbox {
@@ -68,14 +69,6 @@ impl Overlays {
         }
 
         if resizable {
-            let img_align = scene
-                .snapshot
-                .block(&block.block_id)
-                .and_then(|n| match &n.content {
-                    BlockContent::Image { text_align, .. } => *text_align,
-                    _ => None,
-                })
-                .unwrap_or(BlockAlign::Center);
             for (suffix, corner_x, corner_y, side, cursor) in [
                 (
                     "resize_nw",
@@ -106,11 +99,6 @@ impl Overlays {
                     ui::CursorStyle::ResizeUpLeftDownRight,
                 ),
             ] {
-                if (img_align == BlockAlign::Left && side == ImageResizeSide::Left)
-                    || (img_align == BlockAlign::Right && side == ImageResizeSide::Right)
-                {
-                    continue;
-                }
                 let h_rect = FlowRect::new(
                     (corner_x - CONTROL_HIT_SIZE * 0.5).round(),
                     (corner_y - CONTROL_HIT_SIZE * 0.5).round(),
@@ -187,6 +175,7 @@ impl Overlays {
         let select_ev = OverlayEvent::SelectBlock(block.block_id.clone());
         let open_ev = OverlayEvent::OpenBookmarkUrl(url);
         let readonly = scene.page_readonly;
+        let ring = super::chrome_primary_border(palette);
         let mut card = place(viewport.to_local(&rect))
             .id(SharedString::from(format!(
                 "bookmark-card-{}",
@@ -194,7 +183,7 @@ impl Overlays {
             )))
             .rounded(px(8.0))
             .cursor_pointer()
-            .when(selected, |el| el.border_2().border_color(palette.brand))
+            .when(selected, |el| el.border_1().border_color(ring))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(emit(cx, move |ev: &ClickEvent| {
                 if ev.click_count() >= 2 || readonly {
@@ -221,7 +210,7 @@ impl Overlays {
         rect: FlowRect,
         scene: &OverlayScene<'_>,
         viewport: PageViewport,
-        palette: &Palette,
+        _palette: &Palette,
         cx: &mut Context<V>,
         elements: &mut Vec<AnyElement>,
     ) {
@@ -239,7 +228,6 @@ impl Overlays {
                 block_id: block.block_id.clone(),
                 action: super::CalloutAction::ToggleIconPicker,
             };
-            let hover_bg = palette.hover;
             let mut btn = place(viewport.to_local(&icon_rect))
                 .id(SharedString::from(format!(
                     "callout-icon-{}",
@@ -247,7 +235,7 @@ impl Overlays {
                 )))
                 .rounded(px(4.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
+                .hover(|s| s.opacity(0.7))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(emit(cx, move |_: &ClickEvent| icon_ev.clone()));
             if viewport.fully_visible(&icon_rect) {

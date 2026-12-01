@@ -7,9 +7,11 @@ use super::*;
 /// Side and alignment a popover prefers relative to its anchor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// Above the anchor, centered on it.
+    /// Above the anchor, centered on it (`top`).
     Above,
-    /// Below the anchor, starting at its left edge.
+    /// Above the anchor, aligned to its left edge (`top-start`).
+    AboveStart,
+    /// Below the anchor, starting at its left edge (`bottom-start`).
     BelowStart,
 }
 
@@ -48,7 +50,7 @@ pub fn place_popover(
     let fits_below = below_y + height <= bottom_limit;
 
     let preferred_side = match preferred {
-        Placement::Above => PopoverSide::Above,
+        Placement::Above | Placement::AboveStart => PopoverSide::Above,
         Placement::BelowStart => PopoverSide::Below,
     };
     let side = match (preferred_side, fits_above, fits_below) {
@@ -74,7 +76,7 @@ pub fn place_popover(
 
     let x = match preferred {
         Placement::Above => anchor.x + (anchor.w - width) / 2.0,
-        Placement::BelowStart => anchor.x,
+        Placement::AboveStart | Placement::BelowStart => anchor.x,
     };
     let left_limit = viewport.x + edge_margin;
     let x = x
@@ -107,6 +109,7 @@ impl Overlays {
         elements.extend(self.render_image_toolbar(scene, palette, cx));
         elements.extend(self.render_attachment_toolbar(scene, palette, cx));
         elements.extend(self.render_bookmark_toolbar(scene, palette, cx));
+        elements.extend(self.render_embed_toolbar(scene, palette, cx));
         elements.extend(self.render_callout_toolbar(scene, palette, cx));
         elements.extend(self.render_code_lang_picker(scene, palette, now_ms, window, cx));
         elements.extend(self.render_code_more_menu(scene, palette, now_ms, window, cx));
@@ -116,6 +119,13 @@ impl Overlays {
         elements.extend(self.render_equation(scene, palette, now_ms, window, cx));
         elements.extend(self.render_bookmark(scene, palette, now_ms, window, cx));
         elements.extend(self.render_keyboard_toolbar(scene, palette, cx));
+        if let Some(tip) = self.hovered_tooltip.as_ref() {
+            elements.push(render_toolbar_tooltip(
+                tip,
+                scene.popover_viewport(),
+                palette,
+            ));
+        }
         elements
     }
 

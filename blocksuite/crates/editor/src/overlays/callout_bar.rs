@@ -7,12 +7,21 @@ use ui::{
     SharedString, div, prelude::*, px,
 };
 
-use crate::theme::{Palette, TYPOGRAPHY};
+use crate::{
+    block_flow::FlowRect,
+    theme::{Palette, TYPOGRAPHY},
+};
 
 use super::{
-    DocEdit, OverlayEffects, OverlayEvent, OverlayHost, OverlayScene, Overlays, POPOVER_BORDER,
-    POPOVER_EDGE_MARGIN, POPOVER_GAP, Placement, TOOLBAR_BUTTON, TOOLBAR_PADDING, TOOLBAR_RADIUS,
-    emit, icon, place, place_popover,
+    BlockToolbarSubmenu, ChromeIcon, DocEdit, MenuActionVariant, OverlayEffects, OverlayEvent,
+    OverlayHost, OverlayScene, Overlays, POPOVER_BORDER, POPOVER_EDGE_MARGIN, Placement,
+    TOOLBAR_BUTTON, TOOLBAR_CHROME_BORDER, TOOLBAR_CHROME_BTN, TOOLBAR_CHROME_BTN_RADIUS,
+    TOOLBAR_CHROME_GAP, TOOLBAR_CHROME_HEIGHT, TOOLBAR_CHROME_ICON, TOOLBAR_CHROME_OFFSET,
+    TOOLBAR_CHROME_PX, TOOLBAR_MENU_ICON, TOOLBAR_MENU_MIN_W, TOOLBAR_MENU_PADDING,
+    TOOLBAR_MENU_ROW_H, TOOLBAR_PADDING, TOOLBAR_RADIUS, TOOLBAR_SEP_SLOT, append_toolbar_groups,
+    chrome_border_color, chrome_icon, dismiss_submenu_outside, duotone_text_badge, emit, icon,
+    place, place_popover, toolbar_chrome_container, toolbar_dropdown_panel, toolbar_icon_button,
+    toolbar_menu_row,
 };
 
 /// 9 semantic Callout background color options matching JS `0.27.5` `callout/configs/toolbar.ts:26-36`.
@@ -114,6 +123,7 @@ impl Overlays {
     ) -> Vec<AnyElement> {
         self.callout_toolbar_rect = None;
         self.callout_icon_picker_rect = None;
+        self.callout_submenu_rect = None;
         if scene.page_readonly {
             return Vec::new();
         }
@@ -359,86 +369,274 @@ impl Overlays {
             out.push(bar.into_any_element());
             rect
         } else {
-            let swatch = 22.0_f32;
-            let swatch_gap = 4.0_f32;
-            let bar_gap = 6.0_f32;
-            let raw_w =
-                chrome + btn_w + 9.0 * swatch + 8.0 * swatch_gap + btn_w + 2.0 + 4.0 * bar_gap;
-            let width = raw_w.min(max_w).round();
-            let height = (btn_h + chrome).round();
+            // Desktop `ToolbarChrome`: [Emoji/Smile ▾] │ [Palette ▾] │ ⋮ More
+            let btn = TOOLBAR_CHROME_BTN;
+            let menu_btn_w = btn + 12.0;
+            let group_gap = TOOLBAR_CHROME_GAP;
+            let sep_w = TOOLBAR_SEP_SLOT;
+            let color_open = matches!(
+                &self.block_submenu,
+                Some(BlockToolbarSubmenu::CalloutColor(id)) if id == block_id
+            );
+            let more_open = matches!(
+                &self.block_submenu,
+                Some(BlockToolbarSubmenu::CalloutMore(id)) if id == block_id
+            );
+
+            let group_widths = [menu_btn_w, menu_btn_w, btn];
+            let seps = group_widths.len() - 1;
+            let items_total: f32 = group_widths.iter().sum();
+            let slots = group_widths.len() + seps;
+            let inner_w = items_total + seps as f32 * sep_w + (slots - 1) as f32 * group_gap;
+            let chrome_x = 2.0 * (TOOLBAR_CHROME_PX + TOOLBAR_CHROME_BORDER);
+            let width = (inner_w + chrome_x).min(max_w).round();
+            let height = (TOOLBAR_CHROME_HEIGHT + 2.0 * TOOLBAR_CHROME_BORDER).round();
             let rect = place_popover(
                 scene.world_to_screen(&block_world),
                 (width, height),
                 vp,
-                Placement::Above,
-                POPOVER_GAP,
+                Placement::AboveStart,
+                TOOLBAR_CHROME_OFFSET,
                 POPOVER_EDGE_MARGIN,
             )
             .rect;
             self.callout_toolbar_rect = Some(rect);
 
-            let mut swatches = div().flex().items_center().gap(px(swatch_gap));
-            for (name, css_var) in CALLOUT_BG_COLORS {
-                let selected = if name == "default" {
-                    raw_bg.is_empty() || raw_bg == "default"
-                } else {
-                    raw_bg == name
-                };
-                let fill = palette
-                    .theme
-                    .css_var(css_var)
-                    .unwrap_or(palette.background_secondary);
-                let ev = OverlayEvent::CalloutAction {
-                    block_id: block_id_owned.clone(),
-                    action: CalloutAction::SetBackground(name.to_string()),
-                };
-                swatches = swatches.child(
-                    div()
-                        .id(SharedString::from(format!("callout-bg-{name}")))
-                        .flex_none()
-                        .w(px(swatch))
-                        .h(px(swatch))
-                        .rounded(px(swatch * 0.5))
-                        .bg(fill)
-                        .border_1()
-                        .border_color(if selected {
-                            palette.brand
-                        } else {
-                            palette.border
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(emit(cx, move |_: &ClickEvent| ev.clone()))
-                        .snapshot(
-                            SharedString::from(format!("overlay.callout_toolbar.bg.{name}")),
-                            Some("overlay.callout_toolbar"),
-                        )
-                        .snapshot_focused(selected)
-                        .snapshot_text(name),
-                );
-            }
-            let bar = place(rect)
-                .id("callout-toolbar")
-                .block_mouse_except_scroll()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(|_: &MouseDownEvent, _, _| {})
-                .p(px(pad))
-                .rounded(px(TOOLBAR_RADIUS))
-                .bg(palette.panel)
-                .border_1()
-                .border_color(palette.border)
-                .shadow(palette.theme.shadows("--affine-toolbar-shadow").into())
+            let mut cursor_x = rect.x + TOOLBAR_CHROME_BORDER + TOOLBAR_CHROME_PX;
+            let btn_y = rect.y + (TOOLBAR_CHROME_HEIGHT - btn) * 0.5;
+
+            let emoji_ink = if picker_open {
+                palette.brand
+            } else {
+                palette.icon
+            };
+            let emoji_ev = OverlayEvent::CalloutAction {
+                block_id: block_id_owned.clone(),
+                action: CalloutAction::ToggleIconPicker,
+            };
+            let emoji_btn = div()
+                .id("callout-tb-icon")
+                .flex_none()
+                .w(px(menu_btn_w))
+                .h(px(btn))
+                .rounded(px(TOOLBAR_CHROME_BTN_RADIUS))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(bar_gap))
-                .snapshot("overlay.callout_toolbar", Some("root.canvas"))
-                .child(icon_btn)
-                .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(palette.divider))
-                .child(swatches)
-                .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(palette.divider))
-                .child(del_btn);
+                .gap(px(1.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .text_size(px(14.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(emit(cx, move |_: &ClickEvent| emoji_ev.clone()))
+                .snapshot(
+                    "overlay.callout_toolbar.icon",
+                    Some("overlay.callout_toolbar"),
+                )
+                .snapshot_focused(picker_open)
+                .snapshot_text(if current_icon.is_empty() {
+                    "Icon".to_string()
+                } else {
+                    current_icon.clone()
+                })
+                .child(if current_icon.is_empty() {
+                    chrome_icon(ChromeIcon::Smile, TOOLBAR_CHROME_ICON, emoji_ink)
+                } else {
+                    div().child(current_icon.clone()).into_any_element()
+                })
+                .child(chrome_icon(ChromeIcon::ChevronDown, 12.0, emoji_ink))
+                .into_any_element();
+            cursor_x += menu_btn_w + group_gap + sep_w + group_gap;
+
+            let color_ink = if color_open {
+                palette.brand
+            } else {
+                palette.icon
+            };
+            let color_ev = OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::CalloutColor(
+                block_id_owned.clone(),
+            ));
+            let color_btn = div()
+                .id("callout-tb-color")
+                .flex_none()
+                .w(px(menu_btn_w))
+                .h(px(btn))
+                .rounded(px(TOOLBAR_CHROME_BTN_RADIUS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(1.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(emit(cx, move |_: &ClickEvent| color_ev.clone()))
+                .snapshot(
+                    "overlay.callout_toolbar.color",
+                    Some("overlay.callout_toolbar"),
+                )
+                .snapshot_focused(color_open)
+                .snapshot_text("Background")
+                .child(chrome_icon(
+                    ChromeIcon::Palette,
+                    TOOLBAR_CHROME_ICON,
+                    color_ink,
+                ))
+                .child(chrome_icon(ChromeIcon::ChevronDown, 12.0, color_ink))
+                .into_any_element();
+            cursor_x += menu_btn_w + group_gap + sep_w + group_gap;
+
+            let more_ink = if more_open {
+                palette.brand
+            } else {
+                palette.icon
+            };
+            let more_btn = toolbar_icon_button(
+                "callout-tb-more",
+                "overlay.callout_toolbar.more",
+                "overlay.callout_toolbar",
+                "More",
+                FlowRect::new(cursor_x, btn_y, btn, btn),
+                more_open,
+                true,
+                chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
+                OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::CalloutMore(
+                    block_id_owned.clone(),
+                )),
+                palette,
+                cx,
+            );
+
+            let bar = append_toolbar_groups(
+                toolbar_chrome_container(
+                    "callout-toolbar",
+                    rect,
+                    1.0,
+                    true,
+                    "overlay.callout_toolbar",
+                    palette,
+                ),
+                vec![vec![emoji_btn], vec![color_btn], vec![more_btn]],
+                palette,
+            );
             out.push(bar.into_any_element());
+
+            if color_open {
+                let heading_h = 22.0_f32;
+                let menu_w = 196.0_f32.min((vp.w - 2.0 * POPOVER_EDGE_MARGIN).max(160.0));
+                let menu_h = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
+                    + heading_h
+                    + CALLOUT_BG_COLORS.len() as f32 * TOOLBAR_MENU_ROW_H)
+                    .min((vp.h - 2.0 * POPOVER_EDGE_MARGIN).max(180.0))
+                    .round();
+                let placed = place_popover(
+                    rect,
+                    (menu_w, menu_h),
+                    vp,
+                    Placement::BelowStart,
+                    4.0,
+                    POPOVER_EDGE_MARGIN,
+                );
+                self.callout_submenu_rect = Some(placed.rect);
+                let mut panel = toolbar_dropdown_panel(
+                    "callout-color-menu",
+                    placed.rect,
+                    1.0,
+                    true,
+                    "overlay.callout_toolbar.color_menu",
+                    "overlay.callout_toolbar",
+                    palette,
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(heading_h))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(TYPOGRAPHY.font_xs_px))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .child("Background"),
+                );
+                let border = chrome_border_color(palette);
+                for (name, css_var) in CALLOUT_BG_COLORS {
+                    let selected = if name == "default" {
+                        raw_bg.is_empty() || raw_bg == "default"
+                    } else {
+                        raw_bg == name
+                    };
+                    let fill = palette.theme.css_var(css_var);
+                    let mut chars = name.chars();
+                    let label = match chars.next() {
+                        Some(first) => {
+                            format!("{}{} Background", first.to_uppercase(), chars.as_str())
+                        }
+                        None => "Background".to_string(),
+                    };
+                    panel = panel.child(toolbar_menu_row(
+                        format!("callout-bg-{name}"),
+                        format!("overlay.callout_toolbar.bg.{name}"),
+                        "overlay.callout_toolbar.color_menu",
+                        SharedString::from(label),
+                        duotone_text_badge(palette.text_primary, fill, border),
+                        selected,
+                        MenuActionVariant::Normal,
+                        true,
+                        OverlayEvent::CalloutAction {
+                            block_id: block_id_owned.clone(),
+                            action: CalloutAction::SetBackground(name.to_string()),
+                        },
+                        palette,
+                        cx,
+                    ));
+                }
+                out.push(dismiss_submenu_outside(panel, rect, cx).into_any_element());
+            } else if more_open {
+                let menu_h = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
+                    + TOOLBAR_MENU_ROW_H)
+                    .round();
+                let anchor = FlowRect::new(
+                    (rect.right() - TOOLBAR_MENU_MIN_W).max(rect.x),
+                    rect.y,
+                    TOOLBAR_MENU_MIN_W,
+                    rect.h,
+                );
+                let placed = place_popover(
+                    anchor,
+                    (TOOLBAR_MENU_MIN_W, menu_h),
+                    vp,
+                    Placement::BelowStart,
+                    4.0,
+                    POPOVER_EDGE_MARGIN,
+                );
+                self.callout_submenu_rect = Some(placed.rect);
+                let panel = toolbar_dropdown_panel(
+                    "callout-more-menu",
+                    placed.rect,
+                    1.0,
+                    true,
+                    "overlay.callout_toolbar.more_menu",
+                    "overlay.callout_toolbar",
+                    palette,
+                )
+                .child(toolbar_menu_row(
+                    "callout-tb-delete",
+                    "overlay.callout_toolbar.delete",
+                    "overlay.callout_toolbar.more_menu",
+                    "Delete",
+                    icon("DeleteIcon", TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
+                    false,
+                    MenuActionVariant::Destructive,
+                    true,
+                    OverlayEvent::CalloutAction {
+                        block_id: block_id_owned.clone(),
+                        action: CalloutAction::Delete,
+                    },
+                    palette,
+                    cx,
+                ));
+                out.push(dismiss_submenu_outside(panel, rect, cx).into_any_element());
+            }
             rect
         };
 

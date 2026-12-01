@@ -131,7 +131,7 @@ impl OverlayState {
             Self::FormatToolbarOpen | Self::FormatToolbarFlippedTop => &[
                 "overlay.format_toolbar",
                 "overlay.format_toolbar.bold",
-                "overlay.format_toolbar.align_right",
+                "overlay.format_toolbar.align",
             ],
             Self::FormatToolbarLink => &[
                 "overlay.format_toolbar",

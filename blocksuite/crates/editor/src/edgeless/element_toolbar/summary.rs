@@ -249,6 +249,7 @@ pub fn summarize_element_toolbar(
     authoring: &EdgelessAuthoringState,
     theme: PlaygroundTheme,
     palette: &Palette,
+    can_download_blob: impl Fn(&str) -> bool,
 ) -> Option<ElementToolbarSummary> {
     if authoring.selection.is_empty() {
         return None;
@@ -472,7 +473,8 @@ pub fn summarize_element_toolbar(
                     }
                 }
                 if item.kind == SpatialItemKind::SurfaceBlock && single.is_some() {
-                    surface_block = super::media_toolbar::summarize_surface_block(node);
+                    surface_block =
+                        super::media_toolbar::summarize_surface_block(node, &can_download_blob);
                 }
                 if item.kind == SpatialItemKind::EdgelessText {
                     if !got_stroke && let Some(col) = node.props.get("prop:color") {

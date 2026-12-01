@@ -78,6 +78,16 @@ impl CodeLangPicker {
         self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
     }
 
+    /// Highlight the row under a resting pointer `list_y` pixels below the top of the list.
+    pub fn hover_list_y(&mut self, list_y: f32) {
+        let row_h = self.row_height.max(1.0);
+        let rows = ((self.max_scroll + self.list_height) / row_h).round() as usize;
+        let idx = ((list_y + self.scroll_offset) / row_h).floor().max(0.0) as usize;
+        if idx < rows {
+            self.selected = idx;
+        }
+    }
+
     /// Apply a subpixel scroll delta in logical pixels via [`ScrollAxis`].
     pub fn scroll_by_px(&mut self, delta_y: f32) -> bool {
         let mut axis = ScrollAxis::new(self.scroll_offset, self.max_scroll);
@@ -217,10 +227,13 @@ impl Overlays {
                 self.open_code_lang_picker_internal(block_id.clone(), current_lang, touch, now_ms);
                 effects.redraw = true;
             }
-            OverlayEvent::CodeLangPickerScroll(delta_y) => {
+            OverlayEvent::CodeLangPickerScroll { delta_y, pointer_y } => {
                 if let Some(picker) = self.code_lang_picker_mut()
                     && picker.scroll_by_px(*delta_y)
                 {
+                    if let Some(list_y) = pointer_y {
+                        picker.hover_list_y(*list_y);
+                    }
                     effects.redraw = true;
                 }
             }
@@ -381,6 +394,39 @@ mod tests {
             "20 x 0.25px micro-scrolls must accumulate to 5.0px (not 20 rows), got {}",
             picker.scroll_offset
         );
+    }
+
+    #[test]
+    fn code_lang_picker_wheel_highlights_the_row_under_the_resting_pointer() {
+        let mut overlays = Overlays::new();
+        overlays.open_code_lang_picker("b-code".into(), "rust", 0.0);
+        let picker = overlays.code_lang_picker_mut().unwrap();
+        picker.row_height = 32.0;
+        picker.list_height = 320.0;
+        picker.max_scroll = 1000.0;
+        picker.scroll_offset = 0.0;
+        picker.selected = 0;
+        // (delta, pointer, expected row): `None` keeps the highlight where it was.
+        for (delta_y, pointer_y, selected) in [
+            (-64.0, Some(40.0), 3),
+            (-32.0, Some(40.0), 4),
+            (-32.0, None, 4),
+            (96.0, Some(0.0), 1),
+        ] {
+            let mut effects = super::super::OverlayEffects::default();
+            overlays.handle_code_and_media_event(
+                &OverlayEvent::CodeLangPickerScroll { delta_y, pointer_y },
+                None,
+                10.0,
+                &mut effects,
+            );
+            assert!(effects.redraw);
+            assert_eq!(
+                overlays.code_lang_picker().unwrap().selected,
+                selected,
+                "scroll {delta_y} with the pointer at {pointer_y:?}"
+            );
+        }
     }
 
     #[test]

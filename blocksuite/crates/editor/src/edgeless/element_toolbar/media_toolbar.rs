@@ -22,7 +22,10 @@ use super::{
 };
 
 /// Build a `SurfaceBlockToolbarSummary` from a single selected canvas media/embed `BlockNode`.
-pub(super) fn summarize_surface_block(node: &BlockNode) -> Option<SurfaceBlockToolbarSummary> {
+pub(super) fn summarize_surface_block(
+    node: &BlockNode,
+    can_download_blob: &dyn Fn(&str) -> bool,
+) -> Option<SurfaceBlockToolbarSummary> {
     let caption = node
         .props
         .get("prop:caption")
@@ -56,7 +59,7 @@ pub(super) fn summarize_surface_block(node: &BlockNode) -> Option<SurfaceBlockTo
     };
     let can_download = match &node.content {
         BlockContent::Image { source_id, .. } | BlockContent::Attachment { source_id, .. } => {
-            !source_id.is_empty()
+            !source_id.is_empty() && can_download_blob(source_id)
         }
         _ => false,
     };

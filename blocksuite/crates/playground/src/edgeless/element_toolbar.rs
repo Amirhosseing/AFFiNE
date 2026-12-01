@@ -357,6 +357,7 @@ impl PlaygroundView {
             &self.edgeless.authoring,
             self.theme,
             &self.theme.palette(),
+            |source_id| self.can_download_blob(source_id),
         );
         let next_scribbled = !summary.as_ref().is_some_and(|s| s.scribbled);
         let next_note_mode = if summary.as_ref().is_some_and(|s| s.note_in_page) {

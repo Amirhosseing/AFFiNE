@@ -36,12 +36,14 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     open_color_picker: Option<ElementColorSlot>,
     palette: &Palette,
     theme: PlaygroundTheme,
+    can_download_blob: impl Fn(&str) -> bool,
     cx: &mut Context<V>,
 ) -> Option<(AnyElement, Vec<FlowRect>)> {
     if authoring.inline_edit.is_some() || authoring.gesture.is_some() {
         return None;
     }
-    let summary = summarize_element_toolbar(snapshot, authoring, theme, palette)?;
+    let summary =
+        summarize_element_toolbar(snapshot, authoring, theme, palette, can_download_blob)?;
     let sel_box = authoring.selection_world_aabb()?;
     let vp_origin = point(px(0.0), px(0.0));
     let tl = camera.world_to_screen(point(px(sel_box.x), px(sel_box.y)), vp_origin);

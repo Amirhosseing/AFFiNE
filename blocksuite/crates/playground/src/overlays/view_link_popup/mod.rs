@@ -20,6 +20,14 @@ use super::{
     find_parent,
 };
 
+/// Desktop hover transition of the link popup that waits for its delay.
+pub(crate) enum LinkHoverPending {
+    /// The pointer rests on a link or reference: open the popup after the enter delay.
+    Enter(LinkPopupTarget, FlowRect),
+    /// The pointer left the link and the popup: close the popup after the leave delay.
+    Leave,
+}
+
 thread_local! {
     static LINK_HIT_TEXT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -408,6 +416,8 @@ impl PlaygroundView {
             marks,
             align: None,
             selected_text: None,
+            current_turn_into_id: None,
+            can_create_table: false,
         })
     }
 
@@ -471,60 +481,66 @@ impl PlaygroundView {
                 .overlays
                 .retain_or_reopen_link_popup_on_hover(&scene, x, y, now_ms)
             {
+                self.link_hover_pending = None;
+                self.link_hover_timer = None;
                 cx.notify();
                 return;
             }
         }
-        if let Some((target, anchor_world)) = self.hit_link_popup_target_at(x, y, window) {
-            if self
-                .overlays
-                .link_popup()
-                .is_some_and(|p| p.target == target)
+        let pending = match self.hit_link_popup_target_at(x, y, window) {
+            Some((target, _))
+                if self
+                    .overlays
+                    .link_popup()
+                    .is_some_and(|p| p.target == target) =>
             {
-                self.pending_link_hover = None;
+                None
+            }
+            Some((target, anchor_world)) => Some(LinkHoverPending::Enter(target, anchor_world)),
+            None if self.overlays.link_popup().is_some_and(|p| p.from_hover) => {
+                Some(LinkHoverPending::Leave)
+            }
+            None => None,
+        };
+        let unchanged = match (&self.link_hover_pending, &pending) {
+            (Some(LinkHoverPending::Enter(a, _)), Some(LinkHoverPending::Enter(b, _))) => a == b,
+            (Some(LinkHoverPending::Leave), Some(LinkHoverPending::Leave)) => true,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        let delay_ms = match &pending {
+            Some(LinkHoverPending::Enter(..)) => LINK_HOVER_DELAY_MS,
+            Some(LinkHoverPending::Leave) => super::HOVER_LEAVE_DELAY_MS,
+            None => {
+                self.link_hover_pending = None;
                 self.link_hover_timer = None;
                 return;
             }
-            if self
-                .pending_link_hover
-                .as_ref()
-                .is_some_and(|(pending_target, _, _)| pending_target == &target)
-            {
-                return;
-            }
-            self.link_hover_gen += 1;
-            let hover_gen = self.link_hover_gen;
-            self.pending_link_hover = Some((target.clone(), anchor_world, hover_gen));
-            self.link_hover_timer = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(LINK_HOVER_DELAY_MS as u64))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    let matches = this
-                        .pending_link_hover
-                        .as_ref()
-                        .is_some_and(|(_, _, g)| *g == hover_gen);
-                    if !matches {
-                        return;
+        };
+        self.link_hover_pending = pending;
+        // Replacing the task cancels the previous one, so only the latest transition fires.
+        self.link_hover_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(delay_ms as u64))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let now_ms = this.now_ms(cx);
+                match this.link_hover_pending.take() {
+                    Some(LinkHoverPending::Enter(target, anchor)) => {
+                        this.overlays.open_link_popup(target, anchor, true, now_ms);
                     }
-                    if let Some((pending_target, pending_anchor, _)) =
-                        this.pending_link_hover.take()
+                    Some(LinkHoverPending::Leave)
+                        if this.overlays.link_popup().is_some_and(|p| p.from_hover) =>
                     {
-                        let now_ms = this.now_ms(cx);
-                        this.overlays
-                            .open_link_popup(pending_target, pending_anchor, true, now_ms);
-                        cx.notify();
+                        this.overlays.close_link_popup(now_ms);
                     }
-                });
-            }));
-        } else {
-            self.pending_link_hover = None;
-            self.link_hover_timer = None;
-            if self.overlays.link_popup().is_some_and(|p| p.from_hover) {
-                self.overlays.close_link_popup(now_ms);
+                    _ => return,
+                }
                 cx.notify();
-            }
-        }
+            });
+        }));
     }
 
     /// Sync caret-triggered link/reference popup when a collapsed caret lands on a link or chip,

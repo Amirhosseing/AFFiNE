@@ -186,8 +186,8 @@ mod tests {
             first_y, settled_popup.y,
             "link_popup must not shift y while fading in"
         );
-        assert!(after_500.elements.contains_key("overlay.link_popup.card"));
-        assert!(after_500.elements.contains_key("overlay.link_popup.embed"));
+        assert!(after_500.elements.contains_key("overlay.link_popup.view"));
+        assert!(after_500.elements.contains_key("overlay.link_popup.more"));
         // Real pointer walks across the bridge gap onto `overlay.link_popup` without closing it.
         let mid_y = (hy + settled_popup.y) * 0.5;
         session.pointer(hx, mid_y, false);

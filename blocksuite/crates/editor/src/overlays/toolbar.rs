@@ -11,6 +11,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FormatAction {
     TurnInto,
+    Align,
     Bold,
     Italic,
     Underline,
@@ -19,6 +20,7 @@ pub enum FormatAction {
     InlineEquation,
     Highlight,
     Link,
+    CreateTable,
     AlignLeft,
     AlignCenter,
     AlignRight,
@@ -43,27 +45,28 @@ pub enum LinkEditField {
 }
 
 impl FormatAction {
-    /// Full desktop toolbar buttons in order.
-    pub const ALL: [Self; 14] = [
+    /// Full desktop toolbar buttons in BlockSuite score order (`Turn into` │ `Align ▾` │
+    /// `B I U S Code TeX Link` │ `Highlight ▾` │ `Create Table` `Create Linked Doc` │ `⋮ More`).
+    pub const ALL: [Self; 13] = [
         Self::TurnInto,
+        Self::Align,
         Self::Bold,
         Self::Italic,
         Self::Underline,
         Self::Strike,
         Self::Code,
         Self::InlineEquation,
-        Self::Highlight,
         Self::Link,
-        Self::AlignLeft,
-        Self::AlignCenter,
-        Self::AlignRight,
+        Self::Highlight,
+        Self::CreateTable,
         Self::CreateLinkedDoc,
         Self::More,
     ];
 
-    /// Compact 11-button subset for narrow (`< 460 px`) viewports so every button stays `>= 24 px`.
-    pub const COMPACT: [Self; 11] = [
+    /// Compact subset for narrow (`< 460 px`) viewports so every button stays `>= 24 px`.
+    pub const COMPACT: [Self; 9] = [
         Self::TurnInto,
+        Self::Align,
         Self::Bold,
         Self::Italic,
         Self::Underline,
@@ -71,15 +74,13 @@ impl FormatAction {
         Self::Code,
         Self::Highlight,
         Self::Link,
-        Self::AlignLeft,
-        Self::AlignCenter,
-        Self::AlignRight,
     ];
 
     /// Last segment of the button's snapshot id.
     pub fn id(self) -> &'static str {
         match self {
             Self::TurnInto => "turn_into",
+            Self::Align => "align",
             Self::Bold => "bold",
             Self::Italic => "italic",
             Self::Underline => "underline",
@@ -88,6 +89,7 @@ impl FormatAction {
             Self::InlineEquation => "inline_equation",
             Self::Highlight => "highlight",
             Self::Link => "link",
+            Self::CreateTable => "create_table",
             Self::AlignLeft => "align_left",
             Self::AlignCenter => "align_center",
             Self::AlignRight => "align_right",
@@ -99,6 +101,7 @@ impl FormatAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::TurnInto => "Turn into",
+            Self::Align => "Align",
             Self::Bold => "Bold",
             Self::Italic => "Italic",
             Self::Underline => "Underline",
@@ -107,6 +110,7 @@ impl FormatAction {
             Self::InlineEquation => "Inline Equation",
             Self::Highlight => "Highlight",
             Self::Link => "Link",
+            Self::CreateTable => "Create Table",
             Self::AlignLeft => "Align Left",
             Self::AlignCenter => "Align Center",
             Self::AlignRight => "Align Right",
@@ -118,6 +122,7 @@ impl FormatAction {
     pub(super) fn icon(self) -> Option<&'static str> {
         match self {
             Self::TurnInto => Some("TextIcon"),
+            Self::Align => None,
             Self::Bold => Some("BoldIcon"),
             Self::Italic => Some("ItalicIcon"),
             Self::Underline => Some("UnderLineIcon"),
@@ -126,9 +131,10 @@ impl FormatAction {
             Self::InlineEquation => None,
             Self::Highlight => None,
             Self::Link => Some("LinkIcon"),
+            Self::CreateTable => None,
             Self::AlignLeft | Self::AlignCenter | Self::AlignRight => None,
             Self::CreateLinkedDoc => Some("LinkedPageIcon"),
-            Self::More => Some("MoreHorizontalIcon"),
+            Self::More => None,
         }
     }
 
@@ -158,6 +164,7 @@ impl FormatAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarSubmenu {
     TurnInto,
+    Align,
     Highlight,
     More,
 }
@@ -300,6 +307,10 @@ pub struct SelectionFormat {
     pub align: Option<BlockAlign>,
     /// Selected plain text for single-block inline selections (seeds the `Text` field in LinkBar).
     pub selected_text: Option<ui::SharedString>,
+    /// Slash item id of the primary selected block (for `Turn into ▾` icon and selected row).
+    pub current_turn_into_id: Option<&'static str>,
+    /// Whether `Create Table` is eligible (single-block text selection or paragraph/list block selection).
+    pub can_create_table: bool,
 }
 
 pub(super) use crate::inline_input::{Utf16ImeBuffer, utf16_to_byte};
@@ -644,41 +655,27 @@ impl Overlays {
         };
         effects.redraw = true;
         match action {
-            FormatAction::TurnInto => {
+            FormatAction::TurnInto
+            | FormatAction::Align
+            | FormatAction::Highlight
+            | FormatAction::More => {
                 toolbar.link = None;
                 toolbar.link_text = None;
                 toolbar.link_initial_text = None;
                 toolbar.link_expected_prev_url = None;
                 toolbar.standalone_link_block_id = None;
-                toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::TurnInto) {
-                    None
-                } else {
-                    Some(ToolbarSubmenu::TurnInto)
+                let target = match action {
+                    FormatAction::TurnInto => ToolbarSubmenu::TurnInto,
+                    FormatAction::Align => ToolbarSubmenu::Align,
+                    FormatAction::Highlight => ToolbarSubmenu::Highlight,
+                    _ => ToolbarSubmenu::More,
                 };
+                toolbar.submenu = (toolbar.submenu != Some(target)).then_some(target);
             }
-            FormatAction::Highlight => {
-                toolbar.link = None;
-                toolbar.link_text = None;
-                toolbar.link_initial_text = None;
-                toolbar.link_expected_prev_url = None;
-                toolbar.standalone_link_block_id = None;
-                toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::Highlight) {
-                    None
-                } else {
-                    Some(ToolbarSubmenu::Highlight)
-                };
-            }
-            FormatAction::More => {
-                toolbar.link = None;
-                toolbar.link_text = None;
-                toolbar.link_initial_text = None;
-                toolbar.link_expected_prev_url = None;
-                toolbar.standalone_link_block_id = None;
-                toolbar.submenu = if toolbar.submenu == Some(ToolbarSubmenu::More) {
-                    None
-                } else {
-                    Some(ToolbarSubmenu::More)
-                };
+            FormatAction::CreateTable => {
+                toolbar.submenu = None;
+                toolbar.submenu_rect = None;
+                effects.edits.push(DocEdit::CreateTableFromSelection);
             }
             FormatAction::InlineEquation => {
                 toolbar.submenu = None;

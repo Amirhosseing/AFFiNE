@@ -112,9 +112,12 @@ impl Overlays {
                         CONTROL_HIT_SIZE,
                     );
                     let event = OverlayEvent::ToggleCollapsed(block.block_id.clone());
+                    let hover_bg = palette.hover;
                     let mut element = place(viewport.to_local(&target))
                         .id(SharedString::from(format!("collapse-{}", block.block_id)))
+                        .rounded(px(4.0))
                         .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
                     if viewport.fully_visible(&target) {
@@ -195,45 +198,39 @@ impl Overlays {
                         );
                     }
                 }
-                FlowKind::Code => self.push_code_toolbar(
+                FlowKind::Code => {
+                    self.push_code_toolbar(
+                        block,
+                        rect,
+                        scene,
+                        viewport,
+                        palette,
+                        hover_filled,
+                        now_ms,
+                        cx,
+                        &mut elements,
+                    );
+                    self.push_block_hscrollbar(
+                        block,
+                        hovered,
+                        scene,
+                        viewport,
+                        window.scale_factor(),
+                        palette,
+                        cx,
+                        &mut elements,
+                    );
+                }
+                FlowKind::Database => self.push_block_hscrollbar(
                     block,
-                    rect,
+                    hovered,
                     scene,
                     viewport,
+                    window.scale_factor(),
                     palette,
-                    hover_filled,
-                    now_ms,
                     cx,
                     &mut elements,
                 ),
-                FlowKind::Database => {
-                    let dragging = self
-                        .hscroll_drag
-                        .as_ref()
-                        .is_some_and(|d| d.block_id == block.block_id);
-                    if (hovered
-                        || self.hscroll_hovered.as_deref() == Some(block.block_id.as_str())
-                        || dragging)
-                        && !scene.is_touch
-                        && scene.form_factor == crate::block_flow::FormFactor::Desktop
-                        && let Some((bar_world, code)) =
-                            scrollbar::block_hscrollbar_world_rect(block)
-                        && viewport.intersects(&bar_world)
-                        && let Some(el) = scrollbar::build_block_hscrollbar(
-                            &block.block_id,
-                            &block.snapshot_id,
-                            viewport.to_local(&bar_world),
-                            self.code_scroll_x_for(&block.block_id, code),
-                            code.max_x,
-                            dragging,
-                            window.scale_factor(),
-                            palette,
-                            cx,
-                        )
-                    {
-                        elements.push(el);
-                    }
-                }
                 FlowKind::Image => self.push_image_controls(
                     block,
                     rect,
@@ -302,32 +299,16 @@ impl Overlays {
                     &mut elements,
                 ),
                 FlowKind::Table => {
-                    let dragging = self
-                        .hscroll_drag
-                        .as_ref()
-                        .is_some_and(|d| d.block_id == block.block_id);
-                    if (hovered
-                        || self.hscroll_hovered.as_deref() == Some(block.block_id.as_str())
-                        || dragging)
-                        && !scene.is_touch
-                        && scene.form_factor == crate::block_flow::FormFactor::Desktop
-                        && let Some((bar_world, code)) =
-                            scrollbar::block_hscrollbar_world_rect(block)
-                        && viewport.intersects(&bar_world)
-                        && let Some(el) = scrollbar::build_block_hscrollbar(
-                            &block.block_id,
-                            &block.snapshot_id,
-                            viewport.to_local(&bar_world),
-                            self.code_scroll_x_for(&block.block_id, code),
-                            code.max_x,
-                            dragging,
-                            window.scale_factor(),
-                            palette,
-                            cx,
-                        )
-                    {
-                        elements.push(el);
-                    }
+                    self.push_block_hscrollbar(
+                        block,
+                        hovered,
+                        scene,
+                        viewport,
+                        window.scale_factor(),
+                        palette,
+                        cx,
+                        &mut elements,
+                    );
                     let table_cells = scene.snapshot.block(&block.block_id).and_then(|n| match &n
                         .content
                     {
@@ -537,21 +518,41 @@ impl Overlays {
                                 _ => None,
                             })
                     {
-                        let event = OverlayEvent::OpenEmbedDoc { page_id };
+                        let selected = scene.selected_embed_block == Some(block.block_id.as_str());
+                        let select_ev = OverlayEvent::SelectBlock(block.block_id.clone());
+                        let open_ev = OverlayEvent::OpenEmbedDoc { page_id };
+                        let page_readonly = scene.page_readonly;
                         let hovered_synced = matches!(block.body.kind, FlowKind::EmbedSyncedDoc)
                             && self.hovered.as_deref() == Some(block.block_id.as_str());
+                        let ring = super::chrome_primary_border(palette);
                         let mut element = place(viewport.to_local(&rect))
                             .id(SharedString::from(format!("embed-doc-{}", block.block_id)))
+                            .rounded(px(8.0))
                             .cursor_pointer()
-                            .when(hovered_synced, |el| {
-                                el.rounded(px(8.0)).border_1().border_color(palette.border)
+                            .when(selected, |el| el.border_1().border_color(ring))
+                            .when(!selected && hovered_synced, |el| {
+                                el.border_1().border_color(palette.border)
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
-                        if matches!(block.body.kind, FlowKind::EmbedSyncedDoc) {
+                            .on_click(emit(cx, move |ev: &ClickEvent| {
+                                if ev.click_count() >= 2 || page_readonly {
+                                    open_ev.clone()
+                                } else {
+                                    select_ev.clone()
+                                }
+                            }));
+                        if !selected && matches!(block.body.kind, FlowKind::EmbedSyncedDoc) {
                             let border = palette.border;
                             element = element
                                 .hover(move |s| s.rounded(px(8.0)).border_1().border_color(border));
+                        }
+                        if viewport.fully_visible(&rect) {
+                            element = element
+                                .snapshot(
+                                    SharedString::from(format!("{}.embed_card", block.snapshot_id)),
+                                    Some(PAGE_SURFACE_ID),
+                                )
+                                .snapshot_focused(selected);
                         }
                         elements.push(element.into_any_element());
                     }
@@ -661,12 +662,15 @@ impl Overlays {
                                 },
                                 initial: latex.clone(),
                             };
+                            let hover_bg = palette.hover;
                             let element = place(viewport.to_local(&chip_rect))
                                 .id(SharedString::from(format!(
                                     "inline-latex-{}-{}-{deco_idx}",
                                     block.block_id, deco.source_utf16.start
                                 )))
+                                .rounded(px(4.0))
                                 .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
                             elements.push(element.into_any_element());

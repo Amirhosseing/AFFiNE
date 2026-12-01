@@ -3,6 +3,7 @@
 mod paint;
 mod pointer;
 mod toolbar;
+mod touch_bar;
 
 use std::rc::Rc;
 
@@ -12,9 +13,9 @@ use ui::{Context, KeyDownEvent, Window};
 
 use crate::{
     PlaygroundView, TOPBAR_HEIGHT,
-    block_flow::FlowLayout,
+    block_flow::{FlowLayout, PageViewport},
     edgeless::EdgelessInlineEdit,
-    overlays::{InlineTableCell, KEYBOARD_TOOLBAR_HEIGHT, TableCellDragMode},
+    overlays::{InlineTableCell, KEYBOARD_TOOLBAR_HEIGHT, TableAddDragKind, TableCellDragMode},
 };
 
 /// How [`PlaygroundView::finish_inline_targets`] handles any in-flight IME preedit.

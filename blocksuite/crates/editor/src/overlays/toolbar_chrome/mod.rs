@@ -1,0 +1,523 @@
+//! Shared floating toolbar chrome (`ToolbarChrome`), hover `Tooltip`, and deterministic
+//! scheduler-clock `HoverController` (500 ms enter / 250 ms leave + safe bridge).
+//!
+//! Aligns Page and block toolbars with BlockSuite `0.27.5` `<editor-toolbar>`,
+//! `<editor-icon-button>`, `<editor-menu-button>`, and `whenHover`.
+
+mod hover;
+mod icons;
+
+pub use hover::{HoverController, HoverPhase, safe_bridge_contains};
+pub use icons::{ChromeIcon, chrome_icon, duotone_text_badge};
+
+use ui::{
+    AnyElement, ClickEvent, Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, SharedString, Stateful, div, prelude::*, px,
+};
+
+use crate::{
+    block_flow::FlowRect,
+    theme::{Palette, TYPOGRAPHY},
+};
+
+use super::{
+    OverlayEvent, OverlayHost, OverlayScene, Overlays, POPOVER_EDGE_MARGIN, Placement, emit, place,
+    place_popover,
+};
+
+/// Content-box height of a desktop floating toolbar (`36px` + `0.5px` border).
+pub const TOOLBAR_CHROME_HEIGHT: f32 = 36.0;
+/// Horizontal padding inside a desktop floating toolbar (`0 6px`).
+pub const TOOLBAR_CHROME_PX: f32 = 6.0;
+/// Flex gap between top-level items/groups inside a desktop floating toolbar (`8px`).
+pub const TOOLBAR_CHROME_GAP: f32 = 8.0;
+/// Corner radius of a desktop floating toolbar (`8px`).
+pub const TOOLBAR_CHROME_RADIUS: f32 = 8.0;
+/// Hairline border thickness (`0.5px` `layer/insideBorder/border`).
+pub const TOOLBAR_CHROME_BORDER: f32 = 0.5;
+/// Desktop icon button footprint (`24 × 24`, radius `4px`).
+pub const TOOLBAR_CHROME_BTN: f32 = 24.0;
+/// Desktop icon size inside a `24 × 24` button (`20px`).
+pub const TOOLBAR_CHROME_ICON: f32 = 20.0;
+/// Desktop button corner radius (`4px`).
+pub const TOOLBAR_CHROME_BTN_RADIUS: f32 = 4.0;
+/// Offset from anchor to floating toolbar (`10px`).
+pub const TOOLBAR_CHROME_OFFSET: f32 = 10.0;
+/// Width of the full-height separator slot (`4px`, containing a `0.5px` line).
+pub const TOOLBAR_SEP_SLOT: f32 = 4.0;
+/// Dropdown menu panel padding (`8px`).
+pub const TOOLBAR_MENU_PADDING: f32 = 8.0;
+/// Dropdown menu minimum width (`176px`).
+pub const TOOLBAR_MENU_MIN_W: f32 = 176.0;
+/// Dropdown menu row height (`30px`).
+pub const TOOLBAR_MENU_ROW_H: f32 = 30.0;
+/// Dropdown menu icon size (`20px`).
+pub const TOOLBAR_MENU_ICON: f32 = 20.0;
+/// Tooltip offset above its anchor button (`8px`).
+pub const TOOLTIP_OFFSET: f32 = 8.0;
+/// Hover enter delay before opening hover-triggered surfaces (`500ms`).
+pub const HOVER_ENTER_DELAY_MS: f64 = 500.0;
+/// Hover leave delay before closing hover-triggered surfaces (`250ms`).
+pub const HOVER_LEAVE_DELAY_MS: f64 = 250.0;
+
+/// Visual variant of a toolbar dropdown menu item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuActionVariant {
+    #[default]
+    Normal,
+    /// Neutral at rest; hover applies `--affine-background-error-color` + `--affine-error-color`.
+    Destructive,
+}
+
+/// Active hover tooltip shown above a toolbar button (`8px` offset, `top`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolbarTooltip {
+    pub label: String,
+    pub anchor_screen: FlowRect,
+}
+
+/// Active dropdown submenu on a block or inline toolbar (`ToolbarChrome` single-open invariant).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockToolbarSubmenu {
+    ImageMore(String),
+    BookmarkView(String),
+    BookmarkStyle(String),
+    BookmarkMore(String),
+    CalloutColor(String),
+    CalloutMore(String),
+    EmbedView(String),
+    EmbedStyle(String),
+    EmbedMore(String),
+    LinkPopupView,
+    LinkPopupMore,
+}
+
+/// Hairline border color (`--affine-v2-layer-insideBorder-border`).
+pub fn chrome_border_color(palette: &Palette) -> Hsla {
+    palette
+        .theme
+        .css_var("--affine-v2-layer-insideBorder-border")
+        .unwrap_or(palette.border)
+}
+
+/// Panel fill color (`--affine-v2-layer-background-overlayPanel`).
+pub fn chrome_panel_bg(palette: &Palette) -> Hsla {
+    palette
+        .theme
+        .css_var("--affine-v2-layer-background-overlayPanel")
+        .unwrap_or(palette.panel)
+}
+
+/// Primary outer selection ring color (`--affine-v2-layer-insideBorder-primaryBorder`).
+pub fn chrome_primary_border(palette: &Palette) -> Hsla {
+    palette
+        .theme
+        .css_var("--affine-v2-layer-insideBorder-primaryBorder")
+        .unwrap_or(palette.brand)
+}
+
+/// Destructive hover background (`--affine-background-error-color`).
+pub fn chrome_error_bg(palette: &Palette) -> Hsla {
+    palette
+        .theme
+        .css_var("--affine-background-error-color")
+        .unwrap_or(palette.hover)
+}
+
+/// Destructive hover foreground (`--affine-error-color`).
+pub fn chrome_error_fg(palette: &Palette) -> Hsla {
+    palette
+        .theme
+        .css_var("--affine-error-color")
+        .unwrap_or(palette.text_primary)
+}
+
+/// Link preview color (`--affine-link-color`).
+pub fn chrome_link_color(palette: &Palette) -> Hsla {
+    palette
+        .theme
+        .css_var("--affine-link-color")
+        .unwrap_or(palette.brand)
+}
+
+/// Build the shared desktop floating toolbar container (`h = 36`, `px = 6`, `gap = 8`, `radius = 8`,
+/// `0.5px` insideBorder, `--affine-overlay-shadow`).
+pub fn toolbar_chrome_container(
+    id: impl Into<SharedString>,
+    rect: FlowRect,
+    progress: f32,
+    interactive: bool,
+    snapshot_id: impl Into<SharedString>,
+    palette: &Palette,
+) -> Stateful<Div> {
+    let mut root = place(rect)
+        .id(id.into())
+        .px(px(TOOLBAR_CHROME_PX))
+        .rounded(px(TOOLBAR_CHROME_RADIUS))
+        .bg(chrome_panel_bg(palette))
+        .border(px(TOOLBAR_CHROME_BORDER))
+        .border_color(chrome_border_color(palette))
+        .shadow(palette.theme.shadows("--affine-overlay-shadow").into())
+        .flex()
+        .items_center()
+        .gap(px(TOOLBAR_CHROME_GAP))
+        .opacity(progress)
+        .snapshot(snapshot_id.into(), Some("root.canvas"))
+        .snapshot_focused(interactive);
+    if interactive {
+        root = root
+            .block_mouse_except_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+    root
+}
+
+/// Full-height `0.5px` vertical separator inside a `4px` slot, automatically placed between
+/// top-level action groups.
+pub fn toolbar_separator(palette: &Palette) -> AnyElement {
+    div()
+        .flex_none()
+        .w(px(TOOLBAR_SEP_SLOT))
+        .h(px(TOOLBAR_CHROME_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(0.5))
+                .h(px(TOOLBAR_CHROME_HEIGHT))
+                .bg(palette.border),
+        )
+        .into_any_element()
+}
+
+/// Horizontal `0.5px` separator between groups inside a dropdown menu.
+pub fn menu_horizontal_separator(palette: &Palette) -> AnyElement {
+    div()
+        .flex_none()
+        .w_full()
+        .py(px(4.0))
+        .child(div().w_full().h(px(0.5)).bg(palette.border))
+        .into_any_element()
+}
+
+/// Append grouped children to a toolbar container, inserting `toolbar_separator` automatically
+/// between every non-empty group.
+pub fn append_toolbar_groups<P: ParentElement>(
+    mut container: P,
+    groups: Vec<Vec<AnyElement>>,
+    palette: &Palette,
+) -> P {
+    let mut first = true;
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        if !first {
+            container = container.child(toolbar_separator(palette));
+        }
+        first = false;
+        if group.len() == 1 {
+            if let Some(el) = group.into_iter().next() {
+                container = container.child(el);
+            }
+        } else {
+            let mut row = div().flex_none().flex().items_center().gap(px(4.0));
+            for el in group {
+                row = row.child(el);
+            }
+            container = container.child(row);
+        }
+    }
+    container
+}
+
+/// Build a standard `24 × 24` desktop toolbar icon button (radius `4`, hover `--affine-hover-color`,
+/// active = icon `--affine-primary-color` with **no** background wash, hover tooltip, click on release).
+#[allow(clippy::too_many_arguments)]
+pub fn toolbar_icon_button<V: OverlayHost>(
+    id: impl Into<SharedString>,
+    snap_id: impl Into<SharedString>,
+    snap_parent: &'static str,
+    tooltip: &'static str,
+    anchor_screen: FlowRect,
+    active: bool,
+    interactive: bool,
+    content: AnyElement,
+    on_click_event: OverlayEvent,
+    palette: &Palette,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let hover = palette.hover;
+    let tip = ToolbarTooltip {
+        label: tooltip.to_string(),
+        anchor_screen,
+    };
+    let mut btn = div()
+        .id(id.into())
+        .flex_none()
+        .w(px(TOOLBAR_CHROME_BTN))
+        .h(px(TOOLBAR_CHROME_BTN))
+        .rounded(px(TOOLBAR_CHROME_BTN_RADIUS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .snapshot(snap_id.into(), Some(snap_parent))
+        .snapshot_focused(active)
+        .snapshot_text(tooltip)
+        .child(content);
+    if interactive {
+        btn = btn
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_mouse_move(emit(cx, move |_: &MouseMoveEvent| {
+                OverlayEvent::SetToolbarTooltip(Some(tip.clone()))
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(emit(cx, move |_: &ClickEvent| on_click_event.clone()));
+    }
+    btn.into_any_element()
+}
+
+/// Build a shared dropdown menu panel (`padding = 8`, `min-w = 176`, `radius = 8`,
+/// `0.5px` border, `--affine-overlay-shadow`).
+pub fn toolbar_dropdown_panel(
+    id: impl Into<SharedString>,
+    rect: FlowRect,
+    progress: f32,
+    interactive: bool,
+    snap_id: impl Into<SharedString>,
+    snap_parent: &'static str,
+    palette: &Palette,
+) -> Stateful<Div> {
+    let mut panel = place(rect)
+        .id(id.into())
+        .flex()
+        .flex_col()
+        .p(px(TOOLBAR_MENU_PADDING))
+        .rounded(px(TOOLBAR_CHROME_RADIUS))
+        .bg(chrome_panel_bg(palette))
+        .border(px(TOOLBAR_CHROME_BORDER))
+        .border_color(chrome_border_color(palette))
+        .shadow(palette.theme.shadows("--affine-overlay-shadow").into())
+        .overflow_hidden()
+        .opacity(progress)
+        .snapshot(snap_id.into(), Some(snap_parent))
+        .snapshot_focused(interactive);
+    if interactive {
+        panel = panel
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+    panel
+}
+
+/// Close the open block toolbar submenu on a press outside `panel` and its toolbar `bar`. A
+/// press on the toolbar is left to its toggle buttons.
+pub fn dismiss_submenu_outside<V: OverlayHost>(
+    panel: Stateful<Div>,
+    bar: FlowRect,
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    panel.on_mouse_down_out(cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
+        if !bar.contains(f32::from(ev.position.x), f32::from(ev.position.y)) {
+            view.dispatch_overlay(OverlayEvent::CloseBlockSubmenu, window, cx);
+        }
+    }))
+}
+
+impl Overlays {
+    /// Close the open toolbar submenu and its tooltip. Returns whether a submenu was open.
+    pub fn close_block_submenu(&mut self) -> bool {
+        self.hovered_tooltip = None;
+        self.block_submenu.take().is_some()
+    }
+
+    /// Close the open toolbar submenu once the toolbar that owns it is no longer shown.
+    pub(super) fn retain_block_submenu(&mut self, scene: &OverlayScene<'_>) {
+        use BlockToolbarSubmenu as S;
+        let shown = match &self.block_submenu {
+            None => return,
+            Some(S::ImageMore(id)) => {
+                scene.selected_image_block == Some(id.as_str())
+                    || self.image_hover.active_target() == Some(id)
+            }
+            Some(S::BookmarkView(id) | S::BookmarkStyle(id) | S::BookmarkMore(id)) => {
+                scene.selected_bookmark_block == Some(id.as_str())
+            }
+            Some(S::CalloutColor(id) | S::CalloutMore(id)) => {
+                scene.selected_callout_block == Some(id.as_str())
+            }
+            Some(S::EmbedView(id) | S::EmbedStyle(id) | S::EmbedMore(id)) => {
+                scene.selected_embed_block == Some(id.as_str())
+            }
+            Some(S::LinkPopupView | S::LinkPopupMore) => self.link_popup.is_some(),
+        };
+        if !shown {
+            self.close_block_submenu();
+        }
+    }
+}
+
+/// Build a single dropdown menu row (`min-h = 30`, `px = 8`, `gap = 8`, `20px` icon, `font-sm`).
+///
+/// `MenuActionVariant::Destructive` stays neutral at rest and switches to
+/// `--affine-background-error-color` + `--affine-error-color` on hover.
+#[allow(clippy::too_many_arguments)]
+pub fn toolbar_menu_row<V: OverlayHost>(
+    id: impl Into<SharedString>,
+    snap_id: impl Into<SharedString>,
+    snap_parent: &'static str,
+    label: impl Into<SharedString>,
+    leading: AnyElement,
+    selected: bool,
+    variant: MenuActionVariant,
+    interactive: bool,
+    on_click_event: OverlayEvent,
+    palette: &Palette,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let label_str: SharedString = label.into();
+    let hover_bg = match variant {
+        MenuActionVariant::Normal => palette.hover,
+        MenuActionVariant::Destructive => chrome_error_bg(palette),
+    };
+    let hover_fg = match variant {
+        MenuActionVariant::Normal => palette.text_primary,
+        MenuActionVariant::Destructive => chrome_error_fg(palette),
+    };
+    let mut row = div()
+        .id(id.into())
+        .flex_none()
+        .w_full()
+        .h(px(TOOLBAR_MENU_ROW_H))
+        .px(px(8.0))
+        .rounded(px(TOOLBAR_CHROME_BTN_RADIUS))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(TYPOGRAPHY.font_sm_px))
+        .text_color(palette.text_primary)
+        .when(selected, |el| el.bg(palette.hover))
+        .snapshot(snap_id.into(), Some(snap_parent))
+        .snapshot_focused(selected)
+        .snapshot_text(label_str.clone())
+        .child(leading)
+        .child(label_str);
+    if interactive {
+        row = row
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(emit(cx, move |_: &ClickEvent| on_click_event.clone()));
+    }
+    row.into_any_element()
+}
+
+/// Render a hover tooltip above `tooltip.anchor_screen` (`8px` offset, `Placement::Above`).
+pub fn render_toolbar_tooltip(
+    tooltip: &ToolbarTooltip,
+    viewport: FlowRect,
+    palette: &Palette,
+) -> AnyElement {
+    let est_w = (tooltip.label.chars().count() as f32 * 6.8 + 16.0).clamp(40.0, 220.0);
+    let h = 24.0_f32;
+    let placed = place_popover(
+        tooltip.anchor_screen,
+        (est_w, h),
+        viewport,
+        Placement::Above,
+        TOOLTIP_OFFSET,
+        POPOVER_EDGE_MARGIN,
+    );
+    let bg = palette
+        .theme
+        .css_var("--affine-tooltip")
+        .unwrap_or(palette.text_primary);
+    let fg = palette
+        .theme
+        .css_var("--affine-pure-white")
+        .unwrap_or(palette.panel);
+    place(placed.rect)
+        .id("toolbar-tooltip")
+        .px(px(8.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(TYPOGRAPHY.font_xs_px))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .snapshot("overlay.toolbar_tooltip", Some("root.canvas"))
+        .snapshot_text(tooltip.label.clone())
+        .child(tooltip.label.clone())
+        .into_any_element()
+}
+
+/// Extract hostname-only preview for bookmark/embed link chips (`https://www.affine.pro/docs` -> `affine.pro`).
+pub fn hostname_preview(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let clean = host.strip_prefix("www.").unwrap_or(host);
+    if clean.is_empty() {
+        trimmed.to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_controller_enter_500ms_leave_250ms_and_bridge_cancel() {
+        let mut ctrl = HoverController::<String>::default();
+        assert_eq!(ctrl.active_target(), None);
+
+        assert!(ctrl.on_hover("img-1".into(), 100.0));
+        assert_eq!(ctrl.next_deadline_ms(), Some(600.0));
+        assert!(!ctrl.tick(599.0));
+        assert_eq!(ctrl.active_target(), None);
+
+        assert!(ctrl.tick(600.0));
+        assert_eq!(ctrl.active_target().map(String::as_str), Some("img-1"));
+        assert_eq!(ctrl.next_deadline_ms(), None);
+
+        // Leaving starts a 250 ms grace window while remaining visible.
+        assert!(ctrl.on_leave(700.0));
+        assert_eq!(ctrl.active_target().map(String::as_str), Some("img-1"));
+        assert_eq!(ctrl.next_deadline_ms(), Some(950.0));
+
+        // Moving onto the surface or bridge cancels the pending leave.
+        assert!(ctrl.keep_open());
+        assert_eq!(ctrl.next_deadline_ms(), None);
+        assert_eq!(ctrl.active_target().map(String::as_str), Some("img-1"));
+
+        // Leaving again closes after 250 ms.
+        assert!(ctrl.on_leave(1000.0));
+        assert!(!ctrl.tick(1249.0));
+        assert_eq!(ctrl.active_target().map(String::as_str), Some("img-1"));
+        assert!(ctrl.tick(1250.0));
+        assert_eq!(ctrl.active_target(), None);
+    }
+
+    #[test]
+    fn hostname_preview_strips_scheme_www_and_path() {
+        for (input, expected) in [
+            ("https://www.affine.pro/docs/guide?x=1", "affine.pro"),
+            ("http://github.com/toeverything/AFFiNE", "github.com"),
+            ("https://example.org", "example.org"),
+        ] {
+            assert_eq!(hostname_preview(input), expected, "input={input}");
+        }
+    }
+}

@@ -1,4 +1,5 @@
-//! Bounded Undo LRU image store and cross-frame deferred GPU atlas reclamation.
+//! Bounded Undo LRU image store, cross-frame deferred GPU atlas reclamation, and delivery of
+//! image and attachment bytes to the host as file downloads.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -6,9 +7,10 @@ use std::{
     sync::Arc,
 };
 
-use ui::{ImageId, RenderImage, Window};
+use blocksuite_playground_doc::read::BlockContent;
+use ui::{Context, ImageId, RenderImage, Window};
 
-use crate::block_flow::ImageSlot;
+use crate::{PlaygroundView, block_flow::ImageSlot};
 
 /// Maximum number of unreferenced decoded images retained for instant Undo without re-decoding.
 pub(crate) const UNREFERENCED_IMAGE_CACHE_MAX_ENTRIES: usize = 16;
@@ -20,6 +22,69 @@ pub(crate) fn render_image_pixel_bytes(image: &RenderImage) -> usize {
     (0..image.frame_count())
         .filter_map(|idx| image.as_bytes(idx).map(|bytes| bytes.len()))
         .sum()
+}
+
+/// Media or attachment bytes that the host receives when the user downloads a block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedBlob {
+    pub source_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Host callback that takes ownership of each downloaded blob.
+pub type BlobDownloadFn = Box<dyn FnMut(DownloadedBlob)>;
+
+fn image_ext_and_mime(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ("png", "image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ("jpg", "image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ("gif", "image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        ("webp", "image/webp")
+    } else if bytes.starts_with(b"BM") {
+        ("bmp", "image/bmp")
+    } else {
+        ("bin", "application/octet-stream")
+    }
+}
+
+/// Save the blob through a browser `<a download>` click.
+#[cfg(target_family = "wasm")]
+fn web_download(blob: &DownloadedBlob) -> bool {
+    use wasm_bindgen::JsCast;
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(blob.bytes.as_slice()).into());
+    let bag = web_sys::BlobPropertyBag::new();
+    bag.set_type(&blob.mime_type);
+    let Ok(file) = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag) else {
+        return false;
+    };
+    let Ok(url) = web_sys::Url::create_object_url_with_blob(&file) else {
+        return false;
+    };
+    let clicked = document
+        .create_element("a")
+        .ok()
+        .and_then(|el| el.dyn_into::<web_sys::HtmlAnchorElement>().ok())
+        .map(|anchor| {
+            anchor.set_href(&url);
+            anchor.set_download(&blob.filename);
+            anchor.click();
+        })
+        .is_some();
+    let _ = web_sys::Url::revoke_object_url(&url);
+    clicked
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn web_download(_: &DownloadedBlob) -> bool {
+    false
 }
 
 /// Encapsulated decoded-image store for [`crate::PlaygroundView`].
@@ -35,6 +100,7 @@ pub(crate) struct ImageStore {
     access_gen: HashMap<String, u64>,
     gen_counter: u64,
     pending_dropped: HashMap<ImageId, Arc<RenderImage>>,
+    download_sink: Option<BlobDownloadFn>,
 }
 
 impl Deref for ImageStore {
@@ -48,6 +114,24 @@ impl Deref for ImageStore {
 impl ImageStore {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether a download reaches the user: the Web saves files itself, and a native host
+    /// needs a registered callback.
+    pub(crate) fn can_deliver_downloads(&self) -> bool {
+        cfg!(target_family = "wasm") || self.download_sink.is_some()
+    }
+
+    /// Hand `blob` to the host callback, or else to the browser. Returns `false` when nothing
+    /// took it.
+    fn deliver_download(&mut self, blob: DownloadedBlob) -> bool {
+        match self.download_sink.as_mut() {
+            Some(sink) => {
+                sink(blob);
+                true
+            }
+            None => web_download(&blob),
+        }
     }
 
     pub(crate) fn queue_retired(&mut self, img: Arc<RenderImage>) {
@@ -221,6 +305,109 @@ impl ImageStore {
     #[cfg(test)]
     pub(crate) fn reset_pending_for_test(&mut self) {
         self.pending_dropped.clear();
+    }
+}
+
+impl PlaygroundView {
+    /// Register the host callback that saves downloaded media or attachment bytes; `None` hides
+    /// `Download` on hosts without a browser.
+    pub fn set_on_blob_download(&mut self, callback: Option<BlobDownloadFn>) {
+        self.images.download_sink = callback;
+    }
+
+    /// Whether `source_id` has non-empty bytes cached in the document blob store.
+    pub(crate) fn has_blob_bytes(&self, source_id: &str) -> bool {
+        !source_id.is_empty()
+            && self
+                .state
+                .blobs
+                .get(source_id)
+                .is_some_and(|bytes| !bytes.is_empty())
+    }
+
+    /// Whether a block referencing `source_id` can deliver a download right now.
+    pub(crate) fn can_download_blob(&self, source_id: &str) -> bool {
+        self.images.can_deliver_downloads() && self.has_blob_bytes(source_id)
+    }
+
+    /// Download the bytes of an `affine:image` or `affine:attachment` block through the single
+    /// host/Web download channel. Checks channel availability before copying blob bytes and shows
+    /// confirmation only after the host or browser took the bytes.
+    pub(crate) fn download_media_block(&mut self, block_id: &str, cx: &mut Context<Self>) -> bool {
+        if !self.images.can_deliver_downloads() {
+            return false;
+        }
+        let Some((source_id, raw_name, mime_opt, is_image)) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.block(block_id))
+            .and_then(|n| match &n.content {
+                BlockContent::Image {
+                    source_id, caption, ..
+                } if !source_id.is_empty() => {
+                    Some((source_id.clone(), caption.trim().to_string(), None, true))
+                }
+                BlockContent::Attachment {
+                    source_id,
+                    name,
+                    mime_type,
+                    ..
+                } if !source_id.is_empty() => Some((
+                    source_id.clone(),
+                    name.trim().to_string(),
+                    (!mime_type.trim().is_empty()).then(|| mime_type.trim().to_string()),
+                    false,
+                )),
+                _ => None,
+            })
+        else {
+            return false;
+        };
+        let Some(bytes) = self
+            .state
+            .blobs
+            .get(&source_id)
+            .filter(|b| !b.is_empty())
+            .map(|b| b.as_slice().to_vec())
+        else {
+            return false;
+        };
+        let (ext, inferred_mime) = image_ext_and_mime(&bytes);
+        let mime_type = mime_opt.unwrap_or_else(|| inferred_mime.to_string());
+        let clean = raw_name.replace(['/', '\\'], "_");
+        let filename = if is_image {
+            if clean.is_empty() {
+                format!("image.{ext}")
+            } else if clean
+                .rsplit_once('.')
+                .is_some_and(|(_, existing)| existing.eq_ignore_ascii_case(ext))
+            {
+                clean
+            } else {
+                format!("{clean}.{ext}")
+            }
+        } else if clean.is_empty() {
+            format!("{source_id}.{ext}")
+        } else {
+            clean
+        };
+        let blob = DownloadedBlob {
+            source_id,
+            filename,
+            mime_type,
+            bytes,
+        };
+        if self.images.deliver_download(blob) {
+            let toast = if is_image {
+                "Image downloaded"
+            } else {
+                "File downloaded"
+            };
+            self.show_timed_context_toast(toast, cx);
+            cx.notify();
+            return true;
+        }
+        false
     }
 }
 

@@ -1093,14 +1093,35 @@ mod tests {
             "1 Undo must revert the entire column resize drag"
         );
 
-        // 3. Real mouse click on `Row ···` button -> axis menu opens -> `Escape` dismisses it,
-        //    then click `Col ···` -> outside click dismisses it!
+        // 3. Hover table so the three-dot axis pills appear, click Row pill -> axis menu opens ->
+        //    `Escape` dismisses it, then click Col pill -> outside click dismisses it!
+        let tbl_bounds = app.update(|cx| {
+            win.update(cx, |_, w, _| {
+                w.frame_snapshot()
+                    .elements
+                    .get("page.block.tbl")
+                    .expect("table block mounted")
+                    .bounds
+            })
+            .unwrap()
+        });
+        hw.dispatch_input(PlatformInput::MouseMove(ui::MouseMoveEvent {
+            position: point(
+                px(tbl_bounds.x + tbl_bounds.width * 0.5),
+                px(tbl_bounds.y + tbl_bounds.height * 0.5),
+            ),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }));
+        platform.advance_clock(std::time::Duration::from_millis(250));
+        platform.run_until_parked();
+        hw.request_frame();
         let row_menu_btn = app.update(|cx| {
             win.update(cx, |_, w, _| {
                 w.frame_snapshot()
                     .elements
-                    .get("overlay.table_toolbar.row_menu")
-                    .expect("row_menu button mounted")
+                    .get("overlay.table_hover.row_pill")
+                    .expect("row_pill button mounted")
                     .bounds
             })
             .unwrap()
@@ -1147,11 +1168,11 @@ mod tests {
             "Escape must dismiss table axis_menu"
         );
 
-        // Click Col ··· then click outside -> on_mouse_down_out dismisses axis_menu.
+        // Click Col pill then click outside -> on_mouse_down_out dismisses axis_menu.
         let col_menu_btn = after_esc
             .elements
-            .get("overlay.table_toolbar.col_menu")
-            .expect("col_menu button mounted")
+            .get("overlay.table_hover.col_pill")
+            .expect("col_pill button mounted")
             .bounds;
         let cmx = col_menu_btn.x + col_menu_btn.width * 0.5;
         let cmy = col_menu_btn.y + col_menu_btn.height * 0.5;

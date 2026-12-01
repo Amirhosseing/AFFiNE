@@ -167,6 +167,7 @@ impl PlaygroundView {
                     open_color_picker,
                     palette,
                     self.theme,
+                    |source_id| self.can_download_blob(source_id),
                     cx,
                 )
             })

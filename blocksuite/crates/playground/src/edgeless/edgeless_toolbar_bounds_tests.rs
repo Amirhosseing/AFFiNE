@@ -510,6 +510,7 @@ fn edgeless_crdt_themed_color_encoding_group_naming_mindmap_bounds_mixed_brush_a
                 &v.edgeless.authoring,
                 v.theme,
                 &v.theme.palette(),
+                |id| v.can_download_blob(id),
             )
             .unwrap();
             assert!(

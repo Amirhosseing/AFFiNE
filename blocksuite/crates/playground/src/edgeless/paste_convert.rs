@@ -319,7 +319,7 @@ pub(super) fn surface_json_to_session_value(v: &Value) -> SessionValue {
     }
 }
 
-pub(super) fn json_to_any(v: &Value) -> Any {
+pub(crate) fn json_to_any(v: &Value) -> Any {
     match v {
         Value::Null => Any::Null,
         Value::Bool(b) => {

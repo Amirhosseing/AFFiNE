@@ -75,6 +75,7 @@ pub use preview::{
     parse_pdf_document, parse_pdf_document_arc, parse_pdf_document_scoped, parse_pdf_renderer,
     preview_revision, register_math_preview_provider, register_pdf_page_provider,
     render_math_cached, render_pdf_page, request_pdf_page_for_ui, rgba_pixels_to_render_image,
+    snapshot_has_math,
 };
 pub use surface_ref::surface_ref_target_bounds;
 pub use viewport::{

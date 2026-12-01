@@ -9,12 +9,14 @@ mod block_menu;
 mod block_toggles;
 mod bookmark_prompt;
 mod bookmark_toolbar;
+mod bookmark_touch_bar;
 mod callout_bar;
 mod caption_editor;
 mod code_lang_picker;
 mod code_toolbar;
 mod context_menu;
 mod drag;
+mod embed_toolbar;
 mod embed_url;
 mod equation;
 mod events;
@@ -39,6 +41,7 @@ mod slash_preview;
 mod state;
 mod table_cell;
 mod toolbar;
+mod toolbar_chrome;
 mod transform;
 
 pub use attachment_toolbar::AttachmentToolbarAction;
@@ -69,6 +72,7 @@ pub use drag::{
     resolve_marquee_selection, resolve_tree_drop_target,
 };
 use drag::{BlockDrag, DropIndicatorMotion, PageMarquee};
+pub use embed_toolbar::EmbedToolbarAction;
 pub use embed_url::{card_embed_kind_for_url, embed_view_kind_for_url};
 pub use equation::{EquationEditor, EquationTarget};
 use helpers::place_touch_docked_toolbar;
@@ -120,12 +124,15 @@ pub use slash::{
     slash_entries_with_caps, slash_item_by_id, slash_item_const, slash_rows,
     slash_rows_for_entries, slash_rows_for_query, slash_submenu_items,
 };
-pub use table_cell::{InlineTableCell, TableAxisMenu, TableCellDragMode, TableColResizeDrag};
-pub use toolbar::LinkBar;
-pub use toolbar::{
-    ActiveSelection, FormatAction, FormatMoreAction, LinkEditField, MarkState, SelectionFormat,
-    ToolbarSubmenu, marks_in_range, normalize_url,
+pub use table_cell::{
+    InlineTableCell, TableAddDrag, TableAddDragKind, TableAxisMenu, TableCellDragMode,
+    TableColResizeDrag, TableHoverState,
 };
+pub use toolbar::{
+    ActiveSelection, FormatAction, FormatMoreAction, LinkBar, LinkEditField, MarkState,
+    SelectionFormat, ToolbarSubmenu, marks_in_range, normalize_url,
+};
+pub use toolbar_chrome::*;
 pub use transform::OverlayScreenTransform;
 
 pub(crate) use paint_page::align_glyph;
@@ -194,8 +201,7 @@ pub const TOOLBAR_RADIUS: f32 = 8.0;
 /// Padding between the toolbar's edge and its buttons.
 pub const TOOLBAR_PADDING: f32 = 4.0;
 pub(super) const TOOLBAR_GAP: f32 = 2.0;
-pub(super) const TOOLBAR_ROW_GAP: f32 = 4.0;
-/// Space on either side of the line between the mark buttons and the alignment buttons.
+/// Space on either side of a separator line between toolbar button groups.
 pub(super) const TOOLBAR_SEPARATOR_MARGIN: f32 = 8.0;
 pub(super) const LINK_APPLY_WIDTH: f32 = 52.0;
 pub(super) const LINK_REMOVE_WIDTH: f32 = 64.0;
@@ -244,10 +250,14 @@ pub struct OverlayScene<'a> {
     /// Code block currently holding the caret or included in whole-block selection.
     pub focused_code_block: Option<&'a str>,
     pub selected_image_block: Option<&'a str>,
+    /// Whether the host saves blob bytes as a file (the Web, or a registered download callback).
+    pub can_download_blobs: bool,
     /// Single `affine:attachment` block currently selected in whole-block selection, if any.
     pub selected_attachment_block: Option<&'a str>,
     /// Single `affine:bookmark` block currently selected in whole-block selection, if any.
     pub selected_bookmark_block: Option<&'a str>,
+    /// Single `EmbedLinkedDoc`/`EmbedSyncedDoc`/`ExternalEmbed` block selected, if any.
+    pub selected_embed_block: Option<&'a str>,
     /// Single `affine:callout` block currently selected in whole-block selection, if any.
     pub selected_callout_block: Option<&'a str>,
     /// Single `affine:latex` block currently selected in whole-block selection, if any.
@@ -296,21 +306,19 @@ impl OverlayScene<'_> {
     }
 
     pub(super) fn world_to_screen(&self, rect: &FlowRect) -> FlowRect {
-        if let Some(t) = self.screen_transform {
-            t.rect_to_screen(rect)
-        } else {
-            rect.translated(self.geometry.column_x, TOPBAR_HEIGHT - self.scroll_y)
+        match self.screen_transform {
+            Some(t) => t.rect_to_screen(rect),
+            None => rect.translated(self.geometry.column_x, TOPBAR_HEIGHT - self.scroll_y),
         }
     }
 
     pub(super) fn screen_to_world(&self, x: f32, y: f32) -> (f32, f32) {
-        if let Some(t) = self.screen_transform {
-            t.screen_to_local(x, y)
-        } else {
-            (
+        match self.screen_transform {
+            Some(t) => t.screen_to_local(x, y),
+            None => (
                 x - self.geometry.column_x,
                 y - TOPBAR_HEIGHT + self.scroll_y,
-            )
+            ),
         }
     }
 }
@@ -339,6 +347,8 @@ pub struct Overlays {
     pub(super) last_scroll_y: Option<f32>,
     /// Chevrons in flight by block id: `0.0` collapsed to `1.0` expanded.
     pub(super) chevrons: HashMap<String, EaseOut>,
+    /// Scroll offset of the `Highlight` dropdown when it is taller than the viewport allows.
+    pub(super) highlight_menu_scroll: f32,
     /// Active to-do checkbox 2-phase radial burst animations by block id (linear `0.0 -> 1.0`).
     pub(super) todo_pulses: HashMap<String, Motion>,
     /// Sideways scroll of unwrapped code blocks by block id.
@@ -358,10 +368,19 @@ pub struct Overlays {
     pub(super) image_lightbox: Option<ImageLightboxState>,
     pub(super) image_toolbar_rect: Option<FlowRect>,
     pub(super) attachment_toolbar_rect: Option<FlowRect>,
+    pub(super) image_submenu_rect: Option<FlowRect>,
     pub(super) bookmark_toolbar_rect: Option<FlowRect>,
+    pub(super) bookmark_submenu_rect: Option<FlowRect>,
+    pub(super) embed_toolbar_rect: Option<FlowRect>,
+    pub(super) embed_submenu_rect: Option<FlowRect>,
     pub(super) callout_toolbar_rect: Option<FlowRect>,
+    pub(super) callout_submenu_rect: Option<FlowRect>,
     pub(super) callout_icon_picker_block: Option<String>,
     pub(super) callout_icon_picker_rect: Option<FlowRect>,
+    pub(super) block_submenu: Option<BlockToolbarSubmenu>,
+    pub(super) hovered_tooltip: Option<ToolbarTooltip>,
+    pub image_hover: HoverController<String>,
+    pub table_hover: TableHoverState,
     pub(super) touch_bar_scroll_x: f32,
     pub(super) touch_bar_block_id: Option<String>,
     pub(super) keyboard_toolbar: KeyboardToolbarState,
@@ -386,13 +405,19 @@ impl Overlays {
             self.slash_menu().and_then(|menu| menu.preview_rect),
             self.linked_doc_menu().and_then(|menu| menu.rect),
             self.link_popup().and_then(|popup| popup.rect),
+            self.link_popup().and_then(|popup| popup.submenu_rect),
             self.open_toolbar().and_then(|toolbar| toolbar.rect),
             self.open_toolbar().and_then(|toolbar| toolbar.submenu_rect),
             self.code_toolbar_rect,
             self.image_toolbar_rect,
             self.attachment_toolbar_rect,
+            self.image_submenu_rect,
             self.bookmark_toolbar_rect,
+            self.bookmark_submenu_rect,
+            self.embed_toolbar_rect,
+            self.embed_submenu_rect,
             self.callout_toolbar_rect,
+            self.callout_submenu_rect,
             self.callout_icon_picker_rect,
             self.code_lang_picker().and_then(|p| p.rect),
             self.code_more_menu().and_then(|m| m.rect),
@@ -405,5 +430,52 @@ impl Overlays {
         .into_iter()
         .flatten()
         .any(|rect| rect.contains(x, y))
+    }
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reconcile popover state (formatting toolbar, slash/linked-doc fade-out) when editing
+    /// inside an Edgeless Note or EdgelessText where `page_layer` is not invoked.
+    pub fn reconcile_edgeless(
+        &mut self,
+        scene: &OverlayScene<'_>,
+        now_ms: f64,
+        window: &mut Window,
+    ) {
+        self.reconcile(scene, now_ms);
+        if self.in_flight(now_ms) {
+            window.request_animation_frame();
+        }
+    }
+    /// Active `@` linked-document menu state, if open (not closing).
+    pub fn linked_doc_menu(&self) -> Option<&LinkedDocMenuState> {
+        self.linked_doc
+            .as_ref()
+            .filter(|menu| !menu.presence.closing)
+    }
+
+    /// Mutable access to the open `@` linked-document menu state.
+    pub fn linked_doc_menu_mut(&mut self) -> Option<&mut LinkedDocMenuState> {
+        self.linked_doc
+            .as_mut()
+            .filter(|menu| !menu.presence.closing)
+    }
+
+    /// Updates or clears the `@` linked-document menu state.
+    pub fn set_linked_doc_menu(&mut self, state: Option<LinkedDocMenuState>) {
+        self.linked_doc = state;
+    }
+
+    /// Dismiss the `@` linked-document menu with a fade-out transition.
+    pub fn close_linked_doc(&mut self, now_ms: f64) -> bool {
+        match self.linked_doc_menu_mut() {
+            Some(menu) => {
+                menu.presence.close(now_ms);
+                true
+            }
+            None => false,
+        }
     }
 }

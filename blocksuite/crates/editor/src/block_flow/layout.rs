@@ -43,6 +43,8 @@ pub struct BlockFlow {
     pub image_resize_preview: Option<(String, f32, f32)>,
     /// Transient in-place caption editing state so only the active captioned block re-lays out.
     pub caption_draft: Option<CaptionDraft>,
+    /// Host memo of [`snapshot_has_math`] keyed by `(page id, document revision)`.
+    pub has_math_cache: Option<(Option<String>, u64, bool)>,
 }
 
 pub(super) struct FlowPass<'a> {
@@ -155,10 +157,7 @@ impl BlockFlow {
         dirty: Option<&BTreeSet<String>>,
     ) -> FlowLayout {
         let direction = input.direction;
-        let default_align = match direction {
-            ui::Direction::Ltr => BlockAlign::Left,
-            ui::Direction::Rtl => BlockAlign::Right,
-        };
+        let default_align = input.start_align();
         let mut pass = FlowPass {
             dirty,
             input,
@@ -272,10 +271,7 @@ impl BlockFlow {
         visited_embeds: BTreeSet<String>,
     ) -> FlowLayout {
         let direction = input.direction;
-        let default_align = match direction {
-            ui::Direction::Ltr => BlockAlign::Left,
-            ui::Direction::Rtl => BlockAlign::Right,
-        };
+        let default_align = input.start_align();
         let mut pass = FlowPass {
             dirty: None,
             input,

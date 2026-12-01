@@ -355,11 +355,7 @@ mod tests {
         assert!(popup_frame.elements.contains_key("overlay.link_popup.open"));
         assert!(popup_frame.elements.contains_key("overlay.link_popup.edit"));
         assert!(popup_frame.elements.contains_key("overlay.link_popup.copy"));
-        assert!(
-            popup_frame
-                .elements
-                .contains_key("overlay.link_popup.unlink")
-        );
+        assert!(popup_frame.elements.contains_key("overlay.link_popup.more"));
 
         // Unlink removes link mark in 1 undo step.
         session.overlay(OverlayEvent::LinkPopupAction(LinkPopupAction::Unlink));

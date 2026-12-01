@@ -384,14 +384,6 @@ impl PlaygroundView {
                 self.strip_slash_trigger(block_id, strip, window, cx)?;
                 self.format_mark(mark, window, cx)
             }
-            SlashCommand::Pdf => self.run_media_slash_command(
-                block_id,
-                node,
-                SlashCommand::Attachment,
-                strip,
-                window,
-                cx,
-            ),
             SlashCommand::Embed(kind) => {
                 self.strip_slash_trigger(block_id, strip, window, cx)?;
                 let now_ms = self.now_ms(cx);

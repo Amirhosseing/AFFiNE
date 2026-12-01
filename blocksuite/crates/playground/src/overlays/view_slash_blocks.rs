@@ -533,9 +533,8 @@ impl PlaygroundView {
         Ok(())
     }
 
-    /// Execute `SlashCommand::Image`, `SlashCommand::Bookmark`, or `SlashCommand::Attachment`:
-    /// strips any typed `/query` from `block_id` immediately without inserting premature empty blocks,
-    /// then opens the URL prompt or triggers the host media/attachment file picker.
+    /// Execute `SlashCommand::Image`, `Bookmark`, `Attachment`, or `Pdf`: strips any typed `/query`
+    /// from `block_id` without inserting empty blocks, then opens the URL prompt or the file picker.
     pub(super) fn run_media_slash_command(
         &mut self,
         block_id: &str,
@@ -546,7 +545,8 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) -> DocResult {
         if (command == SlashCommand::Image && !self.can_pick_images())
-            || (command == SlashCommand::Attachment && !self.can_pick_attachments())
+            || (matches!(command, SlashCommand::Attachment | SlashCommand::Pdf)
+                && !self.can_pick_attachments())
         {
             return Ok(());
         }
@@ -591,7 +591,7 @@ impl PlaygroundView {
                     cx,
                 );
             }
-            SlashCommand::Attachment => {
+            SlashCommand::Attachment | SlashCommand::Pdf => {
                 self.trigger_attachment_picker(Some((block_id.to_string(), remaining_empty)), cx);
             }
             _ => {}

@@ -596,6 +596,9 @@ impl PlaygroundView {
             }
             OverlayEvent::ImageToolbarAction { block_id, action } => {
                 match action {
+                    ImageToolbarAction::Download => {
+                        self.download_media_block(block_id, cx);
+                    }
                     ImageToolbarAction::Caption => {
                         self.dispatch_overlay(
                             OverlayEvent::EditCaption {

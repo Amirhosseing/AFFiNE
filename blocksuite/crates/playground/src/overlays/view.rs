@@ -51,6 +51,7 @@ impl PlaygroundView {
         let selected_image_block = self.selected_image_block_id(layout);
         let selected_attachment_block = self.selected_attachment_block_id(layout);
         let selected_bookmark_block = self.selected_bookmark_block_id(layout);
+        let selected_embed_block = self.selected_embed_block_id(layout);
         let selected_callout_block = self.selected_callout_block_id(layout);
         let selected_latex_block = self.selected_latex_block_id(layout);
         let avail_win_h =
@@ -72,8 +73,10 @@ impl PlaygroundView {
             is_touch: self.is_touch_host(),
             focused_code_block,
             selected_image_block,
+            can_download_blobs: self.images.can_deliver_downloads(),
             selected_attachment_block,
             selected_bookmark_block,
+            selected_embed_block,
             selected_callout_block,
             selected_latex_block,
             selection,
@@ -142,6 +145,9 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.closes_block_submenu() && self.overlays.close_block_submenu() {
+            cx.notify();
+        }
         match &event {
             OverlayEvent::OpenImageLightbox(_) => {
                 self.dismiss_all_database_authoring(None, cx);
@@ -636,7 +642,7 @@ impl PlaygroundView {
             && let Some(clean) = blocksuite_editor::clipboard::sanitize::sanitize_url(url)
                 .filter(|u| !u.starts_with('#'))
         {
-            self.pending_link_hover = None;
+            self.link_hover_pending = None;
             self.link_hover_timer = None;
             self.overlays.close_link_popup(now_ms);
             self.last_opened_link_url = Some(clean.clone());

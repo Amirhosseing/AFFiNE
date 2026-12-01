@@ -29,6 +29,35 @@ pub struct TableColResizeDrag {
     pub preview_width: f32,
 }
 
+/// Kind of Simple Table hover add-bar drag (right bar = columns, bottom bar = rows, corner = both).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableAddDragKind {
+    Row,
+    Column,
+    Both,
+}
+
+/// Active drag on a Simple Table hover add bar or bottom-right corner button.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableAddDrag {
+    pub block_id: String,
+    pub kind: TableAddDragKind,
+    pub start_screen: (f32, f32),
+    pub preview_rows: usize,
+    pub preview_cols: usize,
+    pub moved: bool,
+}
+
+/// Paint-only hover state for Simple Table (`affine:table`) desktop affordances.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableHoverState {
+    pub block_id: Option<String>,
+    pub row_id: Option<String>,
+    pub column_id: Option<String>,
+    pub hover_since_ms: f64,
+    pub add_drag: Option<TableAddDrag>,
+}
+
 /// Focused `affine:table` cell edited directly in place against its live `Y.Text`.
 #[derive(Clone, Debug)]
 pub struct InlineTableCell {

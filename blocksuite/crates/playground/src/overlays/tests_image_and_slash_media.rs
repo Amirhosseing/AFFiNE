@@ -54,9 +54,11 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
     };
     tick();
 
-    // 1. Scroll to `showcase-image` and select via real pointer click on `image_card`.
+    // 1. Scroll to `showcase-image` and select via real pointer click on `image_card`. The host
+    //    saves downloads, so the toolbar offers `Download`.
     app.update(|cx| {
         win.update(cx, |v, _, cx| {
+            v.set_on_blob_download(Some(Box::new(|_| {})));
             let y = v
                 .flow_layout()
                 .unwrap()
@@ -93,10 +95,8 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
     let violations = audit_frame_snapshot(&snap);
     assert!(violations.is_empty(), "audit violations: {violations:#?}");
     assert!(snap.elements.contains_key("overlay.image_toolbar"));
-    assert!(
-        snap.elements
-            .contains_key("overlay.image_toolbar.card_view")
-    );
+    assert!(snap.elements.contains_key("overlay.image_toolbar.download"));
+    assert!(snap.elements.contains_key("overlay.image_toolbar.more"));
     for corner in ["resize_nw", "resize_ne", "resize_sw", "resize_se"] {
         let key = format!("page.block.showcase-image.{corner}");
         let el = snap
@@ -227,25 +227,14 @@ fn image_selection_toolbar_resize_align_caption_and_card_view_undo_cleanly() {
                 let img = blk.body.image_box().unwrap();
                 if expect_left_zero {
                     assert_eq!(img.x, 0.0);
-                    assert!(
-                        !snap
-                            .elements
-                            .contains_key("page.block.showcase-image.resize_nw")
-                    );
-                    assert!(
-                        snap.elements
-                            .contains_key("page.block.showcase-image.resize_se")
-                    );
                 } else {
                     assert!((img.right() - blk.body.width).abs() < 1.0);
+                }
+                for corner in ["resize_nw", "resize_ne", "resize_sw", "resize_se"] {
                     assert!(
                         snap.elements
-                            .contains_key("page.block.showcase-image.resize_nw")
-                    );
-                    assert!(
-                        !snap
-                            .elements
-                            .contains_key("page.block.showcase-image.resize_se")
+                            .contains_key(&format!("page.block.showcase-image.{corner}")),
+                        "all four corner handles must remain visible regardless of alignment ({corner})"
                     );
                 }
             })

@@ -42,7 +42,6 @@ mod shape_picker;
 mod ungroup_ops;
 
 pub use blocksuite_editor::edgeless::*;
-pub use element_toolbar_media_actions::DownloadedMedia;
 pub(crate) use element_toolbar_media_actions::EdgelessHostRuntime;
 
 pub(crate) use commands::find_surface_element;

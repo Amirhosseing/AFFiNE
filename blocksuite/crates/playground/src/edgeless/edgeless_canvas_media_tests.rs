@@ -634,3 +634,141 @@ fn z_order_at_the_end_of_its_stream_writes_nothing() {
         .unwrap();
     }
 }
+
+#[test]
+fn canvas_media_download_requires_host_channel_and_cached_bytes() {
+    let (platform, app, win, hw) = start_edgeless_toolbar_view();
+    let png: Vec<u8> = {
+        let mut buf = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0x10, 0x80, 0xEE, 0xFF]))
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+    let doc_bytes = b"hello-attachment".to_vec();
+
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.set_edgeless_camera(0.0, 0.0, 1.0, cx);
+            let commit = v
+                .page_mut()
+                .unwrap()
+                .structural_edit(320, |page| {
+                    page.add_block(
+                        "img-dl",
+                        BlockSpec::Image {
+                            source_id: "img-dl-blob".into(),
+                            width: 140.0,
+                            height: 120.0,
+                            caption: "Sketch".into(),
+                            xywh: None,
+                        },
+                        Some("surf"),
+                        None,
+                        320,
+                    )?;
+                    page.set_block_xywh("img-dl", [200.0, 260.0, 140.0, 120.0], 320)?;
+                    page.set_block_index("img-dl", "b2", 320)?;
+                    page.add_block(
+                        "att-dl",
+                        BlockSpec::Attachment {
+                            name: "spec.txt".into(),
+                            size: doc_bytes.len() as i64,
+                            mime_type: "text/plain".into(),
+                            source_id: "att-dl-blob".into(),
+                            caption: String::new(),
+                            embed: false,
+                        },
+                        Some("surf"),
+                        None,
+                        320,
+                    )?;
+                    page.set_block_xywh("att-dl", [420.0, 260.0, 260.0, 88.0], 320)?;
+                    page.set_block_index("att-dl", "b3", 320)?;
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            v.did_edgeless_doc_commit(commit, cx);
+        })
+    })
+    .unwrap();
+
+    // (block_id, source_id, payload, filename, mime_type)
+    let targets = [
+        ("img-dl", "img-dl-blob", &png, "Sketch.png", "image/png"),
+        (
+            "att-dl",
+            "att-dl-blob",
+            &doc_bytes,
+            "spec.txt",
+            "text/plain",
+        ),
+    ];
+    // (label, has_callback, has_bytes, expect_deliver)
+    let scenarios = [
+        ("missing_callback", false, true, false),
+        ("missing_bytes", true, false, false),
+        ("channel_and_bytes", true, true, true),
+    ];
+
+    for (block_id, source_id, payload, expected_name, expected_mime) in targets {
+        for (label, has_callback, has_bytes, expect_deliver) in scenarios {
+            let received = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let sink = received.clone();
+            app.update(|cx| {
+                win.update(cx, |v, _, cx| {
+                    v.state.blobs.remove(source_id);
+                    if has_bytes {
+                        v.state
+                            .blobs
+                            .insert(source_id.into(), payload.clone().into());
+                    }
+                    if has_callback {
+                        v.set_on_blob_download(Some(Box::new(move |blob| {
+                            sink.borrow_mut().push(blob);
+                        })));
+                    } else {
+                        v.set_on_blob_download(None);
+                    }
+                    v.edgeless_set_selection([block_id.into()], cx);
+                })
+            })
+            .unwrap();
+            let snap = frame(&app, win, &hw);
+            let shown = snap
+                .elements
+                .contains_key("chrome.edgeless_element_toolbar.media_download");
+            assert_eq!(
+                shown, expect_deliver,
+                "{block_id}/{label}: Download button visibility"
+            );
+            if expect_deliver {
+                click(
+                    &app,
+                    win,
+                    &hw,
+                    &platform,
+                    "chrome.edgeless_element_toolbar.media_download",
+                );
+                let got = received.borrow();
+                assert_eq!(got.len(), 1, "{block_id}/{label}: delivered once");
+                assert_eq!(got[0].source_id, source_id);
+                assert_eq!(got[0].filename, expected_name);
+                assert_eq!(got[0].mime_type, expected_mime);
+                assert_eq!(&got[0].bytes, payload);
+            } else {
+                app.update(|cx| {
+                    win.update(cx, |v, _, cx| {
+                        v.apply_edgeless_element_action(EdgelessElementAction::MediaDownload, cx);
+                    })
+                })
+                .unwrap();
+                assert!(
+                    received.borrow().is_empty(),
+                    "{block_id}/{label}: hidden download must not deliver"
+                );
+            }
+        }
+    }
+}

@@ -38,6 +38,7 @@ mod wasm_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use block_flow::ensure_native_preview_providers_installed;
 pub use doc_panel::{DocPanelTab, DocStats, TocHeading, compute_doc_stats, extract_toc_headings};
+pub use image_cache::{BlobDownloadFn, DownloadedBlob};
 pub use options::{PlaygroundMode, PlaygroundOptions};
 pub use showcase::seed_showcase_doc;
 pub use touch_selection::{
@@ -135,8 +136,6 @@ pub(crate) struct ImageResizeDrag {
 }
 
 pub(crate) use touch_interaction::{ModalTouchTarget, PopoverFlingTarget, TouchStrokeOwner};
-
-pub use edgeless::DownloadedMedia;
 
 /// Interactive GPUI root view for desktop, Web canvas, and headless verification sessions.
 pub struct PlaygroundView {
@@ -236,8 +235,7 @@ pub struct PlaygroundView {
     pub(crate) database_input: Option<database_authoring::DatabaseInlineSession>,
     pub(crate) context_toast_timer: Option<Task<()>>,
     pub(crate) link_hover_timer: Option<Task<()>>,
-    pub(crate) link_hover_gen: u64,
-    pub(crate) pending_link_hover: Option<(overlays::LinkPopupTarget, block_flow::FlowRect, u64)>,
+    pub(crate) link_hover_pending: Option<overlays::LinkHoverPending>,
     pub(crate) context_paste_task: Option<Task<()>>,
     pub(crate) context_menu_target: Option<overlays::ContextTargetSnapshot>,
     pub(crate) last_opened_link_url: Option<String>,
@@ -405,8 +403,7 @@ impl PlaygroundView {
             database_input: None,
             context_toast_timer: None,
             link_hover_timer: None,
-            link_hover_gen: 0,
-            pending_link_hover: None,
+            link_hover_pending: None,
             context_paste_task: None,
             context_menu_target: None,
             last_opened_link_url: None,
@@ -4413,6 +4410,59 @@ pub(crate) mod tests {
             new_hits.items[0].doc.id,
             directory::EditorDocId::from("doc:alpha")
         );
+    }
+
+    #[test]
+    fn math_free_page_reuses_its_layout_across_preview_results_and_memoizes_math_detection() {
+        let mut doc = DocState::new("math-free", client_id_from_seed(0x4d41)).expect("doc");
+        doc.workspace.initialize_meta().expect("meta");
+        doc.workspace
+            .create_page(HOME_PAGE_ID, "Math free", 1)
+            .expect("page");
+        let page = doc.workspace.ensure_page(HOME_PAGE_ID).expect("page");
+        let mut seed = ShowcaseSeed { page, now_ms: 0 };
+        let title = "Math free".to_string();
+        seed.add("m-page", BlockSpec::Page { title }, None)
+            .expect("page");
+        seed.add("m-note", BlockSpec::Note { xywh: None }, Some("m-page"))
+            .expect("note");
+        seed.paragraph("m-text", ParagraphType::Text, "Plain words", "m-note")
+            .expect("paragraph");
+
+        let session = open(1280, 800, PlaygroundOptions::default());
+        session.view(|view, cx| view.set_document(doc, cx));
+        let layout = || {
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |view, window, _| view.ensure_layout(1280.0, window))
+                    .expect("update view")
+                    .expect("layout")
+            })
+        };
+        let first = layout();
+        crate::block_flow::bump_preview_revision();
+        let second = layout();
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "a preview result never lays out a page without math"
+        );
+
+        session.view(|view, _| {
+            let key = (view.page_id.clone(), view.doc_rev);
+            assert_eq!(
+                view.flow.has_math_cache,
+                Some((key.0.clone(), key.1, false))
+            );
+            let snapshot = view.snapshot.clone().expect("snapshot");
+            // The same `(page id, document revision)` reuses the memo without walking the page.
+            view.flow.has_math_cache = Some((key.0.clone(), key.1, true));
+            assert!(view.snapshot_has_math_cached(&snapshot));
+            // A new revision walks the page again.
+            view.doc_rev += 1;
+            assert!(!view.snapshot_has_math_cached(&snapshot));
+            assert_eq!(view.flow.has_math_cache, Some((key.0, key.1 + 1, false)));
+        });
     }
 
     #[test]

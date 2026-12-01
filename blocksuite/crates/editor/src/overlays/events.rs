@@ -4,10 +4,11 @@ use y_octo::Any;
 use crate::block_flow::FlowRect;
 
 use super::{
-    ActiveSelection, AttachmentToolbarAction, BlockMenuAction, BookmarkToolbarAction,
-    CalloutAction, CodeMoreActionKind, ContextMenuAction, EquationTarget, FormatAction,
-    FormatMoreAction, HighlightColor, ImageResizeSide, ImageToolbarAction, KeyboardToolbarAction,
-    LinkEditField, LinkPopupAction, PdfViewerEvent, SlashCommand, SlashEmbedKind,
+    ActiveSelection, AttachmentToolbarAction, BlockMenuAction, BlockToolbarSubmenu,
+    BookmarkToolbarAction, CalloutAction, CodeMoreActionKind, ContextMenuAction,
+    EmbedToolbarAction, EquationTarget, FormatAction, FormatMoreAction, HighlightColor,
+    ImageResizeSide, ImageToolbarAction, KeyboardToolbarAction, LinkEditField, LinkPopupAction,
+    PdfViewerEvent, SlashCommand, SlashEmbedKind, ToolbarTooltip,
 };
 
 /// A document edit an overlay asks the view for. The view carries each out through the
@@ -60,6 +61,8 @@ pub enum DocEdit {
     InlineEquationFromSelection,
     /// Create a linked document from the current text selection and replace it with an `@reference`.
     CreateLinkedDocFromSelection,
+    /// Create a simple `affine:table` block from the current selection.
+    CreateTableFromSelection,
     /// Execute a command from the desktop formatting toolbar's `More (...)` dropdown.
     FormatMore(FormatMoreAction),
     /// Commit a LaTeX equation string to a block or inline target.
@@ -115,6 +118,8 @@ pub enum OverlayEvent {
     SlashSubmenuHover(usize),
     SlashSubmenuExecute(usize),
     SlashScroll(f32),
+    /// Scroll the formatting toolbar `Highlight` dropdown by a wheel delta (logical px).
+    HighlightMenuScroll(f32),
     /// Set or clear the editor's text selection.
     SetSelection(Option<ActiveSelection>),
     Format(FormatAction),
@@ -145,7 +150,11 @@ pub enum OverlayEvent {
     /// Open or toggle the searchable code-block language picker.
     OpenCodeLangPicker(String),
     /// Scroll the searchable code-block language picker list by `delta_y` logical pixels.
-    CodeLangPickerScroll(f32),
+    /// `pointer_y` is the resting pointer below the top of the list, when it is over the list.
+    CodeLangPickerScroll {
+        delta_y: f32,
+        pointer_y: Option<f32>,
+    },
     /// Synchronize the focused row index of the code-block language picker on pointer hover.
     CodeLangPickerHover(usize),
     /// Set the horizontal scroll offset of a wide code, table, or database block.
@@ -394,6 +403,36 @@ pub enum OverlayEvent {
     CloseContextMenu,
     /// Execute a command from the desktop right-click context menu.
     ContextMenuAction(ContextMenuAction),
+    /// Update or clear the active hover tooltip for a toolbar button.
+    SetToolbarTooltip(Option<ToolbarTooltip>),
+    /// Toggle a dropdown submenu on a block or inline toolbar.
+    ToggleBlockSubmenu(BlockToolbarSubmenu),
+    /// Close the open block or inline toolbar submenu after a press outside it.
+    CloseBlockSubmenu,
+    /// Execute a command from `overlay.embed_toolbar`.
+    EmbedToolbarAction {
+        block_id: String,
+        action: EmbedToolbarAction,
+    },
+}
+
+impl OverlayEvent {
+    /// Whether this event ends the open toolbar submenu: a toolbar action, a press outside the
+    /// submenu, the link popup closing, or a new selection.
+    pub fn closes_block_submenu(&self) -> bool {
+        matches!(
+            self,
+            Self::CloseBlockSubmenu
+                | Self::EmbedToolbarAction { .. }
+                | Self::BookmarkToolbarAction { .. }
+                | Self::ImageToolbarAction { .. }
+                | Self::CalloutAction { .. }
+                | Self::LinkPopupAction(_)
+                | Self::CloseLinkPopup
+                | Self::SelectBlock(_)
+                | Self::SetSelection(_)
+        )
+    }
 }
 
 /// What the view has to do after an [`OverlayEvent`] or a key.

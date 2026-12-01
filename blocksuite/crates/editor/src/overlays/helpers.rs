@@ -597,6 +597,7 @@ impl Overlays {
                 .image_lightbox
                 .as_ref()
                 .is_some_and(|lb| lb.presence.in_flight(now_ms) || lb.presence.closing)
+            || self.image_hover.next_deadline_ms().is_some()
     }
 }
 
@@ -615,6 +616,23 @@ impl Overlays {
         self.last_scroll_y = Some(scene.scroll_y);
         if self.handle_stretch.is_some_and(|m| m.is_finished(now_ms)) {
             self.handle_stretch = None;
+        }
+        let _ = self.image_hover.tick(now_ms);
+        if self
+            .image_hover
+            .active_target()
+            .is_some_and(|bid| layout.block(bid).is_none())
+        {
+            self.image_hover.reset();
+        }
+        self.retain_block_submenu(scene);
+        if self
+            .table_hover
+            .block_id
+            .as_deref()
+            .is_some_and(|bid| layout.block(bid).is_none())
+        {
+            self.table_hover = super::TableHoverState::default();
         }
         if self
             .drop_indicator_motion
@@ -729,54 +747,6 @@ impl Overlays {
             .is_some_and(|lb| lb.presence.gone(now_ms) || layout.block(&lb.block_id).is_none())
         {
             self.image_lightbox = None;
-        }
-    }
-
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Reconcile popover state (formatting toolbar, slash/linked-doc fade-out) when editing
-    /// inside an Edgeless Note or EdgelessText where `page_layer` is not invoked.
-    pub fn reconcile_edgeless(
-        &mut self,
-        scene: &super::OverlayScene<'_>,
-        now_ms: f64,
-        window: &mut ui::Window,
-    ) {
-        self.reconcile(scene, now_ms);
-        if self.in_flight(now_ms) {
-            window.request_animation_frame();
-        }
-    }
-
-    /// Active `@` linked-document menu state, if open (not closing).
-    pub fn linked_doc_menu(&self) -> Option<&super::LinkedDocMenuState> {
-        self.linked_doc
-            .as_ref()
-            .filter(|menu| !menu.presence.closing)
-    }
-
-    /// Mutable access to the open `@` linked-document menu state.
-    pub fn linked_doc_menu_mut(&mut self) -> Option<&mut super::LinkedDocMenuState> {
-        self.linked_doc
-            .as_mut()
-            .filter(|menu| !menu.presence.closing)
-    }
-
-    /// Updates or clears the `@` linked-document menu state.
-    pub fn set_linked_doc_menu(&mut self, state: Option<super::LinkedDocMenuState>) {
-        self.linked_doc = state;
-    }
-
-    /// Dismiss the `@` linked-document menu with a fade-out transition.
-    pub fn close_linked_doc(&mut self, now_ms: f64) -> bool {
-        match self.linked_doc_menu_mut() {
-            Some(menu) => {
-                menu.presence.close(now_ms);
-                true
-            }
-            None => false,
         }
     }
 }

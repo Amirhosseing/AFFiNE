@@ -102,21 +102,14 @@ fn rich_text_has_inline_latex(text: &RichText) -> bool {
     })
 }
 
-/// Returns [`preview_revision`] when `snapshot`, `equation_draft`, or `code_preview_blocks`
-/// references any async math or code preview, and `0` otherwise so unrelated background worker
-/// completions or provider registrations never invalidate documents without math/diagram blocks.
-pub fn document_preview_revision(
-    snapshot: &blocksuite_playground_doc::read::PageSnapshot,
-    equation_draft: Option<&super::EquationDraft>,
-    code_preview_blocks: &std::collections::BTreeSet<String>,
-) -> u64 {
-    if equation_draft.is_some() || !code_preview_blocks.is_empty() {
-        return preview_revision();
-    }
+/// Whether `snapshot` holds any block or inline LaTeX: `affine:latex` blocks, and inline
+/// equations in paragraph, list, callout, simple table cell, and database title, row title,
+/// and rich-text cell text.
+pub fn snapshot_has_math(snapshot: &blocksuite_playground_doc::read::PageSnapshot) -> bool {
     let Some(root) = snapshot.root.as_ref() else {
-        return 0;
+        return false;
     };
-    let has_math = root.walk().any(|node| match &node.content {
+    root.walk().any(|node| match &node.content {
         BlockContent::Latex { .. } => true,
         BlockContent::Paragraph { text, .. }
         | BlockContent::List { text, .. }
@@ -125,9 +118,39 @@ pub fn document_preview_revision(
             .cells
             .values()
             .any(|c| rich_text_has_inline_latex(&c.text)),
+        BlockContent::Database(db) => database_rich_texts(db).any(rich_text_has_inline_latex),
         _ => false,
+    })
+}
+
+/// Every rich text an `affine:database` block renders: its title, row titles, and rich-text cells.
+fn database_rich_texts(
+    db: &blocksuite_playground_doc::read::DatabaseData,
+) -> impl Iterator<Item = &RichText> {
+    use blocksuite_playground_doc::read::DatabaseCellValue;
+    let cells = db.cells.values().filter_map(|cell| match cell {
+        DatabaseCellValue::RichText(text) => Some(text),
+        _ => None,
     });
-    if has_math { preview_revision() } else { 0 }
+    std::iter::once(&db.title)
+        .chain(db.rows.iter().map(|row| &row.title))
+        .chain(cells)
+}
+
+/// Returns [`preview_revision`] when the document has math (`has_math`, see
+/// [`snapshot_has_math`]), an `equation_draft`, or `code_preview_blocks`, and `0` otherwise so
+/// unrelated background worker completions or provider registrations never invalidate documents
+/// without math/diagram blocks.
+pub fn document_preview_revision(
+    has_math: bool,
+    equation_draft: Option<&super::EquationDraft>,
+    code_preview_blocks: &std::collections::BTreeSet<String>,
+) -> u64 {
+    if has_math || equation_draft.is_some() || !code_preview_blocks.is_empty() {
+        preview_revision()
+    } else {
+        0
+    }
 }
 
 /// Returns the per-formula revision stamp for `latex` (`0` before any async worker delivery).
@@ -226,6 +249,11 @@ pub(super) fn node_preview_fingerprint(
         BlockContent::Table(table) => {
             for cell in table.cells.values() {
                 hash_rich_text_inline_latex(&cell.text, &mut hasher, &mut touched);
+            }
+        }
+        BlockContent::Database(db) => {
+            for text in database_rich_texts(db) {
+                hash_rich_text_inline_latex(text, &mut hasher, &mut touched);
             }
         }
         _ => {}
@@ -626,5 +654,120 @@ impl super::FlowPass<'_> {
             table_cells: Vec::new(),
             caption_slot: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use blocksuite_playground_doc::read::{
+        DatabaseCellValue, DatabaseData, DatabaseRow, PageSnapshot,
+    };
+    use y_octo::{Any, TextDeltaOp, TextInsert};
+
+    use super::*;
+
+    fn text(latex: bool) -> RichText {
+        let format = latex.then(|| {
+            [("latex".to_string(), Any::String("x^2".to_string()))]
+                .into_iter()
+                .collect()
+        });
+        RichText {
+            plain: " ".to_string(),
+            delta: vec![TextDeltaOp::Insert {
+                insert: TextInsert::Text(" ".to_string()),
+                format,
+            }],
+        }
+    }
+
+    fn node(id: &str, content: BlockContent) -> BlockNode {
+        BlockNode {
+            id: id.to_string(),
+            flavour: String::new(),
+            version: None,
+            content,
+            props: Default::default(),
+            children: Vec::new(),
+        }
+    }
+
+    fn page_with(content: BlockContent) -> PageSnapshot {
+        let mut root = node(
+            "root",
+            BlockContent::Page {
+                title: RichText::default(),
+            },
+        );
+        root.children.push(node("block", content));
+        PageSnapshot {
+            doc_id: "doc".to_string(),
+            root: Some(root),
+            detached: Vec::new(),
+        }
+    }
+
+    fn database(title: bool, row_title: bool, cell: bool) -> BlockContent {
+        BlockContent::Database(DatabaseData {
+            title: text(title),
+            rows: vec![DatabaseRow {
+                row_id: "row".to_string(),
+                title: text(row_title),
+                created_at: None,
+            }],
+            cells: [(
+                ("row".to_string(), "col".to_string()),
+                DatabaseCellValue::RichText(text(cell)),
+            )]
+            .into_iter()
+            .collect(),
+            ..DatabaseData::default()
+        })
+    }
+
+    #[test]
+    fn snapshot_math_detection_and_database_fingerprints_cover_every_rich_text() {
+        let cases = [
+            (
+                "latex block",
+                BlockContent::Latex { latex: "x".into() },
+                true,
+            ),
+            ("plain database", database(false, false, false), false),
+            ("database title", database(true, false, false), true),
+            ("database row title", database(false, true, false), true),
+            (
+                "database rich-text cell",
+                database(false, false, true),
+                true,
+            ),
+        ];
+        for (name, content, has_math) in cases {
+            let snapshot = page_with(content);
+            assert_eq!(snapshot_has_math(&snapshot), has_math, "{name}");
+            let block = &snapshot.root.as_ref().expect("root").children[0];
+            let fingerprint = node_preview_fingerprint(block, None, None);
+            assert_eq!(fingerprint != 0, has_math, "{name} fingerprint");
+        }
+        let empty = PageSnapshot {
+            doc_id: "doc".to_string(),
+            root: None,
+            detached: Vec::new(),
+        };
+        assert!(!snapshot_has_math(&empty));
+    }
+
+    #[test]
+    fn document_preview_revision_tracks_preview_results_only_for_math_documents() {
+        let none = BTreeSet::new();
+        assert_eq!(document_preview_revision(false, None, &none), 0);
+        let before = document_preview_revision(true, None, &none);
+        bump_preview_revision();
+        assert_eq!(document_preview_revision(false, None, &none), 0);
+        assert!(document_preview_revision(true, None, &none) > before);
+        let previewed = BTreeSet::from(["code".to_string()]);
+        assert_ne!(document_preview_revision(false, None, &previewed), 0);
     }
 }
