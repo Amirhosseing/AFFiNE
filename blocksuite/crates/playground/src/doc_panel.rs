@@ -1,6 +1,13 @@
 //! Document Outline (TOC) and DocInfo statistics drawer panel for [`PlaygroundView`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 use blocksuite_playground_doc::{
     read::{BlockContent, BlockNode, PageSnapshot},
@@ -11,6 +18,11 @@ use y_octo::{Any, TextDeltaOp};
 
 use crate::{
     PlaygroundView,
+    block_flow::{
+        PageGeometry, PreviewWakeupSubscription, notify_preview_wakeup,
+        page_geometry_with_full_width, subscribe_preview_wakeup,
+    },
+    overlays::InlineTargetEnd,
     theme::{Palette, TYPOGRAPHY},
 };
 
@@ -39,6 +51,18 @@ pub struct DocStats {
     pub linked_docs: Vec<String>,
 }
 
+fn heading_level(kind: &ParagraphType) -> Option<u8> {
+    match kind {
+        ParagraphType::H1 => Some(1),
+        ParagraphType::H2 => Some(2),
+        ParagraphType::H3 => Some(3),
+        ParagraphType::H4 => Some(4),
+        ParagraphType::H5 => Some(5),
+        ParagraphType::H6 => Some(6),
+        _ => None,
+    }
+}
+
 /// Extract ordered H1–H6 headings from visible page notes.
 pub fn extract_toc_headings(snapshot: &PageSnapshot) -> Vec<TocHeading> {
     let mut out = Vec::new();
@@ -47,25 +71,19 @@ pub fn extract_toc_headings(snapshot: &PageSnapshot) -> Vec<TocHeading> {
     };
     for note in root.children.iter().filter(|n| n.is_page_visible_note()) {
         for node in note.walk() {
-            if let BlockContent::Paragraph { kind, text, .. } = &node.content {
-                let level = match kind {
-                    ParagraphType::H1 => 1,
-                    ParagraphType::H2 => 2,
-                    ParagraphType::H3 => 3,
-                    ParagraphType::H4 => 4,
-                    ParagraphType::H5 => 5,
-                    ParagraphType::H6 => 6,
-                    _ => continue,
-                };
+            if let BlockContent::Paragraph { kind, text, .. } = &node.content
+                && let Some(level) = heading_level(kind)
+            {
                 let title = text.plain.trim();
+                let text = if title.is_empty() {
+                    format!("Heading {level}")
+                } else {
+                    title.to_string()
+                };
                 out.push(TocHeading {
                     block_id: node.id.clone(),
                     level,
-                    text: if title.is_empty() {
-                        format!("Heading {level}")
-                    } else {
-                        title.to_string()
-                    },
+                    text,
                 });
             }
         }
@@ -130,15 +148,7 @@ fn collect_node_stats(
     match &node.content {
         BlockContent::Page { title } => count_text(&title.plain),
         BlockContent::Paragraph { kind, text, .. } => {
-            if matches!(
-                kind,
-                ParagraphType::H1
-                    | ParagraphType::H2
-                    | ParagraphType::H3
-                    | ParagraphType::H4
-                    | ParagraphType::H5
-                    | ParagraphType::H6
-            ) {
+            if heading_level(kind).is_some() {
                 *headings += 1;
             }
             count_text(&text.plain);
@@ -165,6 +175,16 @@ fn collect_node_stats(
     }
 }
 
+fn doc_panel_bounds(viewport_width: f32, rtl: bool) -> (f32, f32) {
+    let panel_w = (viewport_width - 24.0).clamp(200.0, 268.0);
+    let left = if rtl {
+        12.0
+    } else {
+        (viewport_width - panel_w - 12.0).max(12.0)
+    };
+    (left, panel_w)
+}
+
 impl PlaygroundView {
     /// Open, switch, or close the TOC / DocInfo side panel.
     pub fn set_doc_panel_tab(&mut self, tab: Option<DocPanelTab>, cx: &mut ui::Context<Self>) {
@@ -188,12 +208,7 @@ impl PlaygroundView {
         let viewport_height = (f32::from(viewport.height) - self.topbar_height())
             .max(0.0)
             .floor();
-        let panel_w = (viewport_width - 24.0).clamp(200.0, 268.0);
-        let left = if window.layout_direction().is_rtl() {
-            12.0
-        } else {
-            (viewport_width - panel_w - 12.0).max(12.0)
-        };
+        let (left, panel_w) = doc_panel_bounds(viewport_width, window.layout_direction().is_rtl());
         Some(blocksuite_editor::block_flow::FlowRect::new(
             left,
             self.topbar_height() + 12.0,
@@ -223,27 +238,19 @@ impl PlaygroundView {
     ) -> impl IntoElement + use<> {
         let active = self.doc_panel_tab.is_some();
         let hover = palette.hover;
-        let fg = if active {
-            palette.brand
+        let (fg, bg, border) = if active {
+            (palette.brand, palette.brand.opacity(0.14), palette.brand)
         } else {
-            palette.text_primary
+            (palette.text_primary, palette.background, palette.border)
         };
         let mut btn = div()
             .id("doc-panel-toggle")
             .flex_none()
             .h(px(crate::THEME_TOGGLE_SIZE))
             .rounded(px(8.0))
-            .bg(if active {
-                palette.brand.opacity(0.14)
-            } else {
-                palette.background
-            })
+            .bg(bg)
             .border_1()
-            .border_color(if active {
-                palette.brand
-            } else {
-                palette.border
-            })
+            .border_color(border)
             .flex()
             .items_center()
             .justify_center()
@@ -253,26 +260,23 @@ impl PlaygroundView {
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
             .on_click(cx.listener(|this, _, _, cx| {
-                this.doc_panel_tab = if this.doc_panel_tab.is_some() {
-                    None
-                } else {
-                    Some(DocPanelTab::Outline)
-                };
+                this.doc_panel_tab = this.doc_panel_tab.is_none().then_some(DocPanelTab::Outline);
                 cx.notify();
             }))
             .snapshot("chrome.doc_panel_toggle", Some("chrome.topbar"))
             .snapshot_focused(active)
             .snapshot_text("Outline");
         if compact {
+            let bar = |w| div().w(px(w)).h(px(1.5)).rounded(px(1.0)).bg(fg);
             btn = btn.w(px(crate::THEME_TOGGLE_SIZE)).child(
                 div()
                     .w(px(14.0))
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
-                    .child(div().w(px(14.0)).h(px(1.5)).rounded(px(1.0)).bg(fg))
-                    .child(div().w(px(10.0)).h(px(1.5)).rounded(px(1.0)).bg(fg))
-                    .child(div().w(px(12.0)).h(px(1.5)).rounded(px(1.0)).bg(fg)),
+                    .child(bar(14.0))
+                    .child(bar(10.0))
+                    .child(bar(12.0)),
             );
         } else {
             btn = btn.px(px(10.0)).child("Outline");
@@ -290,44 +294,33 @@ impl PlaygroundView {
     ) -> Option<AnyElement> {
         let tab = self.doc_panel_tab?;
         let snapshot = self.snapshot.as_ref()?;
-        let panel_w = (viewport_width - 24.0).clamp(200.0, 268.0);
         let narrow_viewport = viewport_width < 600.0;
-        let left = if direction.is_rtl() {
-            12.0
-        } else {
-            (viewport_width - panel_w - 12.0).max(12.0)
-        };
+        let (left, panel_w) = doc_panel_bounds(viewport_width, direction.is_rtl());
         let hover = palette.hover;
 
         let tab_btn = |id: &'static str, label: &'static str, target: DocPanelTab| {
             let is_active = tab == target;
+            let clear = ui::transparent_black();
+            let (bg, border, fg) = if is_active {
+                (palette.background, palette.border, palette.text_primary)
+            } else {
+                (clear, clear, palette.text_secondary)
+            };
             div()
                 .id(id)
                 .flex_1()
                 .h(px(28.0))
                 .rounded(px(4.0))
-                .bg(if is_active {
-                    palette.background
-                } else {
-                    ui::transparent_black()
-                })
+                .bg(bg)
                 .border_1()
-                .border_color(if is_active {
-                    palette.border
-                } else {
-                    ui::transparent_black()
-                })
+                .border_color(border)
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .text_size(px(TYPOGRAPHY.font_xs_px))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_active {
-                    palette.text_primary
-                } else {
-                    palette.text_secondary
-                })
+                .text_color(fg)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.doc_panel_tab = Some(target);
@@ -382,6 +375,8 @@ impl PlaygroundView {
                         let indent = f32::from(h.level.saturating_sub(1)) * 12.0;
                         let target_id = h.block_id.clone();
                         let label = SharedString::from(h.text.clone());
+                        let snap_id =
+                            SharedString::from(format!("overlay.doc_panel.heading.{}", h.block_id));
                         list_inner = list_inner.child(
                             div()
                                 .id(SharedString::from(format!("toc-{}", h.block_id)))
@@ -409,13 +404,7 @@ impl PlaygroundView {
                                         cx.notify();
                                     }
                                 }))
-                                .snapshot(
-                                    SharedString::from(format!(
-                                        "overlay.doc_panel.heading.{}",
-                                        h.block_id
-                                    )),
-                                    Some("overlay.doc_panel"),
-                                )
+                                .snapshot(snap_id, Some("overlay.doc_panel"))
                                 .snapshot_text(label.clone())
                                 .child(label),
                         );
@@ -452,6 +441,10 @@ impl PlaygroundView {
                     ("Headings", stats.headings.to_string()),
                     ("References", stats.linked_docs.len().to_string()),
                 ] {
+                    let snap_id = SharedString::from(format!(
+                        "overlay.doc_panel.stat.{}",
+                        key.to_ascii_lowercase()
+                    ));
                     body = body.child(
                         div()
                             .h(px(28.0))
@@ -464,13 +457,7 @@ impl PlaygroundView {
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
-                                    .snapshot(
-                                        SharedString::from(format!(
-                                            "overlay.doc_panel.stat.{}",
-                                            key.to_ascii_lowercase()
-                                        )),
-                                        Some("overlay.doc_panel"),
-                                    )
+                                    .snapshot(snap_id, Some("overlay.doc_panel"))
                                     .snapshot_text(val.clone())
                                     .child(val),
                             ),
@@ -561,11 +548,7 @@ impl PlaygroundView {
 
     /// Replace the shown document, e.g. with one prepared by a host or a test.
     pub fn set_document(&mut self, state: crate::DocState, cx: &mut ui::Context<Self>) {
-        self.finish_inline_targets(
-            crate::overlays::InlineTargetEnd::DiscardPreedit,
-            None,
-            Some(cx),
-        );
+        self.finish_inline_targets(InlineTargetEnd::DiscardPreedit, None, Some(cx));
         self.editor = Default::default();
         self.full_width_pages.clear();
         self.overlays.reset();
@@ -633,10 +616,9 @@ impl PlaygroundView {
 
     pub(crate) fn render_nav_back(
         &self,
-        palette: &crate::theme::Palette,
+        palette: &Palette,
         cx: &mut ui::Context<Self>,
-    ) -> Option<ui::AnyElement> {
-        use ui::{FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+    ) -> Option<AnyElement> {
         if self.nav_history.is_empty() {
             return None;
         }
@@ -686,15 +668,37 @@ impl PlaygroundView {
             .is_some_and(|id| self.full_width_pages.contains(id))
     }
 
-    pub(crate) fn current_page_geometry(
-        &self,
-        viewport_width: f32,
-    ) -> crate::block_flow::PageGeometry {
-        crate::block_flow::page_geometry_with_full_width(
-            viewport_width,
-            self.is_current_page_full_width(),
-        )
+    pub(crate) fn current_page_geometry(&self, viewport_width: f32) -> PageGeometry {
+        page_geometry_with_full_width(viewport_width, self.is_current_page_full_width())
     }
+}
+
+#[allow(dead_code)]
+pub(crate) const WAKEUP_PDF: u8 = 1 << 0;
+#[allow(dead_code)]
+pub(crate) const WAKEUP_DIAGRAM_OR_MATH: u8 = 1 << 1;
+const WAKEUP_ALL: u8 = WAKEUP_PDF | WAKEUP_DIAGRAM_OR_MATH;
+
+std::thread_local! {
+    static CURRENT_WAKEUP_KIND: Cell<u8> = const { Cell::new(0) };
+}
+
+#[allow(dead_code)]
+pub(crate) fn notify_preview_wakeup_kind(kind: u8) {
+    let prev = CURRENT_WAKEUP_KIND.with(|slot| slot.replace(kind));
+    notify_preview_wakeup();
+    CURRENT_WAKEUP_KIND.with(|slot| slot.set(prev));
+}
+
+fn subscribe_typed_wakeup(
+    pending: Arc<AtomicU8>,
+    tx: async_channel::Sender<()>,
+) -> PreviewWakeupSubscription {
+    subscribe_preview_wakeup(Arc::new(move || {
+        let kind = CURRENT_WAKEUP_KIND.with(|s| if s.get() == 0 { WAKEUP_ALL } else { s.get() });
+        pending.fetch_or(kind, Ordering::Release);
+        let _ = tx.try_send(());
+    }))
 }
 
 pub(crate) fn install_preview_wakeup(
@@ -708,17 +712,22 @@ pub(crate) fn install_preview_wakeup(
         return;
     }
     let (wakeup_tx, wakeup_rx) = async_channel::bounded::<()>(1);
-    let wakeup_sub = crate::block_flow::subscribe_preview_wakeup(std::sync::Arc::new(move || {
-        let _ = wakeup_tx.try_send(());
-    }));
+    let pending = Arc::new(AtomicU8::new(0));
+    let wakeup_sub = subscribe_typed_wakeup(Arc::clone(&pending), wakeup_tx);
     tasks.push(cx.spawn(async move |this, cx| {
         let _keep_alive = wakeup_sub;
         while wakeup_rx.recv().await.is_ok() {
+            let kinds = pending.swap(0, Ordering::AcqRel);
+            if kinds == 0 {
+                continue;
+            }
             if this
                 .update(cx, |view, cx| {
-                    let attachments = view.active_pdf_attachments();
-                    view.refresh_pdf_previews(&attachments);
-                    view.refresh_pdf_viewer_pages();
+                    if kinds & WAKEUP_PDF != 0 {
+                        let attachments = view.active_pdf_attachments();
+                        view.refresh_pdf_previews(&attachments);
+                        view.refresh_pdf_viewer_pages();
+                    }
                     cx.notify();
                 })
                 .is_err()
@@ -770,16 +779,49 @@ impl crate::PlaygroundOptions {
                 other => anyhow::bail!("unknown flag: {other}"),
             }
         }
-        match (room, relay) {
-            (Some(room), relay) => {
-                let config = crate::room_client::RoomConfig::new(&room, relay.as_deref());
-                #[cfg(not(target_family = "wasm"))]
-                config.validate_native()?;
-                options.room = Some(config);
-            }
-            (None, Some(_)) => anyhow::bail!("--relay requires --room <room>"),
-            (None, None) => {}
+        if let Some(room) = room {
+            let config = crate::room_client::RoomConfig::new(&room, relay.as_deref());
+            #[cfg(not(target_family = "wasm"))]
+            config.validate_native()?;
+            options.room = Some(config);
+        } else if relay.is_some() {
+            anyhow::bail!("--relay requires --room <room>");
         }
         Ok(options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, atomic::AtomicU8, atomic::Ordering};
+
+    #[test]
+    fn preview_wakeup_routes_diagram_math_without_pdf_refresh_and_coalesces_bits() {
+        let (tx1, rx1) = async_channel::bounded(1);
+        let (tx2, rx2) = async_channel::bounded(1);
+        let p1 = Arc::new(AtomicU8::new(0));
+        let p2 = Arc::new(AtomicU8::new(0));
+        let _s1 = subscribe_typed_wakeup(Arc::clone(&p1), tx1);
+        let _s2 = subscribe_typed_wakeup(Arc::clone(&p2), tx2);
+
+        notify_preview_wakeup_kind(WAKEUP_DIAGRAM_OR_MATH);
+        assert!(rx1.try_recv().is_ok());
+        assert!(rx2.try_recv().is_ok());
+        assert_eq!(p1.swap(0, Ordering::AcqRel), WAKEUP_DIAGRAM_OR_MATH);
+        assert_eq!(p2.swap(0, Ordering::AcqRel), WAKEUP_DIAGRAM_OR_MATH);
+
+        // Coalescing diagram/math followed by PDF preserves PDF bit on all panes.
+        notify_preview_wakeup_kind(WAKEUP_DIAGRAM_OR_MATH);
+        notify_preview_wakeup_kind(WAKEUP_PDF);
+        assert!(rx1.try_recv().is_ok());
+        assert!(rx2.try_recv().is_ok());
+        assert_eq!(p1.swap(0, Ordering::AcqRel), WAKEUP_ALL);
+        assert_eq!(p2.swap(0, Ordering::AcqRel), WAKEUP_ALL);
+
+        // Raw notify_preview_wakeup() (native/legacy callers) wakes with all bits.
+        crate::block_flow::notify_preview_wakeup();
+        assert!(rx1.try_recv().is_ok());
+        assert_eq!(p1.swap(0, Ordering::AcqRel), WAKEUP_ALL);
     }
 }

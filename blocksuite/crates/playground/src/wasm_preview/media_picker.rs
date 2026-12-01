@@ -29,9 +29,6 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = reconcileHtmlEmbeds, catch)]
     fn js_reconcile_html_embeds(entries_json: &str) -> Result<(), JsValue>;
-
-    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = shieldEmbeds, catch)]
-    fn js_shield_embeds(shielded: bool) -> Result<(), JsValue>;
 }
 
 /// Active HTML embed/preview descriptor reconciled against DOM `#embed-layer` every frame.
@@ -88,10 +85,8 @@ pub(crate) fn reconcile_html_embeds(entries: &[HtmlEmbedMount]) {
     }
 }
 
-/// Toggles pointer/visibility shielding on `#embed-layer` whenever an overlay or panel opens.
-pub(crate) fn sync_embed_shield(shielded: bool) {
-    let _ = js_shield_embeds(shielded);
-}
+/// HTML embed reconciliation applies each pane's shield in the same frame.
+pub(crate) fn sync_embed_shield(_shielded: bool) {}
 
 fn with_media_target(
     request_id: Option<u64>,

@@ -41,9 +41,7 @@ function createFakeDom() {
       this.posted.push(msg);
     }
     emit(type, event) {
-      for (const fn of this.listeners.get(type) || []) {
-        fn(event);
-      }
+      return Promise.all((this.listeners.get(type) || []).map(fn => fn(event)));
     }
   }
 
@@ -142,7 +140,7 @@ function createFakeDom() {
   };
 }
 
-void test('reconcileHtmlEmbeds mounts, updates html blob URLs, shields, and unmounts stale iframes without allow-same-origin', () => {
+void test('reconcileHtmlEmbeds mounts, updates html blob URLs, and unmounts stale iframes without allow-same-origin', () => {
   const env = createFakeDom();
   try {
     installPlaygroundPreviewBridge({});
@@ -239,13 +237,6 @@ void test('reconcileHtmlEmbeds mounts, updates html blob URLs, shields, and unmo
     });
     assert.equal(liveIframe.style.pointerEvents, 'none');
 
-    // Shield hides layer and disables iframe pointer events even after activation.
-    globalThis.window.emit('pointerdown', { clientX: 50, clientY: 100 });
-    assert.equal(liveIframe.style.pointerEvents, 'auto');
-    activeBridge.shieldEmbeds(true);
-    assert.equal(env.embedLayer.style.visibility, 'hidden');
-    assert.equal(liveIframe.style.pointerEvents, 'none');
-
     // Switching mode / deleting block reconciles to [] and unmounts + revokes blob URL.
     const secondUrl = liveIframe.src;
     activeBridge.reconcileHtmlEmbeds([]);
@@ -254,6 +245,148 @@ void test('reconcileHtmlEmbeds mounts, updates html blob URLs, shields, and unmo
       env.revoked.includes(secondUrl),
       'blob URL must be revoked on unmount'
     );
+  } finally {
+    env.restore();
+  }
+});
+
+void test('a hidden split pane releases its iframe and leaves the other pane visible and interactive', () => {
+  const env = createFakeDom();
+  try {
+    const bridge = installPlaygroundPreviewBridge({});
+    const left = { id: 'p1-html', x: 10, y: 10, w: 100, h: 100, visible: true };
+    const right = { ...left, id: 'p2-html', x: 210 };
+    bridge.reconcileHtmlEmbeds([left, right]);
+    const [leftFrame, rightFrame] = env.children;
+    assert.equal(leftFrame.style.display, 'block');
+    assert.equal(rightFrame.style.display, 'block');
+    assert.notEqual(env.embedLayer.style.visibility, 'hidden');
+
+    globalThis.window.emit('pointerdown', { clientX: 50, clientY: 50 });
+    assert.equal(leftFrame.style.pointerEvents, 'auto');
+    bridge.reconcileHtmlEmbeds([{ ...left, visible: false }, right]);
+    assert.equal(leftFrame.style.display, 'none');
+    assert.equal(leftFrame.style.pointerEvents, 'none');
+    assert.equal(rightFrame.style.display, 'block');
+    assert.notEqual(env.embedLayer.style.visibility, 'hidden');
+
+    globalThis.window.emit('pointerdown', { clientX: 250, clientY: 50 });
+    assert.equal(rightFrame.style.pointerEvents, 'auto');
+    bridge.reconcileHtmlEmbeds([right]);
+    assert.deepEqual(env.children, [rightFrame]);
+    assert.equal(rightFrame.style.display, 'block');
+    assert.equal(rightFrame.style.pointerEvents, 'auto');
+    assert.notEqual(env.embedLayer.style.visibility, 'hidden');
+  } finally {
+    env.restore();
+  }
+});
+
+for (const kind of ['mermaid', 'typst']) {
+  for (const cancellation of ['dispose', 'worker error']) {
+    void test(`${kind} settles once when ${cancellation} interrupts SVG decode`, async () => {
+      const env = createFakeDom();
+      const originalImage = globalThis.Image;
+      let img;
+      globalThis.Image = class {
+        constructor() {
+          img = this;
+        }
+      };
+      try {
+        const events = [];
+        const bridge = installPlaygroundPreviewBridge({
+          deliver_code_preview: () => events.push('success'),
+          deliver_code_preview_error: (...args) => events.push(args),
+        });
+        bridge.requestCodePreview(kind, 'source', false, 1);
+        const [worker] = env.workers;
+        const [{ id }] = worker.posted;
+        const completion = worker.emit('message', {
+          data: {
+            id,
+            ok: true,
+            result: { svg: '<svg width="2" height="2"/>' },
+          },
+        });
+        assert.deepEqual(events, []);
+        const svgUrl = img.src;
+        if (cancellation === 'dispose') {
+          bridge.dispose();
+        } else {
+          await worker.emit('error', {});
+        }
+        const reason =
+          cancellation === 'dispose'
+            ? 'preview bridge disposed'
+            : `${kind} worker error`;
+        const expected = [[kind, 'source', false, 1, reason]];
+        assert.deepEqual(events, expected);
+        img.onload();
+        await completion;
+        assert.deepEqual(events, expected);
+        assert.deepEqual(env.revoked, [worker.url, svgUrl]);
+      } finally {
+        globalThis.Image = originalImage;
+        env.restore();
+      }
+    });
+  }
+}
+
+void test('SVG decode failure revokes its Blob URL and settles the preview once', async () => {
+  const env = createFakeDom();
+  const originalImage = globalThis.Image;
+  let img;
+  globalThis.Image = class {
+    constructor() {
+      img = this;
+    }
+  };
+  try {
+    const errors = [];
+    const bridge = installPlaygroundPreviewBridge({
+      deliver_code_preview_error: (...args) => errors.push(args),
+    });
+    bridge.requestCodePreview('mermaid', 'source', false, 1);
+    const [worker] = env.workers;
+    const [{ id }] = worker.posted;
+    const completion = worker.emit('message', {
+      data: { id, ok: true, result: { svg: '<svg width="2" height="2"/>' } },
+    });
+    img.onerror(new Error('decode failed'));
+    await completion;
+    bridge.dispose();
+    assert.deepEqual(errors, [
+      ['mermaid', 'source', false, 1, 'Error: decode failed'],
+    ]);
+    assert.deepEqual(env.revoked, [img.src, worker.url]);
+  } finally {
+    globalThis.Image = originalImage;
+    env.restore();
+  }
+});
+
+void test('worker construction failure revokes its Blob URL and settles the preview once', () => {
+  const env = createFakeDom();
+  let failedUrl;
+  globalThis.Worker = class {
+    constructor(url) {
+      failedUrl = url;
+      throw new Error('worker blocked');
+    }
+  };
+  try {
+    const errors = [];
+    const bridge = installPlaygroundPreviewBridge({
+      deliver_code_preview_error: (...args) => errors.push(args),
+    });
+    bridge.requestCodePreview('typst', 'source', true, 2);
+    bridge.dispose();
+    assert.deepEqual(errors, [
+      ['typst', 'source', true, 2, 'Error: worker blocked'],
+    ]);
+    assert.deepEqual(env.revoked, [failedUrl]);
   } finally {
     env.restore();
   }
@@ -509,7 +642,7 @@ void test('mermaid SVG with width="100%" + viewBox rasterizes at intrinsic viewB
     bridge.requestCodePreview('mermaid', 'flowchart LR; A-->B-->C', false, 2);
     assert.equal(env.workers.length, 1);
     const reqId = env.workers[0].posted[0].id;
-    env.workers[0].emit('message', {
+    await env.workers[0].emit('message', {
       data: {
         id: reqId,
         ok: true,
@@ -518,7 +651,6 @@ void test('mermaid SVG with width="100%" + viewBox rasterizes at intrinsic viewB
         },
       },
     });
-    await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(delivered.length, 1);
     assert.equal(delivered[0].wPt, 840);
     assert.equal(delivered[0].hPt, 310);
@@ -748,6 +880,68 @@ void test('PDF bridge answers every sent request on a crash, ignores a late erro
     globalThis.window.__playgroundPreviewDispose();
     assert.equal(workerC.terminated, true);
     assert.deepEqual(events, [['open_error', 3]]);
+  } finally {
+    env.restore();
+  }
+});
+
+void test('dispose terminates math, mermaid, typst, and pdf workers, fails pending requests, and lazily respawns on reuse', () => {
+  const env = createFakeDom();
+  try {
+    const errors = [];
+    const bridge = installPlaygroundPreviewBridge({
+      deliver_math_error(latex) {
+        errors.push(['math', latex]);
+      },
+      deliver_code_preview_error(kind, source) {
+        errors.push([kind, source]);
+      },
+      deliver_pdf_open_error(docId) {
+        errors.push(['pdf', docId]);
+      },
+    });
+    bridge.registerFont(new Uint8Array([1, 2, 3, 4]));
+    bridge.requestMath('x^2', false, 16, '#000', 2);
+    bridge.requestCodePreview('mermaid', 'graph TD; A-->B', false, 2);
+    bridge.requestCodePreview('typst', '= Hello', true, 2);
+    bridge.openPdf(11, new Uint8Array([37, 80, 68, 70]));
+
+    assert.equal(env.workers.length, 4);
+    assert.equal(
+      env.workers.every(w => !w.terminated),
+      true
+    );
+
+    bridge.dispose();
+    assert.equal(
+      env.workers.every(w => w.terminated),
+      true,
+      'dispose() must terminate every active preview worker'
+    );
+    assert.deepEqual(errors, [
+      ['math', 'x^2'],
+      ['mermaid', 'graph TD; A-->B'],
+      ['typst', '= Hello'],
+      ['pdf', 11],
+    ]);
+    assert.equal(bridge.isPdfOpen(11), false);
+
+    // Calling dispose() again is a safe no-op.
+    bridge.dispose();
+    assert.equal(env.workers.length, 4);
+
+    // Subsequent preview requests lazily respawn fresh workers and re-sync registered fonts.
+    bridge.requestMath('y^2', false, 16, '#000', 2);
+    bridge.requestCodePreview('mermaid', 'graph LR; C-->D', false, 2);
+    bridge.requestCodePreview('typst', '= Next', true, 2);
+    bridge.openPdf(12, new Uint8Array([37, 80, 68, 70]));
+    assert.equal(env.workers.length, 8);
+    assert.equal(
+      env.workers.slice(4).every(w => !w.terminated),
+      true
+    );
+    assert.equal(env.workers[5].posted[0].op, 'register_font');
+    assert.equal(env.workers[6].posted[0].op, 'register_font');
   } finally {
     env.restore();
   }

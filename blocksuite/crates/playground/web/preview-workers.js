@@ -11,12 +11,15 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
   const pendingCode = new Map();
   // `docId`s open in the current PDF worker. The bytes stay with the Rust session.
   const openPdfDocs = new Set();
+  let detachMathWorker = null;
   let detachPdfWorker = null;
+  let detachMermaidWorker = null;
+  let detachTypstWorker = null;
+  const workerBlobUrls = new WeakMap();
   const mountedHtmlEmbeds = new Map();
   const registeredFonts = [];
   let mermaidFontsSent = 0;
   let typstFontsSent = 0;
-  let embedsShielded = false;
   let interactiveEmbedId = null;
 
   function syncMermaidFonts(worker) {
@@ -37,8 +40,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
 
   function applyEmbedPointerEvents() {
     for (const [id, entry] of mountedHtmlEmbeds.entries()) {
-      entry.iframe.style.pointerEvents =
-        !embedsShielded && interactiveEmbedId === id ? 'auto' : 'none';
+      entry.iframe.style.pointerEvents = interactiveEmbedId === id ? 'auto' : 'none';
     }
   }
 
@@ -54,10 +56,6 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
   }
 
   const onWindowPointerDown = event => {
-    if (embedsShielded) {
-      deactivateInteractiveEmbed();
-      return;
-    }
     let hitId = null;
     for (const [id, entry] of mountedHtmlEmbeds.entries()) {
       if (entry.iframe.style.display === 'none') continue;
@@ -141,36 +139,54 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     });
     globalThis.window.addEventListener('message', onWindowMessage);
   }
+  function dispose() {
+    if (typeof globalThis.window?.removeEventListener === 'function') {
+      globalThis.window.removeEventListener('pointerdown', onWindowPointerDown, {
+        capture: true,
+      });
+      globalThis.window.removeEventListener('wheel', onWindowWheel, {
+        capture: true,
+      });
+      globalThis.window.removeEventListener('message', onWindowMessage);
+    }
+    interactiveEmbedId = null;
+    for (const entry of mountedHtmlEmbeds.values()) {
+      entry.iframe.remove?.();
+      URL.revokeObjectURL(entry.blobUrl);
+    }
+    mountedHtmlEmbeds.clear();
+    failAllPendingMath();
+    failAllPendingCode(null, 'preview bridge disposed');
+    // Fails the PDF requests on their way and terminates the worker with its documents.
+    failAllPendingPdf();
+  }
+
   if (globalThis.window) {
-    globalThis.window.__playgroundPreviewDispose = () => {
-      if (typeof globalThis.window?.removeEventListener === 'function') {
-        globalThis.window.removeEventListener('pointerdown', onWindowPointerDown, {
-          capture: true,
-        });
-        globalThis.window.removeEventListener('wheel', onWindowWheel, {
-          capture: true,
-        });
-        globalThis.window.removeEventListener('message', onWindowMessage);
-      }
-      for (const entry of mountedHtmlEmbeds.values()) {
-        entry.iframe.remove?.();
-        URL.revokeObjectURL(entry.blobUrl);
-      }
-      mountedHtmlEmbeds.clear();
-      // Fails the PDF requests on their way and terminates the worker with its documents.
-      failAllPendingPdf();
-    };
+    globalThis.window.__playgroundPreviewDispose = dispose;
+  }
+
+  function terminateWorker(worker) {
+    if (!worker) return;
+    const blobUrl = workerBlobUrls.get(worker);
+    if (blobUrl) {
+      workerBlobUrls.delete(worker);
+      URL.revokeObjectURL(blobUrl);
+    }
+    worker.terminate?.();
   }
 
   function failAllPendingMath() {
     const entries = Array.from(pendingMath.values());
     pendingMath.clear();
     if (mathWorker) {
-      mathWorker.terminate?.();
+      const deadWorker = mathWorker;
       mathWorker = null;
+      detachMathWorker?.();
+      detachMathWorker = null;
+      terminateWorker(deadWorker);
     }
     for (const req of entries) {
-      wasmExports.deliver_math_error(
+      wasmExports.deliver_math_error?.(
         req.latex,
         req.display,
         req.fontSizePt,
@@ -189,7 +205,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     detachPdfWorker?.();
     detachPdfWorker = null;
     openPdfDocs.clear();
-    deadWorker.terminate?.();
+    terminateWorker(deadWorker);
   }
 
   function failAllPendingPdf() {
@@ -199,9 +215,9 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     // One answer per request sent: the Rust state counts each unanswered request.
     for (const req of entries) {
       if (req.op === 'pdf_open') {
-        wasmExports.deliver_pdf_open_error(req.docId);
+        wasmExports.deliver_pdf_open_error?.(req.docId);
       } else if (req.op === 'pdf_render') {
-        wasmExports.deliver_pdf_page_error(req.docId, req.pageIndex, req.scale);
+        wasmExports.deliver_pdf_page_error?.(req.docId, req.pageIndex, req.scale);
       }
     }
   }
@@ -219,7 +235,14 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
       "for (const e of __q) globalThis.dispatchEvent(new MessageEvent('message', { data: e.data, ports: e.ports }));",
     ].join('\n');
     const blobUrl = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
-    return new Worker(blobUrl, { type: 'module' });
+    try {
+      const worker = new Worker(blobUrl, { type: 'module' });
+      workerBlobUrls.set(worker, blobUrl);
+      return worker;
+    } catch (err) {
+      URL.revokeObjectURL(blobUrl);
+      throw err;
+    }
   }
 
   function resolveWorkerAsset(key, fallbackRel) {
@@ -230,19 +253,21 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
 
   function ensureMathWorker() {
     if (!mathWorker) {
-      mathWorker = spawnWorker(
+      const ownWorker = spawnWorker(
         resolveWorkerAsset('mathScript', './workers/math-worker.js'),
         resolveWorkerAsset('mathWasm', './workers/math-worker.wasm')
       );
-      mathWorker.addEventListener('error', failAllPendingMath);
-      mathWorker.addEventListener('messageerror', failAllPendingMath);
-      mathWorker.addEventListener('message', event => {
+      const onFailure = () => {
+        if (ownWorker === mathWorker) failAllPendingMath();
+      };
+      const onMessage = event => {
+        if (ownWorker !== mathWorker) return;
         const msg = event?.data;
         if (!msg || !pendingMath.has(msg.id)) return;
         const req = pendingMath.get(msg.id);
         pendingMath.delete(msg.id);
         if (!msg.ok || !msg.result?.rgba) {
-          wasmExports.deliver_math_error(
+          wasmExports.deliver_math_error?.(
             req.latex,
             req.display,
             req.fontSizePt,
@@ -251,7 +276,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
           );
           return;
         }
-        wasmExports.deliver_math_preview(
+        wasmExports.deliver_math_preview?.(
           req.latex,
           req.display,
           req.fontSizePt,
@@ -264,7 +289,16 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
           msg.result.heightPx,
           msg.result.rgba
         );
-      });
+      };
+      ownWorker.addEventListener('error', onFailure);
+      ownWorker.addEventListener('messageerror', onFailure);
+      ownWorker.addEventListener('message', onMessage);
+      detachMathWorker = () => {
+        ownWorker.removeEventListener?.('error', onFailure);
+        ownWorker.removeEventListener?.('messageerror', onFailure);
+        ownWorker.removeEventListener?.('message', onMessage);
+      };
+      mathWorker = ownWorker;
     }
     return mathWorker;
   }
@@ -382,74 +416,86 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     return { svg: patchedSvg, widthPt: wAttr, heightPt: hAttr };
   }
 
-  async function handleCodeMessage(event) {
-    const msg = event?.data;
-    if (!msg || !pendingCode.has(msg.id)) return;
-    const req = pendingCode.get(msg.id);
-    pendingCode.delete(msg.id);
-    if (!msg.ok || !msg.result?.svg) {
-      wasmExports.deliver_code_preview_error?.(
-        req.kind,
-        req.source,
-        req.dark,
-        req.dpr,
-        msg.error || 'render failed'
-      );
-      return;
-    }
+  async function rasterizeSvg(svg, dpr) {
+    const resolved = resolveSvgIntrinsicSize(svg);
+    const url = URL.createObjectURL(new Blob([resolved.svg], { type: 'image/svg+xml' }));
+    let img;
     try {
-      const resolved = resolveSvgIntrinsicSize(msg.result.svg);
-      const blob = new Blob([resolved.svg], { type: 'image/svg+xml' });
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
+      img = new Image();
       await new Promise((resolve, reject) => {
         img.onload = resolve;
         img.onerror = reject;
         img.src = url;
       });
+    } finally {
       URL.revokeObjectURL(url);
-      const scale = Math.max(1, Math.min(4, req.dpr || 2));
-      const wPt = Math.max(1, resolved.widthPt || img.naturalWidth || 320);
-      const hPt = Math.max(1, resolved.heightPt || img.naturalHeight || 160);
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(wPt * scale);
-      canvas.height = Math.round(hPt * scale);
-      const ctx = canvas.getContext('2d');
-      ctx.scale(scale, scale);
-      ctx.drawImage(img, 0, 0, wPt, hPt);
-      const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-      wasmExports.deliver_code_preview?.(
-        req.kind,
-        req.source,
-        req.dark,
-        req.dpr,
-        wPt,
-        hPt,
-        canvas.width,
-        canvas.height,
-        new Uint8Array(rgba.buffer)
-      );
-    } catch (err) {
-      wasmExports.deliver_code_preview_error?.(
-        req.kind,
-        req.source,
-        req.dark,
-        req.dpr,
-        String(err)
-      );
+    }
+
+    const scale = Math.max(1, Math.min(4, dpr || 2));
+    const wPt = Math.max(1, resolved.widthPt || img.naturalWidth || 320);
+    const hPt = Math.max(1, resolved.heightPt || img.naturalHeight || 160);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(wPt * scale);
+    canvas.height = Math.round(hPt * scale);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(scale, scale);
+    ctx.drawImage(img, 0, 0, wPt, hPt);
+    const rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    return [wPt, hPt, canvas.width, canvas.height, new Uint8Array(rgba.buffer)];
+  }
+
+  async function handleCodeMessage(event, kind, ownWorker) {
+    if (ownWorker !== (kind === 'mermaid' ? mermaidWorker : typstWorker)) return;
+    const msg = event?.data;
+    const req = pendingCode.get(msg?.id);
+    if (!req || req.kind !== kind || req.decoding) return;
+
+    let pixels;
+    let error = msg.error || 'render failed';
+    if (msg.ok && msg.result?.svg) {
+      req.decoding = true;
+      try {
+        pixels = await rasterizeSvg(msg.result.svg, req.dpr);
+      } catch (err) {
+        error = String(err);
+      }
+      if (
+        ownWorker !== (kind === 'mermaid' ? mermaidWorker : typstWorker) ||
+        pendingCode.get(msg.id) !== req
+      ) {
+        return;
+      }
+    }
+
+    pendingCode.delete(msg.id);
+    if (pixels) {
+      wasmExports.deliver_code_preview?.(req.kind, req.source, req.dark, req.dpr, ...pixels);
+    } else {
+      wasmExports.deliver_code_preview_error?.(req.kind, req.source, req.dark, req.dpr, error);
+    }
+  }
+
+  function dropCodeWorker(kind) {
+    if ((!kind || kind === 'mermaid') && mermaidWorker) {
+      const deadWorker = mermaidWorker;
+      mermaidWorker = null;
+      mermaidFontsSent = 0;
+      detachMermaidWorker?.();
+      detachMermaidWorker = null;
+      terminateWorker(deadWorker);
+    }
+    if ((!kind || kind === 'typst') && typstWorker) {
+      const deadWorker = typstWorker;
+      typstWorker = null;
+      typstFontsSent = 0;
+      detachTypstWorker?.();
+      detachTypstWorker = null;
+      terminateWorker(deadWorker);
     }
   }
 
   function failAllPendingCode(kind, reason = 'code preview worker error') {
-    if (kind === 'mermaid' && mermaidWorker) {
-      mermaidWorker.terminate?.();
-      mermaidWorker = null;
-      mermaidFontsSent = 0;
-    } else if (kind === 'typst' && typstWorker) {
-      typstWorker.terminate?.();
-      typstWorker = null;
-      typstFontsSent = 0;
-    }
+    dropCodeWorker(kind);
     for (const [id, req] of pendingCode.entries()) {
       if (kind && req.kind !== kind) continue;
       pendingCode.delete(id);
@@ -466,30 +512,56 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
   function ensureDiagramWorker(kind) {
     if (kind === 'mermaid') {
       if (!mermaidWorker) {
-        mermaidWorker = spawnWorker(
+        const ownWorker = spawnWorker(
           resolveWorkerAsset('mermaidScript', './workers/mermaid-worker.js'),
           resolveWorkerAsset('mermaidWasm', './workers/mermaid-worker.wasm')
         );
-        mermaidWorker.addEventListener('message', handleCodeMessage);
-        mermaidWorker.addEventListener('error', () => failAllPendingCode('mermaid', 'mermaid worker error'));
-        mermaidWorker.addEventListener('messageerror', () =>
-          failAllPendingCode('mermaid', 'mermaid worker messageerror')
-        );
+        const onMessage = event => handleCodeMessage(event, 'mermaid', ownWorker);
+        const onError = () => {
+          if (ownWorker === mermaidWorker) failAllPendingCode('mermaid', 'mermaid worker error');
+        };
+        const onMessageError = () => {
+          if (ownWorker === mermaidWorker) {
+            failAllPendingCode('mermaid', 'mermaid worker messageerror');
+          }
+        };
+        ownWorker.addEventListener('message', onMessage);
+        ownWorker.addEventListener('error', onError);
+        ownWorker.addEventListener('messageerror', onMessageError);
+        detachMermaidWorker = () => {
+          ownWorker.removeEventListener?.('message', onMessage);
+          ownWorker.removeEventListener?.('error', onError);
+          ownWorker.removeEventListener?.('messageerror', onMessageError);
+        };
+        mermaidWorker = ownWorker;
         mermaidFontsSent = 0;
       }
       syncMermaidFonts(mermaidWorker);
       return mermaidWorker;
     }
     if (!typstWorker) {
-      typstWorker = spawnWorker(
+      const ownWorker = spawnWorker(
         resolveWorkerAsset('typstScript', './workers/typst-worker.js'),
         resolveWorkerAsset('typstWasm', './workers/typst-worker.wasm')
       );
-      typstWorker.addEventListener('message', handleCodeMessage);
-      typstWorker.addEventListener('error', () => failAllPendingCode('typst', 'typst worker error'));
-      typstWorker.addEventListener('messageerror', () =>
-        failAllPendingCode('typst', 'typst worker messageerror')
-      );
+      const onMessage = event => handleCodeMessage(event, 'typst', ownWorker);
+      const onError = () => {
+        if (ownWorker === typstWorker) failAllPendingCode('typst', 'typst worker error');
+      };
+      const onMessageError = () => {
+        if (ownWorker === typstWorker) {
+          failAllPendingCode('typst', 'typst worker messageerror');
+        }
+      };
+      ownWorker.addEventListener('message', onMessage);
+      ownWorker.addEventListener('error', onError);
+      ownWorker.addEventListener('messageerror', onMessageError);
+      detachTypstWorker = () => {
+        ownWorker.removeEventListener?.('message', onMessage);
+        ownWorker.removeEventListener?.('error', onError);
+        ownWorker.removeEventListener?.('messageerror', onMessageError);
+      };
+      typstWorker = ownWorker;
       typstFontsSent = 0;
     }
     syncTypstFonts(typstWorker);
@@ -533,7 +605,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     input.click();
   }
 
-  window.__playgroundPreview = {
+  const bridge = {
     registerFont(bytes) {
       const copy = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
       if (copy.byteLength === 0) return;
@@ -722,6 +794,7 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
           const existing = mountedHtmlEmbeds.get(item.id);
           if (existing) {
             existing.iframe.style.display = 'none';
+            if (interactiveEmbedId === item.id) deactivateInteractiveEmbed();
           }
         }
       }
@@ -731,16 +804,10 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         }
       }
     },
-    shieldEmbeds(shielded) {
-      embedsShielded = Boolean(shielded);
-      if (embedsShielded) {
-        interactiveEmbedId = null;
-      }
-      const layer = globalThis.document?.getElementById('embed-layer');
-      if (!layer) return;
-      layer.style.visibility = embedsShielded ? 'hidden' : 'visible';
-      layer.style.pointerEvents = 'none';
-      applyEmbedPointerEvents();
-    },
+    dispose,
   };
+  if (globalThis.window) {
+    globalThis.window.__playgroundPreview = bridge;
+  }
+  return bridge;
 }

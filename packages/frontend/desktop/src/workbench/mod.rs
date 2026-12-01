@@ -222,7 +222,15 @@ impl Render for DesktopShellView {
         // never discards uncommitted Yjs V1 edits.
         self.editor_host.sync_all(&mut self.state.store, cx);
         let active_pane_ids: Vec<_> = self.state.split.panes.iter().map(|p| p.id).collect();
-        self.editor_host.retain_panes(&active_pane_ids);
+        self.editor_host.retain_panes(&active_pane_ids, cx);
+        self.editor_host.begin_html_embed_frame();
+
+        let quick_search_open = self.state.quick_search.open;
+        let peek_open = !quick_search_open && self.state.peek_view.doc_id.is_some();
+        let settings_open = !quick_search_open
+            && !peek_open
+            && matches!(self.state.modal, Some(DesktopModal::Settings));
+        let panes_shielded = quick_search_open || peek_open || settings_open;
 
         let palette = palette_for(self.state.theme);
         let vp = window.viewport_size();
@@ -540,14 +548,14 @@ impl Render for DesktopShellView {
             ));
         }
 
-        if self.state.quick_search.open {
+        if quick_search_open {
             root = root.child(render_quick_search_modal(
                 &self.state.quick_search,
                 &self.state.store,
                 palette,
                 cx,
             ));
-        } else if let Some(peek_doc_id) = self.state.peek_view.doc_id.clone() {
+        } else if peek_open && let Some(peek_doc_id) = self.state.peek_view.doc_id.clone() {
             let width = (vp_w - 32.0).clamp(0.0, 780.0);
             let height = (vp_h - 32.0).clamp(0.0, 580.0);
             let peek_ox = (vp_w - width) * 0.5 + 18.0;
@@ -569,7 +577,7 @@ impl Render for DesktopShellView {
                 palette,
                 cx,
             ));
-        } else if matches!(self.state.modal, Some(DesktopModal::Settings)) {
+        } else if settings_open {
             root = root.child(render_settings_modal(
                 self.state.theme_preference,
                 self.state.settings_scroll_y,
@@ -579,6 +587,8 @@ impl Render for DesktopShellView {
                 cx,
             ));
         }
+
+        self.editor_host.sync_html_embeds(panes_shielded, cx);
 
         root
     }

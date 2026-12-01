@@ -26,9 +26,10 @@ use crate::{
         MAX_SINGLE_PDF_PAGE_RGBA_BYTES, MathPreviewProvider, MathRenderResult, MathRenderSlot,
         PdfAsyncPageResult, PdfPageCount, PdfPageProvider, PdfPreviewPage,
         bump_latex_formula_revision, bump_preview_revision, fast_pdf_content_hash, hsla_to_css_hex,
-        notify_preview_wakeup, register_code_preview_provider, register_math_preview_provider,
-        register_pdf_page_provider, rgba_pixels_to_render_image,
+        register_code_preview_provider, register_math_preview_provider, register_pdf_page_provider,
+        rgba_pixels_to_render_image,
     },
+    doc_panel::{WAKEUP_DIAGRAM_OR_MATH, WAKEUP_PDF, notify_preview_wakeup_kind},
     theme::PlaygroundTheme,
     wasm_pdf_state::{CountStep, PageStep, WasmPdfState, WorkerPlan},
 };
@@ -368,7 +369,7 @@ pub fn deliver_code_preview(
         fifo_insert(map, order, MAX_CODE_PREVIEW_CACHE_ENTRIES, key, result);
     }
     crate::block_flow::bump_code_preview_revision(kind_enum, &source_for_rev);
-    notify_preview_wakeup();
+    notify_preview_wakeup_kind(WAKEUP_DIAGRAM_OR_MATH);
 }
 
 #[wasm_bindgen]
@@ -407,7 +408,7 @@ pub fn deliver_code_preview_error(
         );
     }
     crate::block_flow::bump_code_preview_revision(kind_enum, &source_for_rev);
-    notify_preview_wakeup();
+    notify_preview_wakeup_kind(WAKEUP_DIAGRAM_OR_MATH);
 }
 
 /// Callback invoked by `preview-workers.js` when a RaTeX math formula finishes rasterizing.
@@ -451,7 +452,7 @@ pub fn deliver_math_preview(
         fifo_insert(map, order, MAX_MATH_CACHE_ENTRIES, key, result);
     }
     bump_latex_formula_revision(&latex_for_rev);
-    notify_preview_wakeup();
+    notify_preview_wakeup_kind(WAKEUP_DIAGRAM_OR_MATH);
 }
 
 /// Callback invoked by `preview-workers.js` when RaTeX reports a definitive syntax/parse error
@@ -486,13 +487,13 @@ pub fn deliver_math_error(
         );
     }
     bump_latex_formula_revision(&latex_for_rev);
-    notify_preview_wakeup();
+    notify_preview_wakeup_kind(WAKEUP_DIAGRAM_OR_MATH);
 }
 
 fn wake_after_pdf_delivery(wake: bool) {
     if wake {
         bump_preview_revision();
-        notify_preview_wakeup();
+        notify_preview_wakeup_kind(WAKEUP_PDF);
     }
 }
 

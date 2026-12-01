@@ -270,6 +270,8 @@ pub struct PlaygroundView {
     pub(crate) embedded_bounds: Option<(f32, f32)>,
     pub(crate) embedded_probe: Rc<std::cell::Cell<Option<(f32, f32, f32, f32)>>>,
     pub(crate) embedded_probe_initialized: bool,
+    pub(crate) html_embed_scope_id: u64,
+    pub(crate) host_embeds_shielded: bool,
     pub(crate) _tasks: Vec<Task<()>>,
 }
 
@@ -438,6 +440,8 @@ impl PlaygroundView {
             copied_timer: None,
             slash_preview_timer: None,
             edgeless_runtime: Default::default(),
+            html_embed_scope_id: Self::alloc_html_embed_scope_id(),
+            host_embeds_shielded: false,
             _tasks: tasks,
         };
         view.flow.database_state.mobile_readonly = view.database_readonly;

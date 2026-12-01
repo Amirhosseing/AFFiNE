@@ -39,6 +39,8 @@ pub struct DesktopEditorHost {
     pub(crate) workspace_origins: HashMap<String, String>,
     pane_editors: HashMap<PaneId, MountedEditor>,
     peek_editor: Option<MountedEditor>,
+    rendered_panes_this_frame: Vec<PaneId>,
+    peek_rendered_this_frame: bool,
     syncing: bool,
 }
 
@@ -338,6 +340,7 @@ impl DesktopEditorHost {
             view.set_readonly_immediate(readonly, cx);
             view.set_embedded_bounds(width, height);
             if switched_doc {
+                view.clear_wasm_html_embeds();
                 Some(load_doc_into_playground(
                     view,
                     doc_id,
@@ -399,7 +402,7 @@ impl DesktopEditorHost {
             .map(String::as_str);
         let pg_mode = to_pg_mode(mode);
         if let Some(mounted) = self.pane_editors.get_mut(&pane_id) {
-            return Self::update_mounted(
+            let entity = Self::update_mounted(
                 mounted,
                 origin,
                 doc_id,
@@ -410,6 +413,10 @@ impl DesktopEditorHost {
                 store,
                 cx,
             );
+            if entity.is_some() {
+                self.rendered_panes_this_frame.push(pane_id);
+            }
+            return entity;
         }
         let mounted = Self::mount_editor(
             origin,
@@ -423,6 +430,7 @@ impl DesktopEditorHost {
         )?;
         let entity = mounted.entity.clone();
         self.pane_editors.insert(pane_id, mounted);
+        self.rendered_panes_this_frame.push(pane_id);
         Some(entity)
     }
 
@@ -447,7 +455,7 @@ impl DesktopEditorHost {
             .get(&store.active_workspace().id)
             .map(String::as_str);
         if let Some(mounted) = self.peek_editor.as_mut() {
-            return Self::update_mounted(
+            let entity = Self::update_mounted(
                 mounted,
                 origin,
                 doc_id,
@@ -458,6 +466,10 @@ impl DesktopEditorHost {
                 store,
                 cx,
             );
+            if entity.is_some() {
+                self.peek_rendered_this_frame = true;
+            }
+            return entity;
         }
         let mounted = Self::mount_editor(
             origin,
@@ -471,12 +483,52 @@ impl DesktopEditorHost {
         )?;
         let entity = mounted.entity.clone();
         self.peek_editor = Some(mounted);
+        self.peek_rendered_this_frame = true;
         Some(entity)
     }
 
+    /// Reset per-frame render tracking before building workbench panes and modals.
+    pub(crate) fn begin_html_embed_frame(&mut self) {
+        self.rendered_panes_this_frame.clear();
+        self.peek_rendered_this_frame = false;
+    }
+
+    /// Clear HTML embeds for unrendered panes / closed `PeekView` and shield rendered panes
+    /// whenever a top-level workbench modal covers the canvas.
+    pub(crate) fn sync_html_embeds(
+        &self,
+        panes_shielded: bool,
+        cx: &mut Context<DesktopShellView>,
+    ) {
+        for (pane_id, mounted) in &self.pane_editors {
+            if self.rendered_panes_this_frame.contains(pane_id) {
+                mounted.entity.update(cx, |view, cx| {
+                    view.set_host_embeds_shielded(panes_shielded, cx)
+                });
+            } else {
+                mounted.entity.read(cx).clear_wasm_html_embeds();
+            }
+        }
+        if let Some(mounted) = &self.peek_editor {
+            if self.peek_rendered_this_frame {
+                mounted
+                    .entity
+                    .update(cx, |view, cx| view.set_host_embeds_shielded(false, cx));
+            } else {
+                mounted.entity.read(cx).clear_wasm_html_embeds();
+            }
+        }
+    }
+
     /// Drop any mounted pane editors for panes that have been closed.
-    pub fn retain_panes(&mut self, active_ids: &[PaneId]) {
-        self.pane_editors.retain(|id, _| active_ids.contains(id));
+    pub fn retain_panes(&mut self, active_ids: &[PaneId], cx: &Context<DesktopShellView>) {
+        self.pane_editors.retain(|id, mounted| {
+            let keep = active_ids.contains(id);
+            if !keep {
+                mounted.entity.read(cx).clear_wasm_html_embeds();
+            }
+            keep
+        });
     }
 
     /// Return the mounted `Entity<PlaygroundView>` for `pane_id`, if any.
@@ -1506,5 +1558,330 @@ mod tests {
             has_second,
             "second edit after switching away and back must succeed and sync"
         );
+    }
+
+    #[test]
+    fn desktop_route_switches_peek_close_and_modals_reconcile_html_embeds() {
+        use crate::{
+            DesktopModal,
+            peek_view::PeekAction,
+            split_view::{DesktopRoute, DocViewMode},
+        };
+        use affine_store::directory::DocMode;
+
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let doc_a = state.create_new_doc(DocMode::Page);
+        let doc_b = state.create_new_doc(DocMode::Page);
+        for (doc_id, html_id, html) in [
+            (&doc_a, "html-a", "<h1>Pane A</h1>"),
+            (&doc_b, "html-b", "<h1>Pane B</h1>"),
+        ] {
+            let entry = state.store.docs.get_mut(doc_id).unwrap();
+            let note_id = entry.note_id.clone();
+            entry
+                .session
+                .add_block(
+                    html_id,
+                    BlockSpec::Code {
+                        language: Some("html".into()),
+                        text: html.into(),
+                        caption: String::new(),
+                    },
+                    Some(&note_id),
+                    None,
+                    1_764_400_000,
+                )
+                .unwrap();
+        }
+        state.open_doc_in_active_pane(&doc_a);
+        state.open_doc_in_split(&doc_b);
+        let pane_0 = state.split.panes[0].id;
+        let pane_1 = state.split.panes[1].id;
+        state.split.panes[1].set_mode(DocViewMode::Page);
+
+        let (platform, app, wh, hw) = open_test_shell(state, 1440, 900);
+        let frame = || {
+            hw.request_frame();
+            platform.run_until_parked();
+        };
+        let reconcile_pane = |cx: &mut ui::App, pane_id: crate::split_view::PaneId| {
+            wh.update(cx, |shell, window, cx| {
+                let pg = shell.editor_host().pane_entity(pane_id).unwrap();
+                pg.read(cx).reconcile_wasm_html_embeds(
+                    f32::from(window.viewport_size().width) * 0.5,
+                    814.0,
+                );
+            })
+            .unwrap();
+        };
+        frame();
+
+        // Enable HTML code previews in both split panes and verify initial mounts.
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                for (pane_id, block_id) in [(pane_0, "html-a"), (pane_1, "html-b")] {
+                    let pg = shell.editor_host().pane_entity(pane_id).unwrap();
+                    pg.update(cx, |view, cx| {
+                        view.set_html_code_preview_active(block_id, true, cx);
+                    });
+                }
+            })
+            .unwrap();
+        });
+        frame();
+        app.update(|cx| {
+            reconcile_pane(cx, pane_0);
+            reconcile_pane(cx, pane_1);
+            wh.update(cx, |shell, _, cx| {
+                let m0 = shell
+                    .editor_host()
+                    .pane_entity(pane_0)
+                    .unwrap()
+                    .read(cx)
+                    .wasm_html_embed_mounts();
+                let m1 = shell
+                    .editor_host()
+                    .pane_entity(pane_1)
+                    .unwrap()
+                    .read(cx)
+                    .wasm_html_embed_mounts();
+                assert_eq!(m0.len(), 1);
+                assert!(m0[0].1, "pane 0 mount must start visible");
+                assert_eq!(m1.len(), 1);
+                assert!(m1[0].1, "pane 1 mount must start visible");
+            })
+            .unwrap();
+        });
+
+        // 1. Switching pane 0 to non-doc routes or missing docs clears ONLY pane 0's embeds.
+        for route in [
+            DesktopRoute::AllDocs,
+            DesktopRoute::Favorites,
+            DesktopRoute::Journals,
+            DesktopRoute::Trash,
+            DesktopRoute::Doc("nonexistent-doc".into()),
+        ] {
+            app.update(|cx| {
+                wh.update(cx, |shell, _, cx| {
+                    shell.state_mut().split.focus_pane(0);
+                    shell.state_mut().navigate_active_pane(route.clone());
+                    cx.notify();
+                })
+                .unwrap();
+            });
+            frame();
+            app.update(|cx| {
+                wh.update(cx, |shell, _, cx| {
+                    let m0 = shell
+                        .editor_host()
+                        .pane_entity(pane_0)
+                        .unwrap()
+                        .read(cx)
+                        .wasm_html_embed_mounts();
+                    let m1 = shell
+                        .editor_host()
+                        .pane_entity(pane_1)
+                        .unwrap()
+                        .read(cx)
+                        .wasm_html_embed_mounts();
+                    assert!(
+                        m0.is_empty(),
+                        "route {route:?} must clear pane 0 HTML embeds, got {m0:?}"
+                    );
+                    assert_eq!(m1.len(), 1);
+                    assert!(m1[0].1, "pane 1 mount must stay intact across pane 0 nav");
+                })
+                .unwrap();
+            });
+        }
+
+        // Navigate pane 0 back to doc_a and re-enable HTML preview.
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                shell.state_mut().split.focus_pane(0);
+                shell
+                    .state_mut()
+                    .navigate_active_pane(DesktopRoute::Doc(doc_a.clone()));
+                cx.notify();
+            })
+            .unwrap();
+        });
+        frame();
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                let pg = shell.editor_host().pane_entity(pane_0).unwrap();
+                pg.update(cx, |view, cx| {
+                    view.set_html_code_preview_active("html-a", true, cx);
+                });
+            })
+            .unwrap();
+        });
+        frame();
+        app.update(|cx| reconcile_pane(cx, pane_0));
+
+        // 2. Top-level modals (QuickSearch, Settings) shield background panes and restore on close.
+        for open_modal in [
+            |s: &mut DesktopAppState| s.open_quick_search(),
+            |s: &mut DesktopAppState| s.open_settings(),
+        ] {
+            app.update(|cx| {
+                wh.update(cx, |shell, _, cx| {
+                    open_modal(shell.state_mut());
+                    cx.notify();
+                })
+                .unwrap();
+            });
+            frame();
+            app.update(|cx| {
+                wh.update(cx, |shell, _, cx| {
+                    for pid in [pane_0, pane_1] {
+                        let mounts = shell
+                            .editor_host()
+                            .pane_entity(pid)
+                            .unwrap()
+                            .read(cx)
+                            .wasm_html_embed_mounts();
+                        assert_eq!(mounts.len(), 1);
+                        assert!(
+                            !mounts[0].1,
+                            "modal must shield pane {pid} HTML embed visibility"
+                        );
+                    }
+                })
+                .unwrap();
+            });
+
+            app.update(|cx| {
+                wh.update(cx, |shell, _, cx| {
+                    shell.state_mut().quick_search.close();
+                    shell.state_mut().close_modal();
+                    assert!(shell.state().modal.is_none());
+                    cx.notify();
+                })
+                .unwrap();
+            });
+            frame();
+            app.update(|cx| {
+                wh.update(cx, |shell, _, cx| {
+                    for pid in [pane_0, pane_1] {
+                        let mounts = shell
+                            .editor_host()
+                            .pane_entity(pid)
+                            .unwrap()
+                            .read(cx)
+                            .wasm_html_embed_mounts();
+                        assert_eq!(mounts.len(), 1);
+                        assert!(mounts[0].1, "closing modal must restore pane {pid} embed");
+                    }
+                })
+                .unwrap();
+            });
+        }
+
+        // 3. PeekView shields background panes while rendering its own HTML embed, and closing
+        //    PeekView (or covering it with QuickSearch) clears peek_editor's scope and restores panes.
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                shell.state_mut().open_peek_view(&doc_b);
+                cx.notify();
+            })
+            .unwrap();
+        });
+        frame();
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                let peek = shell.editor_host().peek_entity().unwrap();
+                peek.update(cx, |view, cx| {
+                    view.set_html_code_preview_active("html-b", true, cx);
+                });
+            })
+            .unwrap();
+        });
+        frame();
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                let peek = shell.editor_host().peek_entity().unwrap();
+                peek.read(cx).reconcile_wasm_html_embeds(744.0, 444.0);
+                let peek_mounts = peek.read(cx).wasm_html_embed_mounts();
+                assert_eq!(peek_mounts.len(), 1);
+                assert!(
+                    peek_mounts[0].1,
+                    "PeekView own HTML embed must stay visible"
+                );
+                for pid in [pane_0, pane_1] {
+                    let mounts = shell
+                        .editor_host()
+                        .pane_entity(pid)
+                        .unwrap()
+                        .read(cx)
+                        .wasm_html_embed_mounts();
+                    assert!(!mounts[0].1, "PeekView must shield background pane {pid}");
+                }
+            })
+            .unwrap();
+        });
+
+        // Opening QuickSearch while peek_view.doc_id is still set clears peek_editor's scope.
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                shell.state_mut().quick_search.open();
+                cx.notify();
+            })
+            .unwrap();
+        });
+        frame();
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                let peek = shell.editor_host().peek_entity().unwrap();
+                assert!(peek.read(cx).wasm_html_embed_mounts().is_empty());
+                shell.state_mut().quick_search.close();
+                shell.state_mut().apply_peek_action(PeekAction::Close);
+                shell.state_mut().modal = Some(DesktopModal::Settings);
+                shell.state_mut().close_modal();
+                cx.notify();
+            })
+            .unwrap();
+        });
+        frame();
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                let peek = shell.editor_host().peek_entity().unwrap();
+                assert!(
+                    peek.read(cx).wasm_html_embed_mounts().is_empty(),
+                    "closing PeekView must clear peek_editor HTML embeds"
+                );
+                for pid in [pane_0, pane_1] {
+                    let mounts = shell
+                        .editor_host()
+                        .pane_entity(pid)
+                        .unwrap()
+                        .read(cx)
+                        .wasm_html_embed_mounts();
+                    assert!(
+                        mounts[0].1,
+                        "closing PeekView must restore pane {pid} HTML embed"
+                    );
+                }
+                // 4. Closing split pane 1 clears its scope without affecting pane 0.
+                shell.state_mut().split.close_pane(1);
+                cx.notify();
+            })
+            .unwrap();
+        });
+        frame();
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                assert!(shell.editor_host().pane_entity(pane_1).is_none());
+                let m0 = shell
+                    .editor_host()
+                    .pane_entity(pane_0)
+                    .unwrap()
+                    .read(cx)
+                    .wasm_html_embed_mounts();
+                assert_eq!(m0.len(), 1);
+                assert!(m0[0].1);
+            })
+            .unwrap();
+        });
     }
 }
