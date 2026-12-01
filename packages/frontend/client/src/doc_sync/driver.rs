@@ -11,7 +11,7 @@ use affine_store::{
 };
 use blocksuite_playground_doc::session::PageDocSession;
 
-use crate::{ClientError, ClientResult, session::WorkspaceSession};
+use crate::{ClientError, ClientResult, session::WorkspaceSession, session_ops::RowStamp};
 
 pub(crate) fn is_non_empty_update(bin: &[u8]) -> bool {
     !bin.is_empty() && bin != [0, 0]
@@ -403,48 +403,26 @@ impl WorkspaceSession {
 
         match self.classify_doc(doc_id) {
             ManagedDocKind::Root => {
-                let remote_wm = if is_non_empty_update(missing) {
-                    self.apply_remote_update_bytes(doc_id, missing, now_ms)?
-                } else {
-                    None
-                };
-                return self.reconcile_loaded_doc(
-                    doc_id,
-                    state,
-                    should_reconcile,
-                    remote_wm.is_some(),
-                    now_ms,
-                );
+                let applied = is_non_empty_update(missing)
+                    && self.apply_remote_update_bytes(doc_id, missing, now_ms)?;
+                return self.reconcile_loaded_doc(doc_id, state, should_reconcile, applied, now_ms);
             }
             ManagedDocKind::DbTable(_) => {
-                let remote_wm = if is_non_empty_update(missing) {
-                    self.apply_remote_db_table_update(doc_id, missing, now_ms)?
-                } else {
-                    None
-                };
-                return self.reconcile_loaded_doc(
-                    doc_id,
-                    state,
-                    should_reconcile,
-                    remote_wm.is_some(),
-                    now_ms,
-                );
+                let applied = is_non_empty_update(missing)
+                    && self.apply_remote_db_table_update(doc_id, missing, now_ms)?;
+                return self.reconcile_loaded_doc(doc_id, state, should_reconcile, applied, now_ms);
             }
             ManagedDocKind::Page => {
                 if self.doc_exists_locally(doc_id) {
-                    let mut remote_wm = if is_non_empty_update(missing) {
-                        self.apply_remote_update_bytes(doc_id, missing, now_ms)?
-                    } else {
-                        None
-                    };
+                    let mut applied = is_non_empty_update(missing)
+                        && self.apply_remote_update_bytes(doc_id, missing, now_ms)?;
                     let mut first_staged_err: Option<ClientError> = None;
                     for delta in &staged_deltas {
                         if !is_non_empty_update(delta) {
                             continue;
                         }
                         match self.apply_remote_update_bytes(doc_id, delta, now_ms) {
-                            Ok(Some(wm)) => remote_wm = Some(wm),
-                            Ok(None) => {}
+                            Ok(delta_applied) => applied |= delta_applied,
                             Err(err) => {
                                 if first_staged_err.is_none() {
                                     first_staged_err = Some(err);
@@ -463,7 +441,7 @@ impl WorkspaceSession {
                         doc_id,
                         state,
                         should_reconcile,
-                        remote_wm.is_some(),
+                        applied,
                         now_ms,
                     );
                 }
@@ -476,13 +454,12 @@ impl WorkspaceSession {
             page.apply_remote_update_v1(missing)
                 .map_err(|e| ClientError::Store(e.to_string()))?;
             crate::session::rotate_page_client_if_required(&mut page)?;
-            let mut last_wm = self.doc_sync.next_local_clock_ms(doc_id, now_ms);
             self.push_stamped_persist_update(
                 PendingDocUpdate {
                     doc_id: doc_id.to_string(),
                     update: missing.to_vec(),
                 },
-                Some(last_wm),
+                RowStamp::remote(Some(now_ms)),
             );
             let mut first_staged_err: Option<ClientError> = None;
             for delta in staged_deltas {
@@ -495,13 +472,12 @@ impl WorkspaceSession {
                     .and_then(|_| crate::session::rotate_page_client_if_required(&mut page))
                 {
                     Ok(()) => {
-                        last_wm = self.doc_sync.next_local_clock_ms(doc_id, now_ms);
                         self.push_stamped_persist_update(
                             PendingDocUpdate {
                                 doc_id: doc_id.to_string(),
                                 update: delta,
                             },
-                            Some(last_wm),
+                            RowStamp::remote(Some(now_ms)),
                         );
                     }
                     Err(err) => {
@@ -570,8 +546,8 @@ impl WorkspaceSession {
                 continue;
             }
             match self.apply_remote_update_bytes(doc_id, bin, now_ms) {
-                Ok(wm) => {
-                    applied |= wm.is_some();
+                Ok(update_applied) => {
+                    applied |= update_applied;
                 }
                 Err(err) => {
                     if first_err.is_none() {

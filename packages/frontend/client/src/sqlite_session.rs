@@ -7,8 +7,8 @@ use std::path::Path;
 
 use affine_store::{
     sqlite::{
-        BlobRecord, PendingBlobUpload, SetBlob, SqliteDocStorage, millis_to_naive_utc,
-        naive_utc_to_millis, resolve_workspace_db_path,
+        BlobRecord, CheckedAdvance, PeerProof, PendingBlobUpload, SetBlob, SqliteDocStorage,
+        UpdateStamp, millis_to_naive_utc, naive_utc_to_millis, resolve_workspace_db_path,
     },
     sync::SpaceSyncEvent,
     workspace_db::{PendingDocUpdate, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb, WorkspaceDbTableName},
@@ -20,6 +20,7 @@ use crate::{
     blob_ingest::IngestedBlobRecord,
     host::{HostBridge, HostKind},
     session::WorkspaceSession,
+    session_ops::{RowProof, RowStamp},
 };
 
 /// Most unopened subdocs with unpushed local changes that a session holds in memory at once.
@@ -191,7 +192,7 @@ impl SqliteWorkspaceStore {
             })
             .collect();
             session.seed_persisted_delete_tombstones(pending_remote_deletes);
-            session.seed_unpushed_docs(unpushed);
+            session.seed_unpushed_docs(unpushed.into_iter().map(|(doc_id, _)| doc_id));
         }
         session.seed_acked_local_delete_tombstones(all_deleted);
         session.seed_disk_baseline_docs(disk_docs);
@@ -255,7 +256,7 @@ impl SqliteWorkspaceStore {
                         .await?
                         .is_none_or(|pushed| naive_utc_to_millis(pushed.timestamp) < clock_ms)
                 {
-                    session.seed_unpushed_docs(vec![(doc_id.to_string(), clock_ms)]);
+                    session.seed_unpushed_docs([doc_id.to_string()]);
                 }
                 session.register_loaded_doc(doc_id, page);
                 session.ensure_loaded_doc_synced(doc_id, now_ms);
@@ -274,8 +275,10 @@ impl SqliteWorkspaceStore {
     /// Atomically flush all pending CRDT updates, permanent document deletions, durable
     /// remote-delete tombstones, server-acknowledged tombstone removals, and `pushed_clock`
     /// advances from `session` inside one `BEGIN IMMEDIATE` SQLite transaction.
-    /// `pushed_clock` advances only over the SQLite rows that the in-memory state of a document
-    /// contains while the server holds that whole state, so rows of another writer stay pending.
+    /// `pushed_clock` moves along the rows that the server holds (remote content and
+    /// acknowledged local pushes) from row metadata alone. When a row of another writer stops
+    /// it, a document whose whole in-memory state the server holds gets a content check after
+    /// the commit, in a separate deferred transaction.
     ///
     /// Host contract: while the session is connected, or while it has unsettled sync work or
     /// unpushed subdocs, the host must call this method periodically even when no new local edit
@@ -328,63 +331,75 @@ impl SqliteWorkspaceStore {
             session: &'a mut WorkspaceSession,
             deleted: Vec<String>,
             acked_remote_deletes: Vec<String>,
-            server_held_states: Vec<(String, Vec<u8>)>,
-            stamped_updates: Vec<(PendingDocUpdate, Option<i64>)>,
+            server_held_docs: Vec<String>,
+            stamped_updates: Vec<(PendingDocUpdate, RowStamp)>,
             committed: bool,
         }
 
         impl Drop for FlushRollbackGuard<'_> {
             fn drop(&mut self) {
                 if !self.committed {
-                    let deleted = std::mem::take(&mut self.deleted);
-                    let acked_remote_deletes = std::mem::take(&mut self.acked_remote_deletes);
-                    let server_held_docs = std::mem::take(&mut self.server_held_states)
-                        .into_iter()
-                        .map(|(id, _)| id)
-                        .collect();
-                    let stamped_updates = std::mem::take(&mut self.stamped_updates);
                     self.session.restore_failed_flush(
-                        deleted,
-                        acked_remote_deletes,
-                        server_held_docs,
-                        stamped_updates,
+                        std::mem::take(&mut self.deleted),
+                        std::mem::take(&mut self.acked_remote_deletes),
+                        std::mem::take(&mut self.server_held_docs),
+                        std::mem::take(&mut self.stamped_updates),
                     );
                 }
             }
         }
 
-        let mut existing_unhydrated = Vec::new();
-        let mut missing_unhydrated = Vec::new();
-        for doc_id in session.unhydrated_delta_doc_ids() {
-            if self.storage.get_doc_clock(&doc_id).await?.is_some() {
-                existing_unhydrated.push(doc_id);
-            } else {
-                missing_unhydrated.push(doc_id);
-            }
-        }
+        // Look up the staged and the evicted remote documents in SQLite: another writer can have
+        // added them after this session started.
+        let unhydrated = session.unhydrated_delta_doc_ids();
+        let lookup: Vec<String> = unhydrated
+            .iter()
+            .chain(&session.evicted_remote_doc_ids)
+            .cloned()
+            .collect();
+        let in_sqlite = if lookup.is_empty() {
+            Default::default()
+        } else {
+            self.storage.existing_doc_ids(&lookup).await?
+        };
+        let (existing_unhydrated, missing_unhydrated): (Vec<String>, Vec<String>) = unhydrated
+            .into_iter()
+            .partition(|doc_id| in_sqlite.contains(doc_id));
         if !missing_unhydrated.is_empty() {
             session.discard_remote_unhydrated_deltas_without_baseline(&missing_unhydrated);
         }
+        session.settle_evicted_remote_docs(&in_sqlite);
         let deleted = session.drain_pending_deleted_docs();
         let acked_remote_deletes = session.drain_acked_remote_deletes_for_flush();
-        let server_held_states = session.drain_server_held_states_for_flush();
         let mut stamped_updates = session.drain_stamped_persist_updates();
         stamped_updates.extend(session.drain_unhydrated_deltas_for_docs(&existing_unhydrated));
-        if deleted.is_empty()
-            && acked_remote_deletes.is_empty()
-            && server_held_states.is_empty()
-            && stamped_updates.is_empty()
-        {
-            return Ok(0);
-        }
         let sync_peer = peer
             .map(str::to_string)
             .unwrap_or_else(|| session.auth().server_id().to_string());
+        let has_peer = !sync_peer.trim().is_empty();
+        let server_held_docs = if has_peer {
+            session.doc_sync.drain_server_held_docs()
+        } else {
+            Vec::new()
+        };
+        let held_rows = if has_peer {
+            session.clock_receipts.held_rows(&session.doc_sync)
+        } else {
+            Vec::new()
+        };
+        if deleted.is_empty()
+            && acked_remote_deletes.is_empty()
+            && server_held_docs.is_empty()
+            && stamped_updates.is_empty()
+            && held_rows.is_empty()
+        {
+            return Ok(0);
+        }
         let mut rollback = FlushRollbackGuard {
             session,
             deleted,
             acked_remote_deletes,
-            server_held_states,
+            server_held_docs,
             stamped_updates,
             committed: false,
         };
@@ -404,26 +419,118 @@ impl SqliteWorkspaceStore {
             .iter()
             .map(|(u, _)| u.clone())
             .collect();
-        let update_timestamps: Vec<Option<i64>> =
-            rollback.stamped_updates.iter().map(|(_, ts)| *ts).collect();
-        let written = self
+        let doc_sync = &rollback.session.doc_sync;
+        let update_stamps: Vec<UpdateStamp> = rollback
+            .stamped_updates
+            .iter()
+            .map(|(u, stamp)| UpdateStamp {
+                event_ms: stamp.event_ms,
+                held_by_peer: has_peer
+                    && match stamp.proof {
+                        RowProof::Remote => true,
+                        RowProof::Pushed(seq) => doc_sync.is_push_acked(&u.doc_id, seq),
+                        RowProof::Unproven => false,
+                    },
+            })
+            .collect();
+        let proof = has_peer.then_some(PeerProof {
+            peer: sync_peer.as_str(),
+            held_rows: &held_rows,
+            held_doc_ids: &rollback.server_held_docs,
+        });
+        let commit = self
             .storage
             .apply_session_mutations_atomic(
                 &rollback.deleted,
                 &tombstone_remote_deletes,
                 &rollback.acked_remote_deletes,
                 &updates,
-                &update_timestamps,
+                &update_stamps,
                 peer,
-                Some((sync_peer.as_str(), &rollback.server_held_states)),
+                proof,
                 now_ms,
             )
             .await?;
         rollback.committed = true;
-        rollback
-            .session
-            .seed_disk_baseline_docs(updates.into_iter().map(|u| u.doc_id));
-        Ok(written)
+        let session = &mut *rollback.session;
+        if has_peer {
+            session.clock_receipts.mark_offered(&session.doc_sync);
+        }
+        let new_rows = commit
+            .rows
+            .iter()
+            .zip(&rollback.stamped_updates)
+            .zip(&update_stamps);
+        for ((row, (_, stamp)), sent) in new_rows {
+            let push_seq = match stamp.proof {
+                RowProof::Remote => None,
+                RowProof::Pushed(seq) => Some(seq),
+                RowProof::Unproven => continue,
+            };
+            if let Some(row) = row
+                && has_peer
+            {
+                session
+                    .clock_receipts
+                    .record(row.clone(), push_seq, sent.held_by_peer);
+            }
+        }
+        for (doc_id, pushed) in &commit.pushed_clocks {
+            session
+                .clock_receipts
+                .settle(doc_id, &session.doc_sync, |row| {
+                    pushed.is_some_and(|clock| row.timestamp <= clock)
+                });
+        }
+        session.seed_disk_baseline_docs(updates.into_iter().map(|u| u.doc_id));
+        let held_behind: Vec<String> = commit
+            .behind_doc_ids
+            .into_iter()
+            .filter(|doc_id| rollback.server_held_docs.contains(doc_id))
+            .collect();
+        self.check_held_states(session, &sync_peer, held_behind)
+            .await?;
+        Ok(commit.rows.iter().flatten().count())
+    }
+
+    /// Move `pushed_clock` of documents that rows of another writer left behind, by checking
+    /// their rows against the in-memory state that the server holds. Runs after the flush
+    /// commit, without the write lock. A document whose check meets a concurrent write stays
+    /// server-held for the next flush.
+    async fn check_held_states(
+        &self,
+        session: &mut WorkspaceSession,
+        peer: &str,
+        doc_ids: Vec<String>,
+    ) -> ClientResult<()> {
+        let mut remaining = doc_ids.into_iter();
+        while let Some(doc_id) = remaining.next() {
+            let Some(state) = session.local_doc_state_v1(&doc_id) else {
+                continue;
+            };
+            let outcome = self
+                .storage
+                .advance_pushed_clock_with_state(peer, &doc_id, &state)
+                .await;
+            match outcome {
+                Ok(CheckedAdvance::Advanced(clock)) => {
+                    session
+                        .clock_receipts
+                        .settle(&doc_id, &session.doc_sync, |row| row.timestamp <= clock);
+                }
+                Ok(CheckedAdvance::Unchanged) => {}
+                Ok(CheckedAdvance::Busy) => {
+                    session.doc_sync.restore_server_held_docs(vec![doc_id]);
+                }
+                Err(err) => {
+                    session.doc_sync.restore_server_held_docs(
+                        std::iter::once(doc_id).chain(remaining).collect(),
+                    );
+                    return Err(err.into());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Load the next batch of unopened subdocs whose local changes the server has not
@@ -572,11 +679,198 @@ mod tests {
         ShareIngestRequest, SharePayloadKind, ingest_share_item_into_sqlite,
     };
 
+    use blocksuite_playground_doc::schema::BlockSpec;
+
     use super::*;
     use crate::{
         blob_ingest::{PickedMediaInput, prepare_ingested_blob},
-        session::{MAX_UNVERIFIED_REMOTE_BYTES, MAX_UNVERIFIED_REMOTE_DOCS},
+        host::{MemoryHostBridge, WsHandle},
+        session::{
+            MAX_EVICTED_REMOTE_DOCS, MAX_UNVERIFIED_REMOTE_BYTES, MAX_UNVERIFIED_REMOTE_DOCS,
+        },
     };
+
+    const WS_URL: &str = "wss://app.affine.pro/socket.io/?EIO=4&transport=websocket";
+    const SERVER: &str = "affine-cloud";
+    const DOC: &str = "page-p";
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() {
+                    TABLE[((n >> (18 - 6 * i)) & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "affine-sqlite-session-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn sent_frames(host: &MemoryHostBridge) -> Vec<String> {
+        (0..16u64)
+            .filter_map(|h| host.ws_sent(WsHandle(h)))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Ack ID of the newest frame sent after `from` that contains every needle.
+    fn ack_id_after(host: &MemoryHostBridge, from: usize, needles: &[&str]) -> Option<u64> {
+        sent_frames(host)[from..].iter().rev().find_map(|f| {
+            let digits: String = f
+                .strip_prefix("42")?
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            needles
+                .iter()
+                .all(|n| f.contains(n))
+                .then(|| digits.parse().ok())
+                .flatten()
+        })
+    }
+
+    fn reply(session: &mut WorkspaceSession, host: &mut MemoryHostBridge, frame: &str, t: i64) {
+        session.on_ws_text(host, WS_URL, frame, t).unwrap();
+    }
+
+    fn join(session: &mut WorkspaceSession, host: &mut MemoryHostBridge, id: u64, t: i64) {
+        let ok = format!(
+            r#"43{id}[{{"data":{{"clientId":"c-1","success":true,"protocolVersion":1}}}}]"#
+        );
+        reply(session, host, &ok, t);
+    }
+
+    fn connect(session: &mut WorkspaceSession, host: &mut MemoryHostBridge, t: i64) {
+        let from = sent_frames(host).len();
+        session.connect_sync(host, WS_URL, t).unwrap();
+        session.on_ws_open(host, WS_URL, t).unwrap();
+        let open = r#"0{"sid":"e-1","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#;
+        reply(session, host, open, t);
+        reply(session, host, r#"40{"sid":"s-1"}"#, t);
+        let id = ack_id_after(host, from, &["space:join-batch"]).unwrap();
+        join(session, host, id, t);
+    }
+
+    /// Tick until `event` for `doc_id` goes out, answering a `space:join-batch` for it on the
+    /// way, and return the ack ID of the request.
+    fn next_request(
+        session: &mut WorkspaceSession,
+        host: &mut MemoryHostBridge,
+        event: &str,
+        doc_id: &str,
+        t: i64,
+    ) -> u64 {
+        let from = sent_frames(host).len();
+        session.on_tick(host, WS_URL, t).unwrap();
+        if let Some(id) = ack_id_after(host, from, &["space:join-batch", doc_id]) {
+            join(session, host, id, t);
+            session.on_tick(host, WS_URL, t).unwrap();
+        }
+        ack_id_after(host, from, &[event, doc_id]).unwrap()
+    }
+
+    fn loaded(id: u64, missing: &[u8], state: &[u8], timestamp: i64) -> String {
+        format!(
+            r#"43{id}[{{"data":{{"missing":"{}","state":"{}","timestamp":{timestamp}}}}}]"#,
+            encode_base64(missing),
+            encode_base64(state)
+        )
+    }
+
+    fn broadcast(doc_id: &str, update: &[u8], timestamp: i64) -> String {
+        format!(
+            r#"42["space:broadcast-doc-updates",{{"spaceType":"workspace","spaceId":"ws","docId":"{doc_id}","updates":["{}"],"timestamp":{timestamp},"editor":"peer"}}]"#,
+            encode_base64(update)
+        )
+    }
+
+    async fn pushed_and_doc_clock(store: &SqliteWorkspaceStore, doc_id: &str) -> (i64, i64) {
+        let pushed = store
+            .storage()
+            .get_peer_pushed_clock(SERVER, doc_id)
+            .await
+            .unwrap()
+            .map_or(0, |c| naive_utc_to_millis(c.timestamp));
+        let clock = store
+            .storage()
+            .get_doc_clock(doc_id)
+            .await
+            .unwrap()
+            .unwrap();
+        (pushed, naive_utc_to_millis(clock.timestamp))
+    }
+
+    /// Write a page baseline of `DOC` that the server already holds.
+    async fn seed_pushed_page(store: &SqliteWorkspaceStore) -> PageDocSession {
+        let mut page = PageDocSession::new(DOC, 7).unwrap();
+        let spec = BlockSpec::Page { title: "P".into() };
+        page.add_block("root", spec, None, None, 1).unwrap();
+        let ts = store
+            .storage()
+            .push_update(DOC, page.encode_update_v1().unwrap(), 1_000)
+            .await
+            .unwrap();
+        store
+            .storage()
+            .set_peer_pushed_clock(SERVER, DOC, ts)
+            .await
+            .unwrap();
+        page
+    }
+
+    async fn open_session(store: &SqliteWorkspaceStore, client_id: u64) -> WorkspaceSession {
+        store
+            .load_workspace_session(
+                "u-1",
+                client_id,
+                HostKind::Native,
+                SERVER,
+                "https://app.affine.pro",
+                1_000,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn check_held_states_restores_all_docs_when_the_first_check_fails() {
+        let store = SqliteWorkspaceStore::open_in_memory("ws").await.unwrap();
+        let mut session = open_session(&store, 11).await;
+        for doc_id in ["doc-a", "doc-b", "doc-c"] {
+            session.register_loaded_doc(doc_id, PageDocSession::new(doc_id, 11).unwrap());
+            session.doc_sync.entry_mut(doc_id).server_has_state = true;
+            assert!(session.local_doc_state_v1(doc_id).is_some());
+        }
+        let doc_ids = session.doc_sync.drain_server_held_docs();
+        assert_eq!(doc_ids, ["doc-a", "doc-b", "doc-c"]);
+
+        store.close().await;
+        assert!(
+            store
+                .check_held_states(&mut session, SERVER, doc_ids.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(session.doc_sync.drain_server_held_docs(), doc_ids);
+    }
 
     #[tokio::test]
     async fn persist_ingested_blob_heals_equal_len_corruption_and_tracks_soft_delete_upload_state()
@@ -704,6 +998,7 @@ mod tests {
                 session.unhydrated_pending_delta_bytes() <= MAX_UNVERIFIED_REMOTE_BYTES,
                 "payload {payload_len}"
             );
+            assert!(session.evicted_remote_doc_count() <= MAX_EVICTED_REMOTE_DOCS);
         }
 
         // A peer appends `v2` to `P`, and the session gets the broadcast without opening `P`.
@@ -723,6 +1018,7 @@ mod tests {
             .unwrap();
         assert_eq!(session.unhydrated_pending_delta_doc_count(), 0);
         assert_eq!(session.unhydrated_pending_delta_bytes(), 0);
+        assert_eq!(session.evicted_remote_doc_count(), 0);
         for i in 0..200 {
             let doc_id = format!("unknown-doc-{i}");
             assert!(
@@ -744,6 +1040,258 @@ mod tests {
         assert!(snapshot.contains("v1"), "{snapshot}");
         assert!(snapshot.contains("v2Shared"), "{snapshot}");
         store_c.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn evicted_broadcast_for_a_doc_of_another_writer_reloads_it_from_the_server() {
+        // (case, caption bytes of the peer edit, broadcasts for other documents after it)
+        let cases = [
+            ("over-byte-limit", 1_048_600usize, 0usize),
+            ("over-doc-limit", 9, MAX_UNVERIFIED_REMOTE_DOCS),
+        ];
+        for (case, caption_len, other_docs) in cases {
+            let dir = temp_dir(case);
+            let store = SqliteWorkspaceStore::open(&dir, "workspace", "local", "ws")
+                .await
+                .unwrap();
+            let mut session = open_session(&store, 11).await;
+            let mut host = MemoryHostBridge::new(HostKind::Native, "inst");
+            connect(&mut session, &mut host, 10);
+
+            // The page is not on the server yet: the first load ends missing.
+            assert!(
+                store
+                    .open_or_hydrate_document(&mut session, DOC, 300)
+                    .await
+                    .is_err()
+            );
+            let load = next_request(&mut session, &mut host, "space:load-doc", DOC, 310);
+            let not_found = format!(
+                r#"43{load}[{{"error":{{"status":404,"code":"DOC_NOT_FOUND","name":"DOC_NOT_FOUND","message":"doc not found"}}}}]"#
+            );
+            reply(&mut session, &mut host, &not_found, 340);
+            assert!(session.is_remote_doc_missing(DOC), "{case}");
+
+            // A Share Extension writes the page into the same SQLite file, and a peer edits it.
+            let db = resolve_workspace_db_path(&dir, "workspace", "local", "ws").unwrap();
+            let share = ShareIngestRequest {
+                share_id: "share-p".into(),
+                import_attempt_id: "attempt-p".into(),
+                doc_id: DOC.into(),
+                kind: SharePayloadKind::Text,
+                title: "Shared".into(),
+                text_or_url: "baseline".into(),
+                secondary_text: String::new(),
+                tag_ids: Vec::new(),
+                collection_id: None,
+                attachments: Vec::new(),
+                client_id: 22,
+                now_ms: 1_000,
+            };
+            ingest_share_item_into_sqlite(&db, "ws", &share, &[])
+                .await
+                .unwrap();
+            let mut peer = store.load_doc_session(DOC, 33).await.unwrap().unwrap();
+            let root_id = peer.read_page_snapshot().unwrap().root.unwrap().id;
+            let caption = "p".repeat(caption_len);
+            let delta = peer
+                .set_block_caption(&root_id, &caption, 1_002)
+                .unwrap()
+                .unwrap()
+                .update;
+            reply(
+                &mut session,
+                &mut host,
+                &broadcast(DOC, &delta, 1_004),
+                1_004,
+            );
+            for i in 0..other_docs {
+                let frame = broadcast(&format!("other-{i}"), &delta, 1_005);
+                reply(&mut session, &mut host, &frame, 1_005);
+            }
+            assert_eq!(session.evicted_remote_doc_count(), 1, "{case}");
+            assert!(session.unhydrated_pending_delta_doc_count() <= MAX_UNVERIFIED_REMOTE_DOCS);
+            assert!(session.unhydrated_pending_delta_bytes() <= MAX_UNVERIFIED_REMOTE_BYTES);
+
+            // The flush finds the page in SQLite, and the session loads it from the server.
+            store
+                .flush_session_mutations(&mut session, None, 1_100)
+                .await
+                .unwrap();
+            assert_eq!(session.evicted_remote_doc_count(), 0, "{case}");
+            let reload = next_request(&mut session, &mut host, "space:load-doc", DOC, 1_200);
+            let server_state = peer.encode_update_v1().unwrap();
+            let server_sv = peer.encode_state_vector_v1().unwrap();
+            let frame = loaded(reload, &server_state, &server_sv, 1_300);
+            reply(&mut session, &mut host, &frame, 1_300);
+            store
+                .flush_session_mutations(&mut session, None, 1_400)
+                .await
+                .unwrap();
+
+            let page = store.load_doc_session(DOC, 55).await.unwrap().unwrap();
+            let root = page.read_page_snapshot().unwrap().root.unwrap();
+            let read = root.props.get("prop:caption").and_then(|v| v.as_str());
+            assert_eq!(read, Some(caption.as_str()), "{case}");
+            for i in 0..other_docs {
+                let doc_id = format!("other-{i}");
+                assert!(
+                    store
+                        .storage()
+                        .get_doc_clock(&doc_id)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            store.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_update_on_a_pushed_unopened_doc_moves_pushed_clock_without_a_load() {
+        let dir = temp_dir("pushed-unopened");
+        let store = SqliteWorkspaceStore::open(&dir, "workspace", "local", "ws")
+            .await
+            .unwrap();
+        let mut peer = seed_pushed_page(&store).await;
+        let mut session = open_session(&store, 11).await;
+        assert!(!session.has_pending_push(DOC));
+        let mut host = MemoryHostBridge::new(HostKind::Native, "inst");
+        connect(&mut session, &mut host, 10);
+
+        let delta = peer
+            .set_block_caption("root", "remote", 2_000)
+            .unwrap()
+            .unwrap()
+            .update;
+        reply(
+            &mut session,
+            &mut host,
+            &broadcast(DOC, &delta, 2_000),
+            2_000,
+        );
+        assert!(!session.is_doc_loaded(DOC));
+        store
+            .flush_session_mutations(&mut session, None, 2_100)
+            .await
+            .unwrap();
+        let (pushed, clock) = pushed_and_doc_clock(&store, DOC).await;
+        assert_eq!(pushed, clock);
+
+        // A cold start has nothing to load or push for the page.
+        let mut restarted = open_session(&store, 12).await;
+        assert!(!restarted.has_pending_push(DOC));
+        connect(&mut restarted, &mut host, 3_000);
+        store
+            .flush_session_mutations(&mut restarted, None, 3_100)
+            .await
+            .unwrap();
+        assert_eq!(restarted.unopened_loaded_doc_count(), 0);
+        store.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn acked_local_rows_move_pushed_clock_until_a_row_of_another_writer() {
+        let dir = temp_dir("acked-local");
+        let store = SqliteWorkspaceStore::open(&dir, "workspace", "local", "ws")
+            .await
+            .unwrap();
+        let mut editor = seed_pushed_page(&store).await;
+        let mut other = store.load_doc_session(DOC, 99).await.unwrap().unwrap();
+        let mut session = open_session(&store, 11).await;
+        let mut host = MemoryHostBridge::new(HostKind::Native, "inst");
+        connect(&mut session, &mut host, 10);
+        assert!(
+            store
+                .open_or_hydrate_document(&mut session, DOC, 100)
+                .await
+                .is_ok()
+        );
+        let load = next_request(&mut session, &mut host, "space:load-doc", DOC, 110);
+        let sv = editor.encode_state_vector_v1().unwrap();
+        reply(
+            &mut session,
+            &mut host,
+            &loaded(load, &[0, 0], &sv, 120),
+            120,
+        );
+
+        // Each local edit is pushed, flushed, and acknowledged. The ack can come before or after
+        // the flush that writes its row.
+        let mut acked_row_clock = 0;
+        for (i, ack_before_flush) in [(0i64, false), (1, true)] {
+            let t = 1_000 + i * 1_000;
+            let edit = editor.set_block_caption("root", &format!("v{i}"), t as u64);
+            let update = edit.unwrap().unwrap().update;
+            assert!(session.merge_local_doc_update(DOC, &update, t).unwrap());
+            let push = next_request(&mut session, &mut host, "space:push-doc-update", DOC, t);
+            let ack = format!(r#"43{push}[{{"data":{{"accepted":true,"timestamp":{t}}}}}]"#);
+            if ack_before_flush {
+                reply(&mut session, &mut host, &ack, t + 10);
+            }
+            store
+                .flush_session_mutations(&mut session, None, t + 20)
+                .await
+                .unwrap();
+            if !ack_before_flush {
+                reply(&mut session, &mut host, &ack, t + 30);
+                store
+                    .flush_session_mutations(&mut session, None, t + 40)
+                    .await
+                    .unwrap();
+            }
+            let (pushed, clock) = pushed_and_doc_clock(&store, DOC).await;
+            assert_eq!(pushed, clock, "edit {i}");
+            acked_row_clock = clock;
+        }
+
+        // Another writer adds a row, then a local edit lands after it. The server holds the
+        // whole in-memory state, but the content check finds the other row outside it.
+        let foreign = other
+            .set_block_caption("root", "other", 5_000)
+            .unwrap()
+            .unwrap()
+            .update;
+        store
+            .storage()
+            .push_update(DOC, &foreign, 5_000)
+            .await
+            .unwrap();
+        let update = editor
+            .set_block_caption("root", "v2", 6_000)
+            .unwrap()
+            .unwrap()
+            .update;
+        assert!(session.merge_local_doc_update(DOC, &update, 6_000).unwrap());
+        let push = next_request(&mut session, &mut host, "space:push-doc-update", DOC, 6_000);
+        let ack = format!(r#"43{push}[{{"data":{{"accepted":true,"timestamp":6000}}}}]"#);
+        reply(&mut session, &mut host, &ack, 6_010);
+        store
+            .flush_session_mutations(&mut session, None, 6_020)
+            .await
+            .unwrap();
+        let (pushed, clock) = pushed_and_doc_clock(&store, DOC).await;
+        assert_eq!(pushed, acked_row_clock);
+        assert!(pushed < clock);
+
+        // Once the server sends the other row back, the in-memory state holds every row.
+        reply(
+            &mut session,
+            &mut host,
+            &broadcast(DOC, &foreign, 7_000),
+            7_000,
+        );
+        store
+            .flush_session_mutations(&mut session, None, 7_100)
+            .await
+            .unwrap();
+        let (pushed, clock) = pushed_and_doc_clock(&store, DOC).await;
+        assert_eq!(pushed, clock);
+        store.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

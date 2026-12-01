@@ -3,6 +3,12 @@
 //! placement live in `organize`.
 
 mod organize;
+mod persist;
+mod remote_apply;
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use persist::RowProof;
+pub(crate) use persist::RowStamp;
 
 use affine_store::{
     sync::{EngineIoOutput, PushDocIntent, SpaceSyncOutbound, SpaceSyncState},
@@ -13,7 +19,7 @@ use blocksuite_playground_doc::read::BlockContent;
 
 use crate::{
     ClientError, ClientResult,
-    doc_sync::driver::{is_non_empty_update, parse_db_table_doc_id},
+    doc_sync::driver::is_non_empty_update,
     host::HostBridge,
     session::{
         UnhydratedDelta, UnhydratedDeltaOrigin, WorkspaceSession, rotate_page_client_if_required,
@@ -95,23 +101,9 @@ impl WorkspaceSession {
             let _ = host.ws_close(handle);
         }
     }
-    pub(crate) fn push_local_doc_update(
-        &mut self,
-        doc_id: impl Into<String>,
-        update: Vec<u8>,
-        intent: PushDocIntent,
-        now_ms: i64,
-    ) -> ClientResult<i64> {
-        let doc_id = doc_id.into();
-        let watermark_ms = self.doc_sync.next_local_clock_ms(&doc_id, now_ms);
-        self.sync
-            .push_doc_update(doc_id.clone(), update, intent, now_ms)?;
-        self.doc_sync.mark_local_write(&doc_id);
-        Ok(watermark_ms)
-    }
 
     /// Resend existing local state of `doc_id` for cold-start reconciliation. The push writes no
-    /// new SQLite row, so it never advances the local clock of the document.
+    /// new SQLite row.
     pub(crate) fn push_reconcile_doc_update(
         &mut self,
         doc_id: &str,
@@ -123,17 +115,6 @@ impl WorkspaceSession {
             .push_doc_update(doc_id.to_string(), update, intent, now_ms)?;
         self.doc_sync.record_reconcile_push_dispatched(doc_id);
         Ok(())
-    }
-
-    pub(crate) fn drain_directory_updates_stamped(&mut self, watermark_ms: i64) {
-        let updates = self
-            .directory
-            .lock_directory()
-            .db_mut()
-            .drain_pending_updates();
-        for u in updates {
-            self.pending_persist_updates.push((u, Some(watermark_ms)));
-        }
     }
 
     /// Merge authoritative local Yjs V1 CRDT update bytes (for example produced by an embedded
@@ -161,7 +142,7 @@ impl WorkspaceSession {
         let Some(page) = page_opt else {
             // Document is not yet hydrated from SQLite; stage the delta without inserting an
             // empty PageDocSession into `open_docs` so later hydration merges with the disk base.
-            let wm = self.push_local_doc_update(
+            let push = self.push_local_doc_update(
                 doc_id,
                 update_v1.to_vec(),
                 PushDocIntent::Update,
@@ -172,7 +153,7 @@ impl WorkspaceSession {
                 .or_default()
                 .push(UnhydratedDelta {
                     update: update_v1.to_vec(),
-                    timestamp_ms: Some(wm),
+                    timestamp_ms: Some(now_ms),
                     origin: UnhydratedDeltaOrigin::Local,
                 });
             self.push_stamped_persist_update(
@@ -180,7 +161,7 @@ impl WorkspaceSession {
                     doc_id: doc_id.to_string(),
                     update: update_v1.to_vec(),
                 },
-                Some(wm),
+                push.stamp(),
             );
             return Ok(true);
         };
@@ -231,13 +212,13 @@ impl WorkspaceSession {
                     }
                 };
                 if let Some(bytes) = root_update {
-                    let root_wm = self.push_local_doc_update(
+                    let root_push = self.push_local_doc_update(
                         self.space_id.clone(),
                         bytes,
                         PushDocIntent::Update,
                         now_ms,
                     )?;
-                    self.drain_directory_updates_stamped(root_wm);
+                    self.drain_directory_updates_stamped(root_push);
                 }
             }
             self.directory.upsert_doc_snapshot(
@@ -246,13 +227,14 @@ impl WorkspaceSession {
                 page_rev,
             );
         }
-        let wm = self.push_local_doc_update(doc_id, diff.clone(), PushDocIntent::Update, now_ms)?;
+        let push =
+            self.push_local_doc_update(doc_id, diff.clone(), PushDocIntent::Update, now_ms)?;
         self.push_stamped_persist_update(
             PendingDocUpdate {
                 doc_id: doc_id.to_string(),
                 update: diff,
             },
-            Some(wm),
+            push.stamp(),
         );
         Ok(true)
     }
@@ -274,13 +256,13 @@ impl WorkspaceSession {
                 .map_err(|e| ClientError::Store(e.to_string()))?
         };
         if let Some(bytes) = root_update {
-            let wm = self.push_local_doc_update(
+            let push = self.push_local_doc_update(
                 self.space_id.clone(),
                 bytes,
                 PushDocIntent::Update,
                 now_ms,
             )?;
-            self.drain_directory_updates_stamped(wm);
+            self.drain_directory_updates_stamped(push);
             changed = true;
         }
         if let Some(page) = self.open_docs.get_mut(doc_id) {
@@ -328,7 +310,7 @@ impl WorkspaceSession {
                         std::sync::Arc::new(updated_snap),
                         page_rev,
                     );
-                    let wm = self.push_local_doc_update(
+                    let push = self.push_local_doc_update(
                         doc_id,
                         diff.clone(),
                         PushDocIntent::Update,
@@ -339,7 +321,7 @@ impl WorkspaceSession {
                             doc_id: doc_id.to_string(),
                             update: diff,
                         },
-                        Some(wm),
+                        push.stamp(),
                     );
                     changed = true;
                 }
@@ -357,13 +339,13 @@ impl WorkspaceSession {
                 .map_err(|e| ClientError::Store(e.to_string()))?
         };
         if let Some(bytes) = root_update {
-            let wm = self.push_local_doc_update(
+            let push = self.push_local_doc_update(
                 self.space_id.clone(),
                 bytes,
                 PushDocIntent::Update,
                 now_ms,
             )?;
-            self.drain_directory_updates_stamped(wm);
+            self.drain_directory_updates_stamped(push);
             return Ok(true);
         }
         Ok(false)
@@ -378,13 +360,13 @@ impl WorkspaceSession {
                 .map_err(|e| ClientError::Store(e.to_string()))?
         };
         if let Some(bytes) = root_update {
-            let wm = self.push_local_doc_update(
+            let push = self.push_local_doc_update(
                 self.space_id.clone(),
                 bytes,
                 PushDocIntent::Update,
                 now_ms,
             )?;
-            self.drain_directory_updates_stamped(wm);
+            self.drain_directory_updates_stamped(push);
             return Ok(true);
         }
         Ok(false)
@@ -406,6 +388,9 @@ impl WorkspaceSession {
         self.disk_baseline_doc_ids.remove(doc_id);
         self.unhydrated_pending_deltas.remove(doc_id);
         self.forget_unverified_remote_doc(doc_id);
+        self.evicted_remote_doc_ids.retain(|id| id != doc_id);
+        #[cfg(not(target_family = "wasm"))]
+        self.clock_receipts.forget(doc_id);
         self.sync.discard_offline_writes_for_doc(doc_id);
         self.doc_sync.mark_permanently_deleted(doc_id);
         if self.active_doc_id.as_deref() == Some(doc_id) {
@@ -422,13 +407,13 @@ impl WorkspaceSession {
             self.doc_sync.mark_delete_in_flight(doc_id);
         }
         if let Some(bytes) = root_update {
-            let wm = self.push_local_doc_update(
+            let push = self.push_local_doc_update(
                 self.space_id.clone(),
                 bytes,
                 PushDocIntent::Update,
                 now_ms,
             )?;
-            self.drain_directory_updates_stamped(wm);
+            self.drain_directory_updates_stamped(push);
             return Ok(true);
         }
         Ok(false)
@@ -445,8 +430,8 @@ impl WorkspaceSession {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn seed_unpushed_docs(&mut self, doc_clocks: Vec<(String, i64)>) {
-        self.doc_sync.seed_unpushed_docs(doc_clocks);
+    pub(crate) fn seed_unpushed_docs(&mut self, doc_ids: impl IntoIterator<Item = String>) {
+        self.doc_sync.seed_unpushed_docs(doc_ids);
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -495,297 +480,13 @@ impl WorkspaceSession {
         self.unopened_unpushed_docs.remove(doc_id)
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn has_unhydrated_pending_deltas(&self, doc_id: &str) -> bool {
-        self.unhydrated_pending_deltas
-            .get(doc_id)
-            .is_some_and(|deltas| !deltas.is_empty())
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn seed_disk_baseline_docs(&mut self, doc_ids: impl IntoIterator<Item = String>) {
-        for doc_id in doc_ids {
-            if !self.doc_sync.is_permanently_deleted(&doc_id)
-                && doc_id != self.space_id
-                && parse_db_table_doc_id(&doc_id).is_none()
-            {
-                self.disk_baseline_doc_ids.insert(doc_id);
-            }
-        }
-    }
-
-    pub(crate) fn has_disk_baseline(&self, doc_id: &str) -> bool {
-        self.disk_baseline_doc_ids.contains(doc_id)
-    }
-
-    pub(crate) fn has_local_unhydrated_deltas(&self, doc_id: &str) -> bool {
-        self.unhydrated_pending_deltas
-            .get(doc_id)
-            .is_some_and(|deltas| {
-                deltas
-                    .iter()
-                    .any(|delta| delta.origin == UnhydratedDeltaOrigin::Local)
-            })
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn replay_unhydrated_deltas_into(
-        &self,
-        doc_id: &str,
-        page: &mut blocksuite_playground_doc::session::PageDocSession,
-    ) {
-        if let Some(deltas) = self.unhydrated_pending_deltas.get(doc_id) {
-            for delta in deltas {
-                if is_non_empty_update(&delta.update)
-                    && page.apply_remote_update_v1(&delta.update).is_ok()
-                {
-                    let _ = rotate_page_client_if_required(page);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn forget_unverified_remote_doc(&mut self, doc_id: &str) {
-        self.unverified_remote_docs.retain(|(id, _)| id != doc_id);
-    }
-
-    /// Drop the staged remote deltas of `doc_id` and keep its staged local deltas.
-    pub(crate) fn drop_remote_unhydrated_deltas(&mut self, doc_id: &str) {
-        self.forget_unverified_remote_doc(doc_id);
-        if let Some(deltas) = self.unhydrated_pending_deltas.get_mut(doc_id) {
-            deltas.retain(|delta| delta.origin == UnhydratedDeltaOrigin::Local);
-            if deltas.is_empty() {
-                self.unhydrated_pending_deltas.remove(doc_id);
-            }
-        }
-    }
-
     pub fn is_permanently_deleted(&self, doc_id: &str) -> bool {
         self.doc_sync.is_permanently_deleted(doc_id)
-    }
-
-    pub(crate) fn apply_remote_update_bytes(
-        &mut self,
-        doc_id: &str,
-        update_v1: &[u8],
-        now_ms: i64,
-    ) -> ClientResult<Option<i64>> {
-        if !is_non_empty_update(update_v1) {
-            return Ok(None);
-        }
-        if doc_id == self.space_id {
-            self.directory
-                .lock_directory()
-                .db_mut()
-                .apply_remote_root_update(update_v1)?;
-            let wm = self.doc_sync.next_local_clock_ms(doc_id, now_ms);
-            self.push_stamped_persist_update(
-                PendingDocUpdate {
-                    doc_id: doc_id.to_string(),
-                    update: update_v1.to_vec(),
-                },
-                Some(wm),
-            );
-            return Ok(Some(wm));
-        }
-        if doc_id.starts_with("db$") {
-            return self.apply_remote_db_table_update(doc_id, update_v1, now_ms);
-        }
-        if self.doc_sync.is_permanently_deleted(doc_id) {
-            return Ok(None);
-        }
-        if let Some(page) = self.open_docs.get_mut(doc_id) {
-            let wm = self.doc_sync.next_local_clock_ms(doc_id, now_ms);
-            page.apply_remote_update_v1(update_v1)
-                .map_err(|e| ClientError::Store(e.to_string()))?;
-            rotate_page_client_if_required(page)?;
-            if let Ok(snap) = page.read_page_snapshot() {
-                self.directory.upsert_doc_snapshot(
-                    &EditorDocId::new(doc_id),
-                    std::sync::Arc::new(snap),
-                    page.revision(),
-                );
-            }
-            self.push_stamped_persist_update(
-                PendingDocUpdate {
-                    doc_id: doc_id.to_string(),
-                    update: update_v1.to_vec(),
-                },
-                Some(wm),
-            );
-            Ok(Some(wm))
-        } else if let Some(page) = self.unopened_unpushed_docs.get_mut(doc_id) {
-            let wm = self.doc_sync.next_local_clock_ms(doc_id, now_ms);
-            page.apply_remote_update_v1(update_v1)
-                .map_err(|e| ClientError::Store(e.to_string()))?;
-            rotate_page_client_if_required(page)?;
-            self.push_stamped_persist_update(
-                PendingDocUpdate {
-                    doc_id: doc_id.to_string(),
-                    update: update_v1.to_vec(),
-                },
-                Some(wm),
-            );
-            Ok(Some(wm))
-        } else if self.has_disk_baseline(doc_id) || self.has_local_unhydrated_deltas(doc_id) {
-            let wm = self.doc_sync.next_local_clock_ms(doc_id, now_ms);
-            self.unhydrated_pending_deltas
-                .entry(doc_id.to_string())
-                .or_default()
-                .push(UnhydratedDelta {
-                    update: update_v1.to_vec(),
-                    timestamp_ms: Some(wm),
-                    origin: UnhydratedDeltaOrigin::Remote,
-                });
-            Ok(Some(wm))
-        } else if self.doc_sync.is_load_in_flight(doc_id) {
-            self.doc_sync.mark_stale_reload_needed(doc_id);
-            Ok(None)
-        } else {
-            // A SQLite-backed session cannot read SQLite here, so the next flush checks whether
-            // another writer added the document. A session in memory has no other writer.
-            if self.has_sqlite_backing {
-                self.stage_unverified_remote_delta(doc_id, update_v1);
-            }
-            Ok(None)
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn unhydrated_delta_doc_ids(&self) -> Vec<String> {
-        self.unhydrated_pending_deltas
-            .iter()
-            .filter(|(_, deltas)| {
-                deltas
-                    .iter()
-                    .any(|delta| delta.origin == UnhydratedDeltaOrigin::Remote)
-            })
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn drain_unhydrated_deltas_for_docs(
-        &mut self,
-        doc_ids: &[String],
-    ) -> Vec<(PendingDocUpdate, Option<i64>)> {
-        let mut out = Vec::new();
-        for id in doc_ids {
-            self.forget_unverified_remote_doc(id);
-            if let Some(deltas) = self.unhydrated_pending_deltas.get_mut(id) {
-                let mut local_only = Vec::new();
-                for delta in std::mem::take(deltas) {
-                    match delta.origin {
-                        UnhydratedDeltaOrigin::Remote => out.push((
-                            PendingDocUpdate {
-                                doc_id: id.clone(),
-                                update: delta.update,
-                            },
-                            delta.timestamp_ms,
-                        )),
-                        UnhydratedDeltaOrigin::Local => local_only.push(delta),
-                    }
-                }
-                if local_only.is_empty() {
-                    self.unhydrated_pending_deltas.remove(id);
-                } else {
-                    *deltas = local_only;
-                }
-            }
-        }
-        out
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn discard_remote_unhydrated_deltas_without_baseline(
-        &mut self,
-        missing_doc_ids: &[String],
-    ) {
-        for id in missing_doc_ids {
-            self.disk_baseline_doc_ids.remove(id);
-            self.drop_remote_unhydrated_deltas(id);
-        }
-    }
-
-    /// Restore drained deletion, tombstone-clear, server-held, and update queues after a failed
-    /// or cancelled atomic SQLite flush so a subsequent retry commits the exact same mutations
-    /// without loss.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn restore_failed_flush(
-        &mut self,
-        mut deleted_docs: Vec<String>,
-        acked_remote_deletes: Vec<String>,
-        server_held_docs: Vec<String>,
-        mut updates: Vec<(PendingDocUpdate, Option<i64>)>,
-    ) {
-        for existing in std::mem::take(&mut self.pending_deleted_docs) {
-            if !deleted_docs.iter().any(|d| d == &existing) {
-                deleted_docs.push(existing);
-            }
-        }
-        self.pending_deleted_docs = deleted_docs;
-        self.doc_sync
-            .restore_acked_deletes_after_failed_flush(acked_remote_deletes);
-        self.doc_sync.restore_server_held_docs(server_held_docs);
-        let mut tail = std::mem::take(&mut self.pending_persist_updates);
-        updates.append(&mut tail);
-        self.pending_persist_updates = updates;
-    }
-
-    /// Drain document IDs permanently deleted since the last SQLite flush.
-    pub fn drain_pending_deleted_docs(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending_deleted_docs)
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn drain_acked_remote_deletes_for_flush(&mut self) -> Vec<String> {
         self.doc_sync.drain_acked_deletes_for_flush()
-    }
-
-    /// Encode the in-memory state of each document that the server holds in whole, for the next
-    /// flush to advance `peer_clocks.pushed_clock`. A document without in-memory state stays
-    /// pending, and a later session reconciles it.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn drain_server_held_states_for_flush(&mut self) -> Vec<(String, Vec<u8>)> {
-        self.doc_sync
-            .drain_server_held_docs()
-            .into_iter()
-            .filter_map(|id| {
-                let state = self.local_doc_state_v1(&id)?;
-                Some((id, state))
-            })
-            .collect()
-    }
-
-    /// Enqueue externally returned `PendingDocUpdate`s so the next
-    /// `SqliteWorkspaceStore::flush_session_mutations` persists them atomically to SQLite WAL.
-    pub fn enqueue_pending_persist_updates(&mut self, updates: Vec<PendingDocUpdate>) {
-        for u in updates {
-            self.pending_persist_updates.push((u, None));
-        }
-    }
-
-    pub(crate) fn apply_remote_db_table_update(
-        &mut self,
-        doc_id: &str,
-        update_v1: &[u8],
-        now_ms: i64,
-    ) -> ClientResult<Option<i64>> {
-        if let Some(table) = parse_db_table_doc_id(doc_id) {
-            self.directory
-                .lock_directory()
-                .db_mut()
-                .load_db_table(table, update_v1)?;
-        }
-        let wm = self.doc_sync.next_local_clock_ms(doc_id, now_ms);
-        self.push_stamped_persist_update(
-            PendingDocUpdate {
-                doc_id: doc_id.to_string(),
-                update: update_v1.to_vec(),
-            },
-            Some(wm),
-        );
-        Ok(Some(wm))
     }
 }
 

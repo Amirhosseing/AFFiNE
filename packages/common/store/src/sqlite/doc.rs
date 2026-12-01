@@ -4,7 +4,10 @@ use y_octo::{
     diff_update_v1, encode_state_vector_from_update_v1, merge_updates_v1, validate_update_v1,
 };
 
-use super::{DocClock, DocDiff, DocRecord, DocUpdate, SqliteDocStorage, millis_to_naive_utc};
+use super::{
+    DocClock, DocDiff, DocRecord, DocUpdate, SqliteDocStorage, millis_to_naive_utc,
+    pushed_clock::CommittedRow,
+};
 use crate::error::{StoreError, StoreResult};
 
 pub(super) fn is_empty_update(bin: &[u8]) -> bool {
@@ -181,6 +184,7 @@ impl SqliteDocStorage {
             now_ms,
         )
         .await
+        .map(|commit| commit.committed_row_count())
     }
 
     /// List durable remote-delete tombstones persisted in `peer_clocks` that have not yet been
@@ -236,14 +240,21 @@ impl SqliteDocStorage {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let committed = Self::apply_updates_on_tx(&mut tx, &stamped, create_for_peer).await?;
         tx.commit().await?;
-        Ok(committed)
+        Ok(committed
+            .into_iter()
+            .flatten()
+            .map(|row| (row.doc_id, row.timestamp))
+            .collect())
     }
 
+    /// Write each `(doc_id, update, event_ms)` item as an update row. SQLite is the only clock
+    /// writer: a row takes `event_ms` or 1 ms after the document clock, whichever is later.
+    /// Returns the slot of each item, or `None` for an item of a deleted document.
     pub(super) async fn apply_updates_on_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         items: &[(&str, &[u8], i64)],
         create_for_peer: Option<&str>,
-    ) -> StoreResult<Vec<(String, NaiveDateTime)>> {
+    ) -> StoreResult<Vec<Option<CommittedRow>>> {
         enum TxDocState {
             Tombstoned,
             Active(Option<NaiveDateTime>),
@@ -256,7 +267,10 @@ impl SqliteDocStorage {
         for &(doc_id, update, item_ms) in items {
             let base_ts = millis_to_naive_utc(item_ms);
             let existing_clock = match doc_states.get(doc_id) {
-                Some(TxDocState::Tombstoned) => continue,
+                Some(TxDocState::Tombstoned) => {
+                    committed.push(None);
+                    continue;
+                }
                 Some(TxDocState::Active(clock)) => *clock,
                 None => {
                     let is_tombstoned: bool = sqlx::query(
@@ -270,6 +284,7 @@ impl SqliteDocStorage {
                     .try_get(0)?;
                     if is_tombstoned {
                         doc_states.insert(doc_id, TxDocState::Tombstoned);
+                        committed.push(None);
                         continue;
                     }
                     let clock: Option<NaiveDateTime> =
@@ -326,7 +341,11 @@ impl SqliteDocStorage {
             }
 
             doc_states.insert(doc_id, TxDocState::Active(Some(effective_ts)));
-            committed.push((doc_id.to_string(), effective_ts));
+            committed.push(Some(CommittedRow {
+                doc_id: doc_id.to_string(),
+                prev_clock: existing_clock,
+                timestamp: effective_ts,
+            }));
         }
 
         Ok(committed)
@@ -669,6 +688,26 @@ impl SqliteDocStorage {
         })
         .transpose()
     }
+
+    /// The IDs of `doc_ids` that have a clock row, in chunks of 500 bound parameters.
+    pub async fn existing_doc_ids(
+        &self,
+        doc_ids: &[String],
+    ) -> StoreResult<std::collections::HashSet<String>> {
+        let mut found = std::collections::HashSet::new();
+        for chunk in doc_ids.chunks(500) {
+            let mut qb = QueryBuilder::new("SELECT doc_id FROM clocks WHERE doc_id IN (");
+            let mut separated = qb.separated(", ");
+            for doc_id in chunk {
+                separated.push_bind(doc_id);
+            }
+            qb.push(")");
+            for row in qb.build().fetch_all(&self.pool).await? {
+                found.insert(row.try_get("doc_id")?);
+            }
+        }
+        Ok(found)
+    }
 }
 
 #[cfg(test)]
@@ -791,6 +830,11 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
 
+        let committed: Vec<(String, NaiveDateTime)> = committed
+            .into_iter()
+            .flatten()
+            .map(|row| (row.doc_id, row.timestamp))
+            .collect();
         assert_eq!(
             committed,
             vec![

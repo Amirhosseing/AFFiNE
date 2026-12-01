@@ -24,6 +24,8 @@ use blocksuite_playground_doc::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_family = "wasm"))]
+use crate::doc_sync::receipts::ClockReceipts;
 use crate::{
     ClientError, ClientResult,
     auth::{AuthController, NativeAuthPlatform},
@@ -34,6 +36,7 @@ use crate::{
     doc_directory::StoreBackedDocDirectory,
     doc_sync::{DocSyncCoordinator, driver::parse_db_table_doc_id},
     host::{HostBridge, HostKind, WsHandle},
+    session_ops::RowStamp,
 };
 
 /// High-level sync status surfaced in workspace chrome and accessibility trees.
@@ -88,6 +91,9 @@ fn generate_media_replica_seed_hex() -> ClientResult<String> {
 /// before a flush finds their documents in SQLite.
 pub(crate) const MAX_UNVERIFIED_REMOTE_DOCS: usize = 64;
 pub(crate) const MAX_UNVERIFIED_REMOTE_BYTES: usize = 1024 * 1024;
+/// Most documents whose staged remote bytes a SQLite-backed session dropped before a flush
+/// looked them up in SQLite.
+pub(crate) const MAX_EVICTED_REMOTE_DOCS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnhydratedDeltaOrigin {
@@ -119,11 +125,15 @@ pub struct WorkspaceSession {
     pub(crate) has_sqlite_backing: bool,
     /// Oldest first, documents with staged remote bytes that no flush found in SQLite yet.
     pub(crate) unverified_remote_docs: VecDeque<(String, usize)>,
+    /// Oldest first, documents whose staged remote bytes left memory before a flush found them.
+    pub(crate) evicted_remote_doc_ids: VecDeque<String>,
     pub(crate) active_doc_id: Option<String>,
     blobs: BTreeMap<String, (IngestedBlobRecord, Vec<u8>)>,
-    pub(crate) pending_persist_updates: Vec<(PendingDocUpdate, Option<i64>)>,
+    pub(crate) pending_persist_updates: Vec<(PendingDocUpdate, RowStamp)>,
     pub(crate) pending_deleted_docs: Vec<String>,
     pub(crate) doc_sync: DocSyncCoordinator,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) clock_receipts: ClockReceipts,
     media_replica_seed: String,
     next_media_seq: u64,
 }
@@ -182,11 +192,14 @@ impl WorkspaceSession {
             unhydrated_pending_deltas: BTreeMap::new(),
             has_sqlite_backing: false,
             unverified_remote_docs: VecDeque::new(),
+            evicted_remote_doc_ids: VecDeque::new(),
             active_doc_id: None,
             blobs: BTreeMap::new(),
             pending_persist_updates: Vec::new(),
             pending_deleted_docs: Vec::new(),
             doc_sync: DocSyncCoordinator::new(),
+            #[cfg(not(target_family = "wasm"))]
+            clock_receipts: ClockReceipts::default(),
             media_replica_seed,
             next_media_seq: 1,
         })
@@ -391,7 +404,7 @@ impl WorkspaceSession {
         }
         self.directory.set_now_ms(now_ms);
         for u in self.directory.drain_pending_updates() {
-            self.pending_persist_updates.push((u, None));
+            self.pending_persist_updates.push((u, RowStamp::UNPROVEN));
         }
         let summary = self
             .directory
@@ -495,7 +508,7 @@ impl WorkspaceSession {
                                 doc_id: doc_id.clone(),
                                 update: delta.update,
                             },
-                            delta.timestamp_ms,
+                            RowStamp::remote(delta.timestamp_ms),
                         );
                     }
                 }
@@ -509,14 +522,6 @@ impl WorkspaceSession {
             );
         }
         self.open_docs.insert(doc_id, page);
-    }
-
-    pub(crate) fn push_stamped_persist_update(
-        &mut self,
-        update: PendingDocUpdate,
-        timestamp_ms: Option<i64>,
-    ) {
-        self.pending_persist_updates.push((update, timestamp_ms));
     }
 
     pub(crate) fn local_doc_update_v1(&self, doc_id: &str) -> Option<Vec<u8>> {
@@ -605,26 +610,6 @@ impl WorkspaceSession {
             .and_then(|p| p.encode_update_v1().ok())
     }
 
-    /// Number of queued document updates waiting to be flushed to SQLite WAL.
-    pub fn pending_persist_count(&self) -> usize {
-        self.directory.lock_directory().db().pending_updates().len()
-            + self.pending_persist_updates.len()
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn drain_stamped_persist_updates(&mut self) -> Vec<(PendingDocUpdate, Option<i64>)> {
-        let mut out: Vec<(PendingDocUpdate, Option<i64>)> = self
-            .directory
-            .lock_directory()
-            .db_mut()
-            .drain_pending_updates()
-            .into_iter()
-            .map(|u| (u, None))
-            .collect();
-        out.append(&mut self.pending_persist_updates);
-        out
-    }
-
     /// Query linked documents via [`WorkspaceDocDirectory`] (`@` mention search).
     pub fn query_linked_docs(&self, req: &DocQueryRequest) -> Result<DocQueryPage, DirectoryError> {
         self.directory.query_linked_docs(req)
@@ -678,7 +663,7 @@ impl WorkspaceSession {
             inserted.blob.key.clone(),
             (inserted.blob.clone(), input.bytes.clone()),
         );
-        let wm = self.push_local_doc_update(
+        let push = self.push_local_doc_update(
             doc_id,
             inserted.update_v1.clone(),
             PushDocIntent::Update,
@@ -690,7 +675,7 @@ impl WorkspaceSession {
                     doc_id: doc_id.to_string(),
                     update: inserted.update_v1.clone(),
                 },
-                Some(wm),
+                push.stamp(),
             );
         }
         Ok(inserted)
@@ -712,7 +697,7 @@ impl WorkspaceSession {
             );
         }
         if let Some(c) = commit {
-            let wm = self.push_local_doc_update(
+            let push = self.push_local_doc_update(
                 doc_id,
                 c.update.clone(),
                 PushDocIntent::Update,
@@ -724,7 +709,7 @@ impl WorkspaceSession {
                         doc_id: doc_id.to_string(),
                         update: c.update.clone(),
                     },
-                    Some(wm),
+                    push.stamp(),
                 );
             }
             return Ok(Some(c.update));
@@ -747,52 +732,5 @@ impl WorkspaceSession {
 
     pub fn blob_bytes(&self, key: &str) -> Option<&[u8]> {
         self.blobs.get(key).map(|(_, bytes)| bytes.as_slice())
-    }
-
-    /// Number of unhydrated documents currently holding staged deltas in memory.
-    pub fn unhydrated_pending_delta_doc_count(&self) -> usize {
-        self.unhydrated_pending_deltas.len()
-    }
-
-    /// Total staged delta bytes currently resident for unhydrated documents.
-    pub fn unhydrated_pending_delta_bytes(&self) -> usize {
-        self.unhydrated_pending_deltas
-            .values()
-            .flat_map(|deltas| deltas.iter())
-            .map(|d| d.update.len())
-            .sum()
-    }
-
-    /// Stage a passive remote delta of a document unknown to this SQLite-backed session: another
-    /// writer can have added it, so the next flush keeps it only if SQLite has the document.
-    /// Above the limits, the oldest document loses its staged remote deltas and needs a reload.
-    pub(crate) fn stage_unverified_remote_delta(&mut self, doc_id: &str, update: &[u8]) {
-        let docs = &mut self.unverified_remote_docs;
-        match docs.iter_mut().find(|(id, _)| id == doc_id) {
-            Some((_, bytes)) => *bytes += update.len(),
-            None => docs.push_back((doc_id.to_string(), update.len())),
-        }
-        self.unhydrated_pending_deltas
-            .entry(doc_id.to_string())
-            .or_default()
-            .push(UnhydratedDelta {
-                update: update.to_vec(),
-                timestamp_ms: None,
-                origin: UnhydratedDeltaOrigin::Remote,
-            });
-        while self.unverified_remote_docs.len() > MAX_UNVERIFIED_REMOTE_DOCS
-            || self
-                .unverified_remote_docs
-                .iter()
-                .map(|(_, b)| b)
-                .sum::<usize>()
-                > MAX_UNVERIFIED_REMOTE_BYTES
-        {
-            let Some((evicted, _)) = self.unverified_remote_docs.pop_front() else {
-                break;
-            };
-            self.drop_remote_unhydrated_deltas(&evicted);
-            self.doc_sync.mark_stale_reload_needed(&evicted);
-        }
     }
 }

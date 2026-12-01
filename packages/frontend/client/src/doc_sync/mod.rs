@@ -4,6 +4,9 @@
 //! Compiles on both native targets and `wasm32-unknown-unknown` with zero system wall-clock calls.
 
 pub(crate) mod driver;
+mod invalidation;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod receipts;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -55,8 +58,12 @@ pub struct DocSyncEntry {
     pub remote_baseline_known: bool,
     /// FIFO queue of the sequence numbers of push requests in flight in `SpaceSyncEngine`.
     pub in_flight_pushes: VecDeque<u64>,
-    /// Highest local clock watermark assigned to writes on this document in this session.
-    pub last_local_clock_ms: Option<i64>,
+    /// Sequence number of the newest push queued for this document.
+    pub last_push_seq: Option<u64>,
+    /// Every push of this document up to this sequence number is server-acknowledged.
+    pub acked_push_seq: Option<u64>,
+    /// Pushes up to this sequence number left the queue without an acknowledgement.
+    pub abandoned_push_seq: Option<u64>,
     /// True once the server holds the whole in-memory state of this document. The next flush
     /// advances `peer_clocks.pushed_clock` over the SQLite rows that this state contains.
     pub server_has_state: bool,
@@ -71,6 +78,14 @@ pub struct DocSyncEntry {
 impl DocSyncEntry {
     pub fn unacked_pushes(&self) -> u32 {
         self.in_flight_pushes.len() as u32
+    }
+
+    /// Drop the pushes in flight without an acknowledgement. They never prove a row.
+    fn abandon_in_flight_pushes(&mut self) {
+        if !self.in_flight_pushes.is_empty() {
+            self.abandoned_push_seq = self.last_push_seq;
+            self.in_flight_pushes.clear();
+        }
     }
 }
 
@@ -144,16 +159,21 @@ impl DocSyncCoordinator {
             .is_some_and(|e| e.needs_reconcile_push)
     }
 
-    /// Allocate a monotonically advancing local clock watermark for `doc_id`, matching SQLite's
-    /// `+1 ms` tie-breaking rule on equal timestamps.
-    pub fn next_local_clock_ms(&mut self, doc_id: &str, now_ms: i64) -> i64 {
-        let entry = self.entry_mut(doc_id);
-        let next = match entry.last_local_clock_ms {
-            Some(prev) if prev >= now_ms => prev.saturating_add(1),
-            _ => now_ms,
-        };
-        entry.last_local_clock_ms = Some(next);
-        next
+    /// True when the server acknowledged push `seq` of `doc_id` and every push of the document
+    /// before it.
+    pub fn is_push_acked(&self, doc_id: &str, seq: u64) -> bool {
+        self.entries.get(doc_id).is_some_and(|e| {
+            e.acked_push_seq.is_some_and(|acked| seq <= acked)
+                && e.abandoned_push_seq.is_none_or(|abandoned| seq > abandoned)
+        })
+    }
+
+    /// True when push `seq` of `doc_id` left the queue without an acknowledgement.
+    pub fn is_push_abandoned(&self, doc_id: &str, seq: u64) -> bool {
+        self.entries.get(doc_id).is_none_or(|e| {
+            e.abandoned_push_seq
+                .is_some_and(|abandoned| seq <= abandoned)
+        })
     }
 
     pub fn pending_push_doc_ids(&self) -> Vec<String> {
@@ -193,7 +213,7 @@ impl DocSyncCoordinator {
             entry.needs_reconcile_push = false;
             entry.reconcile_barrier_seq = None;
             entry.stale_reload_needed = false;
-            entry.in_flight_pushes.clear();
+            entry.abandon_in_flight_pushes();
             entry.server_has_state = false;
         }
     }
@@ -216,27 +236,25 @@ impl DocSyncCoordinator {
             entry.needs_reconcile_push = false;
             entry.reconcile_barrier_seq = None;
             entry.stale_reload_needed = false;
-            entry.in_flight_pushes.clear();
+            entry.abandon_in_flight_pushes();
             entry.server_has_state = false;
         }
     }
 
-    /// Seed locally modified documents recovered from SQLite (`clocks.timestamp > pushed_clock`).
-    pub fn seed_unpushed_docs(&mut self, doc_clocks: Vec<(String, i64)>) {
-        for (id, clock_ms) in doc_clocks {
+    /// Seed documents that SQLite holds with rows the server may lack
+    /// (`clocks.timestamp > pushed_clock`), for a load and a reconciliation push.
+    pub fn seed_unpushed_docs(&mut self, doc_ids: impl IntoIterator<Item = String>) {
+        for id in doc_ids {
             let entry = self.entry_mut(&id);
-            if matches!(entry.phase, DocSyncPhase::PendingRemoteDelete { .. }) {
-                continue;
+            match entry.phase {
+                DocSyncPhase::PendingRemoteDelete { .. } => continue,
+                DocSyncPhase::MissingOnServer => entry.phase = DocSyncPhase::Idle,
+                _ => {}
             }
             entry.needs_push = true;
             entry.needs_reconcile_push = true;
             entry.reconcile_barrier_seq = None;
             entry.server_has_state = false;
-            entry.last_local_clock_ms = Some(
-                entry
-                    .last_local_clock_ms
-                    .map_or(clock_ms, |prev| prev.max(clock_ms)),
-            );
         }
     }
 
@@ -245,18 +263,19 @@ impl DocSyncCoordinator {
         self.next_push_seq = seq.saturating_add(1);
         let entry = self.entry_mut(doc_id);
         entry.in_flight_pushes.push_back(seq);
+        entry.last_push_seq = Some(seq);
         entry.server_has_state = false;
         seq
     }
 
-    /// Record a pushed local mutation on `doc_id`.
-    pub fn mark_local_write(&mut self, doc_id: &str) {
+    /// Record a pushed local mutation on `doc_id` and return the sequence number of its push.
+    pub fn mark_local_write(&mut self, doc_id: &str) -> u64 {
         let entry = self.entry_mut(doc_id);
         if matches!(entry.phase, DocSyncPhase::MissingOnServer) {
             entry.phase = DocSyncPhase::Idle;
         }
         entry.needs_push = true;
-        self.queue_push(doc_id);
+        self.queue_push(doc_id)
     }
 
     /// Begin remote loading for an absent local document if not already loading or confirmed
@@ -424,6 +443,9 @@ impl DocSyncCoordinator {
         );
         entry.remote_baseline_known = true;
         let popped = entry.in_flight_pushes.pop_front();
+        if popped.is_some() && entry.in_flight_pushes.is_empty() {
+            entry.acked_push_seq = entry.last_push_seq;
+        }
         if matches!(entry.phase, DocSyncPhase::PendingRemoteDelete { .. })
             || entry.needs_reconcile_push
         {
@@ -441,9 +463,9 @@ impl DocSyncCoordinator {
         }
     }
 
-    /// Record a dispatched cold-start reconciliation diff or `Create` push. The push resends
-    /// existing local state, so it never advances `last_local_clock_ms`. Clears
-    /// `needs_reconcile_push` and holds `reconcile_barrier_seq` until this push is acknowledged.
+    /// Record a dispatched cold-start reconciliation diff or `Create` push of existing local
+    /// state. Clears `needs_reconcile_push` and holds `reconcile_barrier_seq` until this push is
+    /// acknowledged.
     pub fn record_reconcile_push_dispatched(&mut self, doc_id: &str) {
         let seq = self.queue_push(doc_id);
         let entry = self.entry_mut(doc_id);
@@ -513,7 +535,7 @@ impl DocSyncCoordinator {
         entry.needs_reconcile_push = false;
         entry.reconcile_barrier_seq = None;
         entry.stale_reload_needed = false;
-        entry.in_flight_pushes.clear();
+        entry.abandon_in_flight_pushes();
         entry.server_has_state = false;
     }
 
@@ -523,7 +545,7 @@ impl DocSyncCoordinator {
         if let Some(entry) = self.entries.get_mut(doc_id) {
             entry.load_in_flight = false;
             entry.stale_reload_needed = false;
-            entry.in_flight_pushes.clear();
+            entry.abandon_in_flight_pushes();
             entry.needs_push = false;
             entry.needs_reconcile_push = false;
             entry.reconcile_barrier_seq = None;
@@ -648,80 +670,6 @@ impl DocSyncCoordinator {
             {
                 entry.server_has_state = true;
             }
-        }
-    }
-
-    /// Record a `space:broadcast-doc-invalidation` signal and schedule a coalesced 50 ms repair
-    /// window if no repair is currently scheduled or in flight.
-    pub fn on_doc_invalidated(&mut self, now_ms: i64) {
-        self.invalidation.pending = true;
-        self.schedule_invalidation_repair(now_ms);
-    }
-
-    fn schedule_invalidation_repair(&mut self, now_ms: i64) {
-        if self.invalidation.scheduled_at_ms.is_some() || self.invalidation.in_flight {
-            return;
-        }
-        self.invalidation.scheduled_at_ms =
-            Some(now_ms.saturating_add(INVALIDATION_COALESCE_WINDOW_MS));
-    }
-
-    /// Check if the 50 ms invalidation window has elapsed and no repair is in flight.
-    pub fn take_due_invalidation_repair(&mut self, now_ms: i64) -> bool {
-        if self.invalidation.in_flight {
-            return false;
-        }
-        if self
-            .invalidation
-            .scheduled_at_ms
-            .is_some_and(|at| now_ms >= at)
-        {
-            self.invalidation.scheduled_at_ms = None;
-            self.invalidation.pending = false;
-            return true;
-        }
-        false
-    }
-
-    pub fn on_invalidation_repair_started(&mut self) {
-        self.invalidation.in_flight = true;
-    }
-
-    /// Process `SpaceSyncEvent::DocTimestampsLoaded`, returning document IDs whose server
-    /// timestamp strictly exceeds the last known `remote_ts`, without creating entries for
-    /// unmanaged documents.
-    pub fn on_doc_timestamps_loaded(
-        &mut self,
-        timestamps: &BTreeMap<String, i64>,
-        now_ms: i64,
-        mut is_managed: impl FnMut(&str) -> bool,
-    ) -> Vec<String> {
-        self.invalidation.in_flight = false;
-        let mut advanced = Vec::new();
-        for (doc_id, &server_ts) in timestamps {
-            let entry = if let Some(existing) = self.entries.get_mut(doc_id.as_str()) {
-                existing
-            } else if is_managed(doc_id) {
-                self.entries.entry(doc_id.clone()).or_default()
-            } else {
-                continue;
-            };
-            if entry.remote_ts.is_some_and(|prev| prev >= server_ts) {
-                continue;
-            }
-            entry.remote_ts = Some(server_ts);
-            advanced.push(doc_id.clone());
-        }
-        if self.invalidation.pending {
-            self.schedule_invalidation_repair(now_ms);
-        }
-        advanced
-    }
-
-    pub fn on_load_timestamps_failed(&mut self, now_ms: i64) {
-        self.invalidation.in_flight = false;
-        if self.invalidation.pending {
-            self.schedule_invalidation_repair(now_ms);
         }
     }
 
