@@ -565,7 +565,7 @@ impl PlaygroundView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_table_axis_menu(
+    pub(super) fn build_table_axis_menu(
         &self,
         axis: TableAxisMenu,
         x: f32,

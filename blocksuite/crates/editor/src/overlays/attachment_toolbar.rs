@@ -18,6 +18,8 @@ use super::{
 /// Actions offered by the floating `overlay.attachment_toolbar` above a selected `affine:attachment`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachmentToolbarAction {
+    Rename,
+    Download,
     CardView,
     EmbedView,
     OpenViewer,
@@ -67,7 +69,8 @@ impl Overlays {
                     _ => None,
                 })?;
 
-        if scene.page_readonly && (!is_pdf || !has_source) {
+        let download = !is_pdf && scene.can_download_blobs && has_source;
+        if scene.page_readonly && !(download || is_pdf && has_source) {
             return None;
         }
 
@@ -105,7 +108,7 @@ impl Overlays {
 
         let mut inner_w = 0.0_f32;
         if scene.page_readonly {
-            inner_w += peek_pill_w;
+            inner_w += if download { btn_size } else { peek_pill_w };
         } else {
             if is_pdf {
                 inner_w += card_pill_w + gap + embed_pill_w;
@@ -123,6 +126,12 @@ impl Overlays {
                 }
             }
             inner_w += 4.0 * btn_size + 3.0 * gap;
+            if !is_pdf {
+                inner_w += btn_size + gap;
+            }
+            if download {
+                inner_w += btn_size + gap;
+            }
         }
 
         let width = inner_w + 2.0 * (TOOLBAR_PADDING + POPOVER_BORDER);
@@ -250,7 +259,16 @@ impl Overlays {
         };
 
         let mut row = div().flex().items_center().gap(px(gap));
-        if scene.page_readonly {
+        if download {
+            row = row.child(make_icon_btn(
+                "download",
+                false,
+                AttachmentToolbarAction::Download,
+                icon("DownloadIcon", 16.0, palette.icon).into_any_element(),
+                cx,
+            ));
+        }
+        if scene.page_readonly && is_pdf {
             row = row.child(make_pill(
                 "open_viewer",
                 "Peek \u{2197}",
@@ -260,7 +278,16 @@ impl Overlays {
                 AttachmentToolbarAction::OpenViewer,
                 cx,
             ));
-        } else {
+        } else if !scene.page_readonly {
+            if !is_pdf {
+                row = row.child(make_icon_btn(
+                    "rename",
+                    false,
+                    AttachmentToolbarAction::Rename,
+                    icon("EditIcon", 16.0, palette.icon).into_any_element(),
+                    cx,
+                ));
+            }
             if is_pdf {
                 row = row.child(make_pill(
                     "card_view",

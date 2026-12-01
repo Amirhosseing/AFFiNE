@@ -20,14 +20,21 @@ const BOOKMARK_GAP: f32 = 4.0;
 pub enum BookmarkPromptKind {
     /// Insert an `affine:bookmark` card after `block_id` (optionally replacing an empty
     /// Slash-trigger paragraph).
-    BookmarkUrl { remove_empty_block: bool },
+    BookmarkUrl {
+        remove_empty_block: bool,
+    },
     /// Insert an external embed block (`iframe`/`youtube`/`github`/`figma`/`loom`) after `block_id`.
     EmbedUrl {
         kind: SlashEmbedKind,
         remove_empty_block: bool,
     },
     /// Update `prop:url` on an existing `affine:bookmark` block.
-    BookmarkEdit { initial_url: String },
+    BookmarkEdit {
+        initial_url: String,
+    },
+    AttachmentName {
+        initial: String,
+    },
     /// Edit custom display alias (`reference.title`) on an inline `@reference` chip.
     ReferenceAlias {
         utf16_offset: usize,
@@ -110,6 +117,17 @@ impl Overlays {
             block_id,
             BookmarkPromptKind::BookmarkEdit { initial_url },
             seed,
+            now_ms,
+        );
+    }
+
+    pub fn open_attachment_name_prompt(&mut self, block_id: String, name: String, now_ms: f64) {
+        self.open_single_line_prompt(
+            block_id,
+            BookmarkPromptKind::AttachmentName {
+                initial: name.clone(),
+            },
+            name,
             now_ms,
         );
     }
@@ -213,6 +231,16 @@ impl Overlays {
                 };
                 if url.starts_with("http://") || url.starts_with("https://") {
                     effects.embed_insert = Some((block_id, kind, url, remove_empty_block));
+                }
+            }
+            BookmarkPromptKind::AttachmentName { initial } => {
+                let name = raw.trim();
+                if !name.is_empty() && name != initial {
+                    effects.edits.push(DocEdit::SetProp {
+                        block_id,
+                        key: "prop:name",
+                        value: y_octo::Any::String(name.to_owned()),
+                    });
                 }
             }
             BookmarkPromptKind::BookmarkEdit { initial_url } => {
@@ -326,6 +354,13 @@ impl Overlays {
                 "overlay.bookmark_prompt.input",
                 "overlay.bookmark_prompt.apply",
                 "overlay.bookmark_prompt.cancel",
+            ),
+            BookmarkPromptKind::AttachmentName { .. } => (
+                "File name",
+                "overlay.attachment_name_prompt",
+                "overlay.attachment_name_prompt.input",
+                "overlay.attachment_name_prompt.apply",
+                "overlay.attachment_name_prompt.cancel",
             ),
             BookmarkPromptKind::ReferenceAlias { .. } => (
                 "Custom alias (empty resets)",

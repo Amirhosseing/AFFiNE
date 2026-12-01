@@ -8,6 +8,8 @@ pub use blocksuite_editor::{
     EditorCapabilities, FormFactor, PointerKind, TOPBAR_HEIGHT, block_flow, clipboard, database,
     directory, rich_text, surface, theme,
 };
+mod block_link;
+pub use block_link::{BlockLink, default_block_link_origin};
 mod chrome;
 mod database_authoring;
 mod doc_panel;
@@ -241,6 +243,8 @@ pub struct PlaygroundView {
     pub(crate) link_hover_pending: Option<overlays::LinkHoverPending>,
     pub(crate) context_paste_task: Option<Task<()>>,
     pub(crate) context_menu_target: Option<overlays::ContextTargetSnapshot>,
+    block_link_origin: Option<String>,
+    open_block_link: Option<block_link::OpenBlockLink>,
     pub(crate) last_opened_link_url: Option<String>,
     pub(crate) last_link_popup_caret: Option<(editor_session::DocPoint, u64)>,
     pub(crate) overlays: Overlays,
@@ -418,6 +422,8 @@ impl PlaygroundView {
             link_hover_pending: None,
             context_paste_task: None,
             context_menu_target: None,
+            block_link_origin: None,
+            open_block_link: None,
             last_opened_link_url: None,
             last_link_popup_caret: None,
             overlays: Overlays::new(),

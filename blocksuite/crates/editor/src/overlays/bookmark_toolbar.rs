@@ -223,6 +223,8 @@ impl Overlays {
         ));
         let view_btn = div()
             .id("bm-tb-card")
+            .relative()
+            .child(self.toolbar_bounds.measure("bm-tb-card", view_open))
             .flex_none()
             .w(px(view_w))
             .h(px(btn))
@@ -260,6 +262,8 @@ impl Overlays {
         ));
         let style_btn = div()
             .id("bm-tb-style")
+            .relative()
+            .child(self.toolbar_bounds.measure("bm-tb-style", style_open))
             .flex_none()
             .w(px(style_w))
             .h(px(btn))
@@ -310,20 +314,24 @@ impl Overlays {
         } else {
             palette.icon
         };
-        let more_btn = toolbar_icon_button(
+        let more_btn = self.toolbar_bounds.button(
             "bm-tb-more",
-            "overlay.bookmark_toolbar.more",
-            "overlay.bookmark_toolbar",
-            "More",
-            FlowRect::new(cursor_x, btn_y, btn, btn),
             more_open,
-            true,
-            chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
-            OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::BookmarkMore(
-                block_id_owned.clone(),
-            )),
-            palette,
-            cx,
+            toolbar_icon_button(
+                "bm-tb-more",
+                "overlay.bookmark_toolbar.more",
+                "overlay.bookmark_toolbar",
+                "More",
+                FlowRect::new(cursor_x, btn_y, btn, btn),
+                more_open,
+                true,
+                chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
+                OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::BookmarkMore(
+                    block_id_owned.clone(),
+                )),
+                palette,
+                cx,
+            ),
         );
 
         let root = append_toolbar_groups(
@@ -334,6 +342,10 @@ impl Overlays {
                 true,
                 "overlay.bookmark_toolbar",
                 palette,
+            )
+            .child(
+                self.toolbar_bounds
+                    .measure("bookmark", view_open || style_open || more_open),
             ),
             vec![
                 vec![preview_chip],
@@ -368,7 +380,13 @@ impl Overlays {
                 + rows.len() as f32 * TOOLBAR_MENU_ROW_H)
                 .round();
             let menu_placed = place_popover(
-                rect,
+                self.toolbar_bounds.anchor(
+                    "bookmark",
+                    "bm-tb-card",
+                    rect,
+                    TOOLBAR_MENU_MIN_W,
+                    scene.direction,
+                ),
                 (TOOLBAR_MENU_MIN_W, menu_h),
                 vp,
                 Placement::BelowStart,
@@ -423,7 +441,13 @@ impl Overlays {
                 + rows.len() as f32 * TOOLBAR_MENU_ROW_H)
                 .round();
             let menu_placed = place_popover(
-                rect,
+                self.toolbar_bounds.anchor(
+                    "bookmark",
+                    "bm-tb-style",
+                    rect,
+                    TOOLBAR_MENU_MIN_W,
+                    scene.direction,
+                ),
                 (TOOLBAR_MENU_MIN_W, menu_h),
                 vp,
                 Placement::BelowStart,
@@ -464,11 +488,12 @@ impl Overlays {
                 + 3.0 * TOOLBAR_MENU_ROW_H
                 + 9.0)
                 .round();
-            let anchor = FlowRect::new(
-                (rect.right() - TOOLBAR_MENU_MIN_W).max(rect.x),
-                rect.y,
+            let anchor = self.toolbar_bounds.anchor(
+                "bookmark",
+                "bm-tb-more",
+                rect,
                 TOOLBAR_MENU_MIN_W,
-                rect.h,
+                scene.direction,
             );
             let menu_placed = place_popover(
                 anchor,

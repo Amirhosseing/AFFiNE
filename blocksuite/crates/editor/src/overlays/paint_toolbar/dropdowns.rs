@@ -263,7 +263,7 @@ pub(super) fn render_highlight_dropdown<V: OverlayHost>(
 }
 
 pub(super) fn render_more_dropdown<V: OverlayHost>(
-    toolbar_rect: FlowRect,
+    anchor: FlowRect,
     viewport: FlowRect,
     progress: f32,
     interactive: bool,
@@ -274,12 +274,6 @@ pub(super) fn render_more_dropdown<V: OverlayHost>(
     let height =
         (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER) + 3.0 * TOOLBAR_MENU_ROW_H + 9.0)
             .round();
-    let anchor = FlowRect::new(
-        (toolbar_rect.right() - width).max(toolbar_rect.x),
-        toolbar_rect.y,
-        width,
-        toolbar_rect.h,
-    );
     let placed = place_popover(
         anchor,
         (width, height),

@@ -85,6 +85,7 @@ impl PlaygroundView {
             && self.editor.selection.is_none()
             && (self.selected_image_block_id(&layout).is_some()
                 || self.selected_bookmark_block_id(&layout).is_some()
+                || self.selected_embed_block_id(&layout).is_some()
                 || self.selected_callout_block_id(&layout).is_some());
         let next_kb_visible = !self.database_record_sheet.is_some()
             && !table_bar_owns_slot

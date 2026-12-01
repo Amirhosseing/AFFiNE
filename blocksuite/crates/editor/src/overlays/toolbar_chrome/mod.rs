@@ -4,6 +4,12 @@
 //! Aligns Page and block toolbars with BlockSuite `0.27.5` `<editor-toolbar>`,
 //! `<editor-icon-button>`, `<editor-menu-button>`, and `whenHover`.
 
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
+
 mod hover;
 mod icons;
 
@@ -24,6 +30,79 @@ use super::{
     OverlayEvent, OverlayHost, OverlayScene, Overlays, POPOVER_EDGE_MARGIN, Placement, emit, place,
     place_popover,
 };
+
+type ToolbarValue<T> = Rc<Cell<Option<T>>>;
+
+/// Button bounds and scroll positions belong to the mounted editor.
+#[derive(Default)]
+pub(super) struct ToolbarBounds {
+    elements: HashMap<&'static str, ToolbarValue<FlowRect>>,
+    scroll: RefCell<HashMap<&'static str, ToolbarValue<f32>>>,
+}
+
+impl ToolbarBounds {
+    pub(super) fn measure(&mut self, id: &'static str, open: bool) -> AnyElement {
+        let slot = self.elements.entry(id).or_default().clone();
+        ui::canvas(
+            move |bounds, window, _| {
+                let rect = FlowRect::new(
+                    bounds.origin.x.into(),
+                    bounds.origin.y.into(),
+                    bounds.size.width.into(),
+                    bounds.size.height.into(),
+                );
+                if slot.replace(Some(rect)) != Some(rect) && open {
+                    window.refresh();
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
+    pub(super) fn button(
+        &mut self,
+        id: &'static str,
+        open: bool,
+        button: AnyElement,
+    ) -> AnyElement {
+        div()
+            .relative()
+            .flex_none()
+            .child(button)
+            .child(self.measure(id, open))
+            .into_any_element()
+    }
+
+    pub(super) fn anchor(
+        &self,
+        bar: &'static str,
+        button: &'static str,
+        rect: FlowRect,
+        width: f32,
+        direction: ui::Direction,
+    ) -> FlowRect {
+        let measured = self
+            .elements
+            .get(bar)
+            .and_then(|b| b.get())
+            .zip(self.elements.get(button).and_then(|b| b.get()));
+        let mut anchor = measured.map_or(rect, |(root, child)| {
+            // The probe fills the inside of the toolbar's symmetric border.
+            // Its center coincides with the center of the placed outer box.
+            child.translated(
+                (rect.x - root.x) + (rect.w - root.w) * 0.5,
+                (rect.y - root.y) + (rect.h - root.h) * 0.5,
+            )
+        });
+        if direction.is_rtl() {
+            anchor.x = anchor.right() - width;
+        }
+        anchor
+    }
+}
 
 /// Content-box height of a desktop floating toolbar (`36px` + `0.5px` border).
 pub const TOOLBAR_CHROME_HEIGHT: f32 = 36.0;
@@ -169,6 +248,60 @@ pub fn toolbar_chrome_container(
     root
 }
 
+impl Overlays {
+    /// Clip a toolbar row and move its layout and hit targets together on horizontal scroll.
+    pub fn scroll_toolbar<V: 'static>(
+        &self,
+        id: &'static str,
+        size: (f32, f32),
+        content_width: f32,
+        rtl: bool,
+        row: Div,
+        cx: &mut Context<V>,
+    ) -> Div {
+        let (width, height) = size;
+        let max = (content_width - width).max(0.0);
+        let offset = self
+            .toolbar_bounds
+            .scroll
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .clone();
+        let x = offset
+            .get()
+            .unwrap_or(if rtl { max } else { 0.0 })
+            .clamp(0.0, max);
+        let mut clip = div()
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .h(px(height))
+            .overflow_hidden();
+        if max > 0.0 {
+            clip = clip.on_scroll(cx.listener(move |_, ev, _, cx| {
+                let (dx, dy) = crate::scroll::wheel_delta(ev, height);
+                let current = offset.get().unwrap_or(x);
+                let next = (current - crate::scroll::dominant_axis_delta(dx, dy)).clamp(0.0, max);
+                if next != current {
+                    offset.set(Some(next));
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }));
+        } else {
+            offset.set(None);
+        }
+        clip.child(
+            row.absolute()
+                .left(px(-x))
+                .top(px(0.0))
+                .w(px(content_width.max(width)))
+                .h(px(height)),
+        )
+    }
+}
+
 /// Full-height `0.5px` vertical separator inside a `4px` slot, automatically placed between
 /// top-level action groups.
 pub fn toolbar_separator(palette: &Palette) -> AnyElement {
@@ -253,8 +386,8 @@ pub fn toolbar_icon_button<V: OverlayHost>(
     let mut btn = div()
         .id(id.into())
         .flex_none()
-        .w(px(TOOLBAR_CHROME_BTN))
-        .h(px(TOOLBAR_CHROME_BTN))
+        .w(px(anchor_screen.w))
+        .h(px(anchor_screen.h))
         .rounded(px(TOOLBAR_CHROME_BTN_RADIUS))
         .flex()
         .items_center()

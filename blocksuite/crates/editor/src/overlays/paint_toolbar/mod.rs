@@ -42,7 +42,8 @@ impl Overlays {
         };
         toolbar.rect = None;
         toolbar.submenu_rect = None;
-        if suppress_buttons && toolbar.link.is_none() {
+        if self.callout_icon_picker_block.is_some() || (suppress_buttons && toolbar.link.is_none())
+        {
             return out;
         }
         let link_only = suppress_buttons && toolbar.link.is_some();
@@ -172,6 +173,10 @@ impl Overlays {
         }
 
         let mut root = place(placed.rect)
+            .child(
+                self.toolbar_bounds
+                    .measure("format", active_submenu.is_some()),
+            )
             .id("format-toolbar")
             .flex()
             .flex_col()
@@ -192,8 +197,6 @@ impl Overlays {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         }
 
-        // The `Highlight` dropdown opens below its own button.
-        let mut highlight_button = placed.rect;
         if !link_only {
             let hover = palette.hover;
             let active_fg_swatch = marks
@@ -207,11 +210,11 @@ impl Overlays {
 
             let mut cursor_x = placed.rect.x + inset_x;
             let btn_y = placed.rect.y + (TOOLBAR_CHROME_HEIGHT - btn) * 0.5;
-            let make_menu_btn = |action: FormatAction,
-                                 active: bool,
-                                 x: f32,
-                                 leading: AnyElement,
-                                 cx: &mut Context<V>|
+            let mut make_menu_btn = |action: FormatAction,
+                                     active: bool,
+                                     x: f32,
+                                     leading: AnyElement,
+                                     cx: &mut Context<V>|
              -> AnyElement {
                 let ink = if active { palette.brand } else { palette.icon };
                 let tip = ToolbarTooltip {
@@ -220,6 +223,8 @@ impl Overlays {
                 };
                 let mut el = div()
                     .id(action.id())
+                    .relative()
+                    .child(self.toolbar_bounds.measure(action.id(), active))
                     .flex_none()
                     .w(px(menu_btn_w))
                     .h(px(btn))
@@ -364,7 +369,6 @@ impl Overlays {
                 hl_badge,
                 cx,
             )];
-            highlight_button = FlowRect::new(cursor_x, placed.rect.y, menu_btn_w, placed.rect.h);
             cursor_x += menu_btn_w + group_gap + sep_w + group_gap;
 
             let mut groups = vec![g_turn, g_align, g_inline, g_highlight];
@@ -410,18 +414,22 @@ impl Overlays {
                     } else {
                         palette.icon
                     };
-                    groups.push(vec![toolbar_icon_button(
-                        FormatAction::More.id(),
-                        "overlay.format_toolbar.more",
-                        "overlay.format_toolbar",
-                        FormatAction::More.label(),
-                        FlowRect::new(cursor_x, btn_y, btn, btn),
+                    groups.push(vec![self.toolbar_bounds.button(
+                        "more",
                         more_active,
-                        interactive,
-                        chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
-                        OverlayEvent::Format(FormatAction::More),
-                        palette,
-                        cx,
+                        toolbar_icon_button(
+                            FormatAction::More.id(),
+                            "overlay.format_toolbar.more",
+                            "overlay.format_toolbar",
+                            FormatAction::More.label(),
+                            FlowRect::new(cursor_x, btn_y, btn, btn),
+                            more_active,
+                            interactive,
+                            chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
+                            OverlayEvent::Format(FormatAction::More),
+                            palette,
+                            cx,
+                        ),
                     )]);
                 }
             }
@@ -478,7 +486,13 @@ impl Overlays {
         if let Some(submenu) = active_submenu {
             let sub_el = match submenu {
                 ToolbarSubmenu::TurnInto => render_turn_into_dropdown(
-                    placed.rect,
+                    self.toolbar_bounds.anchor(
+                        "format",
+                        "turn_into",
+                        placed.rect,
+                        TOOLBAR_MENU_MIN_W.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0)),
+                        scene.direction,
+                    ),
                     viewport,
                     current_turn_into_id,
                     progress,
@@ -487,7 +501,13 @@ impl Overlays {
                     cx,
                 ),
                 ToolbarSubmenu::Align => render_align_dropdown(
-                    placed.rect,
+                    self.toolbar_bounds.anchor(
+                        "format",
+                        "align",
+                        placed.rect,
+                        TOOLBAR_MENU_MIN_W.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0)),
+                        scene.direction,
+                    ),
                     viewport,
                     align,
                     progress,
@@ -496,7 +516,13 @@ impl Overlays {
                     cx,
                 ),
                 ToolbarSubmenu::Highlight => render_highlight_dropdown(
-                    highlight_button,
+                    self.toolbar_bounds.anchor(
+                        "format",
+                        "highlight",
+                        placed.rect,
+                        200.0_f32.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(160.0)),
+                        scene.direction,
+                    ),
                     viewport,
                     &marks,
                     &mut self.highlight_menu_scroll,
@@ -505,9 +531,20 @@ impl Overlays {
                     palette,
                     cx,
                 ),
-                ToolbarSubmenu::More => {
-                    render_more_dropdown(placed.rect, viewport, progress, interactive, palette, cx)
-                }
+                ToolbarSubmenu::More => render_more_dropdown(
+                    self.toolbar_bounds.anchor(
+                        "format",
+                        "more",
+                        placed.rect,
+                        TOOLBAR_MENU_MIN_W.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0)),
+                        scene.direction,
+                    ),
+                    viewport,
+                    progress,
+                    interactive,
+                    palette,
+                    cx,
+                ),
             };
             if let Some((sub_rect, el)) = sub_el {
                 toolbar.submenu_rect = Some(sub_rect);

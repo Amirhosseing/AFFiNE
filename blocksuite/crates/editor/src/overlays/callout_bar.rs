@@ -68,6 +68,8 @@ impl Overlays {
         if self.callout_icon_picker_block.as_deref() == Some(block_id.as_str()) {
             self.callout_icon_picker_block = None;
         } else {
+            self.toolbar = None;
+            self.hovered_tooltip = None;
             self.callout_icon_picker_block = Some(block_id);
         }
         true
@@ -456,6 +458,8 @@ impl Overlays {
             ));
             let color_btn = div()
                 .id("callout-tb-color")
+                .relative()
+                .child(self.toolbar_bounds.measure("callout-tb-color", color_open))
                 .flex_none()
                 .w(px(menu_btn_w))
                 .h(px(btn))
@@ -488,20 +492,24 @@ impl Overlays {
             } else {
                 palette.icon
             };
-            let more_btn = toolbar_icon_button(
+            let more_btn = self.toolbar_bounds.button(
                 "callout-tb-more",
-                "overlay.callout_toolbar.more",
-                "overlay.callout_toolbar",
-                "More",
-                FlowRect::new(cursor_x, btn_y, btn, btn),
                 more_open,
-                true,
-                chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
-                OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::CalloutMore(
-                    block_id_owned.clone(),
-                )),
-                palette,
-                cx,
+                toolbar_icon_button(
+                    "callout-tb-more",
+                    "overlay.callout_toolbar.more",
+                    "overlay.callout_toolbar",
+                    "More",
+                    FlowRect::new(cursor_x, btn_y, btn, btn),
+                    more_open,
+                    true,
+                    chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
+                    OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::CalloutMore(
+                        block_id_owned.clone(),
+                    )),
+                    palette,
+                    cx,
+                ),
             );
 
             let bar = append_toolbar_groups(
@@ -512,6 +520,10 @@ impl Overlays {
                     true,
                     "overlay.callout_toolbar",
                     palette,
+                )
+                .child(
+                    self.toolbar_bounds
+                        .measure("callout", color_open || more_open),
                 ),
                 vec![vec![emoji_btn], vec![color_btn], vec![more_btn]],
                 palette,
@@ -527,7 +539,13 @@ impl Overlays {
                     .min((vp.h - 2.0 * POPOVER_EDGE_MARGIN).max(180.0))
                     .round();
                 let placed = place_popover(
-                    rect,
+                    self.toolbar_bounds.anchor(
+                        "callout",
+                        "callout-tb-color",
+                        rect,
+                        menu_w,
+                        scene.direction,
+                    ),
                     (menu_w, menu_h),
                     vp,
                     Placement::BelowStart,
@@ -593,11 +611,12 @@ impl Overlays {
                 let menu_h = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
                     + TOOLBAR_MENU_ROW_H)
                     .round();
-                let anchor = FlowRect::new(
-                    (rect.right() - TOOLBAR_MENU_MIN_W).max(rect.x),
-                    rect.y,
+                let anchor = self.toolbar_bounds.anchor(
+                    "callout",
+                    "callout-tb-more",
+                    rect,
                     TOOLBAR_MENU_MIN_W,
-                    rect.h,
+                    scene.direction,
                 );
                 let placed = place_popover(
                     anchor,

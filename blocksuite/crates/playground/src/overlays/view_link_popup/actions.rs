@@ -47,8 +47,7 @@ impl PlaygroundView {
             (LinkPopupAction::Open, LinkPopupTarget::Link { url, .. }) => {
                 self.overlays.close_link_popup(now_ms);
                 if let Some(clean) = sanitize_external_url(&url) {
-                    self.last_opened_link_url = Some(clean.clone());
-                    cx.open_url(&clean);
+                    self.open_editor_url(clean, cx);
                 }
                 cx.notify();
             }

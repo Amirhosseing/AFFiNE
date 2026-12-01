@@ -173,65 +173,55 @@ impl Overlays {
         (label_text.chars().count() as f32 * 6.8 + 16.0).clamp(60.0, 140.0)
     }
 
-    fn compute_link_popup_rect_with_label_w(
+    fn link_popup_layout(
         popup: &LinkPopupState,
         scene: &OverlayScene<'_>,
-        label_w: f32,
-    ) -> FlowRect {
-        let anchor = scene.world_to_screen(&popup.anchor_world);
+        desired_label: f32,
+    ) -> (FlowRect, f32, f32) {
         let viewport = scene.popover_viewport();
-        let touch = scene.form_factor != crate::block_flow::FormFactor::Desktop;
-        let btn = TOOLBAR_CHROME_BTN;
-        let group_gap = TOOLBAR_CHROME_GAP;
-        let sep_w = TOOLBAR_SEP_SLOT;
-
-        let mut group_count = 1usize;
-        let mut items_total = label_w;
-        if scene.page_readonly {
-            group_count += 1;
-            items_total += btn; // Copy
-        } else {
-            let icon_group = match &popup.target {
-                LinkPopupTarget::Link { .. } => btn * 2.0 + 4.0, // Copy + Edit
-                LinkPopupTarget::Reference { .. } => btn * 2.0 + 4.0, // Copy + Alias
+        let show_view = !scene.form_factor.is_touch_form_factor()
+            && match &popup.target {
+                LinkPopupTarget::Link { .. } => true,
+                LinkPopupTarget::Reference { can_convert, .. } => *can_convert,
             };
-            group_count += 1;
-            items_total += icon_group;
-            let show_view = !touch
-                && match &popup.target {
-                    LinkPopupTarget::Link { .. } => true,
-                    LinkPopupTarget::Reference { can_convert, .. } => *can_convert,
-                };
-            if show_view {
-                group_count += 1;
-                items_total += 92.0; // Inline view ▾
-            }
-            group_count += 1;
-            items_total += btn; // ⋮ More
-        }
-        let seps = group_count.saturating_sub(1);
-        let slots = group_count + seps;
-        let inner_w =
-            items_total + seps as f32 * sep_w + slots.saturating_sub(1) as f32 * group_gap;
-        let chrome_x = 2.0 * (TOOLBAR_CHROME_PX + TOOLBAR_CHROME_BORDER);
-        let max_w = (viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(180.0);
-        let width = (inner_w + chrome_x).min(max_w).round();
-        let height = (TOOLBAR_CHROME_HEIGHT + 2.0 * TOOLBAR_CHROME_BORDER).round();
-        place_popover(
-            anchor,
+        let (actions, separators) = if scene.page_readonly {
+            (TOOLBAR_CHROME_BTN, 1)
+        } else {
+            (
+                3.0 * TOOLBAR_CHROME_BTN + 4.0 + if show_view { 92.0 } else { 0.0 },
+                2 + usize::from(show_view),
+            )
+        };
+        let fixed = 2.0 * (TOOLBAR_CHROME_PX + TOOLBAR_CHROME_BORDER)
+            + actions
+            + separators as f32 * (2.0 * TOOLBAR_CHROME_GAP + TOOLBAR_SEP_SLOT);
+        let available = (viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(1.0);
+        let label = desired_label.min((available - fixed).max(TOOLBAR_CHROME_BTN));
+        let width = (fixed + label).ceil().min(available);
+        let height = TOOLBAR_CHROME_HEIGHT + 2.0 * TOOLBAR_CHROME_BORDER;
+        let rect = place_popover(
+            scene.world_to_screen(&popup.anchor_world),
             (width, height),
             viewport,
             Placement::Above,
             TOOLBAR_CHROME_OFFSET,
             POPOVER_EDGE_MARGIN,
         )
-        .rect
+        .rect;
+        (
+            rect,
+            label,
+            fixed + label - 2.0 * (TOOLBAR_CHROME_PX + TOOLBAR_CHROME_BORDER),
+        )
     }
 
     fn compute_link_popup_rect(popup: &LinkPopupState, scene: &OverlayScene<'_>) -> FlowRect {
-        let label_text = popup.target.display_label();
-        let label_w = Self::link_popup_label_width(&label_text);
-        Self::compute_link_popup_rect_with_label_w(popup, scene, label_w)
+        Self::link_popup_layout(
+            popup,
+            scene,
+            Self::link_popup_label_width(&popup.target.display_label()),
+        )
+        .0
     }
 
     /// True if `(x, y)` is inside the open link popup rect, its open submenu, or the safe
@@ -331,7 +321,7 @@ impl Overlays {
             };
         let label_text = popup.target.display_label();
         let label_w = Self::link_popup_label_width(&label_text);
-        let placed_rect = Self::compute_link_popup_rect_with_label_w(popup, scene, label_w);
+        let (placed_rect, label_w, content_width) = Self::link_popup_layout(popup, scene, label_w);
         popup.rect = Some(placed_rect);
 
         let btn = TOOLBAR_CHROME_BTN;
@@ -359,7 +349,7 @@ impl Overlays {
             })
             .snapshot("overlay.link_popup.open", Some("overlay.link_popup"))
             .snapshot_text(&label_text)
-            .child(label_text);
+            .child(div().w_full().truncate().child(label_text));
         if interactive {
             preview = preview
                 .cursor_pointer()
@@ -442,6 +432,8 @@ impl Overlays {
                 };
                 let mut view_btn = div()
                     .id("link-popup-view")
+                    .relative()
+                    .child(self.toolbar_bounds.measure("link-popup-view", view_open))
                     .flex_none()
                     .w(px(92.0))
                     .h(px(btn))
@@ -477,18 +469,22 @@ impl Overlays {
             } else {
                 palette.icon
             };
-            groups.push(vec![toolbar_icon_button(
+            groups.push(vec![self.toolbar_bounds.button(
                 "link-popup-more",
-                "overlay.link_popup.more",
-                "overlay.link_popup",
-                "More",
-                FlowRect::new(cursor_x, btn_y, btn, btn),
                 more_open,
-                interactive,
-                chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
-                OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::LinkPopupMore),
-                palette,
-                cx,
+                toolbar_icon_button(
+                    "link-popup-more",
+                    "overlay.link_popup.more",
+                    "overlay.link_popup",
+                    "More",
+                    FlowRect::new(cursor_x, btn_y, btn, btn),
+                    more_open,
+                    interactive,
+                    chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
+                    OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::LinkPopupMore),
+                    palette,
+                    cx,
+                ),
             )]);
         }
 
@@ -516,7 +512,13 @@ impl Overlays {
                 + rows.len() as f32 * TOOLBAR_MENU_ROW_H)
                 .round();
             let menu_placed = place_popover(
-                placed_rect,
+                self.toolbar_bounds.anchor(
+                    "link",
+                    "link-popup-view",
+                    placed_rect,
+                    TOOLBAR_MENU_MIN_W,
+                    scene.direction,
+                ),
                 (TOOLBAR_MENU_MIN_W, menu_h),
                 vp,
                 Placement::BelowStart,
@@ -556,11 +558,12 @@ impl Overlays {
         } else if interactive && !scene.page_readonly && more_open {
             let menu_h =
                 (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER) + TOOLBAR_MENU_ROW_H).round();
-            let anchor = FlowRect::new(
-                (placed_rect.right() - TOOLBAR_MENU_MIN_W).max(placed_rect.x),
-                placed_rect.y,
+            let anchor = self.toolbar_bounds.anchor(
+                "link",
+                "link-popup-more",
+                placed_rect,
                 TOOLBAR_MENU_MIN_W,
-                placed_rect.h,
+                scene.direction,
             );
             let menu_placed = place_popover(
                 anchor,
@@ -601,18 +604,30 @@ impl Overlays {
             submenu_panel = Some(panel.into_any_element());
         }
         let submenu_rect = popup.submenu_rect;
-        let mut root = append_toolbar_groups(
-            toolbar_chrome_container(
-                "link-popup",
-                placed_rect,
-                progress,
-                interactive,
-                "overlay.link_popup",
+        let available =
+            (placed_rect.w - 2.0 * (TOOLBAR_CHROME_PX + TOOLBAR_CHROME_BORDER)).max(1.0);
+        let strip = self.scroll_toolbar(
+            "link",
+            (available, TOOLBAR_CHROME_HEIGHT),
+            content_width,
+            scene.direction.is_rtl(),
+            append_toolbar_groups(
+                div().flex().items_center().gap(px(group_gap)),
+                groups,
                 palette,
             ),
-            groups,
-            palette,
+            cx,
         );
+        let mut root = toolbar_chrome_container(
+            "link-popup",
+            placed_rect,
+            progress,
+            interactive,
+            "overlay.link_popup",
+            palette,
+        )
+        .child(self.toolbar_bounds.measure("link", view_open || more_open))
+        .child(strip);
         if interactive {
             root = root.on_mouse_down_out(cx.listener(
                 move |view, ev: &MouseDownEvent, window, cx| {

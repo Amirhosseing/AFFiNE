@@ -13,6 +13,13 @@ use super::{
     POPOVER_EDGE_MARGIN, POPOVER_GAP, Placement, emit, icon, place, place_popover,
 };
 
+fn fenced_markdown(language: &str, text: &str) -> String {
+    let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    let newline = if text.ends_with('\n') { "" } else { "\n" };
+    format!("{fence}{language}\n{text}{newline}{fence}")
+}
+
 fn toggle_switch(on: bool, palette: &Palette) -> AnyElement {
     let track_bg = if on { palette.brand } else { palette.border };
     let knob_x = if on { 14.0 } else { 2.0 };
@@ -60,8 +67,15 @@ impl Overlays {
 
         let block_id = menu.block_id.clone();
         let node = scene.snapshot.block(&block_id)?;
-        let (code_wrap, code_line_number) = match &node.content {
-            BlockContent::Code { wrap, .. } => (
+        let (language, text, code_wrap, code_line_number) = match &node.content {
+            BlockContent::Code {
+                language,
+                text,
+                wrap,
+                ..
+            } => (
+                language,
+                text,
                 *wrap,
                 node.props
                     .get("prop:lineNumber")
@@ -73,7 +87,7 @@ impl Overlays {
 
         let row_h = 30.0_f32;
         let pad = 4.0_f32;
-        let mut content_h = 2.0 * row_h;
+        let mut content_h = 4.0 * row_h;
         if !scene.page_readonly {
             content_h += 9.0 + 2.0 * row_h;
         }
@@ -188,6 +202,50 @@ impl Overlays {
                 },
                 cx,
             ));
+
+        for (suffix, label, glyph, markdown) in [
+            (
+                "copy_markdown",
+                "Copy as Markdown",
+                "CopyIcon",
+                Some(fenced_markdown(language, text)),
+            ),
+            ("copy_block_link", "Copy link to block", "LinkIcon", None),
+        ] {
+            let doc_id = scene.snapshot.doc_id.clone();
+            let target = block_id.clone();
+            let mut row = div()
+                .id(suffix)
+                .h(px(row_h))
+                .px(px(8.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(13.0))
+                .text_color(palette.text_primary)
+                .child(icon(glyph, 16.0, palette.icon))
+                .child(label)
+                .snapshot(
+                    format_args!("overlay.code_more_menu.{suffix}"),
+                    Some("overlay.code_more_menu"),
+                )
+                .snapshot_text(label);
+            if interactive {
+                row = row
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let value = markdown
+                            .clone()
+                            .unwrap_or_else(|| view.block_url(&doc_id, &target));
+                        cx.write_to_clipboard(ui::ClipboardItem::new_string(value));
+                        view.dispatch_overlay(OverlayEvent::CloseCodeMoreMenu, window, cx);
+                    }));
+            }
+            root = root.child(row);
+        }
 
         if !scene.page_readonly {
             root = root.child(div().h(px(1.0)).my(px(4.0)).bg(palette.divider));

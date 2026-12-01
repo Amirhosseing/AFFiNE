@@ -146,6 +146,8 @@ use ui::{Context, Motion, MotionCurve, Window};
 
 /// Host callbacks required by [`Overlays`] page-layer and popover builders.
 pub trait OverlayHost: 'static + Sized {
+    fn block_url(&self, doc_id: &str, block_id: &str) -> String;
+
     fn dispatch_overlay(
         &mut self,
         event: OverlayEvent,
@@ -325,6 +327,8 @@ impl OverlayScene<'_> {
 /// Overlay and block-control state of the Page view.
 #[derive(Default)]
 pub struct Overlays {
+    toolbar_bounds: ToolbarBounds,
+    pub table_axis_scroll: std::rc::Rc<std::cell::Cell<f32>>,
     pub(super) hovered: Option<String>,
     /// Wide Table/Database block whose body is under the pointer (used to reveal its horizontal
     /// scrollbar even when `hovered` hides the outer Page drag handle inside a Database body).

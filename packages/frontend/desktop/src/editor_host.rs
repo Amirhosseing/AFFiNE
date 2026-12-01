@@ -23,6 +23,7 @@ use crate::{
 };
 
 struct MountedEditor {
+    workspace_id: String,
     doc_id: String,
     last_synced_store_rev: u64,
     last_synced_store_sv: Vec<u8>,
@@ -35,9 +36,12 @@ struct MountedEditor {
 /// Manages mounted interactive `Entity<PlaygroundView>` instances across split panes and `PeekView`.
 #[derive(Default)]
 pub struct DesktopEditorHost {
+    pub(crate) workspace_origins: HashMap<String, String>,
     pane_editors: HashMap<PaneId, MountedEditor>,
     peek_editor: Option<MountedEditor>,
     syncing: bool,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) connected_updates: Option<crate::workbench::EditorUpdates>,
 }
 
 fn to_pg_mode(mode: DocViewMode) -> PlaygroundMode {
@@ -50,13 +54,14 @@ fn to_pg_mode(mode: DocViewMode) -> PlaygroundMode {
 fn load_doc_into_playground(
     view: &mut PlaygroundView,
     doc_id: &str,
+    workspace_id: &str,
     source_session: &PageDocSession,
     cx: &mut Context<PlaygroundView>,
 ) -> (u64, Vec<u8>) {
     let update = source_session.encode_update_v1().unwrap_or_default();
     view.edit_document(cx, |doc_state| {
         if let Ok(client_id) = try_random_client_id()
-            && let Ok(mut ws) = WorkspaceSession::new("desktop-shell", client_id)
+            && let Ok(mut ws) = WorkspaceSession::new(workspace_id, client_id)
         {
             let _ = ws.initialize_meta();
             let _ = ws.create_page(doc_id, "", 0);
@@ -154,6 +159,9 @@ impl DesktopEditorHost {
             .values_mut()
             .chain(self.peek_editor.iter_mut())
         {
+            if mounted.workspace_id != store.active_workspace().id {
+                continue;
+            }
             let doc_id = mounted.doc_id.clone();
             let prev_sv = &mounted.last_seen_view_sv;
             let (view_rev, next_sv, maybe_update) = mounted
@@ -190,6 +198,17 @@ impl DesktopEditorHost {
         // 2. Apply view-originated incremental edits into `DesktopDocStore`.
         for (doc_id, bytes) in dirty_updates {
             if store.apply_remote_doc_update(&doc_id, &bytes) {
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(updates) = self.connected_updates.as_mut()
+                    && let Some(entry) = store.get_doc(&doc_id)
+                {
+                    updates.record(
+                        store.active_workspace().id.as_str(),
+                        &doc_id,
+                        &entry.session,
+                        bytes,
+                    );
+                }
                 changed = true;
             }
         }
@@ -200,6 +219,9 @@ impl DesktopEditorHost {
             .values_mut()
             .chain(self.peek_editor.iter_mut())
         {
+            if mounted.workspace_id != store.active_workspace().id {
+                continue;
+            }
             let doc_id = mounted.doc_id.clone();
             if let Some(entry) = store.get_doc(&doc_id)
                 && entry.revision > mounted.last_synced_store_rev
@@ -233,6 +255,7 @@ impl DesktopEditorHost {
     #[allow(clippy::too_many_arguments)]
     fn ensure_mounted_editor(
         slot: &mut Option<MountedEditor>,
+        origin: Option<&str>,
         doc_id: &str,
         pg_mode: PlaygroundMode,
         theme: ThemeMode,
@@ -250,6 +273,7 @@ impl DesktopEditorHost {
         let store_sv = entry.session.encode_state_vector_v1().unwrap_or_default();
 
         if slot.is_none() {
+            let shell = cx.weak_entity();
             let entity = cx.new(|cx| {
                 PlaygroundView::with_options(
                     PlaygroundOptions {
@@ -265,13 +289,34 @@ impl DesktopEditorHost {
                 )
             });
             let (view_rev, view_sv) = entity.update(cx, |view, cx| {
+                view.set_block_link_origin(origin);
                 view.set_embedded_bounds(width, height);
-                load_doc_into_playground(view, doc_id, &entry.session, cx)
+                view.set_block_link_handler(move |target, url, app| {
+                    let shell = shell.clone();
+                    let url = url.to_owned();
+                    app.defer(move |app| {
+                        if shell
+                            .update(app, |shell, cx| shell.open_block_link(target, cx))
+                            .ok()
+                            != Some(true)
+                        {
+                            app.open_url(&url);
+                        }
+                    });
+                });
+                load_doc_into_playground(
+                    view,
+                    doc_id,
+                    &store.active_workspace().id,
+                    &entry.session,
+                    cx,
+                )
             });
             let subscription = cx.observe(&entity, |this: &mut DesktopShellView, _view, cx| {
                 this.sync_editors_from_observer(cx);
             });
             *slot = Some(MountedEditor {
+                workspace_id: store.active_workspace().id.clone(),
                 doc_id: doc_id.to_string(),
                 last_synced_store_rev: entry.revision,
                 last_synced_store_sv: store_sv,
@@ -284,7 +329,8 @@ impl DesktopEditorHost {
         }
 
         let mounted = slot.as_mut()?;
-        let switched_doc = mounted.doc_id != doc_id;
+        let switched_doc =
+            mounted.doc_id != doc_id || mounted.workspace_id != store.active_workspace().id;
         let entity = mounted.entity.clone();
         let prev_store_sv = mounted.last_synced_store_sv.clone();
         let prev_view = (
@@ -292,12 +338,19 @@ impl DesktopEditorHost {
             mounted.last_seen_view_sv.clone(),
         );
         let (new_view_rev, new_view_sv) = entity.update(cx, |view, cx| {
+            view.set_block_link_origin(origin);
             view.set_theme(pg_theme, cx);
             view.set_mode_immediate(pg_mode, cx);
             view.set_readonly_immediate(readonly, cx);
             view.set_embedded_bounds(width, height);
             if switched_doc {
-                load_doc_into_playground(view, doc_id, &entry.session, cx)
+                load_doc_into_playground(
+                    view,
+                    doc_id,
+                    &store.active_workspace().id,
+                    &entry.session,
+                    cx,
+                )
             } else if entry.revision > mounted.last_synced_store_rev {
                 let update = if prev_store_sv.is_empty() {
                     entry.session.encode_update_v1().unwrap_or_default()
@@ -313,6 +366,7 @@ impl DesktopEditorHost {
             }
         });
         if switched_doc {
+            mounted.workspace_id = store.active_workspace().id.clone();
             mounted.doc_id = doc_id.to_string();
         }
         mounted.last_synced_store_rev = entry.revision;
@@ -340,6 +394,9 @@ impl DesktopEditorHost {
         let mut slot = self.pane_editors.remove(&pane_id);
         let res = Self::ensure_mounted_editor(
             &mut slot,
+            self.workspace_origins
+                .get(&store.active_workspace().id)
+                .map(String::as_str),
             doc_id,
             to_pg_mode(mode),
             theme,
@@ -369,6 +426,9 @@ impl DesktopEditorHost {
     ) -> Option<Entity<PlaygroundView>> {
         Self::ensure_mounted_editor(
             &mut self.peek_editor,
+            self.workspace_origins
+                .get(&store.active_workspace().id)
+                .map(String::as_str),
             doc_id,
             PlaygroundMode::Page,
             theme,
@@ -446,6 +506,179 @@ mod tests {
         (platform, app, wh, hw)
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mounted_typing_survives_sidebar_switch_and_reaches_transport_on_tick() {
+        use affine_client::{
+            HostKind, MemoryHostBridge, SqliteSyncHost, SqliteWorkspaceStore, WsHandle,
+        };
+        use affine_store::sync::EngineIoPacket;
+        use blocksuite_playground_doc::{read::BlockContent, session::PageDocSession};
+        use playground::overlays::{ActiveSelection, OverlayEvent};
+        use std::sync::{Arc, Mutex};
+        const URL: &str = "wss://example.com/socket.io/?EIO=4&transport=websocket";
+        const DOC: &str = "doc-arch";
+        const SPACE: &str = "ws-affine-desktop";
+        const BODY: &str = "Typed in the mounted editor. ";
+        for tick in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("desktop-mounted-{}-{tick}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = Arc::new(
+                SqliteWorkspaceStore::open(&dir, "workspace", "local", SPACE)
+                    .await
+                    .unwrap(),
+            );
+            let session = Arc::new(Mutex::new(
+                store
+                    .load_workspace_session(
+                        "test",
+                        41,
+                        HostKind::Native,
+                        "local",
+                        "https://example.com",
+                        1000,
+                    )
+                    .await
+                    .unwrap(),
+            ));
+            let bridge = Arc::new(Mutex::new(MemoryHostBridge::new(HostKind::Native, "test")));
+            let host = SqliteSyncHost::new(
+                store.clone(),
+                bridge.clone(),
+                URL.into(),
+                tokio::runtime::Handle::current(),
+            );
+            let state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+            let (platform, app, window, hw) = open_test_shell(state, 1280, 800);
+            hw.request_frame();
+            platform.run_until_parked();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut tx = Some(tx);
+            let switch = app.update(|cx| {
+                window
+                    .update(cx, |shell, w, cx| {
+                        shell
+                            .connect_workspace(
+                                session.clone(),
+                                host,
+                                1000,
+                                move |res| {
+                                    if let Some(tx) = tx.take() {
+                                        tx.send(res).unwrap();
+                                    }
+                                },
+                                cx,
+                            )
+                            .unwrap();
+                        let pane = shell.state.split.panes[0].id;
+                        shell
+                            .editor_host()
+                            .pane_entity(pane)
+                            .unwrap()
+                            .update(cx, |pg, cx| {
+                                pg.dispatch_overlay(
+                                    OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+                                        "p-1", 0,
+                                    ))),
+                                    w,
+                                    cx,
+                                );
+                                ui::EntityInputHandler::replace_text_in_range(
+                                    pg, None, BODY, w, cx,
+                                );
+                            });
+                        let rect =
+                            w.frame_snapshot().elements["desktop.sidebar.workspace_switcher"]
+                                .bounds;
+                        point(
+                            px(rect.x + rect.width / 2.0),
+                            px(rect.y + rect.height / 2.0),
+                        )
+                    })
+                    .unwrap()
+            });
+            platform.run_until_parked();
+            let read_body = |page: &PageDocSession| {
+                let snap = page.read_page_snapshot().unwrap();
+                let BlockContent::Paragraph { text, .. } = &snap.block("p-1").unwrap().content
+                else {
+                    panic!("expected paragraph")
+                };
+                text.plain.clone()
+            };
+            if tick {
+                {
+                    let mut ws = session.lock().unwrap();
+                    let mut transport = bridge.lock().unwrap();
+                    ws.on_ws_open(&mut *transport, URL, 1000).unwrap();
+                    for frame in [
+                        r#"0{"sid":"engine","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#,
+                        r#"40{"sid":"socket"}"#,
+                    ] {
+                        ws.on_ws_text(&mut *transport, URL, frame, 1000).unwrap();
+                    }
+                    let join = transport
+                        .ws_sent(WsHandle(1))
+                        .unwrap()
+                        .iter()
+                        .find(|f| f.contains("space:join-batch"))
+                        .unwrap();
+                    let ack = join.strip_prefix("42").unwrap().split_once('[').unwrap().0;
+                    let frame = format!(
+                        r#"43{ack}[{{"data":{{"clientId":"test","success":true,"protocolVersion":1}}}}]"#
+                    );
+                    ws.on_ws_text(&mut *transport, URL, &frame, 1000).unwrap();
+                }
+                platform.advance_clock(SqliteSyncHost::INTERVAL);
+                platform.run_until_parked();
+                platform.scheduler().allow_parking();
+                let mut completed = std::pin::pin!(async {
+                    rx.await.unwrap().unwrap();
+                });
+                assert!(ui::Scheduler::block(
+                    platform.scheduler().as_ref(),
+                    None,
+                    completed.as_mut(),
+                    None
+                ));
+                let mut peer = PageDocSession::new(DOC, 42).unwrap();
+                for frame in bridge.lock().unwrap().ws_sent(WsHandle(1)).unwrap() {
+                    if let Some((_, body)) = frame.split_once('[') {
+                        let data: serde_json::Value =
+                            serde_json::from_str(&format!("[{body}")).unwrap();
+                        if data[0] == "space:push-doc-update" && data[1]["docId"] == DOC {
+                            let payload = data[1]["update"].as_str().unwrap();
+                            let EngineIoPacket::Binary(bytes) =
+                                EngineIoPacket::decode_text(&format!("b{payload}")).unwrap()
+                            else {
+                                panic!("expected binary update")
+                            };
+                            peer.apply_remote_update_v1(&bytes).unwrap();
+                        }
+                    }
+                }
+                assert!(read_body(&peer).starts_with(BODY));
+            }
+            hw.simulate_click(switch);
+            platform.run_until_parked();
+            app.update(|cx| {
+                window
+                    .update(cx, |shell, _, _| {
+                        assert_ne!(shell.state.store.active_workspace().id, SPACE)
+                    })
+                    .unwrap()
+            });
+            store.close().await;
+            let reopened = SqliteWorkspaceStore::open(&dir, "workspace", "local", SPACE)
+                .await
+                .unwrap();
+            let page = reopened.load_doc_session(DOC, 43).await.unwrap().unwrap();
+            assert!(read_body(&page).starts_with(BODY));
+            reopened.close().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn short_window_contains_peek_close_and_split_actions() {
         let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-11-28");
@@ -469,6 +702,182 @@ mod tests {
             })
             .unwrap()
         });
+    }
+
+    #[test]
+    fn copied_code_links_open_their_workspace_document_and_block() {
+        use playground::overlays::{ActiveSelection, OverlayEvent};
+        use y_octo::{Any, TextAttributes};
+        const DOC: &str = "doc-arch";
+        const BLOCK: &str = "code &/行";
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+        state.store.switch_workspace(1);
+        let mut other = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+        state
+            .store
+            .docs
+            .insert(DOC.into(), other.store.docs.remove(DOC).unwrap());
+        for index in [1, 0] {
+            state.store.switch_workspace(index);
+            let entry = state.store.docs.get_mut(DOC).unwrap();
+            for n in 0..24 {
+                entry
+                    .session
+                    .add_block(
+                        &format!("body-{n}"),
+                        BlockSpec::Paragraph {
+                            paragraph_type: ParagraphType::Text,
+                            text: format!("Line {n}"),
+                        },
+                        Some(&entry.note_id),
+                        None,
+                        1,
+                    )
+                    .unwrap();
+            }
+            entry
+                .session
+                .add_block(
+                    BLOCK,
+                    BlockSpec::Code {
+                        language: Some("rust".into()),
+                        text: format!("// workspace {index}"),
+                        caption: String::new(),
+                    },
+                    Some(&entry.note_id),
+                    None,
+                    2,
+                )
+                .unwrap();
+        }
+        let (platform, app, wh, hw) = open_test_shell(state, 1280, 680);
+        let frame = || {
+            hw.request_frame();
+            platform.run_until_parked();
+            platform.advance_clock(std::time::Duration::from_millis(200));
+            hw.request_frame();
+        };
+        let click = |id: &str| {
+            frame();
+            let b = app.update(|cx| {
+                wh.update(cx, |_, w, _| w.frame_snapshot().elements[id].bounds)
+                    .unwrap()
+            });
+            hw.simulate_click(point(px(b.x + b.width * 0.5), px(b.y + b.height * 0.5)));
+            platform.run_until_parked();
+        };
+        let mut links = Vec::new();
+        for index in [0, 1] {
+            app.update(|cx| {
+                wh.update(cx, |shell, _, cx| {
+                    shell.state.store.switch_workspace(index);
+                    cx.notify();
+                })
+                .unwrap()
+            });
+            frame();
+            app.update(|cx| {
+                wh.update(cx, |shell, w, cx| {
+                    let workspace_id = &shell.state.store.active_workspace().id;
+                    let pane = shell
+                        .editor_host()
+                        .pane_entity(shell.state.split.active().id)
+                        .unwrap();
+                    pane.update(cx, |pg, cx| {
+                        assert_eq!(pg.document().workspace.room(), workspace_id);
+                        pg.dispatch_overlay(
+                            OverlayEvent::ToggleCodeMoreMenu {
+                                block_id: BLOCK.into(),
+                                anchor: playground::block_flow::FlowRect::new(
+                                    320.0, 120.0, 28.0, 28.0,
+                                ),
+                            },
+                            w,
+                            cx,
+                        );
+                    });
+                })
+                .unwrap()
+            });
+            click("overlay.code_more_menu.copy_block_link");
+            links.push(app.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap()));
+        }
+        assert_ne!(links[0], links[1]);
+        for (index, link) in links.iter().enumerate() {
+            app.update(|cx| {
+                wh.update(cx, |shell, _, cx| {
+                    let source = shell
+                        .state
+                        .create_new_doc(affine_store::directory::DocMode::Page);
+                    let entry = shell.state.store.docs.get_mut(&source).unwrap();
+                    entry
+                        .session
+                        .add_block(
+                            "source",
+                            BlockSpec::Paragraph {
+                                paragraph_type: ParagraphType::Text,
+                                text: "Open code".into(),
+                            },
+                            Some(&entry.note_id),
+                            None,
+                            3,
+                        )
+                        .unwrap();
+                    entry
+                        .session
+                        .format_text(
+                            "source",
+                            "prop:text",
+                            0,
+                            9,
+                            TextAttributes::from([("link".into(), Any::String(link.clone()))]),
+                            4,
+                        )
+                        .unwrap();
+                    cx.notify();
+                })
+                .unwrap()
+            });
+            frame();
+            app.update(|cx| {
+                wh.update(cx, |shell, w, cx| {
+                    let pane = shell.state.split.active();
+                    assert_ne!(pane.active_route().doc_id(), Some(DOC));
+                    let editor = shell.editor_host().pane_entity(pane.id).unwrap();
+                    editor.update(cx, |pg, cx| {
+                        pg.dispatch_overlay(
+                            OverlayEvent::SetSelection(Some(ActiveSelection::caret("source", 2))),
+                            w,
+                            cx,
+                        )
+                    });
+                })
+                .unwrap()
+            });
+            click("overlay.link_popup.open");
+            frame();
+            app.update(|cx| {
+                wh.update(cx, |shell, w, cx| {
+                    assert_eq!(shell.state.store.active_workspace_idx, index);
+                    let pane = shell.state.split.active();
+                    assert_eq!(pane.active_route().doc_id(), Some(DOC));
+                    let entity = shell.editor_host().pane_entity(pane.id).unwrap();
+                    let pg = entity.read(cx);
+                    assert_eq!(
+                        pg.document().workspace.room(),
+                        shell.state.store.workspaces[index].id
+                    );
+                    assert_eq!(pg.active_page_id(), Some(DOC));
+                    assert!(pg.scroll_offset() > 0.0);
+                    assert!(
+                        w.frame_snapshot()
+                            .elements
+                            .contains_key(&format!("page.block.{BLOCK}"))
+                    );
+                })
+                .unwrap()
+            });
+        }
     }
 
     #[test]

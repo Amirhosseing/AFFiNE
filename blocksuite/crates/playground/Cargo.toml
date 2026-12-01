@@ -32,6 +32,8 @@ async-channel.workspace = true
 blocksuite-editor = { path = "../editor", default-features = false }
 blocksuite-playground-doc = { path = "../doc", default-features = false }
 image.workspace = true
+percent-encoding = "2.3"
+url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

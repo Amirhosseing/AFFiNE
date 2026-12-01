@@ -3,6 +3,8 @@
 
 #[cfg(not(target_family = "wasm"))]
 mod connected_workspace;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use connected_workspace::EditorUpdates;
 mod topbar;
 
 use ui::{
@@ -25,6 +27,7 @@ use crate::{
 pub struct DesktopShellView {
     pub state: DesktopAppState,
     editor_host: DesktopEditorHost,
+    pending_block: Option<playground::BlockLink>,
     focus_handle: FocusHandle,
     #[cfg(not(target_family = "wasm"))]
     connection: Option<connected_workspace::ConnectedWorkspace>,
@@ -35,6 +38,7 @@ impl DesktopShellView {
         Self {
             state,
             editor_host: DesktopEditorHost::new(),
+            pending_block: None,
             #[cfg(not(target_family = "wasm"))]
             connection: None,
             focus_handle: cx.focus_handle(),
@@ -56,6 +60,51 @@ impl DesktopShellView {
     /// Synchronize live CRDT edits across all mounted `Entity<PlaygroundView>` panes.
     pub fn sync_editors(&mut self, cx: &mut Context<Self>) {
         self.editor_host.sync_all(&mut self.state.store, cx);
+    }
+
+    pub(crate) fn open_block_link(
+        &mut self,
+        target: playground::BlockLink,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let store = &mut self.state.store;
+        let Some(index) = store
+            .workspaces
+            .iter()
+            .position(|ws| ws.id == target.workspace_id)
+        else {
+            return false;
+        };
+        if target.origin
+            != self
+                .editor_host
+                .workspace_origins
+                .get(&target.workspace_id)
+                .cloned()
+                .unwrap_or_else(playground::default_block_link_origin)
+        {
+            return false;
+        }
+        self.editor_host.sync_all(store, cx);
+        let previous = store.active_workspace_idx;
+        store.switch_workspace(index);
+        if store.active_workspace_idx != index
+            || store.ensure_doc_hydrated(&target.doc_id) != Ok(true)
+        {
+            store.switch_workspace(previous);
+            return false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if previous != index && self.disconnect_workspace().is_err() {
+            self.state.store.switch_workspace(previous);
+            return false;
+        }
+        self.state.peek_view.close();
+        self.state.open_doc_in_active_pane(&target.doc_id);
+        self.state.split.active_mut().set_mode(DocViewMode::Page);
+        self.pending_block = Some(target);
+        cx.notify();
+        true
     }
 
     fn handle_key_down(
@@ -399,6 +448,15 @@ impl Render for DesktopShellView {
                 pane_body_h,
                 cx,
             );
+            if idx == self.state.split.active_pane
+                && let Some(target) = self.pending_block.take()
+                && target.workspace_id == self.state.store.active_workspace().id
+                && self.state.split.panes[idx].active_route().doc_id()
+                    == Some(target.doc_id.as_str())
+                && let Some(editor) = self.editor_host.pane_entity(self.state.split.panes[idx].id)
+            {
+                editor.update(cx, |view, cx| view.reveal_linked_block(target.block_id, cx));
+            }
             pane_origin_x += pane_w;
 
             let mut pane_el = div()

@@ -40,7 +40,16 @@ mod tests {
         options: PlaygroundOptions,
         build: impl FnOnce(&mut DocState),
     ) -> Session {
-        let session = open_with_options(1280, height, options);
+        open_at(1280, height, options, build)
+    }
+
+    fn open_at(
+        width: u32,
+        height: u32,
+        options: PlaygroundOptions,
+        build: impl FnOnce(&mut DocState),
+    ) -> Session {
+        let session = open_with_options(width, height, options);
         let mut state = DocState::new("embed-views-tables", 94).unwrap();
         state
             .workspace
@@ -116,6 +125,466 @@ mod tests {
         match value {
             Any::Object(map) => map.get(key).cloned(),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn code_menu_copies_fenced_markdown_and_the_encoded_block_link() {
+        let session = open_page(800, Default::default(), |state| {
+            add(
+                home(state),
+                "code&example",
+                BlockSpec::Code {
+                    language: Some("rust".into()),
+                    text: "// ```".into(),
+                    caption: String::new(),
+                },
+            );
+        });
+        for (action, expected) in [
+            ("copy_markdown", "````rust\n// ```\n````".to_owned()),
+            (
+                "copy_block_link",
+                "https://app.affine.pro/workspace/embed-views-tables/doc%3Ahome?blockIds=code%26example".to_owned(),
+            ),
+        ] {
+            session.overlay(OverlayEvent::ToggleCodeMoreMenu {
+                block_id: "code&example".into(),
+                anchor: crate::block_flow::FlowRect::new(400.0, 200.0, 28.0, 28.0),
+            });
+            session.click(
+                &session.settle(),
+                &format!("overlay.code_more_menu.{action}"),
+            );
+            assert_eq!(
+                session
+                    .app
+                    .update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                Some(expected)
+            );
+            assert!(
+                !session
+                    .settle()
+                    .elements
+                    .contains_key("overlay.code_more_menu")
+            );
+        }
+    }
+
+    fn scroll_toolbar_to_end(session: &Session, id: &str) -> ui::FrameSnapshot {
+        let frame = session.settle();
+        let bar = element(&frame, id).bounds;
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                position: ui::point(
+                    ui::px(bar.x + bar.width * 0.4),
+                    ui::px(bar.y + bar.height * 0.5),
+                ),
+                delta: ui::ScrollDelta::Pixels(ui::point(ui::px(-400.0), ui::px(0.0))),
+                modifiers: Default::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                source: ui::ScrollSource::Pointer,
+            }));
+        session.settle()
+    }
+
+    #[test]
+    fn embed_more_stays_visible_in_narrow_windows_and_docks_on_touch() {
+        use crate::FormFactor;
+        for width in [360, 390] {
+            for form_factor in [FormFactor::Desktop, FormFactor::Phone] {
+                let session = open_at(
+                    width,
+                    800,
+                    PlaygroundOptions {
+                        form_factor,
+                        ..Default::default()
+                    },
+                    |state| {
+                        add(
+                            home(state),
+                            "linked",
+                            BlockSpec::EmbedLinkedDoc {
+                                page_id: "a-long-document-title".into(),
+                                style: "horizontal".into(),
+                                caption: String::new(),
+                            },
+                        );
+                    },
+                );
+                session.overlay(OverlayEvent::SelectBlock("linked".into()));
+                let frame = session.settle();
+                let more = element(&frame, "overlay.embed_toolbar.more").bounds;
+                assert!(more.x >= 8.0 && more.x + more.width <= width as f32 - 8.0);
+                if form_factor == FormFactor::Phone {
+                    assert!(
+                        more.width >= 44.0 && more.height >= 44.0 && more.y > 700.0,
+                        "{more:?}"
+                    );
+                    assert!(!frame.elements.contains_key("overlay.keyboard_toolbar"));
+                }
+                let frame = scroll_toolbar_to_end(&session, "overlay.embed_toolbar");
+                let caption = element(&frame, "overlay.embed_toolbar.caption").bounds;
+                assert!(
+                    caption.x >= 8.0 && caption.x + caption.width <= more.x,
+                    "{caption:?} {more:?}"
+                );
+                assert_eq!(element(&frame, "overlay.embed_toolbar.more").bounds, more);
+                session.click(&frame, "overlay.embed_toolbar.more");
+                assert!(
+                    session
+                        .settle()
+                        .elements
+                        .contains_key("overlay.embed_toolbar.more_menu")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_submenus_align_with_their_buttons_in_both_directions() {
+        let session = open_page(800, Default::default(), |state| {
+            let page = home(state);
+            add(page, "p", paragraph("Selected text"));
+            add(
+                page,
+                "bm",
+                BlockSpec::Bookmark {
+                    url: "https://example.com/".into(),
+                    title: None,
+                    description: None,
+                },
+            );
+            add(
+                page,
+                "embed",
+                BlockSpec::EmbedLinkedDoc {
+                    page_id: "doc".into(),
+                    style: "horizontal".into(),
+                    caption: String::new(),
+                },
+            );
+            add(
+                page,
+                "callout",
+                BlockSpec::Callout {
+                    icon: "💡".into(),
+                    background_color: None,
+                },
+            );
+        });
+        for direction in [ui::Direction::Ltr, ui::Direction::Rtl] {
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |_, window, cx| {
+                        window.set_root_layout_direction(direction);
+                        cx.notify();
+                    })
+                    .unwrap()
+            });
+            for (block, toolbar, trigger, submenu) in [
+                ("p", "format_toolbar", "turn_into", "turn_into_menu"),
+                ("p", "format_toolbar", "align", "align_menu"),
+                ("bm", "bookmark_toolbar", "card", "view_menu"),
+                ("bm", "bookmark_toolbar", "style", "style_menu"),
+                ("embed", "embed_toolbar", "view", "view_menu"),
+                ("embed", "embed_toolbar", "style", "style_menu"),
+                ("callout", "callout_toolbar", "color", "color_menu"),
+            ] {
+                if block == "p" {
+                    session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection {
+                        block_id: block.into(),
+                        start_utf16: 0,
+                        end_utf16: 5,
+                    })));
+                } else {
+                    session.overlay(OverlayEvent::SelectBlock(block.into()));
+                }
+                let button_id = format!("overlay.{toolbar}.{trigger}");
+                let frame = session.settle();
+                let button = element(&frame, &button_id).bounds;
+                session.click(&frame, &button_id);
+                let frame = session.settle();
+                let menu = element(&frame, &format!("overlay.{toolbar}.{submenu}")).bounds;
+                let start = if direction.is_rtl() {
+                    button.x + button.width - menu.width
+                } else {
+                    button.x
+                };
+                assert!(
+                    (menu.x - start.clamp(8.0, 1280.0 - menu.width - 8.0)).abs() <= 1.0,
+                    "{direction:?} {trigger} {button:?} {menu:?}"
+                );
+                session.headless.simulate_click(ui::point(
+                    ui::px(button.x + button.width / 2.0),
+                    ui::px(button.y + button.height / 2.0),
+                ));
+                session.platform.run_until_parked();
+            }
+        }
+    }
+
+    #[test]
+    fn callout_icon_picker_hides_an_open_text_selection_toolbar() {
+        let session = open_page(800, Default::default(), |state| {
+            let page = home(state);
+            add(page, "p", paragraph("Selected text"));
+            add(
+                page,
+                "callout",
+                BlockSpec::Callout {
+                    icon: "💡".into(),
+                    background_color: None,
+                },
+            );
+        });
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection {
+            block_id: "p".into(),
+            start_utf16: 0,
+            end_utf16: 5,
+        })));
+        assert!(
+            session
+                .settle()
+                .elements
+                .contains_key("overlay.format_toolbar")
+        );
+        session.overlay(OverlayEvent::CalloutAction {
+            block_id: "callout".into(),
+            action: crate::overlays::CalloutAction::ToggleIconPicker,
+        });
+        let frame = session.settle();
+        assert!(frame.elements.contains_key("overlay.callout_icon_picker"));
+        assert!(!frame.elements.contains_key("overlay.format_toolbar"));
+    }
+
+    #[test]
+    fn attachment_name_and_download_use_the_selected_file() {
+        use ui::EntityInputHandler;
+        let session = open_page(800, Default::default(), |state| {
+            state
+                .blobs
+                .insert("content".into(), std::sync::Arc::new(b"sample".to_vec()));
+            add(
+                home(state),
+                "file",
+                BlockSpec::Attachment {
+                    name: "original.txt".into(),
+                    size: 6,
+                    mime_type: "text/plain".into(),
+                    source_id: "content".into(),
+                    embed: false,
+                    caption: String::new(),
+                },
+            );
+            add(
+                home(state),
+                "missing",
+                BlockSpec::Attachment {
+                    name: "missing.txt".into(),
+                    size: 7,
+                    mime_type: "text/plain".into(),
+                    source_id: "absent".into(),
+                    embed: false,
+                    caption: String::new(),
+                },
+            );
+        });
+        session.overlay(OverlayEvent::SelectBlock("file".into()));
+        let frame = session.settle();
+        assert!(
+            !frame
+                .elements
+                .contains_key("overlay.attachment_toolbar.download")
+        );
+        session.click(&frame, "overlay.attachment_toolbar.rename");
+        session.settle();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, w, cx| {
+                    v.replace_text_in_range(Some(0..12), "notes.txt", w, cx);
+                })
+                .unwrap()
+        });
+        session.key("enter");
+        let sink: Rc<RefCell<Vec<DownloadedBlob>>> = Rc::default();
+        let received = sink.clone();
+        session.view(|v, cx| {
+            v.set_on_blob_download(Some(Box::new(move |blob| received.borrow_mut().push(blob))));
+            cx.notify();
+        });
+        assert!(
+            matches!(session.node("file").unwrap().content, BlockContent::Attachment {name, ..} if name == "notes.txt")
+        );
+        session.overlay(OverlayEvent::SelectBlock("missing".into()));
+        let missing = session.settle();
+        assert!(
+            missing
+                .elements
+                .contains_key("overlay.attachment_toolbar.rename")
+        );
+        assert!(
+            !missing
+                .elements
+                .contains_key("overlay.attachment_toolbar.download")
+        );
+        session.overlay(OverlayEvent::SelectBlock("file".into()));
+        session.click(&session.settle(), "overlay.attachment_toolbar.download");
+        let files = sink.borrow();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "notes.txt");
+        assert_eq!(files[0].bytes, b"sample");
+    }
+
+    #[test]
+    fn table_more_commits_preedit_and_edits_the_focused_axis() {
+        use ui::EntityInputHandler;
+        for (column, width) in [(false, 360), (true, 210)] {
+            let session = open_at(
+                width,
+                800,
+                PlaygroundOptions {
+                    form_factor: crate::FormFactor::Phone,
+                    ..Default::default()
+                },
+                |state| {
+                    add(home(state), "t", table(&[["a", "b"], ["c", "d"]]));
+                },
+            );
+            let before = table_data(&session);
+            let row = before.rows[0].row_id.clone();
+            let col = before.columns[0].column_id.clone();
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.focus_table_cell("t".into(), row.clone(), col.clone(), None, w, cx);
+                        v.replace_and_mark_text_in_range(None, "編", None, w, cx);
+                    })
+                    .unwrap()
+            });
+            let frame = scroll_toolbar_to_end(&session, "overlay.table_toolbar");
+            let more = element(&frame, "overlay.table_toolbar.more").bounds;
+            assert!(more.x >= 0.0 && more.x + more.width <= width as f32);
+            session.click(&frame, "overlay.table_toolbar.more");
+            let frame = session.settle();
+            assert!(
+                table_data(&session).cells[&(row, col)]
+                    .text
+                    .plain
+                    .contains('編')
+            );
+            if column {
+                session.click(&frame, "overlay.table_toolbar.column");
+            }
+            session.click(
+                &session.settle(),
+                "overlay.table_toolbar.axis_menu.insert_after",
+            );
+            let result = table_data(&session);
+            assert_eq!(
+                (result.rows.len(), result.columns.len()),
+                if column { (2, 3) } else { (3, 2) }
+            );
+        }
+    }
+
+    #[test]
+    fn landscape_keyboard_leaves_table_axis_actions_scrollable_above_the_bar() {
+        for (column, inset) in [(false, 150.0), (true, 150.0), (false, 19.0)] {
+            let session = open_at(
+                568,
+                320,
+                PlaygroundOptions {
+                    form_factor: crate::FormFactor::Phone,
+                    ..Default::default()
+                },
+                |state| add(home(state), "t", table(&[["a", "b"], ["c", "d"]])),
+            );
+            let before = table_data(&session);
+            let row = before.rows[0].row_id.clone();
+            let col = before.columns[0].column_id.clone();
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.focus_table_cell("t".into(), row.clone(), col.clone(), None, w, cx);
+                        ui::EntityInputHandler::replace_and_mark_text_in_range(
+                            v, None, "編", None, w, cx,
+                        );
+                        v.set_host_ime_bottom(inset);
+                        cx.notify();
+                    })
+                    .unwrap()
+            });
+            session.click(&session.settle(), "overlay.table_toolbar.more");
+            if column {
+                session.click(&session.settle(), "overlay.table_toolbar.column");
+            }
+            let frame = session.settle();
+            let bar = element(&frame, "overlay.table_toolbar").bounds;
+            let panel = element(&frame, "overlay.table_toolbar.axis_menu.viewport").bounds;
+            assert!(bar.y + bar.height <= 320.0 - inset, "{bar:?}");
+            assert!(
+                panel.height > 0.0 && panel.y + panel.height <= bar.y - 8.0,
+                "{panel:?} {bar:?}"
+            );
+            let delete = "overlay.table_toolbar.axis_menu.delete";
+            assert!(
+                frame
+                    .elements
+                    .get(delete)
+                    .is_none_or(|row| row.bounds.y >= panel.y + panel.height)
+            );
+            let x = panel.x + panel.width * 0.5;
+            if column {
+                for id in 1..=16 {
+                    for (phase, y) in [
+                        (ui::TouchPhase::Started, panel.y + panel.height - 10.0),
+                        (ui::TouchPhase::Moved, panel.y + panel.height * 0.6),
+                        (ui::TouchPhase::Moved, panel.y + 10.0),
+                        (ui::TouchPhase::Ended, panel.y + 10.0),
+                    ] {
+                        session
+                            .headless
+                            .dispatch_input(ui::PlatformInput::Touch(ui::TouchEvent {
+                                id: ui::TouchId(id),
+                                phase,
+                                position: ui::point(ui::px(x), ui::px(y)),
+                                predicted_position: None,
+                                force: None,
+                            }));
+                    }
+                    session.frame();
+                }
+            } else {
+                session
+                    .headless
+                    .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                        position: ui::point(ui::px(x), ui::px(panel.y + panel.height * 0.5)),
+                        delta: ui::ScrollDelta::Pixels(ui::point(ui::px(0.0), ui::px(-400.0))),
+                        modifiers: Default::default(),
+                        touch_phase: ui::TouchPhase::Moved,
+                        source: ui::ScrollSource::Pointer,
+                    }));
+            }
+            let frame = session.settle();
+            let last = element(&frame, delete).bounds;
+            assert!(
+                last.y >= panel.y && last.y + last.height <= panel.y + panel.height,
+                "{last:?} {panel:?}"
+            );
+            session.click(&frame, delete);
+            let result = table_data(&session);
+            assert_eq!(result.rows.iter().any(|r| r.row_id == row), column);
+            assert_eq!(result.columns.iter().any(|c| c.column_id == col), !column);
+            assert_eq!(
+                (result.rows.len(), result.columns.len()),
+                if column { (2, 1) } else { (1, 2) }
+            );
         }
     }
 

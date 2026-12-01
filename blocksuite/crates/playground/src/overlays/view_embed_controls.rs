@@ -1,3 +1,4 @@
+use blocksuite_playground_doc::read::{BlockContent, BlockNode};
 use ui::{Context, Window};
 
 #[cfg(target_arch = "wasm32")]
@@ -8,7 +9,8 @@ use crate::{
 };
 
 use super::{
-    BlockMenuAction, DocEdit, ImageResizeSide, ImageToolbarAction, OverlayEvent, find_parent,
+    AttachmentToolbarAction, BlockMenuAction, DocEdit, ImageResizeSide, ImageToolbarAction,
+    OverlayEvent, find_parent,
 };
 
 fn sniff_image_mime_and_ext(bytes: &[u8]) -> (&'static str, &'static str) {
@@ -34,6 +36,13 @@ fn sniff_image_mime_and_ext(bytes: &[u8]) -> (&'static str, &'static str) {
 }
 
 impl PlaygroundView {
+    pub(super) fn toolbar_can_download(&self, attachment: Option<&BlockNode>) -> bool {
+        match attachment.map(|node| &node.content) {
+            Some(BlockContent::Attachment { source_id, .. }) => self.can_download_blob(source_id),
+            _ => self.images.can_deliver_downloads(),
+        }
+    }
+
     /// Reset whole-block selection state (`block_selection`, anchor/focus, and return-caret state)
     /// without firing extra platform input notifications when a higher-level handler already owns them.
     pub(crate) fn clear_block_selection_fields(&mut self) {
@@ -212,7 +221,7 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> blocksuite_playground_doc::DocResult {
-        use blocksuite_playground_doc::{DocError, read::BlockContent, schema::BlockSpec};
+        use blocksuite_playground_doc::{DocError, schema::BlockSpec};
 
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
             return Ok(());
@@ -341,12 +350,10 @@ impl PlaygroundView {
 
     pub(crate) fn first_note_child_id(&self) -> Option<String> {
         let root = self.snapshot.as_ref()?.root.as_ref()?;
-        let note = root.children.iter().find(|c| {
-            matches!(
-                c.content,
-                blocksuite_playground_doc::read::BlockContent::Note { .. }
-            )
-        })?;
+        let note = root
+            .children
+            .iter()
+            .find(|c| matches!(c.content, BlockContent::Note { .. }))?;
         note.children.first().map(|c| c.id.clone())
     }
 
@@ -510,7 +517,7 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind, TextAlign};
+        use blocksuite_playground_doc::read::{ExternalEmbedKind, TextAlign};
 
         match event {
             OverlayEvent::SelectImageBlock(block_id) => {
@@ -592,6 +599,34 @@ impl PlaygroundView {
                 self.flow.image_resize_preview = Some((block_id.clone(), start_w, start_h));
                 self.env_rev += 1;
                 self.set_block_selection(vec![block_id.clone()], false, window, cx);
+                true
+            }
+            OverlayEvent::AttachmentToolbarAction {
+                block_id,
+                action: AttachmentToolbarAction::Rename,
+            } => {
+                if !self.page_readonly
+                    && let Some(BlockContent::Attachment { name, .. }) = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.block(block_id))
+                        .map(|n| &n.content)
+                {
+                    self.overlays.open_attachment_name_prompt(
+                        block_id.clone(),
+                        name.clone(),
+                        self.now_ms(cx),
+                    );
+                    self.editor_focus.focus(window, cx);
+                    cx.notify();
+                }
+                true
+            }
+            OverlayEvent::AttachmentToolbarAction {
+                block_id,
+                action: AttachmentToolbarAction::Download,
+            } => {
+                self.download_media_block(block_id, cx);
                 true
             }
             OverlayEvent::ImageToolbarAction { block_id, action } => {

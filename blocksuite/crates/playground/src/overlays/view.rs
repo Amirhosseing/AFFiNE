@@ -73,7 +73,8 @@ impl PlaygroundView {
             is_touch: self.is_touch_host(),
             focused_code_block,
             selected_image_block,
-            can_download_blobs: self.images.can_deliver_downloads(),
+            can_download_blobs: self
+                .toolbar_can_download(selected_attachment_block.and_then(|id| snapshot.block(id))),
             selected_attachment_block,
             selected_bookmark_block,
             selected_embed_block,
@@ -643,8 +644,7 @@ impl PlaygroundView {
             self.link_hover_pending = None;
             self.link_hover_timer = None;
             self.overlays.close_link_popup(now_ms);
-            self.last_opened_link_url = Some(clean.clone());
-            cx.open_url(&clean);
+            self.open_editor_url(clean, cx);
             cx.notify();
             return;
         }

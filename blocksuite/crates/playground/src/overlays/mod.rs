@@ -68,6 +68,18 @@ pub use view_share_ingest::{SharedNoteBlockItem, SharedNoteBlockKind};
 pub(crate) use view_table_cell::InlineTargetEnd;
 
 impl OverlayHost for crate::PlaygroundView {
+    fn block_url(&self, doc_id: &str, block_id: &str) -> String {
+        crate::BlockLink::url(
+            &self
+                .block_link_origin
+                .clone()
+                .unwrap_or_else(crate::default_block_link_origin),
+            self.document().workspace.room(),
+            doc_id,
+            block_id,
+        )
+    }
+
     fn dispatch_overlay(
         &mut self,
         event: OverlayEvent,

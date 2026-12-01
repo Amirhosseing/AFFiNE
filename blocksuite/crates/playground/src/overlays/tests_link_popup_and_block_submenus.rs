@@ -26,7 +26,11 @@ mod tests {
 
     /// A page with a note `n` whose blocks `build` adds.
     fn open_page(build: impl FnOnce(&mut PageDocSession)) -> Session {
-        let session = open(1280, 800, PlaygroundTheme::Light);
+        open_page_at(1280, build)
+    }
+
+    fn open_page_at(width: u32, build: impl FnOnce(&mut PageDocSession)) -> Session {
+        let session = open(width, 800, PlaygroundTheme::Light);
         let mut state = DocState::new("link-popup-submenus", 93).unwrap();
         state
             .workspace
@@ -88,6 +92,104 @@ mod tests {
             4,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn long_link_actions_fit_and_submenus_align_to_their_buttons() {
+        for width in [320, 360, 960] {
+            for direction in [ui::Direction::Ltr, ui::Direction::Rtl] {
+                let session = open_page_at(width, |page| {
+                    linked_paragraph(
+                        page,
+                        "link",
+                        "Read the guide",
+                        (9, 5),
+                        "https://editor-handbook.example.com/keyboard-shortcuts",
+                    );
+                });
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |_, window, cx| {
+                            window.set_root_layout_direction(direction);
+                            cx.notify();
+                        })
+                        .unwrap()
+                });
+                session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+                    "link", 11,
+                ))));
+                let frame = session.settle();
+                for action in ["open", "edit", "more"] {
+                    let bounds = element(&frame, &format!("overlay.link_popup.{action}")).bounds;
+                    assert!(
+                        bounds.x >= 8.0 && bounds.x + bounds.width <= width as f32 - 8.0,
+                        "{width} {direction:?} {action}: {bounds:?}"
+                    );
+                }
+                for action in ["view", "more"] {
+                    let trigger = format!("overlay.link_popup.{action}");
+                    session.click(&session.settle(), &trigger);
+                    let frame = session.settle();
+                    let button = element(&frame, &trigger).bounds;
+                    let menu = element(&frame, &format!("{trigger}_menu")).bounds;
+                    let start = if direction.is_rtl() {
+                        button.x + button.width - menu.width
+                    } else {
+                        button.x
+                    };
+                    let expected = start.clamp(8.0, width as f32 - menu.width - 8.0);
+                    assert!(
+                        (menu.x - expected).abs() <= 1.0,
+                        "{action} {width} {direction:?} {button:?} {menu:?}"
+                    );
+                    session.click(&frame, &trigger);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_an_extra_narrow_link_popup_reveals_more() {
+        let session = open_page_at(240, |page| {
+            linked_paragraph(
+                page,
+                "link",
+                "Open guide",
+                (5, 5),
+                "https://example.com/handbook/",
+            );
+        });
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "link", 7,
+        ))));
+        let frame = session.settle();
+        let bar = element(&frame, "overlay.link_popup").bounds;
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                position: ui::point(
+                    ui::px(bar.x + bar.width / 2.0),
+                    ui::px(bar.y + bar.height / 2.0),
+                ),
+                delta: ui::ScrollDelta::Pixels(ui::point(ui::px(-200.0), ui::px(0.0))),
+                modifiers: Default::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                source: ui::ScrollSource::Pointer,
+            }));
+        let frame = session.settle();
+        let more = element(&frame, "overlay.link_popup.more").bounds;
+        assert!(
+            more.x >= bar.x && more.x + more.width <= bar.x + bar.width,
+            "{more:?} {bar:?}"
+        );
+        session.click(&frame, "overlay.link_popup.more");
+        assert!(
+            session
+                .settle()
+                .elements
+                .contains_key("overlay.link_popup.more_menu")
+        );
     }
 
     #[test]

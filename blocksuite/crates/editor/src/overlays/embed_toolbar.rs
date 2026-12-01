@@ -88,8 +88,13 @@ impl Overlays {
             BookmarkCardStyle::from_wire(node.props.get("prop:style").and_then(|v| v.as_str()));
         let block_id_owned = block_id.to_string();
         let vp = scene.popover_viewport();
-        let btn = TOOLBAR_CHROME_BTN;
-        let group_gap = TOOLBAR_CHROME_GAP;
+        let touch = scene.is_touch || scene.form_factor.is_touch_form_factor();
+        let btn = if touch { 44.0 } else { TOOLBAR_CHROME_BTN };
+        let group_gap = if touch || vp.w < 460.0 {
+            2.0
+        } else {
+            TOOLBAR_CHROME_GAP
+        };
         let sep_w = TOOLBAR_SEP_SLOT;
         let hover = palette.hover;
 
@@ -144,23 +149,28 @@ impl Overlays {
         let inner_w =
             items_total + seps as f32 * sep_w + slots.saturating_sub(1) as f32 * group_gap;
         let chrome_x = 2.0 * (TOOLBAR_CHROME_PX + TOOLBAR_CHROME_BORDER);
-        let max_w = (vp.w - 2.0 * POPOVER_EDGE_MARGIN).max(200.0);
+        let max_w = (vp.w - 2.0 * POPOVER_EDGE_MARGIN).max(1.0);
         let width = (inner_w + chrome_x).min(max_w).round();
-        let height = (TOOLBAR_CHROME_HEIGHT + 2.0 * TOOLBAR_CHROME_BORDER).round();
+        let height = btn.max(TOOLBAR_CHROME_HEIGHT) + 2.0 * TOOLBAR_CHROME_BORDER;
 
-        let placed = place_popover(
-            scene.world_to_screen(&block_world),
-            (width, height),
-            vp,
-            Placement::AboveStart,
-            TOOLBAR_CHROME_OFFSET,
-            POPOVER_EDGE_MARGIN,
-        );
-        self.embed_toolbar_rect = Some(placed.rect);
+        let rect = if touch {
+            super::helpers::place_touch_docked_toolbar(vp, width, height)
+        } else {
+            place_popover(
+                scene.world_to_screen(&block_world),
+                (width, height),
+                vp,
+                Placement::AboveStart,
+                TOOLBAR_CHROME_OFFSET,
+                POPOVER_EDGE_MARGIN,
+            )
+            .rect
+        };
+        self.embed_toolbar_rect = Some(rect);
 
         let mut groups: Vec<Vec<AnyElement>> = Vec::new();
-        let mut cursor_x = placed.rect.x + TOOLBAR_CHROME_BORDER + TOOLBAR_CHROME_PX;
-        let btn_y = placed.rect.y + (TOOLBAR_CHROME_HEIGHT - btn) * 0.5;
+        let mut cursor_x = rect.x + TOOLBAR_CHROME_BORDER + TOOLBAR_CHROME_PX;
+        let btn_y = rect.y + (height - btn) * 0.5;
 
         if open_w > 0.0 {
             let open_ev = OverlayEvent::EmbedToolbarAction {
@@ -242,6 +252,8 @@ impl Overlays {
         groups.push(vec![
             div()
                 .id("embed-tb-view")
+                .relative()
+                .child(self.toolbar_bounds.measure("embed-tb-view", view_open))
                 .flex_none()
                 .w(px(view_w))
                 .h(px(btn))
@@ -279,6 +291,8 @@ impl Overlays {
             groups.push(vec![
                 div()
                     .id("embed-tb-style")
+                    .relative()
+                    .child(self.toolbar_bounds.measure("embed-tb-style", style_open))
                     .flex_none()
                     .w(px(style_w))
                     .h(px(btn))
@@ -333,34 +347,58 @@ impl Overlays {
         } else {
             palette.icon
         };
-        groups.push(vec![toolbar_icon_button(
+        let more = self.toolbar_bounds.button(
             "embed-tb-more",
-            "overlay.embed_toolbar.more",
-            "overlay.embed_toolbar",
-            "More",
-            FlowRect::new(cursor_x, btn_y, btn, btn),
             more_open,
-            true,
-            chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
-            OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::EmbedMore(
-                block_id_owned.clone(),
-            )),
-            palette,
-            cx,
-        )]);
-
-        let bar = append_toolbar_groups(
-            toolbar_chrome_container(
-                "embed-toolbar",
-                placed.rect,
-                1.0,
-                true,
+            toolbar_icon_button(
+                "embed-tb-more",
+                "overlay.embed_toolbar.more",
                 "overlay.embed_toolbar",
+                "More",
+                FlowRect::new(cursor_x, btn_y, btn, btn),
+                more_open,
+                true,
+                chrome_icon(ChromeIcon::MoreVertical, TOOLBAR_CHROME_ICON, more_ink),
+                OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::EmbedMore(
+                    block_id_owned.clone(),
+                )),
+                palette,
+                cx,
+            ),
+        );
+
+        let pinned = btn + sep_w + 2.0 * group_gap;
+        let strip = self.scroll_toolbar(
+            "embed",
+            (
+                (width - chrome_x - pinned).max(1.0),
+                height - 2.0 * TOOLBAR_CHROME_BORDER,
+            ),
+            inner_w - pinned,
+            scene.direction.is_rtl(),
+            append_toolbar_groups(
+                div().flex().items_center().gap(px(group_gap)),
+                groups,
                 palette,
             ),
-            groups,
-            palette,
+            cx,
         );
+        let bar = toolbar_chrome_container(
+            "embed-toolbar",
+            rect,
+            1.0,
+            true,
+            "overlay.embed_toolbar",
+            palette,
+        )
+        .child(
+            self.toolbar_bounds
+                .measure("embed", view_open || style_open || more_open),
+        )
+        .gap(px(group_gap))
+        .child(strip)
+        .child(super::toolbar_separator(palette))
+        .child(more);
         let mut out = vec![bar.into_any_element()];
 
         if view_open {
@@ -390,7 +428,13 @@ impl Overlays {
                 + rows.len() as f32 * TOOLBAR_MENU_ROW_H)
                 .round();
             let menu_placed = place_popover(
-                placed.rect,
+                self.toolbar_bounds.anchor(
+                    "embed",
+                    "embed-tb-view",
+                    rect,
+                    TOOLBAR_MENU_MIN_W,
+                    scene.direction,
+                ),
                 (TOOLBAR_MENU_MIN_W, menu_h),
                 vp,
                 Placement::BelowStart,
@@ -425,7 +469,7 @@ impl Overlays {
                     cx,
                 ));
             }
-            out.push(dismiss_submenu_outside(panel, placed.rect, cx).into_any_element());
+            out.push(dismiss_submenu_outside(panel, rect, cx).into_any_element());
         } else if style_open {
             let rows = [
                 (
@@ -439,7 +483,13 @@ impl Overlays {
                 + rows.len() as f32 * TOOLBAR_MENU_ROW_H)
                 .round();
             let menu_placed = place_popover(
-                placed.rect,
+                self.toolbar_bounds.anchor(
+                    "embed",
+                    "embed-tb-style",
+                    rect,
+                    TOOLBAR_MENU_MIN_W,
+                    scene.direction,
+                ),
                 (TOOLBAR_MENU_MIN_W, menu_h),
                 vp,
                 Placement::BelowStart,
@@ -474,17 +524,18 @@ impl Overlays {
                     cx,
                 ));
             }
-            out.push(dismiss_submenu_outside(panel, placed.rect, cx).into_any_element());
+            out.push(dismiss_submenu_outside(panel, rect, cx).into_any_element());
         } else if more_open {
             let menu_h = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
                 + 3.0 * TOOLBAR_MENU_ROW_H
                 + 9.0)
                 .round();
-            let anchor = FlowRect::new(
-                (placed.rect.right() - TOOLBAR_MENU_MIN_W).max(placed.rect.x),
-                placed.rect.y,
+            let anchor = self.toolbar_bounds.anchor(
+                "embed",
+                "embed-tb-more",
+                rect,
                 TOOLBAR_MENU_MIN_W,
-                placed.rect.h,
+                scene.direction,
             );
             let menu_placed = place_popover(
                 anchor,
@@ -547,7 +598,7 @@ impl Overlays {
                 palette,
                 cx,
             ));
-            out.push(dismiss_submenu_outside(panel, placed.rect, cx).into_any_element());
+            out.push(dismiss_submenu_outside(panel, rect, cx).into_any_element());
         }
 
         out

@@ -417,6 +417,7 @@ impl Overlays {
 
         let mut row = place(bar_rect)
             .id("image-toolbar")
+            .child(self.toolbar_bounds.measure("image", more_open))
             .block_mouse_except_scroll()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
@@ -473,24 +474,28 @@ impl Overlays {
             ));
             slot += 1;
         }
-        row = row.child(make_chip(
-            "more",
-            "More",
-            slot,
+        row = row.child(self.toolbar_bounds.button(
+            "img-tb-more",
             more_open,
-            OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::ImageMore(
-                block_id_owned.clone(),
-            )),
-            chrome_icon(
-                ChromeIcon::MoreVertical,
-                16.0,
-                if more_open {
-                    palette.brand
-                } else {
-                    palette.icon
-                },
+            make_chip(
+                "more",
+                "More",
+                slot,
+                more_open,
+                OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::ImageMore(
+                    block_id_owned.clone(),
+                )),
+                chrome_icon(
+                    ChromeIcon::MoreVertical,
+                    16.0,
+                    if more_open {
+                        palette.brand
+                    } else {
+                        palette.icon
+                    },
+                ),
+                cx,
             ),
-            cx,
         ));
 
         let mut out = vec![row.into_any_element()];
@@ -501,11 +506,12 @@ impl Overlays {
                 + row_count as f32 * TOOLBAR_MENU_ROW_H
                 + sep_count as f32 * 9.0)
                 .round();
-            let anchor = crate::block_flow::FlowRect::new(
-                (bar_rect.right() - TOOLBAR_MENU_MIN_W).max(vp.x + POPOVER_EDGE_MARGIN),
-                bar_rect.y,
+            let anchor = self.toolbar_bounds.anchor(
+                "image",
+                "img-tb-more",
+                bar_rect,
                 TOOLBAR_MENU_MIN_W,
-                bar_rect.h,
+                scene.direction,
             );
             let placed = place_popover(
                 anchor,

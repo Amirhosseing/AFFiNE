@@ -3,8 +3,59 @@
 use super::DesktopShellView;
 use affine_client::{ClientError, ClientResult, SqliteSyncHost, WorkspaceSession};
 use affine_store::sync::SpaceSyncEvent;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{Arc, Mutex},
+};
 use ui::Context;
+
+type PendingUpdates = Arc<Mutex<VecDeque<(String, Vec<u8>)>>>;
+
+pub(crate) struct EditorUpdates {
+    workspace_id: String,
+    started: HashSet<String>,
+    pending: PendingUpdates,
+}
+
+impl EditorUpdates {
+    pub(crate) fn record(
+        &mut self,
+        workspace_id: &str,
+        doc_id: &str,
+        page: &blocksuite_playground_doc::session::PageDocSession,
+        delta: Vec<u8>,
+    ) {
+        if self.workspace_id != workspace_id {
+            return;
+        }
+        // A newly bound SQLite store may not have the mounted editor's base.
+        let bytes = if self.started.contains(doc_id) {
+            delta
+        } else if let Ok(base) = page.encode_update_v1() {
+            self.started.insert(doc_id.to_owned());
+            base
+        } else {
+            delta
+        };
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((doc_id.to_owned(), bytes));
+    }
+}
+
+fn merge_editor_updates(
+    pending: &PendingUpdates,
+    session: &mut WorkspaceSession,
+    time: i64,
+) -> ClientResult<()> {
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some((doc_id, bytes)) = pending.front() {
+        session.merge_local_doc_update(doc_id, bytes, time)?;
+        pending.pop_front();
+    }
+    Ok(())
+}
 
 pub(super) struct ConnectedWorkspace {
     pub(super) workspace_id: String,
@@ -31,13 +82,22 @@ impl DesktopShellView {
             }
         }
         self.save_connected_workspace()?;
-        {
+        let origin = {
             let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
             host.connect(&mut session, now_ms)?;
+            playground::BlockLink::server_origin(session.auth().base_url())
+        };
+        if let Some(origin) = origin {
+            self.editor_host
+                .workspace_origins
+                .insert(workspace_id.clone(), origin);
+            cx.notify();
         }
         let clock = cx.background_executor().clone();
         let start = clock.now();
+        let pending = PendingUpdates::default();
         let save = {
+            let pending = pending.clone();
             let host = host.clone();
             let session = session.clone();
             let clock = clock.clone();
@@ -46,9 +106,16 @@ impl DesktopShellView {
                     now_ms.saturating_add(
                         clock.now().saturating_duration_since(start).as_millis() as i64
                     );
-                host.save_local(&mut session.lock().unwrap_or_else(|e| e.into_inner()), time)
+                let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+                merge_editor_updates(&pending, &mut session, time)?;
+                host.save_local(&mut session, time)
             })
         };
+        self.editor_host.connected_updates = Some(EditorUpdates {
+            workspace_id: workspace_id.clone(),
+            started: HashSet::new(),
+            pending: pending.clone(),
+        });
         self.connection = Some(ConnectedWorkspace {
             workspace_id,
             save,
@@ -61,10 +128,12 @@ impl DesktopShellView {
                     let time = now_ms.saturating_add(
                         clock.now().saturating_duration_since(start).as_millis() as i64,
                     );
+                    let pending = pending.clone();
                     let result = host
                         .run_tick(
                             session.clone(),
                             move |session, runtime, store, transport, url| {
+                                merge_editor_updates(&pending, session, time)?;
                                 runtime.block_on(store.on_sync_tick(session, transport, url, time))
                             },
                         )
@@ -85,6 +154,7 @@ impl DesktopShellView {
 
     pub fn disconnect_workspace(&mut self) -> ClientResult<()> {
         self.save_connected_workspace()?;
+        self.editor_host.connected_updates = None;
         self.connection = None;
         Ok(())
     }
