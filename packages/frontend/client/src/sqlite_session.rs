@@ -164,9 +164,18 @@ impl SqliteWorkspaceStore {
         let mut session = WorkspaceSession::from_workspace_db(
             db, client_id, host_kind, server_id, base_url, now_ms,
         )?;
+        session.has_sqlite_backing = !self.storage.is_read_only();
         let all_deleted = self.storage.list_permanently_deleted_doc_ids().await?;
         let deleted_set: std::collections::HashSet<&str> =
             all_deleted.iter().map(String::as_str).collect();
+        let disk_docs: Vec<String> = self
+            .storage
+            .get_doc_clocks(None)
+            .await?
+            .into_iter()
+            .map(|c| c.doc_id)
+            .filter(|doc_id| !deleted_set.contains(doc_id.as_str()))
+            .collect();
         if !self.storage.is_read_only() {
             let pending_remote_deletes =
                 self.storage.list_pending_remote_delete_tombstones().await?;
@@ -185,6 +194,7 @@ impl SqliteWorkspaceStore {
             session.seed_unpushed_docs(unpushed);
         }
         session.seed_acked_local_delete_tombstones(all_deleted);
+        session.seed_disk_baseline_docs(disk_docs);
         Ok(session)
     }
 
@@ -344,10 +354,16 @@ impl SqliteWorkspaceStore {
         }
 
         let mut existing_unhydrated = Vec::new();
+        let mut missing_unhydrated = Vec::new();
         for doc_id in session.unhydrated_delta_doc_ids() {
             if self.storage.get_doc_clock(&doc_id).await?.is_some() {
                 existing_unhydrated.push(doc_id);
+            } else {
+                missing_unhydrated.push(doc_id);
             }
+        }
+        if !missing_unhydrated.is_empty() {
+            session.discard_remote_unhydrated_deltas_without_baseline(&missing_unhydrated);
         }
         let deleted = session.drain_pending_deleted_docs();
         let acked_remote_deletes = session.drain_acked_remote_deletes_for_flush();
@@ -404,6 +420,9 @@ impl SqliteWorkspaceStore {
             )
             .await?;
         rollback.committed = true;
+        rollback
+            .session
+            .seed_disk_baseline_docs(updates.into_iter().map(|u| u.doc_id));
         Ok(written)
     }
 
@@ -495,7 +514,7 @@ impl SqliteWorkspaceStore {
         record: &IngestedBlobRecord,
         bytes: &[u8],
     ) -> ClientResult<()> {
-        let already_active = self.storage.get_blob(&record.key).await?.is_some();
+        let already_active = self.storage.has_active_blob(&record.key).await?;
         self.storage
             .set_blob(SetBlob {
                 key: record.key.clone(),
@@ -544,5 +563,187 @@ impl SqliteWorkspaceStore {
 
     pub async fn close(&self) {
         self.storage.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use affine_store::share_ingest::{
+        ShareIngestRequest, SharePayloadKind, ingest_share_item_into_sqlite,
+    };
+
+    use super::*;
+    use crate::{
+        blob_ingest::{PickedMediaInput, prepare_ingested_blob},
+        session::{MAX_UNVERIFIED_REMOTE_BYTES, MAX_UNVERIFIED_REMOTE_DOCS},
+    };
+
+    #[tokio::test]
+    async fn persist_ingested_blob_heals_equal_len_corruption_and_tracks_soft_delete_upload_state()
+    {
+        let store = SqliteWorkspaceStore::open_in_memory("ws-blob-reg")
+            .await
+            .unwrap();
+        let good_bytes = b"correct-blob-payload-bytes".to_vec();
+        let input = PickedMediaInput {
+            filename: "photo.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            bytes: good_bytes.clone(),
+            dimensions: None,
+            caption: String::new(),
+        };
+        let record = prepare_ingested_blob(&input, 1_000).unwrap();
+
+        // Seed corrupted equal-length bytes under the same key and mark already uploaded.
+        store
+            .storage()
+            .set_blob(SetBlob {
+                key: record.key.clone(),
+                data: vec![0u8; good_bytes.len()],
+                mime: record.mime_type.clone(),
+            })
+            .await
+            .unwrap();
+        store
+            .mark_blob_uploaded("cloud", &record.key, 1_500)
+            .await
+            .unwrap();
+
+        // Re-ingesting while active must overwrite the corrupted bytes AND keep uploaded_at.
+        store
+            .persist_ingested_blob("cloud", &record, &good_bytes)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_blob(&record.key).await.unwrap().unwrap().data,
+            good_bytes
+        );
+        assert!(
+            store
+                .pending_blob_uploads("cloud")
+                .await
+                .unwrap()
+                .is_empty(),
+            "active re-ingest must preserve uploaded_at receipt"
+        );
+
+        // Soft-deleting then re-ingesting must clear uploaded_at so the revived blob uploads again.
+        store
+            .storage()
+            .delete_blob(&record.key, false, 2_000)
+            .await
+            .unwrap();
+        store
+            .persist_ingested_blob("cloud", &record, &good_bytes)
+            .await
+            .unwrap();
+        let pending = store.pending_blob_uploads("cloud").await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].key, record.key);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn broadcast_for_doc_of_another_writer_persists_and_unknown_doc_broadcasts_stay_bounded()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "affine-client-second-writer-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store_a = SqliteWorkspaceStore::open(&dir, "workspace", "local", "ws-writers")
+            .await
+            .unwrap();
+        let mut session = store_a
+            .load_workspace_session(
+                "u-1",
+                21,
+                HostKind::Native,
+                "",
+                "https://app.affine.pro",
+                1_000,
+            )
+            .await
+            .unwrap();
+
+        // A Share Extension commits page `P` to the same SQLite file after the session opened.
+        let db_path = resolve_workspace_db_path(&dir, "workspace", "local", "ws-writers").unwrap();
+        let share = ShareIngestRequest {
+            share_id: "share-p".into(),
+            import_attempt_id: "attempt-p".into(),
+            doc_id: "P".into(),
+            kind: SharePayloadKind::Text,
+            title: "Shared".into(),
+            text_or_url: "v1".into(),
+            secondary_text: String::new(),
+            tag_ids: Vec::new(),
+            collection_id: None,
+            attachments: Vec::new(),
+            client_id: 31,
+            now_ms: 2_000,
+        };
+        ingest_share_item_into_sqlite(&db_path, "ws-writers", &share, &[])
+            .await
+            .unwrap();
+
+        // Passive broadcasts for documents that SQLite does not have stay bounded, for many small
+        // updates (document limit) and for large updates (byte limit).
+        for (payload_len, base_ms) in [(16usize, 10_000i64), (20_000, 20_000)] {
+            let payload = vec![0xab_u8; payload_len];
+            for i in 0..1_000usize {
+                let doc_id = format!("unknown-doc-{}", i % 200);
+                session
+                    .apply_remote_update_bytes(&doc_id, &payload, base_ms + i as i64)
+                    .unwrap();
+            }
+            assert!(
+                session.unhydrated_pending_delta_doc_count() <= MAX_UNVERIFIED_REMOTE_DOCS,
+                "payload {payload_len}"
+            );
+            assert!(
+                session.unhydrated_pending_delta_bytes() <= MAX_UNVERIFIED_REMOTE_BYTES,
+                "payload {payload_len}"
+            );
+        }
+
+        // A peer appends `v2` to `P`, and the session gets the broadcast without opening `P`.
+        let mut peer = store_a.load_doc_session("P", 41).await.unwrap().unwrap();
+        let sv = peer.encode_state_vector_v1().unwrap();
+        peer.insert_text("share-attempt-p-page", "prop:title", 0, "v2", 30_000)
+            .unwrap();
+        let delta = peer.encode_diff_v1(&sv).unwrap();
+        session
+            .apply_remote_update_bytes("P", &delta, 30_000)
+            .unwrap();
+        assert!(!session.is_doc_loaded("P"));
+
+        store_a
+            .flush_session_mutations(&mut session, None, 31_000)
+            .await
+            .unwrap();
+        assert_eq!(session.unhydrated_pending_delta_doc_count(), 0);
+        assert_eq!(session.unhydrated_pending_delta_bytes(), 0);
+        for i in 0..200 {
+            let doc_id = format!("unknown-doc-{i}");
+            assert!(
+                store_a
+                    .storage()
+                    .get_doc_clock(&doc_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        store_a.close().await;
+
+        let store_c = SqliteWorkspaceStore::open(&dir, "workspace", "local", "ws-writers")
+            .await
+            .unwrap();
+        let page = store_c.load_doc_session("P", 51).await.unwrap().unwrap();
+        let snapshot = format!("{:?}", page.read_page_snapshot().unwrap());
+        assert!(snapshot.contains("v1"), "{snapshot}");
+        assert!(snapshot.contains("v2Shared"), "{snapshot}");
+        store_c.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

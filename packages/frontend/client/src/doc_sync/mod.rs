@@ -10,6 +10,12 @@ use std::collections::{BTreeMap, VecDeque};
 /// Coalescing window for `space:broadcast-doc-invalidation` matching Web `CloudDocStorage` (50 ms).
 pub const INVALIDATION_COALESCE_WINDOW_MS: i64 = 50;
 
+/// Maximum number of broadcast updates staged per document while `LoadingRemote` is in flight.
+pub const MAX_LOADING_STAGED_DELTAS: usize = 64;
+
+/// Maximum total broadcast bytes staged per document while `LoadingRemote` is in flight.
+pub const MAX_LOADING_STAGED_BYTES: usize = 1024 * 1024;
+
 /// Lifecycle phase of a single managed document relative to the remote sync server.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum DocSyncPhase {
@@ -90,6 +96,10 @@ impl DocSyncCoordinator {
 
     pub fn entry(&self, doc_id: &str) -> Option<&DocSyncEntry> {
         self.entries.get(doc_id)
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn entry_mut(&mut self, doc_id: &str) -> &mut DocSyncEntry {
@@ -284,28 +294,46 @@ impl DocSyncCoordinator {
     pub fn on_load_request_failed(&mut self, doc_id: &str) {
         if let Some(entry) = self.entries.get_mut(doc_id) {
             entry.load_in_flight = false;
+            entry.stale_reload_needed = false;
+            if let DocSyncPhase::LoadingRemote { staged_deltas } = &mut entry.phase {
+                staged_deltas.clear();
+            }
         }
     }
 
     pub fn record_remote_timestamp(&mut self, doc_id: &str, timestamp: i64) {
-        let entry = self.entry_mut(doc_id);
-        entry.remote_ts = Some(
-            entry
-                .remote_ts
-                .map_or(timestamp, |prev| prev.max(timestamp)),
-        );
+        if let Some(entry) = self.entries.get_mut(doc_id) {
+            entry.remote_ts = Some(
+                entry
+                    .remote_ts
+                    .map_or(timestamp, |prev| prev.max(timestamp)),
+            );
+        }
     }
 
-    /// If `doc_id` is currently in `LoadingRemote`, stage `delta` in memory without persisting it
-    /// and return `true`.
+    /// If `doc_id` is actively loading a remote baseline (`LoadingRemote` with `load_in_flight`),
+    /// stage `delta` within bounded limits or mark `stale_reload_needed` once the bound is
+    /// reached so a follow-up incremental `space:load-doc` reconciles any missed broadcast.
     pub fn stage_remote_delta_if_loading(&mut self, doc_id: &str, delta: &[u8]) -> bool {
-        if let Some(entry) = self.entries.get_mut(doc_id)
-            && let DocSyncPhase::LoadingRemote { staged_deltas } = &mut entry.phase
+        let Some(entry) = self.entries.get_mut(doc_id) else {
+            return false;
+        };
+        let DocSyncPhase::LoadingRemote { staged_deltas } = &mut entry.phase else {
+            return false;
+        };
+        if !entry.load_in_flight {
+            staged_deltas.clear();
+            return false;
+        }
+        let current_bytes: usize = staged_deltas.iter().map(Vec::len).sum();
+        if staged_deltas.len() < MAX_LOADING_STAGED_DELTAS
+            && current_bytes.saturating_add(delta.len()) <= MAX_LOADING_STAGED_BYTES
         {
             staged_deltas.push(delta.to_vec());
-            return true;
+        } else {
+            entry.stale_reload_needed = true;
         }
-        false
+        true
     }
 
     /// Mark `doc_id` dirty for reconciliation after a remote broadcast update failed to apply:
@@ -359,6 +387,7 @@ impl DocSyncCoordinator {
     pub fn on_doc_not_found(&mut self, doc_id: &str, exists_locally: bool) -> bool {
         let entry = self.entry_mut(doc_id);
         entry.load_in_flight = false;
+        entry.stale_reload_needed = false;
         if matches!(entry.phase, DocSyncPhase::PendingRemoteDelete { .. }) {
             return false;
         }
@@ -706,6 +735,9 @@ impl DocSyncCoordinator {
             match &mut entry.phase {
                 DocSyncPhase::Synced => {
                     entry.phase = DocSyncPhase::Idle;
+                }
+                DocSyncPhase::LoadingRemote { staged_deltas } => {
+                    staged_deltas.clear();
                 }
                 DocSyncPhase::PendingRemoteDelete { in_flight, .. } => {
                     *in_flight = false;

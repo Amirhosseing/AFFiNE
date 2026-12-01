@@ -157,11 +157,9 @@ impl SpaceSyncEngine {
         while let Some(output) = self.engine_io_outputs.pop_front() {
             match output {
                 EngineIoOutput::Connected { sid, upgraded_ws } => {
-                    self.outbound
-                        .push(SpaceSyncOutbound::Transport(EngineIoOutput::Connected {
-                            sid,
-                            upgraded_ws,
-                        }));
+                    self.outbound.push_back(SpaceSyncOutbound::Transport(
+                        EngineIoOutput::Connected { sid, upgraded_ws },
+                    ));
                     let auth_payload = self.config.auth_mode.to_connect_payload();
                     if let Ok(connect_pkt) = self.socket_io.encode_connect(Some(auth_payload)) {
                         let _ = self.engine_io.send_message(&connect_pkt);
@@ -184,7 +182,7 @@ impl SpaceSyncEngine {
                     self.handle_disconnect("heartbeat timeout", now_ms);
                 }
                 other => {
-                    self.outbound.push(SpaceSyncOutbound::Transport(other));
+                    self.outbound.push_back(SpaceSyncOutbound::Transport(other));
                 }
             }
             self.engine_io_outputs
@@ -224,6 +222,7 @@ impl SpaceSyncEngine {
                 }
             }
             SocketIoEvent::ConnectError(err) => {
+                self.clear_stale_ws_outbound();
                 self.requeue_in_flight_pushes(None);
                 self.joined_doc_ids.clear();
                 self.next_offline_retry_at_ms = None;
@@ -398,7 +397,7 @@ impl SpaceSyncEngine {
             let retry_at = now_ms.saturating_add(delay);
             self.next_offline_retry_at_ms = Some(retry_at);
             self.outbound
-                .push(SpaceSyncOutbound::ScheduleTimerAtMs(retry_at));
+                .push_back(SpaceSyncOutbound::ScheduleTimerAtMs(retry_at));
         }
     }
 
@@ -450,6 +449,7 @@ impl SpaceSyncEngine {
                     | "UNSUPPORTED_CLIENT_VERSION"
             );
         if pauses_space {
+            self.clear_stale_ws_outbound();
             self.requeue_in_flight_pushes(failed_push);
             self.joined_doc_ids.clear();
             self.next_offline_retry_at_ms = None;
@@ -506,7 +506,25 @@ impl SpaceSyncEngine {
         self.offline_queue = frozen_or_remaining;
     }
 
+    pub(super) fn clear_stale_ws_outbound(&mut self) {
+        self.outbound.retain(|item| {
+            !matches!(
+                item,
+                SpaceSyncOutbound::Transport(
+                    EngineIoOutput::SendWsText(_) | EngineIoOutput::SendWsBinary(_)
+                )
+            )
+        });
+        self.engine_io_outputs.retain(|item| {
+            !matches!(
+                item,
+                EngineIoOutput::SendWsText(_) | EngineIoOutput::SendWsBinary(_)
+            )
+        });
+    }
+
     pub(super) fn handle_disconnect(&mut self, reason: &str, now_ms: i64) {
+        self.clear_stale_ws_outbound();
         if matches!(
             self.state,
             SpaceSyncState::AuthRequired | SpaceSyncState::PermissionRevoked
@@ -527,7 +545,7 @@ impl SpaceSyncEngine {
             next_attempt_at_ms: next_at,
         };
         self.outbound
-            .push(SpaceSyncOutbound::ScheduleTimerAtMs(next_at));
+            .push_back(SpaceSyncOutbound::ScheduleTimerAtMs(next_at));
         self.events.push(SpaceSyncEvent::Disconnected {
             reason: reason.to_string(),
             next_reconnect_ms: next_at,

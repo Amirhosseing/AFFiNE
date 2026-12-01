@@ -10,6 +10,8 @@
 #[cfg(not(target_family = "wasm"))]
 mod author_blocks;
 #[cfg(not(target_family = "wasm"))]
+mod receipts;
+#[cfg(not(target_family = "wasm"))]
 mod sqlite_exec;
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +20,9 @@ use sha2::{Digest, Sha256};
 use crate::error::{StoreError, StoreResult};
 
 #[cfg(not(target_family = "wasm"))]
-pub use sqlite_exec::{ingest_share_item_into_sqlite, is_share_durably_committed};
+pub use receipts::is_share_durably_committed;
+#[cfg(not(target_family = "wasm"))]
+pub use sqlite_exec::ingest_share_item_into_sqlite;
 
 /// Canonical App Group identifier shared between the iOS app and ShareExtension.
 pub const IOS_APP_GROUP_ID: &str = "group.app.affine.pro";

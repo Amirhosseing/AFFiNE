@@ -3,15 +3,12 @@
 //!
 //! Compiles on both native targets and `wasm32-unknown-unknown` with zero system wall-clock calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use affine_store::{
     directory::WorkspaceDirectory,
     id_converter::IdConverter,
-    sync::{
-        EngineIoOutput, PushDocIntent, SpaceSyncConfig, SpaceSyncEngine, SpaceSyncEvent,
-        SpaceSyncOutbound, SpaceSyncState,
-    },
+    sync::{PushDocIntent, SpaceSyncConfig, SpaceSyncEngine, SpaceSyncEvent, SpaceSyncState},
     workspace_db::{
         PendingDocUpdate, WorkspaceDb, derive_page_id_for_op, rotate_doc_session_client_if_required,
     },
@@ -32,7 +29,7 @@ use crate::{
     auth::{AuthController, NativeAuthPlatform},
     blob_ingest::{
         BlobUploadState, IngestedBlobRecord, InsertedMediaBlock, PickedMediaInput,
-        ingest_media_into_doc_session, next_available_media_block_id,
+        ingest_generated_media_into_doc_session,
     },
     doc_directory::StoreBackedDocDirectory,
     doc_sync::{DocSyncCoordinator, driver::parse_db_table_doc_id},
@@ -87,18 +84,41 @@ fn generate_media_replica_seed_hex() -> ClientResult<String> {
     Ok(out)
 }
 
+/// Most documents and bytes of passive remote broadcasts that a SQLite-backed session stages
+/// before a flush finds their documents in SQLite.
+pub(crate) const MAX_UNVERIFIED_REMOTE_DOCS: usize = 64;
+pub(crate) const MAX_UNVERIFIED_REMOTE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnhydratedDeltaOrigin {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct UnhydratedDelta {
+    pub(crate) update: Vec<u8>,
+    pub(crate) timestamp_ms: Option<i64>,
+    pub(crate) origin: UnhydratedDeltaOrigin,
+}
+
 /// Complete L3 workspace session driving multi-doc switching, `@` directory queries,
 /// auth credential hydration, `SpaceSync` WebSocket transport, and blob ingestion.
 pub struct WorkspaceSession {
     pub(crate) space_id: String,
     client_id: u64,
     pub(crate) directory: StoreBackedDocDirectory,
-    auth: AuthController,
+    pub(crate) auth: AuthController,
     pub(crate) sync: SpaceSyncEngine,
-    ws_handle: Option<WsHandle>,
+    pub(crate) ws_handle: Option<WsHandle>,
     pub(crate) open_docs: BTreeMap<String, PageDocSession>,
     pub(crate) unopened_unpushed_docs: BTreeMap<String, PageDocSession>,
-    pub(crate) unhydrated_pending_deltas: BTreeMap<String, Vec<(Vec<u8>, Option<i64>, bool)>>,
+    pub(crate) disk_baseline_doc_ids: BTreeSet<String>,
+    pub(crate) unhydrated_pending_deltas: BTreeMap<String, Vec<UnhydratedDelta>>,
+    /// `true` when `SqliteWorkspaceStore` loaded this session, so other writers can add docs.
+    pub(crate) has_sqlite_backing: bool,
+    /// Oldest first, documents with staged remote bytes that no flush found in SQLite yet.
+    pub(crate) unverified_remote_docs: VecDeque<(String, usize)>,
     pub(crate) active_doc_id: Option<String>,
     blobs: BTreeMap<String, (IngestedBlobRecord, Vec<u8>)>,
     pub(crate) pending_persist_updates: Vec<(PendingDocUpdate, Option<i64>)>,
@@ -158,7 +178,10 @@ impl WorkspaceSession {
             ws_handle: None,
             open_docs: BTreeMap::new(),
             unopened_unpushed_docs: BTreeMap::new(),
+            disk_baseline_doc_ids: BTreeSet::new(),
             unhydrated_pending_deltas: BTreeMap::new(),
+            has_sqlite_backing: false,
+            unverified_remote_docs: VecDeque::new(),
             active_doc_id: None,
             blobs: BTreeMap::new(),
             pending_persist_updates: Vec::new(),
@@ -290,7 +313,7 @@ impl WorkspaceSession {
     ) -> ClientResult<()> {
         self.sync.set_auth_mode(self.auth.socket_auth_mode());
         self.sync.connect(now_ms);
-        self.flush_outbound_to_host(host, ws_url)
+        self.flush_outbound_to_host(host, ws_url, now_ms)
     }
 
     /// Notify that the WebSocket connection opened and flush Engine.IO/Socket.IO handshakes.
@@ -301,7 +324,7 @@ impl WorkspaceSession {
         now_ms: i64,
     ) -> ClientResult<Vec<SpaceSyncEvent>> {
         self.sync.on_ws_open(now_ms);
-        self.flush_outbound_to_host(host, ws_url)?;
+        self.flush_outbound_to_host(host, ws_url, now_ms)?;
         self.process_sync_events(now_ms)
     }
 
@@ -316,7 +339,7 @@ impl WorkspaceSession {
     ) -> ClientResult<Vec<SpaceSyncEvent>> {
         self.sync.on_ws_text(frame, now_ms)?;
         let events = self.process_sync_events(now_ms)?;
-        self.flush_outbound_to_host(host, ws_url)?;
+        self.flush_outbound_to_host(host, ws_url, now_ms)?;
         Ok(events)
     }
 
@@ -330,7 +353,7 @@ impl WorkspaceSession {
     ) -> ClientResult<Vec<SpaceSyncEvent>> {
         self.sync.on_ws_error(reason, now_ms);
         let events = self.process_sync_events(now_ms)?;
-        self.flush_outbound_to_host(host, ws_url)?;
+        self.flush_outbound_to_host(host, ws_url, now_ms)?;
         Ok(events)
     }
 
@@ -344,44 +367,8 @@ impl WorkspaceSession {
         self.sync.on_tick(now_ms)?;
         self.poll_invalidation_repair(now_ms);
         let events = self.process_sync_events(now_ms)?;
-        self.flush_outbound_to_host(host, ws_url)?;
+        self.flush_outbound_to_host(host, ws_url, now_ms)?;
         Ok(events)
-    }
-
-    fn flush_outbound_to_host(
-        &mut self,
-        host: &mut dyn HostBridge,
-        ws_url: &str,
-    ) -> ClientResult<()> {
-        let outbound = self.sync.drain_outbound();
-        for item in outbound {
-            if let SpaceSyncOutbound::Transport(cmd) = item {
-                match cmd {
-                    EngineIoOutput::OpenWebsocket { .. } => {
-                        let ctx = self.auth.api_context();
-                        let mut headers =
-                            vec![("x-affine-version".to_string(), ctx.client_version.clone())];
-                        if let Some(token) = ctx.bearer_token {
-                            headers.push(("authorization".to_string(), format!("Bearer {token}")));
-                        }
-                        let handle = host.ws_connect(ws_url, &headers)?;
-                        self.ws_handle = Some(handle);
-                    }
-                    EngineIoOutput::SendWsText(text) => {
-                        if let Some(handle) = self.ws_handle {
-                            host.ws_send(handle, &text)?;
-                        }
-                    }
-                    EngineIoOutput::CloseTransport => {
-                        if let Some(handle) = self.ws_handle.take() {
-                            host.ws_close(handle)?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Create a new document in `StoreBackedDocDirectory`, seed its page skeleton, queue its
@@ -494,20 +481,21 @@ impl WorkspaceSession {
         {
             let _ = rotate_page_client_if_required(&mut page);
         }
+        self.forget_unverified_remote_doc(&doc_id);
         if let Some(deltas) = self.unhydrated_pending_deltas.remove(&doc_id) {
-            for (delta, ts, persist) in deltas {
-                if !delta.is_empty()
-                    && delta != [0, 0]
-                    && page.apply_remote_update_v1(&delta).is_ok()
+            for delta in deltas {
+                if !delta.update.is_empty()
+                    && delta.update != [0, 0]
+                    && page.apply_remote_update_v1(&delta.update).is_ok()
                 {
                     let _ = rotate_page_client_if_required(&mut page);
-                    if persist {
+                    if delta.origin == UnhydratedDeltaOrigin::Remote {
                         self.push_stamped_persist_update(
                             PendingDocUpdate {
                                 doc_id: doc_id.clone(),
-                                update: delta,
+                                update: delta.update,
                             },
-                            ts,
+                            delta.timestamp_ms,
                         );
                     }
                 }
@@ -623,6 +611,7 @@ impl WorkspaceSession {
             + self.pending_persist_updates.len()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn drain_stamped_persist_updates(&mut self) -> Vec<(PendingDocUpdate, Option<i64>)> {
         let mut out: Vec<(PendingDocUpdate, Option<i64>)> = self
             .directory
@@ -668,10 +657,15 @@ impl WorkspaceSession {
             .open_docs
             .get_mut(doc_id)
             .ok_or_else(|| ClientError::DocNotFound(doc_id.to_string()))?;
-        let block_id =
-            next_available_media_block_id(page, &self.media_replica_seed, &mut self.next_media_seq);
-        let inserted =
-            ingest_media_into_doc_session(page, input, parent_id, insert_index, &block_id, now_ms)?;
+        let inserted = ingest_generated_media_into_doc_session(
+            page,
+            input,
+            parent_id,
+            insert_index,
+            &self.media_replica_seed,
+            &mut self.next_media_seq,
+            now_ms,
+        )?;
         if let Ok(snap) = page.read_page_snapshot() {
             self.directory.upsert_doc_snapshot(
                 &EditorDocId::new(doc_id),
@@ -753,5 +747,52 @@ impl WorkspaceSession {
 
     pub fn blob_bytes(&self, key: &str) -> Option<&[u8]> {
         self.blobs.get(key).map(|(_, bytes)| bytes.as_slice())
+    }
+
+    /// Number of unhydrated documents currently holding staged deltas in memory.
+    pub fn unhydrated_pending_delta_doc_count(&self) -> usize {
+        self.unhydrated_pending_deltas.len()
+    }
+
+    /// Total staged delta bytes currently resident for unhydrated documents.
+    pub fn unhydrated_pending_delta_bytes(&self) -> usize {
+        self.unhydrated_pending_deltas
+            .values()
+            .flat_map(|deltas| deltas.iter())
+            .map(|d| d.update.len())
+            .sum()
+    }
+
+    /// Stage a passive remote delta of a document unknown to this SQLite-backed session: another
+    /// writer can have added it, so the next flush keeps it only if SQLite has the document.
+    /// Above the limits, the oldest document loses its staged remote deltas and needs a reload.
+    pub(crate) fn stage_unverified_remote_delta(&mut self, doc_id: &str, update: &[u8]) {
+        let docs = &mut self.unverified_remote_docs;
+        match docs.iter_mut().find(|(id, _)| id == doc_id) {
+            Some((_, bytes)) => *bytes += update.len(),
+            None => docs.push_back((doc_id.to_string(), update.len())),
+        }
+        self.unhydrated_pending_deltas
+            .entry(doc_id.to_string())
+            .or_default()
+            .push(UnhydratedDelta {
+                update: update.to_vec(),
+                timestamp_ms: None,
+                origin: UnhydratedDeltaOrigin::Remote,
+            });
+        while self.unverified_remote_docs.len() > MAX_UNVERIFIED_REMOTE_DOCS
+            || self
+                .unverified_remote_docs
+                .iter()
+                .map(|(_, b)| b)
+                .sum::<usize>()
+                > MAX_UNVERIFIED_REMOTE_BYTES
+        {
+            let Some((evicted, _)) = self.unverified_remote_docs.pop_front() else {
+                break;
+            };
+            self.drop_remote_unhydrated_deltas(&evicted);
+            self.doc_sync.mark_stale_reload_needed(&evicted);
+        }
     }
 }

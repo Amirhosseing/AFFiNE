@@ -7,6 +7,18 @@ use super::{
 use crate::error::{StoreError, StoreResult};
 
 impl SqliteDocStorage {
+    /// Return whether a non-deleted blob exists for `key` without reading the `data` payload.
+    pub async fn has_active_blob(&self, key: &str) -> StoreResult<bool> {
+        let row = sqlx::query(
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE key = ?1 AND deleted_at IS NULL) AS present",
+        )
+        .bind(key)
+        .fetch_one(&self.pool)
+        .await?;
+        let present: i64 = row.try_get("present")?;
+        Ok(present != 0)
+    }
+
     /// Read a non-deleted blob by key.
     pub async fn get_blob(&self, key: &str) -> StoreResult<Option<BlobRecord>> {
         let row = sqlx::query(
@@ -214,5 +226,40 @@ mod tests {
             storage.get_blob_uploaded_at("cloud", "k2").await.unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn has_active_blob_tracks_missing_active_soft_deleted_and_revived_states() {
+        let storage = SqliteDocStorage::new(":memory:");
+        storage.connect().await.unwrap();
+
+        assert!(!storage.has_active_blob("missing").await.unwrap());
+
+        let payload = vec![0x5au8; 2 * 1024 * 1024];
+        storage
+            .set_blob(SetBlob {
+                key: "k-large".into(),
+                data: payload,
+                mime: "application/octet-stream".into(),
+            })
+            .await
+            .unwrap();
+        assert!(storage.has_active_blob("k-large").await.unwrap());
+
+        storage.delete_blob("k-large", false, 1_000).await.unwrap();
+        assert!(!storage.has_active_blob("k-large").await.unwrap());
+
+        storage
+            .set_blob(SetBlob {
+                key: "k-large".into(),
+                data: vec![1, 2, 3],
+                mime: "application/octet-stream".into(),
+            })
+            .await
+            .unwrap();
+        assert!(storage.has_active_blob("k-large").await.unwrap());
+
+        storage.delete_blob("k-large", true, 2_000).await.unwrap();
+        assert!(!storage.has_active_blob("k-large").await.unwrap());
     }
 }

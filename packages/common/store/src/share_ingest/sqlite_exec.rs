@@ -1,9 +1,7 @@
 //! Atomic `BEGIN IMMEDIATE ... COMMIT` SQLite share-ingestion transaction.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::Duration;
 
 use blocksuite_playground_doc::{
@@ -11,7 +9,6 @@ use blocksuite_playground_doc::{
     schema::BlockSpec,
     session::PageDocSession,
 };
-use serde::{Deserialize, Serialize};
 use sqlx::{
     Connection, Row, SqliteConnection,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
@@ -19,83 +16,51 @@ use sqlx::{
 
 use super::{
     JsShareReceiptState, SHARE_IMPORT_RECEIPT_PROPERTY_ID, ShareIngestAttachmentSpec,
-    ShareIngestOutcome, ShareIngestRequest, author_blocks::author_share_blocks_idempotent,
-    effective_attempt_id, parse_js_share_receipt, reconcile_share_titles,
-    serialize_js_share_receipt, validate_share_request,
+    ShareIngestOutcome, ShareIngestRequest,
+    author_blocks::author_share_blocks_idempotent,
+    effective_attempt_id, parse_js_share_receipt,
+    receipts::{
+        BUSY_TIMEOUT_MS, ReceiptRollback, ShareReceiptEntry, is_doc_permanently_deleted,
+        load_share_properties, load_share_receipts, migrate_legacy_receipts_if_present,
+        receipts_sidecar_path, rollback_and_restore_receipts, save_share_receipts_atomic,
+        share_receipt_committed, write_share_witness,
+    },
+    reconcile_share_titles, validate_share_request,
 };
 use crate::{
     error::{StoreError, StoreResult},
     sqlite::millis_to_naive_utc,
-    workspace_db::{PageIdSource, WorkspaceDbTableName, WorkspaceRootDoc, YjsTableDoc},
+    workspace_db::{PageIdSource, WorkspaceRootDoc},
 };
 
-const BUSY_TIMEOUT_MS: u64 = 5_000;
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ShareReceiptEntry {
-    doc_id: String,
-    committed_at: i64,
-    /// Import attempt of the share. Receipt files written before this field have none.
-    #[serde(default)]
-    attempt_id: String,
-}
-
-fn receipts_sidecar_path(db_path: &Path) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(".share-receipts.json");
-    PathBuf::from(os)
-}
-
-fn load_share_receipts(sidecar_path: &Path) -> StoreResult<BTreeMap<String, ShareReceiptEntry>> {
-    if !sidecar_path.is_file() {
-        return Ok(BTreeMap::new());
-    }
-    let bytes = std::fs::read(sidecar_path)
-        .map_err(|e| StoreError::InvalidProtocol(format!("reading share receipts sidecar: {e}")))?;
-    if bytes.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| StoreError::InvalidProtocol(format!("parsing share receipts sidecar: {e}")))
-}
-
-static SIDECAR_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
-
-fn save_share_receipts_atomic(
-    sidecar_path: &Path,
-    receipts: &BTreeMap<String, ShareReceiptEntry>,
-) -> StoreResult<()> {
-    let payload = serde_json::to_vec(receipts)?;
-    let nonce = SIDECAR_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_os = sidecar_path.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.{nonce}.tmp", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(StoreError::InvalidProtocol(format!(
-            "writing share receipts sidecar temp: {err}"
-        )));
-    }
-    std::fs::rename(&tmp_path, sidecar_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        StoreError::InvalidProtocol(format!("renaming share receipts sidecar: {e}"))
-    })
-}
-
-fn pick_yjs_client_id(requested: u64) -> u64 {
+pub(super) fn pick_yjs_client_id(requested: u64) -> u64 {
     let masked = (requested & u64::from(u32::MAX)) as u32;
     if masked != 0 {
         return u64::from(masked);
     }
     let rnd = (blocksuite_playground_doc::random_client_id() & u64::from(u32::MAX)) as u32;
     u64::from(if rnd == 0 { 1 } else { rnd })
+}
+
+async fn commit_or_rollback_locked_tx(
+    conn: &mut SqliteConnection,
+    sidecar_path: &Path,
+    tx_res: StoreResult<(ShareIngestOutcome, Vec<ReceiptRollback>)>,
+    commit_db: impl AsyncFnOnce(&mut SqliteConnection) -> StoreResult<()>,
+) -> StoreResult<ShareIngestOutcome> {
+    match tx_res {
+        Ok((outcome, rollbacks)) => match commit_db(conn).await {
+            Ok(()) => Ok(outcome),
+            Err(err) => {
+                rollback_and_restore_receipts(conn, sidecar_path, rollbacks).await;
+                Err(err)
+            }
+        },
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK;").execute(&mut *conn).await;
+            Err(err)
+        }
+    }
 }
 
 pub async fn ingest_share_item_into_sqlite(
@@ -125,152 +90,37 @@ pub async fn ingest_share_item_into_sqlite(
     )
     .await;
 
-    match tx_res {
-        Ok((outcome, updated_receipts)) => {
-            // The sidecar is written under the write lock, so concurrent writers keep each
-            // other's entries. A receipt counts only when its import committed, so a crash
-            // between this write and `COMMIT` leaves a stale receipt that readers ignore.
-            if let Some((receipts, _)) = &updated_receipts
-                && let Err(err) = save_share_receipts_atomic(&sidecar_path, receipts)
-            {
-                let _ = sqlx::query("ROLLBACK;").execute(&mut conn).await;
-                let _ = conn.close().await;
-                return Err(err);
-            }
-            if let Err(err) = sqlx::query("COMMIT;").execute(&mut conn).await {
-                if let Some((_, previous)) = &updated_receipts {
-                    let _ = save_share_receipts_atomic(&sidecar_path, previous);
-                }
-                let _ = sqlx::query("ROLLBACK;").execute(&mut conn).await;
-                let _ = conn.close().await;
-                return Err(err.into());
-            }
-            let _ = conn.close().await;
-            Ok(outcome)
-        }
-        Err(err) => {
-            let _ = sqlx::query("ROLLBACK;").execute(&mut conn).await;
-            let _ = conn.close().await;
-            Err(err)
-        }
-    }
+    let res = commit_or_rollback_locked_tx(&mut conn, &sidecar_path, tx_res, async |c| {
+        sqlx::query("COMMIT;").execute(c).await?;
+        Ok(())
+    })
+    .await;
+    let _ = conn.close().await;
+    res
 }
 
-type ShareReceipts = BTreeMap<String, ShareReceiptEntry>;
-
-async fn load_share_properties(
-    conn: &mut SqliteConnection,
-    client_id: u64,
-) -> StoreResult<YjsTableDoc> {
-    let table = WorkspaceDbTableName::DocProperties;
-    let id = table.local_doc_id();
-    let mut doc = YjsTableDoc::new(
-        &id,
-        table.primary_key_field(),
-        table.known_fields(),
-        client_id,
-    );
-    let (snapshot, updates) = read_doc_updates(conn, &id).await?;
-    for bin in snapshot.iter().chain(&updates) {
-        doc.apply_update_v1(bin)?;
-    }
-    Ok(doc)
-}
-
-async fn share_receipt_committed(
-    conn: &mut SqliteConnection,
-    entry: &ShareReceiptEntry,
-    request_attempt: Option<&str>,
-) -> StoreResult<bool> {
-    let table = load_share_properties(conn, 1).await?;
-    let receipt = table
-        .get_raw_row(&entry.doc_id)
-        .and_then(|row| row.get(SHARE_IMPORT_RECEIPT_PROPERTY_ID).cloned());
-    let expected_attempt = Some(entry.attempt_id.as_str())
-        .filter(|attempt| !attempt.is_empty())
-        .or(request_attempt);
-    match receipt {
-        None => Ok(false),
-        Some(raw) => {
-            Ok(raw
-                .as_str()
-                .and_then(parse_js_share_receipt)
-                .is_some_and(|(attempt, state)| {
-                    state == JsShareReceiptState::Committed
-                        && expected_attempt.is_none_or(|expected| attempt == expected)
-                }))
-        }
-    }
-}
-
-/// Runs the share ingest under the held write lock. Returns the outcome and, when the sidecar
-/// must change, the receipts to write and the receipts to restore if `COMMIT` fails.
+/// Runs the share ingest under the held write lock and writes the sidecar receipts before
+/// `COMMIT`. Returns the outcome and the sidecar keys to restore if `COMMIT` fails.
 async fn run_locked_share_ingest_tx(
     conn: &mut SqliteConnection,
     sidecar_path: &Path,
     workspace_id: &str,
     req: &ShareIngestRequest,
     attachment_slices: &[(&ShareIngestAttachmentSpec, &[u8], String)],
-) -> StoreResult<(ShareIngestOutcome, Option<(ShareReceipts, ShareReceipts)>)> {
+) -> StoreResult<(ShareIngestOutcome, Vec<ReceiptRollback>)> {
     // Re-read the sidecar under SQLite's `BEGIN IMMEDIATE` exclusive write lock so concurrent
     // writers (for example a Share Extension and the main app) serialize their read-modify-write.
+    // A receipt counts only when its import committed, so a crash between the sidecar write and
+    // `COMMIT` leaves a stale receipt that readers ignore.
     let mut receipts = load_share_receipts(sidecar_path)?;
-    let previous = receipts.clone();
-    let mut migrated_legacy = false;
+    let mut rollbacks = migrate_legacy_receipts_if_present(conn, req, &mut receipts).await?;
 
-    // Migrate and drop any legacy `share_ingest_receipts` table inside the same write lock so
-    // `<spaceId>.db` strictly conforms to the `0.27.5` `V2_IMPORT_SCHEMA_RULES` table whitelist.
-    let legacy_exists = sqlx::query(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'share_ingest_receipts';",
-    )
-    .fetch_optional(&mut *conn)
-    .await?
-    .is_some();
-    if legacy_exists {
-        let rows = sqlx::query("SELECT share_id, doc_id, committed_at FROM share_ingest_receipts;")
-            .fetch_all(&mut *conn)
-            .await?;
-        let mut properties = load_share_properties(conn, pick_yjs_client_id(req.client_id)).await?;
-        for row in rows {
-            let sid: String = row.try_get("share_id")?;
-            let did: String = row.try_get("doc_id")?;
-            let committed_at: i64 = row.try_get("committed_at")?;
-            // The old table recorded this import in its SQLite transaction.
-            let attempt = if sid == req.share_id {
-                effective_attempt_id(req)
-            } else {
-                &sid
-            };
-            let witness = properties
-                .get_raw_row(&did)
-                .and_then(|row| row.get(SHARE_IMPORT_RECEIPT_PROPERTY_ID).cloned());
-            let attempt_id = if let Some(witness) = witness {
-                witness
-                    .as_str()
-                    .and_then(parse_js_share_receipt)
-                    .map(|(id, _)| id)
-                    .unwrap_or_default()
-            } else {
-                write_share_witness(conn, &mut properties, &did, attempt, committed_at).await?;
-                attempt.to_owned()
-            };
-            receipts.insert(
-                sid,
-                ShareReceiptEntry {
-                    doc_id: did,
-                    committed_at,
-                    attempt_id,
-                },
-            );
-        }
-        sqlx::query("DROP TABLE IF EXISTS share_ingest_receipts;")
-            .execute(&mut *conn)
-            .await?;
-        migrated_legacy = !receipts.is_empty();
-    }
-
+    let mut stale_prev = None;
     if let Some(existing) = receipts.get(&req.share_id).cloned() {
         if share_receipt_committed(conn, &existing, Some(effective_attempt_id(req))).await? {
+            if !rollbacks.is_empty() {
+                save_share_receipts_atomic(sidecar_path, &receipts)?;
+            }
             return Ok((
                 ShareIngestOutcome {
                     already_committed: true,
@@ -278,64 +128,40 @@ async fn run_locked_share_ingest_tx(
                     inserted_text: String::new(),
                     blob_keys: Vec::new(),
                 },
-                migrated_legacy.then_some((receipts, previous)),
+                rollbacks,
             ));
         }
         // A receipt without its committed import is stale: its transaction never committed.
-        receipts.remove(&req.share_id);
+        stale_prev = receipts.remove(&req.share_id);
+    }
+
+    // Refuse any new write targeting a permanently deleted document (either tombstone marker)
+    // before writing blobs, root metadata, doc properties, updates, or sidecar receipts.
+    if is_doc_permanently_deleted(conn, &req.doc_id).await? {
+        return Err(StoreError::DocNotFound(req.doc_id.clone()));
     }
 
     let outcome = run_share_ingest_tx(conn, workspace_id, req, attachment_slices).await?;
-    receipts.insert(
+    let attempt_id = effective_attempt_id(req).to_string();
+    let inserted_prev = receipts.insert(
         req.share_id.clone(),
         ShareReceiptEntry {
             doc_id: outcome.doc_id.clone(),
             committed_at: req.now_ms,
-            attempt_id: effective_attempt_id(req).to_string(),
+            attempt_id: attempt_id.clone(),
+            legacy_migrated: false,
         },
     );
-    Ok((outcome, Some((receipts, previous))))
+    rollbacks.push(ReceiptRollback {
+        share_id: req.share_id.clone(),
+        attempt_id,
+        previous: stale_prev.or(inserted_prev),
+    });
+    save_share_receipts_atomic(sidecar_path, &receipts)?;
+    Ok((outcome, rollbacks))
 }
 
-/// Returns `true` when `share_id` has a receipt in the sidecar receipt file whose import is
-/// committed in SQLite (or a legacy `share_ingest_receipts` table on an unmigrated read-only DB).
-pub async fn is_share_durably_committed(db_path: &Path, share_id: &str) -> StoreResult<bool> {
-    let trimmed = share_id.trim();
-    if trimmed.is_empty() || !db_path.is_file() {
-        return Ok(false);
-    }
-    let sidecar = receipts_sidecar_path(db_path);
-    let receipt = load_share_receipts(&sidecar)?.remove(trimmed);
-    let opts = SqliteConnectOptions::new()
-        .filename(db_path)
-        .read_only(true)
-        .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
-    let mut conn = SqliteConnection::connect_with(&opts).await?;
-    if let Some(existing) = receipt {
-        let committed = share_receipt_committed(&mut conn, &existing, None).await;
-        let _ = conn.close().await;
-        return committed;
-    }
-    let table_exists = sqlx::query(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'share_ingest_receipts';",
-    )
-    .fetch_optional(&mut conn)
-    .await?
-    .is_some();
-    if !table_exists {
-        let _ = conn.close().await;
-        return Ok(false);
-    }
-    let found = sqlx::query("SELECT 1 FROM share_ingest_receipts WHERE share_id = $1;")
-        .bind(trimmed)
-        .fetch_optional(&mut conn)
-        .await?
-        .is_some();
-    let _ = conn.close().await;
-    Ok(found)
-}
-
-async fn read_doc_updates(
+pub(super) async fn read_doc_updates(
     conn: &mut SqliteConnection,
     doc_id: &str,
 ) -> StoreResult<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
@@ -364,7 +190,7 @@ async fn read_doc_updates(
     Ok((snap, updates))
 }
 
-async fn append_doc_update_and_clock(
+pub(super) async fn append_doc_update_and_clock(
     conn: &mut SqliteConnection,
     doc_id: &str,
     delta: &[u8],
@@ -443,46 +269,6 @@ pub(super) fn check_plan_block(
         )));
     }
     Ok(true)
-}
-
-async fn write_share_witness(
-    conn: &mut SqliteConnection,
-    dp_table: &mut YjsTableDoc,
-    doc_id: &str,
-    attempt_id: &str,
-    now_ms: i64,
-) -> StoreResult<()> {
-    let receipt_json = serialize_js_share_receipt(attempt_id, JsShareReceiptState::Committed);
-    let dp_delta = if dp_table.get_raw_row(doc_id).is_some() && !dp_table.is_soft_deleted(doc_id)? {
-        dp_table
-            .patch_row_fields(
-                doc_id,
-                &[(
-                    SHARE_IMPORT_RECEIPT_PROPERTY_ID,
-                    Some(serde_json::Value::String(receipt_json)),
-                )],
-            )?
-            .unwrap_or_default()
-    } else {
-        let mut row_obj = serde_json::Map::new();
-        row_obj.insert("id".into(), serde_json::Value::String(doc_id.to_string()));
-        row_obj.insert(
-            "primaryMode".into(),
-            serde_json::Value::String("page".into()),
-        );
-        row_obj.insert(
-            SHARE_IMPORT_RECEIPT_PROPERTY_ID.into(),
-            serde_json::Value::String(receipt_json),
-        );
-        dp_table.upsert_row(&serde_json::Value::Object(row_obj))?
-    };
-    append_doc_update_and_clock(
-        conn,
-        &WorkspaceDbTableName::DocProperties.local_doc_id(),
-        &dp_delta,
-        millis_to_naive_utc(now_ms),
-    )
-    .await
 }
 
 async fn run_share_ingest_tx(
@@ -789,7 +575,11 @@ async fn run_share_ingest_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{share_ingest::SharePayloadKind, sqlite::SqliteDocStorage};
+    use crate::{
+        share_ingest::{SharePayloadKind, is_share_durably_committed, serialize_js_share_receipt},
+        sqlite::SqliteDocStorage,
+        workspace_db::WorkspaceDbTableName,
+    };
 
     const V2_ALLOWED_TABLES: &[&str] = &[
         "meta",
@@ -1026,6 +816,7 @@ mod tests {
                         doc_id: "doc-k".into(),
                         committed_at: 1,
                         attempt_id: "attempt-stale".into(),
+                        legacy_migrated: false,
                     },
                 )]);
                 save_share_receipts_atomic(&sidecar, &stale).unwrap();
@@ -1087,5 +878,462 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    fn text_share_request(
+        share_id: &str,
+        attempt: &str,
+        doc_id: &str,
+        now_ms: i64,
+    ) -> ShareIngestRequest {
+        ShareIngestRequest {
+            share_id: share_id.into(),
+            import_attempt_id: attempt.into(),
+            doc_id: doc_id.into(),
+            kind: SharePayloadKind::Text,
+            title: "Shared note".into(),
+            text_or_url: "Body text".into(),
+            secondary_text: String::new(),
+            tag_ids: Vec::new(),
+            collection_id: None,
+            attachments: Vec::new(),
+            client_id: 77,
+            now_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn share_ingest_tombstone_matrix_before_delete_after_delete_and_idempotent_replay() {
+        let dir = std::env::temp_dir().join(format!(
+            "affine-share-tombstone-matrix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ws-tomb.db");
+
+        let storage = SqliteDocStorage::new(db_path.to_string_lossy().to_string());
+        storage.connect().await.unwrap();
+        storage.set_space_id("ws-tomb").await.unwrap();
+        storage.close().await;
+
+        // 1. Write before delete commits cleanly, then permanent delete removes rows + writes tombstones.
+        let req_before = text_share_request("share-before", "attempt-before", "doc-before", 10_000);
+        let out_before = ingest_share_item_into_sqlite(&db_path, "ws-tomb", &req_before, &[])
+            .await
+            .unwrap();
+        assert!(!out_before.already_committed);
+        assert!(
+            is_share_durably_committed(&db_path, "share-before")
+                .await
+                .unwrap()
+        );
+
+        let storage = SqliteDocStorage::new(db_path.to_string_lossy().to_string());
+        storage.connect().await.unwrap();
+        storage
+            .apply_session_mutations_atomic(
+                &["doc-before".to_string()],
+                &["doc-before".to_string()],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                11_000,
+            )
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .get_doc_readonly("doc-before")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Replaying the same share_id + attempt after delete returns already_committed without
+        //    resurrecting doc rows.
+        let replay = ingest_share_item_into_sqlite(&db_path, "ws-tomb", &req_before, &[])
+            .await
+            .unwrap();
+        assert!(replay.already_committed);
+        assert_eq!(replay.doc_id, "doc-before");
+        assert!(
+            storage
+                .get_doc_readonly("doc-before")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Delete committed first (covering both __deleted_doc__ and __pending_remote_delete__
+        //    markers individually): a new share targeting the tombstoned doc_id must fail before
+        //    writing blobs, doc updates, root metadata, docProperties, or sidecar receipts.
+        let cases = [
+            ("doc-del-local", vec!["doc-del-local".to_string()], vec![]),
+            (
+                "doc-del-pending",
+                vec![],
+                vec!["doc-del-pending".to_string()],
+            ),
+        ];
+        for (doc_id, local_del, remote_del) in cases {
+            storage
+                .apply_session_mutations_atomic(
+                    &local_del,
+                    &remote_del,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    12_000,
+                )
+                .await
+                .unwrap();
+
+            let mut req_after = ShareIngestRequest {
+                share_id: format!("share-after-{doc_id}"),
+                import_attempt_id: format!("attempt-after-{doc_id}"),
+                doc_id: doc_id.into(),
+                kind: SharePayloadKind::Pdf,
+                title: "Blocked share".into(),
+                text_or_url: String::new(),
+                secondary_text: "Must not land".into(),
+                tag_ids: Vec::new(),
+                collection_id: None,
+                attachments: vec![ShareIngestAttachmentSpec {
+                    blob_key: String::new(),
+                    file_name: "blocked.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    byte_offset: 0,
+                    byte_len: 8,
+                }],
+                client_id: 78,
+                now_ms: 13_000,
+            };
+            let payload = b"%PDF-1.7";
+            let err = ingest_share_item_into_sqlite(&db_path, "ws-tomb", &req_after, payload)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::DocNotFound(ref id) if id == doc_id),
+                "tombstoned target {doc_id} must be rejected with DocNotFound, got {err:?}"
+            );
+            assert!(storage.get_doc_readonly(doc_id).await.unwrap().is_none());
+            assert!(storage.list_blobs().await.unwrap().is_empty());
+            assert!(
+                !is_share_durably_committed(&db_path, &req_after.share_id)
+                    .await
+                    .unwrap()
+            );
+            let sidecar_map = load_share_receipts(&receipts_sidecar_path(&db_path)).unwrap();
+            assert!(!sidecar_map.contains_key(&req_after.share_id));
+
+            // A new share_id targeting `doc-before` (which was deleted after share-before) must
+            // also be rejected.
+            req_after.share_id = format!("share-new-on-deleted-{doc_id}");
+            req_after.doc_id = "doc-before".into();
+            let err2 = ingest_share_item_into_sqlite(&db_path, "ws-tomb", &req_after, payload)
+                .await
+                .unwrap_err();
+            assert!(matches!(err2, StoreError::DocNotFound(ref id) if id == "doc-before"));
+        }
+
+        storage.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sidecar_write_succeeded_then_db_commit_failed_restores_single_key_and_rolls_back_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "affine-share-single-key-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ws-rollback.db");
+
+        let storage = SqliteDocStorage::new(db_path.to_string_lossy().to_string());
+        storage.connect().await.unwrap();
+        storage.set_space_id("ws-rollback").await.unwrap();
+        storage.close().await;
+
+        // Seed existing committed share + a stale uncommitted entry for another share ID.
+        let kept_req =
+            text_share_request("share-existing", "attempt-existing", "doc-existing", 1_000);
+        ingest_share_item_into_sqlite(&db_path, "ws-rollback", &kept_req, &[])
+            .await
+            .unwrap();
+        let sidecar_path = receipts_sidecar_path(&db_path);
+        let mut seeded = load_share_receipts(&sidecar_path).unwrap();
+        let stale_entry = ShareReceiptEntry {
+            doc_id: "doc-stale-old".into(),
+            committed_at: 42,
+            attempt_id: "stale-attempt".into(),
+            legacy_migrated: false,
+        };
+        seeded.insert("share-stale-retry".into(), stale_entry.clone());
+        save_share_receipts_atomic(&sidecar_path, &seeded).unwrap();
+
+        // Case A: brand-new share_id whose sidecar write succeeds, then DB COMMIT fails ->
+        // sidecar removes only `share-new-fail` while keeping `share-existing` and `share-stale-retry`.
+        let new_fail_req =
+            text_share_request("share-new-fail", "attempt-new-fail", "doc-new-fail", 2_000);
+        let slices_a = validate_share_request(&new_fail_req, &[]).unwrap();
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .foreign_keys(true)
+            .synchronous(SqliteSynchronous::Full)
+            .journal_mode(SqliteJournalMode::Wal);
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE;")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let tx_res_a = run_locked_share_ingest_tx(
+            &mut conn,
+            &sidecar_path,
+            "ws-rollback",
+            &new_fail_req,
+            &slices_a,
+        )
+        .await;
+        let err_a = commit_or_rollback_locked_tx(&mut conn, &sidecar_path, tx_res_a, async |_| {
+            Err(StoreError::InvalidProtocol(
+                "simulated commit failure".into(),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert!(err_a.to_string().contains("simulated commit failure"));
+        let _ = conn.close().await;
+
+        let after_a = load_share_receipts(&sidecar_path).unwrap();
+        assert!(after_a.contains_key("share-existing"));
+        assert_eq!(after_a.get("share-stale-retry"), Some(&stale_entry));
+        assert!(!after_a.contains_key("share-new-fail"));
+
+        // Case B: stale share_id overwritten in sidecar, then DB COMMIT fails ->
+        // single-key rollback restores the exact prior entry.
+        let retry_fail_req = text_share_request(
+            "share-stale-retry",
+            "attempt-retry-fail",
+            "doc-retry-fail",
+            3_000,
+        );
+        let slices_b = validate_share_request(&retry_fail_req, &[]).unwrap();
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE;")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let tx_res_b = run_locked_share_ingest_tx(
+            &mut conn,
+            &sidecar_path,
+            "ws-rollback",
+            &retry_fail_req,
+            &slices_b,
+        )
+        .await;
+        let err_b = commit_or_rollback_locked_tx(&mut conn, &sidecar_path, tx_res_b, async |_| {
+            Err(StoreError::InvalidProtocol(
+                "simulated commit failure B".into(),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert!(err_b.to_string().contains("simulated commit failure B"));
+        let _ = conn.close().await;
+
+        let after_b = load_share_receipts(&sidecar_path).unwrap();
+        assert!(after_b.contains_key("share-existing"));
+        assert_eq!(after_b.get("share-stale-retry"), Some(&stale_entry));
+
+        let storage = SqliteDocStorage::new(db_path.to_string_lossy().to_string());
+        storage.connect().await.unwrap();
+        assert!(
+            storage
+                .get_doc_readonly("doc-new-fail")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_doc_readonly("doc-retry-fail")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_doc_readonly("doc-existing")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        storage.close().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_commit_after_lock_release_keeps_receipts_that_another_writer_committed() {
+        // SQLite ends the transaction and releases the write lock when `COMMIT` fails with
+        // `SQLITE_IOERR_WRITE`, so writer B can commit before writer A restores its sidecar keys.
+        // B commits either another share or the same share and attempt as A.
+        for (case, b_share, b_attempt, b_doc) in [
+            ("other-share", "share-b", "attempt-b", "doc-b"),
+            ("same-share", "share-a", "attempt-a", "doc-a"),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "affine-share-commit-lock-release-{case}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("ws-lock-release.db");
+            let storage = SqliteDocStorage::new(db_path.to_string_lossy().to_string());
+            storage.connect().await.unwrap();
+            storage.set_space_id("ws-lock-release").await.unwrap();
+            storage.close().await;
+            let sidecar_path = receipts_sidecar_path(&db_path);
+
+            let req_a = text_share_request("share-a", "attempt-a", "doc-a", 1_000);
+            let req_b = text_share_request(b_share, b_attempt, b_doc, 2_000);
+            let slices = validate_share_request(&req_a, &[]).unwrap();
+            let opts = SqliteConnectOptions::new()
+                .filename(&db_path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+            let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+            sqlx::query("BEGIN IMMEDIATE;")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let tx_res = run_locked_share_ingest_tx(
+                &mut conn,
+                &sidecar_path,
+                "ws-lock-release",
+                &req_a,
+                &slices,
+            )
+            .await;
+            let err = commit_or_rollback_locked_tx(&mut conn, &sidecar_path, tx_res, async |c| {
+                sqlx::query("ROLLBACK;").execute(&mut *c).await?;
+                let out_b =
+                    ingest_share_item_into_sqlite(&db_path, "ws-lock-release", &req_b, &[]).await?;
+                assert!(!out_b.already_committed, "{case}");
+                Err(StoreError::InvalidProtocol(
+                    "simulated SQLITE_IOERR_WRITE".into(),
+                ))
+            })
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("SQLITE_IOERR_WRITE"), "{case}");
+            let _ = conn.close().await;
+
+            let sidecar = load_share_receipts(&sidecar_path).unwrap();
+            let b_entry = sidecar
+                .get(b_share)
+                .expect("committed receipt of B must remain");
+            assert_eq!(b_entry.attempt_id, b_attempt, "{case}");
+            assert_eq!(b_entry.doc_id, b_doc, "{case}");
+            assert!(
+                is_share_durably_committed(&db_path, b_share).await.unwrap(),
+                "{case}"
+            );
+            if b_share != "share-a" {
+                assert!(!sidecar.contains_key("share-a"), "{case}");
+                assert!(
+                    !is_share_durably_committed(&db_path, "share-a")
+                        .await
+                        .unwrap(),
+                    "{case}"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_receipt_of_deleted_doc_migrates_without_recreating_doc_properties() {
+        let dir =
+            std::env::temp_dir().join(format!("affine-share-legacy-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ws-legacy-gone.db");
+        let storage = SqliteDocStorage::new(db_path.to_string_lossy().to_string());
+        storage.connect().await.unwrap();
+        storage.set_space_id("ws-legacy-gone").await.unwrap();
+        let opts = SqliteConnectOptions::new().filename(&db_path);
+        let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE share_ingest_receipts (share_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, \
+             committed_at INTEGER NOT NULL);",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO share_ingest_receipts VALUES ('original', 'gone', 1000);")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let gone = ["gone".to_string()];
+        storage
+            .apply_session_mutations_atomic(&gone, &gone, &[], &[], &[], None, None, 2_000)
+            .await
+            .unwrap();
+        let gone_row = async |conn: &mut SqliteConnection| {
+            load_share_properties(conn, 93)
+                .await
+                .unwrap()
+                .get_raw_row("gone")
+                .is_some()
+        };
+        assert!(!gone_row(&mut conn).await);
+
+        // Importing another share migrates the legacy table.
+        let healthy = text_share_request("next", "next-attempt", "healthy", 3_000);
+        let out = ingest_share_item_into_sqlite(&db_path, "ws-legacy-gone", &healthy, &[])
+            .await
+            .unwrap();
+        assert!(!out.already_committed);
+        assert!(!gone_row(&mut conn).await);
+        assert!(is_doc_permanently_deleted(&mut conn, "gone").await.unwrap());
+        assert!(storage.get_doc_readonly("gone").await.unwrap().is_none());
+        let sidecar = load_share_receipts(&receipts_sidecar_path(&db_path)).unwrap();
+        assert!(sidecar["original"].legacy_migrated);
+        assert!(!sidecar["next"].legacy_migrated);
+        for share_id in ["original", "next"] {
+            assert!(
+                is_share_durably_committed(&db_path, share_id)
+                    .await
+                    .unwrap(),
+                "{share_id}"
+            );
+        }
+
+        // Replaying the migrated share is idempotent, and a new share for the deleted document
+        // is refused.
+        let replay = text_share_request("original", "", "gone", 4_000);
+        let again = ingest_share_item_into_sqlite(&db_path, "ws-legacy-gone", &replay, &[])
+            .await
+            .unwrap();
+        assert!(again.already_committed);
+        assert_eq!(again.doc_id, "gone");
+        let blocked = text_share_request("new-on-gone", "new-attempt", "gone", 5_000);
+        let err = ingest_share_item_into_sqlite(&db_path, "ws-legacy-gone", &blocked, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::DocNotFound(ref id) if id == "gone"));
+        assert!(!gone_row(&mut conn).await);
+
+        let _ = conn.close().await;
+        storage.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

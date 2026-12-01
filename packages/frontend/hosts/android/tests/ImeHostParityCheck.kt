@@ -3389,6 +3389,92 @@ fun main() {
       smallPng.size,
       "seq32 attachment bytes for -att- batchId still readable after 60s+ sweep",
     )
+
+    // Quarantine eviction under quota pressure (scoped in `run` to avoid name collisions and let
+    // large test buffers become eligible for GC immediately).
+    run {
+      // Case A: 80 MiB in invalid/ (oldest 50 MiB group + newer 30 MiB group) must yield to a
+      // legitimate 60 MiB share by deleting only the oldest complete quarantine group.
+      val qEvictDir = java.io.File(seq32Dir, "quarantine-evict")
+      val qEvictInbox = ShareDiskInbox(qEvictDir)
+      qEvictInbox.invalidDir.mkdirs()
+      val oldQManifest = java.io.File(qEvictInbox.invalidDir, "q-old.manifest")
+      val oldQAtt = java.io.File(qEvictInbox.invalidDir, "q-old-att-0.bin")
+      oldQManifest.writeBytes(ByteArray(128) { 0x11.toByte() })
+      java.io.RandomAccessFile(oldQAtt, "rw").use { it.setLength(50L * 1024L * 1024L - 128L) }
+      oldQManifest.setLastModified(1_000L)
+      oldQAtt.setLastModified(1_000L)
+      val newQManifest = java.io.File(qEvictInbox.invalidDir, "q-new.manifest")
+      val newQAtt = java.io.File(qEvictInbox.invalidDir, "q-new-att-0.bin")
+      newQManifest.writeBytes(ByteArray(128) { 0x22.toByte() })
+      java.io.RandomAccessFile(newQAtt, "rw").use { it.setLength(30L * 1024L * 1024L - 128L) }
+      newQManifest.setLastModified(2_000L)
+      newQAtt.setLastModified(2_000L)
+
+      val qEvictPdf60m = ByteArray(60 * 1024 * 1024)
+      qEvictPdf60m[0] = 0x25 // '%'
+      qEvictPdf60m[1] = 0x50 // 'P'
+      qEvictPdf60m[2] = 0x44 // 'D'
+      qEvictPdf60m[3] = 0x46 // 'F'
+      val admitted60m = qEvictInbox.writeBatchWithStats(
+        action = "android.intent.action.SEND",
+        mimeType = "application/pdf",
+        subject = "Large Valid Share",
+        text = null,
+        streamUris = listOf("content://provider/large60.pdf"),
+        streamBytes = mapOf("content://provider/large60.pdf" to qEvictPdf60m),
+        batchId = "seq32-large-60m",
+        createdAtMs = 301_000L,
+      )
+      checkEq(admitted60m.batch != null, true, "seq32 60 MiB valid share admitted after evicting oldest quarantine group")
+      checkEq(admitted60m.rejectReason, ShareDiskInbox.ShareRejectReason.NONE, "seq32 60 MiB share rejectReason NONE")
+      checkEq(oldQManifest.exists() || oldQAtt.exists(), false, "seq32 oldest complete quarantine group evicted")
+      checkEq(newQManifest.isFile && newQAtt.isFile, true, "seq32 newer quarantine group preserved when oldest suffices")
+      checkEq(
+        qEvictDir.walkTopDown().filter { it.isFile }.sumOf { it.length() } <= ShareDiskInbox.MAX_TOTAL_INBOX_BYTES,
+        true,
+        "seq32 inbox total bytes remain <= 128 MiB after quarantine eviction",
+      )
+
+      // Case B: When valid pending batches (60 MiB + 20 MiB = 80 MiB) + 30 MiB quarantine cannot fit
+      // an incoming 60 MiB batch even if all quarantine were evicted (80 + 60 > 128), reject with
+      // QUOTA_EXCEEDED without deleting valid pending batches OR quarantine files.
+      val qEvictValid20m = ByteArray(20 * 1024 * 1024)
+      qEvictValid20m[0] = 0x25 // '%'
+      qEvictValid20m[1] = 0x50 // 'P'
+      qEvictValid20m[2] = 0x44 // 'D'
+      qEvictValid20m[3] = 0x46 // 'F'
+      val admitted20m = qEvictInbox.writeBatchWithStats(
+        action = "android.intent.action.SEND",
+        mimeType = "application/pdf",
+        subject = "Second Valid Share",
+        text = null,
+        streamUris = listOf("content://provider/valid20.pdf"),
+        streamBytes = mapOf("content://provider/valid20.pdf" to qEvictValid20m),
+        batchId = "seq32-valid-20m",
+        createdAtMs = 302_000L,
+      )
+      checkEq(admitted20m.batch != null, true, "seq32 second valid 20 MiB share fits under 128 MiB")
+
+      val rejectedWhenInsufficient = qEvictInbox.writeBatchWithStats(
+        action = "android.intent.action.SEND",
+        mimeType = "application/pdf",
+        subject = "Impossible 60 MiB",
+        text = null,
+        streamUris = listOf("content://provider/impossible60.pdf"),
+        streamBytes = mapOf("content://provider/impossible60.pdf" to qEvictPdf60m),
+        batchId = "seq32-impossible-60m",
+        createdAtMs = 303_000L,
+      )
+      checkEq(rejectedWhenInsufficient.batch, null, "seq32 60 MiB share rejected when valid pending batches leave < 60 MiB")
+      checkEq(
+        rejectedWhenInsufficient.rejectReason,
+        ShareDiskInbox.ShareRejectReason.QUOTA_EXCEEDED,
+        "seq32 impossible share returns QUOTA_EXCEEDED",
+      )
+      checkEq(newQManifest.isFile && newQAtt.isFile, true, "seq32 quarantine untouched when eviction would not suffice")
+      checkEq(qEvictInbox.listPendingBatches().size, 2, "seq32 valid pending batches never touched on quota rejection")
+    }
   } finally {
     seq32Dir.deleteRecursively()
   }

@@ -280,7 +280,7 @@ pub struct SpaceSyncEngine {
     pub(super) waiting_for_id_converter: bool,
     pub(super) engine_io_outputs: VecDeque<EngineIoOutput>,
     pub(super) flushing_engine_io: bool,
-    pub(super) outbound: Vec<SpaceSyncOutbound>,
+    pub(super) outbound: VecDeque<SpaceSyncOutbound>,
     pub(super) events: Vec<SpaceSyncEvent>,
 }
 
@@ -306,7 +306,7 @@ impl SpaceSyncEngine {
             waiting_for_id_converter: false,
             engine_io_outputs: VecDeque::new(),
             flushing_engine_io: false,
-            outbound: Vec::new(),
+            outbound: VecDeque::new(),
             events: Vec::new(),
         }
     }
@@ -453,8 +453,10 @@ impl SpaceSyncEngine {
         self.flush_engine_io_outputs(now_ms);
     }
 
-    /// Gracefully disconnect, requeue in-flight pushes, reset `EngineIoClient`, and close transport.
+    /// Gracefully disconnect, drop stale connection frames, requeue in-flight pushes, reset
+    /// `EngineIoClient`, and close transport.
     pub fn disconnect(&mut self, now_ms: i64) {
+        self.clear_stale_ws_outbound();
         self.requeue_in_flight_pushes(None);
         self.joined_doc_ids.clear();
         self.next_offline_retry_at_ms = None;
@@ -745,8 +747,16 @@ impl SpaceSyncEngine {
         Ok(())
     }
 
+    pub fn peek_outbound(&self) -> Option<&SpaceSyncOutbound> {
+        self.outbound.front()
+    }
+
+    pub fn pop_outbound(&mut self) -> Option<SpaceSyncOutbound> {
+        self.outbound.pop_front()
+    }
+
     pub fn drain_outbound(&mut self) -> Vec<SpaceSyncOutbound> {
-        std::mem::take(&mut self.outbound)
+        self.outbound.drain(..).collect()
     }
 
     pub fn drain_events(&mut self) -> Vec<SpaceSyncEvent> {
@@ -1664,5 +1674,131 @@ mod tests {
                 .any(|t| t.contains(SPACE_JOIN_BATCH) && t.contains("\"docId\":\"doc-unjoined\""))
         );
         assert!(recovered.offline_queue().is_empty());
+    }
+
+    #[test]
+    fn disconnect_and_ws_error_clear_stale_ws_frames_and_prevent_cross_connection_leak() {
+        let mut config = SpaceSyncConfig::workspace("ws-clear", false);
+        config.protocol_version = 1;
+        let mut engine = SpaceSyncEngine::new(config, IdConverter::new("ws-clear"));
+
+        // Connect and join connection #1.
+        engine.connect(1_000);
+        let _ = engine.drain_outbound();
+        engine.on_ws_open(1_010);
+        engine
+            .on_ws_text(
+                r#"0{"sid":"e1","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#,
+                1_020,
+            )
+            .unwrap();
+        engine.on_ws_text(r#"40{"sid":"sio-1"}"#, 1_030).unwrap();
+        let _ = engine.drain_outbound();
+        engine
+            .on_ws_text(
+                r#"430[{"data":{"clientId":"c1","success":true,"protocolVersion":1}}]"#,
+                1_040,
+            )
+            .unwrap();
+        let _ = engine.drain_outbound();
+        let _ = engine.drain_events();
+
+        // Enqueue multiple outbound frames on connection #1 without draining them.
+        engine
+            .push_doc_update("ws-clear", vec![1, 2, 3], PushDocIntent::Update, 1_100)
+            .unwrap();
+        let _ = engine.load_doc("ws-clear", None, 1_101).unwrap();
+        assert!(matches!(
+            engine.peek_outbound(),
+            Some(SpaceSyncOutbound::Transport(EngineIoOutput::SendWsText(_)))
+        ));
+
+        // WebSocket error triggers handle_disconnect: stale SendWsText frames must be dropped.
+        engine.on_ws_error("broken pipe", 1_200);
+        let after_err = engine.drain_outbound();
+        assert!(
+            !after_err.iter().any(|o| matches!(
+                o,
+                SpaceSyncOutbound::Transport(EngineIoOutput::SendWsText(_))
+            )),
+            "handle_disconnect must purge stale SendWsText frames: {after_err:?}"
+        );
+        assert!(after_err.contains(&SpaceSyncOutbound::Transport(
+            EngineIoOutput::CloseTransport
+        )));
+        assert_eq!(engine.offline_queue().len(), 1);
+
+        // Reconnect on connection #2: no old connection frames may leak before handshake.
+        let SpaceSyncState::ReconnectScheduled { next_attempt_at_ms } = engine.state() else {
+            panic!("expected ReconnectScheduled, got {:?}", engine.state());
+        };
+        engine.on_tick(next_attempt_at_ms).unwrap();
+        let reconnect_out = engine.drain_outbound();
+        assert!(
+            !reconnect_out.iter().any(|o| matches!(
+                o,
+                SpaceSyncOutbound::Transport(EngineIoOutput::SendWsText(_))
+            )),
+            "reconnect must not emit stale SendWsText before handshake: {reconnect_out:?}"
+        );
+        engine.on_ws_open(next_attempt_at_ms + 10);
+        engine
+            .on_ws_text(
+                r#"0{"sid":"e2","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#,
+                next_attempt_at_ms + 20,
+            )
+            .unwrap();
+        engine
+            .on_ws_text(r#"40{"sid":"sio-2"}"#, next_attempt_at_ms + 30)
+            .unwrap();
+        let join_frames = ws_texts(engine.drain_outbound());
+        assert!(
+            join_frames.iter().any(|t| t.contains(SPACE_JOIN_BATCH))
+                && !join_frames.iter().any(|t| t.contains(SPACE_LOAD_DOC)),
+            "new connection must only send fresh handshake/join frames: {join_frames:?}"
+        );
+
+        // Extract fresh join ack id and finish join: requeued push replays cleanly.
+        let join_frame = join_frames
+            .iter()
+            .find(|t| t.contains(SPACE_JOIN_BATCH))
+            .unwrap();
+        let ack_id: u64 = join_frame
+            .strip_prefix("42")
+            .unwrap()
+            .split('[')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        engine
+            .on_ws_text(
+                &format!(
+                    r#"43{ack_id}[{{"data":{{"clientId":"c2","success":true,"protocolVersion":1}}}}]"#
+                ),
+                next_attempt_at_ms + 40,
+            )
+            .unwrap();
+        let replayed = ws_texts(engine.drain_outbound());
+        assert!(
+            replayed.iter().any(|t| t.contains(SPACE_PUSH_DOC_UPDATE)),
+            "requeued push must replay after reconnect: {replayed:?}"
+        );
+
+        // Explicit disconnect() must also drop unsent SendWsText frames.
+        engine
+            .push_doc_update("ws-clear", vec![4, 5, 6], PushDocIntent::Update, 3_000)
+            .unwrap();
+        engine.disconnect(3_010);
+        let after_disc = engine.drain_outbound();
+        assert!(
+            !after_disc.iter().any(|o| matches!(
+                o,
+                SpaceSyncOutbound::Transport(EngineIoOutput::SendWsText(_))
+            )),
+            "disconnect() must purge stale SendWsText frames: {after_disc:?}"
+        );
+        // Both unacked pushes ([1, 2, 3] replayed on connection #2 + [4, 5, 6]) are requeued.
+        assert_eq!(engine.offline_queue().len(), 2);
     }
 }

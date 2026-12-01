@@ -137,27 +137,57 @@ class ShareDiskInbox(
     else -> fileName
   }
 
-  private fun pruneInvalidDirIfNeeded() {
+  private fun sortedQuarantineGroupsLocked(): List<Pair<List<File>, Long>> {
     val dir = invalidDir
-    if (!dir.isDirectory) return
-    val files = dir.listFiles { f -> f.isFile } ?: return
-    val groups = files.groupBy { quarantineGroupKey(it.name) }
+    if (!dir.isDirectory) return emptyList()
+    val files = dir.listFiles { f -> f.isFile } ?: return emptyList()
+    return files.groupBy { quarantineGroupKey(it.name) }
       .entries
       .sortedWith(
         compareBy<Map.Entry<String, List<File>>> { entry ->
           entry.value.minOf { it.lastModified() }
         }.thenBy { it.key },
       )
-      .map { it.value }
-      .toMutableList()
-    var total = files.sumOf { it.length() }
+      .map { entry -> entry.value to entry.value.sumOf { it.length() } }
+  }
+
+  private fun pruneInvalidDirIfNeeded() {
+    val groups = sortedQuarantineGroupsLocked().toMutableList()
+    var total = groups.sumOf { it.second }
     while (total > MAX_INVALID_QUARANTINE_BYTES && groups.isNotEmpty()) {
-      val oldestGroup = groups.removeAt(0)
+      val (oldestGroup, _) = groups.removeAt(0)
       for (member in oldestGroup) {
         val len = member.length()
         if (runCatching { member.delete() }.getOrDefault(false)) {
           total = (total - len).coerceAtLeast(0L)
         }
+      }
+    }
+  }
+
+  /**
+   * Reclaims the oldest complete quarantined groups inside `invalid/` when quota pressure comes
+   * from historical quarantine files. Deletes nothing unless evicting quarantine groups can free
+   * at least [neededBytes], and never touches valid pending batches in `inboxDir`.
+   * Caller must hold `lockFor(inboxDir)`.
+   */
+  private fun reclaimQuarantineForIncomingLocked(neededBytes: Long) {
+    if (neededBytes <= 0L) return
+    val groups = sortedQuarantineGroupsLocked()
+    if (groups.isEmpty()) return
+    val toEvict = mutableListOf<List<File>>()
+    var plannedBytes = 0L
+    for ((members, groupBytes) in groups) {
+      toEvict.add(members)
+      plannedBytes += groupBytes
+      if (plannedBytes >= neededBytes) break
+    }
+    if (plannedBytes < neededBytes) {
+      return
+    }
+    for (members in toEvict) {
+      for (member in members) {
+        runCatching { member.delete() }
       }
     }
   }
@@ -385,16 +415,21 @@ class ShareDiskInbox(
         )
       }
 
+      val incomingBytes = attachmentBytes + manifestBytes.size.toLong()
       var existingBytes = totalInboxBytesRecursive()
-      if (existingBytes + attachmentBytes + manifestBytes.size.toLong() > MAX_TOTAL_INBOX_BYTES) {
+      if (existingBytes + incomingBytes > MAX_TOTAL_INBOX_BYTES) {
         sweepUnmanifestedOrphansLocked(createdAtMs, aggressive = true)
         existingBytes = totalInboxBytesRecursive()
-        if (existingBytes + attachmentBytes + manifestBytes.size.toLong() > MAX_TOTAL_INBOX_BYTES) {
-          return@synchronized WriteBatchResult(
-            batch = null,
-            skippedCount = totalSkippedBeforeWrite + parsed.size,
-            rejectReason = ShareRejectReason.QUOTA_EXCEEDED,
-          )
+        if (existingBytes + incomingBytes > MAX_TOTAL_INBOX_BYTES) {
+          reclaimQuarantineForIncomingLocked(existingBytes + incomingBytes - MAX_TOTAL_INBOX_BYTES)
+          existingBytes = totalInboxBytesRecursive()
+          if (existingBytes + incomingBytes > MAX_TOTAL_INBOX_BYTES) {
+            return@synchronized WriteBatchResult(
+              batch = null,
+              skippedCount = totalSkippedBeforeWrite + parsed.size,
+              rejectReason = ShareRejectReason.QUOTA_EXCEEDED,
+            )
+          }
         }
       }
 

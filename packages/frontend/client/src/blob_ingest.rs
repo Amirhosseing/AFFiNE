@@ -5,7 +5,7 @@
 //! `affine:attachment` blocks into a [`PageDocSession`] in a single undoable transaction.
 
 use affine_store::blob_api::{compute_blob_key, detect_image_dimensions};
-use blocksuite_playground_doc::{schema::BlockSpec, session::PageDocSession};
+use blocksuite_playground_doc::{DocError, schema::BlockSpec, session::PageDocSession};
 use serde::{Deserialize, Serialize};
 
 use crate::{ClientError, ClientResult};
@@ -123,35 +123,128 @@ pub fn prepare_ingested_blob(
     })
 }
 
-/// Maximum collision probes when advancing a generated `"media-<replica_seed>-<seq>"` block ID
-/// against the document's root `blocks` map.
+/// Maximum collision retries when a generated `"media-<replica_seed>-<seq>"` block ID hits a
+/// duplicate-key error in `PageDocSession::insert_block`.
 const MAX_MEDIA_BLOCK_ID_RETRIES: u64 = 4096;
 
-/// Select the next collision-free `"media-<replica_seed>-<seq>"` block ID via O(1) read-only
-/// point lookups on the root `blocks` `Y.Map` (covering both attached and detached blocks without
-/// reading a full page snapshot).
-pub(crate) fn next_available_media_block_id(
-    session: &PageDocSession,
+fn build_media_block_spec(record: &IngestedBlobRecord, caption: &str) -> BlockSpec {
+    match record.kind {
+        PickedMediaKind::Image => {
+            let (w, h) = record
+                .dimensions
+                .unwrap_or((DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT));
+            BlockSpec::Image {
+                source_id: record.key.clone(),
+                caption: caption.to_string(),
+                width: f64::from(w),
+                height: f64::from(h),
+                xywh: None,
+            }
+        }
+        PickedMediaKind::Attachment => BlockSpec::Attachment {
+            name: record.filename.clone(),
+            size: record.byte_size as i64,
+            mime_type: record.mime_type.clone(),
+            source_id: record.key.clone(),
+            caption: caption.to_string(),
+            embed: false,
+        },
+    }
+}
+
+fn is_duplicate_block_id_error(err: &DocError, block_id: &str) -> bool {
+    match err {
+        DocError::InvalidState(msg) => {
+            msg == "duplicate block id"
+                || msg
+                    .strip_prefix("duplicate block id: ")
+                    .is_some_and(|id| id == block_id)
+        }
+        _ => false,
+    }
+}
+
+fn try_insert_media_block(
+    session: &mut PageDocSession,
+    spec: BlockSpec,
+    parent_id: &str,
+    insert_index: Option<u64>,
+    block_id: &str,
+    now_ms: i64,
+) -> Result<Vec<u8>, DocError> {
+    let parent_owned = parent_id.to_string();
+    let block_owned = block_id.to_string();
+    let ts_u64 = now_ms.max(0) as u64;
+    let commit = session.structural_edit(ts_u64, move |page| {
+        page.add_block(
+            &block_owned,
+            spec.clone(),
+            Some(&parent_owned),
+            insert_index,
+            ts_u64,
+        )?;
+        Ok(())
+    })?;
+    Ok(commit
+        .map(|c| c.update)
+        .unwrap_or_else(|| session.encode_update_v1().unwrap_or_default()))
+}
+
+/// Insert a media or attachment block using a generated `"media-<replica_seed>-<seq>"` ID.
+///
+/// Relies on the 128-bit CSPRNG `replica_seed` and `PageDocSession::insert_block`'s own O(1)
+/// uniqueness check, retrying with the next sequence number only when `insert_block` reports a
+/// duplicate-key error for that generated ID.
+pub(crate) fn ingest_generated_media_into_doc_session(
+    session: &mut PageDocSession,
+    input: &PickedMediaInput,
+    parent_id: &str,
+    insert_index: Option<u64>,
     replica_seed: &str,
     seq: &mut u64,
-) -> String {
-    let blocks_target = session.blocks_target();
-    let inner = session.inner();
-    for _ in 0..=MAX_MEDIA_BLOCK_ID_RETRIES {
-        let candidate = format!("media-{replica_seed}-{}", *seq);
-        *seq = seq.saturating_add(1);
-        let occupied = inner
-            .get_map_value(blocks_target, &candidate)
-            .ok()
-            .flatten()
-            .is_some();
-        if !occupied {
-            return candidate;
+    now_ms: i64,
+) -> ClientResult<InsertedMediaBlock> {
+    let record = prepare_ingested_blob(input, now_ms)?;
+    let spec = build_media_block_spec(&record, &input.caption);
+
+    for attempt in 0..=MAX_MEDIA_BLOCK_ID_RETRIES {
+        let current_seq = *seq;
+        let candidate = format!("media-{replica_seed}-{current_seq}");
+        let next_seq = current_seq.saturating_add(1);
+        *seq = next_seq;
+        match try_insert_media_block(
+            session,
+            spec.clone(),
+            parent_id,
+            insert_index,
+            &candidate,
+            now_ms,
+        ) {
+            Ok(update_v1) => {
+                return Ok(InsertedMediaBlock {
+                    block_id: candidate,
+                    parent_id: parent_id.to_string(),
+                    blob: record,
+                    update_v1,
+                });
+            }
+            Err(err)
+                if is_duplicate_block_id_error(&err, &candidate)
+                    && attempt < MAX_MEDIA_BLOCK_ID_RETRIES
+                    && next_seq != current_seq =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return Err(ClientError::Store(format!(
+                    "inserting media block failed: {err}"
+                )));
+            }
         }
     }
-    let fallback = format!("media-{replica_seed}-{}", *seq);
-    *seq = seq.saturating_add(1);
-    fallback
+    Err(ClientError::Store(
+        "inserting media block failed: generated media block id retries exhausted".into(),
+    ))
 }
 
 /// Atomically insert an `affine:image` or `affine:attachment` block into `session` at
@@ -167,48 +260,10 @@ pub fn ingest_media_into_doc_session(
     now_ms: i64,
 ) -> ClientResult<InsertedMediaBlock> {
     let record = prepare_ingested_blob(input, now_ms)?;
-    let spec = match record.kind {
-        PickedMediaKind::Image => {
-            let (w, h) = record
-                .dimensions
-                .unwrap_or((DEFAULT_IMAGE_WIDTH, DEFAULT_IMAGE_HEIGHT));
-            BlockSpec::Image {
-                source_id: record.key.clone(),
-                caption: input.caption.clone(),
-                width: f64::from(w),
-                height: f64::from(h),
-                xywh: None,
-            }
-        }
-        PickedMediaKind::Attachment => BlockSpec::Attachment {
-            name: record.filename.clone(),
-            size: record.byte_size as i64,
-            mime_type: record.mime_type.clone(),
-            source_id: record.key.clone(),
-            caption: input.caption.clone(),
-            embed: false,
-        },
-    };
-
-    let parent_owned = parent_id.to_string();
-    let block_owned = block_id.to_string();
-    let ts_u64 = now_ms.max(0) as u64;
-    let commit = session
-        .structural_edit(ts_u64, move |page| {
-            page.add_block(
-                &block_owned,
-                spec.clone(),
-                Some(&parent_owned),
-                insert_index,
-                ts_u64,
-            )?;
-            Ok(())
-        })
-        .map_err(|err| ClientError::Store(format!("inserting media block failed: {err}")))?;
-
-    let update_v1 = commit
-        .map(|c| c.update)
-        .unwrap_or_else(|| session.encode_update_v1().unwrap_or_default());
+    let spec = build_media_block_spec(&record, &input.caption);
+    let update_v1 =
+        try_insert_media_block(session, spec, parent_id, insert_index, block_id, now_ms)
+            .map_err(|err| ClientError::Store(format!("inserting media block failed: {err}")))?;
 
     Ok(InsertedMediaBlock {
         block_id: block_id.to_string(),
@@ -277,20 +332,18 @@ mod tests {
         }
 
         let mut seq = 0u64;
-        let candidate = next_available_media_block_id(&page, seed, &mut seq);
-        assert_eq!(candidate, "media-deadbeef-2");
-        assert_eq!(seq, 3);
-
-        let inserted = ingest_media_into_doc_session(
+        let inserted = ingest_generated_media_into_doc_session(
             &mut page,
             &sample_attachment("a.txt"),
             "note-1",
             None,
-            &candidate,
+            seed,
+            &mut seq,
             1_020,
         )
         .unwrap();
         assert_eq!(inserted.block_id, "media-deadbeef-2");
+        assert_eq!(seq, 3);
         assert!(
             page.read_page_snapshot()
                 .unwrap()
@@ -299,16 +352,49 @@ mod tests {
         );
 
         // Non-duplicate error (missing parent) must propagate immediately without retrying.
-        let err = ingest_media_into_doc_session(
+        let seq_before_err = seq;
+        let err = ingest_generated_media_into_doc_session(
             &mut page,
             &sample_attachment("b.txt"),
             "missing-parent",
             None,
-            "media-deadbeef-3",
+            seed,
+            &mut seq,
             1_030,
         )
         .unwrap_err();
         assert!(err.to_string().contains("inserting media block failed"));
+        assert_eq!(
+            seq,
+            seq_before_err + 1,
+            "non-duplicate error must fail on first attempt without retrying"
+        );
+
+        // Saturated sequence collision must fail safely without an infinite loop.
+        let max_id = format!("media-{seed}-{}", u64::MAX);
+        page.add_block(
+            &max_id,
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "max-seq".into(),
+            },
+            None,
+            None,
+            1_032,
+        )
+        .unwrap();
+        let mut sat_seq = u64::MAX;
+        let sat_err = ingest_generated_media_into_doc_session(
+            &mut page,
+            &sample_attachment("sat.txt"),
+            "note-1",
+            None,
+            seed,
+            &mut sat_seq,
+            1_033,
+        )
+        .unwrap_err();
+        assert!(sat_err.to_string().contains("duplicate block id"));
 
         // Explicit duplicate block ID (even with "media-*-<num>" shape) must fail without rewriting.
         page.add_block(
