@@ -80,7 +80,6 @@ struct InvalidationRepairState {
 pub struct DocSyncCoordinator {
     entries: BTreeMap<String, DocSyncEntry>,
     invalidation: InvalidationRepairState,
-    observed_remote_ts: Option<i64>,
     next_push_seq: u64,
 }
 
@@ -133,17 +132,6 @@ impl DocSyncCoordinator {
         self.entries
             .get(doc_id)
             .is_some_and(|e| e.needs_reconcile_push)
-    }
-
-    pub fn observed_remote_ts(&self) -> Option<i64> {
-        self.observed_remote_ts
-    }
-
-    fn advance_observed_remote_ts(&mut self, timestamp: i64) {
-        self.observed_remote_ts = Some(
-            self.observed_remote_ts
-                .map_or(timestamp, |prev| prev.max(timestamp)),
-        );
     }
 
     /// Allocate a monotonically advancing local clock watermark for `doc_id`, matching SQLite's
@@ -300,7 +288,6 @@ impl DocSyncCoordinator {
     }
 
     pub fn record_remote_timestamp(&mut self, doc_id: &str, timestamp: i64) {
-        self.advance_observed_remote_ts(timestamp);
         let entry = self.entry_mut(doc_id);
         entry.remote_ts = Some(
             entry
@@ -311,20 +298,30 @@ impl DocSyncCoordinator {
 
     /// If `doc_id` is currently in `LoadingRemote`, stage `delta` in memory without persisting it
     /// and return `true`.
-    pub fn stage_remote_delta_if_loading(&mut self, doc_id: &str, delta: Vec<u8>) -> bool {
+    pub fn stage_remote_delta_if_loading(&mut self, doc_id: &str, delta: &[u8]) -> bool {
         if let Some(entry) = self.entries.get_mut(doc_id)
             && let DocSyncPhase::LoadingRemote { staged_deltas } = &mut entry.phase
         {
-            staged_deltas.push(delta);
+            staged_deltas.push(delta.to_vec());
             return true;
         }
         false
     }
 
+    /// Mark `doc_id` dirty for reconciliation after a remote broadcast update failed to apply:
+    /// clears `server_has_state` and reverts `Synced` back to `Idle` so a follow-up incremental
+    /// `space:load-doc` reconciles the missing state.
+    pub fn on_remote_apply_failed(&mut self, doc_id: &str) {
+        let entry = self.entry_mut(doc_id);
+        entry.server_has_state = false;
+        if entry.phase == DocSyncPhase::Synced {
+            entry.phase = DocSyncPhase::Idle;
+        }
+    }
+
     /// Transition `doc_id` on `SpaceSyncEvent::DocLoaded`, returning any staged broadcast deltas
     /// accumulated while `LoadingRemote`.
     pub fn on_doc_loaded(&mut self, doc_id: &str, timestamp: i64) -> Vec<Vec<u8>> {
-        self.advance_observed_remote_ts(timestamp);
         let entry = self.entry_mut(doc_id);
         entry.load_in_flight = false;
         entry.remote_baseline_known = true;
@@ -390,7 +387,6 @@ impl DocSyncCoordinator {
     /// flight, cold-start reconciliation is complete (including the `reconcile_barrier_seq`
     /// barrier), and the document is not pending deletion, the server holds the in-memory state.
     pub fn on_doc_update_pushed(&mut self, doc_id: &str, timestamp: i64) {
-        self.advance_observed_remote_ts(timestamp);
         let entry = self.entry_mut(doc_id);
         entry.remote_ts = Some(
             entry
@@ -663,17 +659,24 @@ impl DocSyncCoordinator {
     }
 
     /// Process `SpaceSyncEvent::DocTimestampsLoaded`, returning document IDs whose server
-    /// timestamp strictly exceeds the last known `remote_ts`.
+    /// timestamp strictly exceeds the last known `remote_ts`, without creating entries for
+    /// unmanaged documents.
     pub fn on_doc_timestamps_loaded(
         &mut self,
         timestamps: &BTreeMap<String, i64>,
         now_ms: i64,
+        mut is_managed: impl FnMut(&str) -> bool,
     ) -> Vec<String> {
         self.invalidation.in_flight = false;
         let mut advanced = Vec::new();
         for (doc_id, &server_ts) in timestamps {
-            self.advance_observed_remote_ts(server_ts);
-            let entry = self.entry_mut(doc_id);
+            let entry = if let Some(existing) = self.entries.get_mut(doc_id.as_str()) {
+                existing
+            } else if is_managed(doc_id) {
+                self.entries.entry(doc_id.clone()).or_default()
+            } else {
+                continue;
+            };
             if entry.remote_ts.is_some_and(|prev| prev >= server_ts) {
                 continue;
             }

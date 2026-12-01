@@ -331,14 +331,18 @@ impl YjsTableDoc {
     }
 
     pub fn encode_state_vector_v1(&self) -> StoreResult<Vec<u8>> {
-        let bin = self.encode_update_v1()?;
-        y_octo::encode_state_vector_from_update_v1(&bin)
+        self.doc
+            .get_state_vector()
+            .encode_v1()
             .map_err(|err| StoreError::YOcto(err.to_string()))
     }
 
     pub fn encode_diff_v1(&self, remote_sv: &[u8]) -> StoreResult<Vec<u8>> {
-        let bin = self.encode_update_v1()?;
-        y_octo::diff_update_v1(&bin, remote_sv).map_err(|err| StoreError::YOcto(err.to_string()))
+        let sv =
+            StateVector::decode_v1(remote_sv).map_err(|err| StoreError::YOcto(err.to_string()))?;
+        self.doc
+            .encode_state_as_update_v1(&sv)
+            .map_err(|err| StoreError::YOcto(err.to_string()))
     }
 
     /// Capture only the incremental Yjs V1 update emitted by `f` (without re-encoding the
@@ -1149,5 +1153,146 @@ mod tests {
             .unwrap();
         local.apply_update_v1(&colliding_delta).unwrap();
         assert_ne!(local.client_id, 42);
+    }
+
+    #[test]
+    fn encode_state_vector_and_diff_match_update_v1_reference_across_edge_cases() {
+        fn new_folders(client_id: u64) -> YjsTableDoc {
+            YjsTableDoc::new(
+                WorkspaceDbTableName::Folders.local_doc_id(),
+                WorkspaceDbTableName::Folders.primary_key_field(),
+                WorkspaceDbTableName::Folders.known_fields(),
+                client_id,
+            )
+        }
+
+        fn assert_sv_and_diff_parity(
+            source: &YjsTableDoc,
+            baseline_update: &[u8],
+            remote_sv: &[u8],
+            label: &str,
+        ) {
+            let full = source.encode_update_v1().unwrap();
+            let expected_sv = y_octo::encode_state_vector_from_update_v1(&full).unwrap();
+            let actual_sv = source.encode_state_vector_v1().unwrap();
+            assert_eq!(actual_sv, expected_sv, "{label}: state vector mismatch");
+
+            let expected_diff = y_octo::diff_update_v1(&full, remote_sv).unwrap();
+            let actual_diff = source.encode_diff_v1(remote_sv).unwrap();
+
+            let mut target_expected = YjsTableDoc::from_update_v1(
+                WorkspaceDbTableName::Folders.local_doc_id(),
+                WorkspaceDbTableName::Folders.primary_key_field(),
+                WorkspaceDbTableName::Folders.known_fields(),
+                901,
+                baseline_update,
+            )
+            .unwrap();
+            target_expected.apply_update_v1(&expected_diff).unwrap();
+
+            let mut target_actual = YjsTableDoc::from_update_v1(
+                WorkspaceDbTableName::Folders.local_doc_id(),
+                WorkspaceDbTableName::Folders.primary_key_field(),
+                WorkspaceDbTableName::Folders.known_fields(),
+                902,
+                baseline_update,
+            )
+            .unwrap();
+            target_actual.apply_update_v1(&actual_diff).unwrap();
+
+            assert_eq!(
+                target_actual.list_rows::<FolderRow>().unwrap(),
+                target_expected.list_rows::<FolderRow>().unwrap(),
+                "{label}: rows mismatch after applying diff"
+            );
+            assert_eq!(
+                target_actual.encode_state_vector_v1().unwrap(),
+                target_expected.encode_state_vector_v1().unwrap(),
+                "{label}: resulting SV mismatch"
+            );
+            assert_eq!(
+                target_actual.encode_update_v1().unwrap(),
+                target_expected.encode_update_v1().unwrap(),
+                "{label}: resulting full update mismatch"
+            );
+        }
+
+        // 1. Multi-client inserts & updates + empty SV [0]
+        let mut doc_a = new_folders(11);
+        doc_a
+            .upsert_row(&FolderRow {
+                id: "f1".into(),
+                parent_id: None,
+                data: "One".into(),
+                folder_type: "folder".into(),
+                index: "a0".into(),
+            })
+            .unwrap();
+        let base_update = doc_a.encode_update_v1().unwrap();
+        let base_sv = doc_a.encode_state_vector_v1().unwrap();
+
+        let mut doc_b = YjsTableDoc::from_update_v1(
+            WorkspaceDbTableName::Folders.local_doc_id(),
+            WorkspaceDbTableName::Folders.primary_key_field(),
+            WorkspaceDbTableName::Folders.known_fields(),
+            22,
+            &base_update,
+        )
+        .unwrap();
+        let b_delta = doc_b
+            .upsert_row(&FolderRow {
+                id: "f2".into(),
+                parent_id: Some("f1".into()),
+                data: "Two".into(),
+                folder_type: "folder".into(),
+                index: "a1".into(),
+            })
+            .unwrap();
+        doc_a.apply_update_v1(&b_delta).unwrap();
+        doc_a
+            .patch_row_fields("f1", &[("data", Some(json!("One-Updated")))])
+            .unwrap();
+        assert_sv_and_diff_parity(&doc_a, &[0, 0], &[0], "multi-client-empty-sv");
+        assert_sv_and_diff_parity(&doc_a, &base_update, &base_sv, "multi-client-incremental");
+
+        // 2. Delete-only update (delete set without new client clocks on untouched peers)
+        let pre_del_update = doc_a.encode_update_v1().unwrap();
+        let pre_del_sv = doc_a.encode_state_vector_v1().unwrap();
+        doc_a.soft_delete("f2").unwrap();
+        assert_sv_and_diff_parity(&doc_a, &pre_del_update, &pre_del_sv, "delete-only");
+
+        // 3. Out-of-order unintegrated dependency fragment (pending structs)
+        let mut writer = new_folders(33);
+        let _u1 = writer
+            .upsert_row(&FolderRow {
+                id: "f3".into(),
+                parent_id: None,
+                data: "First".into(),
+                folder_type: "folder".into(),
+                index: "a2".into(),
+            })
+            .unwrap();
+        let u2 = writer
+            .patch_row_fields("f3", &[("data", Some(json!("Second")))])
+            .unwrap()
+            .unwrap();
+        let mut pending_receiver = YjsTableDoc::from_update_v1(
+            WorkspaceDbTableName::Folders.local_doc_id(),
+            WorkspaceDbTableName::Folders.primary_key_field(),
+            WorkspaceDbTableName::Folders.known_fields(),
+            44,
+            &base_update,
+        )
+        .unwrap();
+        pending_receiver.apply_update_v1(&u2).unwrap();
+        assert_sv_and_diff_parity(&pending_receiver, &base_update, &base_sv, "pending-structs");
+
+        // 4. Corrupt remote SV inputs must return errors
+        for bad_sv in [&[][..], &[0xff, 0xff, 0xff], &[0x05, 0x01]] {
+            assert!(
+                doc_a.encode_diff_v1(bad_sv).is_err(),
+                "expected error for corrupt remote SV {bad_sv:?}"
+            );
+        }
     }
 }

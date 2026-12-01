@@ -162,23 +162,25 @@ impl SqliteDocStorage {
     /// List `(doc_id, local_clock_ms)` pairs for all documents whose local `clocks.timestamp` is
     /// strictly newer than `peer_clocks.pushed_clock` for `peer` (or lacking a `peer_clocks` row).
     pub async fn list_unpushed_doc_clocks(&self, peer: &str) -> StoreResult<Vec<(String, i64)>> {
-        let local_clocks = self.get_doc_clocks(None).await?;
-        let pushed_clocks: HashMap<String, NaiveDateTime> = self
-            .get_peer_pushed_clocks(peer)
-            .await?
-            .into_iter()
-            .map(|c| (c.doc_id, c.timestamp))
-            .collect();
-        let mut out: Vec<(String, i64)> = local_clocks
-            .into_iter()
-            .filter(|c| {
-                pushed_clocks
-                    .get(&c.doc_id)
-                    .is_none_or(|&pushed| c.timestamp > pushed)
-            })
-            .map(|c| (c.doc_id, naive_utc_to_millis(c.timestamp)))
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        let rows = sqlx::query(
+            "SELECT c.doc_id, c.timestamp AS local_clock, pc.pushed_clock AS pushed_clock \
+             FROM clocks c \
+             LEFT JOIN peer_clocks pc ON pc.peer = ? AND pc.doc_id = c.doc_id \
+             ORDER BY c.doc_id",
+        )
+        .bind(peer)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let local_clock: NaiveDateTime = row.try_get("local_clock")?;
+            let pushed_clock: Option<NaiveDateTime> = row.try_get("pushed_clock")?;
+            if pushed_clock.is_none_or(|pushed| local_clock > pushed) {
+                let doc_id: String = row.try_get("doc_id")?;
+                out.push((doc_id, naive_utc_to_millis(local_clock)));
+            }
+        }
         Ok(out)
     }
 
@@ -529,5 +531,78 @@ mod tests {
             .unwrap();
         assert_eq!(naive_utc_to_millis(remote.timestamp), 42_000);
         assert_eq!(naive_utc_to_millis(pulled.timestamp), 42_000);
+    }
+
+    #[tokio::test]
+    async fn list_unpushed_doc_clocks_left_join_matches_missing_zero_equal_and_ms_boundaries() {
+        let storage = SqliteDocStorage::new(":memory:");
+        storage.connect().await.unwrap();
+
+        storage
+            .push_update("doc-a-no-peer", [1u8, 2u8], 10_000)
+            .await
+            .unwrap();
+        storage
+            .push_update("doc-b-zero-pushed", [1u8, 2u8], 10_005)
+            .await
+            .unwrap();
+        storage
+            .push_update("doc-c-equal", [1u8, 2u8], 10_010)
+            .await
+            .unwrap();
+        storage
+            .push_update("doc-d-plus-1ms", [1u8, 2u8], 10_011)
+            .await
+            .unwrap();
+        storage
+            .push_update("doc-e-behind", [1u8, 2u8], 10_000)
+            .await
+            .unwrap();
+
+        // Default zero sentinel pushed_clock row for doc-b-zero-pushed.
+        sqlx::query("INSERT INTO peer_clocks (peer, doc_id) VALUES (?, ?)")
+            .bind("cloud")
+            .bind("doc-b-zero-pushed")
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        // Equal pushed_clock -> excluded.
+        storage
+            .set_peer_pushed_clock("cloud", "doc-c-equal", millis_to_naive_utc(10_010))
+            .await
+            .unwrap();
+        // 1 ms older pushed_clock -> included.
+        storage
+            .set_peer_pushed_clock("cloud", "doc-d-plus-1ms", millis_to_naive_utc(10_010))
+            .await
+            .unwrap();
+        // Newer pushed_clock -> excluded.
+        storage
+            .set_peer_pushed_clock("cloud", "doc-e-behind", millis_to_naive_utc(20_000))
+            .await
+            .unwrap();
+        // Another peer's pushed_clock must not hide unpushed state for "cloud".
+        storage
+            .set_peer_pushed_clock("other-peer", "doc-a-no-peer", millis_to_naive_utc(99_000))
+            .await
+            .unwrap();
+
+        let unpushed = storage.list_unpushed_doc_clocks("cloud").await.unwrap();
+        assert_eq!(
+            unpushed,
+            vec![
+                ("doc-a-no-peer".to_string(), 10_000),
+                ("doc-b-zero-pushed".to_string(), 10_005),
+                ("doc-d-plus-1ms".to_string(), 10_011),
+            ]
+        );
+        assert_eq!(
+            storage.list_unpushed_doc_ids("cloud").await.unwrap(),
+            vec![
+                "doc-a-no-peer".to_string(),
+                "doc-b-zero-pushed".to_string(),
+                "doc-d-plus-1ms".to_string(),
+            ]
+        );
     }
 }

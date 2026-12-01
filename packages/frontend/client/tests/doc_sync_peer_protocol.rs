@@ -1613,7 +1613,7 @@ async fn join_loads_all_five_workspace_db_tables_and_invalidation_repairs_active
     assert_eq!(delta("db$ws-tables$folders"), 1);
     assert_eq!(delta("db$ws-tables$docProperties"), 1);
     assert_eq!(delta("elsewhere-new"), 0);
-    assert_eq!(session.doc_sync().observed_remote_ts(), Some(9_506));
+    assert!(session.doc_sync().entry("elsewhere-new").is_none());
 
     store.close().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -2413,6 +2413,265 @@ async fn reconcile_barrier_blocks_earlier_partial_delta_ack_from_advancing_pushe
         "restarted session 3 must re-push offline E1 when server only has E2"
     );
     assert!(!s3.pending_push_doc_ids().contains(&doc_id));
+
+    store.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn broadcast_frame_isolates_corrupt_update_applies_neighbors_and_triggers_reconcile() {
+    let dir = temp_dir("broadcast-inner-error-isolation");
+    let store = open_store(&dir, "ws-bcast-err").await;
+    let mut session = open_session(&store, 941, 1_000).await;
+    let (created, pending) = session
+        .create_document("Broadcast Isolation", EditorDocMode::Page, None, 1_050)
+        .unwrap();
+    store
+        .persist_pending_updates(&pending, None, 1_050)
+        .await
+        .unwrap();
+    let doc_id = created.id.as_str().to_string();
+
+    let mut host = MemoryHostBridge::new(HostKind::Native, "inst-bcast-err");
+    assert!(join_and_flush(&store, &mut session, &mut host, 1_100).await);
+
+    let empty = [0u8, 0u8];
+    let mut t = 1_300;
+    let mut answered = BTreeSet::new();
+    pump(&mut session, &mut host, &mut answered, &mut t, &|f, id| {
+        if f.contains("space:join-batch") {
+            Some(join_ok(id))
+        } else if f.contains("\"space:load-doc\"") {
+            Some(loaded_reply(id, &empty, &empty, 1_350))
+        } else if f.contains("space:push-doc-update") {
+            Some(format!(
+                r#"43{id}[{{"data":{{"accepted":true,"timestamp":1360}}}}]"#
+            ))
+        } else {
+            None
+        }
+    });
+    assert!(session.doc_sync().is_synced(&doc_id));
+    let remote_ts_before = session.doc_sync().entry(&doc_id).unwrap().remote_ts;
+    let load_count_before = count_naming(&sent_frames(&host), "space:load-doc", &doc_id);
+
+    // Build two valid remote updates from a peer replica plus one corrupt payload in between.
+    let base_bytes = session.doc_update_v1(&doc_id).unwrap();
+    let mut peer = PageDocSession::new(&doc_id, 9_999).unwrap();
+    peer.apply_remote_update_v1(&base_bytes).unwrap();
+    let sv0 = peer.encode_state_vector_v1().unwrap();
+    peer.add_block(
+        "remote-p1",
+        BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: "first valid update".into(),
+        },
+        Some("note-1"),
+        None,
+        1_400,
+    )
+    .unwrap();
+    let valid_1 = peer.encode_diff_v1(&sv0).unwrap();
+
+    let sv1 = peer.encode_state_vector_v1().unwrap();
+    peer.add_block(
+        "remote-p3",
+        BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: "third valid update".into(),
+        },
+        Some("note-1"),
+        None,
+        1_410,
+    )
+    .unwrap();
+    let valid_3 = peer.encode_diff_v1(&sv1).unwrap();
+    let corrupt_2 = vec![0xffu8, 0xff, 0xff, 0xff, 0x01];
+
+    let frame = format!(
+        r#"42["space:broadcast-doc-updates",{{"spaceType":"workspace","spaceId":"ws-bcast-err","docId":"{doc_id}","updates":["{}","{}","{}"],"timestamp":1500,"editor":"peer-2"}}]"#,
+        encode_base64(&valid_1),
+        encode_base64(&corrupt_2),
+        encode_base64(&valid_3),
+    );
+    let err = session
+        .on_ws_text(&mut host, WS_URL, &frame, 1_500)
+        .expect_err("corrupt second update must still return first error");
+    assert!(
+        !err.to_string().is_empty(),
+        "returned error must carry failure detail"
+    );
+
+    // Both update #1 and update #3 must have been applied despite corrupt update #2.
+    let snap = session.doc_snapshot(&doc_id).unwrap();
+    assert!(
+        snap.block("remote-p1").is_some(),
+        "first valid update in broadcast frame must be applied"
+    );
+    assert!(
+        snap.block("remote-p3").is_some(),
+        "third valid update after corrupt update must still be applied"
+    );
+
+    // Document must not be marked clean, must not advance remote_ts, and must enter reconcile state.
+    assert_eq!(
+        session.doc_sync().entry(&doc_id).unwrap().remote_ts,
+        remote_ts_before,
+        "failed broadcast frame must not advance remote_ts"
+    );
+    assert!(
+        !session.doc_sync().is_synced(&doc_id),
+        "doc must leave Synced after remote update apply failure"
+    );
+    assert!(
+        !session.doc_sync().entry(&doc_id).unwrap().server_has_state,
+        "doc must not be marked server_has_state after apply failure"
+    );
+    assert!(
+        session.doc_sync().is_load_in_flight(&doc_id),
+        "doc must trigger incremental reconcile load after apply failure"
+    );
+    let _ = session.on_tick(&mut host, WS_URL, 1_550);
+    assert_eq!(
+        count_naming(&sent_frames(&host), "space:load-doc", &doc_id),
+        load_count_before + 1,
+        "exactly one reconcile space:load-doc must be dispatched"
+    );
+
+    store.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn loading_remote_staged_deltas_isolate_corrupt_item_register_page_and_dispatch_single_reconcile()
+ {
+    let dir = temp_dir("loading-remote-staged-error-isolation");
+    let store = open_store(&dir, "ws-staged-err").await;
+    let mut session = open_session(&store, 951, 1_000).await;
+    let mut host = MemoryHostBridge::new(HostKind::Native, "inst-staged-err");
+    assert!(join_and_flush(&store, &mut session, &mut host, 1_100).await);
+
+    let empty = [0u8, 0u8];
+    let mut t = 1_200;
+    let mut answered = BTreeSet::new();
+    pump(&mut session, &mut host, &mut answered, &mut t, &|f, id| {
+        if f.contains("space:join-batch") {
+            Some(join_ok(id))
+        } else if f.contains("\"space:load-doc\"") {
+            Some(loaded_reply(id, &empty, &empty, 1_250))
+        } else {
+            None
+        }
+    });
+
+    // Build a server baseline plus staged updates [valid_a, corrupt_b, valid_c].
+    let mut server = build_server_doc(REMOTE_DOC);
+    let base_full = server.encode_update_v1().unwrap();
+    let base_sv = server.encode_state_vector_v1().unwrap();
+    server
+        .add_block(
+            "staged-a",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "staged valid A".into(),
+            },
+            Some("note-1"),
+            None,
+            1_300,
+        )
+        .unwrap();
+    let valid_a = server.encode_diff_v1(&base_sv).unwrap();
+    let sv_after_a = server.encode_state_vector_v1().unwrap();
+    server
+        .add_block(
+            "staged-c",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "staged valid C".into(),
+            },
+            Some("note-1"),
+            None,
+            1_310,
+        )
+        .unwrap();
+    let valid_c = server.encode_diff_v1(&sv_after_a).unwrap();
+    let corrupt_b = vec![0xffu8, 0xff, 0xff, 0xff, 0x02];
+
+    // Request absent remote doc -> enters LoadingRemote with 1 space:load-doc in flight.
+    match store
+        .open_or_hydrate_document(&mut session, REMOTE_DOC, 1_400)
+        .await
+    {
+        Err(ClientError::DocumentLoading(_)) => {}
+        other => panic!(
+            "absent doc must return DocumentLoading, got {:?}",
+            other.err()
+        ),
+    }
+    let _ = session.on_tick(&mut host, WS_URL, 1_410);
+    assert!(session.doc_sync().is_loading(REMOTE_DOC));
+    let join_ack = last_ack_id(&sent_frames(&host), &["space:join-batch", REMOTE_DOC])
+        .expect("expected space:join-batch frame for REMOTE_DOC");
+    session
+        .on_ws_text(&mut host, WS_URL, &join_ok(join_ack), 1_420)
+        .unwrap();
+    let _ = session.on_tick(&mut host, WS_URL, 1_430);
+
+    let frames_before_loaded = sent_frames(&host);
+    let load_count_before = count_naming(&frames_before_loaded, "space:load-doc", REMOTE_DOC);
+    assert_eq!(load_count_before, 1);
+    let load_req_id = last_ack_id(&frames_before_loaded, &["\"space:load-doc\"", REMOTE_DOC])
+        .expect("expected in-flight space:load-doc frame for REMOTE_DOC");
+
+    // Stage [valid_a, corrupt_b, valid_c] while LoadingRemote.
+    let bcast_frame = format!(
+        r#"42["space:broadcast-doc-updates",{{"spaceType":"workspace","spaceId":"ws-staged-err","docId":"{REMOTE_DOC}","updates":["{}","{}","{}"],"timestamp":1450,"editor":"peer-2"}}]"#,
+        encode_base64(&valid_a),
+        encode_base64(&corrupt_b),
+        encode_base64(&valid_c),
+    );
+    session
+        .on_ws_text(&mut host, WS_URL, &bcast_frame, 1_450)
+        .expect("staging during LoadingRemote must not fail");
+
+    // Deliver DocLoaded baseline -> replays staged deltas, isolates corrupt_b, registers page,
+    // returns first error, and dispatches exactly 1 follow-up reconcile space:load-doc.
+    let loaded_frame = loaded_reply(load_req_id, &base_full, &base_sv, 1_500);
+    let replay_err = session
+        .on_ws_text(&mut host, WS_URL, &loaded_frame, 1_500)
+        .expect_err("corrupt staged delta must return first error");
+    assert!(!replay_err.to_string().is_empty());
+
+    let snap = session
+        .doc_snapshot(REMOTE_DOC)
+        .expect("hydrated page must still be registered when a staged delta is corrupt");
+    assert!(
+        snap.block("staged-a").is_some(),
+        "valid staged delta A before corrupt B must be readable"
+    );
+    assert!(
+        snap.block("staged-c").is_some(),
+        "valid staged delta C after corrupt B must be readable"
+    );
+    assert!(
+        !session.doc_sync().is_synced(REMOTE_DOC),
+        "doc must not remain Synced after staged delta apply failure"
+    );
+    assert!(
+        !session
+            .doc_sync()
+            .entry(REMOTE_DOC)
+            .unwrap()
+            .server_has_state,
+        "doc must not be marked server_has_state after staged delta apply failure"
+    );
+    assert!(session.doc_sync().is_load_in_flight(REMOTE_DOC));
+    let _ = session.on_tick(&mut host, WS_URL, 1_550);
+    assert_eq!(
+        count_naming(&sent_frames(&host), "space:load-doc", REMOTE_DOC),
+        load_count_before + 1,
+        "exactly one follow-up reconcile space:load-doc must be dispatched"
+    );
 
     store.close().await;
     let _ = std::fs::remove_dir_all(&dir);

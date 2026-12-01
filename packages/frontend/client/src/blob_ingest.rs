@@ -123,39 +123,35 @@ pub fn prepare_ingested_blob(
     })
 }
 
-/// Select the next collision-free `"media-<replica_seed>-<seq>"` block ID against all existing
-/// blocks in `session` (both tree-attached and detached) so independent offline replicas starting
-/// from the same baseline and reopened sessions never collide on media block IDs.
+/// Maximum collision probes when advancing a generated `"media-<replica_seed>-<seq>"` block ID
+/// against the document's root `blocks` map.
+const MAX_MEDIA_BLOCK_ID_RETRIES: u64 = 4096;
+
+/// Select the next collision-free `"media-<replica_seed>-<seq>"` block ID via O(1) read-only
+/// point lookups on the root `blocks` `Y.Map` (covering both attached and detached blocks without
+/// reading a full page snapshot).
 pub(crate) fn next_available_media_block_id(
     session: &PageDocSession,
     replica_seed: &str,
     seq: &mut u64,
 ) -> String {
-    let mut existing = std::collections::HashSet::new();
-    if let Ok(snap) = session.read_page_snapshot() {
-        fn collect(
-            node: &blocksuite_playground_doc::read::BlockNode,
-            out: &mut std::collections::HashSet<String>,
-        ) {
-            out.insert(node.id.clone());
-            for child in &node.children {
-                collect(child, out);
-            }
-        }
-        if let Some(root) = &snap.root {
-            collect(root, &mut existing);
-        }
-        for det in &snap.detached {
-            collect(det, &mut existing);
-        }
-    }
-    loop {
+    let blocks_target = session.blocks_target();
+    let inner = session.inner();
+    for _ in 0..=MAX_MEDIA_BLOCK_ID_RETRIES {
         let candidate = format!("media-{replica_seed}-{}", *seq);
         *seq = seq.saturating_add(1);
-        if !existing.contains(&candidate) {
+        let occupied = inner
+            .get_map_value(blocks_target, &candidate)
+            .ok()
+            .flatten()
+            .is_some();
+        if !occupied {
             return candidate;
         }
     }
+    let fallback = format!("media-{replica_seed}-{}", *seq);
+    *seq = seq.saturating_add(1);
+    fallback
 }
 
 /// Atomically insert an `affine:image` or `affine:attachment` block into `session` at
@@ -220,4 +216,128 @@ pub fn ingest_media_into_doc_session(
         blob: record,
         update_v1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::schema::ParagraphType;
+
+    use super::*;
+
+    fn sample_attachment(name: &str) -> PickedMediaInput {
+        PickedMediaInput {
+            filename: name.into(),
+            mime_type: "text/plain".into(),
+            bytes: b"hello-media".to_vec(),
+            dimensions: None,
+            caption: String::new(),
+        }
+    }
+
+    fn make_page_with_note() -> PageDocSession {
+        let mut page = PageDocSession::new("doc-media", 1).unwrap();
+        page.add_block(
+            "page-1",
+            BlockSpec::Page {
+                title: "Media".into(),
+            },
+            None,
+            None,
+            1_000,
+        )
+        .unwrap();
+        page.add_block(
+            "note-1",
+            BlockSpec::Note { xywh: None },
+            Some("page-1"),
+            None,
+            1_001,
+        )
+        .unwrap();
+        page
+    }
+
+    #[test]
+    fn detached_block_collision_advances_generated_media_sequence_deterministically() {
+        let mut page = make_page_with_note();
+        let seed = "deadbeef";
+        // Occupy seq 0 and seq 1 as detached blocks (not attached to any parent).
+        for occupied in ["media-deadbeef-0", "media-deadbeef-1"] {
+            page.add_block(
+                occupied,
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "detached".into(),
+                },
+                None,
+                None,
+                1_010,
+            )
+            .unwrap();
+        }
+
+        let mut seq = 0u64;
+        let candidate = next_available_media_block_id(&page, seed, &mut seq);
+        assert_eq!(candidate, "media-deadbeef-2");
+        assert_eq!(seq, 3);
+
+        let inserted = ingest_media_into_doc_session(
+            &mut page,
+            &sample_attachment("a.txt"),
+            "note-1",
+            None,
+            &candidate,
+            1_020,
+        )
+        .unwrap();
+        assert_eq!(inserted.block_id, "media-deadbeef-2");
+        assert!(
+            page.read_page_snapshot()
+                .unwrap()
+                .block("media-deadbeef-2")
+                .is_some()
+        );
+
+        // Non-duplicate error (missing parent) must propagate immediately without retrying.
+        let err = ingest_media_into_doc_session(
+            &mut page,
+            &sample_attachment("b.txt"),
+            "missing-parent",
+            None,
+            "media-deadbeef-3",
+            1_030,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("inserting media block failed"));
+
+        // Explicit duplicate block ID (even with "media-*-<num>" shape) must fail without rewriting.
+        page.add_block(
+            "media-custom-7",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "existing".into(),
+            },
+            None,
+            None,
+            1_035,
+        )
+        .unwrap();
+        let dup_err = ingest_media_into_doc_session(
+            &mut page,
+            &sample_attachment("c.txt"),
+            "note-1",
+            None,
+            "media-custom-7",
+            1_040,
+        )
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate block id"));
+        assert!(
+            page.read_page_snapshot()
+                .unwrap()
+                .block("media-custom-8")
+                .is_none(),
+            "explicit duplicate media-custom-7 must not be silently rewritten to media-custom-8"
+        );
+    }
 }

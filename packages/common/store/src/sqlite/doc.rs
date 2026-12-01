@@ -244,29 +244,45 @@ impl SqliteDocStorage {
         items: &[(&str, &[u8], i64)],
         create_for_peer: Option<&str>,
     ) -> StoreResult<Vec<(String, NaiveDateTime)>> {
+        enum TxDocState {
+            Tombstoned,
+            Active(Option<NaiveDateTime>),
+        }
+
         let mut committed = Vec::with_capacity(items.len());
+        let mut doc_states: std::collections::HashMap<&str, TxDocState> =
+            std::collections::HashMap::new();
 
         for &(doc_id, update, item_ms) in items {
             let base_ts = millis_to_naive_utc(item_ms);
-            let is_tombstoned: bool = sqlx::query(
-                "SELECT EXISTS(SELECT 1 FROM peer_clocks WHERE doc_id = $1 AND peer IN ($2, $3))",
-            )
-            .bind(doc_id)
-            .bind(PENDING_REMOTE_DELETE_PEER)
-            .bind(LOCAL_DELETED_DOC_PEER)
-            .fetch_one(&mut **tx)
-            .await?
-            .try_get(0)?;
-            if is_tombstoned {
-                continue;
-            }
-            let existing_clock: Option<NaiveDateTime> =
-                sqlx::query("SELECT timestamp FROM clocks WHERE doc_id = $1")
+            let existing_clock = match doc_states.get(doc_id) {
+                Some(TxDocState::Tombstoned) => continue,
+                Some(TxDocState::Active(clock)) => *clock,
+                None => {
+                    let is_tombstoned: bool = sqlx::query(
+                        "SELECT EXISTS(SELECT 1 FROM peer_clocks WHERE doc_id = $1 AND peer IN ($2, $3))",
+                    )
                     .bind(doc_id)
-                    .fetch_optional(&mut **tx)
+                    .bind(PENDING_REMOTE_DELETE_PEER)
+                    .bind(LOCAL_DELETED_DOC_PEER)
+                    .fetch_one(&mut **tx)
                     .await?
-                    .map(|row| row.try_get("timestamp"))
-                    .transpose()?;
+                    .try_get(0)?;
+                    if is_tombstoned {
+                        doc_states.insert(doc_id, TxDocState::Tombstoned);
+                        continue;
+                    }
+                    let clock: Option<NaiveDateTime> =
+                        sqlx::query("SELECT timestamp FROM clocks WHERE doc_id = $1")
+                            .bind(doc_id)
+                            .fetch_optional(&mut **tx)
+                            .await?
+                            .map(|row| row.try_get("timestamp"))
+                            .transpose()?;
+                    doc_states.insert(doc_id, TxDocState::Active(clock));
+                    clock
+                }
+            };
             let effective_ts = match existing_clock {
                 Some(clock_ts) if clock_ts >= base_ts => {
                     clock_ts + chrono::Duration::milliseconds(1)
@@ -309,6 +325,7 @@ impl SqliteDocStorage {
                 .await?;
             }
 
+            doc_states.insert(doc_id, TxDocState::Active(Some(effective_ts)));
             committed.push((doc_id.to_string(), effective_ts));
         }
 
@@ -734,5 +751,98 @@ mod tests {
             .expect("push_update on tombstoned doc must not panic on empty committed vec");
         assert_eq!(tomb_ts, millis_to_naive_utc(31_000));
         assert!(storage.get_doc("doc-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn apply_updates_on_tx_reuses_tombstone_and_clock_cache_across_scenarios() {
+        let storage = open_memory().await;
+        storage.set_space_id("ws-tx").await.unwrap();
+        let (u1, u2) = make_text_updates();
+
+        // Tombstone `doc-dead` (pending remote delete) and `doc-acked-dead` (local deleted).
+        sqlx::query("INSERT INTO peer_clocks (peer, doc_id, lifecycle) VALUES ($1, $2, 'deleted')")
+            .bind(PENDING_REMOTE_DELETE_PEER)
+            .bind("doc-dead")
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO peer_clocks (peer, doc_id) VALUES ($1, $2)")
+            .bind(LOCAL_DELETED_DOC_PEER)
+            .bind("doc-acked-dead")
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+
+        // Single transaction covering: same-doc multi-update, interleaved multi-doc,
+        // tombstoned docs, reverse-ordered timestamps, and peer pending_create + cache_token.
+        let mut tx = storage.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let items: Vec<(&str, &[u8], i64)> = vec![
+            ("doc-a", u1.as_slice(), 50_000),
+            ("doc-dead", u1.as_slice(), 50_000),
+            ("doc-b", u1.as_slice(), 45_000),
+            ("doc-a", u2.as_slice(), 40_000),
+            ("doc-acked-dead", u2.as_slice(), 40_000),
+            ("doc-a", u1.as_slice(), 30_000),
+            ("doc-b", u2.as_slice(), 45_000),
+            ("doc-dead", u2.as_slice(), 60_000),
+        ];
+        let committed = SqliteDocStorage::apply_updates_on_tx(&mut tx, &items, Some("peer-1"))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            committed,
+            vec![
+                ("doc-a".to_string(), millis_to_naive_utc(50_000)),
+                ("doc-b".to_string(), millis_to_naive_utc(45_000)),
+                ("doc-a".to_string(), millis_to_naive_utc(50_001)),
+                ("doc-a".to_string(), millis_to_naive_utc(50_002)),
+                ("doc-b".to_string(), millis_to_naive_utc(45_001)),
+            ]
+        );
+        assert_eq!(storage.get_doc_updates("doc-a").await.unwrap().len(), 3);
+        assert_eq!(storage.get_doc_updates("doc-b").await.unwrap().len(), 2);
+        assert!(
+            storage
+                .get_doc_updates("doc-dead")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .get_doc_updates("doc-acked-dead")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            storage
+                .get_doc_clock("doc-a")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            millis_to_naive_utc(50_002)
+        );
+        assert_eq!(
+            storage
+                .get_doc_clock("doc-b")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            millis_to_naive_utc(45_001)
+        );
+
+        let peer_state = storage
+            .get_peer_workspace_state("peer-1", "ws-tx")
+            .await
+            .unwrap();
+        // 5 active writes => cache_token incremented exactly 5 times, both docs pending_create.
+        assert_eq!(peer_state.cache_token, 5);
+        assert_eq!(peer_state.docs.len(), 2);
+        assert!(peer_state.docs.iter().all(|d| d.pending_create));
     }
 }
