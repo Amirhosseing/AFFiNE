@@ -1565,13 +1565,24 @@ void test('pdf client lazy-spawns worker, deduplicates in-flight renders, evicts
     scale: 1,
   });
 
+  // One open message carries the bytes; both page requests follow it at once by docId.
   assert.equal(spawnCount, 1);
-  assert.equal(posted.length, 2);
+  assert.deepEqual(
+    posted.map(msg => [msg.op, msg.docId, msg.pageIndex]),
+    [
+      ['pdf_open', 1, undefined],
+      ['pdf_render', 1, 0],
+      ['pdf_render', 1, 1],
+    ]
+  );
+  assert.equal(posted[0].pdfBytes, pdfBytes);
   assert.equal(client.getStats().dedupHits, 1);
+  assert.equal(client.getStats().openDocs, 1);
 
   // Resolve out-of-order to verify requestId multiplexing.
+  emitResponse({ id: posted[0].id, ok: true, result: { pageCount: 3 } });
   emitResponse({
-    id: posted[1].id,
+    id: posted[2].id,
     ok: true,
     result: {
       pageCount: 3,
@@ -1581,7 +1592,7 @@ void test('pdf client lazy-spawns worker, deduplicates in-flight renders, evicts
     },
   });
   emitResponse({
-    id: posted[0].id,
+    id: posted[1].id,
     ok: true,
     result: {
       pageCount: 3,
@@ -1599,7 +1610,7 @@ void test('pdf client lazy-spawns worker, deduplicates in-flight renders, evicts
 
   // Page count is already cached (0 extra worker RPCs).
   assert.equal(await client.getPageCount({ docKey: 'doc-pdf', pdfBytes }), 3);
-  assert.equal(posted.length, 2);
+  assert.equal(posted.length, 3);
 
   // Protect page 0 as visible; rendering page 2 evicts offscreen page 1 first.
   client.setVisibleKeys([buildPdfPageCacheKey('doc-pdf', 0, 1)]);
@@ -1609,9 +1620,9 @@ void test('pdf client lazy-spawns worker, deduplicates in-flight renders, evicts
     pageIndex: 2,
     scale: 1,
   });
-  assert.equal(posted.length, 3);
+  assert.equal(posted.length, 4);
   emitResponse({
-    id: posted[2].id,
+    id: posted[3].id,
     ok: true,
     result: {
       pageCount: 3,
@@ -1632,7 +1643,33 @@ void test('pdf client lazy-spawns worker, deduplicates in-flight renders, evicts
     scale: 1,
   });
   assert.equal(page0Cached.fromCache, true);
-  assert.equal(posted.length, 3);
+  assert.equal(posted.length, 4);
+
+  // New bytes under the same docKey close the old document and drop its count and pages.
+  const changedBytes = new Uint8Array([37, 80, 68, 70, 45]);
+  const changedCount = client.getPageCount({
+    docKey: 'doc-pdf',
+    pdfBytes: changedBytes,
+  });
+  assert.deepEqual(
+    posted.slice(4).map(msg => [msg.op, msg.docId]),
+    [
+      ['pdf_close', 1],
+      ['pdf_open', 2],
+    ]
+  );
+  emitResponse({ id: posted[5].id, ok: true, result: { pageCount: 7 } });
+  assert.equal(await changedCount, 7);
+  assert.equal(client.getStats().cacheEntries, 0);
+  // An equal copy of the bytes keeps the open document.
+  assert.equal(
+    await client.getPageCount({
+      docKey: 'doc-pdf',
+      pdfBytes: changedBytes.slice(),
+    }),
+    7
+  );
+  assert.equal(posted.length, 6);
 
   client.dispose();
   assert.equal(terminated, true);
@@ -1814,6 +1851,96 @@ void test('gpu recovery single-flight mutex blocks late restore, deduplicates co
   assert.equal(retryClicked, 1);
   hideRuntimeFatal(/** @type {any} */ (fakeDoc));
   assert.equal(fakeDoc.getElementById('boot'), null);
+});
+
+void test('pdf client keeps at most 8 documents open, waits for room, rejects out-of-range sizes, and reopens after a failed open', async () => {
+  /** @type {any[]} */
+  const posted = [];
+  /** @type {Set<(ev: { data: any }) => void>} */
+  const listeners = new Set();
+  const client = createPdfPreviewClient({
+    workerLoader: {
+      loadWorker: () => ({
+        postMessage(msg) {
+          posted.push(msg);
+        },
+        addEventListener(type, fn) {
+          if (type === 'message') listeners.add(fn);
+        },
+        removeEventListener(type, fn) {
+          if (type === 'message') listeners.delete(fn);
+        },
+        terminate() {},
+      }),
+    },
+  });
+  const answer = (msg, data) => {
+    for (const fn of listeners) fn({ data: { id: msg.id, ...data } });
+  };
+  const opens = () => posted.filter(msg => msg.op === 'pdf_open');
+  // Runs every pending promise reaction before the next check.
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+
+  const counts = Array.from({ length: 9 }, (_, i) =>
+    client.getPageCount({ docKey: `doc-${i}`, pdfBytes: Uint8Array.of(i + 1) })
+  );
+  assert.equal(opens().length, 8, 'the ninth open waits for room');
+  assert.equal(client.getStats().openDocs, 8);
+
+  // An answered open frees its document: the ninth one replaces it.
+  answer(opens()[0], { ok: true, result: { pageCount: 1 } });
+  assert.equal(await counts[0], 1);
+  await tick();
+  assert.deepEqual(
+    posted.slice(8).map(msg => [msg.op, msg.docId]),
+    [
+      ['pdf_close', 1],
+      ['pdf_open', 9],
+    ]
+  );
+  assert.equal(client.getStats().openDocs, 8);
+
+  // A failed open frees its slot and the next request opens the bytes again.
+  answer(opens()[1], { ok: false, error: 'Decryption(PasswordProtected)' });
+  await assert.rejects(counts[1], /PasswordProtected/);
+  await tick();
+  assert.equal(client.getStats().openDocs, 7);
+  const retry = client.getPageCount({
+    docKey: 'doc-1',
+    pdfBytes: Uint8Array.of(2),
+  });
+  assert.deepEqual([posted.at(-1).op, posted.at(-1).docId], ['pdf_open', 10]);
+  answer(posted.at(-1), { ok: true, result: { pageCount: 4 } });
+  assert.equal(await retry, 4);
+
+  const before = posted.length;
+  for (const pdfBytes of [
+    new Uint8Array(0),
+    { byteLength: 256 * 1024 * 1024 + 1 },
+  ]) {
+    await assert.rejects(
+      client.getPageCount({
+        docKey: 'bad',
+        pdfBytes: /** @type {any} */ (pdfBytes),
+      }),
+      /worker limit/
+    );
+    await assert.rejects(
+      client.renderPage({
+        docKey: 'bad',
+        pdfBytes: /** @type {any} */ (pdfBytes),
+        pageIndex: 0,
+      }),
+      /worker limit/
+    );
+  }
+  assert.equal(
+    posted.length,
+    before,
+    'out-of-range sizes never reach the worker'
+  );
+  client.dispose();
+  await Promise.allSettled(counts);
 });
 
 void test('pdf client recovers from worker error by spawning a fresh worker and protects cached RGBA buffers from caller transfer', async () => {
@@ -2218,7 +2345,8 @@ void test('cut requires non-null selection token, concurrent PDF dedup survives 
       });
     }
     const [lenA, lenB] = await Promise.all([callerA, callerB]);
-    assert.equal(rpcCount, 1);
+    // One open and one shared render.
+    assert.equal(rpcCount, 2);
     assert.equal(lenA, 4);
     assert.equal(lenB, 4);
     client.dispose();

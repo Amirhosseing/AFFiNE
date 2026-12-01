@@ -13,33 +13,59 @@ const WEB_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const ASSETS_DIR = join(WEB_ROOT, 'assets');
 
 /**
- * Builds a minimal 300x200 PDF filled with a solid RGB color.
+ * Builds a PDF with one 300x200 page per fill operator. `padBytes` adds an
+ * unreferenced stream object of that size, so large inputs make the worker
+ * grow its linear memory.
  *
- * @param {string} rgbOp
+ * @param {string[]} pageFills
+ * @param {number} [padBytes=0]
  * @returns {Uint8Array}
  */
-function buildSolidColorPdf(rgbOp) {
-  const streamBody = `${rgbOp} 0 0 300 200 re f\n`;
-  const pdf =
-    '%PDF-1.4\n' +
-    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n' +
-    '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n' +
-    '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R >> endobj\n' +
-    `4 0 obj << /Length ${streamBody.length} >> stream\n` +
-    streamBody +
-    'endstream endobj\n' +
-    'xref\n' +
-    '0 5\n' +
-    '0000000000 65535 f \n' +
-    '0000000009 00000 n \n' +
-    '0000000058 00000 n \n' +
-    '0000000115 00000 n \n' +
-    '0000000201 00000 n \n' +
-    'trailer << /Size 5 /Root 1 0 R >>\n' +
-    'startxref\n' +
-    '295\n' +
-    '%%EOF\n';
-  return new Uint8Array(Buffer.from(pdf, 'ascii'));
+function buildPdf(pageFills, padBytes = 0) {
+  const bodies = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Kids [${pageFills.map((_, i) => `${3 + i * 2} 0 R`).join(' ')}] /Count ${pageFills.length} >>`,
+  ];
+  for (const [i, fill] of pageFills.entries()) {
+    const stream = `${fill} 0 0 300 200 re f\n`;
+    bodies.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents ${4 + i * 2} 0 R >>`,
+      `<< /Length ${stream.length} >>\nstream\n${stream}endstream`
+    );
+  }
+  const chunks = [Buffer.from('%PDF-1.4\n', 'ascii')];
+  let length = chunks[0].length;
+  const offsets = [];
+  const push = buf => {
+    chunks.push(buf);
+    length += buf.length;
+  };
+  for (const [i, body] of bodies.entries()) {
+    offsets.push(length);
+    push(Buffer.from(`${i + 1} 0 obj\n${body}\nendobj\n`, 'ascii'));
+  }
+  if (padBytes > 0) {
+    offsets.push(length);
+    push(
+      Buffer.from(
+        `${bodies.length + 1} 0 obj\n<< /Length ${padBytes} >>\nstream\n`,
+        'ascii'
+      )
+    );
+    push(Buffer.alloc(padBytes, 0x20));
+    push(Buffer.from('\nendstream\nendobj\n', 'ascii'));
+  }
+  const xrefAt = length;
+  const size = offsets.length + 1;
+  push(
+    Buffer.from(
+      `xref\n0 ${size}\n0000000000 65535 f \n` +
+        offsets.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('') +
+        `trailer\n<< /Size ${size} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`,
+      'ascii'
+    )
+  );
+  return new Uint8Array(Buffer.concat(chunks));
 }
 
 /**
@@ -151,7 +177,7 @@ const loader = createWorkerLoader(manifest, {
     });
 
     return /** @type {unknown} */ ({
-      async rpc(payload) {
+      async rpc(payload, transfer = []) {
         const w = await readyWorker;
         return new Promise((resolveRpc, rejectRpc) => {
           const onMsg = msg => {
@@ -167,7 +193,7 @@ const loader = createWorkerLoader(manifest, {
           };
           w.on('message', onMsg);
           w.once('error', onErr);
-          w.postMessage(payload);
+          w.postMessage(payload, transfer);
         });
       },
     });
@@ -371,56 +397,213 @@ try {
       typstRes.result.svg.includes('<use'),
     'typst worker SVG must contain rendered glyph paths'
   );
+  const typstPages =
+    '#set page(width: 120pt, height: 80pt)\nFirst\n#pagebreak()\nSecond';
+  const typstPage1 = await typstWorker.rpc({
+    id: 60,
+    source: typstPages,
+    pageIndex: 1,
+  });
+  const typstPage0 = await typstWorker.rpc({
+    id: 61,
+    source: typstPages,
+    pageIndex: 0,
+  });
+  assert.equal(typstPage1.ok, true, `typst page 1 failed: ${typstPage1.error}`);
+  assert.equal(typstPage1.result.pageCount, 2);
+  assert.ok(typstPage1.result.svg.includes('<svg'));
+  assert.notEqual(typstPage1.result.svg, typstPage0.result.svg);
+  const typstOutOfRange = await typstWorker.rpc({
+    id: 62,
+    source: typstPages,
+    pageIndex: 2,
+  });
+  assert.equal(typstOutOfRange.ok, false);
+  assert.match(typstOutOfRange.error, /out of range/);
 
-  // 5. PDF (Hayro) worker: two distinct 300x200 PDFs must return transferable RGBA pixels matching fill color.
+  // 5. PDF (Hayro) worker. Messages sent back to back before the worker has
+  // started run in arrival order, so an open, a render and a close need no
+  // round trip between them.
   const pdfWorker = /** @type {any} */ (loader.loadWorker('pdf'));
-  const redRes = await pdfWorker.rpc({
-    id: 7,
-    pdfBytes: buildSolidColorPdf('0.9 0.1 0.1 rg'),
-    pageIndex: 0,
-  });
-  const blueRes = await pdfWorker.rpc({
-    id: 8,
-    pdfBytes: buildSolidColorPdf('0.1 0.2 0.9 rg'),
-    pageIndex: 0,
-  });
-  assert.equal(redRes.ok, true, `pdf red failed: ${redRes.error}`);
-  assert.equal(blueRes.ok, true, `pdf blue failed: ${blueRes.error}`);
+  const RED = '0.9 0.1 0.1 rg';
+  const BLUE = '0.1 0.2 0.9 rg';
+  const GREEN = '0.1 0.8 0.2 rg';
+  const twoPagePdf = buildPdf([RED, BLUE]);
+  const coldOpenBytes = twoPagePdf.slice();
+  const [coldOpen, coldRender, coldClose, renderAfterClose] = await Promise.all(
+    [
+      pdfWorker.rpc(
+        { id: 70, op: 'pdf_open', docId: 1, pdfBytes: coldOpenBytes },
+        [coldOpenBytes.buffer]
+      ),
+      pdfWorker.rpc({
+        id: 71,
+        op: 'pdf_render',
+        docId: 1,
+        pageIndex: 1,
+        scale: 1,
+      }),
+      pdfWorker.rpc({ id: 72, op: 'pdf_close', docId: 1 }),
+      pdfWorker.rpc({
+        id: 73,
+        op: 'pdf_render',
+        docId: 1,
+        pageIndex: 0,
+        scale: 1,
+      }),
+    ]
+  );
+  assert.equal(
+    coldOpenBytes.byteLength,
+    0,
+    'the open message transfers its bytes'
+  );
+  assert.equal(coldOpen.ok, true, `pdf cold open failed: ${coldOpen.error}`);
+  assert.equal(coldOpen.result.pageCount, 2);
+  assert.equal(
+    coldRender.ok,
+    true,
+    `pdf cold render failed: ${coldRender.error}`
+  );
+  assert.equal(coldClose.ok, true, `pdf close failed: ${coldClose.error}`);
+  assert.equal(renderAfterClose.ok, false);
+  assert.match(renderAfterClose.error, /unknown pdf handle 1/);
 
-  for (const [label, res] of /** @type {const} */ ([
-    ['red', redRes.result],
-    ['blue', blueRes.result],
-  ])) {
-    assert.equal(res.pageCount, 1);
-    assert.ok(res.widthPx > 0 && res.heightPx > 0);
+  /** @param {any} res */
+  const centerPixel = res => {
+    const off =
+      (Math.floor(res.heightPx / 2) * res.widthPx +
+        Math.floor(res.widthPx / 2)) *
+      4;
+    return [res.rgba[off], res.rgba[off + 1], res.rgba[off + 2]];
+  };
+  /**
+   * @param {string} label
+   * @param {any} msg
+   * @param {'r' | 'g' | 'b'} channel
+   */
+  const assertFill = (label, msg, channel) => {
+    assert.equal(msg.ok, true, `${label} failed: ${msg.error}`);
+    const res = msg.result;
     assert.ok(
       res.rgba instanceof Uint8Array,
-      `${label} PDF result must return Uint8Array RGBA pixels`
+      `${label} must return Uint8Array RGBA`
     );
-    assert.equal(
-      res.rgba.byteLength,
-      res.widthPx * res.heightPx * 4,
-      `${label} PDF RGBA length must equal widthPx * heightPx * 4`
+    assert.equal(res.rgba.byteOffset, 0, `${label} RGBA must own its buffer`);
+    assert.equal(res.rgba.buffer.byteLength, res.widthPx * res.heightPx * 4);
+    const [r, g, b] = centerPixel(res);
+    const value = { r, g, b }[channel];
+    assert.ok(
+      value > 180 && value > Math.max(r, g, b) - 1,
+      `${label} center pixel mismatch: ${r},${g},${b}`
     );
-  }
+  };
+  assertFill('pdf cold render page 1', coldRender, 'b');
 
-  const centerOffset = res =>
-    (Math.floor(res.heightPx / 2) * res.widthPx + Math.floor(res.widthPx / 2)) *
-    4;
-  const redOff = centerOffset(redRes.result);
-  const redR = redRes.result.rgba[redOff];
-  const redB = redRes.result.rgba[redOff + 2];
-  assert.ok(
-    redR > 180 && redR > redB + 100,
-    `red PDF center pixel mismatch: R=${redR}, B=${redB}`
+  // Two documents stay open together and their renders interleave. The
+  // second one is larger than 32 MiB, so opening it grows linear memory.
+  const bigPadBytes = 32 * 1024 * 1024;
+  const bigPdf = buildPdf([GREEN, RED, BLUE], bigPadBytes);
+  const docs = await Promise.all([
+    pdfWorker.rpc({ id: 80, op: 'pdf_open', docId: 2, pdfBytes: twoPagePdf }),
+    pdfWorker.rpc({ id: 81, op: 'pdf_open', docId: 3, pdfBytes: bigPdf }, [
+      bigPdf.buffer,
+    ]),
+  ]);
+  assert.deepEqual(
+    docs.map(msg => [msg.ok, msg.result?.pageCount]),
+    [
+      [true, 2],
+      [true, 3],
+    ]
   );
+  const interleaved = await Promise.all([
+    pdfWorker.rpc({
+      id: 82,
+      op: 'pdf_render',
+      docId: 3,
+      pageIndex: 0,
+      scale: 1,
+    }),
+    pdfWorker.rpc({
+      id: 83,
+      op: 'pdf_render',
+      docId: 2,
+      pageIndex: 0,
+      scale: 1,
+    }),
+    pdfWorker.rpc({
+      id: 84,
+      op: 'pdf_render',
+      docId: 3,
+      pageIndex: 2,
+      scale: 2,
+    }),
+    pdfWorker.rpc({
+      id: 85,
+      op: 'pdf_render',
+      docId: 2,
+      pageIndex: 1,
+      scale: 1,
+    }),
+  ]);
+  assertFill('pdf big page 0', interleaved[0], 'g');
+  assertFill('pdf small page 0', interleaved[1], 'r');
+  assertFill('pdf big page 2', interleaved[2], 'b');
+  assertFill('pdf small page 1', interleaved[3], 'b');
+  assert.deepEqual(
+    [interleaved[2].result.widthPx, interleaved[2].result.heightPx],
+    [600, 400],
+    'scale 2 doubles the page size'
+  );
+  const redRes = interleaved[1];
+  const blueRes = interleaved[3];
+  const [redR, , redB] = centerPixel(redRes.result);
+  const [blueR, , blueB] = centerPixel(blueRes.result);
 
-  const blueOff = centerOffset(blueRes.result);
-  const blueR = blueRes.result.rgba[blueOff];
-  const blueB = blueRes.result.rgba[blueOff + 2];
-  assert.ok(
-    blueB > 180 && blueB > blueR + 100,
-    `blue PDF center pixel mismatch: R=${blueR}, B=${blueB}`
+  // Error frames keep their worker error text.
+  const errors = await Promise.all([
+    pdfWorker.rpc({ id: 90, op: 'pdf_open', docId: 2, pdfBytes: twoPagePdf }),
+    pdfWorker.rpc({
+      id: 91,
+      op: 'pdf_open',
+      docId: 4,
+      pdfBytes: new TextEncoder().encode('%PDF-1.4 not a pdf'),
+    }),
+    pdfWorker.rpc({
+      id: 92,
+      op: 'pdf_render',
+      docId: 2,
+      pageIndex: 9,
+      scale: 1,
+    }),
+    pdfWorker.rpc({
+      id: 93,
+      op: 'pdf_render',
+      docId: 99,
+      pageIndex: 0,
+      scale: 1,
+    }),
+    pdfWorker.rpc({ id: 94, pdfBytes: twoPagePdf, pageIndex: 0 }),
+  ]);
+  assert.deepEqual(
+    errors.map(msg => msg.ok),
+    [false, false, false, false, false]
+  );
+  assert.match(errors[0].error, /pdf handle 2 is already loaded/);
+  assert.match(errors[3].error, /unknown pdf handle 99/);
+  assert.match(errors[4].error, /Unsupported pdf worker op/);
+  // The documents stay usable after the errors.
+  assertFill(
+    'pdf small page 0 after errors',
+    await pdfWorker.rpc({
+      id: 95,
+      op: 'pdf_render',
+      docId: 2,
+      pageIndex: 0,
+      scale: 1,
+    }),
+    'r'
   );
 
   // 6. Main playground Wasm bundle (`assets/pkg/playground.js`): real Yjs v1 extract + merge + corrupt fail.
@@ -467,7 +650,7 @@ try {
   );
 
   console.log(
-    `E2E 4-worker + main-wasm-crdt + static-font verification passed: fonts(${Object.keys(loadedFonts).join(',')}), playground_bg.wasm(${playgroundWasmBytes.byteLength}B, merged=${mergedV1.byteLength}B), mermaid(light=${mermaidLight.result.svg.length}B vs dark=${mermaidDark.result.svg.length}B), math(${mathRes.result.svg.length}B), typst(1p ${typstRes.result.svg.length}B), pdf(red R=${redR}/B=${redB}, blue R=${blueR}/B=${blueB}, ${redRes.result.rgba.byteLength}B RGBA)`
+    `E2E 4-worker + main-wasm-crdt + static-font verification passed: fonts(${Object.keys(loadedFonts).join(',')}), playground_bg.wasm(${playgroundWasmBytes.byteLength}B, merged=${mergedV1.byteLength}B), mermaid(light=${mermaidLight.result.svg.length}B vs dark=${mermaidDark.result.svg.length}B), math(${mathRes.result.svg.length}B), typst(1p ${typstRes.result.svg.length}B, 2p), pdf(red R=${redR}/B=${redB}, blue R=${blueR}/B=${blueB}, ${redRes.result.rgba.byteLength}B RGBA, 32 MiB doc open)`
   );
 } finally {
   await Promise.all(activeWorkers.map(w => w.terminate()));

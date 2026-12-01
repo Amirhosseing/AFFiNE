@@ -1,3 +1,10 @@
+//! Linear-memory request ABI of the preview Web Workers.
+//!
+//! The host calls `prepare(len)` and writes one request frame `[opcode, ...payload]` into the
+//! returned buffer, then calls `invoke()` and reads `invoke()` bytes at `output_ptr()`. The frame
+//! starts with `0x01` and a binary payload on success, or `0x00` and UTF-8 error text on failure.
+//! Rust only gives out the addresses of its own buffers and never reads an address from the host.
+
 use wasm_bindgen::prelude::*;
 
 use crate::cache::CacheLimits;
@@ -16,6 +23,15 @@ std::thread_local! {
     static WORKER_STATE: std::cell::RefCell<RawWorkerState> =
         std::cell::RefCell::new(RawWorkerState::new());
 }
+
+/// Largest request frame that `prepare` accepts: a 256 MiB PDF plus its request header.
+const MAX_REQUEST_BYTES: u32 = 256 * 1024 * 1024 + 64;
+/// Buffers larger than this go back to the allocator after each request.
+const RETAINED_BUFFER_BYTES: usize = 1024 * 1024;
+
+const OPCODE_PDF_OPEN: u8 = 5;
+const OPCODE_PDF_RENDER: u8 = 6;
+const OPCODE_PDF_CLOSE: u8 = 7;
 
 struct RawWorkerState {
     engine: PreviewEngine,
@@ -140,59 +156,71 @@ impl RawWorkerState {
                     Err("typst feature disabled in this worker".to_string())
                 }
             }
-            5 => {
+            OPCODE_PDF_OPEN => {
                 #[cfg(feature = "pdf")]
                 {
-                    if payload.len() < 4 {
-                        return Err("missing pdf page_index header".to_string());
-                    }
-                    let page_index =
-                        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-                            as usize;
-                    Self::render_pdf_frame(&mut self.engine, page_index, 2.0, &payload[4..])
+                    let doc_id = read_doc_id(payload)?;
+                    // Reuses the request buffer: the PDF bytes move to its start in place, so no
+                    // second buffer is allocated.
+                    let mut pdf_bytes = std::mem::take(&mut self.input);
+                    pdf_bytes.drain(..5);
+                    self.engine
+                        .load_pdf_with_handle(doc_id, pdf_bytes)
+                        .map_err(|e| e.to_string())?;
+                    let page_count = self
+                        .engine
+                        .pdf_page_count(doc_id)
+                        .map_err(|e| e.to_string())?;
+                    let mut frame = Vec::with_capacity(5);
+                    frame.push(1);
+                    frame.extend_from_slice(&(page_count as u32).to_le_bytes());
+                    Ok(frame)
                 }
                 #[cfg(not(feature = "pdf"))]
                 {
                     Err("pdf feature disabled in this worker".to_string())
                 }
             }
-            6 => {
+            OPCODE_PDF_RENDER => {
                 #[cfg(feature = "pdf")]
                 {
-                    if payload.len() < 8 {
-                        return Err("missing pdf page_index and scale header".to_string());
+                    if payload.len() != 12 {
+                        return Err("pdf render request needs doc_id, page_index and scale".into());
                     }
+                    let doc_id = read_doc_id(payload)?;
                     let page_index =
-                        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
                             as usize;
                     let raw_scale =
-                        f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                        f32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
                     let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
                         raw_scale.clamp(0.25, 4.0)
                     } else {
                         1.0
                     };
-                    Self::render_pdf_frame(&mut self.engine, page_index, scale, &payload[8..])
+                    let (page_count, buf) = self
+                        .engine
+                        .render_pdf_page(doc_id, PdfRenderRequest::for_page(page_index, scale))
+                        .map_err(|e| e.to_string())?;
+                    let mut frame = Vec::with_capacity(13 + buf.pixels.len());
+                    frame.push(1);
+                    frame.extend_from_slice(&(page_count as u32).to_le_bytes());
+                    frame.extend_from_slice(&buf.width_px.to_le_bytes());
+                    frame.extend_from_slice(&buf.height_px.to_le_bytes());
+                    frame.extend_from_slice(&buf.pixels);
+                    Ok(frame)
                 }
                 #[cfg(not(feature = "pdf"))]
                 {
                     Err("pdf feature disabled in this worker".to_string())
                 }
             }
-            7 => {
+            OPCODE_PDF_CLOSE => {
                 #[cfg(feature = "pdf")]
                 {
-                    let handle = self
-                        .engine
-                        .load_pdf(payload.to_vec())
-                        .map_err(|e| e.to_string())?;
-                    let count = self.engine.pdf_page_count(handle);
-                    let _ = self.engine.unload_pdf(handle);
-                    let page_count = count.map_err(|e| e.to_string())?;
-                    let mut frame = Vec::with_capacity(5);
-                    frame.push(1);
-                    frame.extend_from_slice(&(page_count as u32).to_le_bytes());
-                    Ok(frame)
+                    let doc_id = read_doc_id(payload)?;
+                    self.engine.unload_pdf(doc_id);
+                    Ok(vec![1])
                 }
                 #[cfg(not(feature = "pdf"))]
                 {
@@ -268,53 +296,40 @@ impl RawWorkerState {
             other => Err(format!("unknown worker opcode {other}")),
         }
     }
-
-    #[cfg(feature = "pdf")]
-    fn render_pdf_frame(
-        engine: &mut PreviewEngine,
-        page_index: usize,
-        scale: f32,
-        pdf_bytes: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        let handle = engine
-            .load_pdf(pdf_bytes.to_vec())
-            .map_err(|e| e.to_string())?;
-        let render = engine.render_pdf_page(handle, PdfRenderRequest::for_page(page_index, scale));
-        let _ = engine.unload_pdf(handle);
-        let (page_count, buf) = render.map_err(|e| e.to_string())?;
-        let mut frame = Vec::with_capacity(13 + buf.pixels.len());
-        frame.push(1);
-        frame.extend_from_slice(&(page_count as u32).to_le_bytes());
-        frame.extend_from_slice(&buf.width_px.to_le_bytes());
-        frame.extend_from_slice(&buf.height_px.to_le_bytes());
-        frame.extend_from_slice(&buf.pixels);
-        Ok(frame)
-    }
 }
 
-/// Clears the worker's raw request buffer ahead of streaming a new request.
-#[wasm_bindgen]
-pub fn affine_worker_reset_input() {
+#[cfg(feature = "pdf")]
+fn read_doc_id(payload: &[u8]) -> Result<u32, String> {
+    payload
+        .first_chunk::<4>()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .ok_or_else(|| "missing pdf doc_id header".to_string())
+}
+
+/// Sizes the request buffer to `len` bytes and returns its address in linear memory.
+/// Returns `0` when `len` is larger than the request limit.
+#[wasm_bindgen(js_name = prepare)]
+pub fn affine_worker_prepare(len: u32) -> u32 {
+    if len > MAX_REQUEST_BYTES {
+        return 0;
+    }
     WORKER_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
+        if st.output.capacity() > RETAINED_BUFFER_BYTES {
+            st.output = Vec::new();
+        } else {
+            st.output.clear();
+        }
         st.input.clear();
-        st.output.clear();
-    });
+        st.input.resize(len as usize, 0);
+        st.input.as_ptr() as usize as u32
+    })
 }
 
-/// Appends `valid_bytes` (1..=4) little-endian bytes of `word` to the raw request buffer.
-#[wasm_bindgen]
-pub fn affine_worker_push_input_u32(word: u32, valid_bytes: u32) {
-    let count = (valid_bytes as usize).min(4);
-    let bytes = word.to_le_bytes();
-    WORKER_STATE.with(|cell| {
-        cell.borrow_mut().input.extend_from_slice(&bytes[..count]);
-    });
-}
-
-/// Executes the buffered worker request and returns the binary response frame length.
-#[wasm_bindgen]
-pub fn affine_worker_invoke() -> usize {
+/// Executes the request frame that the host wrote after `prepare` and returns the response
+/// frame length.
+#[wasm_bindgen(js_name = invoke)]
+pub fn affine_worker_invoke() -> u32 {
     WORKER_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         let response = match st.dispatch() {
@@ -326,25 +341,20 @@ pub fn affine_worker_invoke() -> usize {
                 frame
             }
         };
+        if st.input.capacity() > RETAINED_BUFFER_BYTES {
+            st.input = Vec::new();
+        } else {
+            st.input.clear();
+        }
         st.output = response;
-        st.output.len()
+        st.output.len() as u32
     })
 }
 
-/// Reads 4 little-endian bytes from the response frame at `word_index * 4`.
-#[wasm_bindgen]
-pub fn affine_worker_output_u32(word_index: usize) -> u32 {
-    WORKER_STATE.with(|cell| {
-        let st = cell.borrow();
-        let base = word_index.saturating_mul(4);
-        let mut chunk = [0_u8; 4];
-        for (offset, slot) in chunk.iter_mut().enumerate() {
-            if let Some(&b) = st.output.get(base + offset) {
-                *slot = b;
-            }
-        }
-        u32::from_le_bytes(chunk)
-    })
+/// Returns the address of the response frame of the last `invoke` in linear memory.
+#[wasm_bindgen(js_name = output_ptr)]
+pub fn affine_worker_output_ptr() -> u32 {
+    WORKER_STATE.with(|cell| cell.borrow().output.as_ptr() as usize as u32)
 }
 
 #[cfg(test)]
@@ -392,5 +402,110 @@ mod tests {
         );
         let svg = std::str::from_utf8(&frame[5..]).unwrap();
         assert!(svg.contains("<svg") && svg.contains("<path"));
+    }
+
+    #[test]
+    fn prepare_rejects_oversized_requests_and_invoke_releases_large_buffers() {
+        assert_eq!(affine_worker_prepare(MAX_REQUEST_BYTES + 1), 0);
+        let len = RETAINED_BUFFER_BYTES as u32 * 2;
+        assert_ne!(affine_worker_prepare(len), 0);
+        WORKER_STATE.with(|cell| assert_eq!(cell.borrow().input.len(), len as usize));
+        let out_len = affine_worker_invoke();
+        WORKER_STATE.with(|cell| {
+            let st = cell.borrow();
+            assert_eq!(st.input.capacity(), 0);
+            assert_eq!(st.output.len(), out_len as usize);
+            assert_eq!(st.output[0], 0, "a zero opcode is an unknown request");
+        });
+    }
+
+    #[cfg(feature = "pdf")]
+    fn two_page_pdf() -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 80] >>",
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_opcodes_keep_documents_by_doc_id_until_close() {
+        fn open(doc_id: u32, bytes: &[u8]) -> Vec<u8> {
+            [&[OPCODE_PDF_OPEN][..], &doc_id.to_le_bytes(), bytes].concat()
+        }
+        fn render(doc_id: u32, page: u32, scale: f32) -> Vec<u8> {
+            [
+                &[OPCODE_PDF_RENDER][..],
+                &doc_id.to_le_bytes(),
+                &page.to_le_bytes(),
+                &scale.to_le_bytes(),
+            ]
+            .concat()
+        }
+        fn close(doc_id: u32) -> Vec<u8> {
+            [&[OPCODE_PDF_CLOSE][..], &doc_id.to_le_bytes()].concat()
+        }
+        enum Expect {
+            Ok(&'static [u32]),
+            Err(&'static str),
+        }
+        let pdf = two_page_pdf();
+        let steps = [
+            (open(7, &pdf), Expect::Ok(&[2])),
+            (open(7, &pdf), Expect::Err("pdf handle 7 is already loaded")),
+            (open(8, b"not a pdf"), Expect::Err("")),
+            (render(7, 0, 1.0), Expect::Ok(&[2, 100, 50])),
+            (render(7, 1, 2.0), Expect::Ok(&[2, 80, 160])),
+            (render(8, 0, 1.0), Expect::Err("unknown pdf handle 8")),
+            (close(7), Expect::Ok(&[])),
+            (render(7, 0, 1.0), Expect::Err("unknown pdf handle 7")),
+            (open(7, &pdf), Expect::Ok(&[2])),
+        ];
+        let mut state = RawWorkerState::new();
+        for (idx, (request, expect)) in steps.into_iter().enumerate() {
+            state.input = request;
+            let result = state.dispatch();
+            match expect {
+                Expect::Ok(words) => {
+                    let frame = result.unwrap_or_else(|e| panic!("step {idx}: {e}"));
+                    assert_eq!(frame[0], 1, "step {idx}");
+                    for (w, want) in words.iter().enumerate() {
+                        let at = 1 + w * 4;
+                        let got = u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
+                        assert_eq!(got, *want, "step {idx} word {w}");
+                    }
+                    if words.len() == 3 {
+                        assert_eq!(frame.len(), 13 + (words[1] * words[2] * 4) as usize);
+                    }
+                }
+                Expect::Err(text) => {
+                    let err = result.expect_err(&format!("step {idx} must fail"));
+                    assert!(err.contains(text), "step {idx}: {err}");
+                }
+            }
+        }
     }
 }

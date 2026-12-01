@@ -7,7 +7,7 @@ const ALLOWED_STUB_IMPORT_MODULES = new Set([
 
 /**
  * Builds stub imports strictly for unused `wasm-bindgen` placeholder entries
- * so pure scalar `u32` Wasm exports run directly under `WebAssembly.instantiate`
+ * so the scalar worker exports run directly under `WebAssembly.instantiate`
  * without `wasm-bindgen-cli`. Any unexpected external host import module throws
  * immediately instead of silently returning `0`.
  *
@@ -57,45 +57,87 @@ export function resolveWasmExport(rawExports, baseName, label = 'Wasm') {
 }
 
 /**
- * Streams `[opcode, ...payload]` into a scalar `u32` Wasm ABI and reads back
- * the raw binary response frame (`[0x01, ...ok]` or `[0x00, ...utf8Err]`).
+ * @typedef {Object} WorkerAbi
+ * @property {WebAssembly.Memory} memory
+ * @property {Function} prepare
+ * @property {Function} invoke
+ * @property {Function} outputPtr
+ */
+
+/**
+ * Binds the four exports of the preview worker linear-memory ABI: `memory`,
+ * `prepare(len) -> ptr`, `invoke() -> len`, and `output_ptr() -> ptr`.
  *
- * @param {{
- *   resetInput: Function,
- *   pushInputU32: Function,
- *   invoke: Function,
- *   outputU32: Function,
- * }} abi
- * @param {number} opcode
- * @param {Uint8Array} payload
+ * @param {Record<string, unknown>} rawExports
+ * @param {string} [label='Worker']
+ * @returns {WorkerAbi}
+ */
+export function bindWorkerAbi(rawExports, label = 'Worker') {
+  const memory = rawExports.memory;
+  if (!(memory instanceof WebAssembly.Memory)) {
+    throw new Error(`${label} wasm missing required export: memory`);
+  }
+  return {
+    memory,
+    prepare: resolveWasmExport(rawExports, 'prepare', label),
+    invoke: resolveWasmExport(rawExports, 'invoke', label),
+    outputPtr: resolveWasmExport(rawExports, 'output_ptr', label),
+  };
+}
+
+/**
+ * Returns a view of `len` bytes at the wasm32 address `ptr`. Reads
+ * `memory.buffer` again on every call because any export call can grow the
+ * memory and detach the previous buffer.
+ *
+ * @param {WebAssembly.Memory} memory
+ * @param {number} ptr
+ * @param {number} len
  * @returns {Uint8Array}
  */
-export function invokeScalarRpc(abi, opcode, payload) {
-  abi.resetInput();
-  const full = new Uint8Array(1 + payload.byteLength);
-  full[0] = opcode;
-  full.set(payload, 1);
-
-  for (let i = 0; i < full.length; i += 4) {
-    const valid = Math.min(4, full.length - i);
-    const word =
-      (full[i] || 0) |
-      ((full[i + 1] || 0) << 8) |
-      ((full[i + 2] || 0) << 16) |
-      ((full[i + 3] || 0) << 24);
-    abi.pushInputU32(word >>> 0, valid);
+function linearView(memory, ptr, len) {
+  const buffer = memory.buffer;
+  const start = ptr >>> 0;
+  const size = len >>> 0;
+  if (start > buffer.byteLength || size > buffer.byteLength - start) {
+    throw new Error(
+      `Worker wasm range ${start}+${size} is outside its ${buffer.byteLength} B memory`
+    );
   }
+  return new Uint8Array(buffer, start, size);
+}
 
+/**
+ * Writes the request frame `[opcode, ...parts]` into worker linear memory,
+ * runs it, and returns the response frame (`[0x01, ...ok]` or
+ * `[0x00, ...utf8Err]`).
+ *
+ * The returned view points into linear memory. It stays valid only until the
+ * next call into the same instance, so the caller must decode or copy it
+ * synchronously and never keep or transfer it.
+ *
+ * @param {WorkerAbi} abi
+ * @param {number} opcode
+ * @param {Uint8Array[]} parts
+ * @returns {Uint8Array}
+ */
+export function invokeScalarRpc(abi, opcode, parts) {
+  let total = 1;
+  for (const part of parts) {
+    total += part.byteLength;
+  }
+  const ptr = Number(abi.prepare(total)) >>> 0;
+  if (ptr === 0) {
+    throw new Error(`Worker request of ${total} B exceeds the worker limit`);
+  }
+  const input = linearView(abi.memory, ptr, total);
+  input[0] = opcode;
+  let at = 1;
+  for (const part of parts) {
+    input.set(part, at);
+    at += part.byteLength;
+  }
   const outLen = Number(abi.invoke());
-  const outBytes = new Uint8Array(outLen);
-  const wordCount = Math.ceil(outLen / 4);
-  for (let w = 0; w < wordCount; w += 1) {
-    const word = Number(abi.outputU32(w)) >>> 0;
-    const base = w * 4;
-    if (base < outLen) outBytes[base] = word & 0xff;
-    if (base + 1 < outLen) outBytes[base + 1] = (word >>> 8) & 0xff;
-    if (base + 2 < outLen) outBytes[base + 2] = (word >>> 16) & 0xff;
-    if (base + 3 < outLen) outBytes[base + 3] = (word >>> 24) & 0xff;
-  }
-  return outBytes;
+  const outPtr = Number(abi.outputPtr());
+  return linearView(abi.memory, outPtr, outLen);
 }

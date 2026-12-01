@@ -14,7 +14,7 @@ export function writeWasmFixture(tmpWasm) {
     return out;
   };
   const section = (id, body) => [id, ...encodeUleb(body.length), ...body];
-  const makeValidTestWasm = exportNames => {
+  const makeValidTestWasm = (exportNames, { memory = false } = {}) => {
     const typeSec = section(1, [1, 0x60, 0, 0]);
     const funcSec = section(3, [
       ...encodeUleb(exportNames.length),
@@ -30,8 +30,13 @@ export function writeWasmFixture(tmpWasm) {
         ...encodeUleb(idx)
       );
     }
+    if (memory) {
+      const nb = Buffer.from('memory', 'utf8');
+      expEntries.push(...encodeUleb(nb.length), ...nb, 0x02, 0);
+    }
+    const memorySec = memory ? section(5, [1, 0x00, 1]) : [];
     const exportSec = section(7, [
-      ...encodeUleb(exportNames.length),
+      ...encodeUleb(exportNames.length + (memory ? 1 : 0)),
       ...expEntries,
     ]);
     const codeBodies = [];
@@ -59,21 +64,17 @@ export function writeWasmFixture(tmpWasm) {
       0x00,
       ...typeSec,
       ...funcSec,
+      ...memorySec,
       ...exportSec,
       ...codeSec,
       ...customSec,
     ]);
   };
-  const workerExports = [
-    'affine_worker_reset_input',
-    'affine_worker_push_input_u32',
-    'affine_worker_invoke',
-    'affine_worker_output_u32',
-  ];
+  const workerExports = ['prepare', 'invoke', 'output_ptr'];
   for (const kind of ['mermaid', 'math', 'typst', 'pdf']) {
     writeFileSync(
       join(tmpWasm, `${kind}.wasm`),
-      makeValidTestWasm(workerExports)
+      makeValidTestWasm(workerExports, { memory: true })
     );
   }
   mkdirSync(join(tmpWasm, 'pkg'), { recursive: true });

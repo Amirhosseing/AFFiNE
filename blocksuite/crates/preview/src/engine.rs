@@ -338,6 +338,25 @@ impl PreviewEngine {
         Ok(handle)
     }
 
+    /// Parses and caches a PDF document under a handle that the caller chose.
+    ///
+    /// Rejects a handle that is already loaded, so one handle never refers to two documents.
+    #[cfg(feature = "pdf")]
+    pub fn load_pdf_with_handle(
+        &mut self,
+        handle: u32,
+        pdf_bytes: impl Into<Vec<u8>>,
+    ) -> Result<(), PreviewError> {
+        if self.pdf_docs.contains_key(&handle) {
+            return Err(PreviewError::Pdf(format!(
+                "pdf handle {handle} is already loaded"
+            )));
+        }
+        let renderer = HayroPdfRenderer::from_bytes(pdf_bytes)?;
+        self.pdf_docs.insert(handle, renderer);
+        Ok(())
+    }
+
     /// Removes a previously loaded PDF document handle from memory.
     #[cfg(feature = "pdf")]
     pub fn unload_pdf(&mut self, handle: u32) -> bool {

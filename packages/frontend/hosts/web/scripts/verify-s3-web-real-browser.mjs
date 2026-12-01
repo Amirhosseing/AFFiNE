@@ -592,6 +592,22 @@ try {
       scale: 1,
     });
 
+    // New bytes under the same docKey reopen the document and update its page count.
+    const onePageText = new TextDecoder()
+      .decode(pdfBytes)
+      .replace('/Kids [3 0 R 5 0 R] /Count 2', '/Kids [3 0 R] /Count 1      ');
+    const onePagePdf = new TextEncoder().encode(onePageText);
+    const changedPageCount = await host.pdfClient.getPageCount({
+      docKey: 'r2-pdf',
+      pdfBytes: onePagePdf,
+    });
+    const changedPage = await host.pdfClient.renderPage({
+      docKey: 'r2-pdf',
+      pdfBytes: onePagePdf,
+      pageIndex: 0,
+      scale: 1,
+    });
+
     // Composite the 2x hayro PDF bitmap onto production index.html #app-canvas.
     const off = document.createElement('canvas');
     off.width = p2x.widthPx;
@@ -671,6 +687,8 @@ try {
       two: { w: p2x.widthPx, h: p2x.heightPx },
       afterTransferBytes: p1AfterTransfer.rgba.byteLength,
       afterTransferFromCache: p1AfterTransfer.fromCache,
+      changedPageCount,
+      changedPage: { count: changedPage.pageCount, fromCache: changedPage.fromCache },
       stats,
     };
   })()`);
@@ -683,6 +701,9 @@ try {
   assert.equal(pdfResult.one.h, pdfResult.half.h * 2);
   assert.equal(pdfResult.two.h, pdfResult.one.h * 2);
   assert.equal(pdfResult.afterTransferFromCache, true);
+  assert.equal(pdfResult.changedPageCount, 1);
+  assert.deepEqual(pdfResult.changedPage, { count: 1, fromCache: false });
+  assert.equal(pdfResult.stats.openDocs, 1);
   assert.equal(
     pdfResult.afterTransferBytes,
     pdfResult.one.w * pdfResult.one.h * 4

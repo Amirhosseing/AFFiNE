@@ -32,7 +32,7 @@ use crate::{
         rgba_pixels_to_render_image,
     },
     theme::PlaygroundTheme,
-    wasm_pdf_state::WasmPdfState,
+    wasm_pdf_state::{CountStep, PageStep, WasmPdfState, WorkerPlan},
 };
 
 const MAX_MATH_CACHE_ENTRIES: usize = 1024;
@@ -54,16 +54,20 @@ extern "C" {
         dpr: f32,
     ) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = requestPdfPageCount, catch)]
-    fn js_request_pdf_page_count(pdf_key: &str, bytes: &[u8]) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = isPdfOpen)]
+    fn js_is_pdf_open(doc_id: u32) -> bool;
+
+    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = openPdf, catch)]
+    fn js_open_pdf(doc_id: u32, bytes: &[u8]) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = requestPdfPage, catch)]
-    fn js_request_pdf_page(
-        pdf_key: &str,
-        bytes: &[u8],
-        page_index: usize,
-        scale: f32,
-    ) -> Result<(), JsValue>;
+    fn js_request_pdf_page(doc_id: u32, page_index: usize, scale: f32) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = closePdf)]
+    fn js_close_pdf(doc_id: u32);
+
+    #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = restartPdfWorker)]
+    fn js_restart_pdf_worker();
 
     #[wasm_bindgen(js_namespace = ["window", "__playgroundPreview"], js_name = requestCodePreview, catch)]
     fn js_request_code_preview(
@@ -235,23 +239,33 @@ impl MathPreviewProvider for WasmMathPreviewProvider {
     }
 }
 
+fn lock_pdf_state() -> std::sync::MutexGuard<'static, WasmPdfState> {
+    pdf_state().lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Sends the bridge calls of a state change. Runs without the state lock, because a bridge
+/// call can deliver a result synchronously.
+fn send_worker_plan(plan: &WorkerPlan) {
+    if plan.restart {
+        js_restart_pdf_worker();
+    }
+    for &doc_id in &plan.close {
+        js_close_pdf(doc_id);
+    }
+}
+
 struct WasmPdfPageProvider;
 
 impl PdfPageProvider for WasmPdfPageProvider {
     fn page_count(&self, cache_key: &str, bytes: &[u8]) -> PdfPageCount {
         let pdf_key = resolve_pdf_key(cache_key, bytes);
-        let status = pdf_state()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .query_or_begin_count(&pdf_key);
-        match status {
-            Ok(hit) => hit,
-            Err(()) => {
-                if js_request_pdf_page_count(&pdf_key, bytes).is_err() {
-                    pdf_state()
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .cancel_count_request(&pdf_key);
+        let step = lock_pdf_state().query_or_open(&pdf_key, bytes.len());
+        match step {
+            CountStep::Known(status) => status,
+            CountStep::Open { doc_id, plan } => {
+                send_worker_plan(&plan);
+                if js_open_pdf(doc_id, bytes).is_err() {
+                    lock_pdf_state().cancel_open(doc_id);
                     return PdfPageCount::Invalid;
                 }
                 PdfPageCount::Pending
@@ -291,21 +305,33 @@ impl PdfPageProvider for WasmPdfPageProvider {
         scale: f32,
     ) -> PdfAsyncPageResult {
         let pdf_key = resolve_pdf_key(cache_key, bytes);
-        let (staged, should_request) = pdf_state()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take_staged_or_begin_page(scope_id, &pdf_key, page_index, scale);
-        if let Some(res) = staged {
-            return match res {
-                Ok(hit) => PdfAsyncPageResult::Ready(hit),
-                Err(()) => PdfAsyncPageResult::Failed,
-            };
+        let step = lock_pdf_state().take_staged_or_begin_page(
+            scope_id,
+            &pdf_key,
+            bytes.len(),
+            page_index,
+            scale,
+        );
+        let (doc_id, plan) = match step {
+            PageStep::Staged(Ok(page)) => return PdfAsyncPageResult::Ready(page),
+            PageStep::Staged(Err(())) => return PdfAsyncPageResult::Failed,
+            PageStep::Pending => return PdfAsyncPageResult::Pending,
+            PageStep::Render { doc_id, plan } => (doc_id, plan),
+        };
+        send_worker_plan(&plan);
+        // The worker loses its documents when it restarts after an error.
+        let reopen = !plan.open && !js_is_pdf_open(doc_id);
+        let opened = !(plan.open || reopen) || js_open_pdf(doc_id, bytes).is_ok();
+        let sent = opened && js_request_pdf_page(doc_id, page_index, scale).is_ok();
+        let mut state = lock_pdf_state();
+        if reopen && opened {
+            state.note_reopen(doc_id);
         }
-        if should_request && js_request_pdf_page(&pdf_key, bytes, page_index, scale).is_err() {
-            pdf_state()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .cancel_page_request(scope_id, &pdf_key, page_index, scale);
+        if !sent {
+            state.cancel_page_request(scope_id, &pdf_key, page_index, scale);
+            if plan.open && !opened {
+                state.cancel_open(doc_id);
+            }
             return PdfAsyncPageResult::Failed;
         }
         PdfAsyncPageResult::Pending
@@ -486,41 +512,42 @@ pub fn deliver_math_error(
     notify_active_view(false);
 }
 
-/// Callback invoked by `preview-workers.js` when Hayro reports a PDF's page count.
-#[wasm_bindgen]
-pub fn deliver_pdf_page_count(pdf_key: String, page_count: usize) {
-    pdf_state()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .deliver_page_count(pdf_key, page_count);
-    bump_preview_revision();
-    notify_active_view(true);
-}
-
-/// Callback invoked by `preview-workers.js` when Hayro fails to parse a PDF's document structure
-/// (`page_count` request).
-#[wasm_bindgen]
-pub fn deliver_pdf_error(pdf_key: String) {
-    pdf_state()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .deliver_doc_error(pdf_key);
-    bump_preview_revision();
-    notify_active_view(true);
-}
-
-/// Callback invoked by `preview-workers.js` when a single PDF page rasterization fails,
-/// isolating failure to scopes waiting on that exact `(pdf_key, page_index, scale)` request.
-#[wasm_bindgen]
-pub fn deliver_pdf_page_error(pdf_key: String, page_index: usize, scale: f32) {
-    let affected = pdf_state()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .deliver_page_error(&pdf_key, page_index, scale);
-    if affected {
+fn wake_after_pdf_delivery(wake: bool) {
+    if wake {
         bump_preview_revision();
         notify_active_view(true);
     }
+}
+
+/// Callback invoked by `preview-workers.js` when the worker opened the PDF session `doc_id`.
+#[wasm_bindgen]
+pub fn deliver_pdf_open(doc_id: u32, page_count: usize) {
+    let (wake, close) = lock_pdf_state().deliver_open(doc_id, page_count);
+    send_worker_plan(&WorkerPlan {
+        close: close.into_iter().collect(),
+        ..WorkerPlan::default()
+    });
+    wake_after_pdf_delivery(wake);
+}
+
+/// Callback invoked by `preview-workers.js` when the worker could not parse the PDF of session
+/// `doc_id`.
+#[wasm_bindgen]
+pub fn deliver_pdf_open_error(doc_id: u32) {
+    let (wake, close) = lock_pdf_state().deliver_open_error(doc_id);
+    send_worker_plan(&WorkerPlan {
+        close: close.into_iter().collect(),
+        ..WorkerPlan::default()
+    });
+    wake_after_pdf_delivery(wake);
+}
+
+/// Callback invoked by `preview-workers.js` when a single PDF page rasterization fails,
+/// isolating failure to scopes waiting on that exact `(doc_id, page_index, scale)` request.
+#[wasm_bindgen]
+pub fn deliver_pdf_page_error(doc_id: u32, page_index: usize, scale: f32) {
+    let wake = lock_pdf_state().deliver_page_error(doc_id, page_index, scale);
+    wake_after_pdf_delivery(wake);
 }
 
 pub(crate) fn prune_wasm_pdf_jobs_for_source(
@@ -528,23 +555,23 @@ pub(crate) fn prune_wasm_pdf_jobs_for_source(
     source_id: &str,
     keep_keys: &HashSet<(usize, u32)>,
 ) -> Vec<Arc<ui::RenderImage>> {
-    pdf_state()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .prune_source(scope_id, source_id, keep_keys)
+    lock_pdf_state().prune_source(scope_id, source_id, keep_keys)
 }
 
 pub(crate) fn clear_wasm_pdf_scope(scope_id: u64) -> Vec<Arc<ui::RenderImage>> {
-    pdf_state()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clear_scope(scope_id)
+    let (retired, closed) = lock_pdf_state().clear_scope(scope_id);
+    send_worker_plan(&WorkerPlan {
+        close: closed,
+        ..WorkerPlan::default()
+    });
+    retired
 }
 
+/// Callback invoked by `preview-workers.js` with one rasterized page of session `doc_id`.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn deliver_pdf_page(
-    pdf_key: String,
+    doc_id: u32,
     page_index: usize,
     page_count: usize,
     scale: f32,
@@ -552,14 +579,8 @@ pub fn deliver_pdf_page(
     height_px: u32,
     rgba: &[u8],
 ) {
-    let delivered = pdf_state()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .deliver_page_ready(
-            pdf_key, page_index, page_count, scale, width_px, height_px, rgba,
-        );
-    if delivered {
-        bump_preview_revision();
-        notify_active_view(true);
-    }
+    let wake = lock_pdf_state().deliver_page_ready(
+        doc_id, page_index, page_count, scale, width_px, height_px, rgba,
+    );
+    wake_after_pdf_delivery(wake);
 }

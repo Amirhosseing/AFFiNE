@@ -571,23 +571,21 @@ void test('registerFont syncs fonts to mermaidWorker across restarts', () => {
   }
 });
 
-void test('single-page PDF error dispatches deliver_pdf_page_error without poisoning other pages', () => {
-  const env = createFakeDom();
-  try {
-    const docErrors = [];
-    const pageErrors = [];
-    const pageSuccesses = [];
-    const countSuccesses = [];
-    installPlaygroundPreviewBridge({
-      deliver_pdf_error(pdfKey) {
-        docErrors.push(pdfKey);
+function pdfDeliveryRecorder() {
+  const events = [];
+  return {
+    events,
+    exports: {
+      deliver_pdf_open(docId, count) {
+        events.push(['open', docId, count]);
       },
-      deliver_pdf_page_error(pdfKey, pageIndex, scale) {
-        pageErrors.push([pdfKey, pageIndex, scale]);
+      deliver_pdf_open_error(docId) {
+        events.push(['open_error', docId]);
       },
-      deliver_pdf_page(pdfKey, pageIndex, pageCount, scale, wPx, hPx, rgba) {
-        pageSuccesses.push([
-          pdfKey,
+      deliver_pdf_page(docId, pageIndex, pageCount, scale, wPx, hPx, rgba) {
+        events.push([
+          'page',
+          docId,
           pageIndex,
           pageCount,
           scale,
@@ -596,47 +594,160 @@ void test('single-page PDF error dispatches deliver_pdf_page_error without poiso
           rgba.byteLength,
         ]);
       },
-      deliver_pdf_page_count(pdfKey, count) {
-        countSuccesses.push([pdfKey, count]);
+      deliver_pdf_page_error(docId, pageIndex, scale) {
+        events.push(['page_error', docId, pageIndex, scale]);
       },
-    });
-    const bridge = globalThis.window.__playgroundPreview;
-    const pdfBytes = new Uint8Array([37, 80, 68, 70]);
+    },
+  };
+}
 
-    bridge.requestPdfPageCount('doc', pdfBytes);
-    bridge.requestPdfPage('doc', pdfBytes, 0, 1);
-    bridge.requestPdfPage('doc', pdfBytes, 1, 1);
-    bridge.requestPdfPageCount('corrupt', pdfBytes);
+void test('PDF bridge sends each document once by docId and keeps page errors per page', () => {
+  const env = createFakeDom();
+  try {
+    const { events, exports } = pdfDeliveryRecorder();
+    installPlaygroundPreviewBridge(exports);
+    const bridge = globalThis.window.__playgroundPreview;
+    const wasmMemory = new Uint8Array([0, 37, 80, 68, 70, 0]);
+    const pdfView = wasmMemory.subarray(1, 5);
+
+    // Open and render go out back to back, without waiting for the open answer.
+    assert.equal(bridge.isPdfOpen(7), false);
+    bridge.openPdf(7, pdfView);
+    assert.equal(bridge.isPdfOpen(7), true);
+    bridge.requestPdfPage(7, 0, 1);
+    bridge.requestPdfPage(7, 1, 1);
+    bridge.openPdf(8, pdfView);
+    bridge.closePdf(99);
 
     assert.equal(env.workers.length, 1);
-    const [reqCount, reqP0, reqP1, reqCorrupt] = env.workers[0].posted;
+    const [open7, p0, p1, open8] = env.workers[0].posted;
+    assert.equal(
+      env.workers[0].posted.length,
+      4,
+      'closing an unknown docId sends nothing'
+    );
+    assert.deepEqual(
+      [open7.op, open7.docId, [...open7.pdfBytes]],
+      ['pdf_open', 7, [37, 80, 68, 70]]
+    );
+    assert.notEqual(
+      open7.pdfBytes.buffer,
+      wasmMemory.buffer,
+      'never send the main Wasm memory'
+    );
+    assert.equal(open7.pdfBytes.byteOffset, 0);
+    assert.deepEqual(
+      [p0.op, p0.docId, p0.pageIndex, p0.scale],
+      ['pdf_render', 7, 0, 1]
+    );
+    assert.equal(
+      'pdfBytes' in p0,
+      false,
+      'a page request carries no PDF bytes'
+    );
 
-    env.workers[0].emit('message', {
-      data: { id: reqCount.id, ok: true, result: { pageCount: 5 } },
-    });
-    env.workers[0].emit('message', {
-      data: { id: reqP0.id, ok: false, error: 'page 0 render error' },
-    });
-    env.workers[0].emit('message', {
-      data: {
-        id: reqP1.id,
-        ok: true,
-        result: {
-          pageCount: 5,
-          widthPx: 2,
-          heightPx: 2,
-          rgba: new Uint8Array(16),
-        },
+    const answer = (msg, data) =>
+      env.workers[0].emit('message', { data: { id: msg.id, ...data } });
+    answer(open7, { ok: true, result: { pageCount: 5 } });
+    answer(p0, { ok: false, error: 'page 0 render error' });
+    answer(p1, {
+      ok: true,
+      result: {
+        pageCount: 5,
+        widthPx: 2,
+        heightPx: 2,
+        rgba: new Uint8Array(16),
       },
     });
-    env.workers[0].emit('message', {
-      data: { id: reqCorrupt.id, ok: false, error: 'bad xref' },
-    });
+    answer(open8, { ok: false, error: 'Decryption(PasswordProtected)' });
 
-    assert.deepEqual(countSuccesses, [['doc', 5]]);
-    assert.deepEqual(pageErrors, [['doc', 0, 1]]);
-    assert.deepEqual(pageSuccesses, [['doc', 1, 5, 1, 2, 2, 16]]);
-    assert.deepEqual(docErrors, ['corrupt']);
+    bridge.closePdf(7);
+    const close7 = env.workers[0].posted.at(-1);
+    assert.deepEqual([close7.op, close7.docId], ['pdf_close', 7]);
+    assert.equal(bridge.isPdfOpen(7), false);
+    answer(close7, { ok: true, result: {} });
+
+    assert.deepEqual(events, [
+      ['open', 7, 5],
+      ['page_error', 7, 0, 1],
+      ['page', 7, 1, 5, 1, 2, 2, 16],
+      ['open_error', 8],
+    ]);
+  } finally {
+    env.restore();
+  }
+});
+
+void test('PDF bridge answers every sent request on a crash, ignores a late error of a replaced worker and restarts without stale documents', () => {
+  const env = createFakeDom();
+  try {
+    const { events, exports } = pdfDeliveryRecorder();
+    installPlaygroundPreviewBridge(exports);
+    const bridge = globalThis.window.__playgroundPreview;
+    const pdf = new Uint8Array([37, 80, 68, 70]);
+
+    bridge.openPdf(1, pdf);
+    // The same page twice: each request sent gets its own answer.
+    bridge.requestPdfPage(1, 0, 1);
+    bridge.requestPdfPage(1, 0, 1);
+    const workerA = env.workers[0];
+    // A message that cannot be sent leaves no pending request behind.
+    const postMessage = workerA.postMessage;
+    workerA.postMessage = () => {
+      throw new Error('DataCloneError');
+    };
+    assert.throws(() => bridge.requestPdfPage(1, 9, 1), /DataCloneError/);
+    workerA.postMessage = postMessage;
+    workerA.emit('error', { message: 'boom' });
+    assert.equal(workerA.terminated, true);
+    assert.equal(
+      bridge.isPdfOpen(1),
+      false,
+      'a crash forgets the open documents'
+    );
+    assert.deepEqual(events.splice(0), [
+      ['open_error', 1],
+      ['page_error', 1, 0, 1],
+      ['page_error', 1, 0, 1],
+    ]);
+
+    bridge.openPdf(2, pdf);
+    bridge.requestPdfPage(2, 0, 1);
+    const workerB = env.workers[1];
+    // Worker A answers late: an error event, a message error, and a message with B's id.
+    workerA.emit('messageerror', {});
+    workerA.emit('error', { message: 'late' });
+    workerA.emit('message', {
+      data: { id: workerB.posted[0].id, ok: true, result: { pageCount: 9 } },
+    });
+    assert.equal(workerB.terminated, false);
+    assert.equal(bridge.isPdfOpen(2), true);
+    assert.deepEqual(events, []);
+
+    workerB.emit('message', {
+      data: { id: workerB.posted[0].id, ok: true, result: { pageCount: 3 } },
+    });
+    assert.deepEqual(events.splice(0), [['open', 2, 3]]);
+
+    // A restart drops the pending page request without an answer.
+    bridge.restartPdfWorker();
+    assert.equal(workerB.terminated, true);
+    assert.equal(bridge.isPdfOpen(2), false);
+    workerB.emit('message', {
+      data: {
+        id: workerB.posted[1].id,
+        ok: true,
+        result: { rgba: new Uint8Array(4) },
+      },
+    });
+    assert.deepEqual(events, []);
+
+    // Disposing the bridge fails what is on its way and terminates the worker.
+    bridge.openPdf(3, pdf);
+    const workerC = env.workers[2];
+    globalThis.window.__playgroundPreviewDispose();
+    assert.equal(workerC.terminated, true);
+    assert.deepEqual(events, [['open_error', 3]]);
   } finally {
     env.restore();
   }

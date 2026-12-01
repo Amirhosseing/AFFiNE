@@ -63,9 +63,59 @@ export function buildPdfPageCacheKey(docKey, pageIndex, scale) {
 }
 
 /**
+ * One `docKey` and the PDF bytes it was last opened with.
+ *
+ * @typedef {Object} PdfDocEntry
+ * @property {WeakRef<Uint8Array>} bytes The caller's bytes. Only identity is kept, never a copy.
+ * @property {number} byteLength
+ * @property {number | null} docId Handle in the current worker, or `null` when not open there.
+ * @property {number | undefined} pageCount
+ * @property {Promise<number> | null} opened Answer to the last `pdf_open`, with the page count.
+ * @property {number} inFlight Worker requests not answered yet.
+ */
+
+const MAX_OPEN_DOCS = 8;
+const MAX_OPEN_DOC_BYTES = 256 * 1024 * 1024;
+const MAX_KNOWN_DOCS = 64;
+const MAX_DOC_ID = 0xffffffff;
+
+/**
+ * Tells whether `next` holds the same PDF as the bytes an entry was opened
+ * with. The same object is the same PDF. Another object is compared byte for
+ * byte while the first one is still alive, and is a different PDF otherwise.
+ *
+ * @param {PdfDocEntry} entry
+ * @param {Uint8Array} next
+ */
+function holdsSameBytes(entry, next) {
+  const prev = entry.bytes.deref();
+  if (prev === next) {
+    return true;
+  }
+  if (!prev || prev.byteLength !== next.byteLength) {
+    return false;
+  }
+  for (let i = 0; i < next.byteLength; i += 1) {
+    if (prev[i] !== next[i]) {
+      return false;
+    }
+  }
+  entry.bytes = new WeakRef(next);
+  return true;
+}
+
+/**
  * Creates a lazy PDF preview client with request multiplexing, in-flight
  * deduplication, Transferable zero-copy RGBA delivery, and byte-bounded LRU
  * eviction for offscreen pages.
+ *
+ * The worker keeps each opened PDF parsed under a `docId` that this client
+ * assigns. The bytes cross to the worker once per open. At most
+ * `MAX_OPEN_DOCS` documents and `MAX_OPEN_DOC_BYTES` are open at any time.
+ * An open closes least recently used documents with no unanswered request,
+ * and only when that makes room. Otherwise it waits until a request is
+ * answered or a document closes. Empty documents and documents larger than
+ * `MAX_OPEN_DOC_BYTES` never go to the worker.
  *
  * @param {Object} options
  * @param {PdfWorkerLoaderLike} options.workerLoader
@@ -80,8 +130,11 @@ export function createPdfPreviewClient(options) {
 
   /** @type {PdfWorkerLike | null} */
   let worker = null;
+  /** @type {(() => void) | null} */
+  let detachWorker = null;
   let disposed = false;
   let nextRequestId = 1;
+  let nextDocId = 1;
   let totalCacheBytes = 0;
   let evictions = 0;
   let dedupHits = 0;
@@ -93,11 +146,8 @@ export function createPdfPreviewClient(options) {
   /** @type {Map<string, Promise<PdfRenderedPage>>} */
   const inFlightRenders = new Map();
 
-  /** @type {Map<string, Promise<number>>} */
-  const inFlightPageCounts = new Map();
-
-  /** @type {Map<string, number>} */
-  const pageCountCache = new Map();
+  /** Known documents by `docKey`, least recently used first. @type {Map<string, PdfDocEntry>} */
+  const docs = new Map();
 
   /** @type {Map<string, { pageCount: number, widthPx: number, heightPx: number, rgba: Uint8Array, scale: number, byteLength: number }>} */
   const lruCache = new Map();
@@ -105,45 +155,45 @@ export function createPdfPreviewClient(options) {
   /** @type {Set<string>} */
   let visibleKeys = new Set();
 
-  /** @param {MessageEvent} event */
-  function handleWorkerMessage(event) {
-    const msg = event?.data;
-    if (!msg || typeof msg !== 'object') {
-      return;
-    }
-    const entry = pendingRpc.get(msg.id);
-    if (!entry) {
-      return;
-    }
-    pendingRpc.delete(msg.id);
-    if (msg.ok) {
-      entry.resolve(msg.result);
-    } else {
-      entry.reject(new Error(msg.error || 'PDF worker request failed'));
+  /** Opens that wait for room in the open budget. @type {(() => void)[]} */
+  let openWaiters = [];
+
+  function wakeOpenWaiters() {
+    const waiters = openWaiters;
+    openWaiters = [];
+    for (const wake of waiters) {
+      wake();
     }
   }
 
-  /** @param {Event} event */
-  function handleWorkerError(event) {
-    const message =
-      /** @type {{ message?: string }} */ (
-        /** @type {unknown} */ (event)
-      )?.message || 'PDF worker error';
-    const err = new Error(message);
-    for (const entry of pendingRpc.values()) {
-      entry.reject(err);
-    }
+  /**
+   * Stops listening to the current worker, terminates it, and fails every
+   * unanswered request. Every document then counts as closed.
+   *
+   * @param {Error} err
+   */
+  function dropWorker(err) {
+    const rpcs = Array.from(pendingRpc.values());
     pendingRpc.clear();
     if (worker) {
       const deadWorker = worker;
       worker = null;
-      deadWorker.removeEventListener('message', handleWorkerMessage);
-      deadWorker.removeEventListener('error', handleWorkerError);
+      detachWorker?.();
+      detachWorker = null;
       if (typeof workerLoader.terminateWorker === 'function') {
         workerLoader.terminateWorker('pdf');
+      } else {
+        deadWorker.terminate?.();
       }
-      deadWorker.terminate?.();
     }
+    for (const entry of docs.values()) {
+      entry.docId = null;
+    }
+    nextDocId = 1;
+    for (const rpc of rpcs) {
+      rpc.reject(err);
+    }
+    wakeOpenWaiters();
   }
 
   function ensureWorker() {
@@ -151,9 +201,47 @@ export function createPdfPreviewClient(options) {
       throw new Error('PDF preview client is disposed');
     }
     if (!worker) {
-      worker = workerLoader.loadWorker('pdf');
-      worker.addEventListener('message', handleWorkerMessage);
-      worker.addEventListener('error', handleWorkerError);
+      const ownWorker = workerLoader.loadWorker('pdf');
+      /** @param {MessageEvent} event */
+      const onMessage = event => {
+        if (ownWorker !== worker) {
+          return;
+        }
+        const msg = event?.data;
+        if (!msg || typeof msg !== 'object') {
+          return;
+        }
+        const entry = pendingRpc.get(msg.id);
+        if (!entry) {
+          return;
+        }
+        pendingRpc.delete(msg.id);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(new Error(msg.error || 'PDF worker request failed'));
+        }
+      };
+      /** @param {Event} event */
+      const onError = event => {
+        if (ownWorker !== worker) {
+          return;
+        }
+        const message =
+          /** @type {{ message?: string }} */ (
+            /** @type {unknown} */ (event)
+          )?.message || `PDF worker ${event?.type || 'error'}`;
+        dropWorker(new Error(message));
+      };
+      ownWorker.addEventListener('message', onMessage);
+      ownWorker.addEventListener('error', onError);
+      ownWorker.addEventListener('messageerror', onError);
+      detachWorker = () => {
+        ownWorker.removeEventListener('message', onMessage);
+        ownWorker.removeEventListener('error', onError);
+        ownWorker.removeEventListener('messageerror', onError);
+      };
+      worker = ownWorker;
     }
     return worker;
   }
@@ -171,6 +259,224 @@ export function createPdfPreviewClient(options) {
       pendingRpc.set(id, { resolve, reject });
       activeWorker.postMessage({ ...payload, id });
     });
+  }
+
+  /**
+   * Sends one RPC for a document and keeps it open while the RPC is unanswered.
+   *
+   * @param {PdfDocEntry} entry
+   * @param {Record<string, unknown>} payload
+   */
+  function sendDocRpc(entry, payload) {
+    entry.inFlight += 1;
+    return sendRpc(payload).finally(() => {
+      entry.inFlight -= 1;
+      if (entry.inFlight === 0) {
+        wakeOpenWaiters();
+      }
+    });
+  }
+
+  /** @param {string} docKey */
+  function dropCachedPages(docKey) {
+    const prefix = `${docKey}:`;
+    for (const [key, item] of lruCache) {
+      if (key.startsWith(prefix)) {
+        lruCache.delete(key);
+        totalCacheBytes -= item.byteLength;
+      }
+    }
+    for (const key of inFlightRenders.keys()) {
+      if (key.startsWith(prefix)) {
+        inFlightRenders.delete(key);
+      }
+    }
+  }
+
+  /** @param {PdfDocEntry} entry */
+  function closeDoc(entry) {
+    if (entry.docId === null) {
+      return;
+    }
+    const docId = entry.docId;
+    entry.docId = null;
+    sendRpc({ op: 'pdf_close', docId }).catch(() => {});
+    wakeOpenWaiters();
+  }
+
+  /**
+   * Makes room for `entry` in the open budget. Closes least recently used
+   * open documents with no unanswered request, but only when closing them
+   * makes `entry` fit. Returns whether `entry` fits.
+   *
+   * @param {PdfDocEntry} entry
+   */
+  function admitOpen(entry) {
+    let openDocs = 0;
+    let openBytes = 0;
+    /** @type {PdfDocEntry[]} */
+    const idle = [];
+    for (const known of docs.values()) {
+      if (known.docId !== null) {
+        openDocs += 1;
+        openBytes += known.byteLength;
+        if (known.inFlight === 0) {
+          idle.push(known);
+        }
+      }
+    }
+    const fits = () =>
+      openDocs < MAX_OPEN_DOCS &&
+      openBytes + entry.byteLength <= MAX_OPEN_DOC_BYTES;
+    const victims = [];
+    for (const known of idle) {
+      if (fits()) {
+        break;
+      }
+      victims.push(known);
+      openDocs -= 1;
+      openBytes -= known.byteLength;
+    }
+    if (!fits()) {
+      return false;
+    }
+    for (const victim of victims) {
+      closeDoc(victim);
+    }
+    return true;
+  }
+
+  /**
+   * Returns the entry of `docKey` for `pdfBytes`. New bytes for a known
+   * `docKey` replace its entry and drop its page count, cached pages and
+   * shared in-flight renders.
+   *
+   * @param {string} docKey
+   * @param {Uint8Array} pdfBytes
+   * @returns {PdfDocEntry}
+   */
+  function resolveDoc(docKey, pdfBytes) {
+    let entry = docs.get(docKey);
+    if (entry && !holdsSameBytes(entry, pdfBytes)) {
+      closeDoc(entry);
+      dropCachedPages(docKey);
+      docs.delete(docKey);
+      entry = undefined;
+    }
+    if (entry) {
+      docs.delete(docKey);
+    } else {
+      entry = {
+        bytes: new WeakRef(pdfBytes),
+        byteLength: pdfBytes.byteLength,
+        docId: null,
+        pageCount: undefined,
+        opened: null,
+        inFlight: 0,
+      };
+    }
+    docs.set(docKey, entry);
+    if (docs.size > MAX_KNOWN_DOCS) {
+      for (const [key, known] of docs) {
+        if (docs.size <= MAX_KNOWN_DOCS) {
+          break;
+        }
+        if (known.docId === null && known.inFlight === 0) {
+          docs.delete(key);
+          dropCachedPages(key);
+        }
+      }
+    }
+    return entry;
+  }
+
+  /**
+   * Opens `entry` in the current worker unless it is open there, and returns
+   * its `docId`, or `null` when the open budget has no room now. The open
+   * message goes out before any render of the same document, so renders
+   * follow at once without waiting for its answer.
+   *
+   * @param {string} docKey
+   * @param {PdfDocEntry} entry
+   * @param {Uint8Array} pdfBytes
+   * @returns {number | null}
+   */
+  function openDoc(docKey, entry, pdfBytes) {
+    ensureWorker();
+    if (entry.docId !== null) {
+      return entry.docId;
+    }
+    if (nextDocId > MAX_DOC_ID) {
+      dropWorker(new Error('PDF worker restarted after its last document id'));
+      ensureWorker();
+    }
+    if (!admitOpen(entry)) {
+      return null;
+    }
+    const docId = nextDocId++;
+    entry.docId = docId;
+    const opened = sendDocRpc(entry, { op: 'pdf_open', docId, pdfBytes }).then(
+      result => {
+        const count = Number(result.pageCount ?? 0);
+        if (docs.get(docKey) === entry) {
+          entry.pageCount = count;
+        }
+        return count;
+      },
+      err => {
+        // The worker holds no document for a failed open.
+        if (entry.docId === docId) {
+          entry.docId = null;
+          wakeOpenWaiters();
+        }
+        throw err;
+      }
+    );
+    // Callers that need the page count read `entry.opened`; nobody else must see a rejection.
+    opened.catch(() => {});
+    entry.opened = opened;
+    return docId;
+  }
+
+  /**
+   * Opens `entry` and calls `send` with its `docId`: at once when the open
+   * budget has room, or after a request is answered or a document closes.
+   *
+   * @template T
+   * @param {string} docKey
+   * @param {PdfDocEntry} entry
+   * @param {Uint8Array} pdfBytes
+   * @param {(docId: number) => Promise<T>} send
+   * @returns {Promise<T>}
+   */
+  function withOpenDoc(docKey, entry, pdfBytes, send) {
+    const docId = openDoc(docKey, entry, pdfBytes);
+    if (docId !== null) {
+      return send(docId);
+    }
+    return new Promise(resolve => openWaiters.push(resolve)).then(() => {
+      if (disposed) {
+        throw new Error('PDF preview client is disposed');
+      }
+      if (docs.get(docKey) !== entry) {
+        throw new Error('PDF bytes changed before the document opened');
+      }
+      return withOpenDoc(docKey, entry, pdfBytes, send);
+    });
+  }
+
+  /**
+   * @param {Uint8Array} pdfBytes
+   * @returns {Error | null}
+   */
+  function rejectSize(pdfBytes) {
+    const size = pdfBytes?.byteLength ?? 0;
+    if (size > 0 && size <= MAX_OPEN_DOC_BYTES) {
+      return null;
+    }
+    return new Error(
+      `PDF of ${size} B is outside the 1..${MAX_OPEN_DOC_BYTES} B worker limit`
+    );
   }
 
   /**
@@ -230,31 +536,25 @@ export function createPdfPreviewClient(options) {
     if (disposed) {
       return Promise.reject(new Error('PDF preview client is disposed'));
     }
-    const cached = pageCountCache.get(params.docKey);
-    if (cached !== undefined) {
+    const sizeError = rejectSize(params.pdfBytes);
+    if (sizeError) {
+      return Promise.reject(sizeError);
+    }
+    const entry = resolveDoc(params.docKey, params.pdfBytes);
+    if (entry.pageCount !== undefined) {
       cacheHits += 1;
-      return Promise.resolve(cached);
+      return Promise.resolve(entry.pageCount);
     }
-    const existing = inFlightPageCounts.get(params.docKey);
-    if (existing) {
+    if (entry.docId !== null && entry.opened) {
       dedupHits += 1;
-      return existing;
+      return entry.opened;
     }
-    const promise = sendRpc({
-      op: 'page_count',
-      pdfBytes: params.pdfBytes,
-      pageIndex: 0,
-    })
-      .then(result => {
-        const count = Number(result.pageCount ?? 0);
-        pageCountCache.set(params.docKey, count);
-        return count;
-      })
-      .finally(() => {
-        inFlightPageCounts.delete(params.docKey);
-      });
-    inFlightPageCounts.set(params.docKey, promise);
-    return promise;
+    return withOpenDoc(
+      params.docKey,
+      entry,
+      params.pdfBytes,
+      () => /** @type {Promise<number>} */ (entry.opened)
+    );
   }
 
   /**
@@ -269,6 +569,11 @@ export function createPdfPreviewClient(options) {
     if (disposed) {
       return Promise.reject(new Error('PDF preview client is disposed'));
     }
+    const sizeError = rejectSize(params.pdfBytes);
+    if (sizeError) {
+      return Promise.reject(sizeError);
+    }
+    const entry = resolveDoc(params.docKey, params.pdfBytes);
     const scale = normalizeScale(params.scale);
     const cacheKey = buildPdfPageCacheKey(
       params.docKey,
@@ -313,11 +618,24 @@ export function createPdfPreviewClient(options) {
       return wrapPrivateResult(inFlight);
     }
 
-    const sharedPromise = sendRpc({
-      pdfBytes: params.pdfBytes,
-      pageIndex: params.pageIndex,
-      scale,
-    })
+    const sharedPromise = withOpenDoc(
+      params.docKey,
+      entry,
+      params.pdfBytes,
+      docId => {
+        const opened = entry.opened;
+        return sendDocRpc(entry, {
+          op: 'pdf_render',
+          docId,
+          pageIndex: params.pageIndex,
+          scale,
+        }).catch(async err => {
+          // A failed open reports its parse error instead of the unknown docId error.
+          await opened;
+          throw err;
+        });
+      }
+    )
       .then(result => {
         const rgba =
           result.rgba instanceof Uint8Array
@@ -326,25 +644,27 @@ export function createPdfPreviewClient(options) {
         const pageCount = Number(result.pageCount);
         const widthPx = Number(result.widthPx);
         const heightPx = Number(result.heightPx);
-        pageCountCache.set(params.docKey, pageCount);
 
         const byteLength = rgba.byteLength;
-        if (byteLength <= maxCacheBytes) {
-          const prev = lruCache.get(cacheKey);
-          if (prev) {
-            totalCacheBytes -= prev.byteLength;
-            lruCache.delete(cacheKey);
+        if (docs.get(params.docKey) === entry) {
+          entry.pageCount = pageCount;
+          if (byteLength <= maxCacheBytes) {
+            const prev = lruCache.get(cacheKey);
+            if (prev) {
+              totalCacheBytes -= prev.byteLength;
+              lruCache.delete(cacheKey);
+            }
+            lruCache.set(cacheKey, {
+              pageCount,
+              widthPx,
+              heightPx,
+              rgba,
+              scale,
+              byteLength,
+            });
+            totalCacheBytes += byteLength;
+            enforceCacheBudget(cacheKey);
           }
-          lruCache.set(cacheKey, {
-            pageCount,
-            widthPx,
-            heightPx,
-            rgba,
-            scale,
-            byteLength,
-          });
-          totalCacheBytes += byteLength;
-          enforceCacheBudget(cacheKey);
         }
 
         return {
@@ -357,7 +677,9 @@ export function createPdfPreviewClient(options) {
         };
       })
       .finally(() => {
-        inFlightRenders.delete(cacheKey);
+        if (inFlightRenders.get(cacheKey) === sharedPromise) {
+          inFlightRenders.delete(cacheKey);
+        }
       });
 
     inFlightRenders.set(cacheKey, sharedPromise);
@@ -373,28 +695,12 @@ export function createPdfPreviewClient(options) {
       return;
     }
     disposed = true;
-    const err = new Error('PDF preview client disposed');
-    for (const entry of pendingRpc.values()) {
-      entry.reject(err);
-    }
-    pendingRpc.clear();
+    dropWorker(new Error('PDF preview client disposed'));
     inFlightRenders.clear();
-    inFlightPageCounts.clear();
-    pageCountCache.clear();
+    docs.clear();
     lruCache.clear();
     visibleKeys.clear();
     totalCacheBytes = 0;
-
-    if (worker) {
-      worker.removeEventListener('message', handleWorkerMessage);
-      worker.removeEventListener('error', handleWorkerError);
-      if (typeof workerLoader.terminateWorker === 'function') {
-        workerLoader.terminateWorker('pdf');
-      } else {
-        worker.terminate?.();
-      }
-      worker = null;
-    }
   }
 
   return Object.freeze({
@@ -402,16 +708,23 @@ export function createPdfPreviewClient(options) {
     renderPage,
     setVisibleKeys,
     dispose,
-    getStats: () => ({
-      workerSpawned: worker !== null,
-      disposed,
-      activeRequests: pendingRpc.size,
-      cacheEntries: lruCache.size,
-      cacheBytes: totalCacheBytes,
-      maxCacheBytes,
-      evictions,
-      dedupHits,
-      cacheHits,
-    }),
+    getStats: () => {
+      let openDocs = 0;
+      for (const entry of docs.values()) {
+        if (entry.docId !== null) openDocs += 1;
+      }
+      return {
+        workerSpawned: worker !== null,
+        disposed,
+        activeRequests: pendingRpc.size,
+        openDocs,
+        cacheEntries: lruCache.size,
+        cacheBytes: totalCacheBytes,
+        maxCacheBytes,
+        evictions,
+        dedupHits,
+        cacheHits,
+      };
+    },
   });
 }

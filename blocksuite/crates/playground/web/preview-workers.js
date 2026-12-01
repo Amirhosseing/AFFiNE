@@ -9,7 +9,9 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
   const pendingMath = new Map();
   const pendingPdf = new Map();
   const pendingCode = new Map();
-  const cachedPdfBytes = new Map();
+  // `docId`s open in the current PDF worker. The bytes stay with the Rust session.
+  const openPdfDocs = new Set();
+  let detachPdfWorker = null;
   const mountedHtmlEmbeds = new Map();
   const registeredFonts = [];
   let mermaidFontsSent = 0;
@@ -155,20 +157,9 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         URL.revokeObjectURL(entry.blobUrl);
       }
       mountedHtmlEmbeds.clear();
+      // Fails the PDF requests on their way and terminates the worker with its documents.
+      failAllPendingPdf();
     };
-  }
-
-  function rememberPdfBytes(pdfKey, bytes) {
-    if (cachedPdfBytes.has(pdfKey)) {
-      return cachedPdfBytes.get(pdfKey);
-    }
-    if (cachedPdfBytes.size >= 16) {
-      const oldestKey = cachedPdfBytes.keys().next().value;
-      if (oldestKey !== undefined) cachedPdfBytes.delete(oldestKey);
-    }
-    const copy = new Uint8Array(bytes);
-    cachedPdfBytes.set(pdfKey, copy);
-    return copy;
   }
 
   function failAllPendingMath() {
@@ -189,41 +180,28 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
     }
   }
 
-  function deliverPdfCountError(pdfKey) {
-    if (typeof wasmExports.deliver_pdf_error === 'function') {
-      wasmExports.deliver_pdf_error(pdfKey);
-    }
-  }
-
-  function deliverPdfPageError(pdfKey, pageIndex, scale) {
-    if (typeof wasmExports.deliver_pdf_page_error === 'function') {
-      wasmExports.deliver_pdf_page_error(pdfKey, pageIndex, scale);
-    } else if (typeof wasmExports.deliver_pdf_error === 'function') {
-      wasmExports.deliver_pdf_error(pdfKey);
-    }
+  // Stops listening to the current PDF worker and terminates it. Its documents are gone, and
+  // a late `error` or `messageerror` from it can no longer reach the next worker.
+  function dropPdfWorker() {
+    if (!pdfWorker) return;
+    const deadWorker = pdfWorker;
+    pdfWorker = null;
+    detachPdfWorker?.();
+    detachPdfWorker = null;
+    openPdfDocs.clear();
+    deadWorker.terminate?.();
   }
 
   function failAllPendingPdf() {
     const entries = Array.from(pendingPdf.values());
     pendingPdf.clear();
-    if (pdfWorker) {
-      pdfWorker.terminate?.();
-      pdfWorker = null;
-    }
-    const seenCountKeys = new Set();
-    const seenPageKeys = new Set();
+    dropPdfWorker();
+    // One answer per request sent: the Rust state counts each unanswered request.
     for (const req of entries) {
-      if (req.op === 'page_count') {
-        if (!seenCountKeys.has(req.pdfKey)) {
-          seenCountKeys.add(req.pdfKey);
-          deliverPdfCountError(req.pdfKey);
-        }
-      } else {
-        const pageKey = `${req.pdfKey}:${req.pageIndex}:${req.scale}`;
-        if (!seenPageKeys.has(pageKey)) {
-          seenPageKeys.add(pageKey);
-          deliverPdfPageError(req.pdfKey, req.pageIndex, req.scale);
-        }
+      if (req.op === 'pdf_open') {
+        wasmExports.deliver_pdf_open_error(req.docId);
+      } else if (req.op === 'pdf_render') {
+        wasmExports.deliver_pdf_page_error(req.docId, req.pageIndex, req.scale);
       }
     }
   }
@@ -293,39 +271,64 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
 
   function ensurePdfWorker() {
     if (!pdfWorker) {
-      pdfWorker = spawnWorker(
+      const ownWorker = spawnWorker(
         resolveWorkerAsset('pdfScript', './workers/pdf-worker.js'),
         resolveWorkerAsset('pdfWasm', './workers/pdf-worker.wasm')
       );
-      pdfWorker.addEventListener('error', failAllPendingPdf);
-      pdfWorker.addEventListener('messageerror', failAllPendingPdf);
-      pdfWorker.addEventListener('message', event => {
+      const onFailure = () => {
+        if (ownWorker === pdfWorker) failAllPendingPdf();
+      };
+      const onMessage = event => {
+        if (ownWorker !== pdfWorker) return;
         const msg = event?.data;
         if (!msg || !pendingPdf.has(msg.id)) return;
         const req = pendingPdf.get(msg.id);
         pendingPdf.delete(msg.id);
-        if (req.op === 'page_count') {
-          if (!msg.ok || !msg.result) {
-            deliverPdfCountError(req.pdfKey);
+        if (req.op === 'pdf_open') {
+          if (msg.ok && msg.result) {
+            wasmExports.deliver_pdf_open(req.docId, msg.result.pageCount ?? 0);
           } else {
-            wasmExports.deliver_pdf_page_count(req.pdfKey, msg.result.pageCount ?? 0);
+            wasmExports.deliver_pdf_open_error(req.docId);
           }
-        } else if (msg.ok && msg.result?.rgba) {
-          wasmExports.deliver_pdf_page(
-            req.pdfKey,
-            req.pageIndex,
-            msg.result.pageCount ?? 1,
-            req.scale,
-            msg.result.widthPx,
-            msg.result.heightPx,
-            msg.result.rgba
-          );
-        } else {
-          deliverPdfPageError(req.pdfKey, req.pageIndex, req.scale);
+        } else if (req.op === 'pdf_render') {
+          if (msg.ok && msg.result?.rgba) {
+            wasmExports.deliver_pdf_page(
+              req.docId,
+              req.pageIndex,
+              msg.result.pageCount ?? 1,
+              req.scale,
+              msg.result.widthPx,
+              msg.result.heightPx,
+              msg.result.rgba
+            );
+          } else {
+            wasmExports.deliver_pdf_page_error(req.docId, req.pageIndex, req.scale);
+          }
         }
-      });
+      };
+      ownWorker.addEventListener('error', onFailure);
+      ownWorker.addEventListener('messageerror', onFailure);
+      ownWorker.addEventListener('message', onMessage);
+      detachPdfWorker = () => {
+        ownWorker.removeEventListener?.('error', onFailure);
+        ownWorker.removeEventListener?.('messageerror', onFailure);
+        ownWorker.removeEventListener?.('message', onMessage);
+      };
+      pdfWorker = ownWorker;
     }
     return pdfWorker;
+  }
+
+  function postPdf(req, message, transfer = []) {
+    const worker = ensurePdfWorker();
+    const id = nextId++;
+    pendingPdf.set(id, req);
+    try {
+      worker.postMessage({ ...message, id }, transfer);
+    } catch (err) {
+      pendingPdf.delete(id);
+      throw err;
+    }
   }
 
   function resolveSvgIntrinsicSize(svgText) {
@@ -561,32 +564,30 @@ export function installPlaygroundPreviewBridge(wasmExports, baseUrl = window.loc
         wasmExports.deliver_math_error(latex, display, fontSizePt, colorCss, dpr);
       }
     },
-    requestPdfPageCount(pdfKey, bytes) {
-      const id = nextId++;
-      const payload = rememberPdfBytes(pdfKey, bytes);
-      pendingPdf.set(id, { op: 'page_count', pdfKey });
-      try {
-        ensurePdfWorker().postMessage({ id, op: 'page_count', pdfBytes: payload });
-      } catch {
-        pendingPdf.delete(id);
-        deliverPdfCountError(pdfKey);
-      }
+    isPdfOpen(docId) {
+      return openPdfDocs.has(docId);
     },
-    requestPdfPage(pdfKey, bytes, pageIndex, scale) {
-      const id = nextId++;
-      const payload = rememberPdfBytes(pdfKey, bytes);
-      pendingPdf.set(id, { op: 'render_page', pdfKey, pageIndex, scale });
-      try {
-        ensurePdfWorker().postMessage({
-          id,
-          pdfBytes: payload,
-          pageIndex,
-          scale,
-        });
-      } catch {
-        pendingPdf.delete(id);
-        deliverPdfPageError(pdfKey, pageIndex, scale);
-      }
+    // `bytes` is a view of the main Wasm memory. Copy it into a buffer of its own and transfer
+    // that buffer, so the bytes cross once and no copy stays here.
+    openPdf(docId, bytes) {
+      const pdfBytes = new Uint8Array(bytes);
+      postPdf({ op: 'pdf_open', docId }, { op: 'pdf_open', docId, pdfBytes }, [pdfBytes.buffer]);
+      openPdfDocs.add(docId);
+    },
+    requestPdfPage(docId, pageIndex, scale) {
+      postPdf(
+        { op: 'pdf_render', docId, pageIndex, scale },
+        { op: 'pdf_render', docId, pageIndex, scale }
+      );
+    },
+    closePdf(docId) {
+      if (!openPdfDocs.delete(docId)) return;
+      postPdf({ op: 'pdf_close', docId }, { op: 'pdf_close', docId });
+    },
+    // Restarts the PDF worker without answering its requests. The caller has dropped them.
+    restartPdfWorker() {
+      pendingPdf.clear();
+      dropPdfWorker();
     },
     pickImages(requestId) {
       openFilePicker(requestId, 'image/*', 32 * 1024 * 1024, false, (_file, bytes) => {

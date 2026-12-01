@@ -69,10 +69,10 @@ The `mermaid` and `typst` workers omit `svg-text`, because the Web host renders 
 
 | Worker Feature | Profile | Stripped + `wasm-opt -Oz` Raw Size | `gzip -9` Size |
 | --- | --- | ---: | ---: |
-| `math,wasm-worker` (RaTeX + `svg-raster` outlines) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 3,073,023 B (2.93 MiB) | 1,198,027 B (1.14 MiB) |
-| `pdf,wasm-worker` (`hayro 0.9.0`, zero `resvg`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 3,175,888 B (3.03 MiB) | 1,521,787 B (1.45 MiB) |
-| `mermaid,wasm-worker` (`merman 0.11.0`, zero `svg-text`, with ELK) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 10,698,577 B (10.20 MiB) | 4,146,907 B (3.95 MiB) |
-| `typst,wasm-worker` (`typst 0.15.1`, zero `svg-text`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 19,354,592 B (18.46 MiB) | 8,141,108 B (7.76 MiB) |
+| `math,wasm-worker` (RaTeX + `svg-raster` outlines) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 3,072,764 B (2.93 MiB) | 1,198,018 B (1.14 MiB) |
+| `pdf,wasm-worker` (`hayro 0.9.0`, zero `resvg`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 3,176,018 B (3.03 MiB) | 1,522,615 B (1.45 MiB) |
+| `mermaid,wasm-worker` (`merman 0.11.0`, zero `svg-text`, with ELK) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 10,698,263 B (10.20 MiB) | 4,147,091 B (3.95 MiB) |
+| `typst,wasm-worker` (`typst 0.15.1`, zero `svg-text`) | `wasm-worker-size` (`opt-level = "z"`, fat LTO) | 19,354,421 B (18.46 MiB) | 8,141,725 B (7.76 MiB) |
 
 Measured on Linux x86-64 with Rust `1.98.1` and Binaryen `version_123`, with the flags above.
 
@@ -81,7 +81,7 @@ Measured on Linux x86-64 with Rust `1.98.1` and Binaryen `version_123`, with the
 - `math`, `mermaid`, and `pdf` are pure safe Rust with zero `cc` build scripts and zero native C or C++ libraries.
 - `typst` depends on `stacker` -> `psm`, which compiles a small stack-probe assembly stub via `cc` on native targets (`wasm32-unknown-unknown` builds do not invoke `psm`).
 - `blocksuite-preview` itself enforces `#![forbid(unsafe_code)]`, zero wall-clock calls, zero host font discovery, strict CSS color validation with XML attribute escaping, and zero external SVG `<image href>` filesystem or network resolution.
-- The Wasm Worker boundary is four scalar exports (`affine_worker_reset_input`, `affine_worker_push_input_u32`, `affine_worker_invoke`, `affine_worker_output_u32`) that stream one binary request and response frame through 32-bit words. The workers export no `wasm-bindgen` classes, so `wasm-opt` removes every engine method that no opcode reaches.
+- The Wasm Worker boundary is four exports: `memory`, `prepare(len) -> ptr`, `invoke() -> len`, and `output_ptr() -> ptr`. The host writes one binary request frame into the buffer that `prepare` returns and copies the response frame out of linear memory once. Rust gives out the addresses of its own buffers only, so the crate keeps `#![forbid(unsafe_code)]`. The workers export no `wasm-bindgen` classes, so `wasm-opt` removes every engine method that no opcode reaches.
 
 ## 5. S1 Release Probe Measurements and Verification Boundaries
 

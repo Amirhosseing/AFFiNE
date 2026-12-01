@@ -1,34 +1,31 @@
 // @ts-check
 
 import {
+  bindWorkerAbi,
   buildStubImports,
   invokeScalarRpc,
-  resolveWasmExport,
 } from '../wasm-scalar-rpc.js';
 
 const OPCODE_REGISTER_FONT = 1;
 const OPCODE_MERMAID_SVG = 2;
 const OPCODE_MATH_SVG = 3;
 const OPCODE_TYPST_SVG = 4;
-const OPCODE_PDF_PAGE = 5;
-const OPCODE_PDF_PAGE_SCALED = 6;
-const OPCODE_PDF_PAGE_COUNT = 7;
+const OPCODE_PDF_OPEN = 5;
+const OPCODE_PDF_RENDER = 6;
+const OPCODE_PDF_CLOSE = 7;
 const OPCODE_MATH_RGBA = 8;
 
-const KIND_OPCODES = {
-  mermaid: OPCODE_MERMAID_SVG,
-  math: OPCODE_MATH_SVG,
-  typst: OPCODE_TYPST_SVG,
-  pdf: OPCODE_PDF_PAGE,
-};
+const PDF_PAGE_HEADER_BYTES = 13;
+const MATH_RGBA_HEADER_BYTES = 21;
+
+const KINDS = new Set(['mermaid', 'math', 'typst', 'pdf']);
 
 /**
- * Instantiates the pinned `.wasm` binary from `globalThis.AFFINE_WORKER_WASM_URL`
- * and returns a synchronous RPC invoker over the scalar `affine_worker_*` ABI.
+ * Instantiates the pinned `.wasm` binary and binds its linear-memory ABI.
  *
  * @param {string} wasmUrl
  */
-async function loadWorkerExports(wasmUrl) {
+async function loadWorkerAbi(wasmUrl) {
   const response = await globalThis.fetch(wasmUrl);
   if (!response.ok) {
     throw new Error(
@@ -38,72 +35,44 @@ async function loadWorkerExports(wasmUrl) {
   const bytes = new Uint8Array(await response.arrayBuffer());
   const mod = await WebAssembly.compile(bytes);
   const instance = await WebAssembly.instantiate(mod, buildStubImports(mod));
-  const rawExports = /** @type {Record<string, unknown>} */ (
-    /** @type {unknown} */ (instance.exports)
+  return bindWorkerAbi(
+    /** @type {Record<string, unknown>} */ (
+      /** @type {unknown} */ (instance.exports)
+    ),
+    'Worker'
   );
-  return {
-    resetInput: resolveWasmExport(
-      rawExports,
-      'affine_worker_reset_input',
-      'Worker'
-    ),
-    pushInputU32: resolveWasmExport(
-      rawExports,
-      'affine_worker_push_input_u32',
-      'Worker'
-    ),
-    invoke: resolveWasmExport(rawExports, 'affine_worker_invoke', 'Worker'),
-    outputU32: resolveWasmExport(
-      rawExports,
-      'affine_worker_output_u32',
-      'Worker'
-    ),
-  };
 }
 
 /**
- * Invokes `affine_worker_invoke` with `[opcode, ...payload]` and returns the
- * raw binary response frame (`[0x01, ...ok]` or `[0x00, ...utf8Err]`).
- *
- * @param {{ resetInput: Function, pushInputU32: Function, invoke: Function, outputU32: Function }} exports
- * @param {number} opcode
- * @param {Uint8Array} payload
+ * @param {...number} words
  * @returns {Uint8Array}
  */
-function invokeRaw(exports, opcode, payload) {
-  return invokeScalarRpc(exports, opcode, payload);
-}
-
-/**
- * Prepends a 4-byte little-endian `pageIndex` header to a byte payload.
- *
- * @param {number} pageIndex
- * @param {Uint8Array} body
- * @returns {Uint8Array}
- */
-function prependPageIndex(pageIndex, body) {
-  const buf = new Uint8Array(4 + body.length);
-  new DataView(buf.buffer).setUint32(0, pageIndex >>> 0, true);
-  buf.set(body, 4);
-  return buf;
-}
-
-/**
- * Prepends a 4-byte little-endian `pageIndex` and 4-byte little-endian `scale`
- * float header to a byte payload.
- *
- * @param {number} pageIndex
- * @param {number} scale
- * @param {Uint8Array} body
- * @returns {Uint8Array}
- */
-function prependPageIndexAndScale(pageIndex, scale, body) {
-  const buf = new Uint8Array(8 + body.length);
+function u32Words(...words) {
+  const buf = new Uint8Array(words.length * 4);
   const view = new DataView(buf.buffer);
-  view.setUint32(0, pageIndex >>> 0, true);
-  view.setFloat32(4, scale, true);
-  buf.set(body, 8);
+  words.forEach((word, idx) => view.setUint32(idx * 4, word >>> 0, true));
   return buf;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {Uint8Array}
+ */
+function toBytes(value) {
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
+  return new Uint8Array(/** @type {ArrayLike<number>} */ (value || []));
+}
+
+/**
+ * @param {Uint8Array} frame
+ */
+function frameView(frame) {
+  return new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
 }
 
 /**
@@ -111,14 +80,14 @@ function prependPageIndexAndScale(pageIndex, scale, body) {
  *
  * @param {TextEncoder} encoder
  * @param {{ display?: boolean, fontSizePt?: number, paddingPt?: number, scaleFactor?: number, colorCss?: string, latex?: string, source?: string }} msg
- * @returns {Uint8Array}
+ * @returns {Uint8Array[]}
  */
-function encodeMathRgbaPayload(encoder, msg) {
+function encodeMathRgbaParts(encoder, msg) {
   const colorBytes = encoder.encode(String(msg.colorCss || '#000000'));
   const latexBytes = encoder.encode(String(msg.latex ?? msg.source ?? ''));
-  const buf = new Uint8Array(15 + colorBytes.length + latexBytes.length);
-  const view = new DataView(buf.buffer);
-  buf[0] = msg.display ? 1 : 0;
+  const head = new Uint8Array(15);
+  const view = new DataView(head.buffer);
+  head[0] = msg.display ? 1 : 0;
   view.setFloat32(1, Number(msg.fontSizePt) || 16.0, true);
   view.setFloat32(
     5,
@@ -131,9 +100,7 @@ function encodeMathRgbaPayload(encoder, msg) {
   );
   view.setFloat32(9, Number(msg.scaleFactor) || 2.0, true);
   view.setUint16(13, colorBytes.length, true);
-  buf.set(colorBytes, 15);
-  buf.set(latexBytes, 15 + colorBytes.length);
-  return buf;
+  return [head, colorBytes, latexBytes];
 }
 
 /**
@@ -141,18 +108,21 @@ function encodeMathRgbaPayload(encoder, msg) {
  * `typst`, or `pdf`), reading its pinned `.wasm` URL from
  * `globalThis.AFFINE_WORKER_WASM_URL`.
  *
+ * Messages that arrive before the module is ready wait on one shared start-up
+ * promise and then run in arrival order. Each request runs synchronously after
+ * that, so a `pdf_open`, `pdf_render`, `pdf_close` sequence keeps its order.
+ *
  * @param {'mermaid' | 'math' | 'typst' | 'pdf'} kind
  */
 export function startPreviewWorker(kind) {
-  const defaultOpcode = KIND_OPCODES[kind];
-  if (!defaultOpcode) {
+  if (!KINDS.has(kind)) {
     throw new Error(`Unsupported preview worker kind: ${kind}`);
   }
-  /** @type {Promise<Record<string, Function>> | null} */
-  let exportsPromise = null;
+  /** @type {Promise<import('../wasm-scalar-rpc.js').WorkerAbi> | null} */
+  let abiPromise = null;
 
-  function ensureExports() {
-    if (!exportsPromise) {
+  function ensureAbi() {
+    if (!abiPromise) {
       const wasmUrl =
         /** @type {{ AFFINE_WORKER_WASM_URL?: string }} */ (
           /** @type {unknown} */ (globalThis)
@@ -162,16 +132,175 @@ export function startPreviewWorker(kind) {
           new Error('Missing globalThis.AFFINE_WORKER_WASM_URL')
         );
       }
-      exportsPromise = loadWorkerExports(wasmUrl).catch(err => {
-        exportsPromise = null;
+      abiPromise = loadWorkerAbi(wasmUrl).catch(err => {
+        abiPromise = null;
         throw err;
       });
     }
-    return exportsPromise;
+    return abiPromise;
   }
 
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+
+  /**
+   * Runs one request and returns the response frame view. Throws the worker
+   * error text for a failure frame.
+   *
+   * @param {import('../wasm-scalar-rpc.js').WorkerAbi} abi
+   * @param {number} opcode
+   * @param {Uint8Array[]} parts
+   * @param {number} minLength
+   */
+  function call(abi, opcode, parts, minLength) {
+    const frame = invokeScalarRpc(abi, opcode, parts);
+    if (frame.length === 0 || frame[0] !== 1) {
+      throw new Error(decoder.decode(frame.subarray(1)) || 'worker error');
+    }
+    if (frame.length < minLength) {
+      throw new Error(`Truncated worker response (${frame.length} B)`);
+    }
+    return frame;
+  }
+
+  /**
+   * Copies `widthPx * heightPx * 4` RGBA bytes after `headerBytes` out of
+   * linear memory into a compact buffer that the caller can transfer.
+   *
+   * @param {Uint8Array} frame
+   * @param {number} headerBytes
+   * @param {number} widthPx
+   * @param {number} heightPx
+   */
+  function copyRgba(frame, headerBytes, widthPx, heightPx) {
+    const expected = widthPx * heightPx * 4;
+    if (frame.byteLength - headerBytes !== expected) {
+      throw new Error(
+        `RGBA length mismatch: got ${frame.byteLength - headerBytes}, expected ${expected}`
+      );
+    }
+    return frame.slice(headerBytes);
+  }
+
+  /**
+   * @param {import('../wasm-scalar-rpc.js').WorkerAbi} abi
+   * @param {Record<string, any>} msg
+   * @returns {{ result: Record<string, unknown>, transfer: Transferable[] }}
+   */
+  function handle(abi, msg) {
+    if (msg.op === 'register_font') {
+      const frame = call(
+        abi,
+        OPCODE_REGISTER_FONT,
+        [toBytes(msg.fontBytes)],
+        5
+      );
+      return {
+        result: { faceCount: frameView(frame).getUint32(1, true) },
+        transfer: [],
+      };
+    }
+    if (kind === 'pdf') {
+      const docId = Number(msg.docId) >>> 0;
+      if (msg.op === 'pdf_open') {
+        const frame = call(
+          abi,
+          OPCODE_PDF_OPEN,
+          [u32Words(docId), toBytes(msg.pdfBytes)],
+          5
+        );
+        return {
+          result: { kind, pageCount: frameView(frame).getUint32(1, true) },
+          transfer: [],
+        };
+      }
+      if (msg.op === 'pdf_render') {
+        const head = u32Words(docId, Number(msg.pageIndex ?? 0), 0);
+        new DataView(head.buffer).setFloat32(8, Number(msg.scale) || 1, true);
+        const frame = call(
+          abi,
+          OPCODE_PDF_RENDER,
+          [head],
+          PDF_PAGE_HEADER_BYTES
+        );
+        const view = frameView(frame);
+        const pageCount = view.getUint32(1, true);
+        const widthPx = view.getUint32(5, true);
+        const heightPx = view.getUint32(9, true);
+        const rgba = copyRgba(frame, PDF_PAGE_HEADER_BYTES, widthPx, heightPx);
+        return {
+          result: { kind, pageCount, widthPx, heightPx, rgba },
+          transfer: [rgba.buffer],
+        };
+      }
+      if (msg.op === 'pdf_close') {
+        call(abi, OPCODE_PDF_CLOSE, [u32Words(docId)], 1);
+        return { result: { kind }, transfer: [] };
+      }
+      throw new Error(`Unsupported pdf worker op: ${String(msg.op)}`);
+    }
+    if (kind === 'math' && msg.op === 'rgba') {
+      const frame = call(
+        abi,
+        OPCODE_MATH_RGBA,
+        encodeMathRgbaParts(encoder, msg),
+        MATH_RGBA_HEADER_BYTES
+      );
+      const view = frameView(frame);
+      const widthPx = view.getUint32(13, true);
+      const heightPx = view.getUint32(17, true);
+      const rgba = copyRgba(frame, MATH_RGBA_HEADER_BYTES, widthPx, heightPx);
+      return {
+        result: {
+          kind,
+          widthPt: view.getFloat32(1, true),
+          ascentPt: view.getFloat32(5, true),
+          descentPt: view.getFloat32(9, true),
+          widthPx,
+          heightPx,
+          rgba,
+        },
+        transfer: [rgba.buffer],
+      };
+    }
+    if (kind === 'typst') {
+      const frame = call(
+        abi,
+        OPCODE_TYPST_SVG,
+        [
+          u32Words(Number(msg.pageIndex ?? 0)),
+          encoder.encode(String(msg.source ?? '')),
+        ],
+        5
+      );
+      return {
+        result: {
+          kind,
+          pageCount: frameView(frame).getUint32(1, true),
+          svg: decoder.decode(frame.subarray(5)),
+        },
+        transfer: [],
+      };
+    }
+    /** @type {Uint8Array[]} */
+    let parts;
+    let opcode = OPCODE_MATH_SVG;
+    if (kind === 'mermaid') {
+      opcode = OPCODE_MERMAID_SVG;
+      const themeTag = msg.theme === 'light' ? 1 : msg.theme === 'dark' ? 2 : 0;
+      parts = [
+        Uint8Array.of(themeTag),
+        encoder.encode(String(msg.source ?? '')),
+      ];
+    } else {
+      parts = [encoder.encode(String(msg.latex ?? msg.source ?? ''))];
+    }
+    const frame = call(abi, opcode, parts, 1);
+    return {
+      result: { kind, svg: decoder.decode(frame.subarray(1)) },
+      transfer: [],
+    };
+  }
 
   globalThis.addEventListener('message', async event => {
     const msg = event?.data;
@@ -180,170 +309,9 @@ export function startPreviewWorker(kind) {
     }
     const id = msg.id ?? null;
     try {
-      const exports = await ensureExports();
-      if (msg.op === 'register_font') {
-        const fontBytes =
-          msg.fontBytes instanceof Uint8Array
-            ? msg.fontBytes
-            : new Uint8Array(msg.fontBytes || []);
-        const frame = invokeRaw(exports, OPCODE_REGISTER_FONT, fontBytes);
-        if (frame.length < 5 || frame[0] !== 1) {
-          throw new Error(decoder.decode(frame.subarray(1)) || 'font error');
-        }
-        const faceCount = new DataView(
-          frame.buffer,
-          frame.byteOffset,
-          frame.byteLength
-        ).getUint32(1, true);
-        globalThis.postMessage({ id, ok: true, result: { faceCount } });
-        return;
-      }
-
-      /** @type {Uint8Array} */
-      let payloadBytes;
-      let opcode = defaultOpcode;
-      if (kind === 'mermaid') {
-        const themeTag =
-          msg.theme === 'light' ? 1 : msg.theme === 'dark' ? 2 : 0;
-        const src = encoder.encode(String(msg.source ?? ''));
-        payloadBytes = new Uint8Array(1 + src.length);
-        payloadBytes[0] = themeTag;
-        payloadBytes.set(src, 1);
-      } else if (kind === 'typst') {
-        payloadBytes = prependPageIndex(
-          Number(msg.pageIndex ?? 0),
-          encoder.encode(String(msg.source ?? ''))
-        );
-      } else if (kind === 'pdf') {
-        const pdfBytes =
-          msg.pdfBytes instanceof Uint8Array
-            ? msg.pdfBytes
-            : new Uint8Array(msg.pdfBytes || []);
-        if (msg.op === 'page_count') {
-          opcode = OPCODE_PDF_PAGE_COUNT;
-          payloadBytes = pdfBytes;
-        } else if (
-          typeof msg.scale === 'number' &&
-          Number.isFinite(msg.scale) &&
-          msg.scale > 0
-        ) {
-          opcode = OPCODE_PDF_PAGE_SCALED;
-          payloadBytes = prependPageIndexAndScale(
-            Number(msg.pageIndex ?? 0),
-            msg.scale,
-            pdfBytes
-          );
-        } else {
-          payloadBytes = prependPageIndex(Number(msg.pageIndex ?? 0), pdfBytes);
-        }
-      } else if (kind === 'math' && msg.op === 'rgba') {
-        opcode = OPCODE_MATH_RGBA;
-        payloadBytes = encodeMathRgbaPayload(encoder, msg);
-      } else {
-        payloadBytes = encoder.encode(String(msg.latex ?? msg.source ?? ''));
-      }
-
-      const frame = invokeRaw(exports, opcode, payloadBytes);
-      if (frame.length === 0 || frame[0] !== 1) {
-        throw new Error(decoder.decode(frame.subarray(1)) || 'worker error');
-      }
-
-      if (kind === 'math' && opcode === OPCODE_MATH_RGBA) {
-        if (frame.length < 21) {
-          throw new Error(`Truncated math RGBA response (${frame.length})`);
-        }
-        const view = new DataView(
-          frame.buffer,
-          frame.byteOffset,
-          frame.byteLength
-        );
-        const widthPt = view.getFloat32(1, true);
-        const ascentPt = view.getFloat32(5, true);
-        const descentPt = view.getFloat32(9, true);
-        const widthPx = view.getUint32(13, true);
-        const heightPx = view.getUint32(17, true);
-        const rgba = frame.slice(21);
-        const expectedBytes = widthPx * heightPx * 4;
-        if (rgba.byteLength !== expectedBytes) {
-          throw new Error(
-            `Math RGBA length mismatch: got ${rgba.byteLength}, expected ${expectedBytes}`
-          );
-        }
-        globalThis.postMessage(
-          {
-            id,
-            ok: true,
-            result: {
-              kind,
-              widthPt,
-              ascentPt,
-              descentPt,
-              widthPx,
-              heightPx,
-              rgba,
-            },
-          },
-          [rgba.buffer]
-        );
-        return;
-      }
-
-      if (kind === 'typst') {
-        const pageCount = new DataView(
-          frame.buffer,
-          frame.byteOffset,
-          frame.byteLength
-        ).getUint32(1, true);
-        const svg = decoder.decode(frame.subarray(5));
-        globalThis.postMessage({
-          id,
-          ok: true,
-          result: { kind, pageCount, svg },
-        });
-        return;
-      }
-
-      if (kind === 'pdf') {
-        const view = new DataView(
-          frame.buffer,
-          frame.byteOffset,
-          frame.byteLength
-        );
-        const pageCount = view.getUint32(1, true);
-        if (msg.op === 'page_count') {
-          globalThis.postMessage({
-            id,
-            ok: true,
-            result: { kind, pageCount },
-          });
-          return;
-        }
-        const widthPx = view.getUint32(5, true);
-        const heightPx = view.getUint32(9, true);
-        const rgba = frame.slice(13);
-        const expectedBytes = widthPx * heightPx * 4;
-        if (rgba.byteLength !== expectedBytes) {
-          throw new Error(
-            `PDF RGBA length mismatch: got ${rgba.byteLength}, expected ${expectedBytes}`
-          );
-        }
-        globalThis.postMessage(
-          {
-            id,
-            ok: true,
-            result: { kind, pageCount, widthPx, heightPx, rgba },
-          },
-          [rgba.buffer]
-        );
-        return;
-      }
-
-      const svg = decoder.decode(frame.subarray(1));
-      globalThis.postMessage({
-        id,
-        ok: true,
-        result: { kind, svg },
-      });
+      const abi = await ensureAbi();
+      const { result, transfer } = handle(abi, msg);
+      globalThis.postMessage({ id, ok: true, result }, transfer);
     } catch (error) {
       globalThis.postMessage({
         id,

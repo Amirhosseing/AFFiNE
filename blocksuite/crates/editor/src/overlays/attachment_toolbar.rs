@@ -199,7 +199,7 @@ impl Overlays {
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .snapshot(
-                    SharedString::from(format!("overlay.attachment_toolbar.{id_suffix}")),
+                    format_args!("overlay.attachment_toolbar.{id_suffix}"),
                     Some("overlay.attachment_toolbar"),
                 )
                 .snapshot_text(label)
@@ -241,7 +241,7 @@ impl Overlays {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(emit(cx, move |_: &ClickEvent| ev.clone()))
                 .snapshot(
-                    SharedString::from(format!("overlay.attachment_toolbar.{id_suffix}")),
+                    format_args!("overlay.attachment_toolbar.{id_suffix}"),
                     Some("overlay.attachment_toolbar"),
                 )
                 .snapshot_focused(active)

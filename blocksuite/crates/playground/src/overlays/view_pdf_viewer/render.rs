@@ -112,7 +112,7 @@ impl PlaygroundView {
                     .overflow_hidden();
                 if in_view {
                     page_card = page_card.snapshot(
-                        SharedString::from(format!("overlay.pdf_viewer.page.{idx}")),
+                        format_args!("overlay.pdf_viewer.page.{idx}"),
                         Some("overlay.pdf_viewer"),
                     );
                 }
@@ -229,7 +229,7 @@ impl PlaygroundView {
                 if thumb_in_view {
                     item = item
                         .snapshot(
-                            SharedString::from(format!("overlay.pdf_viewer.thumb.{idx}")),
+                            format_args!("overlay.pdf_viewer.thumb.{idx}"),
                             Some("overlay.pdf_viewer.thumbnails"),
                         )
                         .snapshot_focused(is_active);

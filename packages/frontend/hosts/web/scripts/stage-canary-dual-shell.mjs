@@ -38,10 +38,10 @@ const REPO_ROOT = resolve(FRONTEND_ROOT, '../..');
 const WORKER_KINDS = ['mermaid', 'math', 'typst', 'pdf'];
 const MIN_REAL_WASM_BYTES = 10 * 1024;
 const PREVIEW_WORKER_REQUIRED_EXPORTS = [
-  'affine_worker_reset_input',
-  'affine_worker_push_input_u32',
-  'affine_worker_invoke',
-  'affine_worker_output_u32',
+  'memory',
+  'prepare',
+  'invoke',
+  'output_ptr',
 ];
 const PLAYGROUND_REQUIRED_EXPORTS = ['merge_updates_v1', 'extract_subdoc_ids'];
 
@@ -86,12 +86,12 @@ export function validateRealWasmBinary(label, bytes, requiredExports) {
       `Invalid ${label}: failed to compile Wasm module (${err instanceof Error ? err.message : String(err)}).`
     );
   }
-  const fnExports = WebAssembly.Module.exports(mod)
-    .filter(exp => exp.kind === 'function')
-    .map(exp => exp.name);
+  const moduleExports = WebAssembly.Module.exports(mod);
   const hasExport = name =>
-    fnExports.some(
-      expName => expName === name || expName.startsWith(`${name}_`)
+    moduleExports.some(
+      exp =>
+        exp.name === name ||
+        (exp.kind === 'function' && exp.name.startsWith(`${name}_`))
     );
   const missing = requiredExports.filter(name => !hasExport(name));
   if (missing.length > 0) {
