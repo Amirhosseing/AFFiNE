@@ -208,7 +208,7 @@ impl Overlays {
                 "overlay.bookmark_toolbar.open",
                 Some("overlay.bookmark_toolbar"),
             )
-            .snapshot_text(host.clone())
+            .snapshot_text(&host)
             .child(host)
             .into_any_element();
         cursor_x += preview_w + group_gap + sep_w + group_gap;
@@ -397,7 +397,7 @@ impl Overlays {
                 };
                 panel = panel.child(toolbar_menu_row(
                     format!("bm-view-{suffix}"),
-                    format!("overlay.bookmark_toolbar.{suffix}"),
+                    format_args!("overlay.bookmark_toolbar.{suffix}"),
                     "overlay.bookmark_toolbar.view_menu",
                     label,
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -443,7 +443,7 @@ impl Overlays {
             for (suffix, label, style) in rows {
                 panel = panel.child(toolbar_menu_row(
                     format!("bm-style-{suffix}"),
-                    format!("overlay.bookmark_toolbar.style.{suffix}"),
+                    format_args!("overlay.bookmark_toolbar.style.{suffix}"),
                     "overlay.bookmark_toolbar.style_menu",
                     label,
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -499,7 +499,7 @@ impl Overlays {
             ] {
                 panel = panel.child(toolbar_menu_row(
                     format!("bm-more-{suffix}"),
-                    format!("overlay.bookmark_toolbar.{suffix}"),
+                    format_args!("overlay.bookmark_toolbar.{suffix}"),
                     "overlay.bookmark_toolbar.more_menu",
                     label,
                     icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),

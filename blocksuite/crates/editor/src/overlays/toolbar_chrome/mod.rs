@@ -70,9 +70,9 @@ pub enum MenuActionVariant {
 }
 
 /// Active hover tooltip shown above a toolbar button (`8px` offset, `top`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToolbarTooltip {
-    pub label: String,
+    pub label: &'static str,
     pub anchor_screen: FlowRect,
 }
 
@@ -134,10 +134,7 @@ pub fn chrome_error_fg(palette: &Palette) -> Hsla {
 
 /// Link preview color (`--affine-link-color`).
 pub fn chrome_link_color(palette: &Palette) -> Hsla {
-    palette
-        .theme
-        .css_var("--affine-link-color")
-        .unwrap_or(palette.brand)
+    palette.link
 }
 
 /// Build the shared desktop floating toolbar container (`h = 36`, `px = 6`, `gap = 8`, `radius = 8`,
@@ -162,7 +159,7 @@ pub fn toolbar_chrome_container(
         .items_center()
         .gap(px(TOOLBAR_CHROME_GAP))
         .opacity(progress)
-        .snapshot(snapshot_id.into(), Some("root.canvas"))
+        .snapshot(snapshot_id, Some("root.canvas"))
         .snapshot_focused(interactive);
     if interactive {
         root = root
@@ -250,7 +247,7 @@ pub fn toolbar_icon_button<V: OverlayHost>(
 ) -> AnyElement {
     let hover = palette.hover;
     let tip = ToolbarTooltip {
-        label: tooltip.to_string(),
+        label: tooltip,
         anchor_screen,
     };
     let mut btn = div()
@@ -262,7 +259,7 @@ pub fn toolbar_icon_button<V: OverlayHost>(
         .flex()
         .items_center()
         .justify_center()
-        .snapshot(snap_id.into(), Some(snap_parent))
+        .snapshot(snap_id, Some(snap_parent))
         .snapshot_focused(active)
         .snapshot_text(tooltip)
         .child(content);
@@ -271,7 +268,7 @@ pub fn toolbar_icon_button<V: OverlayHost>(
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .on_mouse_move(emit(cx, move |_: &MouseMoveEvent| {
-                OverlayEvent::SetToolbarTooltip(Some(tip.clone()))
+                OverlayEvent::SetToolbarTooltip(Some(tip))
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(emit(cx, move |_: &ClickEvent| on_click_event.clone()));
@@ -302,7 +299,7 @@ pub fn toolbar_dropdown_panel(
         .shadow(palette.theme.shadows("--affine-overlay-shadow").into())
         .overflow_hidden()
         .opacity(progress)
-        .snapshot(snap_id.into(), Some(snap_parent))
+        .snapshot(snap_id, Some(snap_parent))
         .snapshot_focused(interactive);
     if interactive {
         panel = panel
@@ -399,9 +396,9 @@ pub fn toolbar_menu_row<V: OverlayHost>(
         .text_size(px(TYPOGRAPHY.font_sm_px))
         .text_color(palette.text_primary)
         .when(selected, |el| el.bg(palette.hover))
-        .snapshot(snap_id.into(), Some(snap_parent))
+        .snapshot(snap_id, Some(snap_parent))
         .snapshot_focused(selected)
-        .snapshot_text(label_str.clone())
+        .snapshot_text(&label_str)
         .child(leading)
         .child(label_str);
     if interactive {
@@ -450,8 +447,8 @@ pub fn render_toolbar_tooltip(
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .snapshot("overlay.toolbar_tooltip", Some("root.canvas"))
-        .snapshot_text(tooltip.label.clone())
-        .child(tooltip.label.clone())
+        .snapshot_text(tooltip.label)
+        .child(tooltip.label)
         .into_any_element()
 }
 

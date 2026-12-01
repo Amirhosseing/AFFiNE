@@ -7,8 +7,8 @@ mod link_fields;
 
 use blocksuite_playground_doc::read::TextAlign as BlockAlign;
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseMoveEvent, SharedString, Window,
-    div, prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseMoveEvent, Window, div,
+    prelude::*, px,
 };
 
 use crate::{block_flow::FlowRect, theme::Palette};
@@ -85,19 +85,25 @@ impl Overlays {
         // 5. Create Table (optional) + Create Linked Doc (wide only)
         // 6. More (wide && show_more)
         let inline_count = if wide { 7usize } else { 6usize };
-        let mut group_widths = vec![menu_btn_w, menu_btn_w];
-        group_widths.push(inline_count as f32 * btn + (inline_count - 1) as f32 * inner_gap);
-        group_widths.push(menu_btn_w);
+        let mut group_count = 0usize;
+        let mut items_total = 0.0_f32;
+        let mut add_group = |w: f32| {
+            group_count += 1;
+            items_total += w;
+        };
+        add_group(menu_btn_w);
+        add_group(menu_btn_w);
+        add_group(inline_count as f32 * btn + (inline_count - 1) as f32 * inner_gap);
+        add_group(menu_btn_w);
         if wide {
             let conv_count = if can_create_table { 2usize } else { 1usize };
-            group_widths.push(conv_count as f32 * btn + (conv_count - 1) as f32 * inner_gap);
+            add_group(conv_count as f32 * btn + (conv_count - 1) as f32 * inner_gap);
             if show_more {
-                group_widths.push(btn);
+                add_group(btn);
             }
         }
-        let seps = group_widths.len().saturating_sub(1);
-        let items_total: f32 = group_widths.iter().sum();
-        let child_slots = group_widths.len() + seps;
+        let seps = group_count.saturating_sub(1);
+        let child_slots = group_count + seps;
         let raw_inner_w =
             items_total + seps as f32 * sep_w + child_slots.saturating_sub(1) as f32 * group_gap;
         let border_px = TOOLBAR_CHROME_BORDER.ceil();
@@ -209,7 +215,7 @@ impl Overlays {
              -> AnyElement {
                 let ink = if active { palette.brand } else { palette.icon };
                 let tip = ToolbarTooltip {
-                    label: action.label().to_string(),
+                    label: action.label(),
                     anchor_screen: FlowRect::new(x, btn_y, menu_btn_w, btn),
                 };
                 let mut el = div()
@@ -223,7 +229,7 @@ impl Overlays {
                     .justify_center()
                     .gap(px(1.0))
                     .snapshot(
-                        SharedString::from(format!("overlay.format_toolbar.{}", action.id())),
+                        format_args!("overlay.format_toolbar.{}", action.id()),
                         Some("overlay.format_toolbar"),
                     )
                     .snapshot_focused(active)
@@ -235,7 +241,7 @@ impl Overlays {
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .on_mouse_move(emit(cx, move |_: &MouseMoveEvent| {
-                            OverlayEvent::SetToolbarTooltip(Some(tip.clone()))
+                            OverlayEvent::SetToolbarTooltip(Some(tip))
                         }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(emit(cx, move |_: &ClickEvent| OverlayEvent::Format(action)));
@@ -320,7 +326,7 @@ impl Overlays {
                 };
                 g_inline.push(toolbar_icon_button(
                     action.id(),
-                    format!("overlay.format_toolbar.{}", action.id()),
+                    format_args!("overlay.format_toolbar.{}", action.id()),
                     "overlay.format_toolbar",
                     action.label(),
                     FlowRect::new(bx, btn_y, btn, btn),

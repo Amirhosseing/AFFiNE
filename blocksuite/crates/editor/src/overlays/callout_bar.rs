@@ -184,9 +184,9 @@ impl Overlays {
             action: CalloutAction::ToggleIconPicker,
         };
         let icon_snap_label = if current_icon.is_empty() {
-            "Add icon".to_string()
+            "Add icon"
         } else {
-            current_icon.clone()
+            current_icon.as_str()
         };
         let mut icon_btn = div()
             .id("callout-tb-icon")
@@ -304,9 +304,7 @@ impl Overlays {
                         if fully_visible {
                             el = el
                                 .snapshot(
-                                    SharedString::from(format!(
-                                        "overlay.callout_toolbar.bg.{name}"
-                                    )),
+                                    format_args!("overlay.callout_toolbar.bg.{name}"),
                                     Some("overlay.callout_toolbar"),
                                 )
                                 .snapshot_focused(selected)
@@ -435,9 +433,9 @@ impl Overlays {
                 )
                 .snapshot_focused(picker_open)
                 .snapshot_text(if current_icon.is_empty() {
-                    "Icon".to_string()
+                    "Icon"
                 } else {
-                    current_icon.clone()
+                    current_icon.as_str()
                 })
                 .child(if current_icon.is_empty() {
                     chrome_icon(ChromeIcon::Smile, TOOLBAR_CHROME_ICON, emoji_ink)
@@ -575,7 +573,7 @@ impl Overlays {
                     };
                     panel = panel.child(toolbar_menu_row(
                         format!("callout-bg-{name}"),
-                        format!("overlay.callout_toolbar.bg.{name}"),
+                        format_args!("overlay.callout_toolbar.bg.{name}"),
                         "overlay.callout_toolbar.color_menu",
                         SharedString::from(label),
                         duotone_text_badge(palette.text_primary, fill, border),
@@ -687,7 +685,7 @@ impl Overlays {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(emit(cx, move |_: &ClickEvent| ev.clone()))
                         .snapshot(
-                            SharedString::from(format!("overlay.callout_icon_picker.item.{idx}")),
+                            format_args!("overlay.callout_icon_picker.item.{idx}"),
                             Some("overlay.callout_icon_picker"),
                         )
                         .snapshot_text(*emoji)

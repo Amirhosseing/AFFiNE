@@ -230,7 +230,7 @@ impl Overlays {
                     if fully_visible {
                         el = el
                             .snapshot(
-                                SharedString::from(format!("overlay.image_toolbar.{id_suffix}")),
+                                format_args!("overlay.image_toolbar.{id_suffix}"),
                                 Some("overlay.image_toolbar"),
                             )
                             .snapshot_focused(active);
@@ -384,7 +384,7 @@ impl Overlays {
                          cx: &mut Context<V>| {
             let cx_pos = x + slot_idx as f32 * (chip + chip_gap);
             let tip = ToolbarTooltip {
-                label: tooltip.to_string(),
+                label: tooltip,
                 anchor_screen: crate::block_flow::FlowRect::new(cx_pos, y, chip, chip),
             };
             div()
@@ -401,12 +401,12 @@ impl Overlays {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_mouse_move(emit(cx, move |_: &MouseMoveEvent| {
-                    OverlayEvent::SetToolbarTooltip(Some(tip.clone()))
+                    OverlayEvent::SetToolbarTooltip(Some(tip))
                 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(emit(cx, move |_: &ClickEvent| event.clone()))
                 .snapshot(
-                    SharedString::from(format!("overlay.image_toolbar.{id_suffix}")),
+                    format_args!("overlay.image_toolbar.{id_suffix}"),
                     Some("overlay.image_toolbar"),
                 )
                 .snapshot_focused(active)
@@ -536,7 +536,7 @@ impl Overlays {
             ] {
                 panel = panel.child(toolbar_menu_row(
                     format!("img-more-{suffix}"),
-                    format!("overlay.image_toolbar.{suffix}"),
+                    format_args!("overlay.image_toolbar.{suffix}"),
                     "overlay.image_toolbar.more_menu",
                     label,
                     icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),

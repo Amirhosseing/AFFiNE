@@ -120,23 +120,27 @@ impl Overlays {
         let view_w = 88.0_f32;
         let style_w = if has_style { 68.0_f32 } else { 0.0 };
 
-        let mut group_widths = Vec::new();
+        let mut group_count = 0usize;
+        let mut items_total = 0.0_f32;
+        let mut add_group = |w: f32| {
+            group_count += 1;
+            items_total += w;
+        };
         if open_w > 0.0 {
-            group_widths.push(open_w);
+            add_group(open_w);
         }
         if preview_w > 0.0 {
-            group_widths.push(preview_w);
+            add_group(preview_w);
         }
-        group_widths.push(view_w);
+        add_group(view_w);
         if style_w > 0.0 {
-            group_widths.push(style_w);
+            add_group(style_w);
         }
-        group_widths.push(btn); // caption
-        group_widths.push(btn); // more
+        add_group(btn); // caption
+        add_group(btn); // more
 
-        let seps = group_widths.len().saturating_sub(1);
-        let items_total: f32 = group_widths.iter().sum();
-        let slots = group_widths.len() + seps;
+        let seps = group_count.saturating_sub(1);
+        let slots = group_count + seps;
         let inner_w =
             items_total + seps as f32 * sep_w + slots.saturating_sub(1) as f32 * group_gap;
         let chrome_x = 2.0 * (TOOLBAR_CHROME_PX + TOOLBAR_CHROME_BORDER);
@@ -220,7 +224,7 @@ impl Overlays {
                     "overlay.embed_toolbar.preview",
                     Some("overlay.embed_toolbar"),
                 )
-                .snapshot_text(preview_label.clone())
+                .snapshot_text(&preview_label)
                 .child(preview_label)
                 .into_any_element();
             groups.push(vec![el]);
@@ -406,7 +410,7 @@ impl Overlays {
             for (suffix, label, selected, action) in rows {
                 panel = panel.child(toolbar_menu_row(
                     format!("embed-view-{suffix}"),
-                    format!("overlay.embed_toolbar.view.{suffix}"),
+                    format_args!("overlay.embed_toolbar.view.{suffix}"),
                     "overlay.embed_toolbar.view_menu",
                     label,
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -455,7 +459,7 @@ impl Overlays {
             for (suffix, label, style) in rows {
                 panel = panel.child(toolbar_menu_row(
                     format!("embed-style-{suffix}"),
-                    format!("overlay.embed_toolbar.style.{suffix}"),
+                    format_args!("overlay.embed_toolbar.style.{suffix}"),
                     "overlay.embed_toolbar.style_menu",
                     label,
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -511,7 +515,7 @@ impl Overlays {
             ] {
                 panel = panel.child(toolbar_menu_row(
                     format!("embed-more-{suffix}"),
-                    format!("overlay.embed_toolbar.more.{suffix}"),
+                    format_args!("overlay.embed_toolbar.more.{suffix}"),
                     "overlay.embed_toolbar.more_menu",
                     label,
                     icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),

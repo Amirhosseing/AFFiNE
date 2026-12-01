@@ -2,7 +2,7 @@
 //! built on the shared `ToolbarChrome` panel and row primitives.
 
 use blocksuite_playground_doc::read::TextAlign as BlockAlign;
-use ui::{AnyElement, Context, FontWeight, ScrollEvent, SharedString, div, prelude::*, px};
+use ui::{AnyElement, Context, FontWeight, ScrollEvent, div, prelude::*, px};
 
 use crate::{
     block_flow::FlowRect,
@@ -51,7 +51,7 @@ pub(super) fn render_turn_into_dropdown<V: OverlayHost>(
         let selected = current_id == Some(item.id);
         let row = toolbar_menu_row(
             format!("fmt-turn-{}", item.id),
-            format!("overlay.format_toolbar.turn_into.{}", item.id),
+            format_args!("overlay.format_toolbar.turn_into.{}", item.id),
             "overlay.format_toolbar.turn_into_menu",
             item.title,
             icon(item.icon, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
@@ -121,7 +121,7 @@ pub(super) fn render_align_dropdown<V: OverlayHost>(
         let selected = current_align == Some(align);
         let row = toolbar_menu_row(
             format!("fmt-{id}"),
-            format!("overlay.format_toolbar.{id}"),
+            format_args!("overlay.format_toolbar.{id}"),
             "overlay.format_toolbar.align_menu",
             label,
             align_glyph(align, palette.icon).into_any_element(),
@@ -231,9 +231,9 @@ pub(super) fn render_highlight_dropdown<V: OverlayHost>(
                 None
             };
             let label = match (color, is_bg) {
-                (HighlightColor::Default, false) => "Default color".to_string(),
-                (HighlightColor::Default, true) => "Default background".to_string(),
-                _ => color.label().to_string(),
+                (HighlightColor::Default, false) => "Default color",
+                (HighlightColor::Default, true) => "Default background",
+                _ => color.label(),
             };
             let ev = if is_bg {
                 OverlayEvent::FormatBgColor(color)
@@ -242,12 +242,12 @@ pub(super) fn render_highlight_dropdown<V: OverlayHost>(
             };
             let row = toolbar_menu_row(
                 format!("fmt-hl-{section_id}-{}", color.id()),
-                format!(
+                format_args!(
                     "overlay.format_toolbar.highlight.{section_id}.{}",
                     color.id()
                 ),
                 "overlay.format_toolbar.highlight_menu",
-                SharedString::from(label),
+                label,
                 duotone_text_badge(fg, bg, border),
                 selected,
                 MenuActionVariant::Normal,
@@ -308,7 +308,7 @@ pub(super) fn render_more_dropdown<V: OverlayHost>(
     ] {
         panel = panel.child(toolbar_menu_row(
             format!("fmt-more-{id}"),
-            format!("overlay.format_toolbar.more.{id}"),
+            format_args!("overlay.format_toolbar.more.{id}"),
             "overlay.format_toolbar.more_menu",
             label,
             icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),

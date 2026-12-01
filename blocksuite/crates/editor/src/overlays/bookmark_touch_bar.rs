@@ -92,7 +92,7 @@ impl Overlays {
                     if fully_visible {
                         el = el
                             .snapshot(
-                                SharedString::from(format!("overlay.bookmark_toolbar.{suffix}")),
+                                format_args!("overlay.bookmark_toolbar.{suffix}"),
                                 Some("overlay.bookmark_toolbar"),
                             )
                             .snapshot_focused(active)
@@ -142,7 +142,7 @@ impl Overlays {
                     if fully_visible {
                         el = el
                             .snapshot(
-                                SharedString::from(format!("overlay.bookmark_toolbar.{suffix}")),
+                                format_args!("overlay.bookmark_toolbar.{suffix}"),
                                 Some("overlay.bookmark_toolbar"),
                             )
                             .snapshot_focused(active);
