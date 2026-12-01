@@ -154,10 +154,7 @@ pub trait OverlayHost: 'static + Sized {
     );
 }
 
-use crate::{
-    TOPBAR_HEIGHT,
-    block_flow::{FlowLayout, FlowRect, PageGeometry, PageViewport},
-};
+use crate::block_flow::{FlowLayout, FlowRect, PageGeometry, PageViewport};
 
 /// Duration of every overlay transition.
 pub const OVERLAY_MOTION_MS: f64 = 150.0;
@@ -272,6 +269,8 @@ pub struct OverlayScene<'a> {
     pub page_readonly: bool,
     /// Non-heading `Paragraph`/`Quote` block ids currently collapsed in local view state only.
     pub local_collapsed: &'a BTreeSet<String>,
+    /// Effective top-bar height (`0.0` when embedded with `hide_chrome`, `TOPBAR_HEIGHT` standalone).
+    pub topbar_height: f32,
 }
 
 impl OverlayScene<'_> {
@@ -279,7 +278,7 @@ impl OverlayScene<'_> {
     pub fn page_viewport(&self) -> PageViewport {
         PageViewport {
             column_x: self.geometry.column_x,
-            height: (self.window.1 - TOPBAR_HEIGHT).max(0.0),
+            height: (self.window.1 - self.topbar_height).max(0.0),
             scroll_y: self.scroll_y,
         }
     }
@@ -289,9 +288,9 @@ impl OverlayScene<'_> {
         let bottom = self.bottom_inset.max(0.0) + self.bottom_toolbar_inset.max(0.0);
         FlowRect::new(
             0.0,
-            TOPBAR_HEIGHT,
+            self.topbar_height,
             self.window.0,
-            (self.window.1 - TOPBAR_HEIGHT - bottom).max(0.0),
+            (self.window.1 - self.topbar_height - bottom).max(0.0),
         )
     }
 
@@ -308,7 +307,7 @@ impl OverlayScene<'_> {
     pub(super) fn world_to_screen(&self, rect: &FlowRect) -> FlowRect {
         match self.screen_transform {
             Some(t) => t.rect_to_screen(rect),
-            None => rect.translated(self.geometry.column_x, TOPBAR_HEIGHT - self.scroll_y),
+            None => rect.translated(self.geometry.column_x, self.topbar_height - self.scroll_y),
         }
     }
 
@@ -317,7 +316,7 @@ impl OverlayScene<'_> {
             Some(t) => t.screen_to_local(x, y),
             None => (
                 x - self.geometry.column_x,
-                y - TOPBAR_HEIGHT + self.scroll_y,
+                y - self.topbar_height + self.scroll_y,
             ),
         }
     }

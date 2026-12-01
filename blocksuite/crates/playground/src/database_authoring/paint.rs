@@ -15,7 +15,7 @@ use ui::{
     AnyElement, BorderStyle, Context, Window, canvas, div, fill, point, prelude::*, px, quad,
 };
 
-use crate::{PlaygroundView, TOPBAR_HEIGHT};
+use crate::PlaygroundView;
 
 use super::geometry::{POPOVER_FIELD_FONT, inline_cell_font};
 
@@ -296,13 +296,12 @@ impl PlaygroundView {
                     BlockContent::Database(db) => Some(db),
                     _ => None,
                 })?;
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+        let (_, canvas_size) = self.canvas_rect(window);
+        let topbar = self.topbar_height();
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
         let paint_scroll_y =
             blocksuite_editor::scroll::snap_device_pixel(self.scroll_y, window.scale_factor());
-        let block_screen_origin = (
-            geom.column_x + block.x,
-            TOPBAR_HEIGHT + block.y - paint_scroll_y,
-        );
+        let block_screen_origin = (geom.column_x + block.x, topbar + block.y - paint_scroll_y);
         let scroll_x = block
             .body
             .code_scroll
@@ -319,7 +318,7 @@ impl PlaygroundView {
             anchor,
             overflow_tabs,
             self.window_size,
-            TOPBAR_HEIGHT,
+            topbar,
             self.theme,
             window.layout_direction(),
             self.form_factor,

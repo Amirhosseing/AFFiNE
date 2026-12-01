@@ -55,7 +55,7 @@ impl PlaygroundView {
         let selected_callout_block = self.selected_callout_block_id(layout);
         let selected_latex_block = self.selected_latex_block_id(layout);
         let avail_win_h =
-            (self.window_size.1 - self.ime_insets.last_bottom).max(crate::TOPBAR_HEIGHT);
+            (self.window_size.1 - self.ime_insets.last_bottom).max(self.topbar_height());
         let bottom_toolbar_inset = self.overlays.keyboard_toolbar_reserved_height(avail_win_h);
         OverlayScene {
             snapshot,
@@ -84,6 +84,7 @@ impl PlaygroundView {
             suppress_floating_format_buttons: self.native_selection_ui,
             page_readonly: self.mode == PlaygroundMode::Page && self.page_readonly,
             local_collapsed,
+            topbar_height: self.topbar_height(),
         }
     }
 
@@ -504,9 +505,9 @@ impl PlaygroundView {
         }
         let mut in_page_margin = false;
         if let Some(layout) = self.flow_layout() {
-            let geometry = self.current_page_geometry(f32::from(window.viewport_size().width));
-            let world_x = f32::from(event.position.x) - geometry.column_x;
-            let world_y = f32::from(event.position.y) - crate::TOPBAR_HEIGHT + self.scroll_y;
+            let (_, canvas_size) = self.canvas_rect(window);
+            let geometry = self.current_page_geometry(f32::from(canvas_size.width));
+            let (world_x, world_y) = self.window_to_page_world(event.position, geometry.column_x);
             if let Some((block_id, local_x, local_y)) = layout.blocks.iter().find_map(|block| {
                 let r = block.rect();
                 (block.body.kind == FlowKind::Database

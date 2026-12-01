@@ -390,7 +390,7 @@ impl PlaygroundView {
     ) {
         let layout = if self.mode == crate::PlaygroundMode::Page {
             let width = self
-                .current_page_geometry(f32::from(w.viewport_size().width))
+                .current_page_geometry(f32::from(self.canvas_rect(w).1.width))
                 .column_width;
             self.ensure_layout(width, w)
         } else {
@@ -568,7 +568,7 @@ impl PlaygroundView {
     pub(crate) fn select_all_progressive(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let layout = if self.mode == PlaygroundMode::Page {
             let width = self
-                .current_page_geometry(f32::from(w.viewport_size().width))
+                .current_page_geometry(f32::from(self.canvas_rect(w).1.width))
                 .column_width;
             self.ensure_layout(width, w)
         } else {

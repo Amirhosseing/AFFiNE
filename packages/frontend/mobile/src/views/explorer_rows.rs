@@ -51,7 +51,7 @@ pub(super) fn new_doc_button(
         .justify_center()
         .on_click(cx.listener(move |this, _, _, cx| {
             let t = this.now_ms(cx);
-            this.state.create_doc(folder_id.as_deref(), t);
+            this.create_doc_action(folder_id.as_deref(), t);
             cx.notify();
         }))
         .child(a11y_bounds_probe(
@@ -442,7 +442,28 @@ fn render_doc_list_drilldown(
     let scroll_y = state.explorer_scroll_y;
 
     let inner: ui::AnyElement = if docs.is_empty() {
-        div().w_full().p(px(16.0)).into_any_element()
+        let empty_text = if title == env.strings.trash {
+            env.strings.empty_trash_label
+        } else {
+            env.strings.empty_list_label
+        };
+        div()
+            .w_full()
+            .p(px(16.0))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(16.0))
+                    .rounded(px(12.0))
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_size(px(13.0))
+                    .text_color(palette.text_secondary)
+                    .align_start_for(env.dir)
+                    .child(empty_text),
+            )
+            .into_any_element()
     } else {
         let mut list = div()
             .w_full()

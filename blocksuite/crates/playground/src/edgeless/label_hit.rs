@@ -2,7 +2,7 @@
 
 use ui::{Window, point, px};
 
-use crate::{PlaygroundView, TOPBAR_HEIGHT};
+use crate::PlaygroundView;
 
 use super::{
     label_editor_text_origin, layout_label_editor_paragraph, point_in_rotated_rect,
@@ -15,7 +15,7 @@ impl PlaygroundView {
         let Some(ed) = self.edgeless.authoring.label_editor() else {
             return false;
         };
-        let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
+        let (vp_origin, _) = self.canvas_rect(window);
         let wp = self
             .edgeless
             .camera

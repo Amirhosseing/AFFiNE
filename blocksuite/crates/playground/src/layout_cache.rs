@@ -38,7 +38,6 @@ use crate::{
     PlaygroundTheme, PlaygroundView,
     block_flow::{FlowInput, FlowLayout, FormFactor, ImageSlot, decode_image},
     directory,
-    overlays::InlineTargetEnd,
     room_client::RoomCommand,
     view_room::BlobFetchState,
 };
@@ -439,27 +438,7 @@ impl PlaygroundView {
         }
         let now_ms = self.now_ms(cx);
         let current_x = self.indicator_x(now_ms);
-        // Commit any pending inline edit (table cell or Edgeless label) cleanly before switching modes.
-        self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
-        self.dismiss_all_database_authoring(None, cx);
-        self.close_pdf_viewer_preserving_embedded();
-        if self.edgeless.authoring.editing_spatial_block().is_some() {
-            self.edgeless_commit_inline_edit(window, cx);
-        }
-        self.edgeless.authoring.reset_transient();
-        self.page_scroll_fling = None;
-        self.code_scroll_fling = None;
-        self.popover_scroll_fling = None;
-        self.edgeless_pan_fling = None;
-        self.touch_long_press_anchor = None;
-        self.touch_selection_menu_open = false;
-        self.edgeless_readonly_selection_target = None;
-        self.mode = target;
-        self.dirty_text = None;
-        self.context_paste_task = None;
-        self.context_menu_target = None;
-        self.overlays.reset();
-        self.prune_dangling_selection(Some(window), cx);
+        self.apply_mode_switch_cleanup(target, Some(window), cx);
         self.pill_motion = Some(Motion::new(
             current_x,
             Self::target_pill_x(target),

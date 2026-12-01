@@ -145,7 +145,7 @@ impl crate::PlaygroundView {
             .painted_items
             .iter()
             .find(|i| i.id == editing_id)?;
-        let vp_origin = ui::point(ui::px(0.0), ui::px(crate::TOPBAR_HEIGHT));
+        let (vp_origin, _) = self.canvas_rect_cached();
         let world_pt = self
             .edgeless
             .camera

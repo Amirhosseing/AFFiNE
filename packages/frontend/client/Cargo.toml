@@ -22,5 +22,5 @@ thiserror.workspace = true
 [dev-dependencies]
 y-octo.workspace = true
 
-[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio.workspace = true

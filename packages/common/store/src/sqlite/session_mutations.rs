@@ -33,8 +33,9 @@ impl SqliteDocStorage {
     ///
     /// `server_held_states` holds, for one peer, the encoded v1 state of each document that the
     /// peer holds in whole. `pushed_clock` advances over the oldest rows (snapshot and updates
-    /// newer than the current `pushed_clock`) that this state contains, and stops at the first
-    /// row with a change outside it, so the rows of another writer stay pending.
+    /// newer than the current `pushed_clock`) that this state contains, and stops before the
+    /// first timestamp with a row that has a change outside it, so the rows of another writer stay
+    /// pending.
     #[allow(clippy::too_many_arguments)]
     pub async fn apply_session_mutations_atomic(
         &self,
@@ -140,8 +141,9 @@ impl SqliteDocStorage {
     }
 
     /// Timestamp of the newest row in the oldest run of `doc_id` rows newer than the
-    /// `pushed_clock` of `peer` whose changes `state_v1` contains, or `None` when the oldest such
-    /// row holds a change outside `state_v1`.
+    /// `pushed_clock` of `peer` whose changes `state_v1` contains, or `None` when a row of the
+    /// oldest timestamp holds a change outside `state_v1`. The run ends before the first timestamp
+    /// with any row outside `state_v1`.
     async fn server_held_clock_on_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         peer: &str,
@@ -171,15 +173,92 @@ impl SqliteDocStorage {
         let Ok(encoded) = doc.encode_update_v1() else {
             return Ok(None);
         };
+        // Rows that share one timestamp pass or fail together: `pushed_clock` can only hold whole
+        // milliseconds, so it never moves past a row that `state_v1` does not contain.
         let mut held = None;
+        let mut batch_ts = None;
         for row in &rows {
             let ts: NaiveDateTime = row.try_get("ts")?;
             let data: Vec<u8> = row.try_get("data")?;
-            if !is_empty_update(&data) && !doc_contains_update(&mut doc, &encoded, &data) {
-                break;
+            if batch_ts != Some(ts) {
+                held = batch_ts;
+                batch_ts = Some(ts);
             }
-            held = Some(ts);
+            if !is_empty_update(&data) && !doc_contains_update(&mut doc, &encoded, &data) {
+                return Ok(held);
+            }
         }
-        Ok(held)
+        Ok(batch_ts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite::millis_to_naive_utc;
+
+    /// Returns `(held, outside)`: the server holds `held`, and `outside` is a concurrent change
+    /// of another writer that the server does not hold.
+    fn held_and_outside_updates() -> (Vec<u8>, Vec<u8>) {
+        let doc = DocOptions::from_identity(1, "doc-same-ms".into()).build();
+        let mut text = doc.get_or_create_text("content").unwrap();
+        text.insert(0, "held").unwrap();
+        let other = DocOptions::from_identity(2, "doc-same-ms".into()).build();
+        let mut other_text = other.get_or_create_text("content").unwrap();
+        other_text.insert(0, "outside").unwrap();
+        let outside = other.encode_update_v1().unwrap();
+        (doc.encode_update_v1().unwrap(), outside)
+    }
+
+    #[tokio::test]
+    async fn server_held_clock_never_passes_an_uncontained_row_of_the_same_millisecond() {
+        let (held, outside) = held_and_outside_updates();
+        let same_ms = millis_to_naive_utc(5_000);
+        // Each case puts the contained row in one table and the uncontained row in the other, so
+        // one of the two cases reads the contained row first whatever order SQLite returns.
+        for (snapshot, update) in [(&held, &outside), (&outside, &held)] {
+            let storage = SqliteDocStorage::new(":memory:");
+            storage.connect().await.unwrap();
+            sqlx::query(
+                "INSERT INTO snapshots (doc_id, data, created_at, updated_at) \
+                 VALUES ('doc-same-ms', $1, $2, $2)",
+            )
+            .bind(snapshot.as_slice())
+            .bind(same_ms)
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO updates (doc_id, data, created_at) VALUES ('doc-same-ms', $1, $2)",
+            )
+            .bind(update.as_slice())
+            .bind(same_ms)
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+
+            let states = [("doc-same-ms".to_string(), held.clone())];
+            storage
+                .apply_session_mutations_atomic(
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    Some(("server", &states)),
+                    6_000,
+                )
+                .await
+                .unwrap();
+            assert!(
+                storage
+                    .get_peer_pushed_clock("server", "doc-same-ms")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "pushed_clock passed an uncontained row of the same millisecond"
+            );
+        }
     }
 }

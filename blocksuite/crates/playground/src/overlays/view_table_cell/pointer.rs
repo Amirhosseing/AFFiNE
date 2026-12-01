@@ -5,7 +5,7 @@ use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
 use super::{TableAddDragKind as Kind, TableCellDragMode};
 use crate::{
-    PlaygroundView, TOPBAR_HEIGHT,
+    PlaygroundView,
     overlays::{LinkedDocMenuState, Presence},
 };
 
@@ -361,10 +361,11 @@ impl PlaygroundView {
         else {
             return;
         };
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let local_x = f32::from(event.position.x) - geom.column_x - bx
+        let (origin, canvas_size) = self.canvas_rect(window);
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+        let local_x = f32::from(event.position.x) - f32::from(origin.x) - geom.column_x - bx
             + self.overlays.code_scroll_x(&block_id);
-        let local_y = f32::from(event.position.y) - TOPBAR_HEIGHT + self.scroll_y - by;
+        let local_y = f32::from(event.position.y) - f32::from(origin.y) + self.scroll_y - by;
         let off = hit.hit_text(local_x, local_y, &text).utf16_offset as usize;
         if let Some(cell) = self.table_cell.as_mut() {
             match drag_mode {

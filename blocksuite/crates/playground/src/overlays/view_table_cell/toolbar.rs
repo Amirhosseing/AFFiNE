@@ -8,7 +8,7 @@ use ui::{
 };
 
 use crate::{
-    PlaygroundView, TOPBAR_HEIGHT,
+    PlaygroundView,
     block_flow::{FlowLayout, FlowRect, PageViewport},
     overlays::{
         OverlayScreenTransform, TOOLBAR_CHROME_BORDER, TOOLBAR_CHROME_RADIUS, TOOLBAR_MENU_MIN_W,
@@ -555,7 +555,7 @@ impl PlaygroundView {
         out.push(self.build_table_axis_menu(
             axis_menu,
             screen.x,
-            (screen.y + 8.0).max(TOPBAR_HEIGHT + 8.0),
+            (screen.y + 8.0).max(self.topbar_height() + 8.0),
             self.window_size.1,
             self.window_size.0,
             palette,

@@ -1,5 +1,6 @@
-//! Caret, selection, and IME geometry of the in-place caption editor: Page-mode elements in the
-//! page layer, and screen-space elements plus pointer presses for canvas captions in Edgeless.
+//! Caret, selection, hit-testing, and IME geometry of the in-place caption editor: Page-mode
+//! elements in the page layer, and screen-space elements plus pointer presses for canvas captions
+//! in Edgeless.
 
 use std::ops::Range;
 
@@ -8,12 +9,29 @@ use blocksuite_editor::{
     edgeless::SpatialItemKind,
 };
 use ui::{
-    AnyElement, Bounds, Context, MouseDownEvent, Pixels, Window, div, point, prelude::*, px, size,
+    AnyElement, Bounds, Context, MouseDownEvent, Pixels, Point, Window, div, point, prelude::*, px,
+    size,
 };
 
-use crate::{PlaygroundView, TOPBAR_HEIGHT, theme::Palette};
+use crate::{PlaygroundView, overlays::InlineTargetEnd, theme::Palette};
 
 impl PlaygroundView {
+    /// Map a screen-space pointer location to a UTF-16 offset inside the focused caption slot.
+    pub(crate) fn caption_character_index_for_point(
+        &self,
+        p: Point<Pixels>,
+        w: &Window,
+    ) -> Option<usize> {
+        let ed = self.caption_editor.as_ref()?;
+        self.hit_caption_screen_point(
+            &ed.block_id,
+            f32::from(p.x),
+            f32::from(p.y),
+            &ed.input.text,
+            w,
+        )
+    }
+
     /// Screen-space bounds for a UTF-16 range inside the focused caption slot (IME / selection).
     pub(crate) fn caption_selection_bounds(
         &self,
@@ -171,7 +189,7 @@ impl PlaygroundView {
     }
 
     /// Screen-space focus box, selection highlight, and blinking caret of a caption edited on
-    /// the Edgeless canvas, placed in the canvas layer whose origin is below the top bar.
+    /// the Edgeless canvas, placed in the canvas layer relative to its `canvas_rect` origin.
     pub(crate) fn edgeless_caption_elements(
         &self,
         window: &Window,
@@ -191,11 +209,12 @@ impl PlaygroundView {
         let Some(slot) = block.body.caption_slot.as_ref() else {
             return Vec::new();
         };
+        let (vp_origin, _) = self.canvas_rect(window);
         let placed = |r: Bounds<Pixels>| {
             div()
                 .absolute()
-                .left(r.origin.x)
-                .top(r.origin.y - px(TOPBAR_HEIGHT))
+                .left(r.origin.x - vp_origin.x)
+                .top(r.origin.y - vp_origin.y)
                 .w(r.size.width)
                 .h(r.size.height)
         };
@@ -267,7 +286,7 @@ impl PlaygroundView {
                 true
             }
             _ => {
-                if self.finish_caption_editor(super::InlineTargetEnd::CommitPreedit, Some(cx)) {
+                if self.finish_caption_editor(InlineTargetEnd::CommitPreedit, Some(cx)) {
                     cx.notify();
                 }
                 false

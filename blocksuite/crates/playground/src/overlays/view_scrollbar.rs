@@ -3,7 +3,7 @@
 
 use ui::{AnyElement, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window};
 
-use crate::{PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT, theme::Palette};
+use crate::{PlaygroundMode, PlaygroundView, theme::Palette};
 
 use super::{OverlayEvent, ScrollbarDrag, ScrollbarMetrics};
 
@@ -40,10 +40,11 @@ impl PlaygroundView {
             f32::from(event.position.y),
             event.pressed_button == Some(MouseButton::Left),
         );
+        let (lx, ly) = self.window_to_canvas_local(event.position);
         self.dispatch_overlay(
             OverlayEvent::PointerMoved {
-                x: mx,
-                y: my,
+                x: lx,
+                y: ly + self.topbar_height(),
                 pressed,
             },
             window,
@@ -150,8 +151,9 @@ impl PlaygroundView {
         cx.stop_propagation();
         let now_ms = self.now_ms(cx);
         self.overlays.close_context_menu(now_ms);
-        let vp_w = self.window_size.0;
-        let vp_h = (self.window_size.1 - TOPBAR_HEIGHT).max(0.0);
+        let (origin, canvas_size) = self.canvas_rect(window);
+        let vp_w = f32::from(canvas_size.width);
+        let vp_h = f32::from(canvas_size.height).max(0.0);
         let Some(metrics) = ScrollbarMetrics::compute(
             vp_w,
             vp_h,
@@ -162,7 +164,7 @@ impl PlaygroundView {
         ) else {
             return;
         };
-        let local_y = f32::from(event.position.y) - TOPBAR_HEIGHT;
+        let local_y = f32::from(event.position.y) - f32::from(origin.y);
         if metrics.hits_thumb(local_y) {
             self.scrollbar_drag = Some(ScrollbarDrag {
                 grab_offset_y: local_y - metrics.thumb_top,
@@ -185,8 +187,9 @@ impl PlaygroundView {
         let Some(drag) = self.scrollbar_drag else {
             return false;
         };
-        let vp_w = self.window_size.0;
-        let vp_h = (self.window_size.1 - TOPBAR_HEIGHT).max(0.0);
+        let (origin, canvas_size) = self.canvas_rect(window);
+        let vp_w = f32::from(canvas_size.width);
+        let vp_h = f32::from(canvas_size.height).max(0.0);
         let Some(metrics) = ScrollbarMetrics::compute(
             vp_w,
             vp_h,
@@ -198,7 +201,7 @@ impl PlaygroundView {
             self.scrollbar_drag = None;
             return false;
         };
-        let local_y = y - TOPBAR_HEIGHT;
+        let local_y = y - f32::from(origin.y);
         let next = metrics.scroll_y_for_thumb_drag(local_y, drag.grab_offset_y, self.max_scroll);
         if (next - self.scroll_y).abs() > 0.5 {
             self.scroll_y = next;

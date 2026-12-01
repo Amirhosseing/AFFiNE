@@ -98,7 +98,7 @@ impl PlaygroundView {
             self.editor.reveal = true;
         }
         let bottom_inset = self.ime_insets.last_bottom;
-        let avail_win_h = (self.window_size.1 - bottom_inset).max(TOPBAR_HEIGHT);
+        let avail_win_h = (self.window_size.1 - bottom_inset).max(self.topbar_height());
         let is_touch_or_mobile = self.is_touch_host()
             || matches!(self.form_factor, FormFactor::Phone | FormFactor::Tablet);
         let has_focused_code = self.focused_code_block_id(&layout).is_some();
@@ -277,7 +277,7 @@ impl PlaygroundView {
                 .into_any_element();
         };
 
-        let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
+        let vp_origin = point(px(0.0), px(self.topbar_height()));
         let vp_size = size(px(viewport_width.max(1.0)), px(viewport_height.max(1.0)));
         if viewport_width > 0.0 && viewport_height > 0.0 {
             self.edgeless.ensure_camera_initialized(&snapshot, vp_size);
@@ -486,12 +486,17 @@ impl ui::Render for PlaygroundView {
         self.ime_insets.last_bottom = eff_bottom;
 
         let palette = self.theme.palette();
-        let viewport = window.viewport_size();
-        let viewport_width = f32::from(viewport.width).floor();
-        let viewport_height = (f32::from(viewport.height) - TOPBAR_HEIGHT)
-            .max(0.0)
-            .floor();
-        let new_window_size = (viewport_width, f32::from(viewport.height).floor());
+        if self.hide_chrome
+            && !self.embedded_probe_initialized
+            && self.embedded_probe.get().is_some()
+        {
+            self.embedded_probe_initialized = true;
+            self.edgeless.camera_initialized = false;
+        }
+        let (_, canvas_size) = self.canvas_rect(window);
+        let viewport_width = f32::from(canvas_size.width);
+        let viewport_height = f32::from(canvas_size.height);
+        let new_window_size = (viewport_width, viewport_height + self.topbar_height());
         let window_resized = self.window_size != new_window_size;
         #[cfg(target_family = "wasm")]
         if window_resized && self.form_factor == crate::FormFactor::Desktop {
@@ -566,7 +571,7 @@ impl ui::Render for PlaygroundView {
             window.request_animation_frame();
         }
 
-        div()
+        let mut root = div()
             .relative()
             .size_full()
             .font_family(FONT_SANS)
@@ -583,14 +588,15 @@ impl ui::Render for PlaygroundView {
                         this.on_edgeless_pan_end(e, w, cx);
                     }
                 }),
-            )
-            .snapshot("root.canvas", None)
-            .child(
+            );
+        if !self.hide_chrome {
+            let topbar_h = self.topbar_height();
+            root = root.snapshot("root.canvas", None).child(
                 div()
                     .relative()
                     .flex_none()
                     .w_full()
-                    .h(px(TOPBAR_HEIGHT))
+                    .h(px(topbar_h))
                     .bg(palette.panel)
                     .border_b_1()
                     .border_color(palette.border)
@@ -600,7 +606,7 @@ impl ui::Render for PlaygroundView {
                             .absolute()
                             .left(px(TOPBAR_EDGE))
                             .top(px(0.0))
-                            .h(px(TOPBAR_HEIGHT - 1.0))
+                            .h(px(topbar_h - 1.0))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -613,15 +619,17 @@ impl ui::Render for PlaygroundView {
                             .absolute()
                             .right(px(TOPBAR_EDGE))
                             .top(px(0.0))
-                            .h(px(TOPBAR_HEIGHT - 1.0))
+                            .h(px(topbar_h - 1.0))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .children(badges)
                             .child(theme_toggle),
                     ),
-            )
-            .child(content)
-            .children(popovers)
+            );
+        } else {
+            root = root.child(self.embedded_origin_probe());
+        }
+        root.child(content).children(popovers)
     }
 }

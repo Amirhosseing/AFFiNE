@@ -10,7 +10,7 @@ impl crate::PlaygroundView {
         use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind};
 
         use crate::{
-            PlaygroundMode, TOPBAR_HEIGHT,
+            PlaygroundMode,
             block_flow::{CODE_PADDING, CodePreviewKind, EmbedCardState},
             wasm_preview::{HtmlEmbedMount, reconcile_html_embeds},
         };
@@ -25,8 +25,10 @@ impl crate::PlaygroundView {
         };
 
         let geom = self.current_page_geometry(viewport_width);
-        let vp_top = TOPBAR_HEIGHT;
-        let vp_bottom = TOPBAR_HEIGHT + viewport_height;
+        let origin = self.canvas_origin();
+        let vp_left = f32::from(origin.x);
+        let vp_top = f32::from(origin.y);
+        let vp_bottom = vp_top + viewport_height;
         let mut mounts = Vec::new();
 
         let mut push_mount = |id: String,
@@ -35,13 +37,13 @@ impl crate::PlaygroundView {
                               pad_x: f32,
                               pad_y: f32,
                               header_h: f32| {
-            let top = (TOPBAR_HEIGHT + b.y + header_h - self.scroll_y).max(vp_top);
-            let bot = (TOPBAR_HEIGHT + b.y + b.body.height - pad_y - self.scroll_y).min(vp_bottom);
+            let top = (vp_top + b.y + header_h - self.scroll_y).max(vp_top);
+            let bot = (vp_top + b.y + b.body.height - pad_y - self.scroll_y).min(vp_bottom);
             let (w, h) = ((b.body.width - pad_x * 2.0).max(0.0), (bot - top).max(0.0));
             mounts.push(HtmlEmbedMount {
                 id,
                 html,
-                x: geom.column_x + b.x + pad_x,
+                x: vp_left + geom.column_x + b.x + pad_x,
                 y: top,
                 w,
                 h,

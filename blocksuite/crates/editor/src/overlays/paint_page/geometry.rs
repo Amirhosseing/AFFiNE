@@ -4,7 +4,6 @@ use blocksuite_playground_doc::read::{BlockContent, BlockNode, RichText, TextAli
 use ui::{App, Context, Div, Hsla, Window, canvas, div, point, prelude::*, px, size};
 
 use crate::{
-    TOPBAR_HEIGHT,
     block_flow::{FlowBlock, FlowKind, FlowLayout, FlowRect},
     editor_session::DocumentSelection,
     theme::IconPaint,
@@ -210,7 +209,7 @@ pub(crate) fn text_len(scene: &OverlayScene<'_>, block_id: &str) -> usize {
 
 /// The block whose row the pointer is on, if any. The title is not a block of the flow.
 pub(crate) fn hover_block(scene: &OverlayScene<'_>, x: f32, y: f32) -> Option<String> {
-    if y < TOPBAR_HEIGHT || x < 0.0 || x >= scene.window.0 {
+    if y < scene.topbar_height || x < 0.0 || x >= scene.window.0 {
         return None;
     }
     let (world_x, world_y) = scene.screen_to_world(x, y);

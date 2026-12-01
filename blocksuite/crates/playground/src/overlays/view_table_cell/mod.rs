@@ -1,7 +1,9 @@
 //! In-place live `Y.Text` editing glue for `affine:table` cells on [`PlaygroundView`].
 
+mod navigation;
 mod paint;
 mod pointer;
+mod structure;
 mod toolbar;
 mod touch_bar;
 
@@ -12,7 +14,7 @@ use blocksuite_playground_doc::read::{BlockContent, TableData};
 use ui::{Context, KeyDownEvent, Window};
 
 use crate::{
-    PlaygroundView, TOPBAR_HEIGHT,
+    PlaygroundView,
     block_flow::{FlowLayout, PageViewport},
     edgeless::EdgelessInlineEdit,
     overlays::{InlineTableCell, KEYBOARD_TOOLBAR_HEIGHT, TableAddDragKind, TableCellDragMode},
@@ -82,7 +84,7 @@ impl PlaygroundView {
             Some(EdgelessInlineEdit::Label(_))
         ) {
             match (end, window.as_deref(), cx.as_deref_mut()) {
-                (InlineTargetEnd::CommitPreedit, Some(w), Some(cx_ref)) => {
+                (InlineTargetEnd::CommitPreedit, w, Some(cx_ref)) => {
                     self.edgeless_flush_label_edit(w, cx_ref);
                 }
                 _ => {
@@ -174,14 +176,16 @@ impl PlaygroundView {
                 let _ = page.stop_capturing();
             }
             if let Some((sx, sy)) = screen_pos {
-                let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+                let (origin, canvas_size) = self.canvas_rect(window);
+                let geom = self.current_page_geometry(f32::from(canvas_size.width));
                 if let Some(layout) = self.ensure_layout(geom.column_width, window)
                     && let Some((bx, by, hit)) =
                         Self::find_table_cell_hit(&layout, &block_id, &row_id, &column_id)
                     && let Some(cell) = self.table_cell.as_mut()
                 {
-                    let local_x = sx - geom.column_x - bx + self.overlays.code_scroll_x(&block_id);
-                    let local_y = sy - TOPBAR_HEIGHT + self.scroll_y - by;
+                    let local_x = sx - f32::from(origin.x) - geom.column_x - bx
+                        + self.overlays.code_scroll_x(&block_id);
+                    let local_y = sy - f32::from(origin.y) + self.scroll_y - by;
                     let off = hit
                         .hit_text(local_x, local_y, &cell.input.text)
                         .utf16_offset as usize;
@@ -230,9 +234,11 @@ impl PlaygroundView {
                     &cell.column_id,
                 )
             {
-                let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-                let local_x = sx - geom.column_x - bx + self.overlays.code_scroll_x(&cell.block_id);
-                let local_y = sy - TOPBAR_HEIGHT + self.scroll_y - by;
+                let (origin, canvas_size) = self.canvas_rect(window);
+                let geom = self.current_page_geometry(f32::from(canvas_size.width));
+                let local_x = sx - f32::from(origin.x) - geom.column_x - bx
+                    + self.overlays.code_scroll_x(&cell.block_id);
+                let local_y = sy - f32::from(origin.y) + self.scroll_y - by;
                 let off = hit.hit_text(local_x, local_y, &initial).utf16_offset as usize;
                 apply_pointer_sel(&mut cell, off, false);
             }
@@ -469,67 +475,6 @@ impl PlaygroundView {
             .iter()
             .find(|c| c.row_id == row_id && c.column_id == column_id)?;
         Some((block.x, block.y, hit))
-    }
-
-    /// Move the table cell caret one visual line up or down using `TableCellHit` geometry.
-    /// Returns `Some(moved_within_cell)` or `None` when at the top/bottom visual edge (unshifted),
-    /// always latching `cell.goal_x` so cross-row navigation preserves horizontal column position.
-    fn move_table_cell_vertical(&mut self, down: bool, shift: bool) -> Option<bool> {
-        let (block_id, row_id, column_id, focus, display, saved_goal) =
-            self.table_cell.as_ref().map(|c| {
-                (
-                    c.block_id.clone(),
-                    c.row_id.clone(),
-                    c.column_id.clone(),
-                    c.input.focus(),
-                    c.input.display_text(),
-                    c.goal_x,
-                )
-            })?;
-        let end = utf16_len(&display);
-        let mut latched_x = saved_goal;
-        let at_edge = self.flow_layout().and_then(|layout| {
-            let (_, _, hit) = Self::find_table_cell_hit(&layout, &block_id, &row_id, &column_id)?;
-            let lh = hit.text.line_height();
-            let (cx_local, line) = hit.text.caret(focus);
-            let gx = saved_goal.unwrap_or(cx_local);
-            latched_x = Some(gx);
-            let lines = (hit.text.height() / lh.max(1.0)).round().max(1.0) as usize;
-            if down && line + 1 >= lines {
-                return Some(Err(end));
-            }
-            if !down && line == 0 {
-                return Some(Err(0));
-            }
-            let target = if down { line + 1 } else { line - 1 };
-            let y = hit.text_origin.1 + target as f32 * lh + lh * 0.5;
-            Some(Ok(hit
-                .hit_text(hit.text_origin.0 + gx, y, &display)
-                .utf16_offset as usize))
-        });
-        if let Some(cell) = self.table_cell.as_mut() {
-            cell.goal_x = latched_x;
-        }
-        let to = match at_edge {
-            Some(Ok(pos)) => pos,
-            Some(Err(_)) if !shift => return None,
-            Some(Err(edge)) => edge,
-            None if !shift => return None,
-            None => {
-                if down {
-                    end
-                } else {
-                    0
-                }
-            }
-        };
-        if let Some(cell) = self.table_cell.as_mut() {
-            cell.input.move_caret(to, shift);
-            cell.clear_preedit_anchors();
-            Some(true)
-        } else {
-            Some(false)
-        }
     }
 
     /// Handle keyboard events while a table cell is focused in place. Returns `true` if consumed.

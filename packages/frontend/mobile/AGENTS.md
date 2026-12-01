@@ -4,8 +4,8 @@
 
 ## Scope and integration boundary
 
-- `affine-mobile` owns the interactive 4-TabBar product shell (`Home`, `Explorer`, `Journals`, `Search`), 10-group `Settings`, `Page` header (`Breadcrumb`, `Location & Trail` sheet, independent `Backlinks` pill/sheet), `MobileBackCoordinator`, and frame-1 `AccessibilityTree` publication.
-- Live `affine-store` workspace persistence and the full `S3-PageEditor` document canvas attach during the `S4/S5` host integration stages; `showcase::seed_showcase_state` supplies deterministic in-memory workspaces for offline harness verification and preview galleries.
+- `affine-mobile` owns the interactive 4-TabBar product shell (`Home`, `Explorer`, `Journals`, `Search`), 10-group `Settings`, `WorkspaceDrawer`, `Page` header (`Breadcrumb`, `DocActions` / `Location & Trail` sheets, independent `Backlinks` pill/sheet), embedded live `Entity<playground::PlaygroundView>` (`hide_chrome = true`, `WorkspaceDocDirectory` injection, `page_readonly` for trashed docs), `MobileBackCoordinator`, and frame-1 `AccessibilityTree` publication.
+- Live `affine-store` / `affine-client` SQLite WAL persistence and `SpaceSync` bridge attach via `workspace_bridge/` (for Rust workspace sessions; native iOS and Android thin hosts currently mount `playground::PlaygroundView` + `SqliteWorkspaceStore` bridges directly); `showcase::seed_showcase_state` supplies deterministic in-memory workspaces for offline harness verification and preview galleries.
 
 ## Domain boundaries and invariants
 
@@ -14,6 +14,8 @@
 - Use logical inline geometry (`ui_kit::LogicalEdges`, `ui_kit::LogicalStyled`, `ui_kit::SafeArea`, `inline_start`, `inline_end`) instead of physical left/right layout helpers so `ar`/`fa`/`ur` locales mirror cleanly.
 - Drive all transitions from closed-form scheduler time (`ui::Motion`, `ui_kit::Sheet`, `ui_kit::evaluate_micro_icon`). Never call system wall clocks (`Instant::now`, `SystemTime::now`, `Zoned::now`, `Timestamp::now`).
 - Keep `Settings` aligned with the 10-section mobile contract and never expose `enable_editor_rtl` in Experimental settings.
+- Flush a `workspace_bridge/` session through `SqliteWorkspaceStore::flush_session_mutations` (`MobileWorkspaceBridge::flush_session_mutations`) so that local clocks, deletion tombstones, and `pushed_clock` advances commit together.
+  `MobileShellView::connect_workspace` binds the transport and starts a one-second UI scheduler timer. The shell flushes SQLite off the UI thread, projects the result, and delivers sync events to the host. The shell commits pending local changes to the old SQLite store before it replaces or detaches a connected bridge.
 - Keep `Backlinks` outside the `Navigation("Breadcrumb")` landmark and synchronize `AccessibilityTree` on frame 1 in production builds (without `harness` feature gates in shipping views).
 - Keep every `.rs` file at or below 800 non-test lines, zero `super::super::`, and zero `is_headless` branches.
 

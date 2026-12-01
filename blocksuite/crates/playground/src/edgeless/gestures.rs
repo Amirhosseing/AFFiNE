@@ -2,9 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use ui::{Context, MouseDownEvent, MouseMoveEvent, Window, point, px};
+use ui::{Context, MouseDownEvent, MouseMoveEvent, Window};
 
-use crate::{PlaygroundView, TOPBAR_HEIGHT, editor_session::DocumentSelection};
+use crate::{PlaygroundView, editor_session::DocumentSelection};
 
 use super::{
     EdgelessGesture, EdgelessTool, HandleKind, NOTE_CARD_PADDING, SpatialItemKind, normalized_rect,
@@ -30,7 +30,7 @@ impl PlaygroundView {
         }
         let now_ms = self.now_ms(cx);
         self.overlays.close_context_menu(now_ms);
-        let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
+        let (vp_origin, vp_size) = self.canvas_rect(window);
         let world_pt = self
             .edgeless
             .camera
@@ -198,8 +198,8 @@ impl PlaygroundView {
                     }
                 }
                 // 1. Check active selection handles first.
-                let vp_w = self.window_size.0.max(1.0);
-                let vp_h = (self.window_size.1 - TOPBAR_HEIGHT).max(1.0);
+                let vp_w = f32::from(vp_size.width).max(1.0);
+                let vp_h = f32::from(vp_size.height).max(1.0);
                 if let Some(handle) = self.edgeless.authoring.hit_test_handles(
                     event.position,
                     vp_origin,
@@ -425,7 +425,7 @@ impl PlaygroundView {
                 .cloned()
                 && let Some(layout) = self.edgeless.cached_block_layout(&editing_id, is_note)
             {
-                let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
+                let (vp_origin, _) = self.canvas_rect(window);
                 let world_pt = self
                     .edgeless
                     .camera
@@ -472,7 +472,7 @@ impl PlaygroundView {
             return;
         }
 
-        let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
+        let (vp_origin, vp_size) = self.canvas_rect(window);
         let world_pt = self
             .edgeless
             .camera
@@ -687,8 +687,8 @@ impl PlaygroundView {
             Some(EdgelessGesture::SelectLabelText { .. }) | None => {}
         }
 
-        let vp_w = self.window_size.0.max(1.0);
-        let vp_h = (self.window_size.1 - TOPBAR_HEIGHT).max(1.0);
+        let vp_w = f32::from(vp_size.width).max(1.0);
+        let vp_h = f32::from(vp_size.height).max(1.0);
         let over_toolbar = self.edgeless.authoring.gesture.is_none()
             && self
                 .edgeless

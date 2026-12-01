@@ -144,11 +144,13 @@ ALLOWED_DEPS = {
         "packages/frontend/legacy-import",
     },
     "packages/frontend/mobile": UI_ALL | BS_LOWER | {
+        "blocksuite/crates/playground",
         "packages/common/store",
         "packages/frontend/legacy-import",
         "packages/frontend/client",
     },
     "packages/frontend/desktop": UI_ALL | BS_LOWER | {
+        "blocksuite/crates/playground",
         "packages/common/store",
         "packages/frontend/legacy-import",
         "packages/frontend/client",
@@ -351,8 +353,12 @@ if [ -n "$WALL_CLOCK_HITS" ]; then
   fail "Instant::now() / SystemTime::now() / Zoned::now() / Timestamp::now() is forbidden outside packages/ui/ui/src/platform/"
 fi
 
-echo "==> Checking zero tester branches inside shipping editor and playground view modules"
-for view_dir in "$EDITOR_DIR" "$PLAYGROUND_DIR"; do
+echo "==> Checking zero tester branches inside shipping editor, playground, and desktop view modules"
+DESKTOP_DIR="$REPO_ROOT/packages/frontend/desktop"
+for view_dir in "$EDITOR_DIR" "$PLAYGROUND_DIR" "$DESKTOP_DIR"; do
+  if [ ! -d "$view_dir/src" ]; then
+    continue
+  fi
   if grep -rn 'is_headless' "$view_dir/src" 2>/dev/null; then
     fail "is_headless branches are forbidden in $view_dir/src"
   fi
@@ -366,6 +372,63 @@ for view_dir in "$EDITOR_DIR" "$PLAYGROUND_DIR"; do
     fail "Inline harness/test cfg branches are forbidden in shipping $view_dir/src modules"
   fi
 done
+
+echo "==> Checking TOPBAR_HEIGHT single-source check in blocksuite/crates/playground/src"
+PLAYGROUND_DIR="$PLAYGROUND_DIR" python3 - <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+root = Path(os.environ["PLAYGROUND_DIR"]) / "src"
+
+def strip_cfg_test(text: str) -> list[str]:
+    lines = text.splitlines()
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        s = lines[i].strip()
+        if s == "#[cfg(test)]" and i + 1 < n and re.match(r"^(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", lines[i + 1].strip()):
+            depth = 0
+            started = False
+            out.append("")
+            i += 1
+            while i < n:
+                line = lines[i]
+                if "{" in line:
+                    started = True
+                depth += line.count("{") - line.count("}")
+                out.append("")
+                i += 1
+                if started and depth <= 0:
+                    break
+            continue
+        out.append(lines[i])
+        i += 1
+    return out
+
+errors = []
+for p in sorted(root.rglob("*.rs")):
+    rel = p.relative_to(root).as_posix()
+    if rel.startswith("bin/") or "test" in p.name:
+        continue
+    for lineno, line in enumerate(strip_cfg_test(p.read_text(encoding="utf-8")), 1):
+        code = line.split("//", 1)[0]
+        if "TOPBAR_HEIGHT" not in code:
+            continue
+        if rel == "lib.rs" and "pub use blocksuite_editor::" in code or (rel == "lib.rs" and lineno <= 12):
+            continue
+        if rel == "embedded.rs":
+            continue
+        errors.append(f"{rel}:{lineno}: direct TOPBAR_HEIGHT reference outside embedded.rs::topbar_height(): {line.strip()}")
+
+if errors:
+    for e in errors:
+        print(f"ERROR: {e}", file=sys.stderr)
+    sys.exit(1)
+print("Playground TOPBAR_HEIGHT single-source check passed.")
+PY
 
 echo "==> Checking Rust module structure, visibility, orphaned files, and per-file LOC"
 MEMBER_LINES="$MEMBER_LINES" python3 - <<'PY'

@@ -15,6 +15,7 @@ pub mod edgeless;
 pub mod editor_session;
 #[cfg(test)]
 mod embed_preview_tests;
+mod embedded;
 mod image_cache;
 mod layout_cache;
 mod media_picker;
@@ -259,6 +260,10 @@ pub struct PlaygroundView {
     pub(crate) doc_panel_tab: Option<DocPanelTab>,
     /// Vertical scroll offset for the TOC Outline heading list.
     pub(crate) doc_panel_scroll_y: f32,
+    pub(crate) hide_chrome: bool,
+    pub(crate) embedded_bounds: Option<(f32, f32)>,
+    pub(crate) embedded_probe: Rc<std::cell::Cell<Option<(f32, f32, f32, f32)>>>,
+    pub(crate) embedded_probe_initialized: bool,
     pub(crate) _tasks: Vec<Task<()>>,
 }
 
@@ -349,6 +354,10 @@ impl PlaygroundView {
             caption_editor: None,
             doc_panel_tab: None,
             doc_panel_scroll_y: 0.0,
+            hide_chrome: options.hide_chrome,
+            embedded_bounds: None,
+            embedded_probe: Rc::new(std::cell::Cell::new(None)),
+            embedded_probe_initialized: false,
             last_opened_embed_doc: None,
             nav_history: Vec::new(),
             on_active_doc_changed: None,
@@ -517,11 +526,14 @@ impl PlaygroundView {
 
     pub fn set_edgeless_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         self.edgeless_camera_transition = None;
-        let (vw, vh) = self.edgeless_viewport_size();
+        let (vp_origin, vp_size) = self.canvas_rect_cached();
         self.edgeless.set_zoom_centered(
             zoom,
-            point(px(0.0), px(TOPBAR_HEIGHT)),
-            size(px(vw), px(vh)),
+            vp_origin,
+            size(
+                px(f32::from(vp_size.width).max(1.0)),
+                px(f32::from(vp_size.height).max(1.0)),
+            ),
         );
         cx.notify();
     }
@@ -536,12 +548,6 @@ impl PlaygroundView {
         self.edgeless.last_frame_relayouts
     }
 
-    pub(crate) fn edgeless_viewport_size(&self) -> (f32, f32) {
-        let vw = self.window_size.0.max(1.0);
-        let vh = (self.window_size.1 - TOPBAR_HEIGHT).max(1.0);
-        (vw, vh)
-    }
-
     pub(crate) fn on_edgeless_scroll(
         &mut self,
         event: &ScrollEvent,
@@ -554,7 +560,7 @@ impl PlaygroundView {
         self.edgeless_camera_transition = None;
         self.edgeless_pan_fling = None;
         let delta = event.delta.pixel_delta(px(SCROLL_LINE));
-        let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
+        let (vp_origin, _) = self.canvas_rect_cached();
         if event.modifiers.control || event.modifiers.platform {
             let target_zoom = blocksuite_editor::edgeless::EdgelessCamera::normalize_wheel_delta_y(
                 -f32::from(delta.y),
@@ -586,7 +592,7 @@ impl PlaygroundView {
             return;
         }
         self.edgeless_camera_transition = None;
-        let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
+        let (vp_origin, _) = self.canvas_rect_cached();
         let target_zoom = self.edgeless.camera.zoom * (1.0 + event.delta).max(0.05);
         self.edgeless
             .camera
@@ -704,29 +710,6 @@ impl PlaygroundView {
         self.resolve_remote_selection(cx);
         cx.notify();
         result
-    }
-
-    /// Snapshot of the page currently shown, if its root block exists.
-    pub fn page_snapshot(&self) -> Option<&PageSnapshot> {
-        self.snapshot.as_deref()
-    }
-
-    /// World-space layout painted by the latest Page frame, or the active inline-edited
-    /// Edgeless Note/EdgelessText layout when editing on the Edgeless canvas.
-    pub fn flow_layout(&self) -> Option<Rc<FlowLayout>> {
-        if self.mode == PlaygroundMode::Edgeless {
-            if let Some((block_id, is_note)) = self.edgeless.authoring.editing_spatial_block() {
-                return self.edgeless.cached_block_layout(block_id, is_note);
-            }
-            if let Some((block_id, is_note)) = self.edgeless_readonly_selection_target.as_ref() {
-                return self.edgeless.cached_block_layout(block_id, *is_note);
-            }
-        }
-        self.layout.as_ref().map(|(_, layout)| layout.clone())
-    }
-
-    pub fn scroll_offset(&self) -> f32 {
-        self.scroll_y
     }
 }
 

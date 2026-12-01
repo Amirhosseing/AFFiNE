@@ -10,7 +10,7 @@ use ui::{Context, Window};
 use y_octo::{Any, SessionValue};
 
 use crate::{
-    PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
+    PlaygroundMode, PlaygroundView,
     block_flow::FlowLayout,
     editor_session::{DocPoint, DocumentSelection},
 };
@@ -179,8 +179,11 @@ impl PlaygroundView {
         let Some((_, py)) = self.overlays.edge_scroll_pointer() else {
             return;
         };
-        let vp_bottom = (self.window_size.1 - self.ime_insets.last_bottom).max(TOPBAR_HEIGHT);
-        let delta = edge_auto_scroll_delta(py, TOPBAR_HEIGHT, vp_bottom);
+        let (origin, canvas_size) = self.canvas_rect(window);
+        let vp_top = f32::from(origin.y);
+        let vp_bottom =
+            (vp_top + f32::from(canvas_size.height) - self.ime_insets.last_bottom).max(vp_top);
+        let delta = edge_auto_scroll_delta(py, vp_top, vp_bottom);
         if delta.abs() <= 0.05 {
             return;
         }

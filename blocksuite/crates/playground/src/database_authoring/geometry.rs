@@ -15,7 +15,7 @@ use blocksuite_playground_doc::{
 use ui::{Bounds, Context, Pixels, Point, Window, point, px};
 use y_octo::{TextDeltaOp, TextInsert};
 
-use crate::{PlaygroundView, TOPBAR_HEIGHT};
+use crate::PlaygroundView;
 
 use super::{
     inline::DatabaseInlineTarget,
@@ -66,9 +66,10 @@ impl PlaygroundView {
             .database_authoring_hits(block_id)
             .iter()
             .find(|h| pred(&h.kind))?;
-        let sx = geom.column_x + block.x + (hit.rect.x + hit.rect.w * 0.5)
+        let origin = self.canvas_origin();
+        let sx = f32::from(origin.x) + geom.column_x + block.x + (hit.rect.x + hit.rect.w * 0.5)
             - if hit.scrolls_x { scroll_x } else { 0.0 };
-        let sy = TOPBAR_HEIGHT + block.y + (hit.rect.y + hit.rect.h * 0.5) - self.scroll_y;
+        let sy = f32::from(origin.y) + block.y + (hit.rect.y + hit.rect.h * 0.5) - self.scroll_y;
         Some((sx, sy))
     }
 
@@ -193,10 +194,11 @@ impl PlaygroundView {
         } else {
             0.0
         };
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
+        let (origin, canvas_size) = self.canvas_rect(window);
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
         Some(FlowRect::new(
-            geom.column_x + block.x + local_rect.x - scroll_x,
-            TOPBAR_HEIGHT + block.y + local_rect.y - self.scroll_y,
+            f32::from(origin.x) + geom.column_x + block.x + local_rect.x - scroll_x,
+            f32::from(origin.y) + block.y + local_rect.y - self.scroll_y,
             local_rect.w,
             local_rect.h,
         ))
@@ -310,9 +312,10 @@ impl PlaygroundView {
         } else {
             0.0
         };
-        let geom = self.current_page_geometry(f32::from(w.viewport_size().width));
-        let screen_x = geom.column_x + block.x + cell_rect.x - scroll_x;
-        let screen_y = TOPBAR_HEIGHT + block.y + cell_rect.y - self.scroll_y;
+        let (origin, canvas_size) = self.canvas_rect(w);
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+        let screen_x = f32::from(origin.x) + geom.column_x + block.x + cell_rect.x - scroll_x;
+        let screen_y = f32::from(origin.y) + block.y + cell_rect.y - self.scroll_y;
         Some((
             FlowRect::new(screen_x, screen_y, cell_rect.w, cell_rect.h),
             inline_cell_font(&session.target, cell_rect.h),
@@ -350,9 +353,11 @@ impl PlaygroundView {
                 } else {
                     0.0
                 };
-                let geom = self.current_page_geometry(f32::from(w.viewport_size().width));
-                let local_x = f32::from(p.x) - geom.column_x - block.x + scroll_x;
-                let local_y = f32::from(p.y) - TOPBAR_HEIGHT + self.scroll_y - block.y;
+                let (origin, canvas_size) = self.canvas_rect(w);
+                let geom = self.current_page_geometry(f32::from(canvas_size.width));
+                let local_x =
+                    f32::from(p.x) - f32::from(origin.x) - geom.column_x - block.x + scroll_x;
+                let local_y = f32::from(p.y) - f32::from(origin.y) + self.scroll_y - block.y;
                 return hit.rect.contains(local_x, local_y).then(|| {
                     hit.hit_text(local_x, local_y, &session.anchored.input.display_text())
                         .utf16_offset as usize
@@ -421,13 +426,14 @@ impl PlaygroundView {
                 } else {
                     0.0
                 };
-                let geom = self.current_page_geometry(f32::from(w.viewport_size().width));
+                let (origin, canvas_size) = self.canvas_rect(w);
+                let geom = self.current_page_geometry(f32::from(canvas_size.width));
                 let lh = hit.text.line_height();
                 let (cx_off, line) = hit.text.caret(r.start);
                 let wx = block.x + hit.text_origin.0 - scroll_x + cx_off;
                 let wy = block.y + hit.text_origin.1 + line as f32 * lh;
-                let sx = geom.column_x + wx;
-                let sy = TOPBAR_HEIGHT + wy - self.scroll_y;
+                let sx = f32::from(origin.x) + geom.column_x + wx;
+                let sy = f32::from(origin.y) + wy - self.scroll_y;
                 return Some(FlowRect::new(sx, sy, 2.0, lh).bounds(point(px(0.0), px(0.0))));
             }
         }

@@ -623,14 +623,6 @@ impl WorkspaceSession {
             + self.pending_persist_updates.len()
     }
 
-    /// Drain all pending workspace-root and subdoc CRDT updates ready for SQLite WAL persistence.
-    pub fn drain_pending_persist_updates(&mut self) -> Vec<PendingDocUpdate> {
-        self.drain_stamped_persist_updates()
-            .into_iter()
-            .map(|(u, _)| u)
-            .collect()
-    }
-
     pub(crate) fn drain_stamped_persist_updates(&mut self) -> Vec<(PendingDocUpdate, Option<i64>)> {
         let mut out: Vec<(PendingDocUpdate, Option<i64>)> = self
             .directory

@@ -14,7 +14,7 @@ use blocksuite_editor::{
 use blocksuite_playground_doc::schema::DatabaseCellSpec;
 use ui::{Context, CursorStyle, Window};
 
-use crate::{PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT};
+use crate::{PlaygroundMode, PlaygroundView};
 
 use super::{
     DatabaseDragState,
@@ -264,9 +264,10 @@ impl PlaygroundView {
             self.clear_database_hover(cx);
             return;
         };
+        let (origin, canvas_size) = self.canvas_rect(window);
         if self.mode != PlaygroundMode::Page
             || self.database_hover_suppressed_by_modal_or_menu()
-            || pos_y < TOPBAR_HEIGHT
+            || pos_y < f32::from(origin.y)
             || self.overlays.shields_point(pos_x, pos_y)
             || self
                 .doc_panel_screen_rect(window)
@@ -329,9 +330,9 @@ impl PlaygroundView {
         }
 
         // 2. Locate the database block under `(world_x, world_y)`.
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let world_x = pos_x - geom.column_x;
-        let world_y = pos_y - TOPBAR_HEIGHT + self.scroll_y;
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+        let world_x = pos_x - f32::from(origin.x) - geom.column_x;
+        let world_y = pos_y - f32::from(origin.y) + self.scroll_y;
         let Some(block) = layout.blocks.iter().find(|b| {
             let r = b.rect();
             b.body.kind == crate::block_flow::FlowKind::Database

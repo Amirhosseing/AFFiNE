@@ -2,20 +2,22 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     rc::Rc,
     sync::{Arc, Mutex},
 };
 
 use affine_client::{
-    AccessibilityBounds, AccessibilityTree, BreadcrumbAction, ContextState, DirectKind,
-    FolderForestState, LocationChoice, NavTarget, Origin, PlatformAccessibility,
+    AccessibilityBounds, AccessibilityTree, BreadcrumbAction, DirectKind, FolderForestState,
+    NavTarget, Origin, PlatformAccessibility,
 };
 use ui::{IntoElement, Styled, canvas};
 
 use crate::state::{
     MobileAppState, MobileBackCoordinator, MobileRoute, MobileSheet, MobileTab, SettingsGroupId,
 };
+
+use super::sheet_actions::perform_sheet_a11y_action;
 
 /// Shared per-frame map from accessibility node ID to real post-layout painted bounds.
 pub type A11yBoundsMap = Rc<RefCell<HashMap<String, AccessibilityBounds>>>;
@@ -59,8 +61,21 @@ pub fn a11y_bounds_probe_border(
 pub enum MobileA11yAction {
     Activate,
     Dismiss,
+    Focus,
     ScrollForward,
     ScrollBackward,
+}
+
+impl From<affine_client::AccessibilityAction> for MobileA11yAction {
+    fn from(value: affine_client::AccessibilityAction) -> Self {
+        match value {
+            affine_client::AccessibilityAction::Activate => Self::Activate,
+            affine_client::AccessibilityAction::Dismiss => Self::Dismiss,
+            affine_client::AccessibilityAction::Focus => Self::Focus,
+            affine_client::AccessibilityAction::ScrollForward => Self::ScrollForward,
+            affine_client::AccessibilityAction::ScrollBackward => Self::ScrollBackward,
+        }
+    }
 }
 
 /// Thread-safe in-memory [`PlatformAccessibility`] sink for hosts and integration tests.
@@ -252,6 +267,21 @@ pub(crate) fn perform_a11y_action_with_layout(
         return (state.explorer_scroll_y - prev).abs() > 0.5;
     }
 
+    if action == MobileA11yAction::Focus {
+        let tree = super::build_accessibility_tree_with_layout(
+            state,
+            viewport_width,
+            viewport_height,
+            safe_area,
+            measured_breadcrumb,
+        );
+        if tree.nodes.contains_key(node_id) {
+            state.focused_a11y_id = Some(node_id.to_string());
+            return true;
+        }
+        return false;
+    }
+
     if state.active_sheet != MobileSheet::None {
         return perform_sheet_a11y_action(state, node_id, now_ms);
     }
@@ -299,9 +329,13 @@ pub(crate) fn perform_a11y_action_with_layout(
             state.navigate_back_or_replace(parent_target, now_ms);
             true
         }
+        "mobile.page.drawer_btn" => {
+            state.open_workspace_drawer(Some("mobile.page.drawer_btn"), now_ms);
+            true
+        }
         "mobile.page.more_btn" => {
             state.open_sheet_from(
-                MobileSheet::LocationAndTrail,
+                MobileSheet::DocActions,
                 Some("mobile.page.more_btn"),
                 now_ms,
             );
@@ -317,6 +351,54 @@ pub(crate) fn perform_a11y_action_with_layout(
         }
         "mobile.home.new_doc_btn" => {
             state.create_doc(None, now_ms);
+            true
+        }
+        "mobile.home.settings_btn" => {
+            state.open_settings();
+            true
+        }
+        "mobile.settings.group.1" => {
+            state.open_sheet_from(
+                MobileSheet::WorkspaceSelector,
+                Some("mobile.settings.group.1"),
+                now_ms,
+            );
+            true
+        }
+        "mobile.search.clear_btn" => {
+            state.search_query.clear();
+            state.search_preedit = None;
+            state.search_selection = 0..0;
+            true
+        }
+        "mobile.journals.today_btn" => {
+            let today = state.today_date.clone();
+            state.select_journal_date(&today);
+            true
+        }
+        "mobile.journals.prev_week_btn" => {
+            let prev = crate::views::shift_iso_date(&state.selected_journal_date, -7);
+            state.select_journal_date(&prev);
+            true
+        }
+        "mobile.journals.next_week_btn" => {
+            let next = crate::views::shift_iso_date(&state.selected_journal_date, 7);
+            state.select_journal_date(&next);
+            true
+        }
+        _ if node_id.starts_with("mobile.home.fav.") => {
+            let doc_id = &node_id["mobile.home.fav.".len()..];
+            state.open_doc(doc_id, Origin::Direct(DirectKind::Home));
+            true
+        }
+        _ if node_id.starts_with("mobile.home.doc.") => {
+            let doc_id = &node_id["mobile.home.doc.".len()..];
+            state.open_doc(doc_id, Origin::Direct(DirectKind::Home));
+            true
+        }
+        _ if node_id.starts_with("mobile.search.hit.") => {
+            let doc_id = &node_id["mobile.search.hit.".len()..];
+            state.open_doc(doc_id, Origin::Direct(DirectKind::Search));
             true
         }
         "mobile.explorer.new_doc_btn" => {
@@ -429,174 +511,6 @@ pub(crate) fn perform_a11y_action_with_layout(
     }
 }
 
-fn perform_sheet_a11y_action(state: &mut MobileAppState, node_id: &str, now_ms: f64) -> bool {
-    match node_id {
-        "app.sheet.dialog" => return true,
-        "mobile.sheet.done_btn" => {
-            if state.active_sheet == MobileSheet::ConfirmDeleteDoc {
-                return false;
-            }
-            state.close_sheet(now_ms);
-            return true;
-        }
-        _ => {}
-    }
-
-    match state.active_sheet {
-        MobileSheet::WorkspaceSelector => {
-            let Some(ws_id) = node_id.strip_prefix("mobile.sheet.ws.") else {
-                return false;
-            };
-            let Some(idx) = state
-                .workspace_store
-                .iter()
-                .position(|w| w.summary.id == ws_id)
-            else {
-                return false;
-            };
-            state.select_workspace(idx, now_ms);
-            true
-        }
-        MobileSheet::LocationAndTrail => {
-            if node_id == "mobile.sheet.use_trail_btn" {
-                let cur_seq = state
-                    .active_workspace()
-                    .history
-                    .current()
-                    .map(|e| e.seq)
-                    .unwrap_or(0);
-                state.pick_location(cur_seq, Some(LocationChoice::UseTrail), now_ms);
-                return true;
-            }
-            if let Some(rest) = node_id.strip_prefix("mobile.sheet.trail.") {
-                let Ok(idx) = rest.parse::<usize>() else {
-                    return false;
-                };
-                let derivation = state.derive_breadcrumb();
-                let trail = if derivation.can_return_to_trail {
-                    &derivation.recoverable_trail
-                } else {
-                    &derivation.trail
-                };
-                let Some(step) = trail.get(idx) else {
-                    return false;
-                };
-                let is_cur = step.is_current;
-                let seq = step.seq;
-                if !is_cur {
-                    state.click_breadcrumb(
-                        &BreadcrumbAction::NavigateHistoryAnchor { anchor_seq: seq },
-                        now_ms,
-                    );
-                }
-                state.close_sheet(now_ms);
-                return true;
-            }
-            if let Some(rest) = node_id.strip_prefix("mobile.sheet.loc.") {
-                let Ok(idx) = rest.parse::<usize>() else {
-                    return false;
-                };
-                let cur_seq = state
-                    .active_workspace()
-                    .history
-                    .current()
-                    .map(|e| e.seq)
-                    .unwrap_or(0);
-                let derivation = state.derive_breadcrumb();
-                let Some(opt) = derivation.current_doc_locations.get(idx) else {
-                    return false;
-                };
-                state.pick_location(
-                    cur_seq,
-                    Some(LocationChoice::Location(opt.location.clone())),
-                    now_ms,
-                );
-                return true;
-            }
-            if let Some(rest) = node_id.strip_prefix("mobile.sheet.owner_loc.") {
-                let Ok(idx) = rest.parse::<usize>() else {
-                    return false;
-                };
-                let derivation = state.derive_breadcrumb();
-                let ContextState::MultiLocation {
-                    owner_seq, options, ..
-                } = derivation.context
-                else {
-                    return false;
-                };
-                let Some(opt) = options.get(idx) else {
-                    return false;
-                };
-                state.pick_location(
-                    owner_seq,
-                    Some(LocationChoice::Location(opt.location.clone())),
-                    now_ms,
-                );
-                return true;
-            }
-            false
-        }
-        MobileSheet::Backlinks => {
-            let Some(rest) = node_id.strip_prefix("mobile.sheet.backlink.") else {
-                return false;
-            };
-            let Ok(idx) = rest.parse::<usize>() else {
-                return false;
-            };
-            let doc_id = match &state.route {
-                MobileRoute::Page(id) => id.clone(),
-                _ => return false,
-            };
-            let bl = state.backlinks_for(&doc_id);
-            let Some(item) = bl.items.get(idx) else {
-                return false;
-            };
-            let src_id = item.source_doc_id.clone();
-            let block_id = item.source_block_id.clone();
-            state.close_sheet(now_ms);
-            state.open_doc(
-                &src_id,
-                Origin::Backlink {
-                    source_doc_id: src_id.clone(),
-                    block_id: Some(block_id),
-                },
-            );
-            true
-        }
-        MobileSheet::ConfirmDeleteDoc => {
-            if let Some(rest) = node_id.strip_prefix("app.sheet.delete_cancel.") {
-                let Some((ws_id, doc_id)) = crate::decode_scoped_doc_target(rest) else {
-                    return false;
-                };
-                if state
-                    .pending_delete_target
-                    .as_ref()
-                    .is_some_and(|(w, d)| w == ws_id && d == doc_id)
-                {
-                    state.close_sheet(now_ms);
-                    return true;
-                }
-                return false;
-            }
-            if let Some(rest) = node_id.strip_prefix("app.sheet.delete_confirm.") {
-                let Some((ws_id, doc_id)) = crate::decode_scoped_doc_target(rest) else {
-                    return false;
-                };
-                if state
-                    .pending_delete_target
-                    .as_ref()
-                    .is_some_and(|(w, d)| w == ws_id && d == doc_id)
-                {
-                    return state.delete_doc_permanently_scoped(ws_id, doc_id, now_ms);
-                }
-                return false;
-            }
-            false
-        }
-        MobileSheet::None => false,
-    }
-}
-
 fn perform_breadcrumb_a11y_action(state: &mut MobileAppState, slot_id: &str, now_ms: f64) -> bool {
     let derivation = state.derive_breadcrumb();
     let trigger = format!("breadcrumb.slot.{slot_id}");
@@ -639,46 +553,4 @@ fn explorer_back_parent_target(state: &mut MobileAppState) -> Option<NavTarget> 
         NavTarget::Collection(_) | NavTarget::Tag(_) | NavTarget::Trash => Some(NavTarget::AllDocs),
         _ => None,
     }
-}
-
-/// Validate that `tree` has no orphaned nodes, no missing children, and at most one `current`
-/// node inside the active navigation landmark.
-pub fn validate_accessibility_tree(tree: &AccessibilityTree) -> Vec<String> {
-    let mut errors = Vec::new();
-    if !tree.nodes.contains_key(&tree.root_id) {
-        errors.push(format!("missing root node {}", tree.root_id));
-        return errors;
-    }
-
-    let mut reachable: HashSet<&str> = HashSet::new();
-    let mut stack = vec![tree.root_id.as_str()];
-    while let Some(id) = stack.pop() {
-        if !reachable.insert(id) {
-            continue;
-        }
-        if let Some(node) = tree.nodes.get(id) {
-            for child in &node.children {
-                if !tree.nodes.contains_key(child) {
-                    errors.push(format!("node {id} references missing child {child}"));
-                } else {
-                    stack.push(child.as_str());
-                }
-            }
-        }
-    }
-
-    for id in tree.nodes.keys() {
-        if !reachable.contains(id.as_str()) {
-            errors.push(format!("orphaned accessibility node {id}"));
-        }
-    }
-
-    let current_count = tree.nodes.values().filter(|n| n.state.current).count();
-    if current_count > 1 {
-        errors.push(format!(
-            "expected at most 1 aria-current node, found {current_count}"
-        ));
-    }
-
-    errors
 }

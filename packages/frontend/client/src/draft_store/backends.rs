@@ -85,16 +85,16 @@ fn unique_tmp_filename(prefix: &str) -> String {
     format!("{prefix}.{}.{seq}.tmp", std::process::id())
 }
 
+/// Writes `tmp` through `write`, syncs it, and renames it over `dest`.
 #[cfg(not(target_family = "wasm"))]
 fn write_synced_atomic(
     tmp: &std::path::Path,
     dest: &std::path::Path,
-    bytes: &[u8],
+    write: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> DraftStoreResult<()> {
-    use std::io::Write as _;
     let write_res: std::io::Result<()> = (|| {
-        let mut f = std::fs::File::create(tmp)?;
-        f.write_all(bytes)?;
+        let f = std::fs::File::create(tmp)?;
+        write(&f)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(tmp, dest)?;
@@ -178,9 +178,12 @@ impl DraftStorageBackend for DiskDraftBackend {
         let tmp = self
             .root_dir
             .join(unique_tmp_filename("composer-drafts.json"));
-        let body = serde_json::to_string_pretty(snapshot)
-            .map_err(|e| DraftStoreError::Backend(e.to_string()))?;
-        write_synced_atomic(&tmp, &self.snapshot_path(), body.as_bytes())
+        write_synced_atomic(&tmp, &self.snapshot_path(), |file| {
+            use std::io::Write as _;
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, snapshot)?;
+            writer.flush()
+        })
     }
 
     fn put_blob(&mut self, hash: &ContentHash, bytes: &[u8]) -> DraftStoreResult<()> {
@@ -200,7 +203,10 @@ impl DraftStorageBackend for DiskDraftBackend {
             .root_dir
             .join("blobs")
             .join(unique_tmp_filename(hash.as_str()));
-        write_synced_atomic(&tmp, &path, bytes)
+        write_synced_atomic(&tmp, &path, |mut file| {
+            use std::io::Write as _;
+            file.write_all(bytes)
+        })
     }
 
     fn get_blob(&self, hash: &ContentHash) -> DraftStoreResult<Option<Vec<u8>>> {

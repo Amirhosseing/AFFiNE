@@ -1,15 +1,23 @@
 //! L4 mobile shell GPU UI views (`MobileShellView`, 4-TabBar, routes, modal sheets,
 //! `Focusable` + `EntityInputHandler` for Search IME, and live `AccessibilityTree` publication).
 
+mod drawer;
 mod explorer;
 mod explorer_rows;
+mod journals;
 mod page;
+mod page_directory;
+mod page_editor;
+mod palette;
 mod search;
 mod settings;
 mod sheet;
+mod sheet_actions;
 mod tabs;
 
-pub(crate) use tabs::week_days_for_date;
+pub(crate) use drawer::drawer_doc_sections;
+pub(crate) use journals::{shift_iso_date, week_days_for_date};
+pub(super) use palette::{MobilePalette, palette_for};
 
 use std::{
     cell::RefCell,
@@ -21,12 +29,12 @@ use std::{
 
 use affine_client::{AccessibilityTree, PlatformAccessibility};
 use ui::{
-    App, Bounds, Context, Direction, EntityInputHandler, FocusHandle, Focusable, Hsla,
+    App, Bounds, Context, Direction, EntityInputHandler, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render, Styled,
-    TextAlign, UTF16Selection, Window, WindowInsets, canvas, div, hsla, px, size,
+    TextAlign, UTF16Selection, Window, WindowInsets, canvas, div, px, size,
 };
 use ui_kit::{BreadcrumbBarLayout, LogicalStyled, SafeArea, SafeAreaEdges};
-use ui_tokens::{DARK_THEME, FONT_SANS, LIGHT_THEME, Rgba, ThemeMode};
+use ui_tokens::FONT_SANS;
 
 pub(super) use crate::a11y::{A11yBoundsMap, a11y_bounds_probe, a11y_bounds_probe_border};
 use crate::{
@@ -49,25 +57,7 @@ pub(super) const CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/200
 pub(super) const CLOSE_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>"#;
 pub(super) const MORE_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="6" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18" cy="12" r="1.7"/></svg>"#;
 pub(super) const STAR_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"><path d="M10 2.5L12.3 7.2L17.5 7.9L13.7 11.6L14.6 16.8L10 14.3L5.4 16.8L6.3 11.6L2.5 7.9L7.7 7.2L10 2.5Z"/></svg>"#;
-
-/// Resolved theme color palette for the mobile shell.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct MobilePalette {
-    pub bg_canvas: Hsla,
-    pub bg_surface: Hsla,
-    pub bg_elevated: Hsla,
-    pub bg_pill: Hsla,
-    pub text_primary: Hsla,
-    pub text_secondary: Hsla,
-    pub text_muted: Hsla,
-    pub text_subtle: Hsla,
-    pub border: Hsla,
-    pub accent: Hsla,
-    pub accent_soft: Hsla,
-    pub danger: Hsla,
-    pub danger_soft: Hsla,
-    pub scrim: Hsla,
-}
+pub(super) const MENU_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M4 7H20M4 12H20M4 17H14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>"#;
 
 pub(super) trait MobileFlexExt: Styled {
     fn justify_between(mut self) -> Self {
@@ -96,100 +86,23 @@ pub(super) trait MobileFlexExt: Styled {
     }
 
     fn align_start_for(self, dir: Direction) -> Self {
-        if dir.is_rtl() {
-            self.text_align(TextAlign::Right)
+        let align = if dir.is_rtl() {
+            TextAlign::Right
         } else {
-            self.text_align(TextAlign::Left)
-        }
+            TextAlign::Left
+        };
+        self.text_align(align)
     }
 }
 
 impl<T: Styled> MobileFlexExt for T {}
 
-fn rgba_to_hsla(c: Rgba) -> Hsla {
-    ui::Rgba {
-        r: f32::from(c.r) / 255.0,
-        g: f32::from(c.g) / 255.0,
-        b: f32::from(c.b) / 255.0,
-        a: f32::from(c.a) / 255.0,
-    }
-    .into()
-}
-
-pub(super) fn palette_for(mode: ThemeMode) -> MobilePalette {
-    let tokens = match mode {
-        ThemeMode::Light => &LIGHT_THEME,
-        ThemeMode::Dark => &DARK_THEME,
-    };
-    let primary_bg = tokens
-        .color("--affine-background-primary-color")
-        .map(rgba_to_hsla)
-        .unwrap_or_else(|| hsla(0.0, 0.0, 1.0, 1.0));
-    let secondary_bg = tokens
-        .color("--affine-background-secondary-color")
-        .map(rgba_to_hsla)
-        .unwrap_or_else(|| hsla(0.0, 0.0, 0.96, 1.0));
-    let primary_text = tokens
-        .color("--affine-text-primary-color")
-        .map(rgba_to_hsla)
-        .unwrap_or_else(|| hsla(0.0, 0.0, 0.1, 1.0));
-    let secondary_text = tokens
-        .color("--affine-text-secondary-color")
-        .map(rgba_to_hsla)
-        .unwrap_or_else(|| hsla(0.0, 0.0, 0.45, 1.0));
-    let border = tokens
-        .color("--affine-border-color")
-        .map(rgba_to_hsla)
-        .unwrap_or_else(|| hsla(0.0, 0.0, 0.88, 1.0));
-    let accent = hsla(0.58, 0.85, 0.52, 1.0);
-    let (bg_canvas, bg_surface, bg_elevated, bg_pill, accent_soft, danger, danger_soft, scrim) =
-        match mode {
-            ThemeMode::Light => (
-                secondary_bg,
-                primary_bg,
-                primary_bg,
-                hsla(0.0, 0.0, 0.93, 1.0),
-                hsla(0.58, 0.85, 0.52, 0.12),
-                hsla(0.0, 0.78, 0.52, 1.0),
-                hsla(0.0, 0.78, 0.52, 0.12),
-                hsla(0.0, 0.0, 0.0, 0.36),
-            ),
-            ThemeMode::Dark => (
-                hsla(0.62, 0.08, 0.09, 1.0),
-                hsla(0.62, 0.07, 0.13, 1.0),
-                hsla(0.62, 0.07, 0.16, 1.0),
-                hsla(0.62, 0.07, 0.21, 1.0),
-                hsla(0.58, 0.85, 0.60, 0.18),
-                hsla(0.0, 0.78, 0.62, 1.0),
-                hsla(0.0, 0.78, 0.62, 0.18),
-                hsla(0.0, 0.0, 0.0, 0.55),
-            ),
-        };
-    let text_subtle = match mode {
-        ThemeMode::Light => hsla(0.69, 0.04, 0.39, 1.0),
-        ThemeMode::Dark => hsla(0.62, 0.05, 0.66, 1.0),
-    };
-    MobilePalette {
-        bg_canvas,
-        bg_surface,
-        bg_elevated,
-        bg_pill,
-        text_primary: primary_text,
-        text_secondary: secondary_text,
-        text_muted: secondary_text,
-        text_subtle,
-        border,
-        accent,
-        accent_soft,
-        danger,
-        danger_soft,
-        scrim,
-    }
-}
-
 /// Root GPU UI view for the L4 mobile product shell.
 pub struct MobileShellView {
     pub state: MobileAppState,
+    pub(crate) workspace_bridge: Option<Arc<Mutex<crate::workspace_bridge::MobileWorkspaceBridge>>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) connection: Option<crate::connected_workspace::ConnectedWorkspace>,
     clock_origin: Option<ui::scheduler::Instant>,
     pub search_focus: FocusHandle,
     pub published_a11y_tree: AccessibilityTree,
@@ -198,6 +111,7 @@ pub struct MobileShellView {
     last_viewport: (f32, f32),
     last_safe_area: SafeAreaMetrics,
     last_measured_breadcrumb: Option<(String, Option<u64>, f32, BreadcrumbBarLayout)>,
+    page_editor: page_editor::EmbeddedPageEditor,
 }
 
 impl MobileShellView {
@@ -223,6 +137,9 @@ impl MobileShellView {
         );
         Self {
             state,
+            workspace_bridge: None,
+            #[cfg(not(target_family = "wasm"))]
+            connection: None,
             clock_origin: None,
             search_focus: cx.focus_handle(),
             published_a11y_tree,
@@ -231,7 +148,23 @@ impl MobileShellView {
             last_viewport: (390.0, 844.0),
             last_safe_area: SafeAreaMetrics::default(),
             last_measured_breadcrumb: None,
+            page_editor: page_editor::EmbeddedPageEditor::default(),
         }
+    }
+
+    pub fn page_editor(&self) -> Option<&ui::Entity<playground::PlaygroundView>> {
+        self.page_editor.entity()
+    }
+
+    pub fn ingest_media_into_active_page(
+        &mut self,
+        input: &affine_client::PickedMediaInput,
+        block_id: &str,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<affine_client::InsertedMediaBlock> {
+        self.page_editor
+            .ingest_media(&mut self.state, input, block_id, now_ms, cx)
     }
 
     pub fn set_insets_override(&mut self, insets: Option<WindowInsets>) {
@@ -259,6 +192,12 @@ impl MobileShellView {
         cx: &mut Context<Self>,
     ) -> bool {
         let now_ms = self.now_ms(cx);
+        if let Some(handled) = self.perform_bridged_a11y_action(node_id, action, now_ms) {
+            if handled {
+                cx.notify();
+            }
+            return handled;
+        }
         let (vp_w, vp_h) = self.last_viewport;
         let content_w = (vp_w - self.last_safe_area.left - self.last_safe_area.right).max(44.0);
         let head_seq = self
@@ -285,6 +224,8 @@ impl MobileShellView {
             self.last_safe_area,
             measured,
         );
+        #[cfg(not(target_family = "wasm"))]
+        let handled = self.detach_inactive_workspace(now_ms) && handled;
         if handled {
             cx.notify();
         }
@@ -492,29 +433,46 @@ impl EntityInputHandler for MobileShellView {
 
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
+        range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(element_bounds.origin, size(px(2.0), px(20.0))))
+        let char_w = 8.0 * self.state.font_scale.max(0.5);
+        let origin_x: f32 = element_bounds.origin.x.into();
+        let origin_y: f32 = element_bounds.origin.y.into();
+        let max_w: f32 = element_bounds.size.width.into();
+        let x = (origin_x + 36.0 + (range_utf16.start as f32) * char_w)
+            .min(origin_x + (max_w - 48.0).max(36.0));
+        let w = ((range_utf16.end.saturating_sub(range_utf16.start) as f32) * char_w).max(2.0);
+        Some(Bounds::new(
+            Point::new(px(x), px(origin_y + 12.0)),
+            size(px(w), px(20.0)),
+        ))
     }
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
+        point: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.state.search_query.encode_utf16().count())
+        let total = self.state.search_query.encode_utf16().count();
+        let char_w = 8.0 * self.state.font_scale.max(0.5);
+        let px_x: f32 = point.x.into();
+        let rel = (px_x - 52.0).max(0.0);
+        Some(((rel / char_w).round() as usize).min(total))
     }
 }
 
 impl Render for MobileShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_touch_gestures_enabled(true);
         let now_ms = self.now_ms(cx);
+        #[cfg(not(target_family = "wasm"))]
+        self.detach_inactive_workspace(now_ms);
+        window.set_touch_gestures_enabled(true);
         self.state.settle_animations(now_ms);
+        self.page_editor.drain_events(&mut self.state, now_ms);
 
         let locale = self.state.locale();
         let dir = locale.direction();
@@ -536,13 +494,15 @@ impl Render for MobileShellView {
             bottom: raw_insets.safe_area.bottom.into(),
         };
         let content_w = (viewport_w - safe_metrics.left - safe_metrics.right).max(44.0);
+        let avail_h = (viewport_h - safe_metrics.top - safe_metrics.bottom).max(160.0);
         let a11y_bounds: A11yBoundsMap = Rc::new(RefCell::new(HashMap::new()));
+        let search_focused = self.search_focus.is_focused(window);
 
         let mut measured_bc_layout = None;
         let body: ui::AnyElement = match self.state.route.clone() {
             MobileRoute::Home => tabs::render_home(
-                &self.state,
-                viewport_h,
+                &mut self.state,
+                avail_h,
                 palette,
                 dir,
                 strings,
@@ -552,7 +512,7 @@ impl Render for MobileShellView {
             .into_any_element(),
             MobileRoute::Explorer => explorer::render_explorer(
                 &mut self.state,
-                (viewport_h - safe_metrics.top - safe_metrics.bottom).max(160.0),
+                avail_h,
                 palette,
                 dir,
                 strings,
@@ -560,10 +520,10 @@ impl Render for MobileShellView {
                 cx,
             )
             .into_any_element(),
-            MobileRoute::Journals => tabs::render_journals(
+            MobileRoute::Journals => journals::render_journals(
                 &self.state,
                 content_w,
-                viewport_h,
+                avail_h,
                 palette,
                 dir,
                 strings,
@@ -572,18 +532,20 @@ impl Render for MobileShellView {
             )
             .into_any_element(),
             MobileRoute::Search => search::render_search(
-                &self.state,
+                &mut self.state,
                 self.search_focus.clone(),
-                viewport_h,
+                search_focused,
+                avail_h,
                 palette,
                 dir,
                 strings,
+                &a11y_bounds,
                 cx,
             )
             .into_any_element(),
             MobileRoute::Settings => settings::render_settings(
-                &self.state,
-                viewport_h,
+                &mut self.state,
+                avail_h,
                 palette,
                 dir,
                 strings,
@@ -592,10 +554,15 @@ impl Render for MobileShellView {
             )
             .into_any_element(),
             MobileRoute::Page(doc_id) => {
+                let editor_entity = self
+                    .page_editor
+                    .sync(&mut self.state, &doc_id, content_w, cx);
                 let (el, bc_layout) = page::render_page(
                     &mut self.state,
                     &doc_id,
                     content_w,
+                    avail_h,
+                    editor_entity,
                     palette,
                     dir,
                     strings,
@@ -702,6 +669,7 @@ impl Render for MobileShellView {
             root = root.child(sheet::render_active_sheet(
                 &mut self.state,
                 sheet_kind,
+                viewport_w,
                 viewport_h,
                 sheet_snap.progress as f32,
                 sheet_snap.accepts_input,

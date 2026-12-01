@@ -52,10 +52,10 @@ impl PlaygroundView {
             {
                 return false;
             }
-            let vp = window.viewport_size();
+            let (_, canvas_size) = self.canvas_rect(window);
             let vp_size = ui::size(
-                vp.width.max(ui::px(1.0)),
-                (vp.height - ui::px(crate::TOPBAR_HEIGHT)).max(ui::px(1.0)),
+                canvas_size.width.max(ui::px(1.0)),
+                canvas_size.height.max(ui::px(1.0)),
             );
             let (cx_w, cy_w) = self.edgeless.camera.viewport_center_world(vp_size);
             let note_w = 448.0_f64;

@@ -10,7 +10,7 @@ use blocksuite_editor::{
 use blocksuite_playground_doc::read::DatabaseData;
 use ui::{Context, Window};
 
-use crate::{PlaygroundView, TOPBAR_HEIGHT};
+use crate::PlaygroundView;
 
 use super::DatabaseDragState;
 
@@ -226,8 +226,9 @@ impl PlaygroundView {
         // Vertical edge auto-scroll of the Page viewport.
         let max_scroll = self.max_scroll;
         if max_scroll > 0.0 {
-            let delta_y = if pos_y < TOPBAR_HEIGHT + VERT_AUTO_SCROLL_EDGE_PX {
-                let ratio = ((TOPBAR_HEIGHT + VERT_AUTO_SCROLL_EDGE_PX - pos_y)
+            let vp_top = f32::from(self.canvas_origin().y);
+            let delta_y = if pos_y < vp_top + VERT_AUTO_SCROLL_EDGE_PX {
+                let ratio = ((vp_top + VERT_AUTO_SCROLL_EDGE_PX - pos_y)
                     / VERT_AUTO_SCROLL_EDGE_PX)
                     .clamp(0.15, 1.0);
                 -14.0 * ratio

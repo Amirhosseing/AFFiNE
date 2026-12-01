@@ -6,7 +6,7 @@ use ui::{
 };
 
 use crate::{
-    PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
+    PlaygroundMode, PlaygroundView,
     block_flow::{FlowLayout, FlowRect, FlowTextLayout, PAGE_SURFACE_ID},
     edgeless::{NOTE_CARD_PADDING, rotate_point_around},
     rich_text::DecorationKind,
@@ -39,7 +39,7 @@ impl PlaygroundView {
             let sr = layout.block(&start.block_id)?.caret_rect(start.caret)?;
             let er = layout.block(&end.block_id)?.caret_rect(end.caret)?;
             let pad = if is_note { NOTE_CARD_PADDING } else { 0.0 };
-            let vp = point(px(0.0), px(TOPBAR_HEIGHT));
+            let (vp, _) = self.canvas_rect(window);
             let to_screen = |r: FlowRect| {
                 let lx = item.rect.x + (r.x + pad) * item.scale;
                 let ly = item.rect.y + (r.y + pad) * item.scale;
@@ -88,8 +88,12 @@ impl PlaygroundView {
             return None;
         }
         let (start_b, end_b) = self.selection_endpoint_rects(window)?;
-        let mid_x = (f32::from(start_b.origin.x) + f32::from(end_b.origin.x)) * 0.5;
-        let top_y = (f32::from(start_b.origin.y) - 48.0).max(TOPBAR_HEIGHT + 6.0);
+        let (origin, _) = self.canvas_rect(window);
+        let mid_x =
+            (f32::from(start_b.origin.x) + f32::from(end_b.origin.x)) * 0.5 - f32::from(origin.x);
+        let top_y = (f32::from(start_b.origin.y) - f32::from(origin.y) + self.topbar_height()
+            - 48.0)
+            .max(self.topbar_height() + 6.0);
         let readonly = self.mode == PlaygroundMode::Edgeless && self.edgeless_readonly;
         let menu_w = if readonly { 72.0 } else { 228.0 };
         let left = (mid_x - menu_w * 0.5)
@@ -180,9 +184,9 @@ impl PlaygroundView {
             .block(&block_id)
             .filter(|b| b.body.is_resizable_image())?;
         let img_local = flow_block.body.image_box()?;
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let wx = screen_x - geom.column_x;
-        let wy = screen_y - TOPBAR_HEIGHT + self.scroll_y;
+        let (_, canvas_size) = self.canvas_rect(window);
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+        let (wx, wy) = self.window_to_page_world(point(px(screen_x), px(screen_y)), geom.column_x);
         let img_world = FlowRect::new(
             flow_block.x + img_local.x,
             flow_block.y + img_local.y,
@@ -297,9 +301,9 @@ impl PlaygroundView {
         window: &Window,
     ) -> Option<String> {
         let layout = self.flow_layout()?;
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let wx = x - geom.column_x;
-        let wy = y - TOPBAR_HEIGHT + self.scroll_y;
+        let (_, canvas_size) = self.canvas_rect(window);
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+        let (wx, wy) = self.window_to_page_world(point(px(x), px(y)), geom.column_x);
         Self::hit_inline_reference_in_layout(&layout, wx, wy)
     }
 }

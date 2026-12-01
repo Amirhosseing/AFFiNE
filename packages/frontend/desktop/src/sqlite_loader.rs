@@ -1,0 +1,1093 @@
+//! In-place `.affine` / `<spaceId>.db` SQLite workspace loader with lazy per-document
+//! CRDT hydration and zero writeback on read-only inspection.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{OnceLock, mpsc},
+};
+
+use affine_client::{FolderForestCache, LinkGraph, WeightedSearchEngine};
+use affine_store::{
+    directory::{DocMode, WorkspaceDirectory},
+    sqlite::SqliteDocStorage,
+    workspace_db::{DocPropertiesRow, FolderRow, WorkspaceDb, WorkspaceDbTableName},
+};
+use anyhow::{Context as _, Result};
+use blocksuite_playground_doc::{
+    read::BlockContent, session::PageDocSession, try_random_client_id,
+};
+
+use crate::doc_store::{
+    DesktopCollection, DesktopDocMeta, DesktopDocStore, DesktopWorkspace, DocHydrationState,
+    LiveDocEntry, WorkspaceKind,
+};
+
+type WorkspaceOpenPayload = (String, Vec<u8>, Vec<(WorkspaceDbTableName, Vec<u8>)>, usize);
+
+enum SqliteWorkerReq {
+    OpenWorkspace {
+        path: PathBuf,
+        reply: mpsc::Sender<Result<WorkspaceOpenPayload>>,
+    },
+    LoadDoc {
+        path: PathBuf,
+        doc_id: String,
+        reply: mpsc::Sender<Result<Option<Vec<u8>>>>,
+    },
+}
+
+async fn read_workspace_snapshot(storage: &SqliteDocStorage) -> Result<WorkspaceOpenPayload> {
+    let tables_ok = storage.validate_required_tables().await?;
+    anyhow::ensure!(
+        tables_ok,
+        "SQLite workspace is missing required AFFiNE tables"
+    );
+    let space_id = storage
+        .get_space_id()
+        .await
+        .context("failed to read SQLite workspace space_id")?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("SQLite workspace has no stored space_id"))?;
+    let blobs = storage
+        .list_blobs()
+        .await
+        .context("failed to list SQLite blobs")?;
+
+    let root_bytes = storage
+        .get_doc_readonly(&space_id)
+        .await
+        .with_context(|| format!("failed to read SQLite workspace root `{space_id}`"))?
+        .map(|rec| rec.bin)
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("SQLite workspace root document `{space_id}` is missing"))?;
+
+    let mut db_tables: Vec<(WorkspaceDbTableName, Vec<u8>)> = Vec::new();
+    for table in [
+        WorkspaceDbTableName::Folders,
+        WorkspaceDbTableName::DocProperties,
+        WorkspaceDbTableName::DocCustomPropertyInfo,
+    ] {
+        let doc_id = table.local_doc_id();
+        if let Some(rec) = storage
+            .get_doc_readonly(&doc_id)
+            .await
+            .with_context(|| format!("failed to read SQLite workspace table `{doc_id}`"))?
+            && !rec.bin.is_empty()
+        {
+            db_tables.push((table, rec.bin));
+        }
+    }
+    Ok((space_id, root_bytes, db_tables, blobs.len()))
+}
+
+fn is_readonly_shm_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("readonly database") || msg.contains("unable to open database")
+}
+
+/// Dedicated single-thread background Tokio worker for read-only SQLite access.
+///
+/// Opens a fresh read-only [`SqliteDocStorage`] per request via the single authoritative
+/// [`SqliteDocStorage::open_read_only`] entry point and closes it before returning so live
+/// external WAL writes are always observed immediately. When the parent directory itself is
+/// read-only and no `-wal`/`-shm` sidecar exists, falls back to
+/// [`SqliteDocStorage::open_backup_immutable`].
+fn sqlite_worker() -> Result<&'static mpsc::Sender<SqliteWorkerReq>> {
+    static TX: OnceLock<std::result::Result<mpsc::Sender<SqliteWorkerReq>, String>> =
+        OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SqliteWorkerReq>();
+        std::thread::Builder::new()
+            .name("affine-desktop-sqlite-ro".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                while let Ok(req) = rx.recv() {
+                    match req {
+                        SqliteWorkerReq::OpenWorkspace { path, reply } => {
+                            let res = rt.block_on(async {
+                                let canonical_path =
+                                    std::fs::canonicalize(&path).with_context(|| {
+                                        format!("canonicalizing SQLite path `{}`", path.display())
+                                    })?;
+                                let path_str = canonical_path.to_string_lossy().into_owned();
+                                let storage = SqliteDocStorage::open_read_only(path_str.clone());
+                                let snapshot_res = read_workspace_snapshot(&storage).await;
+                                storage.close().await;
+                                match snapshot_res {
+                                    Ok(ok) => Ok(ok),
+                                    Err(err) if is_readonly_shm_error(&err) => {
+                                        let immutable =
+                                            SqliteDocStorage::open_backup_immutable(path_str)
+                                                .map_err(anyhow::Error::from)?;
+                                        let fallback = read_workspace_snapshot(&immutable).await;
+                                        immutable.close().await;
+                                        fallback
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            });
+                            let _ = reply.send(res);
+                        }
+                        SqliteWorkerReq::LoadDoc {
+                            path,
+                            doc_id,
+                            reply,
+                        } => {
+                            let res = rt.block_on(async {
+                                let canonical_path =
+                                    std::fs::canonicalize(&path).with_context(|| {
+                                        format!("canonicalizing SQLite path `{}`", path.display())
+                                    })?;
+                                let path_str = canonical_path.to_string_lossy().into_owned();
+                                let storage = SqliteDocStorage::open_read_only(path_str.clone());
+                                let doc_res = storage
+                                    .get_doc_readonly(&doc_id)
+                                    .await
+                                    .map(|r| r.map(|rec| rec.bin))
+                                    .map_err(anyhow::Error::from);
+                                storage.close().await;
+                                match doc_res {
+                                    Ok(ok) => Ok(ok),
+                                    Err(err) if is_readonly_shm_error(&err) => {
+                                        let immutable =
+                                            SqliteDocStorage::open_backup_immutable(path_str)
+                                                .map_err(anyhow::Error::from)?;
+                                        let fallback = immutable
+                                            .get_doc_readonly(&doc_id)
+                                            .await
+                                            .map(|r| r.map(|rec| rec.bin))
+                                            .map_err(anyhow::Error::from);
+                                        immutable.close().await;
+                                        fallback
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            });
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .map(|_| tx)
+            .map_err(|e| format!("failed to spawn affine-desktop-sqlite-ro worker thread: {e}"))
+    })
+    .as_ref()
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Backing handle for on-demand lazy CRDT hydration from an on-disk SQLite workspace file.
+#[derive(Clone, Debug)]
+pub struct SqliteLazyBacking {
+    pub path: PathBuf,
+    pub space_id: String,
+    pub blob_count: usize,
+}
+
+impl SqliteLazyBacking {
+    /// Read and merge one document's `snapshots` + `updates` from SQLite without writing back.
+    pub fn load_doc_update(&self, doc_id: &str) -> Result<Option<Vec<u8>>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        sqlite_worker()?
+            .send(SqliteWorkerReq::LoadDoc {
+                path: self.path.clone(),
+                doc_id: doc_id.to_string(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("sqlite read-only worker channel closed"))?;
+        reply_rx
+            .recv()
+            .context("receiving sqlite doc hydration reply")?
+    }
+}
+
+/// Summary metrics produced when opening a real SQLite workspace (strictly privacy-safe counts).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SqliteLoadStats {
+    pub total_docs: usize,
+    pub visible_docs: usize,
+    pub trashed_docs: usize,
+    pub journal_docs: usize,
+    pub favorite_docs: usize,
+    pub folder_rows: usize,
+    pub blob_count: usize,
+    pub pending_writebacks: usize,
+}
+
+/// Open an existing 5-step-migrated `.affine` / `<spaceId>.db` SQLite workspace in place
+/// with zero CRDT writeback and lazy per-document hydration.
+pub fn open_sqlite_workspace(path: impl AsRef<Path>) -> Result<(DesktopDocStore, SqliteLoadStats)> {
+    let path = std::fs::canonicalize(path.as_ref()).with_context(|| {
+        format!(
+            "canonicalizing SQLite workspace path `{}`",
+            path.as_ref().display()
+        )
+    })?;
+    let (reply_tx, reply_rx) = mpsc::channel();
+    sqlite_worker()?
+        .send(SqliteWorkerReq::OpenWorkspace {
+            path: path.clone(),
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow::anyhow!("sqlite read-only worker channel closed"))?;
+    let (space_id, root_bytes, db_tables, blob_count) = reply_rx
+        .recv()
+        .context("receiving sqlite workspace open reply")??;
+
+    let client_id =
+        try_random_client_id().context("failed to generate CSPRNG client_id for SQLite open")?;
+
+    let mut db = if !root_bytes.is_empty() {
+        WorkspaceDb::from_root_update_v1(
+            space_id.clone(),
+            "local-user",
+            client_id,
+            &root_bytes,
+            &[],
+        )
+        .with_context(|| {
+            format!("failed to decode SQLite snapshots/updates for workspace root `{space_id}`")
+        })?
+    } else {
+        WorkspaceDb::new(space_id.clone(), "local-user", client_id)
+    };
+    for (table, bytes) in &db_tables {
+        db.load_db_table(*table, bytes).with_context(|| {
+            format!(
+                "failed to decode SQLite workspace table `{}`",
+                table.local_doc_id()
+            )
+        })?;
+    }
+    let pending_writebacks = db.pending_updates().len();
+
+    let folder_rows: Vec<FolderRow> = match db.db_table(WorkspaceDbTableName::Folders) {
+        Some(table) => table.list_rows::<FolderRow>().with_context(|| {
+            format!(
+                "failed to read rows from SQLite workspace table `{}`",
+                WorkspaceDbTableName::Folders.local_doc_id()
+            )
+        })?,
+        None => Vec::new(),
+    };
+    let doc_props: Vec<DocPropertiesRow> = match db.db_table(WorkspaceDbTableName::DocProperties) {
+        Some(table) => table.list_rows::<DocPropertiesRow>().with_context(|| {
+            format!(
+                "failed to read rows from SQLite workspace table `{}`",
+                WorkspaceDbTableName::DocProperties.local_doc_id()
+            )
+        })?,
+        None => Vec::new(),
+    };
+    let props_by_id: BTreeMap<String, DocPropertiesRow> =
+        doc_props.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let root_pages = if !root_bytes.is_empty() {
+        db.root()
+            .list_pages()
+            .with_context(|| format!("failed to list pages from workspace root `{space_id}`"))?
+    } else {
+        Vec::new()
+    };
+    let directory = WorkspaceDirectory::new(db);
+
+    let mut docs = BTreeMap::new();
+    for page in &root_pages {
+        let props = props_by_id.get(&page.id);
+        let default_mode = DocMode::from_wire(props.and_then(|p| p.primary_mode.as_deref()));
+        let journal_date = props
+            .and_then(|p| p.journal.clone())
+            .filter(|s| !s.is_empty());
+        let trashed = page.trashed;
+        let updated_at_ms = page.updated_date_ms.unwrap_or(page.create_date_ms);
+        let is_favorite = props
+            .and_then(|p| p.custom_fields.get("favorite"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let meta = DesktopDocMeta {
+            id: page.id.clone(),
+            title: if page.title.trim().is_empty() {
+                "Untitled".to_string()
+            } else {
+                page.title.clone()
+            },
+            summary: String::new(),
+            default_mode,
+            tags: page.tags.clone(),
+            is_favorite,
+            trashed,
+            journal_date,
+            updated_at_ms,
+            outgoing_refs: Vec::new(),
+        };
+        let session = PageDocSession::new(&page.id, client_id)?;
+        let snapshot = session.read_page_snapshot()?;
+        docs.insert(
+            page.id.clone(),
+            LiveDocEntry {
+                meta,
+                session,
+                note_id: String::new(),
+                surface_id: String::new(),
+                snapshot,
+                revision: 0,
+                hydration: DocHydrationState::Unchecked,
+            },
+        );
+    }
+
+    let mut store = DesktopDocStore {
+        workspaces: vec![DesktopWorkspace {
+            id: space_id.clone(),
+            name: "Local SQLite Workspace".to_string(),
+            kind: WorkspaceKind::Local,
+            synced: true,
+        }],
+        active_workspace_idx: 0,
+        directory,
+        docs,
+        folder_rows,
+        folder_cache: FolderForestCache::default(),
+        collections: vec![DesktopCollection {
+            id: "col-edgeless".into(),
+            name: "Whiteboards".into(),
+            rules: vec![affine_client::domain::CollectionRule::ModeIs(
+                "edgeless".into(),
+            )],
+        }],
+        tag_colors: BTreeMap::new(),
+        link_graph: LinkGraph::default(),
+        search_engine: WeightedSearchEngine::default(),
+        next_seq: 1000,
+        env_rev: 1,
+        workspace_buckets: BTreeMap::new(),
+        sqlite_backing: Some(SqliteLazyBacking {
+            path,
+            space_id,
+            blob_count,
+        }),
+    };
+    store.rebuild_derived();
+
+    let stats = SqliteLoadStats {
+        total_docs: store.docs.len(),
+        visible_docs: store.visible_docs().len(),
+        trashed_docs: store.trashed_docs().len(),
+        journal_docs: store.journal_docs().len(),
+        favorite_docs: store.favorite_docs().len(),
+        folder_rows: store.folder_rows.len(),
+        blob_count,
+        pending_writebacks,
+    };
+    Ok((store, stats))
+}
+
+/// Extract a brief plain-text summary from a hydrated `PageSnapshot`.
+pub(crate) fn extract_snapshot_summary(
+    snapshot: &blocksuite_playground_doc::read::PageSnapshot,
+) -> String {
+    let Some(root) = &snapshot.root else {
+        return String::new();
+    };
+    for node in root.walk() {
+        match &node.content {
+            BlockContent::Paragraph { text, .. } | BlockContent::List { text, .. } => {
+                let t = text.plain.trim();
+                if !t.is_empty() {
+                    return t.chars().take(120).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use affine_store::workspace_db::PageIdSource;
+    use blocksuite_playground_doc::{
+        random_client_id,
+        schema::{BlockSpec, ParagraphType},
+    };
+
+    use super::*;
+
+    fn sha256_file(path: &Path) -> Option<String> {
+        let bytes = std::fs::read(path).ok()?;
+        Some(
+            crate::draft_store::ContentHash::of_bytes(&bytes)
+                .as_str()
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn reopen_observes_external_wal_writes_with_zero_loader_writeback() {
+        let temp_dir = std::env::temp_dir().join("affine-desktop-sqlite-wal-reopen-test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("live-wal.affine");
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Seed initial workspace with doc-1, checkpoint, and close so no -wal remains.
+        let mut ws_db = WorkspaceDb::new("ws-wal-test", "local-user", random_client_id());
+        ws_db.initialize_meta().unwrap();
+        ws_db
+            .create_page(
+                PageIdSource::Explicit("doc-1"),
+                "Initial Doc",
+                1_764_360_000,
+            )
+            .unwrap();
+        let mut doc1 = PageDocSession::new("doc-1", random_client_id()).unwrap();
+        doc1.add_block(
+            "root-1",
+            BlockSpec::Page {
+                title: "Initial Doc".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        doc1.add_block(
+            "n1",
+            BlockSpec::Note { xywh: None },
+            Some("root-1"),
+            None,
+            2,
+        )
+        .unwrap();
+        doc1.add_block(
+            "p1",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "v1".into(),
+            },
+            Some("n1"),
+            None,
+            3,
+        )
+        .unwrap();
+        rt.block_on(async {
+            let writer = SqliteDocStorage::new(db_str.clone());
+            writer.connect().await.unwrap();
+            writer.set_space_id("ws-wal-test").await.unwrap();
+            writer
+                .push_update(
+                    "ws-wal-test",
+                    ws_db.root().encode_update_v1().unwrap(),
+                    1_764_360_000,
+                )
+                .await
+                .unwrap();
+            writer
+                .push_update("doc-1", doc1.encode_update_v1().unwrap(), 1_764_360_001)
+                .await
+                .unwrap();
+            writer.checkpoint().await.unwrap();
+            writer.close().await;
+        });
+
+        // 2. First desktop read-only open (before external WAL write).
+        let (store1, stats1) = open_sqlite_workspace(&db_path).unwrap();
+        assert_eq!(stats1.pending_writebacks, 0);
+        assert!(store1.get_doc("doc-1").is_some());
+        assert!(store1.get_doc("doc-2").is_none());
+
+        // 3. External writer opens the same file in WAL mode and writes doc-2 WITHOUT checkpointing.
+        ws_db
+            .create_page(
+                PageIdSource::Explicit("doc-2"),
+                "WAL Fresh Doc",
+                1_764_360_500,
+            )
+            .unwrap();
+        let mut doc2 = PageDocSession::new("doc-2", random_client_id()).unwrap();
+        doc2.add_block(
+            "root-2",
+            BlockSpec::Page {
+                title: "WAL Fresh Doc".into(),
+            },
+            None,
+            None,
+            4,
+        )
+        .unwrap();
+        doc2.add_block(
+            "n2",
+            BlockSpec::Note { xywh: None },
+            Some("root-2"),
+            None,
+            5,
+        )
+        .unwrap();
+        doc2.add_block(
+            "p2",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "written-in-wal".into(),
+            },
+            Some("n2"),
+            None,
+            6,
+        )
+        .unwrap();
+        let ext_writer = rt.block_on(async {
+            let writer = SqliteDocStorage::new(db_str.clone());
+            writer
+                .push_update(
+                    "ws-wal-test",
+                    ws_db.root().encode_update_v1().unwrap(),
+                    1_764_360_500,
+                )
+                .await
+                .unwrap();
+            writer
+                .push_update("doc-2", doc2.encode_update_v1().unwrap(), 1_764_360_501)
+                .await
+                .unwrap();
+            writer
+        });
+        let wal_path = PathBuf::from(format!("{db_str}-wal"));
+        let db_hash_before = sha256_file(&db_path);
+        let wal_hash_before = sha256_file(&wal_path);
+
+        // 4. Desktop re-opens the same path — must see doc-2 from live WAL with 0 writeback.
+        let (mut store2, stats2) = open_sqlite_workspace(&db_path).unwrap();
+        assert_eq!(stats2.pending_writebacks, 0);
+        assert!(
+            store2.get_doc("doc-2").is_some(),
+            "reopen must observe doc-2 written into live WAL"
+        );
+        assert!(store2.ensure_doc_hydrated("doc-2").unwrap());
+        let snap2 = &store2.get_doc("doc-2").unwrap().snapshot;
+        let p2_text = match &snap2.block("p2").unwrap().content {
+            BlockContent::Paragraph { text, .. } => text.plain.as_str(),
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+        assert_eq!(p2_text, "written-in-wal");
+        assert_eq!(
+            sha256_file(&db_path),
+            db_hash_before,
+            "read-only desktop loader must not mutate main .affine file"
+        );
+        assert_eq!(
+            sha256_file(&wal_path),
+            wal_hash_before,
+            "read-only desktop loader must not mutate -wal file"
+        );
+
+        rt.block_on(async {
+            ext_writer.close().await;
+        });
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_dir_rejects_non_empty_wal_without_shm_and_allows_clean_immutable_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp_dir = std::env::temp_dir().join("affine-desktop-sqlite-ro-wal-test");
+        if temp_dir.exists() {
+            let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o755));
+            for sub in ["ro-with-wal", "ro-clean"] {
+                let p = temp_dir.join(sub);
+                if p.exists() {
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        }
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let src_db = temp_dir.join("src.affine");
+        let src_str = src_db.to_string_lossy().into_owned();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Create checkpointed base DB containing doc-1.
+        let mut ws_db = WorkspaceDb::new("ws-ro-wal", "local-user", random_client_id());
+        ws_db.initialize_meta().unwrap();
+        ws_db
+            .create_page(PageIdSource::Explicit("doc-1"), "Base Doc", 1_764_361_000)
+            .unwrap();
+        let mut doc1 = PageDocSession::new("doc-1", random_client_id()).unwrap();
+        doc1.add_block(
+            "root-1",
+            BlockSpec::Page {
+                title: "Base Doc".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        rt.block_on(async {
+            let writer = SqliteDocStorage::new(src_str.clone());
+            writer.connect().await.unwrap();
+            writer.set_space_id("ws-ro-wal").await.unwrap();
+            writer
+                .push_update(
+                    "ws-ro-wal",
+                    ws_db.root().encode_update_v1().unwrap(),
+                    1_764_361_000,
+                )
+                .await
+                .unwrap();
+            writer
+                .push_update("doc-1", doc1.encode_update_v1().unwrap(), 1_764_361_001)
+                .await
+                .unwrap();
+            writer.checkpoint().await.unwrap();
+            writer.close().await;
+        });
+
+        // 2. Copy clean checkpointed DB (no -wal) into a read-only directory (0o555)
+        //    and point a symlink from a writable directory to it.
+        let ro_clean_dir = temp_dir.join("ro-clean");
+        std::fs::create_dir_all(&ro_clean_dir).unwrap();
+        let ro_clean_db = ro_clean_dir.join("clean.affine");
+        std::fs::copy(&src_db, &ro_clean_db).unwrap();
+        let ro_clean_symlink = temp_dir.join("shortcut-clean.affine");
+        std::os::unix::fs::symlink(&ro_clean_db, &ro_clean_symlink).unwrap();
+        std::fs::set_permissions(&ro_clean_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        for target in [&ro_clean_db, &ro_clean_symlink] {
+            let (clean_store, clean_stats) = open_sqlite_workspace(target).unwrap();
+            assert_eq!(clean_stats.pending_writebacks, 0);
+            assert!(
+                clean_store.get_doc("doc-1").is_some(),
+                "read-only dir with no -wal must safely open via immutable=1 fallback ({})",
+                target.display()
+            );
+        }
+
+        // 3. Write doc-2 into live WAL without checkpointing, verify writable-dir symlink sees
+        //    both doc-1 and doc-2, then copy DB + non-empty -wal (without -shm) into a read-only
+        //    directory (0o555) and verify both direct path and symlink return Err.
+        ws_db
+            .create_page(
+                PageIdSource::Explicit("doc-2"),
+                "Uncheckpointed WAL Doc",
+                1_764_361_500,
+            )
+            .unwrap();
+        let mut doc2 = PageDocSession::new("doc-2", random_client_id()).unwrap();
+        doc2.add_block(
+            "root-2",
+            BlockSpec::Page {
+                title: "Uncheckpointed WAL Doc".into(),
+            },
+            None,
+            None,
+            2,
+        )
+        .unwrap();
+        let live_writer = rt.block_on(async {
+            let writer = SqliteDocStorage::new(src_str.clone());
+            writer
+                .push_update(
+                    "ws-ro-wal",
+                    ws_db.root().encode_update_v1().unwrap(),
+                    1_764_361_500,
+                )
+                .await
+                .unwrap();
+            writer
+                .push_update("doc-2", doc2.encode_update_v1().unwrap(), 1_764_361_501)
+                .await
+                .unwrap();
+            writer
+        });
+
+        let rw_symlink = temp_dir.join("shortcut-rw-wal.affine");
+        std::os::unix::fs::symlink(&src_db, &rw_symlink).unwrap();
+        let (mut rw_sym_store, rw_sym_stats) = open_sqlite_workspace(&rw_symlink).unwrap();
+        assert_eq!(rw_sym_stats.pending_writebacks, 0);
+        assert!(rw_sym_store.get_doc("doc-1").is_some());
+        assert!(
+            rw_sym_store.get_doc("doc-2").is_some(),
+            "writable-dir symlink must read doc-2 from target's live WAL"
+        );
+        assert!(rw_sym_store.ensure_doc_hydrated("doc-2").unwrap());
+
+        let ro_wal_dir = temp_dir.join("ro-with-wal");
+        std::fs::create_dir_all(&ro_wal_dir).unwrap();
+        let ro_wal_db = ro_wal_dir.join("with-wal.affine");
+        let ro_wal_sidecar = ro_wal_dir.join("with-wal.affine-wal");
+        std::fs::copy(&src_db, &ro_wal_db).unwrap();
+        std::fs::copy(format!("{src_str}-wal"), &ro_wal_sidecar).unwrap();
+        assert!(
+            std::fs::metadata(&ro_wal_sidecar).unwrap().len() > 0,
+            "copied WAL sidecar must be non-empty"
+        );
+        let ro_wal_symlink = temp_dir.join("shortcut-ro-wal.affine");
+        std::os::unix::fs::symlink(&ro_wal_db, &ro_wal_symlink).unwrap();
+        std::fs::set_permissions(&ro_wal_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        for target in [&ro_wal_db, &ro_wal_symlink] {
+            let res = open_sqlite_workspace(target);
+            assert!(
+                res.is_err(),
+                "read-only dir with non-empty -wal and no -shm must return Err instead of silently dropping doc-2 via immutable=1 ({})",
+                target.display()
+            );
+        }
+
+        let _ = std::fs::set_permissions(&ro_clean_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&ro_wal_dir, std::fs::Permissions::from_mode(0o755));
+        rt.block_on(async {
+            live_writer.close().await;
+        });
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn open_sqlite_reads_db_prefixed_folders_and_doc_properties() {
+        let temp_dir = std::env::temp_dir().join("affine-desktop-sqlite-db-tables-test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("db-tables.affine");
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let mut ws_db = WorkspaceDb::new("ws-db-tables", "local-user", random_client_id());
+        ws_db.initialize_meta().unwrap();
+        ws_db
+            .create_page(
+                PageIdSource::Explicit("doc-edgeless-journal"),
+                "Daily Board",
+                1_764_362_000,
+            )
+            .unwrap();
+        ws_db
+            .upsert_db_row(
+                WorkspaceDbTableName::Folders,
+                &FolderRow {
+                    id: "folder-1".into(),
+                    parent_id: None,
+                    data: "Synthetic Folder".into(),
+                    folder_type: "folder".into(),
+                    index: "a0".into(),
+                },
+            )
+            .unwrap();
+        ws_db
+            .upsert_db_row(
+                WorkspaceDbTableName::DocProperties,
+                &DocPropertiesRow {
+                    id: "doc-edgeless-journal".into(),
+                    primary_mode: Some("edgeless".into()),
+                    edgeless_color_theme: None,
+                    journal: Some("2026-11-28".into()),
+                    page_width: None,
+                    is_template: None,
+                    integration_type: None,
+                    created_by: None,
+                    updated_by: None,
+                    custom_fields: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        let pending = ws_db.drain_pending_updates();
+        assert!(
+            pending
+                .iter()
+                .any(|u| u.doc_id == WorkspaceDbTableName::Folders.local_doc_id()),
+            "Folders table update must be stored under db$folders"
+        );
+        assert!(
+            pending
+                .iter()
+                .any(|u| u.doc_id == WorkspaceDbTableName::DocProperties.local_doc_id()),
+            "DocProperties table update must be stored under db$docProperties"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let writer = SqliteDocStorage::new(db_str.clone());
+            writer.connect().await.unwrap();
+            writer.set_space_id("ws-db-tables").await.unwrap();
+            for (idx, upd) in pending.into_iter().enumerate() {
+                writer
+                    .push_update(&upd.doc_id, upd.update, 1_764_362_000 + idx as i64)
+                    .await
+                    .unwrap();
+            }
+            writer.checkpoint().await.unwrap();
+            writer.close().await;
+        });
+
+        let (store, stats) = open_sqlite_workspace(&db_path).unwrap();
+        assert_eq!(stats.pending_writebacks, 0);
+        assert_eq!(
+            stats.folder_rows, 1,
+            "open_sqlite_workspace must load db$folders rows"
+        );
+        assert_eq!(
+            stats.journal_docs, 1,
+            "open_sqlite_workspace must load journal flags from db$docProperties"
+        );
+        let doc = store.get_doc("doc-edgeless-journal").unwrap();
+        assert_eq!(doc.meta.default_mode, DocMode::Edgeless);
+        assert_eq!(doc.meta.journal_date.as_deref(), Some("2026-11-28"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn open_sqlite_fails_with_table_name_when_doc_properties_corrupted() {
+        let temp_dir = std::env::temp_dir().join("affine-desktop-sqlite-corrupt-props-test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("corrupt-props.affine");
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let mut ws_db = WorkspaceDb::new("ws-corrupt-props", "local-user", random_client_id());
+        ws_db.initialize_meta().unwrap();
+        ws_db
+            .create_page(
+                PageIdSource::Explicit("doc-valid"),
+                "Valid Page",
+                1_764_363_000,
+            )
+            .unwrap();
+        ws_db
+            .upsert_db_row(
+                WorkspaceDbTableName::Folders,
+                &FolderRow {
+                    id: "folder-valid".into(),
+                    parent_id: None,
+                    data: "Valid Folder".into(),
+                    folder_type: "folder".into(),
+                    index: "a0".into(),
+                },
+            )
+            .unwrap();
+        ws_db
+            .upsert_db_row(
+                WorkspaceDbTableName::DocProperties,
+                &DocPropertiesRow {
+                    id: "doc-valid".into(),
+                    primary_mode: Some("page".into()),
+                    edgeless_color_theme: None,
+                    journal: Some("2026-11-28".into()),
+                    page_width: None,
+                    is_template: None,
+                    integration_type: None,
+                    created_by: None,
+                    updated_by: None,
+                    custom_fields: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        let pending = ws_db.drain_pending_updates();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let writer = SqliteDocStorage::new(db_str.clone());
+            writer.connect().await.unwrap();
+            writer.set_space_id("ws-corrupt-props").await.unwrap();
+            for (idx, upd) in pending.into_iter().enumerate() {
+                writer
+                    .push_update(&upd.doc_id, upd.update, 1_764_363_000 + idx as i64)
+                    .await
+                    .unwrap();
+            }
+            writer.checkpoint().await.unwrap();
+            writer.close().await;
+        });
+
+        // Baseline valid workspace opens cleanly with 1 page, 1 folder, 1 journal.
+        let (_, ok_stats) = open_sqlite_workspace(&db_path).unwrap();
+        assert_eq!(ok_stats.total_docs, 1);
+        assert_eq!(ok_stats.folder_rows, 1);
+        assert_eq!(ok_stats.journal_docs, 1);
+
+        // Corrupt `db$docProperties` bytes; opening must return Err naming `db$docProperties`
+        // rather than swallowing the decode failure and falling back to an empty workspace.
+        let props_doc_id = WorkspaceDbTableName::DocProperties.local_doc_id();
+        rt.block_on(async {
+            let writer = SqliteDocStorage::new(db_str.clone());
+            writer
+                .push_update(
+                    &props_doc_id,
+                    vec![0xFF, 0xFF, 0x00, 0xFE, 0xCA, 0xBE],
+                    1_764_363_999,
+                )
+                .await
+                .unwrap();
+            writer.checkpoint().await.unwrap();
+            writer.close().await;
+        });
+
+        let err = match open_sqlite_workspace(&db_path) {
+            Ok((_, stats)) => {
+                panic!("corrupted db$docProperties must return Err, not Ok with stats {stats:?}")
+            }
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("db$docProperties"),
+            "error message must identify corrupted table `db$docProperties`, got: {msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn open_sqlite_preserves_valid_empty_root_workspace_id_with_zero_pages() {
+        let temp_dir = std::env::temp_dir().join("affine-desktop-sqlite-empty-root-test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("empty-root.affine");
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let mut ws_db = WorkspaceDb::new("ws-empty-root-id", "local-user", random_client_id());
+        ws_db.initialize_meta().unwrap();
+        let root_update = ws_db.root().encode_update_v1().unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let writer = SqliteDocStorage::new(db_str.clone());
+            writer.connect().await.unwrap();
+            writer.set_space_id("ws-empty-root-id").await.unwrap();
+            writer
+                .push_update("ws-empty-root-id", root_update, 1_764_364_000)
+                .await
+                .unwrap();
+            writer.checkpoint().await.unwrap();
+            writer.close().await;
+        });
+
+        let (store, stats) = open_sqlite_workspace(&db_path).unwrap();
+        assert_eq!(
+            store.active_workspace().id,
+            "ws-empty-root-id",
+            "valid 0-page empty root must preserve its workspace id"
+        );
+        assert_eq!(
+            stats.total_docs, 0,
+            "empty root workspace must have 0 pages"
+        );
+        assert!(store.visible_docs().is_empty());
+        assert!(
+            store.get_doc("ws-empty-root-id").is_none(),
+            "workspace root doc must never leak into ordinary document list"
+        );
+        assert_eq!(stats.pending_writebacks, 0);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn open_sqlite_fails_with_doc_id_when_compacted_root_snapshot_is_truncated() {
+        let temp_dir = std::env::temp_dir().join("affine-desktop-sqlite-trunc-root-test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("trunc-root.affine");
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let mut ws_db = WorkspaceDb::new("ws-trunc-root", "local-user", random_client_id());
+        ws_db.initialize_meta().unwrap();
+        ws_db
+            .create_page(
+                PageIdSource::Explicit("doc-keep"),
+                "Surviving Page",
+                1_764_365_000,
+            )
+            .unwrap();
+        let valid_root_bytes = ws_db.root().encode_update_v1().unwrap();
+        let mut doc_keep = PageDocSession::new("doc-keep", random_client_id()).unwrap();
+        doc_keep
+            .add_block(
+                "rk",
+                BlockSpec::Page {
+                    title: "Surviving Page".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let writer = SqliteDocStorage::new(db_str.clone());
+            writer.connect().await.unwrap();
+            writer.set_space_id("ws-trunc-root").await.unwrap();
+            writer
+                .push_update("ws-trunc-root", valid_root_bytes.clone(), 1_764_365_000)
+                .await
+                .unwrap();
+            writer
+                .push_update(
+                    "doc-keep",
+                    doc_keep.encode_update_v1().unwrap(),
+                    1_764_365_001,
+                )
+                .await
+                .unwrap();
+            // Compact `ws-trunc-root` from `updates` into `snapshots`, then truncate its snapshot.
+            let compacted = writer.get_doc("ws-trunc-root").await.unwrap().unwrap();
+            let truncated = valid_root_bytes[..valid_root_bytes.len().min(3)].to_vec();
+            assert!(
+                writer
+                    .set_doc_snapshot(&affine_store::sqlite::DocRecord {
+                        doc_id: "ws-trunc-root".to_string(),
+                        bin: truncated,
+                        timestamp: compacted.timestamp,
+                    })
+                    .await
+                    .unwrap()
+            );
+            writer.checkpoint().await.unwrap();
+            writer.close().await;
+        });
+
+        let err = match open_sqlite_workspace(&db_path) {
+            Ok((store, stats)) => panic!(
+                "truncated root snapshot must return Err, not Ok (ws={}, total_docs={})",
+                store.active_workspace().id,
+                stats.total_docs
+            ),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("ws-trunc-root"),
+            "error message must name corrupted candidate doc_id `ws-trunc-root`, got: {msg}"
+        );
+        assert!(
+            msg.contains("snapshots"),
+            "error message must name SQLite snapshots/updates source, got: {msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}

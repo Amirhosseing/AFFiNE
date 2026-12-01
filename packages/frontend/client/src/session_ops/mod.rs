@@ -1,11 +1,12 @@
 //! Authoritative document-lifecycle mutations on [`WorkspaceSession`] (rename, trash, restore,
-//! permanent delete, journal binding, folder placement, and WAL flush queue management).
+//! permanent delete, and WAL flush queue management). Journal binding, favorites, and folder
+//! placement live in `organize`.
 
-use std::collections::BTreeMap;
+mod organize;
 
 use affine_store::{
     sync::{PushDocIntent, SpaceSyncState},
-    workspace_db::{DocPropertiesRow, FolderRow, PendingDocUpdate, WorkspaceDbTableName},
+    workspace_db::PendingDocUpdate,
 };
 use blocksuite_editor::EditorDocId;
 use blocksuite_playground_doc::read::BlockContent;
@@ -591,74 +592,8 @@ impl WorkspaceSession {
             .collect()
     }
 
-    /// Bind `doc_id` to a journal `date` in `db$docProperties` while preserving any existing
-    /// properties on that row, and queue the table update for `SpaceSyncEngine` and SQLite WAL.
-    pub fn set_doc_journal_date(
-        &mut self,
-        doc_id: &str,
-        date: &str,
-        now_ms: i64,
-    ) -> ClientResult<()> {
-        let diff = {
-            let mut dir = self.directory.lock_directory();
-            let existing = match dir.db().db_table(WorkspaceDbTableName::DocProperties) {
-                Some(table) => table
-                    .get_row::<DocPropertiesRow>(doc_id)
-                    .map_err(|e| ClientError::Store(e.to_string()))?,
-                None => None,
-            };
-            let mut row = existing.unwrap_or_else(|| DocPropertiesRow {
-                id: doc_id.to_string(),
-                primary_mode: Some("page".to_string()),
-                edgeless_color_theme: None,
-                journal: None,
-                page_width: None,
-                is_template: None,
-                integration_type: None,
-                created_by: None,
-                updated_by: None,
-                custom_fields: BTreeMap::new(),
-            });
-            row.journal = Some(date.to_string());
-            dir.db_mut()
-                .upsert_db_row(WorkspaceDbTableName::DocProperties, &row)
-                .map_err(|e| ClientError::Store(e.to_string()))?
-        };
-        if is_non_empty_update(&diff) {
-            let wm = self.push_local_doc_update(
-                WorkspaceDbTableName::DocProperties.local_doc_id(),
-                diff,
-                PushDocIntent::Update,
-                now_ms,
-            )?;
-            self.drain_directory_updates_stamped(wm);
-        }
-        Ok(())
-    }
-
-    /// Upsert a folder placement row in `db$folders` and queue the table update for
-    /// `SpaceSyncEngine` and SQLite WAL persistence.
-    pub fn upsert_folder_row(&mut self, row: &FolderRow, now_ms: i64) -> ClientResult<()> {
-        let diff = {
-            let mut dir = self.directory.lock_directory();
-            dir.db_mut()
-                .upsert_db_row(WorkspaceDbTableName::Folders, row)
-                .map_err(|e| ClientError::Store(e.to_string()))?
-        };
-        if is_non_empty_update(&diff) {
-            let wm = self.push_local_doc_update(
-                WorkspaceDbTableName::Folders.local_doc_id(),
-                diff,
-                PushDocIntent::Update,
-                now_ms,
-            )?;
-            self.drain_directory_updates_stamped(wm);
-        }
-        Ok(())
-    }
-
-    /// Enqueue externally returned `PendingDocUpdate`s so a subsequent `drain_pending_persist_updates`
-    /// persists them atomically to SQLite WAL.
+    /// Enqueue externally returned `PendingDocUpdate`s so the next
+    /// `SqliteWorkspaceStore::flush_session_mutations` persists them atomically to SQLite WAL.
     pub fn enqueue_pending_persist_updates(&mut self, updates: Vec<PendingDocUpdate>) {
         for u in updates {
             self.pending_persist_updates.push((u, None));

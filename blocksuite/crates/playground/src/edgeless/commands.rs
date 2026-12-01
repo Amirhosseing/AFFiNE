@@ -586,34 +586,43 @@ impl PlaygroundView {
                 return true;
             }
             "=" | "+" if cmd && !m.alt => {
-                let (vw, vh) = self.edgeless_viewport_size();
-                self.edgeless_camera_transition = None;
-                self.edgeless.camera.zoom_in(
-                    point(px(0.0), px(crate::TOPBAR_HEIGHT)),
-                    size(px(vw), px(vh)),
+                let (vp_origin, vp_size) = self.canvas_rect_cached();
+                let (vw, vh) = (
+                    f32::from(vp_size.width).max(1.0),
+                    f32::from(vp_size.height).max(1.0),
                 );
+                self.edgeless_camera_transition = None;
+                self.edgeless
+                    .camera
+                    .zoom_in(vp_origin, size(px(vw), px(vh)));
                 self.edgeless.camera_initialized = true;
                 cx.notify();
                 return true;
             }
             "-" | "_" if cmd && !m.alt => {
-                let (vw, vh) = self.edgeless_viewport_size();
-                self.edgeless_camera_transition = None;
-                self.edgeless.camera.zoom_out(
-                    point(px(0.0), px(crate::TOPBAR_HEIGHT)),
-                    size(px(vw), px(vh)),
+                let (vp_origin, vp_size) = self.canvas_rect_cached();
+                let (vw, vh) = (
+                    f32::from(vp_size.width).max(1.0),
+                    f32::from(vp_size.height).max(1.0),
                 );
+                self.edgeless_camera_transition = None;
+                self.edgeless
+                    .camera
+                    .zoom_out(vp_origin, size(px(vw), px(vh)));
                 self.edgeless.camera_initialized = true;
                 cx.notify();
                 return true;
             }
             "0" if m.alt && !cmd && !m.control => {
-                let (vw, vh) = self.edgeless_viewport_size();
-                self.edgeless_camera_transition = None;
-                self.edgeless.camera.reset_zoom(
-                    point(px(0.0), px(crate::TOPBAR_HEIGHT)),
-                    size(px(vw), px(vh)),
+                let (vp_origin, vp_size) = self.canvas_rect_cached();
+                let (vw, vh) = (
+                    f32::from(vp_size.width).max(1.0),
+                    f32::from(vp_size.height).max(1.0),
                 );
+                self.edgeless_camera_transition = None;
+                self.edgeless
+                    .camera
+                    .reset_zoom(vp_origin, size(px(vw), px(vh)));
                 self.edgeless.camera_initialized = true;
                 cx.notify();
                 return true;

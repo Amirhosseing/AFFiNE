@@ -173,6 +173,19 @@ impl<B: DraftStorageBackend> ComposerDraftStore<B> {
         Ok(Self { backend, state })
     }
 
+    /// Construct a draft store over a fresh (empty) backend without loading an
+    /// existing snapshot (used for isolated in-memory or unavailable fallback backends).
+    pub fn from_fresh_backend(backend: B) -> Self {
+        let namespace = backend.namespace().to_string();
+        Self {
+            backend,
+            state: DraftStoreSnapshot {
+                namespace,
+                ..DraftStoreSnapshot::default()
+            },
+        }
+    }
+
     pub fn namespace(&self) -> &str {
         self.backend.namespace()
     }

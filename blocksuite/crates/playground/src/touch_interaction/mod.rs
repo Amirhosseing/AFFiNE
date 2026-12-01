@@ -8,7 +8,7 @@ use blocksuite_playground_doc::schema::ListType;
 use ui::{Context, InertialDecay, Pixels, TouchGesture, Window, point, px};
 
 use crate::{
-    PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
+    PlaygroundMode, PlaygroundView,
     block_flow::{FlowKind, FlowRect, heading_marker_rect_for_direction},
     edgeless::{NOTE_CARD_PADDING, SpatialItemKind, point_in_rotated_rect, rotate_point_around},
     editor_session::{DocPoint, DocumentSelection, word_range},
@@ -175,9 +175,9 @@ impl PlaygroundView {
                     if !self.page_readonly
                         && let Some(layout) = self.flow_layout()
                     {
-                        let geom =
-                            self.current_page_geometry(f32::from(window.viewport_size().width));
-                        let (wx, wy) = (x - geom.column_x, y - TOPBAR_HEIGHT + self.scroll_y);
+                        let (_, canvas_size) = self.canvas_rect(window);
+                        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+                        let (wx, wy) = self.window_to_page_world(position, geom.column_x);
                         let dir = window.layout_direction();
                         let gutter_block = layout.blocks.iter().find(|b| {
                             b.body.kind != FlowKind::Title
@@ -362,7 +362,7 @@ impl PlaygroundView {
                         ..
                     },
                 ) => {
-                    let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
+                    let (vp_origin, _) = self.canvas_rect(window);
                     self.edgeless_camera_transition = None;
                     self.edgeless_pan_fling = None;
                     self.edgeless
@@ -494,7 +494,8 @@ impl PlaygroundView {
                         };
                         let geom = self.current_page_geometry(self.window_size.0);
                         let sx = geom.column_x + block.x + block.body.width * 0.5;
-                        let sy = TOPBAR_HEIGHT + block.y + block.body.height * 0.5 - self.scroll_y;
+                        let sy = self.topbar_height() + block.y + block.body.height * 0.5
+                            - self.scroll_y;
                         let scene = self.overlay_scene(
                             &snap,
                             &layout,
@@ -533,9 +534,9 @@ impl PlaygroundView {
         window: &Window,
     ) -> Option<String> {
         let layout = self.flow_layout()?;
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let wx = f32::from(pos.x) - geom.column_x;
-        let wy = f32::from(pos.y) - TOPBAR_HEIGHT + self.scroll_y;
+        let (_, canvas_size) = self.canvas_rect(window);
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+        let (wx, wy) = self.window_to_page_world(pos, geom.column_x);
         layout.blocks.iter().find_map(|b| {
             (b.body.code_scroll.is_some() && b.rect().contains(wx, wy)).then(|| b.block_id.clone())
         })
@@ -550,9 +551,9 @@ impl PlaygroundView {
         window: &Window,
     ) -> Option<OverlayEvent> {
         let layout = self.flow_layout()?;
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let wx = x - geom.column_x;
-        let wy = y - TOPBAR_HEIGHT + self.scroll_y;
+        let (_, canvas_size) = self.canvas_rect(window);
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+        let (wx, wy) = self.window_to_page_world(point(px(x), px(y)), geom.column_x);
         let dir = window.layout_direction();
         let pad_y = (TOUCH_CONTROL_HIT_SIZE - CONTROL_HIT_SIZE) * 0.5;
         let expand_outer = |inner: FlowRect, text_edge: f32| {
@@ -694,7 +695,7 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let vp_origin = point(px(0.0), px(TOPBAR_HEIGHT));
+        let (vp_origin, _) = self.canvas_rect(window);
         let wp = self.edgeless.camera.screen_to_world(pos, vp_origin);
         let (wx, wy) = (f32::from(wp.x), f32::from(wp.y));
         for item in self.edgeless.authoring.painted_items.iter().rev() {

@@ -9,7 +9,7 @@ use ui::{Context, Window, point, px};
 use y_octo::{Any, TextDeltaOp, TextInsert};
 
 use crate::{
-    FormFactor, PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
+    FormFactor, PlaygroundMode, PlaygroundView,
     block_flow::{FlowBlock, FlowLayout, FlowRect, FlowTextLayout},
     rich_text::DecorationKind,
 };
@@ -432,9 +432,9 @@ impl PlaygroundView {
             return None;
         }
         let layout = self.flow_layout()?;
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let wx = x - geom.column_x;
-        let wy = y - TOPBAR_HEIGHT + self.scroll_y;
+        let (_, canvas_size) = self.canvas_rect(window);
+        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+        let (wx, wy) = self.window_to_page_world(point(px(x), px(y)), geom.column_x);
         for block in &layout.blocks {
             if !block.rect().contains(wx, wy) {
                 continue;
@@ -477,10 +477,13 @@ impl PlaygroundView {
                 transform,
                 &local_collapsed,
             );
-            if self
-                .overlays
-                .retain_or_reopen_link_popup_on_hover(&scene, x, y, now_ms)
-            {
+            let (lx, ly) = self.window_to_canvas_local(point(px(x), px(y)));
+            if self.overlays.retain_or_reopen_link_popup_on_hover(
+                &scene,
+                lx,
+                ly + self.topbar_height(),
+                now_ms,
+            ) {
                 self.link_hover_pending = None;
                 self.link_hover_timer = None;
                 cx.notify();

@@ -10,7 +10,7 @@ use ui::{AnyElement, FontWeight, MouseButton, SharedString, div, prelude::*, px}
 use y_octo::{Any, TextDeltaOp};
 
 use crate::{
-    PlaygroundView, TOPBAR_HEIGHT,
+    PlaygroundView,
     theme::{Palette, TYPOGRAPHY},
 };
 
@@ -185,7 +185,7 @@ impl PlaygroundView {
         let _ = self.doc_panel_tab?;
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width).floor();
-        let viewport_height = (f32::from(viewport.height) - TOPBAR_HEIGHT)
+        let viewport_height = (f32::from(viewport.height) - self.topbar_height())
             .max(0.0)
             .floor();
         let panel_w = (viewport_width - 24.0).clamp(200.0, 268.0);
@@ -196,7 +196,7 @@ impl PlaygroundView {
         };
         Some(blocksuite_editor::block_flow::FlowRect::new(
             left,
-            TOPBAR_HEIGHT + 12.0,
+            self.topbar_height() + 12.0,
             panel_w,
             (viewport_height - 24.0).max(120.0),
         ))
@@ -365,7 +365,8 @@ impl PlaygroundView {
                 } else {
                     let row_stride = 32.0;
                     let content_h = headings.len() as f32 * row_stride;
-                    let max_list_h = (viewport_height - TOPBAR_HEIGHT - 84.0).clamp(120.0, 460.0);
+                    let max_list_h =
+                        (viewport_height - self.topbar_height() - 84.0).clamp(120.0, 460.0);
                     let list_h = content_h.min(max_list_h);
                     let max_scroll = (content_h - list_h).max(0.0);
                     let scroll_y = self.doc_panel_scroll_y.clamp(0.0, max_scroll);
@@ -505,7 +506,7 @@ impl PlaygroundView {
                 .id("doc-panel")
                 .absolute()
                 .left(px(left))
-                .top(px(TOPBAR_HEIGHT + 8.0))
+                .top(px(self.topbar_height() + 8.0))
                 .w(px(panel_w))
                 .overflow_hidden()
                 .rounded(px(10.0))

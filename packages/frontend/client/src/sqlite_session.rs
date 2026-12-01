@@ -10,12 +10,15 @@ use affine_store::{
         BlobRecord, PendingBlobUpload, SetBlob, SqliteDocStorage, millis_to_naive_utc,
         naive_utc_to_millis, resolve_workspace_db_path,
     },
+    sync::SpaceSyncEvent,
     workspace_db::{PendingDocUpdate, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb, WorkspaceDbTableName},
 };
 use blocksuite_playground_doc::session::PageDocSession;
 
 use crate::{
-    ClientError, ClientResult, blob_ingest::IngestedBlobRecord, host::HostKind,
+    ClientError, ClientResult,
+    blob_ingest::IngestedBlobRecord,
+    host::{HostBridge, HostKind},
     session::WorkspaceSession,
 };
 
@@ -263,6 +266,14 @@ impl SqliteWorkspaceStore {
     /// advances from `session` inside one `BEGIN IMMEDIATE` SQLite transaction.
     /// `pushed_clock` advances only over the SQLite rows that the in-memory state of a document
     /// contains while the server holds that whole state, so rows of another writer stay pending.
+    ///
+    /// Host contract: while the session is connected, or while it has unsettled sync work or
+    /// unpushed subdocs, the host must call this method periodically even when no new local edit
+    /// waits. Only this call pushes the documents that changed offline and were never opened, and
+    /// only this call releases the subdocs that the server acknowledged. A host that flushes only
+    /// after local edits leaves those documents unpushed. [`Self::on_sync_tick`] runs this flush on
+    /// each sync timer tick.
+    ///
     /// After the commit, unopened subdocs with no change left to push leave memory, and while
     /// the session is connected the flush loads the next batch of unopened subdocs with unpushed
     /// local changes and starts their reconciliation, so the periodic flush of a host drives them
@@ -282,7 +293,22 @@ impl SqliteWorkspaceStore {
         Ok(written)
     }
 
-    async fn commit_session_mutations(
+    /// Run one periodic sync tick of a host: flush `session` with
+    /// [`Self::flush_session_mutations`], then advance its sync timers and send the frames that
+    /// the flush and the timers queued to `host`. Hosts call this on every sync timer tick and
+    /// give each returned event to the shell.
+    pub async fn on_sync_tick(
+        &self,
+        session: &mut WorkspaceSession,
+        host: &mut dyn HostBridge,
+        ws_url: &str,
+        now_ms: i64,
+    ) -> ClientResult<Vec<SpaceSyncEvent>> {
+        self.flush_session_mutations(session, None, now_ms).await?;
+        session.on_tick(host, ws_url, now_ms)
+    }
+
+    pub(crate) async fn commit_session_mutations(
         &self,
         session: &mut WorkspaceSession,
         peer: Option<&str>,

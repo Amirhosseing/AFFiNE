@@ -658,6 +658,7 @@ mod tests {
                     suppress_floating_format_buttons: false,
                     page_readonly: false,
                     local_collapsed: &local_collapsed,
+                    topbar_height: crate::TOPBAR_HEIGHT,
                 };
                 let case = format!("{direction:?} at {window_width} px");
                 assert_eq!(layout.blocks.len(), 1 + 300 + 9 + 2 + 12, "{case}");

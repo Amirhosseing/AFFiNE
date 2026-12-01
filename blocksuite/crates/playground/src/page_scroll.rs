@@ -254,8 +254,7 @@ impl PlaygroundView {
             && let Some(layout) = self.flow_layout()
         {
             let geom = self.current_page_geometry(self.window_size.0);
-            let wx = f32::from(event.position.x) - geom.column_x;
-            let wy = f32::from(event.position.y) - crate::TOPBAR_HEIGHT + self.scroll_y;
+            let (wx, wy) = self.window_to_page_world(event.position, geom.column_x);
             if let Some(block) = layout.blocks.iter().find(|b| {
                 b.body.kind == crate::block_flow::FlowKind::Database
                     && b.rect().contains(wx, wy)

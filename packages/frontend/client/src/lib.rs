@@ -23,6 +23,10 @@ pub mod session;
 mod session_ops;
 #[cfg(not(target_family = "wasm"))]
 pub mod sqlite_session;
+#[cfg(not(target_family = "wasm"))]
+mod sqlite_sync_host;
+#[cfg(not(target_family = "wasm"))]
+pub use sqlite_sync_host::SqliteSyncHost;
 
 use thiserror::Error;
 

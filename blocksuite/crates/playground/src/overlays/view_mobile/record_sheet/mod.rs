@@ -396,10 +396,11 @@ impl PlaygroundView {
             win_w.min(480.0)
         };
         let sheet_left = ((win_w - sheet_w) * 0.5).max(0.0).round();
+        let topbar_h = self.topbar_height();
         let max_sheet_h = if is_desktop_peek {
-            ((win_h - crate::TOPBAR_HEIGHT - 64.0) * 0.80).clamp(280.0, 620.0)
+            ((win_h - topbar_h - 64.0) * 0.80).clamp(280.0, 620.0)
         } else {
-            ((win_h - crate::TOPBAR_HEIGHT - 24.0) * 0.78).clamp(240.0, 560.0)
+            ((win_h - topbar_h - 24.0) * 0.78).clamp(240.0, 560.0)
         };
         let safe_bottom = if is_desktop_peek {
             0.0
@@ -574,8 +575,8 @@ impl PlaygroundView {
         let body_viewport_h = (sheet_h - chrome_h).max(0.0);
         let max_scroll = (body_total_h - body_viewport_h).max(0.0).ceil();
         let sheet_top = if is_desktop_peek {
-            (crate::TOPBAR_HEIGHT + (win_h - crate::TOPBAR_HEIGHT - sheet_h) * 0.5)
-                .max(crate::TOPBAR_HEIGHT + 16.0)
+            (topbar_h + (win_h - topbar_h - sheet_h) * 0.5)
+                .max(topbar_h + 16.0)
                 .round()
         } else {
             (win_h - sheet_h).max(0.0).round()

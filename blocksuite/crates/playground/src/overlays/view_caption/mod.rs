@@ -1,5 +1,7 @@
 //! In-place live `prop:caption` editing glue for all captioned blocks on [`PlaygroundView`].
 
+mod paint;
+
 use std::rc::Rc;
 
 use blocksuite_editor::{
@@ -12,13 +14,10 @@ use blocksuite_editor::{
     },
 };
 use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
-use ui::{
-    ClipboardItem, Context, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, Window,
-    point, px,
-};
+use ui::{ClipboardItem, Context, KeyDownEvent, MouseButton, MouseMoveEvent, Window, point, px};
 
 use crate::{
-    PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
+    PlaygroundMode, PlaygroundView,
     editor_session::{DocPoint, DocumentSelection},
     overlays::InlineTargetEnd,
 };
@@ -46,7 +45,7 @@ impl PlaygroundView {
     /// Resolve the containing `FlowLayout` and screen-space affine transform for `block_id`'s
     /// caption slot in either Page mode or Edgeless mode (accounting for Note scale, rotation,
     /// and camera pan/zoom).
-    pub(super) fn caption_slot_screen_transform(
+    fn caption_slot_screen_transform(
         &self,
         block_id: &str,
         w: &Window,
@@ -55,11 +54,15 @@ impl PlaygroundView {
             PlaygroundMode::Page => {
                 let layout = self.flow_layout()?;
                 layout.block(block_id)?.body.caption_slot.as_ref()?;
-                let geom = self.current_page_geometry(f32::from(w.viewport_size().width));
+                let (origin, canvas_size) = self.canvas_rect(w);
+                let geom = self.current_page_geometry(f32::from(canvas_size.width));
                 Some((
                     layout,
                     OverlayScreenTransform {
-                        origin: (geom.column_x, TOPBAR_HEIGHT - self.scroll_y),
+                        origin: (
+                            f32::from(origin.x) + geom.column_x,
+                            f32::from(origin.y) - self.scroll_y,
+                        ),
                         pivot: (0.0, 0.0),
                         scale: 1.0,
                         rotate_deg: 0.0,
@@ -67,7 +70,7 @@ impl PlaygroundView {
                 ))
             }
             PlaygroundMode::Edgeless => {
-                let topbar = point(px(0.0), px(TOPBAR_HEIGHT));
+                let (canvas_origin, _) = self.canvas_rect(w);
                 for item in self.edgeless.authoring.painted_items.iter().rev() {
                     // `pad` insets a Note's flow; `dy` moves a canvas block's caption below its frame.
                     let (layout, pad, dy) = match item.kind {
@@ -105,13 +108,13 @@ impl PlaygroundView {
                             px(item.rect.x + pad * item.scale),
                             px(item.rect.y + (pad + dy) * item.scale),
                         ),
-                        topbar,
+                        canvas_origin,
                     );
                     let (cx, cy) = item.rect.center();
                     let pivot_screen = self
                         .edgeless
                         .camera
-                        .world_to_screen(point(px(cx), px(cy)), topbar);
+                        .world_to_screen(point(px(cx), px(cy)), canvas_origin);
                     return Some((
                         layout,
                         OverlayScreenTransform {
@@ -127,7 +130,7 @@ impl PlaygroundView {
         }
     }
 
-    pub(super) fn hit_caption_screen_point(
+    fn hit_caption_screen_point(
         &self,
         block_id: &str,
         sx: f32,
@@ -244,8 +247,9 @@ impl PlaygroundView {
             }
             if let Some((sx, sy)) = screen_pos {
                 if self.mode == PlaygroundMode::Page {
+                    let (_, canvas_size) = self.canvas_rect(window);
                     let col_w = self
-                        .current_page_geometry(f32::from(window.viewport_size().width))
+                        .current_page_geometry(f32::from(canvas_size.width))
                         .column_width;
                     let _ = self.ensure_layout(col_w, window);
                 }
@@ -625,21 +629,5 @@ impl PlaygroundView {
         self.reset_caret_blink(cx);
         window.notify_text_selection_changed(&self.editor_focus);
         cx.notify();
-    }
-
-    /// Map a screen-space pointer location to a UTF-16 offset inside the focused caption slot.
-    pub(crate) fn caption_character_index_for_point(
-        &self,
-        p: Point<Pixels>,
-        w: &Window,
-    ) -> Option<usize> {
-        let ed = self.caption_editor.as_ref()?;
-        self.hit_caption_screen_point(
-            &ed.block_id,
-            f32::from(p.x),
-            f32::from(p.y),
-            &ed.input.text,
-            w,
-        )
     }
 }

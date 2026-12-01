@@ -412,9 +412,10 @@ impl PlaygroundView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (_, canvas_size) = self.canvas_rect(w);
         let layout = if self.mode == crate::PlaygroundMode::Page {
             let width = self
-                .current_page_geometry(f32::from(w.viewport_size().width))
+                .current_page_geometry(f32::from(canvas_size.width))
                 .column_width;
             self.ensure_layout(width, w)
         } else {
@@ -423,7 +424,7 @@ impl PlaygroundView {
         let Some(layout) = layout else {
             return;
         };
-        let viewport_h = (f32::from(w.viewport_size().height) - TOPBAR_HEIGHT).max(60.0);
+        let viewport_h = f32::from(canvas_size.height).max(60.0);
         let step = (viewport_h * 0.85).max(40.0);
         let max_scroll = (layout.height - viewport_h).max(0.0);
         let delta = if up { -step } else { step };

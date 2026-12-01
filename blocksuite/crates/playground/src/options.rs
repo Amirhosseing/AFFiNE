@@ -45,6 +45,9 @@ pub struct PlaygroundOptions {
     /// When `true` (iOS `UITextInteraction`), UIKit renders the authoritative cursor and selection
     /// highlight views, so GPU suppresses local caret and selection highlight painting.
     pub native_suppresses_gpu_caret_and_selection: bool,
+    /// When `true`, hides the standalone playground top bar so an enclosing shell
+    /// (such as `affine-desktop` or `affine-mobile`) can embed [`PlaygroundView`] inside a pane.
+    pub hide_chrome: bool,
 }
 
 impl PlaygroundOptions {

@@ -733,10 +733,10 @@ impl PlaygroundView {
                     .and_then(|snap| crate::block_flow::surface_ref_target_bounds(snap, reference));
                 self.set_mode(crate::PlaygroundMode::Edgeless, window, cx);
                 if let Some((x, y, w, h)) = target_bounds {
-                    let vp = window.viewport_size();
+                    let (_, canvas_size) = self.canvas_rect(window);
                     let vp_size = ui::size(
-                        vp.width.max(ui::px(1.0)),
-                        (vp.height - ui::px(crate::TOPBAR_HEIGHT)).max(ui::px(1.0)),
+                        canvas_size.width.max(ui::px(1.0)),
+                        canvas_size.height.max(ui::px(1.0)),
                     );
                     self.edgeless.camera_initialized = true;
                     self.edgeless_camera_transition = None;

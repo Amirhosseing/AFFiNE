@@ -758,13 +758,15 @@ impl PlaygroundView {
         Ok(())
     }
     pub(crate) fn screen_rect(&self, r: FlowRect, w: &Window) -> Bounds<Pixels> {
+        let (origin, canvas_size) = self.canvas_rect(w);
         Bounds::new(
             point(
-                px(self
-                    .current_page_geometry(f32::from(w.viewport_size().width))
-                    .column_x
+                px(f32::from(origin.x)
+                    + self
+                        .current_page_geometry(f32::from(canvas_size.width))
+                        .column_x
                     + r.x),
-                px(TOPBAR_HEIGHT + r.y - self.scroll_y),
+                px(f32::from(origin.y) + r.y - self.scroll_y),
             ),
             size(px(r.w), px(r.h)),
         )
