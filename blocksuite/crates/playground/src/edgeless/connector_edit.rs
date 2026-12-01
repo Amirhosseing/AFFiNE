@@ -5,7 +5,7 @@ use blocksuite_playground_doc::{
     schema::{ConnectorEndpointSpec, SurfaceElementSpec},
 };
 use ui::{Context, FontWeight, Window, px};
-use y_octo::{SessionValue, TextDeltaOp, TextInsert};
+use y_octo::{Any, SessionValue, TextDeltaOp, TextInsert};
 
 use crate::{
     PlaygroundView,
@@ -60,7 +60,8 @@ pub(super) fn measure_connector_label_xywh(
     c: &SurfaceConnector,
     polyline: &[(f32, f32)],
     fallback_center: (f32, f32),
-    trimmed: &str,
+    delta: &[TextDeltaOp],
+    text: &str,
     theme_mode: ThemeMode,
     window: &Window,
 ) -> [f64; 4] {
@@ -100,10 +101,37 @@ pub(super) fn measure_connector_label_xywh(
     let descent = f32::from(ts.descent(font_id, font_px)).abs();
     style.line_height = ascent + descent;
     style.baseline_offset = Some(ascent);
-    let delta = vec![TextDeltaOp::Insert {
-        insert: TextInsert::Text(trimmed.to_string()),
-        format: None,
-    }];
+    let trimmed = text.trim();
+    let trim_start = text.len() - text.trim_start().len();
+    let trimmed_delta = blocksuite_playground_doc::session::split_delta(
+        delta,
+        text[..trim_start].encode_utf16().count() as u64,
+    )
+    .and_then(|(_, tail)| {
+        blocksuite_playground_doc::session::split_delta(
+            &tail,
+            trimmed.encode_utf16().count() as u64,
+        )
+    });
+    let mut delta = if let Ok((trimmed_delta, _)) = trimmed_delta {
+        trimmed_delta
+    } else {
+        vec![TextDeltaOp::Insert {
+            insert: TextInsert::Text(trimmed.to_string()),
+            format: None,
+        }]
+    };
+    style.gfx_per_delta_rtl = true;
+    if matches!(l.font_style.as_str(), "italic" | "oblique") {
+        for op in &mut delta {
+            if let TextDeltaOp::Insert { format, .. } = op {
+                format
+                    .get_or_insert_with(Default::default)
+                    .entry("italic".into())
+                    .or_insert(Any::True);
+            }
+        }
+    }
     let (w, h) = if let Ok(para) = RichParagraph::from_delta(delta) {
         let laid = para.layout(ts, &style, max_w);
         let measured_w = laid

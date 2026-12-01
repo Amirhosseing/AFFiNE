@@ -3,13 +3,36 @@
 use std::ops::{Deref, DerefMut, Range};
 
 use blocksuite_playground_doc::session::{PageDocSession, SelectionSnapshot};
-use y_octo::{RelativePosition, SessionCommit};
+use y_octo::{Any, RelativePosition, SessionCommit, TextDeltaOp, TextInsert};
 
 pub use crate::inline_input::{
     AnchoredInlineInput, TextSplice as LabelSplice, utf16_len, utf16_to_byte,
 };
 
 use super::WorldRect;
+use crate::overlays::FormatAction;
+
+type FormatCallback = dyn Fn(FormatAction, &mut ui::Window, &mut ui::App);
+type LinkFocusCallback = dyn Fn(Option<ui::EntityId>, &mut ui::Window, &mut ui::App);
+
+#[derive(Clone)]
+pub(super) struct LabelToolbar {
+    action: std::rc::Rc<FormatCallback>,
+    pub(super) sync_link_focus: std::rc::Rc<LinkFocusCallback>,
+    pub(super) touch: bool,
+}
+
+impl std::fmt::Debug for LabelToolbar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LabelToolbar")
+    }
+}
+
+impl LabelToolbar {
+    pub(super) fn run(&self, action: FormatAction, window: &mut ui::Window, cx: &mut ui::App) {
+        (self.action)(action, window, cx);
+    }
+}
 
 /// Target of an inline UTF-16 + IME label editor on the Edgeless canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +137,10 @@ pub struct EdgelessLabelEditor {
     pub target: LabelTarget,
     pub original_text: String,
     pub anchored: AnchoredInlineInput,
+    pub delta: Vec<TextDeltaOp>,
+    pub(super) toolbar: Option<LabelToolbar>,
+    link_field: Option<(ui::AnyView, Range<usize>)>,
+    pub(super) restore_editor_focus: bool,
     pub world_rect: WorldRect,
     pub min_world_height: f32,
     pub rotate_deg: f32,
@@ -148,6 +175,10 @@ impl EdgelessLabelEditor {
             target,
             original_text: initial.clone(),
             anchored: AnchoredInlineInput::new(initial, multiline),
+            delta: Vec::new(),
+            toolbar: None,
+            link_field: None,
+            restore_editor_focus: false,
             world_rect,
             min_world_height: world_rect.h,
             rotate_deg,
@@ -155,6 +186,105 @@ impl EdgelessLabelEditor {
             created_new_text: false,
             dirty: false,
         }
+    }
+
+    pub fn set_format_action(
+        &mut self,
+        touch: bool,
+        action: impl Fn(FormatAction, &mut ui::Window, &mut ui::App) + 'static,
+        sync_link_focus: impl Fn(Option<ui::EntityId>, &mut ui::Window, &mut ui::App) + 'static,
+    ) {
+        self.toolbar = Some(LabelToolbar {
+            action: std::rc::Rc::new(action),
+            sync_link_focus: std::rc::Rc::new(sync_link_focus),
+            touch,
+        });
+    }
+
+    pub fn open_link_field(&mut self, field: ui::AnyView) {
+        self.link_field = Some((field, self.input.selection.clone()));
+        self.restore_editor_focus = false;
+    }
+
+    pub fn close_link_field(&mut self) {
+        self.restore_editor_focus |= self.link_field.take().is_some();
+    }
+
+    pub fn link_field(&self) -> Option<&ui::AnyView> {
+        self.link_field.as_ref().map(|(view, _)| view)
+    }
+
+    pub fn sync_link_field_selection(&mut self) {
+        if let Some((_, range)) = &self.link_field
+            && *range != self.input.selection
+        {
+            self.close_link_field();
+        }
+    }
+
+    pub fn take_restore_editor_focus(&mut self) -> bool {
+        std::mem::take(&mut self.restore_editor_focus)
+    }
+
+    pub fn reconcile_input(&mut self, anchored: AnchoredInlineInput) {
+        if self.input.text != anchored.input.text {
+            self.close_link_field();
+        }
+        self.anchored = anchored;
+        self.sync_link_field_selection();
+    }
+
+    pub(super) fn display_delta(&self) -> Vec<TextDeltaOp> {
+        use blocksuite_playground_doc::session::{insertion_marks_at, split_delta};
+
+        let delta = if self.delta.is_empty() && !self.input.text.is_empty() {
+            vec![TextDeltaOp::Insert {
+                insert: TextInsert::Text(self.input.text.clone()),
+                format: None,
+            }]
+        } else {
+            self.delta.clone()
+        };
+        let Some(pre) = &self.input.preedit else {
+            return delta;
+        };
+        let start = pre.replacement.start as u64;
+        let Ok((mut rendered, rest)) = split_delta(&delta, start) else {
+            return delta;
+        };
+        let Ok((_, tail)) = split_delta(&rest, pre.replacement.len() as u64) else {
+            return delta;
+        };
+        let mut marks = insertion_marks_at(&delta, start);
+        marks.insert("underline".into(), Any::True);
+        let from = utf16_to_byte(&pre.text, pre.selected.start);
+        let to = utf16_to_byte(&pre.text, pre.selected.end).max(from);
+        for (text, selected) in [
+            (&pre.text[..from], false),
+            (&pre.text[from..to], true),
+            (&pre.text[to..], false),
+        ] {
+            if text.is_empty() {
+                continue;
+            }
+            let mut attrs = marks.clone();
+            if selected {
+                attrs.insert(
+                    "background".into(),
+                    Any::String("var(--affine-text-highlight-blue)".into()),
+                );
+            }
+            rendered.push(TextDeltaOp::Insert {
+                insert: TextInsert::Text(text.into()),
+                format: Some(attrs),
+            });
+        }
+        rendered.extend(tail);
+        rendered
+    }
+
+    pub fn has_link_field(&self) -> bool {
+        self.link_field.is_some()
     }
 
     pub fn effective_rotate_deg(&self) -> f32 {
@@ -191,11 +321,13 @@ impl EdgelessLabelEditor {
     }
 
     pub fn cancel_preedit(&mut self) {
+        self.close_link_field();
         self.input.cancel_preedit();
         self.preedit_anchors = None;
     }
 
     pub fn replace(&mut self, range: Option<Range<usize>>, text: &str) -> Option<LabelSplice> {
+        self.close_link_field();
         self.preedit_anchors = None;
         let splice = self.input.replace(range, text);
         if splice.is_some() {
@@ -210,6 +342,7 @@ impl EdgelessLabelEditor {
         text: &str,
         selected: Option<Range<usize>>,
     ) {
+        self.close_link_field();
         if text.is_empty() {
             self.preedit_anchors = None;
         }
@@ -217,6 +350,7 @@ impl EdgelessLabelEditor {
     }
 
     pub fn unmark(&mut self) -> Option<LabelSplice> {
+        self.close_link_field();
         self.preedit_anchors = None;
         let splice = self.input.unmark();
         if splice.is_some() {
@@ -226,11 +360,13 @@ impl EdgelessLabelEditor {
     }
 
     pub fn select(&mut self, range: Range<usize>) {
+        self.close_link_field();
         self.preedit_anchors = None;
         self.input.select(range);
     }
 
     pub fn select_directional(&mut self, anchor: usize, focus: usize) {
+        self.close_link_field();
         self.preedit_anchors = None;
         let len = utf16_len(&self.input.text);
         let a = anchor.min(len);
@@ -240,6 +376,7 @@ impl EdgelessLabelEditor {
     }
 
     pub fn move_to_line_edge(&mut self, to_end: bool, extend: bool) {
+        self.close_link_field();
         self.preedit_anchors = None;
         let text = &self.input.text;
         let focus = self.input.focus();
@@ -262,12 +399,14 @@ impl EdgelessLabelEditor {
     }
 
     pub fn move_word(&mut self, left: bool, extend: bool) {
+        self.close_link_field();
         self.preedit_anchors = None;
         let to = self.word_boundary(self.input.focus(), !left);
         self.input.move_caret(to, extend);
     }
 
     pub fn delete_word(&mut self, forward: bool) -> Option<LabelSplice> {
+        self.close_link_field();
         self.preedit_anchors = None;
         if !self.input.selection.is_empty() {
             return self.replace(None, "");
@@ -281,6 +420,7 @@ impl EdgelessLabelEditor {
     }
 
     pub fn delete_backward(&mut self) -> Option<LabelSplice> {
+        self.close_link_field();
         self.preedit_anchors = None;
         let splice = self.input.delete_backward();
         if splice.is_some() {
@@ -290,6 +430,7 @@ impl EdgelessLabelEditor {
     }
 
     pub fn delete_forward(&mut self) -> Option<LabelSplice> {
+        self.close_link_field();
         self.preedit_anchors = None;
         let splice = self.input.delete_forward();
         if splice.is_some() {
@@ -299,11 +440,13 @@ impl EdgelessLabelEditor {
     }
 
     pub fn move_caret(&mut self, left: bool, extend: bool) {
+        self.close_link_field();
         self.preedit_anchors = None;
         self.input.step_caret(left, extend);
     }
 
     pub fn select_all(&mut self) {
+        self.close_link_field();
         self.preedit_anchors = None;
         self.input.select_all();
     }

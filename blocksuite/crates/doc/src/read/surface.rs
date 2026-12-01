@@ -300,7 +300,20 @@ impl ConnectorLabelStyle {
 
 impl SurfaceElement {
     /// Decode normalized properties and the original shared text delta without accessing a document.
-    pub fn from_properties(id: String, v: JsonValue, text: RichText) -> Self {
+    pub fn from_properties(id: String, v: JsonValue, mut text: RichText) -> Self {
+        let kind = v["type"].as_str().unwrap_or("");
+        if matches!(kind, "shape" | "connector") {
+            for op in &mut text.delta {
+                if let y_octo::TextDeltaOp::Insert {
+                    format: Some(attrs),
+                    ..
+                } = op
+                    && attrs.get("inlineCode") == Some(&y_octo::Any::True)
+                {
+                    attrs.entry("code".into()).or_insert(y_octo::Any::True);
+                }
+            }
+        }
         let xywh = coordinates(&v["xywh"]).unwrap_or_default();
         let roughness = field_number(&v, "roughness", crate::schema::DEFAULT_ROUGHNESS);
         let stroke_width = field_number(&v, "strokeWidth", 4.);
@@ -309,7 +322,7 @@ impl SurfaceElement {
             Some("none") => StrokeStyle::None,
             _ => StrokeStyle::Solid,
         };
-        let kind = match v["type"].as_str().unwrap_or("") {
+        let kind = match kind {
             "shape" => {
                 let font = ConnectorLabelStyle::parse(&v, 20.);
                 SurfaceElementKind::Shape(SurfaceShape {

@@ -1,3 +1,5 @@
+mod label;
+
 use y_octo::{
     Any, RelativePosition, SessionCommit, SessionReadValue, SessionTxOrigin, SessionValue,
     TextDeltaOp, TextInsert, TypePath, TypeTarget,
@@ -293,63 +295,6 @@ impl PageDocSession {
         })
     }
 
-    /// Splice a UTF-16 range on a surface element's `Y.Text` field (`"text"` or `"title"`),
-    /// preserving untouched prefix/suffix characters and formatting marks under concurrent edits.
-    #[allow(clippy::too_many_arguments)]
-    pub fn splice_surface_element_text(
-        &mut self,
-        surface_block_id: &str,
-        element_id: &str,
-        field: &str,
-        utf16_start: u64,
-        utf16_delete_len: u64,
-        insert: &str,
-        now_ms: u64,
-    ) -> DocResult<PageCommit> {
-        let elem_target = TypeTarget::Path(
-            TypePath::root("blocks")
-                .key(surface_block_id)
-                .key("prop:elements")
-                .key("value")
-                .key(element_id),
-        );
-        match self.session.get_map_value(&elem_target, field)? {
-            Some(SessionReadValue::Text(identity)) => {
-                let target = TypeTarget::Identity(identity);
-                self.splice_live_text(&target, utf16_start, utf16_delete_len, insert, now_ms)
-            }
-            other => {
-                let old = match other {
-                    Some(SessionReadValue::Any(Any::String(s))) => s,
-                    _ => String::new(),
-                };
-                let mut u16_buf: Vec<u16> = old.encode_utf16().collect();
-                let start = (utf16_start as usize).min(u16_buf.len());
-                let del = (utf16_delete_len as usize).min(u16_buf.len() - start);
-                if del == 0 && insert.is_empty() {
-                    return Ok(None);
-                }
-                u16_buf.splice(start..start + del, insert.encode_utf16());
-                let upgraded = String::from_utf16_lossy(&u16_buf);
-                let delta = if upgraded.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![TextDeltaOp::Insert {
-                        insert: TextInsert::Text(upgraded),
-                        format: None,
-                    }]
-                };
-                self.advance_time(now_ms);
-                let commit = self.session.map_set(
-                    &elem_target,
-                    field.to_string(),
-                    SessionValue::Text(delta),
-                )?;
-                Ok(self.record_commit(commit))
-            }
-        }
-    }
-
     /// Splice a UTF-16 range on a block's `prop:title` `Y.Text` (e.g. `affine:frame`),
     /// preserving untouched prefix/suffix characters and marks.
     pub fn splice_block_title_text(
@@ -611,22 +556,34 @@ impl PageDocSession {
         label_xywh: [f64; 4],
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        self.advance_time(now_ms);
-        let elem_target = TypeTarget::Path(
-            TypePath::root("blocks")
-                .key(surface_block_id)
-                .key("prop:elements")
-                .key("value")
-                .key(element_id),
-        );
-        if trimmed_text.is_empty() {
-            self.session.begin_tx(SessionTxOrigin::Tracked)?;
-            for key in ["text", "labelXYWH", "labelOffset"] {
-                let _ = self.session.map_remove(&elem_target, key);
-            }
-            let commit = self.session.commit_tx()?;
-            return Ok(self.record_commit(commit));
+        if !trimmed_text.is_empty() {
+            return self.update_connector_label_geometry(
+                surface_block_id,
+                element_id,
+                label_xywh,
+                now_ms,
+            );
         }
+        self.advance_time(now_ms);
+        let elem_target = connector_label_target(surface_block_id, element_id);
+        self.session.begin_tx(SessionTxOrigin::Tracked)?;
+        for key in ["text", "labelXYWH", "labelOffset"] {
+            let _ = self.session.map_remove(&elem_target, key);
+        }
+        let commit = self.session.commit_tx()?;
+        Ok(self.record_commit(commit))
+    }
+
+    /// Update connector label geometry without replacing the text or an existing offset.
+    pub fn update_connector_label_geometry(
+        &mut self,
+        surface_block_id: &str,
+        element_id: &str,
+        label_xywh: [f64; 4],
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        self.advance_time(now_ms);
+        let elem_target = connector_label_target(surface_block_id, element_id);
         let has_offset = self
             .session
             .get_map_value(&elem_target, "labelOffset")?
@@ -756,5 +713,15 @@ fn is_surface_parented_flavour(flavour: &str) -> bool {
             | "affine:embed-iframe"
             | "affine:embed-html"
             | "affine:embed-web"
+    )
+}
+
+fn connector_label_target(surface_id: &str, element_id: &str) -> TypeTarget {
+    TypeTarget::Path(
+        TypePath::root("blocks")
+            .key(surface_id)
+            .key("prop:elements")
+            .key("value")
+            .key(element_id),
     )
 }

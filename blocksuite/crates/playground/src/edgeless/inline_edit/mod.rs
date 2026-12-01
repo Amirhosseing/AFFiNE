@@ -1,5 +1,18 @@
 //! Double-click inline rich-text & IME editing for Edgeless shapes, connectors, text, frames, and notes.
 
+mod link_field;
+mod rich_label;
+#[cfg(test)]
+mod tests;
+
+pub(super) use rich_label::label_format_shortcut;
+
+#[cfg(test)]
+use super::{
+    edgeless_canvas_media_tests::{frame, keystroke},
+    edgeless_toolbar_tests::start_edgeless_toolbar_view,
+};
+
 use blocksuite_playground_doc::{
     read::{BlockContent, SurfaceElementKind},
     session::PageDocSession,
@@ -17,6 +30,7 @@ use super::{
     SpatialItemKind, WorldRect,
     connector_edit::{connector_label_anchor_point, measure_connector_label_xywh},
     find_block, find_surface_element, layout_label_editor_paragraph, rotate_point_around,
+    utf16_len,
 };
 
 pub(super) fn shape_label_style(
@@ -60,10 +74,12 @@ impl PlaygroundView {
                 .and_then(|page| target.splice(page, splice, now_ms));
             if let Some(commit) = commit {
                 self.did_edgeless_doc_commit(commit, cx);
+                self.edgeless_sync_label_delta();
             }
             self.edgeless_sync_shape_auto_height(window, cx);
         }
         self.edgeless_update_label_anchors();
+        self.edgeless_restore_label_focus(None, window, cx);
         window.notify_text_input_changed(&self.editor_focus);
         cx.notify();
         Some(())
@@ -146,6 +162,7 @@ impl PlaygroundView {
         if let Some(ed) = self.edgeless.authoring.label_editor_mut() {
             ed.anchored.anchors = anchored.anchors;
             ed.anchored.preedit_anchors = anchored.preedit_anchors;
+            ed.sync_link_field_selection();
         }
     }
 
@@ -161,28 +178,7 @@ impl PlaygroundView {
         else {
             return;
         };
-        let Some(snapshot) = self.snapshot.clone() else {
-            return;
-        };
-        let latest = match &target {
-            LabelTarget::Shape { id, .. }
-            | LabelTarget::Connector { id, .. }
-            | LabelTarget::SurfaceText { id, .. } => {
-                find_surface_element(&snapshot, id).and_then(|(_, el)| match &el.kind {
-                    SurfaceElementKind::Shape(s) => Some(s.text.plain.clone()),
-                    SurfaceElementKind::Connector(c) => Some(c.text.plain.clone()),
-                    SurfaceElementKind::Text(t) => Some(t.text.plain.clone()),
-                    _ => None,
-                })
-            }
-            LabelTarget::FrameTitle { id } => {
-                find_block(&snapshot, id).and_then(|n| match &n.content {
-                    BlockContent::Frame { title, .. } => Some(title.plain.clone()),
-                    _ => None,
-                })
-            }
-        };
-        let Some(latest_text) = latest else {
+        let Some(latest) = self.edgeless_label_text(&target).cloned() else {
             self.finish_inline_targets(
                 crate::overlays::InlineTargetEnd::DiscardPreedit,
                 None,
@@ -194,11 +190,12 @@ impl PlaygroundView {
             Some(ed) => ed.anchored.clone(),
             None => return,
         };
-        anchored.reconcile_from_text(latest_text, |pos| {
+        anchored.reconcile_from_text(latest.plain, |pos| {
             self.page().and_then(|page| target.resolve_pos(page, pos))
         });
         if let Some(ed) = self.edgeless.authoring.label_editor_mut() {
-            ed.anchored = anchored;
+            ed.reconcile_input(anchored);
+            ed.delta = latest.delta;
         }
     }
 
@@ -220,6 +217,9 @@ impl PlaygroundView {
                 .and_then(|page| ed.target.splice(page, splice, now_ms));
             if let Some(commit) = commit {
                 self.did_edgeless_doc_commit(commit, cx);
+                if let Some(text) = self.edgeless_label_text(&ed.target) {
+                    ed.delta = text.delta.clone();
+                }
             }
         }
 
@@ -240,50 +240,20 @@ impl PlaygroundView {
                     self.did_edgeless_doc_commit(commit, cx);
                 }
             }
-        } else if let LabelTarget::Connector { surface_id, id } = &ed.target
-            && ed.dirty
+        } else if ed.dirty
+            && let LabelTarget::Connector { surface_id, id } = &ed.target
         {
-            let trimmed = ed.input.text.trim();
-            let label_xywh = if trimmed.is_empty() {
-                [0.0; 4]
-            } else {
-                let polyline: Vec<(f32, f32)> = self
-                    .edgeless
-                    .authoring
-                    .painted_items
-                    .iter()
-                    .find(|i| i.id == *id)
-                    .map(|i| i.polyline.clone())
-                    .unwrap_or_default();
-                if let Some(w) = window
-                    && let Some((_, el)) = self
-                        .snapshot
-                        .as_deref()
-                        .and_then(|snap| find_surface_element(snap, id))
-                    && let SurfaceElementKind::Connector(c) = &el.kind
-                {
-                    measure_connector_label_xywh(
-                        c,
-                        &polyline,
-                        ed.world_rect.center(),
-                        trimmed,
-                        self.theme.mode(),
-                        w,
-                    )
-                } else {
-                    let (cx_w, cy_w) = ed.world_rect.center();
-                    let lw = (trimmed.chars().count() as f64 * 8.0 + 24.0).clamp(64.0, 260.0);
-                    let lh = 28.0;
-                    [cx_w as f64 - lw * 0.5, cy_w as f64 - lh * 0.5, lw, lh]
+            if ed.input.text.trim().is_empty() {
+                let commit = self.page_mut().ok().and_then(|page| {
+                    page.commit_connector_label(surface_id, id, "", [0.0; 4], now_ms)
+                        .ok()
+                        .flatten()
+                });
+                if let Some(commit) = commit {
+                    self.did_edgeless_doc_commit(commit, cx);
                 }
-            };
-            let commit = self.page_mut().ok().and_then(|page| {
-                page.commit_connector_label(surface_id, id, trimmed, label_xywh, now_ms)
-                    .ok()
-                    .flatten()
-            });
-            if let Some(commit) = commit {
-                self.did_edgeless_doc_commit(commit, cx);
+            } else {
+                self.edgeless_commit_connector_geometry(&ed, window, now_ms, cx);
             }
         }
 
@@ -307,6 +277,12 @@ impl PlaygroundView {
             self.edgeless.authoring.inline_edit,
             Some(EdgelessInlineEdit::Label(_))
         ) {
+            if let Some(w) = window.as_deref_mut()
+                && let Some(editor) = self.edgeless.authoring.label_editor_mut()
+            {
+                editor.close_link_field();
+                self.edgeless_restore_label_focus(None, w, cx);
+            }
             self.edgeless_flush_label_edit(window.as_deref(), cx);
             if let Some(w) = window {
                 w.notify_text_input_changed(&self.editor_focus);
@@ -451,7 +427,7 @@ impl PlaygroundView {
                             surface_id: surface_id.to_string(),
                             id: el.id.clone(),
                         },
-                        s.text.plain.clone(),
+                        s.text.clone(),
                         !info.in_mindmap,
                         info.rect,
                         Some(shape_label_style(s)),
@@ -477,7 +453,7 @@ impl PlaygroundView {
                                 surface_id: surface_id.to_string(),
                                 id: el.id.clone(),
                             },
-                            c.text.plain.clone(),
+                            c.text.clone(),
                             true,
                             edit_rect,
                             Some(super::ShapeTextStyle {
@@ -504,7 +480,7 @@ impl PlaygroundView {
                             surface_id: surface_id.to_string(),
                             id: el.id.clone(),
                         },
-                        t.text.plain.clone(),
+                        t.text.clone(),
                         true,
                         info.rect,
                         Some(super::ShapeTextStyle {
@@ -536,8 +512,15 @@ impl PlaygroundView {
                 } else {
                     0.0
                 };
-                let mut label_ed =
-                    EdgelessLabelEditor::new(target, initial, edit_rect, eff_rotate, multiline);
+                let mut label_ed = EdgelessLabelEditor::new(
+                    target,
+                    initial.plain,
+                    edit_rect,
+                    eff_rotate,
+                    multiline,
+                );
+                label_ed.delta = initial.delta;
+                self.edgeless_install_label_toolbar(&mut label_ed, cx);
                 if let Some(style) = shape_style {
                     label_ed = label_ed.with_shape_style(style);
                 }
@@ -633,71 +616,6 @@ impl PlaygroundView {
             }
             _ => false,
         }
-    }
-
-    pub(crate) fn edgeless_label_input<R>(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut EdgelessLabelEditor) -> R,
-    ) -> Option<R> {
-        let out = {
-            let ed = self.edgeless.authoring.label_editor_mut()?;
-            f(ed)
-        };
-        self.edgeless_update_label_anchors();
-        window.notify_text_input_changed(&self.editor_focus);
-        cx.notify();
-        Some(out)
-    }
-
-    pub(crate) fn edgeless_label_layout_screen_bounds(
-        &self,
-        window: &Window,
-    ) -> Option<Bounds<Pixels>> {
-        let ed = self.edgeless.authoring.label_editor()?;
-        let (vp_origin, canvas_size) = self.canvas_rect(window);
-        let vp_w = f32::from(canvas_size.width).max(1.0);
-        let vp_h = f32::from(canvas_size.height).max(1.0);
-        let (_, _, _, _, lx, ly, lw, lh) = blocksuite_editor::edgeless::label_editor_screen_box(
-            ed,
-            self.edgeless.camera,
-            vp_origin,
-            vp_w,
-            vp_h,
-            self.theme,
-            window,
-        );
-        Some(Bounds::new(
-            point(
-                px(lx + f32::from(vp_origin.x)),
-                px(ly + f32::from(vp_origin.y)),
-            ),
-            size(px(lw.max(0.5)), px(lh.max(0.5))),
-        ))
-    }
-
-    pub(crate) fn edgeless_label_screen_bounds(&self, window: &Window) -> Option<Bounds<Pixels>> {
-        let ed = self.edgeless.authoring.label_editor()?;
-        let (vp_origin, canvas_size) = self.canvas_rect(window);
-        let vp_w = f32::from(canvas_size.width).max(1.0);
-        let vp_h = f32::from(canvas_size.height).max(1.0);
-        let (x, y, w, h, _, _, _, _) = blocksuite_editor::edgeless::label_editor_screen_box(
-            ed,
-            self.edgeless.camera,
-            vp_origin,
-            vp_w,
-            vp_h,
-            self.theme,
-            window,
-        );
-        Some(Bounds::new(
-            point(
-                px(x + f32::from(vp_origin.x)),
-                px(y + f32::from(vp_origin.y)),
-            ),
-            size(px(w.max(1.0)), px(h.max(1.0))),
-        ))
     }
 
     /// Map a local caret `FlowRect` inside an actively edited Edgeless Note or EdgelessText

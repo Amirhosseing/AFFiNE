@@ -3,13 +3,11 @@
 use blocksuite_playground_doc::read::{
     BlockContent, BlockNode, ConnectorMode, NoteDisplayMode, PageSnapshot, SurfaceElement,
 };
-use ui::{Context, KeyDownEvent, Window, point, px, size};
+use ui::{Context, KeyDownEvent, Window, px, size};
 
 use crate::PlaygroundView;
 
-use super::{
-    EdgelessGesture, EdgelessTool, SpatialItemKind, layout_label_editor_paragraph, utf16_len,
-};
+use super::{EdgelessGesture, EdgelessTool, SpatialItemKind};
 #[cfg(test)]
 use super::{HandleKind, ShapePreset, collect_frame_children};
 #[cfg(test)]
@@ -239,6 +237,23 @@ impl PlaygroundView {
             return self.handle_edgeless_custom_color_key_down(e, key, cx);
         }
 
+        if self
+            .edgeless
+            .authoring
+            .label_editor()
+            .is_some_and(|editor| editor.has_link_field())
+        {
+            return false;
+        }
+
+        if cmd
+            && !m.alt
+            && let Some(action) = super::inline_edit::label_format_shortcut(key, m.shift)
+            && self.edgeless_format_label(action, window, cx)
+        {
+            return true;
+        }
+
         // 1. Active inline label editor (Shape / Connector / SurfaceText / Frame title).
         if let Some(ed) = self.edgeless.authoring.label_editor_mut() {
             if ed.composing() || e.prefer_character_input {
@@ -253,6 +268,13 @@ impl PlaygroundView {
             let word_mod = m.alt || (m.control && !m.platform);
             match key {
                 "escape" => {
+                    self.edgeless_commit_inline_edit(window, cx);
+                    return true;
+                }
+                "tab"
+                    if matches!(ed.target, super::LabelTarget::Shape { .. })
+                        && !ed.input.multiline =>
+                {
                     self.edgeless_commit_inline_edit(window, cx);
                     return true;
                 }
@@ -653,13 +675,13 @@ impl PlaygroundView {
                 return true;
             }
             "tab" if plain_no_shift => {
-                if self.edgeless_add_mindmap_node(true, cx) {
+                if self.edgeless_add_mindmap_node_and_focus(true, window, cx) {
                     return true;
                 }
                 return false;
             }
             "enter" if plain_no_shift => {
-                if self.edgeless_add_mindmap_node(false, cx) {
+                if self.edgeless_add_mindmap_node_and_focus(false, window, cx) {
                     return true;
                 }
                 return self
@@ -712,63 +734,6 @@ impl PlaygroundView {
                 return true;
             }
             _ => false,
-        }
-    }
-
-    /// Move the active label editor caret up or down one visual line (or to start/end if single-line).
-    fn edgeless_label_move_vertical(
-        &mut self,
-        down: bool,
-        extend: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target_off = self.edgeless.authoring.label_editor().map(|ed| {
-            let len = utf16_len(&ed.input.text);
-            if !ed.input.multiline {
-                return if down { len } else { 0 };
-            }
-            let Some(bounds) = self.edgeless_label_layout_screen_bounds(window) else {
-                return if down { len } else { 0 };
-            };
-            let zoom = self.edgeless.camera.zoom;
-            let Some(laid) = layout_label_editor_paragraph(
-                ed,
-                f32::from(bounds.size.width),
-                zoom,
-                self.theme,
-                window,
-            ) else {
-                return if down { len } else { 0 };
-            };
-            let focus = ed.input.focus() as u64;
-            let caret = crate::rich_text::CaretPosition {
-                utf16_offset: focus,
-                affinity: crate::rich_text::WrapAffinity::Upstream,
-            };
-            let rect = laid.caret_rect(caret);
-            let step_y = f32::from(rect.size.height).max(12.0);
-            let next_y = if down {
-                f32::from(rect.origin.y) + step_y * 1.5
-            } else {
-                f32::from(rect.origin.y) - step_y * 0.5
-            };
-            if next_y < 0.0 {
-                return 0;
-            }
-            if next_y > f32::from(laid.size().height) {
-                return len;
-            }
-            laid.hit_test(point(rect.origin.x, px(next_y))).utf16_offset as usize
-        });
-        if let Some(off) = target_off
-            && let Some(ed) = self.edgeless.authoring.label_editor_mut()
-        {
-            ed.preedit_anchors = None;
-            ed.input.move_caret(off, extend);
-            self.edgeless_update_label_anchors();
-            window.notify_text_input_changed(&self.editor_focus);
-            cx.notify();
         }
     }
 }

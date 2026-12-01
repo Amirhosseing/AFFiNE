@@ -1,16 +1,22 @@
 //! Inline label editor overlay painting and RichParagraph layout for Edgeless.
 
-use std::collections::BTreeMap;
-
-use ui::{AnyElement, Bounds, Pixels, Point, canvas, div, point, prelude::*, px, size};
-use y_octo::{Any, TextDeltaOp, TextInsert};
+use ui::{
+    AnyElement, Bounds, MouseButton, Pixels, Point, canvas, div, point, prelude::*, px, size,
+};
+use y_octo::{Any, TextDeltaOp};
 
 use crate::{
+    block_flow::FlowRect,
+    overlays::{
+        FormatAction, Placement, TOOLBAR_CHROME_BTN, TOOLBAR_CHROME_BTN_RADIUS,
+        TOOLBAR_CHROME_HEIGHT, TOOLBAR_CHROME_ICON, TOOLBAR_CHROME_OFFSET, TOOLBAR_CHROME_PX,
+        marks_in_range, place_popover, toolbar_chrome_container,
+    },
     rich_text::{CaretPosition, RichParagraph, RichParagraphStyle, WrapAffinity},
-    theme::{FONT_SANS, Palette, PlaygroundTheme},
+    theme::{FONT_SANS, IconPaint, Palette, PlaygroundTheme},
 };
 
-use super::{EDGELESS_VIEWPORT_ID, EdgelessCamera, EdgelessLabelEditor, utf16_to_byte};
+use super::{EDGELESS_VIEWPORT_ID, EdgelessCamera, EdgelessLabelEditor};
 
 /// Build the screen-space inline label editor overlay element when a label editor is active.
 #[allow(clippy::too_many_arguments)]
@@ -37,6 +43,7 @@ pub(super) fn build_inline_label_editor_overlay(
             window,
         );
     if box_w <= 0.0 || box_h <= 0.0 {
+        sync_link_focus(editor, false, window);
         return None;
     }
 
@@ -47,7 +54,22 @@ pub(super) fn build_inline_label_editor_overlay(
     let bg = palette.panel;
     let border = palette.brand;
     let zoom = camera.zoom;
-    let editor_clone = editor.clone();
+    let layout = std::rc::Rc::new(layout_label_editor_paragraph(
+        editor, layout_w, zoom, theme, window,
+    ));
+    let paint_layout = layout.clone();
+    let (text_x, text_y) = layout.as_ref().as_ref().map_or((0.0, 0.0), |laid| {
+        label_editor_text_origin(editor, layout_h, f32::from(laid.size().height), zoom)
+    });
+    let pad_x = editor
+        .shape_style
+        .as_ref()
+        .map_or(0.0, |st| st.padding[1] * zoom);
+    let mask_bleed = if matches!(editor.target, super::LabelTarget::SurfaceText { .. }) {
+        2.0
+    } else {
+        0.0
+    };
 
     let mut el = div()
         .absolute()
@@ -60,21 +82,23 @@ pub(super) fn build_inline_label_editor_overlay(
         el = el.rounded(px(4.0)).bg(bg).border_2().border_color(border);
     }
     let el = el
+        .when_some(
+            editor.link_field().zip(editor.toolbar.as_ref()),
+            |el, (field, toolbar)| {
+                let field_id = field.entity_id();
+                let sync = toolbar.sync_link_focus.clone();
+                el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    sync(Some(field_id), window, cx);
+                })
+            },
+        )
         .snapshot("edgeless.inline_edit", Some(EDGELESS_VIEWPORT_ID))
         .snapshot_text(display)
         .child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
-                    if let Some(laid_out) =
-                        layout_label_editor_paragraph(&editor_clone, layout_w, zoom, theme, window)
-                    {
-                        let (ox, oy) = label_editor_text_origin(
-                            &editor_clone,
-                            layout_h,
-                            f32::from(laid_out.size().height),
-                            zoom,
-                        );
+                    if let Some(laid_out) = paint_layout.as_ref() {
                         let mut selections = Vec::new();
                         if sel.start != sel.end {
                             selections.push((sel.start as u64..sel.end as u64, selection_color));
@@ -89,12 +113,8 @@ pub(super) fn build_inline_label_editor_overlay(
                         )];
                         let shape_x = f32::from(bounds.origin.x) + layout_x - box_x;
                         let shape_y = f32::from(bounds.origin.y) + layout_y - box_y;
-                        let origin_pt = point(px(shape_x + ox), px(shape_y + oy));
+                        let origin_pt = point(px(shape_x + text_x), px(shape_y + text_y));
                         if in_place {
-                            let pad_x = editor_clone
-                                .shape_style
-                                .as_ref()
-                                .map_or(0.0, |st| st.padding[1] * zoom);
                             let inner_w = (layout_w - 2.0 * pad_x).max(0.0);
                             if inner_w > 0.0 && layout_h > 0.0 {
                                 let cx_win = shape_x + layout_w * 0.5;
@@ -112,14 +132,6 @@ pub(super) fn build_inline_label_editor_overlay(
                                         ))
                                 } else {
                                     ui::TransformationMatrix::unit()
-                                };
-                                let mask_bleed = if matches!(
-                                    editor_clone.target,
-                                    super::LabelTarget::SurfaceText { .. }
-                                ) {
-                                    2.0
-                                } else {
-                                    0.0
                                 };
                                 let mask = Bounds::new(
                                     point(
@@ -155,7 +167,174 @@ pub(super) fn build_inline_label_editor_overlay(
             )
             .size_full(),
         );
-    Some(el.into_any_element())
+    let toolbar = editor
+        .toolbar
+        .as_ref()
+        .filter(|_| !editor.composing() && !sel.is_empty())
+        .and_then(|toolbar| {
+            let viewport = FlowRect::new(0.0, 0.0, viewport_width, viewport_height);
+            let laid = layout.as_ref().as_ref()?;
+            let label = Bounds::new(
+                point(px(layout_x), px(layout_y)),
+                size(px(layout_w), px(layout_h)),
+            );
+            let pivot = label.center();
+            let mut anchor = None;
+            for rect in laid.selection_rects(sel.start as u64, sel.end as u64) {
+                for (x, y) in [
+                    (rect.left(), rect.top()),
+                    (rect.right(), rect.top()),
+                    (rect.left(), rect.bottom()),
+                    (rect.right(), rect.bottom()),
+                ] {
+                    let (x, y) = super::rotate_point_around(
+                        f32::from(label.origin.x + x) + text_x,
+                        f32::from(label.origin.y + y) + text_y,
+                        pivot.x.into(),
+                        pivot.y.into(),
+                        eff_rotate,
+                    );
+                    let pt = Bounds::new(point(px(x), px(y)), size(px(0.0), px(0.0)));
+                    anchor = Some(anchor.map_or(pt, |acc: Bounds<Pixels>| acc.union(&pt)));
+                }
+            }
+            let anchor = anchor?.intersect(&Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(viewport_width), px(viewport_height)),
+            ));
+            if (anchor.size.width <= px(0.0) || anchor.size.height <= px(0.0))
+                && editor.link_field().is_none()
+            {
+                return None;
+            }
+            let anchor = FlowRect::new(
+                anchor.origin.x.into(),
+                anchor.origin.y.into(),
+                anchor.size.width.into(),
+                anchor.size.height.into(),
+            );
+            Some(format_toolbar(
+                editor, toolbar, sel, anchor, viewport, palette,
+            ))
+        });
+    sync_link_focus(editor, toolbar.is_some(), window);
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(el)
+            .children(toolbar)
+            .into_any_element(),
+    )
+}
+
+fn sync_link_focus(editor: &EdgelessLabelEditor, visible: bool, window: &ui::Window) {
+    let hidden_field = (!visible)
+        .then(|| editor.link_field().map(ui::AnyView::entity_id))
+        .flatten();
+    if (editor.restore_editor_focus || hidden_field.is_some())
+        && let Some(toolbar) = &editor.toolbar
+    {
+        let sync = toolbar.sync_link_focus.clone();
+        window.on_next_frame(move |window, cx| sync(hidden_field, window, cx));
+    }
+}
+
+fn format_toolbar(
+    editor: &EdgelessLabelEditor,
+    toolbar: &super::label_editor::LabelToolbar,
+    sel: std::ops::Range<usize>,
+    anchor: FlowRect,
+    viewport: FlowRect,
+    palette: &Palette,
+) -> AnyElement {
+    const ID: &str = "edgeless.label_format";
+    const GAP: f32 = 4.0;
+    let marks = marks_in_range(
+        &blocksuite_playground_doc::read::RichText {
+            plain: editor.input.text.clone(),
+            delta: editor.delta.clone(),
+        },
+        sel.start,
+        sel.end,
+    );
+    let actions = [
+        (FormatAction::Bold, "BoldIcon", marks.bold),
+        (FormatAction::Italic, "ItalicIcon", marks.italic),
+        (FormatAction::Underline, "UnderLineIcon", marks.underline),
+        (FormatAction::Strike, "StrikeThroughIcon", marks.strike),
+        (FormatAction::Code, "CodeIcon", marks.code),
+        (FormatAction::Link, "LinkIcon", marks.link.is_some()),
+    ];
+    let button_size = if toolbar.touch {
+        44.0
+    } else {
+        TOOLBAR_CHROME_BTN
+    };
+    let max_width = (viewport.w - 16.0).max(1.0);
+    let padding = 2.0 * TOOLBAR_CHROME_PX + 1.0 + 5.0 * GAP;
+    let button_size = button_size.min(((max_width - padding) / 6.0).max(1.0));
+    let width = if editor.has_link_field() {
+        max_width.min(320.0)
+    } else {
+        padding + 6.0 * button_size
+    };
+    let height = if toolbar.touch {
+        46.0
+    } else {
+        TOOLBAR_CHROME_HEIGHT
+    };
+    let rect = place_popover(
+        anchor,
+        (width, height),
+        viewport,
+        Placement::Above,
+        TOOLBAR_CHROME_OFFSET,
+        8.0,
+    )
+    .rect;
+    let mut row = toolbar_chrome_container(ID, rect, 1.0, true, ID, palette).gap(px(GAP));
+    if let Some(field) = editor.link_field() {
+        return row.child(field.clone()).into_any_element();
+    }
+    for (action, name, active) in actions {
+        let icon = IconPaint::named(name);
+        let color = if active {
+            palette.brand
+        } else {
+            palette.text_primary
+        };
+        let hover = palette.hover;
+        let toolbar = toolbar.clone();
+        let glyph = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| icon.paint(bounds, color, window, cx),
+        )
+        .w(px(TOOLBAR_CHROME_ICON))
+        .h(px(TOOLBAR_CHROME_ICON));
+        row = row.child(
+            div()
+                .id(action.id())
+                .flex_none()
+                .size(px(button_size))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(TOOLBAR_CHROME_BTN_RADIUS))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .snapshot(format_args!("{ID}.{}", action.id()), Some(ID))
+                .snapshot_focused(active)
+                .snapshot_text(action.label())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    toolbar.run(action, window, cx);
+                    cx.stop_propagation();
+                })
+                .child(glyph),
+        );
+    }
+    row.into_any_element()
 }
 
 /// Local `(x, y)` origin for the laid-out text inside an open [`EdgelessLabelEditor`] box.
@@ -200,57 +379,7 @@ pub fn layout_label_editor_paragraph(
         20.0
     };
     let wrap_w = (width - 2.0 * pad_x).max(min_wrap);
-    let display = editor.display_text();
-    let marked = editor.marked_range();
-    let mut delta = Vec::new();
-    if let Some(m) = &marked {
-        let (sel, _) = editor.shown_selection();
-        let b0 = utf16_to_byte(&display, m.start);
-        let b1 = utf16_to_byte(&display, m.end);
-        let s0 = utf16_to_byte(&display, sel.start).clamp(b0, b1);
-        let s1 = utf16_to_byte(&display, sel.end).clamp(s0, b1);
-        if b0 > 0 {
-            delta.push(TextDeltaOp::Insert {
-                insert: TextInsert::Text(display[..b0].to_string()),
-                format: None,
-            });
-        }
-        if s0 > b0 {
-            delta.push(TextDeltaOp::Insert {
-                insert: TextInsert::Text(display[b0..s0].to_string()),
-                format: Some(BTreeMap::from([("underline".to_string(), Any::True)])),
-            });
-        }
-        if s1 > s0 {
-            delta.push(TextDeltaOp::Insert {
-                insert: TextInsert::Text(display[s0..s1].to_string()),
-                format: Some(BTreeMap::from([
-                    ("underline".to_string(), Any::True),
-                    (
-                        "background".to_string(),
-                        Any::String("var(--affine-text-highlight-blue)".into()),
-                    ),
-                ])),
-            });
-        }
-        if b1 > s1 {
-            delta.push(TextDeltaOp::Insert {
-                insert: TextInsert::Text(display[s1..b1].to_string()),
-                format: Some(BTreeMap::from([("underline".to_string(), Any::True)])),
-            });
-        }
-        if b1 < display.len() {
-            delta.push(TextDeltaOp::Insert {
-                insert: TextInsert::Text(display[b1..].to_string()),
-                format: None,
-            });
-        }
-    } else if !display.is_empty() {
-        delta.push(TextDeltaOp::Insert {
-            insert: TextInsert::Text(display),
-            format: None,
-        });
-    }
+    let mut delta = editor.display_delta();
     if let Some(st) = &editor.shape_style
         && matches!(st.font_style.as_str(), "italic" | "oblique")
     {
