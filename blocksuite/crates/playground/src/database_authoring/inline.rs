@@ -65,6 +65,18 @@ pub(crate) enum DatabaseInlineTarget {
         block_id: String,
         row_id: String,
     },
+    /// Text field of a toolbar popover that writes view state only.
+    ViewField {
+        block_id: String,
+        field: ViewTextField,
+    },
+}
+
+/// Field of a [`DatabaseInlineTarget::ViewField`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewTextField {
+    Search,
+    GroupName,
 }
 
 impl DatabaseInlineTarget {
@@ -76,7 +88,8 @@ impl DatabaseInlineTarget {
             | Self::ColumnRename { block_id, .. }
             | Self::SelectFilter { block_id, .. }
             | Self::FilterValue { block_id }
-            | Self::RecordTitle { block_id, .. } => block_id,
+            | Self::RecordTitle { block_id, .. }
+            | Self::ViewField { block_id, .. } => block_id,
         }
     }
 
@@ -152,6 +165,7 @@ impl DatabaseInlineTarget {
                 | Self::FilterValue { .. }
                 | Self::RecordBody { .. }
                 | Self::RecordTitle { .. }
+                | Self::ViewField { .. }
         )
     }
 
@@ -222,7 +236,8 @@ impl DatabaseInlineTarget {
                     row_id: r2,
                 },
             ) => b1 == b2 && r1 == r2,
-            (Self::RecordBody { .. }, Self::RecordBody { .. }) => self == other,
+            (Self::RecordBody { .. }, Self::RecordBody { .. })
+            | (Self::ViewField { .. }, Self::ViewField { .. }) => self == other,
             _ => false,
         }
     }
@@ -324,13 +339,18 @@ impl PlaygroundView {
             if a.column_menu.is_some()
                 || a.row_menu.is_some()
                 || a.lane_menu.is_some()
+                || a.calc_menu.is_some()
                 || a.active_cell.is_some()
                 || a.toolbar_panel.is_some()
             {
                 return Some(block_id.clone());
             }
         }
-        None
+        self.flow
+            .database_state
+            .states()
+            .find(|(id, _)| self.flow.database_state.has_table_focus(id))
+            .map(|(id, _)| id.clone())
     }
 
     pub(super) fn desired_database_inline_target(
@@ -418,6 +438,21 @@ impl PlaygroundView {
                         initial: ed.draft.clone(),
                     },
                     ed.draft.clone(),
+                    false,
+                ));
+            }
+            let field = match a.toolbar_panel {
+                Some(ActiveToolbarPanel::Search) => Some((ViewTextField::Search, &st.search_query)),
+                Some(ActiveToolbarPanel::AddGroup) => {
+                    Some((ViewTextField::GroupName, &a.group_name_draft))
+                }
+                _ => None,
+            };
+            if let Some((field, text)) = field {
+                let block_id = block_id.clone();
+                return Some((
+                    DatabaseInlineTarget::ViewField { block_id, field },
+                    text.clone(),
                     false,
                 ));
             }
@@ -610,6 +645,22 @@ impl PlaygroundView {
                 let auth = self.flow.database_state.authoring_mut(block_id);
                 auth.filter_draft.value = display;
             }
+            DatabaseInlineTarget::ViewField { block_id, field } => match field {
+                ViewTextField::Search => {
+                    self.flow
+                        .database_state
+                        .set_search_query(block_id, &display);
+                    self.prune_database_row_selection(block_id);
+                    // The `Search` control resizes with the query under a resting pointer.
+                    self.database_hover.target = None;
+                }
+                ViewTextField::GroupName => {
+                    self.flow
+                        .database_state
+                        .authoring_mut(block_id)
+                        .group_name_draft = display;
+                }
+            },
             DatabaseInlineTarget::RecordBody { .. } | DatabaseInlineTarget::RecordTitle { .. } => {}
         }
 
@@ -726,7 +777,8 @@ impl PlaygroundView {
                     }
                 }
                 DatabaseInlineTarget::SelectFilter { .. }
-                | DatabaseInlineTarget::FilterValue { .. } => {}
+                | DatabaseInlineTarget::FilterValue { .. }
+                | DatabaseInlineTarget::ViewField { .. } => {}
             }
         }
         if let Some(sheet) = self.database_record_sheet.as_mut() {
@@ -738,47 +790,5 @@ impl PlaygroundView {
             .authoring_mut(&block_id)
             .dismiss_popovers();
         true
-    }
-
-    /// Splice `(start, delete_len, insert)` UTF-16 units into the live `Y.Text` of
-    /// [`DatabaseInlineTarget::live_text`]. Returns whether the document changed.
-    fn splice_database_input(
-        &mut self,
-        target: &DatabaseInlineTarget,
-        (start, del, insert): (usize, usize, &str),
-        now_ms: u64,
-    ) -> bool {
-        if let DatabaseInlineTarget::RecordBody {
-            row_id, child_id, ..
-        } = target
-        {
-            return self.splice_record_note(row_id, child_id, start, del, insert, now_ms);
-        }
-        let Some((block_id, row_id, column_id, is_title)) = target.live_text() else {
-            return false;
-        };
-        self.page_mut().is_ok_and(|page| {
-            let res = if is_title {
-                page.splice_database_row_title(
-                    block_id,
-                    row_id,
-                    start as u64,
-                    del as u64,
-                    insert,
-                    now_ms,
-                )
-            } else {
-                page.splice_database_cell_text(
-                    block_id,
-                    row_id,
-                    column_id,
-                    start as u64,
-                    del as u64,
-                    insert,
-                    now_ms,
-                )
-            };
-            res.ok().flatten().is_some()
-        })
     }
 }

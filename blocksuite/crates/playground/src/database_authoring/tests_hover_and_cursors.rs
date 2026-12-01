@@ -89,7 +89,7 @@ fn database_hover_cursors_popover_isolation_and_desktop_peek_and_row_ops() {
             (
                 (resize.x + resize.w * 0.5, resize.y + resize.h * 0.5),
                 (title.x + 12.0, title.y + title.h * 0.5),
-                (title.x - 10.0, title.y + title.h * 0.5),
+                (title.x - 23.0, title.y + title.h * 0.5),
                 (peek_r.x + peek_r.w * 0.5, peek_r.y + peek_r.h * 0.5),
                 (menu_r.x + menu_r.w * 0.5, menu_r.y + menu_r.h * 0.5),
                 (col_hdr.x + 16.0, col_hdr.y + col_hdr.h * 0.5),

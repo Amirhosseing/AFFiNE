@@ -7,8 +7,8 @@
 use blocksuite_editor::{
     block_flow::FlowRect,
     database::{
-        self, DatabaseAuthoringHitKind, DatabaseHitKind, database_authoring_hit_cursor,
-        database_hit_cursor,
+        self, DatabaseAuthoringHitKind, DatabaseHitKind, DatabaseViewAction, ROW_SELECT_GUTTER_W,
+        database_authoring_hit_cursor, database_hit_cursor,
     },
 };
 use blocksuite_playground_doc::schema::DatabaseCellSpec;
@@ -120,7 +120,15 @@ pub(crate) struct DatabaseHoverState {
     pub cursor: Option<CursorStyle>,
     pub last_pointer: Option<(f32, f32)>,
     pub doc_rev: u64,
+    /// `(block_id, row_id, column_id)` of the cell the last press landed on, so a double click
+    /// counts only when both presses land on the same cell.
+    pub last_press_cell: Option<(String, String, String)>,
 }
+
+/// Left gutter of a Table row: the row checkbox right beside the row, the drag grip beyond it.
+/// The grip ends 20 px left of the block, where the page still routes a press to the database
+/// block, so the grip cursor and a press agree on every pixel.
+pub(crate) const GRIP_GUTTER_W: f32 = ROW_SELECT_GUTTER_W + 10.0;
 
 /// Shared square button size (`24×24`, `4px` padding + `16px` SVG) matching `0.27.5` `.row-op`.
 pub(crate) const HOVER_BTN_H: f32 = 24.0;
@@ -386,10 +394,18 @@ impl PlaygroundView {
                 && matches!(
                     h.kind,
                     DatabaseAuthoringHitKind::AddView
+                        | DatabaseAuthoringHitKind::View(_)
                         | DatabaseAuthoringHitKind::AddColumn
                         | DatabaseAuthoringHitKind::ToolbarToggleFilter
                         | DatabaseAuthoringHitKind::ToolbarToggleSort
                         | DatabaseAuthoringHitKind::ToolbarToggleGroupBy
+                )
+                && !matches!(
+                    h.kind,
+                    DatabaseAuthoringHitKind::View(
+                        DatabaseViewAction::ToggleRowSelected { .. }
+                            | DatabaseViewAction::ToggleAllRowsSelected { .. }
+                    )
                 )
         }) {
             let cursor = database_authoring_hit_cursor(&hit.kind, readonly);
@@ -444,9 +460,12 @@ impl PlaygroundView {
         }
 
         // 5. Table rows (including left gutter grip, title cell OPEN / … ops, link edit, cell cursors).
-        if let Some((row_id, row_rect)) = collect_table_row_rects(auth_hits)
-            .into_iter()
-            .find(|(_, r)| ly >= r.y && ly <= r.bottom() && lx >= r.x - 22.0 && sx <= r.right())
+        if let Some((row_id, row_rect)) =
+            collect_table_row_rects(auth_hits)
+                .into_iter()
+                .find(|(_, r)| {
+                    ly >= r.y && ly <= r.bottom() && lx >= r.x - GRIP_GUTTER_W && sx <= r.right()
+                })
         {
             let title_rect = auth_hits.iter().find_map(|h| match &h.kind {
                 DatabaseAuthoringHitKind::EditCell {
@@ -481,7 +500,10 @@ impl PlaygroundView {
             let mut op_hover = None;
             let mut cursor = CursorStyle::Arrow;
             if !row_editing {
-                if !readonly && lx >= row_rect.x - 22.0 && lx <= row_rect.x - 2.0 {
+                if !readonly
+                    && lx >= row_rect.x - GRIP_GUTTER_W
+                    && lx < row_rect.x - ROW_SELECT_GUTTER_W
+                {
                     op_hover = Some(RowOpHover::Grip);
                     cursor = CursorStyle::OpenHand;
                 } else if let Some(tr) = title_rect {
@@ -559,9 +581,12 @@ impl PlaygroundView {
                         && h.rect.x < hit.rect.right()
                 })
             };
-            let start_handle =
-                range.is_some_and(|(start, end)| start < end && segment_contains(start));
-            let end_handle = range.is_some_and(|(start, end)| start < end && segment_contains(end));
+            // A view with an end date column stretches one-day events too; a view with a start
+            // column only keeps them single points.
+            let stretchable =
+                |(start, end): (i64, i64)| start < end || self.calendar_has_end_column(&block_id);
+            let start_handle = range.is_some_and(|r| stretchable(r) && segment_contains(r.0));
+            let end_handle = range.is_some_and(|r| stretchable(r) && segment_contains(r.1));
             let rtl = window.layout_direction().is_rtl();
             let at_left = lx <= hit.rect.x + 6.0;
             let at_right = lx >= hit.rect.right() - 6.0;

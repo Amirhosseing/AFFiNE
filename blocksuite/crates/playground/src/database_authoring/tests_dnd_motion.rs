@@ -475,7 +475,7 @@ fn table_row_and_column_drag_reorder_with_single_undo() {
     let r3 = hit_center(
         &|k| matches!(k, DatabaseAuthoringHitKind::EditCell { row_id, column_id, .. } if row_id == "r3" && column_id == "title"),
     );
-    let handle_x = r1.0 - 110.0;
+    let handle_x = r1.0 - 123.0;
     mouse_down(&hw, handle_x, r1.1);
     mouse_move(&hw, handle_x + 8.0, r3.1 + 14.0, true);
     hw.request_frame();

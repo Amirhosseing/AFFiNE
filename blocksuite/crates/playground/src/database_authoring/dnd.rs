@@ -126,6 +126,23 @@ impl PlaygroundView {
         Some((start, end))
     }
 
+    /// Whether the active Calendar view of `block_id` stores an end date in a column of its own.
+    pub(super) fn calendar_has_end_column(&self, block_id: &str) -> bool {
+        let Some(db) = self.database_snapshot_data(block_id) else {
+            return false;
+        };
+        let state = self.flow.database_state.state_for(block_id);
+        let view = state
+            .active_view_id
+            .as_ref()
+            .and_then(|id| db.views.iter().find(|v| v.id == *id))
+            .or_else(|| db.views.first());
+        view.is_some_and(|view| {
+            let (start, end) = database::resolve_calendar_date_columns(view, &db);
+            end.is_some_and(|end| start != Some(end))
+        })
+    }
+
     /// Edge auto-scroll helper shared by Kanban card drag and Table drag:
     /// scrolls Page `scroll_y` near viewport top/bottom (`56px`) and, when `horizontal` is
     /// true, `code_scroll_x` near block edges (`48px`).

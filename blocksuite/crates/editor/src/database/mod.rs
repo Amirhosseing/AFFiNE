@@ -2,14 +2,17 @@
 //! `BidiIsolation::LtrIsolate`, query/filter/sort/group evaluation, DST-aware
 //! calendar month layout, and Page-mode Table / Kanban / Calendar renderers.
 
+mod add_group;
 mod authoring;
 mod authoring_dispatch;
 mod authoring_id;
+mod calculate;
 mod calendar;
 mod calendar_edit;
 mod cell_editor;
 mod column_ops;
 mod cursor;
+mod date_picker;
 mod filter_sort_bar;
 mod format;
 mod group;
@@ -20,10 +23,15 @@ mod render_calendar;
 mod render_kanban;
 mod render_kanban_card;
 mod render_table;
+mod render_table_parts;
 mod render_types;
 mod row_ops;
+mod search;
 mod select_popover;
 mod sort_key;
+mod table_selection;
+mod view_action;
+mod view_config;
 mod view_tabs;
 
 use std::collections::{BTreeSet, HashMap};
@@ -37,6 +45,7 @@ pub use authoring::{
     KanbanDragState, ProgressScrubPreview, commit_column_resize, handle_authoring_key,
 };
 pub use authoring_dispatch::handle_authoring_hit;
+pub use calculate::{STAT_CALC_TYPES, compute_stat, stat_calc_label};
 pub use calendar::{
     CalendarDayLayout, CalendarEntry, CalendarMonthLayout, CalendarRangeSegment,
     CalendarVisibleRange, create_calendar_month_layout, days_from_civil,
@@ -65,8 +74,9 @@ pub use filter_sort_bar::{
 };
 pub use format::{
     BidiIsolation, column_icon_name, format_database_created_time, format_database_date,
-    format_database_number, format_database_progress, isolate_bidi, isolate_ltr,
-    resolve_rich_text_plain, resolve_rich_text_query, resolve_tag_accent, resolve_tag_color,
+    format_database_number, format_database_progress, format_number_cell, isolate_bidi,
+    isolate_ltr, resolve_rich_text_plain, resolve_rich_text_query, resolve_tag_accent,
+    resolve_tag_color,
 };
 pub use group::{DatabaseGroupBucket, group_database_rows_with_titles};
 pub use popover_overlay::{DatabasePopoverOverlay, PopoverTarget, layout_database_popover_overlay};
@@ -75,7 +85,13 @@ pub use render::{DatabaseLayoutOutput, DatabasePrim, layout_database_block};
 pub use render_calendar::resolve_calendar_display_month;
 pub use render_types::DatabaseActiveCellLayout;
 pub use row_ops::{LaneMenuState, RowMenuState, resize_calendar_event_day};
+pub use search::row_matches_search;
 pub use select_popover::{SELECT_POPOVER_MAX_HEIGHT, select_popover_max_scroll};
+pub use table_selection::{
+    DatabaseNavKey, ROW_SELECT_GUTTER_W, delete_rows, handle_navigation_key,
+};
+pub use view_action::{DatabaseViewAction, handle_view_popover_key};
+pub use view_config::set_database_view_stat_calc;
 
 /// Unified logical-to-physical horizontal coordinate mapper shared by `affine:table`
 /// and `affine:database` (`Table`, `Kanban`, and `Calendar` views).
@@ -162,6 +178,15 @@ pub struct DatabaseUiState {
     pub mobile_readonly_notice: bool,
     /// Group keys collapsed in Table view.
     pub collapsed_groups: BTreeSet<String>,
+    /// Rows checked in the Table view (`0.27.5` row selection). Zero CRDT writeback.
+    pub selected_rows: BTreeSet<String>,
+    /// Table cell `(row_id, column_id)` that keyboard navigation moves and `Enter` edits.
+    pub focused_cell: Option<(String, String)>,
+    /// Group of [`Self::focused_cell`] in a grouped Table, where a multi-select row shows in
+    /// each group of its tags. `None` stands for the first group that shows the row.
+    pub focused_group: Option<String>,
+    /// Live search query of the toolbar `Search` field. It filters the visible rows only.
+    pub search_query: String,
     /// Transient desktop/writable authoring state (column menu, in-place cell editor, toolbar
     /// panels, resize/reorder/calendar drag previews). Zero CRDT writeback until committed.
     pub authoring: DatabaseAuthoringState,
@@ -216,6 +241,10 @@ impl DatabaseFlowState {
         if entry.active_view_id.as_deref() != Some(next_id.as_str()) {
             entry.active_view_id = Some(next_id);
             entry.reveal_active_tab = true;
+            entry.selected_rows.clear();
+            entry.focused_cell = None;
+            entry.focused_group = None;
+            entry.search_query.clear();
         }
         entry.more_views_open = false;
         self.mark_dirty(block_id);
@@ -459,18 +488,32 @@ pub fn filter_and_sort_view_rows(
     data: &blocksuite_playground_doc::read::DatabaseData,
     page_titles: &std::collections::BTreeMap<String, String>,
 ) -> Vec<blocksuite_playground_doc::read::DatabaseRow> {
+    filter_search_and_sort_view_rows(view, data, page_titles, "")
+}
+
+/// [`filter_and_sort_view_rows`] that also keeps only the rows matching the toolbar search
+/// `query` (see [`row_matches_search`]). An empty query keeps every row.
+pub fn filter_search_and_sort_view_rows(
+    view: &blocksuite_playground_doc::read::DatabaseView,
+    data: &blocksuite_playground_doc::read::DatabaseData,
+    page_titles: &std::collections::BTreeMap<String, String>,
+    query: &str,
+) -> Vec<blocksuite_playground_doc::read::DatabaseRow> {
     let sort_rules = sort_key::parse_active_sort_rules(view.sort.as_ref());
-    if view.filter.is_none() && sort_rules.is_empty() {
+    let query = query.trim();
+    if view.filter.is_none() && sort_rules.is_empty() && query.is_empty() {
         return data.rows.clone();
     }
-    let filtered: Vec<&blocksuite_playground_doc::read::DatabaseRow> = match view.filter.as_ref() {
-        Some(f) => data
-            .rows
-            .iter()
-            .filter(|row| eval_database_filter_with_titles(f, data, row, page_titles))
-            .collect(),
-        None => data.rows.iter().collect(),
-    };
+    let filtered: Vec<&blocksuite_playground_doc::read::DatabaseRow> = data
+        .rows
+        .iter()
+        .filter(|row| {
+            view.filter
+                .as_ref()
+                .is_none_or(|f| eval_database_filter_with_titles(f, data, row, page_titles))
+                && row_matches_search(data, row, query, page_titles)
+        })
+        .collect();
     if sort_rules.is_empty() {
         return filtered.into_iter().cloned().collect();
     }

@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{
-    COLUMN_TYPES, InlineAxis,
+    COLUMN_TYPES, DatabaseViewAction, InlineAxis,
     authoring::{ActiveToolbarPanel, DatabaseAuthoringHit, DatabaseAuthoringHitKind},
     cell_editor::parse_date_input_ms,
     format_database_date,

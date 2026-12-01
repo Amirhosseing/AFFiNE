@@ -222,7 +222,7 @@ fn grouped_table_row_drag_left_gutter_title_click_column_menu_zero_flash_and_cal
     // 1. Grouped Table (`groupBy = col-status`, `Todo = [r3, r2, r1]`):
     //    - Plain click at `row.x + 10` (first 16 px of Title cell) opens `ActiveCellEditor`.
     //    - MouseDown on `OpenColumnMenu` does NOT open `column_menu` until `!promoted` MouseUp.
-    //    - Left-gutter drag (`row.x - 10`) reorders within `Todo` AND moves across groups to `Doing`!
+    //    - Left-gutter drag (`row.x - 23`) reorders within `Todo` AND moves across groups to `Doing`!
     let (mut doc, db_id) = build_db_doc("table", false);
     {
         let page = doc.workspace.ensure_page(HOME_PAGE_ID).unwrap();
@@ -348,7 +348,7 @@ fn grouped_table_row_drag_left_gutter_title_click_column_menu_zero_flash_and_cal
     let r3_title = hit_center(
         &|k| matches!(k, DatabaseAuthoringHitKind::EditCell { row_id, column_id, .. } if row_id == "r3" && column_id == "title"),
     );
-    let gutter_x = r1_title.0 - 110.0;
+    let gutter_x = r1_title.0 - 123.0;
     mouse_down(&hw, gutter_x, r1_title.1);
     mouse_move(&hw, gutter_x, r3_title.1 - 12.0, true);
     hw.request_frame();

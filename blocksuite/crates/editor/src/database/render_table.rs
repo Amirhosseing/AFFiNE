@@ -8,8 +8,9 @@ use crate::{
 };
 
 use super::{
-    DatabaseActiveCellLayout, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitKind,
-    DatabaseHitTarget, DatabasePopoverAnchor, InlineAxis,
+    DatabaseActiveCellLayout, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseGroupBucket,
+    DatabaseHitKind, DatabaseHitTarget, DatabasePopoverAnchor, InlineAxis,
+    calculate::render_calc_footer,
     cell_editor::{
         is_editable_column_type, prelayout_table_row_rich_cells, rich_cell_prim,
         rich_cell_prim_with_hit,
@@ -18,15 +19,16 @@ use super::{
     column_ops::{
         MIN_COLUMN_WIDTH, ResolvedTableCol, render_table_select_pills, resolve_visible_columns,
     },
-    format_database_created_time, format_database_date, format_database_number,
-    format_database_progress, group_view_rows_with_titles, isolate_ltr,
+    format_database_created_time, format_database_date, format_database_progress,
+    format_number_cell, group_view_rows_with_titles, isolate_ltr,
     render::{DatabasePrim, DbRenderCtx},
-    resolve_tag_color,
+    render_table_parts::{
+        push_focus_outline, push_header_select, push_row_select, render_group_header,
+    },
 };
 
 const HEADER_HEIGHT: f32 = 34.0;
 const ROW_HEIGHT: f32 = 34.0;
-const GROUP_HEADER_HEIGHT: f32 = 30.0;
 const PAD_X: f32 = 8.0;
 
 #[allow(clippy::type_complexity)]
@@ -72,6 +74,13 @@ pub(super) fn render_table_view(
     let mut y = top_y;
 
     let border_col = ctx.inside_border();
+    let show_calc = !ctx.mobile_readonly
+        || ctx.view.columns.iter().any(|c| {
+            c.stat_calc_type
+                .as_deref()
+                .is_some_and(|calc| calc != "none")
+        });
+    push_header_select(ctx, start_x, y, HEADER_HEIGHT, &mut authoring_hits);
     // 1. Table header row (`table/pc/header/styles.ts`: primary bg + 1px top/bottom hairlines).
     prims.push(DbRenderCtx::hairline(
         FlowRect::new(start_x, y, total_table_w, 1.0),
@@ -195,72 +204,33 @@ pub(super) fn render_table_view(
             ctx.offset_at_ms,
             ctx.page_titles,
         );
+        // A multi-select row shows in each group of its tags; only the focused group (or the
+        // first group that shows the row) outlines its focused cell.
+        let shows = |b: &&DatabaseGroupBucket, row: &str| {
+            !ctx.ui_state.collapsed_groups.contains(&b.key)
+                && b.rows.iter().any(|r| r.row_id == row)
+        };
+        let focus_group = ctx.ui_state.focused_cell.as_ref().and_then(|(row, _)| {
+            let focused = ctx.ui_state.focused_group.as_deref();
+            buckets
+                .iter()
+                .filter(|b| shows(b, row))
+                .find(|b| Some(b.key.as_str()) == focused)
+                .or_else(|| buckets.iter().find(|b| shows(b, row)))
+                .map(|b| b.key.clone())
+        });
         for bucket in buckets {
             let collapsed = ctx.ui_state.collapsed_groups.contains(&bucket.key);
-            let group_rect = FlowRect::new(start_x, y, total_table_w, GROUP_HEADER_HEIGHT);
-            prims.push(DbRenderCtx::hairline(
-                FlowRect::new(group_rect.x, group_rect.bottom() - 1.0, group_rect.w, 1.0),
-                border_col,
-            ));
-            let chev_x = if ctx.direction.is_rtl() {
-                group_rect.right() - 22.0
-            } else {
-                group_rect.x + 8.0
-            };
-            prims.push(DatabasePrim::Chevron {
-                rect: FlowRect::new(chev_x, group_rect.y + 8.0, 14.0, 14.0),
-                collapsed,
-                color: ctx.palette.icon,
-            });
-            let pill_label = format!("{} ({})", bucket.label, bucket.rows.len());
-            let (pill_bg, pill_ink) = bucket
-                .color
-                .as_deref()
-                .map_or((ctx.palette.hover, ctx.palette.text_primary), |c| {
-                    resolve_tag_color(c, ctx.theme)
-                });
-            let label_x = if ctx.direction.is_rtl() {
-                group_rect.x + 8.0
-            } else {
-                group_rect.x + 28.0
-            };
-            let label_w = (group_rect.w - 36.0).max(1.0);
-            let pill_style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px, 500.0, pill_ink);
-            let (_, pill_layout) =
-                ctx.truncate_text(&pill_label, pill_style, (label_w - 12.0).max(1.0), 20.0);
-            let pill_w = (pill_layout.content_width().ceil() + 12.0).min(label_w);
-            let pill_x = if ctx.direction.is_rtl() {
-                group_rect.right() - 28.0 - pill_w
-            } else {
-                label_x
-            };
-            prims.push(DatabasePrim::Quad {
-                rect: FlowRect::new(pill_x, group_rect.y + 5.0, pill_w, 20.0),
-                fill: Some(pill_bg),
-                border: None,
-                radius: 4.0,
-                dashed: false,
-            });
-            prims.push(DatabasePrim::Text {
-                x: pill_x + 6.0,
-                y: group_rect.y + 5.0,
-                layout: pill_layout,
-                clip: Some(FlowRect::new(
-                    pill_x + 4.0,
-                    group_rect.y + 5.0,
-                    (pill_w - 8.0).max(1.0),
-                    20.0,
-                )),
-            });
-            hits.push(DatabaseHitTarget {
-                rect: group_rect,
-                kind: DatabaseHitKind::ToggleGroup {
-                    group_key: bucket.key.clone(),
-                },
-                scrolls_x: true,
-            });
-            y += GROUP_HEADER_HEIGHT;
-
+            let focus_slot = focus_group.as_deref() == Some(bucket.key.as_str());
+            y += render_group_header(
+                ctx,
+                &bucket,
+                start_x,
+                y,
+                total_table_w,
+                &mut prims,
+                &mut hits,
+            );
             if !collapsed {
                 for row in &bucket.rows {
                     y += render_table_row(
@@ -268,6 +238,7 @@ pub(super) fn render_table_view(
                         &cols,
                         &ordered_col_indices,
                         row,
+                        focus_slot,
                         start_x,
                         y,
                         &mut prims,
@@ -275,6 +246,20 @@ pub(super) fn render_table_view(
                         &mut authoring_hits,
                         &mut popover_anchor,
                         &mut active_cell_rect,
+                    );
+                }
+                if show_calc {
+                    y += render_calc_footer(
+                        ctx,
+                        &cols,
+                        &ordered_col_indices,
+                        &bucket.rows,
+                        &bucket.key,
+                        start_x,
+                        y,
+                        &mut prims,
+                        &mut authoring_hits,
+                        &mut popover_anchor,
                     );
                 }
             }
@@ -307,6 +292,7 @@ pub(super) fn render_table_view(
                 &cols,
                 &ordered_col_indices,
                 row,
+                true,
                 start_x,
                 y,
                 &mut prims,
@@ -351,6 +337,20 @@ pub(super) fn render_table_view(
         });
         y += 30.0;
     }
+    if show_calc && ctx.view.group_by.is_none() {
+        y += render_calc_footer(
+            ctx,
+            &cols,
+            &ordered_col_indices,
+            ctx.rows,
+            "",
+            start_x,
+            y,
+            &mut prims,
+            &mut authoring_hits,
+            &mut popover_anchor,
+        );
+    }
 
     let max_scroll_x = (total_table_w + 2.0 * PAD_X - ctx.width).max(0.0).ceil();
     if max_scroll_x > 0.0
@@ -385,6 +385,7 @@ fn render_table_row(
     cols: &[ResolvedTableCol<'_>],
     ordered_col_indices: &[usize],
     row: &DatabaseRow,
+    focus_slot: bool,
     start_x: f32,
     y: f32,
     prims: &mut Vec<DatabasePrim>,
@@ -401,6 +402,17 @@ fn render_table_row(
     let (rich_layouts, row_h) =
         prelayout_table_row_rich_cells(ctx, cols, ordered_col_indices, row, ROW_HEIGHT, align);
     let border_col = ctx.inside_border();
+    let row_w = cols.iter().map(|c| c.width).sum();
+    push_row_select(
+        ctx,
+        &row.row_id,
+        start_x,
+        y,
+        row_w,
+        row_h,
+        prims,
+        authoring_hits,
+    );
     let mut cell_x = start_x;
     for (slot_idx, &c_idx) in ordered_col_indices.iter().enumerate() {
         let col = &cols[c_idx];
@@ -442,6 +454,12 @@ fn render_table_row(
         let inner_x = cell_rect.x + 8.0;
         let inner_w = (cell_rect.w - 16.0).max(1.0);
         if let Some(ed) = active_ed {
+            if col.col_type == "date" {
+                *popover_anchor = Some(DatabasePopoverAnchor {
+                    rect: cell_rect,
+                    scrolls_x: true,
+                });
+            }
             if matches!(col.col_type.as_str(), "select" | "multi-select") {
                 *popover_anchor = Some(DatabasePopoverAnchor {
                     rect: cell_rect,
@@ -640,17 +658,10 @@ fn render_table_row(
                 match col.col_type.as_str() {
                     "number" => {
                         if let Some(val) = cell_val.and_then(DatabaseCellValue::as_f64) {
-                            let fmt = col
-                                .schema
-                                .and_then(|c| c.data.get("format"))
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("number");
-                            let dec = col
-                                .schema
-                                .and_then(|c| c.data.get("decimal"))
-                                .and_then(serde_json::Value::as_u64)
-                                .map(|d| d as usize);
-                            let formatted = format_database_number(val, fmt, dec);
+                            let formatted = format_number_cell(
+                                val,
+                                col.schema.map_or(&serde_json::Value::Null, |c| &c.data),
+                            );
                             push_text(
                                 &formatted,
                                 TYPOGRAPHY.font_sm_px,
@@ -749,6 +760,9 @@ fn render_table_row(
                 kind: DatabaseHitKind::CellReadOnly,
                 scrolls_x: true,
             });
+        }
+        if focus_slot {
+            push_focus_outline(ctx, &row.row_id, &col.id, cell_rect, prims);
         }
         cell_x += col.width;
     }

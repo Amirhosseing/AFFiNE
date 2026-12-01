@@ -145,6 +145,7 @@ impl PlaygroundView {
                 DatabaseInlineTarget::SelectFilter { .. }
                     | DatabaseInlineTarget::ColumnRename { .. }
                     | DatabaseInlineTarget::FilterValue { .. }
+                    | DatabaseInlineTarget::ViewField { .. }
             )
         }) else {
             return Vec::new();
@@ -231,10 +232,11 @@ impl PlaygroundView {
             || a.column_menu.is_some()
             || a.row_menu.is_some()
             || a.lane_menu.is_some()
+            || a.calc_menu.is_some()
             || a.toolbar_panel.is_some()
             || a.active_cell
                 .as_ref()
-                .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select"))
+                .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select" | "date"))
     }
 
     /// Close any pending `RecordPeek` and start in-place title editing on the Calendar event

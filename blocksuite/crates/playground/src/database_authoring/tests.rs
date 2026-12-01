@@ -153,7 +153,7 @@ pub(super) fn build_e2e_database_doc() -> (DocState, String) {
     (doc, db_id)
 }
 
-fn key_event(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> KeyDownEvent {
+pub(super) fn key_event(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> KeyDownEvent {
     KeyDownEvent {
         keystroke: Keystroke {
             modifiers,
@@ -165,7 +165,7 @@ fn key_event(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> KeyDown
     }
 }
 
-fn undo_modifiers() -> Modifiers {
+pub(super) fn undo_modifiers() -> Modifiers {
     if cfg!(target_os = "macos") {
         Modifiers {
             platform: true,
@@ -179,7 +179,7 @@ fn undo_modifiers() -> Modifiers {
     }
 }
 
-fn read_db(view: &PlaygroundView, db_id: &str) -> DatabaseData {
+pub(super) fn read_db(view: &PlaygroundView, db_id: &str) -> DatabaseData {
     let snap = view.snapshot.as_ref().expect("snapshot");
     let BlockContent::Database(db) = &snap.block(db_id).expect("db").content else {
         panic!("expected database");
@@ -187,7 +187,7 @@ fn read_db(view: &PlaygroundView, db_id: &str) -> DatabaseData {
     db.clone()
 }
 
-fn screen_pt_for_auth_hit(
+pub(super) fn screen_pt_for_auth_hit(
     view: &PlaygroundView,
     window: &ui::Window,
     db_id: &str,
@@ -227,7 +227,7 @@ fn screen_pt_for_auth_hit(
     )
 }
 
-fn screen_pt_for_db_hit(
+pub(super) fn screen_pt_for_db_hit(
     view: &PlaygroundView,
     window: &ui::Window,
     db_id: &str,

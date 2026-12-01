@@ -1,7 +1,7 @@
 //! Keyboard navigation, control-key routing, and snapshot reconciliation for
 //! [`PlaygroundView`]'s database authoring controller.
 
-use blocksuite_editor::database::{self, DatabaseAuthoringKey};
+use blocksuite_editor::database::{self, DatabaseAuthoringKey, DatabaseNavKey};
 use blocksuite_playground_doc::read::{BlockContent, DatabaseCellValue};
 use ui::{Context, KeyDownEvent, Window};
 
@@ -66,6 +66,12 @@ impl PlaygroundView {
                 a.input.select_all();
                 None
             });
+        }
+        if self.database_input.is_none()
+            && let Some(nav) = navigation_key(key, m.shift)
+            && self.database_navigation_ready(&block_id)
+        {
+            return self.dispatch_database_navigation(&block_id, nav, window, cx);
         }
         if matches!(
             key,
@@ -141,16 +147,28 @@ impl PlaygroundView {
                 return false;
             };
             let _ = page.stop_capturing();
-            let res = database::handle_authoring_key(
+            let res = match database::handle_view_popover_key(
                 page,
                 &mut self.flow.database_state,
                 block_id,
                 &db_data,
-                &self.page_titles,
-                key,
+                &key,
                 &offset_at,
                 now_ms,
-            );
+            ) {
+                Ok(Some(res)) => Ok(res),
+                Ok(None) => database::handle_authoring_key(
+                    page,
+                    &mut self.flow.database_state,
+                    block_id,
+                    &db_data,
+                    &self.page_titles,
+                    key,
+                    &offset_at,
+                    now_ms,
+                ),
+                Err(err) => Err(err),
+            };
             let _ = page.stop_capturing();
             res
         };
@@ -167,11 +185,93 @@ impl PlaygroundView {
         }
     }
 
+    /// Whether `block_id` has a focused Table cell or checked rows and no popover that takes
+    /// the keys first.
+    fn database_navigation_ready(&self, block_id: &str) -> bool {
+        let st = self.flow.database_state.state_for(block_id);
+        let a = &st.authoring;
+        self.flow.database_state.has_table_focus(block_id)
+            && !st.more_views_open
+            && a.column_menu.is_none()
+            && a.row_menu.is_none()
+            && a.lane_menu.is_none()
+            && a.calc_menu.is_none()
+            && a.active_cell.is_none()
+            && a.toolbar_panel.is_none()
+    }
+
+    /// Run a navigation key on the focused Table cell of `block_id` (see
+    /// [`database::handle_navigation_key`]); `Enter` opens the inline editor of the cell.
+    fn dispatch_database_navigation(
+        &mut self,
+        block_id: &str,
+        key: DatabaseNavKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(db_data) = self.database_snapshot_data(block_id) else {
+            return false;
+        };
+        let now_ms = self.now_ms(cx) as u64;
+        let offset_at = self.utc_offset_resolver();
+        let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
+        let outcome = {
+            let Some(page) = self
+                .page_id
+                .as_deref()
+                .and_then(|id| self.state.workspace.page_mut(id))
+            else {
+                return false;
+            };
+            let _ = page.stop_capturing();
+            let res = database::handle_navigation_key(
+                page,
+                &mut self.flow.database_state,
+                block_id,
+                &db_data,
+                &self.page_titles,
+                key,
+                &offset_at,
+                now_ms,
+            );
+            let _ = page.stop_capturing();
+            res
+        };
+        let Ok(res) = outcome else {
+            return false;
+        };
+        self.flow
+            .database_state
+            .follow_active_cell(block_id, &db_data, None);
+        if res.doc_mutated {
+            self.sync_after_database_mutation(before_sv, cx);
+        } else {
+            cx.notify();
+        }
+        self.sync_database_authoring_input(Some(window), cx);
+        res.handled
+    }
+
+    /// Keep only the checked rows and the focused cell that the Table `block_id` still shows
+    /// (see [`database::DatabaseFlowState::prune_row_selection`]).
+    pub(super) fn prune_database_row_selection(&mut self, block_id: &str) {
+        if let Some(db) = self.database_snapshot_data(block_id) {
+            let offset_at = self.utc_offset_resolver();
+            self.flow.database_state.prune_row_selection(
+                block_id,
+                &db,
+                &self.page_titles,
+                &offset_at,
+            );
+        }
+    }
+
     /// Reconcile open database authoring popovers and `self.database_input` after a snapshot
     /// refresh (Undo/Redo or remote collaborator edit).
     pub(crate) fn sync_database_authoring_from_snapshot(&mut self) {
         let states = self.flow.database_state.states();
         let block_ids: Vec<String> = states.map(|(id, _)| id.clone()).collect();
+        let offset_at = self.utc_offset_resolver();
         for bid in block_ids {
             let db_opt = self
                 .snapshot
@@ -182,6 +282,7 @@ impl PlaygroundView {
                     _ => None,
                 });
             let Some(db) = db_opt else {
+                self.flow.database_state.clear_table_focus(&bid);
                 let a = self.flow.database_state.authoring_mut(&bid);
                 a.dismiss_popovers();
                 a.calendar_drag = None;
@@ -190,6 +291,9 @@ impl PlaygroundView {
                 a.progress_preview = None;
                 continue;
             };
+            self.flow
+                .database_state
+                .prune_row_selection(&bid, &db, &self.page_titles, &offset_at);
             let a = self.flow.database_state.authoring_mut(&bid);
             if let Some(cm) = &a.column_menu
                 && cm.column_id != "title"
@@ -264,4 +368,20 @@ impl PlaygroundView {
         }
         self.database_input = Some(session);
     }
+}
+
+/// The Table navigation key that `key` (with `shift`) stands for.
+fn navigation_key(key: &str, shift: bool) -> Option<DatabaseNavKey> {
+    Some(match key {
+        "up" => DatabaseNavKey::Up,
+        "down" => DatabaseNavKey::Down,
+        "left" => DatabaseNavKey::Left,
+        "right" => DatabaseNavKey::Right,
+        "tab" if shift => DatabaseNavKey::ShiftTab,
+        "tab" => DatabaseNavKey::Tab,
+        "enter" => DatabaseNavKey::Enter,
+        "backspace" | "delete" => DatabaseNavKey::Delete,
+        "escape" => DatabaseNavKey::Escape,
+        _ => return None,
+    })
 }

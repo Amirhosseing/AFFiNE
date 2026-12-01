@@ -324,3 +324,76 @@ fn record_add_property_creates_the_chosen_type_in_one_undo_step() {
         assert!(f.sheet_open());
     }
 }
+
+#[test]
+fn record_date_field_opens_the_month_picker_above_the_peek_and_writes_a_pick() {
+    use DatabaseAuthoringHitKind as Hit;
+    use blocksuite_editor::database::DatabaseViewAction;
+    let f = Fixture::open();
+    f.click(f.capsule, 1);
+    assert!(f.sheet_open());
+    let due = || {
+        f.update(|v, _, _| {
+            v.database_snapshot_data(&f.db_id)
+                .unwrap()
+                .cells
+                .get(&("r1".into(), "c-due".into()))
+                .and_then(DatabaseCellValue::as_i64)
+        })
+    };
+    let original = due().expect("r1 has a due date");
+    let open_picker = || {
+        let field = f.update(|v, w, _| v.record_value_rect(RecordSlot::Field("c-due"), w).unwrap());
+        f.click(point(px(field.x + 20.0), px(field.y + field.h * 0.5)), 1);
+    };
+    // (day index, screen point) of the picker's day cells; empty when no picker is shown.
+    let days = || {
+        f.update(|v, w, _| {
+            let Some((_, panel)) = v.database_popover_overlay(&v.flow_layout().unwrap(), w) else {
+                return Vec::new();
+            };
+            panel
+                .hits
+                .iter()
+                .filter_map(|h| match h.kind {
+                    Hit::View(DatabaseViewAction::DatePickerPick { day_index }) => Some((
+                        day_index,
+                        point(px(h.rect.x + h.rect.w * 0.5), px(h.rect.y + h.rect.h * 0.5)),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // 1. A press on the `Date` value opens the month grid, painted above the peek.
+    open_picker();
+    let grid = days();
+    assert_eq!(grid.len(), 42, "a 7 × 6 day grid");
+    let peek = f.snapshot_bounds("overlay.database_record_sheet").unwrap();
+    let popover = f
+        .snapshot_bounds("overlay.database_popover")
+        .expect("the picker paints above the peek");
+    assert!(popover.origin.y >= peek.origin.y);
+
+    // 2. A pick writes the day and leaves the peek open; one undo restores the date.
+    let (day, at) = grid[grid.len() - 1];
+    f.click(at, 1);
+    let picked = due().unwrap();
+    let local_day = f.update(|v, _, _| {
+        blocksuite_editor::database::local_day_index(picked, &v.utc_offset_resolver())
+    });
+    assert_eq!(local_day, day);
+    assert!(f.sheet_open());
+    assert!(days().is_empty(), "a pick closes the picker");
+    f.undo_once();
+    assert_eq!(due(), Some(original));
+
+    // 3. A press outside the picker closes only the picker.
+    open_picker();
+    assert!(!days().is_empty());
+    f.click(point(px(6.0), px(814.0)), 1);
+    assert!(days().is_empty());
+    assert!(f.sheet_open(), "the peek stays open");
+    assert_eq!(due(), Some(original));
+}

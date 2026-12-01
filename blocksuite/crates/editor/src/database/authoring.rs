@@ -70,6 +70,10 @@ pub enum ActiveToolbarPanel {
     Properties,
     NewView,
     NewProperty,
+    /// Live row search field (`0.27.5` toolbar `Search`).
+    Search,
+    /// Name field of a new Kanban group (`+ Add Group`).
+    AddGroup,
 }
 
 /// Transient draft rule inside the Filter panel before clicking Apply.
@@ -116,6 +120,8 @@ pub struct DatabaseAuthoringState {
     pub progress_preview: Option<ProgressScrubPreview>,
     pub active_cell: Option<ActiveCellEditor>,
     pub option_menu: Option<String>,
+    /// Name of the option when its menu opened: a typed name differs from it.
+    pub option_menu_name: String,
     pub select_scroll_y: f32,
     pub toolbar_scroll_y: f32,
     pub toolbar_panel: Option<ActiveToolbarPanel>,
@@ -123,6 +129,12 @@ pub struct DatabaseAuthoringState {
     pub calendar_drag: Option<CalendarDragState>,
     pub calendar_resize_end: Option<bool>,
     pub kanban_drag: Option<KanbanDragState>,
+    /// Month `(year, month 1..=12)` the open `Date` picker shows; `None` follows the cell value.
+    pub date_picker_month: Option<(i32, u32)>,
+    /// `(column_id, group_key)` of the footer `Calculate` cell whose menu is open.
+    pub calc_menu: Option<(String, String)>,
+    /// Name typed into the `+ Add Group` field.
+    pub group_name_draft: String,
 }
 
 impl DatabaseAuthoringState {
@@ -135,6 +147,9 @@ impl DatabaseAuthoringState {
         self.select_scroll_y = 0.0;
         self.toolbar_scroll_y = 0.0;
         self.toolbar_panel = None;
+        self.date_picker_month = None;
+        self.calc_menu = None;
+        self.group_name_draft.clear();
     }
 }
 
@@ -306,6 +321,7 @@ pub enum DatabaseAuthoringHitKind {
     },
     KanbanLaneCards {
         column_id: String,
+        bucket_key: String,
         rows: Vec<String>,
         delete: bool,
     },
@@ -314,6 +330,7 @@ pub enum DatabaseAuthoringHitKind {
         day_index: i64,
         is_end: bool,
     },
+    View(super::DatabaseViewAction),
 }
 
 /// One positioned authoring hit target in block-local coordinates.
@@ -964,6 +981,136 @@ mod tests {
     }
 
     #[test]
+    fn option_color_swatch_keeps_a_peer_rename_while_save_name_writes_the_typed_name() {
+        use DatabaseAuthoringHitKind as Hit;
+        let (mut local, id) = seed_editor_db();
+        local.stop_capturing().unwrap();
+        let mut peer = PageDocSession::new("page-ed-auth", 8).unwrap();
+        peer.apply_remote_update_v1(&local.encode_update_v1().unwrap())
+            .unwrap();
+        let option = |page: &PageDocSession| {
+            let db = snap_db(page, &id);
+            let col = db.columns.iter().find(|c| c.id == "c-status").unwrap();
+            let o = col
+                .select_options()
+                .into_iter()
+                .find(|o| o.id == "s-todo")
+                .unwrap();
+            (o.value, o.color)
+        };
+        let mut state = DatabaseFlowState::default();
+        let open_menu = |page: &mut PageDocSession, state: &mut DatabaseFlowState| {
+            let data = snap_db(page, &id);
+            for kind in [
+                Hit::EditCell {
+                    row_id: "r1".into(),
+                    column_id: "c-status".into(),
+                    col_type: "select".into(),
+                },
+                Hit::SelectOptionMenu {
+                    option_id: "s-todo".into(),
+                },
+            ] {
+                let hit = DatabaseAuthoringHit {
+                    kind,
+                    rect: FlowRect::new(0.0, 0.0, 10.0, 10.0),
+                    scrolls_x: false,
+                };
+                handle_authoring_hit(page, state, &id, &data, &hit, 0.0, &|_| 0, 10).unwrap();
+            }
+        };
+        let click = |page: &mut PageDocSession, state: &mut DatabaseFlowState, kind| {
+            let data = snap_db(page, &id);
+            let hit = DatabaseAuthoringHit {
+                kind,
+                rect: FlowRect::new(0.0, 0.0, 10.0, 10.0),
+                scrolls_x: false,
+            };
+            handle_authoring_hit(page, state, &id, &data, &hit, 0.0, &|_| 0, 20).unwrap()
+        };
+        // 1. The menu opens on `Todo`; a peer renames the option before the swatch click.
+        open_menu(&mut local, &mut state);
+        let before = peer.encode_state_vector_v1().unwrap();
+        peer.upsert_database_select_option(
+            &id,
+            "c-status",
+            "s-todo",
+            "Peer name",
+            "var(--affine-tag-blue)",
+            15,
+        )
+        .unwrap();
+        local
+            .apply_remote_update_v1(&peer.encode_diff_v1(&before).unwrap())
+            .unwrap();
+        let red = "var(--affine-tag-red)".to_string();
+        assert!(
+            click(
+                &mut local,
+                &mut state,
+                Hit::SelectSaveOption {
+                    color: Some(red.clone())
+                }
+            )
+            .doc_mutated
+        );
+        assert_eq!(option(&local), ("Peer name".to_string(), red));
+        // 2. A typed name goes out with a swatch color, and `Save name` keeps the live color.
+        let green = "var(--affine-tag-green)".to_string();
+        for (typed, color, expected) in [
+            ("Ready", Some(green.clone()), ("Ready", green.clone())),
+            ("Typed", None, ("Typed", green.clone())),
+        ] {
+            open_menu(&mut local, &mut state);
+            if let Some(ed) = state.authoring_mut(&id).active_cell.as_mut() {
+                ed.select_filter = typed.into();
+            }
+            assert!(click(&mut local, &mut state, Hit::SelectSaveOption { color }).doc_mutated);
+            assert_eq!(option(&local), (expected.0.to_string(), expected.1));
+        }
+    }
+
+    #[test]
+    fn ungroup_of_a_multi_select_lane_removes_only_that_tag_in_one_undo_step() {
+        use DatabaseAuthoringHitKind as Hit;
+        let (mut page, id) = seed_editor_db();
+        let tags = |db: &DatabaseData| {
+            db.cells
+                .get(&("r1".to_string(), "c-tags".to_string()))
+                .map(|v| v.as_string_list())
+                .unwrap_or_default()
+        };
+        page.set_database_cell_value(
+            &id,
+            "r1",
+            "c-tags",
+            DatabaseCellSpec::MultiSelect(vec!["t-ui".into(), "t-x".into()]),
+            50,
+        )
+        .unwrap();
+        page.stop_capturing().unwrap();
+        let before = snap_db(&page, &id);
+        let hit = DatabaseAuthoringHit {
+            kind: Hit::KanbanLaneCards {
+                column_id: "c-tags".into(),
+                bucket_key: "t-ui".into(),
+                rows: vec!["r1".into()],
+                delete: false,
+            },
+            rect: FlowRect::new(0.0, 0.0, 100.0, 24.0),
+            scrolls_x: false,
+        };
+        let mut state = DatabaseFlowState::default();
+        let result =
+            handle_authoring_hit(&mut page, &mut state, &id, &before, &hit, 0.0, &|_| 0, 100)
+                .unwrap();
+        assert!(result.doc_mutated);
+        assert_eq!(tags(&snap_db(&page, &id)), ["t-x"]);
+        page.undo().unwrap();
+        assert_eq!(tags(&snap_db(&page, &id)), ["t-ui", "t-x"]);
+    }
+
+    #[test]
     fn view_and_lane_actions_and_chip_removal_are_isolated_undo_steps() {
         use DatabaseAuthoringHitKind as Hit;
         use blocksuite_playground_doc::read::DatabaseViewMode;
@@ -997,11 +1144,13 @@ mod tests {
             },
             Hit::KanbanLaneCards {
                 column_id: "c-status".into(),
+                bucket_key: "s-todo".into(),
                 rows: vec!["r1".into(), "r2".into()],
                 delete: false,
             },
             Hit::KanbanLaneCards {
                 column_id: "c-status".into(),
+                bucket_key: "s-todo".into(),
                 rows: vec!["r1".into(), "r2".into()],
                 delete: true,
             },

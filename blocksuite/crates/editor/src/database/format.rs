@@ -30,6 +30,20 @@ pub fn isolate_ltr(text: &str) -> String {
     format!("\u{2066}{text}\u{2069}")
 }
 
+/// Format the `number` cell `value` with the `format` and `decimal` settings of its column
+/// `data`, as every view shows it.
+pub fn format_number_cell(value: f64, data: &serde_json::Value) -> String {
+    let format = data
+        .get("format")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("number");
+    let decimals = data
+        .get("decimal")
+        .and_then(serde_json::Value::as_u64)
+        .map(|d| d as usize);
+    format_database_number(value, format, decimals)
+}
+
 /// Format a numeric database cell matching `0.27.5` `property-presets/number/utils/formatter.ts`,
 /// wrapped in `BidiIsolation::LtrIsolate`.
 pub fn format_database_number(value: f64, format: &str, decimals: Option<usize>) -> String {

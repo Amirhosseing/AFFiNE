@@ -14,7 +14,7 @@ use super::{
         is_editable_column_type, kanban_active_rich_cell_from_laid, layout_rich_cell_sized,
         rich_cell_prim,
     },
-    format_database_date, format_database_number, format_database_progress,
+    format_database_date, format_database_progress, format_number_cell,
     render::{DatabasePrim, DbRenderCtx},
     resolve_rich_text_plain, resolve_tag_color,
 };
@@ -158,20 +158,10 @@ fn collect_kanban_card_props(
             }
             "number" => {
                 if let Some(n) = val.as_f64() {
-                    let fmt = col
-                        .data
-                        .get("format")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("number");
-                    let dec = col
-                        .data
-                        .get("decimal")
-                        .and_then(serde_json::Value::as_u64)
-                        .map(|d| d as usize);
                     prop_lines.push(KanbanProp::Text {
                         col_id: col.id.clone(),
                         col_type: col.column_type.clone(),
-                        text: format_database_number(n, fmt, dec),
+                        text: format_number_cell(n, &col.data),
                     });
                 }
             }
@@ -618,6 +608,12 @@ pub(super) fn render_kanban_card(
                     .as_ref()
                     .filter(|e| e.row_id == row.row_id && e.column_id == col_id);
                 if let Some(ed) = active_ed {
+                    if col_type == "date" {
+                        *popover_anchor = Some(DatabasePopoverAnchor {
+                            rect: prop_rect,
+                            scrolls_x: true,
+                        });
+                    }
                     if matches!(col_type.as_str(), "select" | "multi-select") {
                         *popover_anchor = Some(DatabasePopoverAnchor {
                             rect: prop_rect,

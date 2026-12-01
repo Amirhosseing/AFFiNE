@@ -8,6 +8,7 @@ mod geometry;
 mod hover;
 mod hover_ops;
 mod inline;
+mod inline_splice;
 mod keys;
 mod paint;
 mod paint_dnd;
@@ -42,7 +43,15 @@ mod tests_record_peek_edit;
 #[cfg(test)]
 mod tests_row_edit_and_popover_hover;
 #[cfg(test)]
+mod tests_row_selection_scope;
+#[cfg(test)]
 mod tests_scalar_edgeless_calendar;
+#[cfg(test)]
+mod tests_sideways_scroll_controls;
+#[cfg(test)]
+mod tests_view_controls;
+#[cfg(test)]
+mod tests_view_controls_board;
 #[cfg(test)]
 mod tests_view_state_layout_reuse;
 
@@ -124,12 +133,14 @@ impl PlaygroundView {
             .cloned()
             .collect();
         for id in ids {
+            changed |= self.flow.database_state.clear_table_focus(&id);
             let st = self.flow.database_state.state_for(&id);
             let a = &st.authoring;
             if st.more_views_open
                 || a.column_menu.is_some()
                 || a.row_menu.is_some()
                 || a.lane_menu.is_some()
+                || a.calc_menu.is_some()
                 || a.active_cell.is_some()
                 || a.toolbar_panel.is_some()
                 || a.calendar_drag.is_some()
@@ -291,6 +302,19 @@ impl PlaygroundView {
                 h.rect.contains(test_x, local_y)
             })
             .cloned();
+        // A second press counts as a double click only on the cell of the first press.
+        let press_cell = hit.as_ref().and_then(|h| match &h.kind {
+            DatabaseAuthoringHitKind::EditCell {
+                row_id, column_id, ..
+            } => Some((block_id.to_string(), row_id.clone(), column_id.clone())),
+            DatabaseAuthoringHitKind::CalendarDragEventStart { row_id, .. } => {
+                Some((block_id.to_string(), row_id.clone(), "title".to_string()))
+            }
+            _ => None,
+        });
+        let same_cell = press_cell.is_some() && self.database_hover.last_press_cell == press_cell;
+        let click_count = if same_cell { click_count } else { 1 };
+        self.database_hover.last_press_cell = press_cell;
 
         let (pos_x, pos_y) = window
             .as_deref()
@@ -331,6 +355,7 @@ impl PlaygroundView {
             if st.authoring.column_menu.is_some()
                 || st.authoring.row_menu.is_some()
                 || st.authoring.lane_menu.is_some()
+                || st.authoring.calc_menu.is_some()
                 || st.authoring.active_cell.is_some()
                 || st.authoring.toolbar_panel.is_some()
             {
@@ -584,9 +609,15 @@ impl PlaygroundView {
         };
         match outcome {
             Ok(res) if res.handled => {
+                let group = self.table_group_at(block_id, hit.rect.y + 1.0);
+                self.flow
+                    .database_state
+                    .follow_active_cell(block_id, &db_data, group.as_deref());
                 let mut window = window;
                 if self.database_block_has_popover(block_id) {
+                    // The control under the pointer can change size once its popover opens.
                     self.overlays.hide_hover();
+                    self.database_hover.target = None;
                 }
                 if let Some(w) = window.as_deref_mut() {
                     self.editor_focus.focus(w, cx);

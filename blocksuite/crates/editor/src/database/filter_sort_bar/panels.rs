@@ -9,7 +9,7 @@ use crate::{
 
 use super::{
     ActiveToolbarPanel, COLUMN_TYPES, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabasePrim,
-    DbRenderCtx, parse_sort_rules,
+    DatabaseViewAction, DbRenderCtx, parse_sort_rules,
 };
 
 pub(super) fn column_name_for<'a>(view_cols: &'a [DatabaseColumn], col_id: &'a str) -> &'a str {
@@ -48,12 +48,24 @@ pub(super) fn toolbar_buttons<'a>(
         ),
         None => "Group by".to_string(),
     };
+    let query = ctx.ui_state.search_query.trim();
+    let search_label = if query.is_empty() {
+        "Search".to_string()
+    } else {
+        format!("Search: {query}")
+    };
     let mut out = vec![(
+        ActiveToolbarPanel::Search,
+        search_label,
+        !query.is_empty(),
+        DatabaseAuthoringHitKind::View(DatabaseViewAction::ToggleSearch),
+    )];
+    out.push((
         ActiveToolbarPanel::Filter,
         filter_label,
         filter_count > 0,
         DatabaseAuthoringHitKind::ToolbarToggleFilter,
-    )];
+    ));
     if view.mode != DatabaseViewMode::Calendar {
         out.push((
             ActiveToolbarPanel::Sort,

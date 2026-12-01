@@ -74,6 +74,7 @@ pub fn database_authoring_hit_cursor(
         | DatabaseAuthoringHitKind::OpenRowPeek { .. }
         | DatabaseAuthoringHitKind::SwitchView { .. } => CursorStyle::PointingHand,
         DatabaseAuthoringHitKind::AddColumn
+        | DatabaseAuthoringHitKind::View(_)
         | DatabaseAuthoringHitKind::CreateProperty { .. }
         | DatabaseAuthoringHitKind::ToolbarProperties
         | DatabaseAuthoringHitKind::SetColumnHidden { .. }

@@ -272,6 +272,7 @@ pub(super) fn render_lane_menu_at(
             IconPaint::named(if delete { "DeleteIcon" } else { "GroupByIcon" }),
             DatabaseAuthoringHitKind::KanbanLaneCards {
                 column_id: menu.column_id.clone(),
+                bucket_key: menu.bucket_key.clone(),
                 rows: rows.clone(),
                 delete,
             },
@@ -469,13 +470,28 @@ pub(super) fn handle_lane_menu_action(
         }
         DatabaseAuthoringHitKind::KanbanLaneCards {
             column_id,
+            bucket_key,
             rows,
             delete,
         } => {
+            // `0.27.5` `removeFromGroup`: a multi-select lane drops only its own tag.
+            let multi = data
+                .columns
+                .iter()
+                .any(|c| c.id == *column_id && c.column_type == "multi-select");
             let commit = page.structural_edit(now_ms, |page| {
                 for row in rows {
                     if *delete {
                         page.delete_database_row(block_id, row, now_ms)?;
+                    } else if multi {
+                        page.move_database_multi_select_group(
+                            block_id,
+                            row,
+                            column_id,
+                            Some(bucket_key.as_str()),
+                            None,
+                            now_ms,
+                        )?;
                     } else {
                         page.set_database_cell_value(
                             block_id,

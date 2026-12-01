@@ -9,7 +9,9 @@ use crate::{
 
 use super::{
     DatabaseActiveCellLayout, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitTarget,
-    DatabasePopoverAnchor, InlineAxis, group_view_rows_with_titles,
+    DatabasePopoverAnchor, InlineAxis,
+    add_group::{ADD_GROUP_W, can_add_group, push_add_group_button},
+    group_view_rows_with_titles,
     render::{DatabasePrim, DbRenderCtx},
     render_kanban_card::render_kanban_card,
     resolve_effective_group_by, resolve_tag_color,
@@ -85,9 +87,16 @@ pub(super) fn render_kanban_view(
         ctx.page_titles,
     );
     let lane_count = buckets.len().max(1);
-    let total_kanban_w =
-        lane_count as f32 * LANE_WIDTH + lane_count.saturating_sub(1) as f32 * LANE_GAP;
-    let axis = InlineAxis::new(ctx.direction, total_kanban_w);
+    let add_group = can_add_group(ctx, &group_by);
+    let add_group_w = if add_group {
+        ADD_GROUP_W + LANE_GAP
+    } else {
+        0.0
+    };
+    let total_kanban_w = lane_count as f32 * LANE_WIDTH
+        + lane_count.saturating_sub(1) as f32 * LANE_GAP
+        + add_group_w;
+    let axis = InlineAxis::new(ctx.direction, total_kanban_w - add_group_w);
     let ordered_lanes = axis.order_indices(buckets.len());
 
     // Visible card properties ordered by `view.columns` first, then remaining schema columns
@@ -107,6 +116,10 @@ pub(super) fn render_kanban_view(
     } else {
         PAD_X
     };
+    if add_group && ctx.direction.is_rtl() {
+        push_add_group_button(ctx, lane_x, top_y + 6.0, &mut prims, &mut authoring_hits);
+        lane_x += add_group_w;
+    }
 
     for &b_idx in &ordered_lanes {
         let bucket = &buckets[b_idx];
@@ -341,6 +354,9 @@ pub(super) fn render_kanban_view(
         lane_x += LANE_WIDTH + LANE_GAP;
     }
 
+    if add_group && !ctx.direction.is_rtl() {
+        push_add_group_button(ctx, lane_x, top_y + 6.0, &mut prims, &mut authoring_hits);
+    }
     let max_scroll_x = (total_kanban_w + 2.0 * PAD_X - ctx.width).max(0.0).ceil();
     (
         max_lane_h,

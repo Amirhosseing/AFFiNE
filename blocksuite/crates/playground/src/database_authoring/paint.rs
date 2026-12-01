@@ -467,6 +467,35 @@ impl PlaygroundView {
         let palette = self.theme.palette();
         let mut out = Vec::new();
 
+        // Over a record peek, a press outside the popover closes only the popover, never the peek.
+        if self.database_record_sheet.is_some() {
+            out.push(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        ui::MouseButton::Left,
+                        cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
+                            if let Some(block) = this
+                                .database_record_sheet
+                                .as_ref()
+                                .map(|s| s.block_id.clone())
+                            {
+                                this.flow
+                                    .database_state
+                                    .authoring_mut(&block)
+                                    .dismiss_popovers();
+                                this.sync_database_authoring_input(Some(window), cx);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         // Snapshot anchor + pointer shield so clicks inside the popover (or its open submenu)
         // never fall through to underlying block horizontal scrollbars or page controls.
         for (idx, rect) in [Some(bounds), overlay.submenu_bounds]

@@ -14,11 +14,11 @@ use crate::{
 };
 
 use super::{
-    DatabaseUiState,
+    ActiveToolbarPanel, DatabaseUiState, add_group,
     authoring::{DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabasePopoverAnchor},
-    column_ops, eval_database_filter_with_titles, filter_sort_bar,
+    calculate, column_ops, date_picker, eval_database_filter_with_titles, filter_sort_bar,
     render::{DatabasePrim, DbRenderCtx},
-    select_popover, sort_database_rows_with_titles,
+    search, select_popover, sort_database_rows_with_titles,
     view_tabs::tab_label_for,
 };
 
@@ -97,16 +97,16 @@ pub fn layout_database_popover_overlay(
     window: &Window,
 ) -> Option<DatabasePopoverOverlay> {
     let auth = &ui_state.authoring;
-    let has_select = !mobile_readonly
-        && auth
-            .active_cell
-            .as_ref()
-            .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select"));
+    let has_cell_popover = auth
+        .active_cell
+        .as_ref()
+        .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select" | "date"));
     let has_writable_popover = !mobile_readonly
         && (auth.column_menu.is_some()
             || auth.row_menu.is_some()
             || auth.lane_menu.is_some()
-            || has_select
+            || auth.calc_menu.is_some()
+            || has_cell_popover
             || auth.toolbar_panel.is_some());
     let has_more_views = !form_factor.is_touch_form_factor() && ui_state.more_views_open;
     if !has_writable_popover && !has_more_views {
@@ -140,6 +140,7 @@ pub fn layout_database_popover_overlay(
         data,
         view: active_view,
         rows: &ordered_rows,
+        selectable_rows: &[],
         ui_state,
         theme,
         palette,
@@ -176,6 +177,17 @@ pub fn layout_database_popover_overlay(
 
     let mut prims = Vec::new();
     let mut hits = Vec::new();
+    let place = |size: (f32, f32)| {
+        place_popover(
+            anchor_screen,
+            size,
+            viewport,
+            Placement::BelowStart,
+            4.0,
+            8.0,
+        )
+        .rect
+    };
 
     let (bounds, submenu_bounds, text_input_rect) = if !mobile_readonly
         && let Some(menu) = &auth.column_menu
@@ -240,6 +252,24 @@ pub fn layout_database_popover_overlay(
         let input_rect =
             select_popover::render_select_popover_at(&ctx, ed, placed.rect, &mut prims, &mut hits);
         (placed.rect, None, input_rect)
+    } else if !mobile_readonly
+        && let Some(ed) = auth.active_cell.as_ref().filter(|e| e.col_type == "date")
+    {
+        let placed = place(date_picker::measure_date_picker());
+        date_picker::render_date_picker_at(&ctx, ed, placed, &mut prims, &mut hits);
+        (placed, None, None)
+    } else if !mobile_readonly && let Some((column_id, _)) = &auth.calc_menu {
+        let placed = place(calculate::measure_calc_menu(&ctx, column_id));
+        calculate::render_calc_menu_at(&ctx, column_id, placed, &mut prims, &mut hits);
+        (placed, None, None)
+    } else if !mobile_readonly && auth.toolbar_panel == Some(ActiveToolbarPanel::Search) {
+        let placed = place(search::measure_search_panel());
+        let field = search::render_search_panel_at(&ctx, placed, &mut prims, &mut hits);
+        (placed, None, Some(field))
+    } else if !mobile_readonly && auth.toolbar_panel == Some(ActiveToolbarPanel::AddGroup) {
+        let placed = place(add_group::measure_add_group_panel());
+        let field = add_group::render_add_group_panel_at(&ctx, placed, &mut prims, &mut hits);
+        (placed, None, Some(field))
     } else if !mobile_readonly && let Some(panel) = auth.toolbar_panel {
         let size = filter_sort_bar::measure_toolbar_panel_size(&ctx, active_view, panel);
         let placed = place_popover(

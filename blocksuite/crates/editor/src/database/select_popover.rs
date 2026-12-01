@@ -576,7 +576,15 @@ pub(super) fn save_option(
             .find(|c| c.id == ed.column_id)
             .and_then(|c| c.select_options().into_iter().find(|o| o.id == *id))
     {
-        let label = ed.select_filter.trim();
+        // A color swatch on an untyped name writes only the color: the name stays the live
+        // one, so a peer's rename that arrived while the menu was open survives. A typed name
+        // goes out with the swatch color, or with the live color on `Enter` / `Save name`.
+        let name_typed = ed.select_filter.trim() != auth.option_menu_name.trim();
+        let label = if color.is_some() && !name_typed {
+            opt.value.as_str()
+        } else {
+            ed.select_filter.trim()
+        };
         let color = color.unwrap_or(&opt.color);
         if !label.is_empty() && (label != opt.value || color != opt.color) {
             mutated = page

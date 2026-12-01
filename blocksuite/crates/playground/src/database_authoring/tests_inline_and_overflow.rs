@@ -643,7 +643,7 @@ fn table_row_grip_under_horizontal_scroll_stays_in_fixed_gutter_keeps_scroll_and
         })
         .unwrap()
     });
-    let grip_x = origin_x + r1.x - 10.0;
+    let grip_x = origin_x + r1.x - 23.0;
     let r1_y = origin_y + r1.y + r1.h * 0.5;
 
     // 1. Hovering the left gutter paints the grip right beside the grid's fixed left edge.
@@ -656,7 +656,7 @@ fn table_row_grip_under_horizontal_scroll_stays_in_fixed_gutter_keeps_scroll_and
         .expect("row grip painted under scroll_x = 40")
         .bounds;
     assert!(
-        (grip.x - (origin_x + r1.x - 18.0)).abs() < 0.5 && grip.x + grip.width <= origin_x + r1.x,
+        (grip.x - (origin_x + r1.x - 28.0)).abs() < 0.5 && grip.x + grip.width <= origin_x + r1.x,
         "grip must sit in the fixed gutter left of the row (row x {}), got {grip:?}",
         origin_x + r1.x
     );

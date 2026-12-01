@@ -244,7 +244,7 @@ fn kanban_and_grouped_table_drag_into_non_first_lane_preserves_lane_order() {
     };
     let r1_title = hit_title("r1");
     let r4_title = hit_title("r4");
-    let gutter_x = r1_title.0 - 110.0;
+    let gutter_x = r1_title.0 - 123.0;
     mouse_down(&thw, gutter_x, r1_title.1);
     mouse_move(&thw, gutter_x, (r1_title.1 + r4_title.1) * 0.5, true);
     thw.request_frame();

@@ -17,8 +17,8 @@ pub use super::render_types::{DatabaseLayoutOutput, DatabasePrim};
 use super::view_tabs::{partition_desktop_view_tabs, tab_label_for};
 use super::{
     DatabaseHitKind, DatabaseHitTarget, DatabasePopoverAnchor, DatabaseUiState, InlineAxis,
-    MOBILE_DATABASE_READONLY_NOTICE, filter_and_sort_view_rows, filter_sort_bar, render_calendar,
-    render_kanban, render_table,
+    MOBILE_DATABASE_READONLY_NOTICE, filter_search_and_sort_view_rows, filter_sort_bar,
+    render_calendar, render_kanban, render_table, render_table_parts,
 };
 
 /// Lay out an `affine:database` block with its header, view-switcher tabs, optional mobile
@@ -160,6 +160,7 @@ pub fn layout_database_block(
                 data,
                 view: active_view,
                 rows: &[],
+                selectable_rows: &[],
                 ui_state,
                 theme,
                 palette,
@@ -356,6 +357,7 @@ pub fn layout_database_block(
             data,
             view: active_view,
             rows: &[],
+            selectable_rows: &[],
             ui_state,
             theme,
             palette,
@@ -522,12 +524,14 @@ pub fn layout_database_block(
     }
 
     // 4. Filter and sort rows for the active view.
-    let ordered_rows = filter_and_sort_view_rows(active_view, data, page_titles);
+    let ordered_rows =
+        filter_search_and_sort_view_rows(active_view, data, page_titles, &ui_state.search_query);
 
     let ctx = DbRenderCtx {
         data,
         view: active_view,
         rows: &ordered_rows,
+        selectable_rows: &[],
         ui_state,
         theme,
         palette,
@@ -539,6 +543,11 @@ pub fn layout_database_block(
         offset_at_ms,
         page_titles,
         window,
+    };
+    let selectable_rows = render_table_parts::selectable_rows(&ctx);
+    let ctx = DbRenderCtx {
+        selectable_rows: &selectable_rows,
+        ..ctx
     };
 
     // 4b. Active Filter/Sort chips on Desktop (triggers already sit inline on the tab row) or
@@ -557,7 +566,18 @@ pub fn layout_database_block(
         (next_y, inline_toolbar_anchor)
     };
 
-    // 5. Render active view content starting at `y`.
+    // 5. A Table with checked rows shows its selection bar above the sideways scroll area, so
+    //    the bar and its `Delete` / `Clear` targets stay in place while the table scrolls.
+    let y = if matches!(
+        active_view.mode,
+        DatabaseViewMode::Table | DatabaseViewMode::Unknown(_)
+    ) {
+        y + render_table_parts::render_selection_bar(&ctx, 8.0, y, &mut prims, &mut authoring_hits)
+    } else {
+        y
+    };
+
+    // 6. Render active view content starting at `y`.
     let content_top = y;
     let mut frozen = 0.0;
     let (
@@ -620,20 +640,28 @@ pub fn layout_database_block(
     let popover_anchor = if ui_state.authoring.column_menu.is_some()
         || ui_state.authoring.row_menu.is_some()
         || ui_state.authoring.lane_menu.is_some()
+        || ui_state.authoring.calc_menu.is_some()
         || ui_state
             .authoring
             .active_cell
             .as_ref()
-            .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select"))
+            .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select" | "date"))
     {
         view_popover_anchor
-    } else if ui_state.authoring.toolbar_panel == Some(super::ActiveToolbarPanel::NewView) {
+    } else if let Some(
+        panel @ (super::ActiveToolbarPanel::NewView | super::ActiveToolbarPanel::AddGroup),
+    ) = ui_state.authoring.toolbar_panel
+    {
+        let trigger = match panel {
+            super::ActiveToolbarPanel::NewView => super::DatabaseAuthoringHitKind::AddView,
+            _ => super::DatabaseAuthoringHitKind::View(super::DatabaseViewAction::OpenAddGroup),
+        };
         authoring_hits
             .iter()
-            .find(|h| matches!(h.kind, super::DatabaseAuthoringHitKind::AddView))
+            .find(|h| h.kind == trigger)
             .map(|h| DatabasePopoverAnchor {
                 rect: h.rect,
-                scrolls_x: false,
+                scrolls_x: h.scrolls_x,
             })
     } else if ui_state.authoring.toolbar_panel.is_some() {
         toolbar_anchor.map(|rect| DatabasePopoverAnchor {

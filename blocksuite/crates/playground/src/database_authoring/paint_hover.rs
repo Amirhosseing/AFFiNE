@@ -6,7 +6,9 @@
 
 use blocksuite_editor::{
     block_flow::FlowRect,
-    database::{DatabaseAuthoringHitKind, DatabaseHitKind},
+    database::{
+        DatabaseAuthoringHitKind, DatabaseHitKind, DatabaseViewAction, ROW_SELECT_GUTTER_W,
+    },
     theme::{IconPaint, Palette, TYPOGRAPHY, icons},
 };
 use ui::{AnyElement, FontWeight, Hsla, Window, canvas, div, prelude::*, px};
@@ -16,7 +18,7 @@ use crate::PlaygroundView;
 use super::{
     dnd_table::{collect_table_column_rects, collect_table_row_rects},
     hover::{
-        CardOpHover, DatabaseHoverTargetKind, KanbanLaneOpHover, RowOpHover,
+        CardOpHover, DatabaseHoverTargetKind, GRIP_GUTTER_W, KanbanLaneOpHover, RowOpHover,
         calendar_day_new_row_rect, kanban_card_ops_rects, kanban_lane_header_ops_rects,
         link_cell_edit_rect, table_row_ops_rects,
     },
@@ -91,14 +93,121 @@ fn paint_op_button(
         .into_any_element()
 }
 
+/// A 14 px row or select-all checkbox centered in its gutter target `rect` (screen space).
+fn paint_row_checkbox(
+    rect: FlowRect,
+    checked: bool,
+    partial: bool,
+    palette: &Palette,
+    snapshot_id: &'static str,
+) -> AnyElement {
+    let icon = IconPaint::from_def(if checked {
+        &icons::CHECKBOX_CHECKED_SOLID
+    } else {
+        &icons::CHECKBOX_UNCHECKED
+    });
+    let color = if checked || partial {
+        palette.brand
+    } else {
+        palette.icon
+    };
+    let size = 14.0;
+    div()
+        .absolute()
+        .left(px(rect.x + (rect.w - size) * 0.5))
+        .top(px(rect.y + (rect.h.min(34.0) - size) * 0.5))
+        .w(px(size))
+        .h(px(size))
+        .snapshot(snapshot_id, None)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| icon.paint(bounds, color, window, cx),
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
 impl PlaygroundView {
+    /// Row checkboxes of checked rows and of the hovered row, and the select-all checkbox of a
+    /// hovered table or of a table with checked rows.
+    fn database_row_checkbox_elements(
+        &self,
+        palette: &Palette,
+        window: &Window,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        if self.is_database_write_readonly() {
+            return out;
+        }
+        let hovered_block = self.database_hover.block_id.as_deref();
+        let hovered_row = match &self.database_hover.target {
+            Some(DatabaseHoverTargetKind::TableRow { row_id, .. }) => Some(row_id.as_str()),
+            _ => None,
+        };
+        let hovering_table = matches!(
+            self.database_hover.target,
+            Some(
+                DatabaseHoverTargetKind::TableRow { .. }
+                    | DatabaseHoverTargetKind::TableHeader { .. }
+            )
+        );
+        let mut blocks: Vec<String> = self
+            .flow
+            .database_state
+            .states()
+            .filter(|(_, st)| !st.selected_rows.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if let Some(id) = hovered_block.filter(|id| !blocks.iter().any(|b| b == id)) {
+            blocks.push(id.to_string());
+        }
+        for block_id in blocks {
+            let selected = self.flow.database_state.state_for(&block_id).selected_rows;
+            let hovered_here = hovered_block == Some(block_id.as_str());
+            for hit in self.flow.database_authoring_hits(&block_id) {
+                let DatabaseAuthoringHitKind::View(action) = &hit.kind else {
+                    continue;
+                };
+                let (checked, partial, id) = match action {
+                    DatabaseViewAction::ToggleRowSelected { row_id } => {
+                        let checked = selected.contains(row_id);
+                        if !checked && !(hovered_here && hovered_row == Some(row_id.as_str())) {
+                            continue;
+                        }
+                        (checked, false, "overlay.table_row_checkbox")
+                    }
+                    DatabaseViewAction::ToggleAllRowsSelected { row_ids } => {
+                        let count = row_ids.iter().filter(|id| selected.contains(*id)).count();
+                        if count == 0 && !(hovered_here && hovering_table) {
+                            continue;
+                        }
+                        (
+                            count == row_ids.len(),
+                            count > 0,
+                            "overlay.table_select_all",
+                        )
+                    }
+                    _ => continue,
+                };
+                if let Some(sr) =
+                    self.database_local_rect_to_screen(&block_id, hit.rect, false, window)
+                {
+                    out.push(paint_row_checkbox(sr, checked, partial, palette, id));
+                }
+            }
+        }
+        out
+    }
+
     /// Paint-only hover overlay elements for `self.database_hover` (zero layout invalidation).
     pub(crate) fn database_hover_overlay_elements(
         &self,
         palette: &Palette,
         window: &Window,
     ) -> Vec<AnyElement> {
-        let mut out = Vec::new();
+        let mut out = self.database_row_checkbox_elements(palette, window);
         if self.database_drag.is_some()
             || self.database_hover_suppressed_by_modal_or_menu()
             || self.database_hover.doc_rev != self.doc_rev
@@ -137,8 +246,10 @@ impl PlaygroundView {
                 scrolls_x,
                 radius,
             } => {
-                if let Some(sr) =
-                    self.database_local_rect_to_screen(block_id, *rect, *scrolls_x, window)
+                // An open popover takes the hover; a control under it can change size meanwhile.
+                if !self.database_block_has_popover(block_id)
+                    && let Some(sr) =
+                        self.database_local_rect_to_screen(block_id, *rect, *scrolls_x, window)
                 {
                     out.push(paint_hover_fill(sr, *radius, palette.hover, None));
                 }
@@ -193,7 +304,7 @@ impl PlaygroundView {
                     let grip_hovered = matches!(op_hover, Some(RowOpHover::Grip));
                     let bar_w = if grip_hovered { 2.0 } else { 4.0 };
                     let bar_h = 12.0_f32;
-                    let hx = sr.x - 12.0;
+                    let hx = sr.x - GRIP_GUTTER_W;
                     let hy = sr.y + ((sr.h - bar_h) * 0.5).max(2.0);
                     let bar_color = if grip_hovered {
                         palette.brand
@@ -203,9 +314,9 @@ impl PlaygroundView {
                     out.push(
                         div()
                             .absolute()
-                            .left(px(hx - 6.0))
+                            .left(px(hx))
                             .top(px(hy - 4.0))
-                            .w(px(16.0))
+                            .w(px(GRIP_GUTTER_W - ROW_SELECT_GUTTER_W - 2.0))
                             .h(px(20.0))
                             .flex()
                             .items_center()

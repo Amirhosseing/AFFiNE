@@ -79,6 +79,8 @@ pub(super) struct DbRenderCtx<'a> {
     pub data: &'a DatabaseData,
     pub view: &'a DatabaseView,
     pub rows: &'a [DatabaseRow],
+    /// The rows that select-all and the selection bar of a Table act on.
+    pub selectable_rows: &'a [String],
     pub ui_state: &'a DatabaseUiState,
     pub theme: PlaygroundTheme,
     pub palette: Palette,

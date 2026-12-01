@@ -354,8 +354,9 @@ pub fn handle_authoring_hit(
                     .find(|c| c.id == ed.column_id)
                     .and_then(|c| c.select_options().into_iter().find(|o| o.id == *option_id))
             {
-                ed.select_filter = opt.value;
+                ed.select_filter = opt.value.clone();
                 auth.option_menu = Some(option_id.clone());
+                auth.option_menu_name = opt.value;
             }
             Ok(AuthoringActionResult {
                 handled: true,
@@ -753,6 +754,16 @@ pub fn handle_authoring_hit(
                 page, flow_state, block_id, data, &hit.kind, now_ms,
             )
         }
+        DatabaseAuthoringHitKind::View(action) => super::view_action::handle_view_action(
+            page,
+            flow_state,
+            block_id,
+            data,
+            &view,
+            action,
+            offset_at_ms,
+            now_ms,
+        ),
         DatabaseAuthoringHitKind::ColumnMenuRenameInput
         | DatabaseAuthoringHitKind::ResizeColumnHandle { .. }
         | DatabaseAuthoringHitKind::OpenRowPeek { .. }

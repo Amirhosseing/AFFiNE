@@ -67,6 +67,13 @@ fn bucket_for_table_y(groups: &[(String, FlowRect)], y: f32) -> Option<String> {
         .map(|(k, _)| k.clone())
 }
 
+impl PlaygroundView {
+    /// The group of the grouped Table `block_id` that shows block-local `y`.
+    pub(super) fn table_group_at(&self, block_id: &str, y: f32) -> Option<String> {
+        bucket_for_table_y(&table_group_headers(self.flow.database_hits(block_id)), y)
+    }
+}
+
 /// Collect ordered Table column header boxes `(column_id, rect)` from `OpenColumnMenu` hits.
 pub(crate) fn collect_table_column_rects(
     hits: &[database::DatabaseAuthoringHit],
@@ -98,7 +105,10 @@ impl PlaygroundView {
         let hits = self.flow.database_authoring_hits(block_id);
         let rows = collect_table_row_rects(&hits);
         let Some((row_id, row_rect)) = rows.into_iter().find(|(_, r)| {
-            local_y >= r.y && local_y <= r.bottom() && local_x >= r.x - 20.0 && local_x <= r.x - 2.0
+            local_y >= r.y
+                && local_y <= r.bottom()
+                && local_x >= r.x - super::hover::GRIP_GUTTER_W
+                && local_x < r.x - blocksuite_editor::database::ROW_SELECT_GUTTER_W
         }) else {
             return false;
         };
