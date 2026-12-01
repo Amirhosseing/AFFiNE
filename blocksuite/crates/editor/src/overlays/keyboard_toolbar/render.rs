@@ -367,7 +367,7 @@ impl Overlays {
         if record_snapshot {
             button = button
                 .snapshot(
-                    SharedString::from(format!("overlay.keyboard_toolbar.{id}")),
+                    format_args!("overlay.keyboard_toolbar.{id}"),
                     Some("overlay.keyboard_toolbar"),
                 )
                 .snapshot_focused(active)
@@ -468,7 +468,7 @@ impl Overlays {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.text_secondary)
                     .snapshot(
-                        SharedString::from(format!("overlay.keyboard_toolbar.group.{group_id}")),
+                        format_args!("overlay.keyboard_toolbar.group.{group_id}"),
                         Some("overlay.keyboard_toolbar.panel"),
                     )
                     .snapshot_text(title)
@@ -621,7 +621,6 @@ impl Overlays {
         for spec in chunk {
             let action = spec.action;
             let tile_id = format!("kb-panel-{group_id}-{}", spec.id);
-            let snap_id = format!("overlay.keyboard_toolbar.panel.{group_id}.{}", spec.id);
             let glyph: AnyElement = match action {
                 KeyboardToolbarAction::Date(kind) => div()
                     .text_size(px(13.0))
@@ -653,7 +652,7 @@ impl Overlays {
                     OverlayEvent::KeyboardToolbar(action)
                 }))
                 .snapshot(
-                    SharedString::from(snap_id),
+                    format_args!("overlay.keyboard_toolbar.panel.{group_id}.{}", spec.id),
                     Some("overlay.keyboard_toolbar.panel"),
                 )
                 .snapshot_text(spec.name)
@@ -733,7 +732,6 @@ impl Overlays {
                     .unwrap_or(palette.text_primary)
             };
             let tile_id = format!("kb-hl-{group_id}-{}", color.id());
-            let snap_id = format!("overlay.keyboard_toolbar.panel.{group_id}.{}", color.id());
             let tile = div()
                 .id(SharedString::from(tile_id))
                 .flex_none()
@@ -748,7 +746,7 @@ impl Overlays {
                     OverlayEvent::KeyboardToolbar(action)
                 }))
                 .snapshot(
-                    SharedString::from(snap_id),
+                    format_args!("overlay.keyboard_toolbar.panel.{group_id}.{}", color.id()),
                     Some("overlay.keyboard_toolbar.panel"),
                 )
                 .snapshot_text(color.label())

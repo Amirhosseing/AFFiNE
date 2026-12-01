@@ -340,7 +340,7 @@ impl<'a> FlowPass<'a> {
             return body;
         }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{content:?}").hash(&mut hasher);
+        super::surface_ref::hash_debug(content, &mut hasher);
         self.input.width.to_bits().hash(&mut hasher);
         self.input.theme.hash(&mut hasher);
         self.input.env_rev.hash(&mut hasher);

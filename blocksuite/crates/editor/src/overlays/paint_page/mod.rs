@@ -122,7 +122,7 @@ impl Overlays {
                         .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
                     if viewport.fully_visible(&target) {
                         element = element.snapshot(
-                            SharedString::from(format!("{}.collapse", block.snapshot_id)),
+                            format_args!("{}.collapse", block.snapshot_id),
                             Some(PAGE_SURFACE_ID),
                         );
                     }
@@ -182,7 +182,7 @@ impl Overlays {
                         .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
                     if viewport.fully_visible(&target) {
                         element = element.snapshot(
-                            SharedString::from(format!("{}.{suffix}", block.snapshot_id)),
+                            format_args!("{}.{suffix}", block.snapshot_id),
                             Some(PAGE_SURFACE_ID),
                         );
                     }
@@ -364,12 +364,14 @@ impl Overlays {
                                 }),
                             );
                         if viewport.fully_visible(&target) {
-                            let id = format!(
-                                "{}.cell.{}.{}",
-                                block.snapshot_id, cell.row_id, cell.column_id
-                            );
                             element = element
-                                .snapshot(SharedString::from(id), Some(PAGE_SURFACE_ID))
+                                .snapshot(
+                                    format_args!(
+                                        "{}.cell.{}.{}",
+                                        block.snapshot_id, cell.row_id, cell.column_id
+                                    ),
+                                    Some(PAGE_SURFACE_ID),
+                                )
                                 .snapshot_text(initial);
                         }
                         elements.push(element.into_any_element());
@@ -419,10 +421,7 @@ impl Overlays {
                         if viewport.fully_visible(&rect) {
                             card = card
                                 .snapshot(
-                                    SharedString::from(format!(
-                                        "{}.attachment_card",
-                                        block.snapshot_id
-                                    )),
+                                    format_args!("{}.attachment_card", block.snapshot_id),
                                     Some(PAGE_SURFACE_ID),
                                 )
                                 .snapshot_focused(selected);
@@ -493,10 +492,7 @@ impl Overlays {
                             if viewport.fully_visible(&target) {
                                 element = element
                                     .snapshot(
-                                        SharedString::from(format!(
-                                            "{}.{suffix}",
-                                            block.snapshot_id
-                                        )),
+                                        format_args!("{}.{suffix}", block.snapshot_id),
                                         Some(PAGE_SURFACE_ID),
                                     )
                                     .snapshot_text(label);
@@ -549,7 +545,7 @@ impl Overlays {
                         if viewport.fully_visible(&rect) {
                             element = element
                                 .snapshot(
-                                    SharedString::from(format!("{}.embed_card", block.snapshot_id)),
+                                    format_args!("{}.embed_card", block.snapshot_id),
                                     Some(PAGE_SURFACE_ID),
                                 )
                                 .snapshot_focused(selected);
@@ -634,7 +630,7 @@ impl Overlays {
                         );
                     if viewport.fully_visible(&cap_rect) {
                         cap = cap.snapshot(
-                            SharedString::from(format!("{}.caption", block.snapshot_id)),
+                            format_args!("{}.caption", block.snapshot_id),
                             Some(PAGE_SURFACE_ID),
                         );
                     }

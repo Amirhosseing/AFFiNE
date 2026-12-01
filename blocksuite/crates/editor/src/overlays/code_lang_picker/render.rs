@@ -95,7 +95,6 @@ impl Overlays {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Option<AnyElement> {
-        let recent = self.recent_code_languages.clone();
         let picker = self.code_lang_picker.as_mut()?;
         picker.rect = None;
         let progress = picker.presence.progress(now_ms);
@@ -141,7 +140,8 @@ impl Overlays {
         picker.row_height = row_h;
 
         let query = picker.input.text();
-        let items = filter_code_languages_ordered(&query, &current_lang, &recent);
+        let items =
+            filter_code_languages_ordered(&query, &current_lang, &self.recent_code_languages);
 
         let anchor = scene.world_to_screen(&anchor_world);
         let mut viewport = scene.popover_viewport();
@@ -208,10 +208,7 @@ impl Overlays {
             .theme
             .css_color("--affine-v2-layer-insideBorder-border")
             .unwrap_or(palette.border);
-        let focus_blue = palette
-            .theme
-            .css_color("--affine-blue-700")
-            .unwrap_or(palette.brand);
+        let focus_blue = palette.focus_ring;
         let hover_filled = palette
             .theme
             .css_color("--affine-hover-color-filled")
@@ -341,10 +338,10 @@ impl Overlays {
                 if fully_visible {
                     row = row
                         .snapshot(
-                            SharedString::from(format!(
+                            format_args!(
                                 "overlay.code_lang_picker.item.{}",
                                 if wire_id.is_empty() { "plain" } else { wire_id }
-                            )),
+                            ),
                             Some("overlay.code_lang_picker"),
                         )
                         .snapshot_focused(is_current)

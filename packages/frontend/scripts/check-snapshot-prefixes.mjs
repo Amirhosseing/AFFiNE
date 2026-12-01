@@ -33,6 +33,8 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'overlay.pdf_viewer.page.',
   'overlay.pdf_viewer.thumb.',
   'overlay.attachment_toolbar.',
+  'overlay.code_more_menu.',
+  'overlay.code_lang_picker.item.',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);

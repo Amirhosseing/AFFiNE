@@ -316,6 +316,31 @@ fn frame_relevant_surface_elements(
     (filtered, inc)
 }
 
+struct HashFmtWriter<'a, H>(&'a mut H);
+
+impl<H: std::hash::Hasher> std::fmt::Write for HashFmtWriter<'_, H> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// Stream formatted output directly into a [`Hasher`](std::hash::Hasher) with the
+/// same trailing `0xff` terminator that `impl Hash for str` writes.
+pub(super) fn hash_fmt<H: std::hash::Hasher>(args: std::fmt::Arguments<'_>, hasher: &mut H) {
+    let _ = std::fmt::write(&mut HashFmtWriter(hasher), args);
+    hasher.write_u8(0xff);
+}
+
+/// Stream `val`'s [`Debug`](std::fmt::Debug) representation directly into `hasher`
+/// without allocating an intermediate `String`, matching `format!("{val:?}").hash(hasher)`.
+pub(super) fn hash_debug<T: std::fmt::Debug + ?Sized, H: std::hash::Hasher>(
+    val: &T,
+    hasher: &mut H,
+) {
+    hash_fmt(format_args!("{val:?}"), hasher);
+}
+
 /// Deterministic cache fingerprint of the referenced `Frame`, intersecting spatial blocks,
 /// and frame-relevant whiteboard elements so `BlockFlow` invalidates a `SurfaceRef` card on edit.
 pub(super) fn surface_ref_fingerprint(
@@ -333,13 +358,16 @@ pub(super) fn surface_ref_fingerprint(
             find_surface_target_bounds(root, reference, &std::collections::BTreeMap::new())
         {
             title.hash(&mut hasher);
-            format!("{rect:?}{rel:?}").hash(&mut hasher);
+            hash_fmt(format_args!("{rect:?}{rel:?}"), &mut hasher);
             return hasher.finish();
         }
         return 0;
     };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    format!("{:?}", (&frame_node.content, frame_member_ids(frame_node))).hash(&mut hasher);
+    hash_debug(
+        &(&frame_node.content, frame_member_ids(frame_node)),
+        &mut hasher,
+    );
     if let BlockContent::Frame { xywh, .. } = &frame_node.content
         && let Some(frect) = parse_xywh_rect(xywh)
         && frect.2 > 1.0
@@ -360,22 +388,22 @@ pub(super) fn surface_ref_fingerprint(
                     crate::surface::resolve_surface_element_bounds(elements, &external_bounds);
                 for id in &inc_ids {
                     if let Some(b) = resolved_bounds.get(id) {
-                        format!("{b:?}").hash(&mut hasher);
+                        hash_debug(b, &mut hasher);
                     }
                 }
                 tracked_spatial.extend(inc_ids);
-                format!("{rel:?}").hash(&mut hasher);
+                hash_debug(&rel, &mut hasher);
             }
         }
         for sp in crate::edgeless::spatial_blocks(root) {
             if !subtree_contains_block(sp, surface_ref_block_id) {
                 if matches!(sp.content, BlockContent::Frame { .. }) {
                     let idx = sp.props.get("prop:index").and_then(|v| v.as_str());
-                    format!("{:?}", (&sp.id, idx, frame_member_ids(sp))).hash(&mut hasher);
+                    hash_debug(&(&sp.id, idx, frame_member_ids(sp)), &mut hasher);
                 }
                 if tracked_spatial.contains(&sp.id) {
                     let rot = crate::edgeless::prop_f32(sp, "prop:rotate", 0.0);
-                    format!("{:?}", (&sp.id, &sp.content, rot.to_bits())).hash(&mut hasher);
+                    hash_debug(&(&sp.id, &sp.content, rot.to_bits()), &mut hasher);
                 }
             }
         }
@@ -658,5 +686,136 @@ impl FlowPass<'_> {
         };
         self.push_caption(surface_ref_block_id, &mut body, caption);
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::{BTreeMap, hash_map::DefaultHasher},
+        hash::{Hash, Hasher},
+    };
+
+    use blocksuite_playground_doc::{
+        read::{BlockContent, ExternalEmbedKind, RichText, TableData, TextAlign},
+        schema::{ListType, ParagraphType},
+    };
+
+    use super::{hash_debug, hash_fmt};
+
+    #[test]
+    fn hash_debug_and_hash_fmt_match_format_string_hash_bitwise() {
+        let rich_text = RichText {
+            plain: "Hello world!".to_string(),
+            delta: vec![
+                y_octo::TextDeltaOp::Insert {
+                    insert: y_octo::TextInsert::Text("Hello ".to_string()),
+                    format: None,
+                },
+                y_octo::TextDeltaOp::Insert {
+                    insert: y_octo::TextInsert::Text("world!".to_string()),
+                    format: Some(BTreeMap::from([("bold".to_string(), y_octo::Any::True)])),
+                },
+            ],
+        };
+        let cases: Vec<(&str, BlockContent)> = vec![
+            (
+                "empty_paragraph",
+                BlockContent::Paragraph {
+                    kind: ParagraphType::Text,
+                    text: RichText::default(),
+                    collapsed: false,
+                    text_align: None,
+                },
+            ),
+            (
+                "rich_paragraph",
+                BlockContent::Paragraph {
+                    kind: ParagraphType::H2,
+                    text: rich_text.clone(),
+                    collapsed: true,
+                    text_align: Some(TextAlign::Center),
+                },
+            ),
+            (
+                "code_block",
+                BlockContent::Code {
+                    language: "rust".to_string(),
+                    wrap: true,
+                    text: "fn main() {\n    println!(\"hi\");\n}\n".to_string(),
+                    caption: "example".to_string(),
+                },
+            ),
+            (
+                "list_block",
+                BlockContent::List {
+                    kind: ListType::Numbered,
+                    checked: false,
+                    collapsed: false,
+                    text: rich_text,
+                    order: Some(1),
+                    numbered_index: Some(2),
+                    text_align: Some(TextAlign::Left),
+                },
+            ),
+            (
+                "embed_linked_doc",
+                BlockContent::EmbedLinkedDoc {
+                    page_id: "doc-123".to_string(),
+                    style: "horizontal".to_string(),
+                    caption: "linked".to_string(),
+                },
+            ),
+            (
+                "external_embed",
+                BlockContent::ExternalEmbed {
+                    kind: ExternalEmbedKind::Github,
+                    url: "https://github.com/toeverything/AFFiNE".to_string(),
+                    title: Some("AFFiNE".to_string()),
+                    description: None,
+                    html: None,
+                    caption: String::new(),
+                },
+            ),
+            (
+                "table_block",
+                BlockContent::Table(TableData {
+                    rows: Vec::new(),
+                    columns: Vec::new(),
+                    cells: BTreeMap::new(),
+                }),
+            ),
+        ];
+
+        for (label, content) in &cases {
+            let mut expected = DefaultHasher::new();
+            format!("{content:?}").hash(&mut expected);
+
+            let mut streaming = DefaultHasher::new();
+            hash_debug(content, &mut streaming);
+
+            let dyn_ref: &dyn std::fmt::Debug = content;
+            let mut streaming_dyn = DefaultHasher::new();
+            hash_debug(dyn_ref, &mut streaming_dyn);
+
+            assert_eq!(
+                streaming.finish(),
+                expected.finish(),
+                "hash_debug mismatch for {label}"
+            );
+            assert_eq!(
+                streaming_dyn.finish(),
+                expected.finish(),
+                "hash_debug(&dyn Debug) mismatch for {label}"
+            );
+        }
+
+        let rect = (12.5_f32, -4.0_f32, 320.0_f32, 180.0_f32);
+        let rel = ["shape-a", "shape-b"];
+        let mut expected_fmt = DefaultHasher::new();
+        format!("{rect:?}{rel:?}").hash(&mut expected_fmt);
+        let mut streaming_fmt = DefaultHasher::new();
+        hash_fmt(format_args!("{rect:?}{rel:?}"), &mut streaming_fmt);
+        assert_eq!(streaming_fmt.finish(), expected_fmt.finish());
     }
 }
