@@ -717,7 +717,6 @@ impl PlaygroundView {
             if res.doc_mutated {
                 self.sync_after_database_mutation(before_sv, cx);
             } else {
-                self.env_rev += 1;
                 cx.notify();
             }
             self.sync_database_authoring_input(Some(window), cx);

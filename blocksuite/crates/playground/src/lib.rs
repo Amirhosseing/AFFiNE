@@ -168,19 +168,9 @@ pub(crate) const THEME_TOGGLE_SIZE: f32 = 32.0;
 pub(crate) const TOPBAR_EDGE: f32 = 12.0;
 pub(crate) const SCROLL_LINE: f32 = 20.0;
 
-type LayoutKey = (
-    u64,
-    u32,
-    PlaygroundTheme,
-    u64,
-    u64,
-    u64,
-    bool,
-    block_flow::FormFactor,
-    i32,
-    i64,
-);
-
+/// Each test that changes the global preview providers or a preview revision holds this lock.
+/// So does each test that counts the blocks of a layout pass, because a changed revision
+/// starts a layout pass in every view.
 #[cfg(test)]
 pub(crate) static GLOBAL_PREVIEW_PROVIDER_TEST_LOCK: std::sync::Mutex<()> =
     std::sync::Mutex::new(());
@@ -257,7 +247,7 @@ pub struct PlaygroundView {
     pub(crate) doc_epoch: u64,
     pub(crate) env_rev: u64,
     pub(crate) flow: BlockFlow,
-    pub(crate) layout: Option<(LayoutKey, Rc<FlowLayout>)>,
+    pub(crate) layout: Option<(layout_cache::LayoutKey, Rc<FlowLayout>)>,
     pub(crate) scroll_y: f32,
     pub(crate) max_scroll: f32,
     /// Window size of the latest frame, in logical pixels.
@@ -1608,6 +1598,9 @@ pub(crate) mod tests {
 
     #[test]
     fn editing_one_block_lays_out_only_that_block_again() {
+        let _global_lock = crate::GLOBAL_PREVIEW_PROVIDER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let session = open(1280, 800, PlaygroundOptions::default());
         session.frame();
         let first = session.view(|view, _| view.flow_layout().expect("layout"));

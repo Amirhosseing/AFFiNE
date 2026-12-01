@@ -176,14 +176,12 @@ impl PlaygroundView {
     ) {
         f(self.flow.database_state.authoring_mut(block_id));
         self.sync_database_authoring_input(None, cx);
-        self.env_rev += 1;
         cx.notify();
     }
 
     /// Set the horizontal scroll offset of a wide `affine:database` block.
     pub fn scroll_database_x(&mut self, block_id: &str, scroll_x: f32, cx: &mut Context<Self>) {
         self.overlays.set_code_scroll_x(block_id, scroll_x);
-        self.env_rev += 1;
         cx.notify();
     }
 
@@ -220,7 +218,7 @@ impl PlaygroundView {
     /// Block id of whichever `affine:database` block currently has an open authoring popover or
     /// active inline editor.
     pub(crate) fn active_database_authoring_block(&self) -> Option<String> {
-        for (block_id, st) in &self.flow.database_state.ui_states {
+        for (block_id, st) in self.flow.database_state.states() {
             if st.more_views_open {
                 return Some(block_id.clone());
             }
@@ -231,7 +229,7 @@ impl PlaygroundView {
         if let Some(session) = &self.database_input {
             return Some(session.target.block_id().to_string());
         }
-        for (block_id, st) in &self.flow.database_state.ui_states {
+        for (block_id, st) in self.flow.database_state.states() {
             let a = &st.authoring;
             if a.column_menu.is_some() || a.active_cell.is_some() || a.toolbar_panel.is_some() {
                 return Some(block_id.clone());
@@ -246,7 +244,7 @@ impl PlaygroundView {
         if self.is_database_write_readonly() {
             return None;
         }
-        for (block_id, st) in &self.flow.database_state.ui_states {
+        for (block_id, st) in self.flow.database_state.states() {
             let a = &st.authoring;
             if let Some(menu) = &a.column_menu {
                 return Some((
@@ -529,7 +527,6 @@ impl PlaygroundView {
         }
 
         self.reset_caret_blink(cx);
-        self.env_rev += 1;
         window.notify_text_input_changed(&self.editor_focus);
         window.notify_text_selection_changed(&self.editor_focus);
         cx.notify();
@@ -672,7 +669,6 @@ impl PlaygroundView {
             .database_state
             .authoring_mut(&block_id)
             .dismiss_popovers();
-        self.env_rev += 1;
         true
     }
 }

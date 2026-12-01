@@ -36,7 +36,6 @@ impl PlaygroundView {
                 .database_state
                 .authoring_mut(&block_id)
                 .dismiss_popovers();
-            self.env_rev += 1;
             return false;
         }
         if self
@@ -92,7 +91,6 @@ impl PlaygroundView {
         if auth_key == DatabaseAuthoringKey::Escape
             && self.flow.database_state.close_more_views(&block_id)
         {
-            self.env_rev += 1;
             cx.notify();
             return true;
         }
@@ -159,7 +157,6 @@ impl PlaygroundView {
                 if res.doc_mutated {
                     self.sync_after_database_mutation(before_sv, cx);
                 } else {
-                    self.env_rev += 1;
                     cx.notify();
                 }
                 true
@@ -171,7 +168,8 @@ impl PlaygroundView {
     /// Reconcile open database authoring popovers and `self.database_input` after a snapshot
     /// refresh (Undo/Redo or remote collaborator edit).
     pub(crate) fn sync_database_authoring_from_snapshot(&mut self) {
-        let block_ids: Vec<String> = self.flow.database_state.ui_states.keys().cloned().collect();
+        let states = self.flow.database_state.states();
+        let block_ids: Vec<String> = states.map(|(id, _)| id.clone()).collect();
         for bid in block_ids {
             let db_opt = self
                 .snapshot
@@ -213,12 +211,14 @@ impl PlaygroundView {
         let Some(mut session) = self.database_input.take() else {
             return;
         };
-        let Some((desired_target, _, _)) = self.desired_database_inline_target() else {
-            self.env_rev += 1;
-            return;
-        };
-        if !session.target.same_slot(&desired_target) {
-            self.env_rev += 1;
+        if !self
+            .desired_database_inline_target()
+            .is_some_and(|(desired, _, _)| session.target.same_slot(&desired))
+        {
+            // The layout of the session's block can show the preedit of the session.
+            self.flow
+                .database_state
+                .mark_dirty(session.target.block_id());
             return;
         }
         if let DatabaseInlineTarget::LiveRichCell {

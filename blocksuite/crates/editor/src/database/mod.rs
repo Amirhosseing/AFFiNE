@@ -166,10 +166,14 @@ pub struct DatabaseUiState {
 /// Host-injected view-layer state for all `affine:database` blocks inside a [`crate::block_flow::BlockFlow`].
 #[derive(Clone, Debug, Default)]
 pub struct DatabaseFlowState {
-    pub ui_states: HashMap<String, DatabaseUiState>,
+    /// Private, so each change of the state of one block goes through a method that marks
+    /// that block dirty.
+    ui_states: HashMap<String, DatabaseUiState>,
     pub clock_ms: i64,
     pub mobile_readonly: bool,
     revision: u64,
+    /// Blocks whose view state changed since the host last took them for a layout pass.
+    dirty_blocks: BTreeSet<String>,
 }
 
 impl DatabaseFlowState {
@@ -181,6 +185,75 @@ impl DatabaseFlowState {
         self.ui_states.get(block_id).cloned().unwrap_or_default()
     }
 
+    /// Each block that has view state, with that state.
+    pub fn states(&self) -> impl Iterator<Item = (&String, &DatabaseUiState)> {
+        self.ui_states.iter()
+    }
+
+    /// Record a change of `block_id`, so the next layout pass lays that block out again and
+    /// reuses every other block. Every method that changes the view state of one block calls
+    /// this. The host calls it when the layout of a database block reads state the host owns.
+    pub fn mark_dirty(&mut self, block_id: &str) {
+        self.revision = self.revision.wrapping_add(1);
+        if !self.dirty_blocks.contains(block_id) {
+            self.dirty_blocks.insert(block_id.to_string());
+        }
+    }
+
+    /// The blocks whose view state changed since the last call. The host takes them before each
+    /// layout pass and adds them to the changed blocks of a pass that reuses unchanged blocks.
+    pub fn take_dirty_blocks(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.dirty_blocks)
+    }
+
+    /// Put the desktop pointer hover on one Calendar day or one Kanban lane and clear it on
+    /// every other block. Returns `true` only when a hover value changed. A block without view
+    /// state gets an entry only while the pointer is on it.
+    pub fn update_pointer_hover(
+        &mut self,
+        calendar: Option<(&str, i64)>,
+        kanban: Option<(&str, &str)>,
+    ) -> bool {
+        let hover_of = |id: &str| {
+            (
+                calendar.and_then(|(hit, day)| (hit == id).then_some(day)),
+                kanban.and_then(|(hit, key)| (hit == id).then_some(key)),
+            )
+        };
+        let mut changed = false;
+        for (id, state) in &mut self.ui_states {
+            let (day, lane) = hover_of(id);
+            if state.calendar_hovered_day != day || state.kanban_hovered_lane.as_deref() != lane {
+                state.calendar_hovered_day = day;
+                state.kanban_hovered_lane = lane.map(str::to_string);
+                self.dirty_blocks.insert(id.clone());
+                changed = true;
+            }
+        }
+        for id in [calendar.map(|hit| hit.0), kanban.map(|hit| hit.0)]
+            .into_iter()
+            .flatten()
+        {
+            if !self.ui_states.contains_key(id) {
+                let (day, lane) = hover_of(id);
+                self.ui_states.insert(
+                    id.to_string(),
+                    DatabaseUiState {
+                        calendar_hovered_day: day,
+                        kanban_hovered_lane: lane.map(str::to_string),
+                        ..DatabaseUiState::default()
+                    },
+                );
+                self.dirty_blocks.insert(id.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
     pub fn set_active_view(&mut self, block_id: &str, view_id: impl Into<String>) {
         let entry = self.ui_states.entry(block_id.to_string()).or_default();
         let next_id = view_id.into();
@@ -189,7 +262,7 @@ impl DatabaseFlowState {
             entry.reveal_active_tab = true;
         }
         entry.more_views_open = false;
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_dirty(block_id);
     }
 
     pub fn set_calendar_selected_day(&mut self, block_id: &str, day_index: Option<i64>) {
@@ -197,27 +270,7 @@ impl DatabaseFlowState {
             .entry(block_id.to_string())
             .or_default()
             .calendar_selected_day = day_index;
-        self.revision = self.revision.wrapping_add(1);
-    }
-
-    pub fn set_calendar_hovered_day(&mut self, block_id: &str, day_index: Option<i64>) -> bool {
-        let entry = self.ui_states.entry(block_id.to_string()).or_default();
-        if entry.calendar_hovered_day == day_index {
-            return false;
-        }
-        entry.calendar_hovered_day = day_index;
-        self.revision = self.revision.wrapping_add(1);
-        true
-    }
-
-    pub fn set_kanban_hovered_lane(&mut self, block_id: &str, bucket_key: Option<String>) -> bool {
-        let entry = self.ui_states.entry(block_id.to_string()).or_default();
-        if entry.kanban_hovered_lane == bucket_key {
-            return false;
-        }
-        entry.kanban_hovered_lane = bucket_key;
-        self.revision = self.revision.wrapping_add(1);
-        true
+        self.mark_dirty(block_id);
     }
 
     pub fn toggle_more_views(&mut self, block_id: &str) {
@@ -226,7 +279,7 @@ impl DatabaseFlowState {
         if entry.more_views_open {
             entry.authoring.dismiss_popovers();
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_dirty(block_id);
     }
 
     pub fn close_more_views(&mut self, block_id: &str) -> bool {
@@ -237,23 +290,23 @@ impl DatabaseFlowState {
             return false;
         }
         entry.more_views_open = false;
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_dirty(block_id);
         true
     }
 
+    /// Scroll the view tabs from their stored offset. See [`Self::scroll_view_tabs_from`].
     pub fn scroll_view_tabs(&mut self, block_id: &str, delta_px: i32, max_px: i32) -> bool {
-        let entry = self.ui_states.entry(block_id.to_string()).or_default();
-        entry.reveal_active_tab = false;
-        let next = (entry.view_tabs_scroll_px - delta_px).clamp(0, max_px.max(0));
-        if next != entry.view_tabs_scroll_px {
-            entry.view_tabs_scroll_px = next;
-            self.revision = self.revision.wrapping_add(1);
-            true
-        } else {
-            false
-        }
+        let stored = self
+            .ui_states
+            .get(block_id)
+            .map_or(0, |state| state.view_tabs_scroll_px);
+        self.scroll_view_tabs_from(block_id, stored, delta_px, max_px)
     }
 
+    /// Scroll the view tabs by `delta_px` and stop the reveal of the active tab. While the
+    /// reveal is on, the scroll starts from `base_scroll_px`, the offset that the layout shows.
+    /// Returns `true` when the offset or the reveal changed. A block without view state gets
+    /// an entry only when that happens.
     pub fn scroll_view_tabs_from(
         &mut self,
         block_id: &str,
@@ -261,22 +314,22 @@ impl DatabaseFlowState {
         delta_px: i32,
         max_px: i32,
     ) -> bool {
-        let entry = self.ui_states.entry(block_id.to_string()).or_default();
-        let start = if entry.reveal_active_tab {
+        let state = self.ui_states.get(block_id);
+        let revealing = state.is_some_and(|state| state.reveal_active_tab);
+        let start = if revealing {
             base_scroll_px
         } else {
-            entry.view_tabs_scroll_px
+            state.map_or(0, |state| state.view_tabs_scroll_px)
         };
-        let was_revealing = entry.reveal_active_tab;
-        entry.reveal_active_tab = false;
         let next = (start - delta_px).clamp(0, max_px.max(0));
-        if next != start || was_revealing {
-            entry.view_tabs_scroll_px = next;
-            self.revision = self.revision.wrapping_add(1);
-            true
-        } else {
-            false
+        if next == start && !revealing {
+            return false;
         }
+        let entry = self.ui_states.entry(block_id.to_string()).or_default();
+        entry.reveal_active_tab = false;
+        entry.view_tabs_scroll_px = next;
+        self.mark_dirty(block_id);
+        true
     }
 
     pub fn set_calendar_month(&mut self, block_id: &str, month: Option<(i32, u32)>) {
@@ -284,7 +337,7 @@ impl DatabaseFlowState {
             .entry(block_id.to_string())
             .or_default()
             .calendar_month = month;
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_dirty(block_id);
     }
 
     pub fn step_calendar_month(&mut self, block_id: &str, current: (i32, u32), delta_months: i32) {
@@ -299,7 +352,17 @@ impl DatabaseFlowState {
             .entry(block_id.to_string())
             .or_default()
             .mobile_readonly_notice = visible;
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_dirty(block_id);
+    }
+
+    /// Hide the mobile read-only notice on each block that shows it.
+    pub fn clear_mobile_readonly_notices(&mut self) {
+        for (id, state) in &mut self.ui_states {
+            if std::mem::take(&mut state.mobile_readonly_notice) {
+                self.dirty_blocks.insert(id.clone());
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
     }
 
     pub fn toggle_group(&mut self, block_id: &str, group_key: &str) {
@@ -307,11 +370,11 @@ impl DatabaseFlowState {
         if !entry.collapsed_groups.remove(group_key) {
             entry.collapsed_groups.insert(group_key.to_string());
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_dirty(block_id);
     }
 
     pub fn authoring_mut(&mut self, block_id: &str) -> &mut DatabaseAuthoringState {
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_dirty(block_id);
         &mut self
             .ui_states
             .entry(block_id.to_string())
@@ -610,6 +673,129 @@ mod tests {
                 .and_then(|s| s.strip_suffix('\u{2069}'))
                 .expect("delimiters");
             assert!(!inner.is_empty());
+        }
+    }
+
+    #[test]
+    fn pointer_hover_marks_only_blocks_whose_hover_changed_and_adds_no_empty_state() {
+        let mut state = DatabaseFlowState::default();
+        state.set_active_view("db-b", "v-kanban");
+        state.take_dirty_blocks();
+        // (calendar hover, kanban hover, blocks marked dirty, blocks with view state)
+        type Step<'a> = (
+            Option<(&'a str, i64)>,
+            Option<(&'a str, &'a str)>,
+            &'a [&'a str],
+            usize,
+        );
+        let steps: [Step<'_>; 7] = [
+            (None, None, &[], 1),
+            (Some(("db-a", 7)), None, &["db-a"], 2),
+            (Some(("db-a", 7)), None, &[], 2),
+            (Some(("db-a", 8)), None, &["db-a"], 2),
+            (None, Some(("db-b", "todo")), &["db-a", "db-b"], 2),
+            (None, Some(("db-b", "todo")), &[], 2),
+            (None, None, &["db-b"], 2),
+        ];
+        for (step, (calendar, kanban, dirty, entries)) in steps.into_iter().enumerate() {
+            let revision = state.revision();
+            let changed = state.update_pointer_hover(calendar, kanban);
+            assert_eq!(changed, !dirty.is_empty(), "step {step}");
+            assert_eq!(state.revision() != revision, changed, "step {step}");
+            let expected: BTreeSet<String> = dirty.iter().map(|id| id.to_string()).collect();
+            assert_eq!(state.take_dirty_blocks(), expected, "step {step}");
+            assert_eq!(state.ui_states.len(), entries, "step {step}");
+            assert_eq!(
+                state.state_for("db-a").calendar_hovered_day,
+                calendar.map(|hit| hit.1),
+                "step {step}"
+            );
+            assert_eq!(
+                state.state_for("db-b").kanban_hovered_lane.as_deref(),
+                kanban.map(|hit| hit.1),
+                "step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn view_tabs_scroll_marks_dirty_when_offset_or_reveal_changes_and_adds_no_empty_state() {
+        let mut state = DatabaseFlowState::default();
+        // A scroll that stays at offset 0 on a block without view state changes nothing.
+        assert!(!state.scroll_view_tabs("db", 1, 40));
+        assert!(!state.scroll_view_tabs_from("db", 0, 1, 40));
+        assert_eq!((state.ui_states.len(), state.revision()), (0, 0));
+
+        // A view switch starts the reveal of the active tab. The stored offset stays 0.
+        state.set_active_view("db", "v-9");
+        state.take_dirty_blocks();
+        // (delta, changed, stored offset): the first scroll stays at 0 but stops the reveal.
+        for (step, (delta, changed, offset)) in [(1, true, 0), (1, false, 0), (-12, true, 12)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                state.scroll_view_tabs("db", delta, 40),
+                changed,
+                "step {step}"
+            );
+            let dirty = state.take_dirty_blocks();
+            assert_eq!(dirty.contains("db"), changed, "step {step}");
+            let ui = state.state_for("db");
+            assert_eq!(
+                (ui.reveal_active_tab, ui.view_tabs_scroll_px),
+                (false, offset),
+                "step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_block_view_state_change_marks_its_block_dirty() {
+        let changes: [(&str, fn(&mut DatabaseFlowState)); 12] = [
+            ("set_active_view", |s| s.set_active_view("db", "v2")),
+            ("set_calendar_selected_day", |s| {
+                s.set_calendar_selected_day("db", Some(3))
+            }),
+            ("toggle_more_views", |s| s.toggle_more_views("db")),
+            ("close_more_views", |s| {
+                s.toggle_more_views("db");
+                s.take_dirty_blocks();
+                s.close_more_views("db");
+            }),
+            ("scroll_view_tabs", |s| {
+                s.scroll_view_tabs("db", -12, 40);
+            }),
+            ("scroll_view_tabs_from", |s| {
+                s.scroll_view_tabs_from("db", 0, -12, 40);
+            }),
+            ("step_calendar_month", |s| {
+                s.step_calendar_month("db", (2026, 12), 1)
+            }),
+            ("set_mobile_readonly_notice", |s| {
+                s.set_mobile_readonly_notice("db", true)
+            }),
+            ("clear_mobile_readonly_notices", |s| {
+                s.set_mobile_readonly_notice("db", true);
+                s.take_dirty_blocks();
+                s.clear_mobile_readonly_notices();
+            }),
+            ("mark_dirty", |s| s.mark_dirty("db")),
+            ("toggle_group", |s| s.toggle_group("db", "todo")),
+            ("authoring_mut", |s| {
+                s.authoring_mut("db").dismiss_popovers();
+            }),
+        ];
+        for (name, change) in changes {
+            let mut state = DatabaseFlowState::default();
+            change(&mut state);
+            assert_ne!(state.revision(), 0, "{name}");
+            assert_eq!(
+                state.take_dirty_blocks(),
+                BTreeSet::from(["db".to_string()]),
+                "{name}"
+            );
+            assert!(state.take_dirty_blocks().is_empty(), "{name}");
         }
     }
 }

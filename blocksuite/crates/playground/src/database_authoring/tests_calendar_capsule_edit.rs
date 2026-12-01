@@ -356,8 +356,7 @@ fn narrow_calendar_capsule_inline_edit_follows_caret_and_hides_day_plus_while_ed
             v.flow
                 .database_state
                 .set_calendar_selected_day(&db_id, Some(capsule_day));
-            v.flow.database_state.set_calendar_hovered_day(&db_id, None);
-            v.env_rev += 1;
+            v.flow.database_state.update_pointer_hover(None, None);
             cx.notify();
         })
         .unwrap();

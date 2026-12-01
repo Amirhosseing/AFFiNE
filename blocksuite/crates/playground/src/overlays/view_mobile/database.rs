@@ -245,7 +245,6 @@ impl PlaygroundView {
             .authoring_mut(block_id)
             .dismiss_popovers();
         self.sync_database_authoring_input(None, cx);
-        self.env_rev += 1;
         cx.notify();
     }
 
@@ -261,7 +260,6 @@ impl PlaygroundView {
         self.flow
             .database_state
             .step_calendar_month(block_id, current, delta_months);
-        self.env_rev += 1;
         cx.notify();
     }
 
@@ -276,7 +274,6 @@ impl PlaygroundView {
         self.flow
             .database_state
             .set_calendar_month(block_id, Some((y as i32, m)));
-        self.env_rev += 1;
         cx.notify();
     }
 
@@ -291,9 +288,7 @@ impl PlaygroundView {
         if self.flow.database_state.mobile_readonly != readonly {
             self.flow.database_state.mobile_readonly = readonly;
             if !readonly {
-                for state in self.flow.database_state.ui_states.values_mut() {
-                    state.mobile_readonly_notice = false;
-                }
+                self.flow.database_state.clear_mobile_readonly_notices();
             }
             self.env_rev += 1;
             cx.notify();
@@ -375,7 +370,6 @@ impl PlaygroundView {
         let hits = self.flow.database_hits(block_id);
         if hits.is_empty() {
             if self.flow.database_state.close_more_views(block_id) {
-                self.env_rev += 1;
                 cx.notify();
                 return true;
             }
@@ -405,7 +399,6 @@ impl PlaygroundView {
             .cloned();
         let Some(target) = target else {
             if self.flow.database_state.close_more_views(block_id) {
-                self.env_rev += 1;
                 cx.notify();
                 return true;
             }
@@ -421,7 +414,6 @@ impl PlaygroundView {
             }
             database::DatabaseHitKind::ToggleMoreViews => {
                 self.flow.database_state.toggle_more_views(block_id);
-                self.env_rev += 1;
                 cx.notify();
                 true
             }
@@ -441,7 +433,6 @@ impl PlaygroundView {
                 self.flow
                     .database_state
                     .set_calendar_selected_day(block_id, Some(*day_index));
-                self.env_rev += 1;
                 cx.notify();
                 true
             }
@@ -452,7 +443,6 @@ impl PlaygroundView {
             }
             database::DatabaseHitKind::ToggleGroup { group_key } => {
                 self.flow.database_state.toggle_group(block_id, group_key);
-                self.env_rev += 1;
                 cx.notify();
                 true
             }
@@ -461,7 +451,6 @@ impl PlaygroundView {
                 self.flow
                     .database_state
                     .set_mobile_readonly_notice(block_id, true);
-                self.env_rev += 1;
                 cx.notify();
                 true
             }
@@ -475,7 +464,6 @@ impl PlaygroundView {
                         self.flow
                             .database_state
                             .set_mobile_readonly_notice(block_id, true);
-                        self.env_rev += 1;
                         cx.notify();
                     }
                     return true;
@@ -495,7 +483,6 @@ impl PlaygroundView {
                         self.flow
                             .database_state
                             .set_mobile_readonly_notice(block_id, true);
-                        self.env_rev += 1;
                         cx.notify();
                     }
                     return true;

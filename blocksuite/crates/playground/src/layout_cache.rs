@@ -34,14 +34,38 @@ fn extract_page_snippet(snap: &PageSnapshot) -> String {
 }
 
 use crate::{
-    HOME_PAGE_ID, PILL_EDGELESS_X, PILL_PAGE_X, PILL_TRANSITION_MS, PlaygroundMode, PlaygroundView,
-    SCROLL_LINE,
-    block_flow::{FlowInput, FlowLayout, ImageSlot, decode_image},
+    HOME_PAGE_ID, PILL_EDGELESS_X, PILL_PAGE_X, PILL_TRANSITION_MS, PlaygroundMode,
+    PlaygroundTheme, PlaygroundView, SCROLL_LINE,
+    block_flow::{FlowInput, FlowLayout, FormFactor, ImageSlot, decode_image},
     directory,
     overlays::InlineTargetEnd,
     room_client::RoomCommand,
     view_room::BlobFetchState,
 };
+
+/// The inputs of one cached page layout. Equation draft, database view state and table focus
+/// are local to one block: they are not in `FlowInput::env_rev`, which every block hashes.
+#[derive(Clone, PartialEq)]
+pub(crate) struct LayoutKey {
+    doc_rev: u64,
+    draft_hash: u64,
+    db_revision: u64,
+    table_focus_hash: u64,
+    environment: LayoutEnvironment,
+}
+
+/// The inputs that every block reads. A pass reuses unchanged blocks only while these are equal.
+#[derive(Clone, PartialEq)]
+struct LayoutEnvironment {
+    width_bits: u32,
+    theme: PlaygroundTheme,
+    env_rev: u64,
+    preview_rev: u64,
+    is_rtl: bool,
+    form_factor: FormFactor,
+    utc_offset_minutes: i32,
+    local_day: i64,
+}
 
 impl PlaygroundView {
     pub(crate) fn capture_reading_anchor(&mut self) {
@@ -621,7 +645,6 @@ impl PlaygroundView {
                         max_px,
                     )
                 {
-                    self.env_rev += 1;
                     cx.notify();
                     return;
                 }
@@ -683,70 +706,61 @@ impl PlaygroundView {
                     latex: editor.committed_draft().to_string(),
                 },
             });
-        let draft_hash = {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            equation_draft.hash(&mut h);
-            h.finish()
-        };
-        let focused_table_block = (!self.table_is_readonly())
-            .then(|| self.table_cell.as_ref().map(|c| c.block_id.clone()))
+        let focused_table = (!self.table_is_readonly())
+            .then(|| self.table_cell.as_ref().map(|c| c.block_id.as_str()))
             .flatten();
-        if self.flow.focused_table_block != focused_table_block {
-            self.flow.focused_table_block = focused_table_block;
-            self.env_rev = self.env_rev.wrapping_add(1);
+        fn hash_of(value: impl Hash) -> u64 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            value.hash(&mut h);
+            h.finish()
         }
-        let effective_env_rev = self
-            .env_rev
-            .wrapping_add(self.flow.database_state.revision());
-        let key = (
-            self.doc_rev,
-            width.to_bits(),
-            self.theme,
-            effective_env_rev,
-            preview_rev,
+        let (draft_hash, table_focus_hash) = (hash_of(&equation_draft), hash_of(focused_table));
+        let key = LayoutKey {
+            doc_rev: self.doc_rev,
             draft_hash,
-            is_rtl,
-            self.form_factor,
-            utc_offset_minutes,
-            local_day,
-        );
+            db_revision: self.flow.database_state.revision(),
+            table_focus_hash,
+            environment: LayoutEnvironment {
+                width_bits: width.to_bits(),
+                theme: self.theme,
+                env_rev: self.env_rev,
+                preview_rev,
+                is_rtl,
+                form_factor: self.form_factor,
+                utc_offset_minutes,
+                local_day,
+            },
+        };
         if let Some((cached, layout)) = &self.layout
             && *cached == key
         {
             return Some(layout.clone());
         }
         let snapshot = self.preedit_snapshot().map(Rc::new).unwrap_or(snapshot);
-        let mut dirty = self.dirty_text.take().filter(|_| {
-            self.layout.as_ref().is_some_and(|(old, _)| {
-                old.1 == key.1
-                    && old.2 == key.2
-                    && old.3 == key.3
-                    && old.4 == key.4
-                    && old.6 == key.6
-                    && old.7 == key.7
-                    && old.8 == key.8
-                    && old.9 == key.9
-            })
-        });
-        // If only the live equation draft changed, mark just the target block dirty so sibling
-        // blocks stay cached (preserving single-keystroke relayout == 1).
-        if let Some((old, _)) = &self.layout
-            && old.5 != key.5
-        {
-            if let Some(ref mut set) = dirty {
-                if let Some(draft) = &equation_draft {
-                    let bid = match draft {
-                        crate::block_flow::EquationDraft::Block { block_id, .. }
-                        | crate::block_flow::EquationDraft::Inline { block_id, .. } => {
-                            block_id.clone()
-                        }
-                    };
-                    set.insert(bid);
-                } else {
-                    // Equation editor closed; full pass reconciles the previously overridden block.
-                    dirty = None;
-                }
-            }
+        let old = self.layout.as_ref().map(|(old, _)| old);
+        let draft_changed = old.is_some_and(|old| old.draft_hash != key.draft_hash);
+        let same_environment = old.is_some_and(|old| old.environment == key.environment);
+        let mut dirty = self.dirty_text.take().filter(|_| same_environment);
+        if draft_changed {
+            // A changed equation draft marks only its block dirty, so one keystroke lays out
+            // one block. A closed equation editor names no block: the pass lays out all blocks.
+            dirty = dirty.zip(equation_draft.as_ref()).map(|(mut set, draft)| {
+                let (crate::block_flow::EquationDraft::Block { block_id, .. }
+                | crate::block_flow::EquationDraft::Inline { block_id, .. }) = draft;
+                set.insert(block_id.clone());
+                set
+            });
+        }
+        // A pass over the changed blocks also lays out each database block whose view state
+        // changed and the tables that lost and got the focus. It reuses all other blocks.
+        let mut db_dirty = self.flow.database_state.take_dirty_blocks();
+        if self.flow.focused_table_block.as_deref() != focused_table {
+            db_dirty.extend(self.flow.focused_table_block.take());
+            self.flow.focused_table_block = focused_table.map(str::to_string);
+            db_dirty.extend(self.flow.focused_table_block.clone());
+        }
+        if let Some(set) = &mut dirty {
+            set.append(&mut db_dirty);
         }
         self.flow.database_state.mobile_readonly = self.database_readonly;
         self.flow.database_state.clock_ms = now_ms;
@@ -765,7 +779,7 @@ impl PlaygroundView {
                 pdf_previews: Some(&self.pdf_previews),
                 doc_directory: Some(doc_dir),
                 equation_draft: equation_draft.as_ref(),
-                env_rev: effective_env_rev,
+                env_rev: self.env_rev,
                 direction: window.layout_direction(),
                 form_factor: self.form_factor,
                 utc_offset_minutes,
