@@ -55,4 +55,19 @@ impl InlineCaptionEditor {
             drag_mode: TableCellDragMode::Character,
         }
     }
+
+    /// Return the writable `prop:caption` slot of the block flavours that [`block_caption_text`] reads.
+    pub fn block_caption_text_mut(content: &mut BlockContent) -> Option<&mut String> {
+        match content {
+            BlockContent::Image { caption, .. }
+            | BlockContent::Code { caption, .. }
+            | BlockContent::Bookmark { caption, .. }
+            | BlockContent::Attachment { caption, .. }
+            | BlockContent::EmbedLinkedDoc { caption, .. }
+            | BlockContent::EmbedSyncedDoc { caption, .. }
+            | BlockContent::ExternalEmbed { caption, .. }
+            | BlockContent::SurfaceRef { caption, .. } => Some(caption),
+            _ => None,
+        }
+    }
 }

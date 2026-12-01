@@ -1,12 +1,15 @@
 //! In-place live `prop:caption` editing glue for all captioned blocks on [`PlaygroundView`].
 
 mod paint;
+#[cfg(test)]
+mod tests;
 
 use std::rc::Rc;
 
 use blocksuite_editor::{
     block_flow::{CaptionDraft, FlowLayout},
     edgeless::{NOTE_CARD_PADDING, SpatialItemKind, canvas_caption_shift},
+    editor_session::node_mut,
     inline_input::{TextSplice, utf16_len, utf16_to_byte},
     overlays::{
         InlineCaptionEditor, OverlayScreenTransform, TableCellDragMode, block_caption_text,
@@ -14,6 +17,7 @@ use blocksuite_editor::{
     },
 };
 use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
+use serde_json::Value as JsonValue;
 use ui::{ClipboardItem, Context, KeyDownEvent, MouseButton, MouseMoveEvent, Window, point, px};
 
 use crate::{
@@ -145,11 +149,42 @@ impl PlaygroundView {
         Some(slot.hit_text(wx - block.x, wy - block.y, text).utf16_offset as usize)
     }
 
+    /// Mark the caption block for the next layout pass. A pending full pass (`dirty_text == None`,
+    /// for example after a remote update) stays full.
     fn mark_caption_dirty(&mut self, block_id: String) {
-        let mut dirty = self.dirty_text.take().unwrap_or_default();
-        dirty.insert(block_id);
-        self.dirty_text = Some(dirty);
+        if let Some(dirty) = &mut self.dirty_text {
+            dirty.insert(block_id);
+        }
         self.doc_rev += 1;
+    }
+
+    /// Write a caption that this editor just committed into the page snapshot, without reading the
+    /// document again: the typed caption and the raw `prop:caption` of the node. When the block is
+    /// not in the snapshot, owns no caption, or stores a caption that is not a plain string (rich
+    /// text can carry references), refresh the whole document instead.
+    fn refresh_caption_block(&mut self, block_id: &str, text: &str) {
+        let written = self
+            .snapshot
+            .as_mut()
+            .and_then(|s| Rc::make_mut(s).root.as_mut())
+            .and_then(|root| node_mut(root, block_id))
+            .filter(|node| {
+                matches!(
+                    node.props.get("prop:caption"),
+                    None | Some(JsonValue::Null | JsonValue::String(_))
+                )
+            })
+            .and_then(|node| {
+                text.clone_into(InlineCaptionEditor::block_caption_text_mut(
+                    &mut node.content,
+                )?);
+                node.props
+                    .insert("prop:caption".into(), JsonValue::String(text.to_owned()));
+                Some(())
+            });
+        if written.is_none() {
+            self.refresh_document();
+        }
     }
 
     /// Active in-place caption editor, if a captioned block's caption is currently focused.
@@ -177,7 +212,7 @@ impl PlaygroundView {
                 if let Some(page_id) = self.page_id.clone() {
                     self.send_page_update(&page_id, commit.update);
                 }
-                self.refresh_document();
+                self.refresh_caption_block(&block_id, &text);
             }
         }
         self.flow.caption_draft = None;
@@ -329,7 +364,7 @@ impl PlaygroundView {
                 if let Some(page_id) = self.page_id.clone() {
                     self.send_page_update(&page_id, commit.update);
                 }
-                self.refresh_document();
+                self.refresh_caption_block(&block_id, &new_text);
             }
         }
         self.mark_caption_dirty(block_id);
