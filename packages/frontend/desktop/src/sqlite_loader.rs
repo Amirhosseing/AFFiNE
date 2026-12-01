@@ -4,10 +4,14 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 
-use affine_client::{FolderForestCache, LinkGraph, WeightedSearchEngine};
+use affine_client::{LinkGraph, WeightedSearchEngine};
 use affine_store::{
     directory::{DocMode, WorkspaceDirectory},
     sqlite::SqliteDocStorage,
@@ -33,8 +37,11 @@ enum SqliteWorkerReq {
     LoadDoc {
         path: PathBuf,
         doc_id: String,
+        opens: Arc<AtomicU64>,
         reply: mpsc::Sender<Result<Option<Vec<u8>>>>,
     },
+    /// The last handle of a backing went away: close its read connection.
+    Release { opens: Arc<AtomicU64> },
 }
 
 async fn read_workspace_snapshot(storage: &SqliteDocStorage) -> Result<WorkspaceOpenPayload> {
@@ -86,99 +93,218 @@ fn is_readonly_shm_error(err: &anyhow::Error) -> bool {
     msg.contains("readonly database") || msg.contains("unable to open database")
 }
 
+/// Identity of an on-disk SQLite file. A replaced or rewritten file gets a new identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+impl FileIdentity {
+    fn of(path: &Path) -> Result<Self> {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("reading SQLite file metadata `{}`", path.display()))?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt as _;
+                (meta.dev(), meta.ino())
+            },
+        })
+    }
+}
+
+/// Read-only connection pool of the current backing, kept by the worker between requests.
+///
+/// No read transaction outlives a request, so a reused connection still observes new WAL
+/// commits of a live writer.
+struct ReadConnection {
+    opens: Arc<AtomicU64>,
+    path: PathBuf,
+    identity: FileIdentity,
+    storage: SqliteDocStorage,
+    immutable: bool,
+}
+
+impl ReadConnection {
+    /// `true` while the connection still reads the file at `path` with `identity`.
+    fn serves(&self, path: &Path, identity: &FileIdentity) -> bool {
+        self.path == path && &self.identity == identity && !(self.immutable && has_sidecar(path))
+    }
+}
+
+/// `true` when a `-wal` or `-shm` sidecar exists, which marks a database with a live writer.
+fn has_sidecar(path: &Path) -> bool {
+    ["-wal", "-shm"].iter().any(|suffix| {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        Path::new(&sidecar).exists()
+    })
+}
+
+async fn close_connection(cached: &mut Option<ReadConnection>) {
+    if let Some(conn) = cached.take() {
+        conn.storage.close().await;
+    }
+}
+
+async fn read_doc(storage: &SqliteDocStorage, doc_id: &str) -> Result<Option<Vec<u8>>> {
+    storage
+        .get_doc_readonly(doc_id)
+        .await
+        .map(|r| r.map(|rec| rec.bin))
+        .map_err(anyhow::Error::from)
+}
+
+/// Read one document through the cached read connection of `path`, opening it first when the
+/// cache holds another file or a stale identity of this one.
+async fn load_doc(
+    cached: &mut Option<ReadConnection>,
+    path: &Path,
+    doc_id: &str,
+    opens: &Arc<AtomicU64>,
+) -> Result<Option<Vec<u8>>> {
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("canonicalizing SQLite path `{}`", path.display()))?;
+    let identity = FileIdentity::of(&canonical)?;
+    if cached
+        .as_ref()
+        .is_some_and(|c| !Arc::ptr_eq(&c.opens, opens) || !c.serves(&canonical, &identity))
+    {
+        close_connection(cached).await;
+    }
+    let path_str = canonical.to_string_lossy().into_owned();
+    let conn = cached.get_or_insert_with(|| {
+        opens.fetch_add(1, Ordering::Relaxed);
+        ReadConnection {
+            opens: opens.clone(),
+            path: canonical.clone(),
+            identity: identity.clone(),
+            storage: SqliteDocStorage::open_read_only(path_str.clone()),
+            immutable: false,
+        }
+    });
+    match read_doc(&conn.storage, doc_id).await {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if !conn.immutable && is_readonly_shm_error(&err) => {
+            close_connection(cached).await;
+            let storage = SqliteDocStorage::open_backup_immutable(path_str)?;
+            opens.fetch_add(1, Ordering::Relaxed);
+            let conn = cached.insert(ReadConnection {
+                opens: opens.clone(),
+                path: canonical,
+                identity,
+                storage,
+                immutable: true,
+            });
+            let res = read_doc(&conn.storage, doc_id).await;
+            if res.is_err() {
+                close_connection(cached).await;
+            }
+            res
+        }
+        Err(err) => {
+            close_connection(cached).await;
+            Err(err)
+        }
+    }
+}
+
+static SQLITE_WORKER: OnceLock<std::result::Result<mpsc::Sender<SqliteWorkerReq>, String>> =
+    OnceLock::new();
+
 /// Dedicated single-thread background Tokio worker for read-only SQLite access.
 ///
-/// Opens a fresh read-only [`SqliteDocStorage`] per request via the single authoritative
-/// [`SqliteDocStorage::open_read_only`] entry point and closes it before returning so live
-/// external WAL writes are always observed immediately. When the parent directory itself is
-/// read-only and no `-wal`/`-shm` sidecar exists, falls back to
-/// [`SqliteDocStorage::open_backup_immutable`].
+/// Opens workspaces through the single authoritative [`SqliteDocStorage::open_read_only`]
+/// entry point. Document reads reuse one read-only connection of the current backing and
+/// reopen it when the backing changes, the file is replaced, or its last handle is released.
+/// When the parent directory itself is read-only and no `-wal`/`-shm` sidecar exists, falls
+/// back to [`SqliteDocStorage::open_backup_immutable`] and leaves it as soon as a sidecar appears.
 fn sqlite_worker() -> Result<&'static mpsc::Sender<SqliteWorkerReq>> {
-    static TX: OnceLock<std::result::Result<mpsc::Sender<SqliteWorkerReq>, String>> =
-        OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<SqliteWorkerReq>();
-        std::thread::Builder::new()
-            .name("affine-desktop-sqlite-ro".into())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                while let Ok(req) = rx.recv() {
-                    match req {
-                        SqliteWorkerReq::OpenWorkspace { path, reply } => {
-                            let res = rt.block_on(async {
-                                let canonical_path =
-                                    std::fs::canonicalize(&path).with_context(|| {
-                                        format!("canonicalizing SQLite path `{}`", path.display())
-                                    })?;
-                                let path_str = canonical_path.to_string_lossy().into_owned();
-                                let storage = SqliteDocStorage::open_read_only(path_str.clone());
-                                let snapshot_res = read_workspace_snapshot(&storage).await;
-                                storage.close().await;
-                                match snapshot_res {
-                                    Ok(ok) => Ok(ok),
-                                    Err(err) if is_readonly_shm_error(&err) => {
-                                        let immutable =
-                                            SqliteDocStorage::open_backup_immutable(path_str)
-                                                .map_err(anyhow::Error::from)?;
-                                        let fallback = read_workspace_snapshot(&immutable).await;
-                                        immutable.close().await;
-                                        fallback
-                                    }
-                                    Err(err) => Err(err),
+    SQLITE_WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<SqliteWorkerReq>();
+            std::thread::Builder::new()
+                .name("affine-desktop-sqlite-ro".into())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    let mut cached: Option<ReadConnection> = None;
+                    while let Ok(req) = rx.recv() {
+                        match req {
+                            SqliteWorkerReq::OpenWorkspace { path, reply } => {
+                                let _ = reply.send(rt.block_on(open_workspace(&path)));
+                            }
+                            SqliteWorkerReq::LoadDoc {
+                                path,
+                                doc_id,
+                                opens,
+                                reply,
+                            } => {
+                                let res =
+                                    rt.block_on(load_doc(&mut cached, &path, &doc_id, &opens));
+                                let _ = reply.send(res);
+                            }
+                            SqliteWorkerReq::Release { opens } => {
+                                if cached
+                                    .as_ref()
+                                    .is_some_and(|c| Arc::ptr_eq(&c.opens, &opens))
+                                {
+                                    rt.block_on(close_connection(&mut cached));
                                 }
-                            });
-                            let _ = reply.send(res);
-                        }
-                        SqliteWorkerReq::LoadDoc {
-                            path,
-                            doc_id,
-                            reply,
-                        } => {
-                            let res = rt.block_on(async {
-                                let canonical_path =
-                                    std::fs::canonicalize(&path).with_context(|| {
-                                        format!("canonicalizing SQLite path `{}`", path.display())
-                                    })?;
-                                let path_str = canonical_path.to_string_lossy().into_owned();
-                                let storage = SqliteDocStorage::open_read_only(path_str.clone());
-                                let doc_res = storage
-                                    .get_doc_readonly(&doc_id)
-                                    .await
-                                    .map(|r| r.map(|rec| rec.bin))
-                                    .map_err(anyhow::Error::from);
-                                storage.close().await;
-                                match doc_res {
-                                    Ok(ok) => Ok(ok),
-                                    Err(err) if is_readonly_shm_error(&err) => {
-                                        let immutable =
-                                            SqliteDocStorage::open_backup_immutable(path_str)
-                                                .map_err(anyhow::Error::from)?;
-                                        let fallback = immutable
-                                            .get_doc_readonly(&doc_id)
-                                            .await
-                                            .map(|r| r.map(|rec| rec.bin))
-                                            .map_err(anyhow::Error::from);
-                                        immutable.close().await;
-                                        fallback
-                                    }
-                                    Err(err) => Err(err),
-                                }
-                            });
-                            let _ = reply.send(res);
+                            }
                         }
                     }
-                }
-            })
-            .map(|_| tx)
-            .map_err(|e| format!("failed to spawn affine-desktop-sqlite-ro worker thread: {e}"))
-    })
-    .as_ref()
-    .map_err(|e| anyhow::anyhow!("{e}"))
+                })
+                .map(|_| tx)
+                .map_err(|e| format!("failed to spawn affine-desktop-sqlite-ro worker thread: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+async fn open_workspace(path: &Path) -> Result<WorkspaceOpenPayload> {
+    let canonical_path = std::fs::canonicalize(path)
+        .with_context(|| format!("canonicalizing SQLite path `{}`", path.display()))?;
+    let path_str = canonical_path.to_string_lossy().into_owned();
+    let storage = SqliteDocStorage::open_read_only(path_str.clone());
+    let snapshot_res = read_workspace_snapshot(&storage).await;
+    storage.close().await;
+    match snapshot_res {
+        Ok(ok) => Ok(ok),
+        Err(err) if is_readonly_shm_error(&err) => {
+            let immutable =
+                SqliteDocStorage::open_backup_immutable(path_str).map_err(anyhow::Error::from)?;
+            let fallback = read_workspace_snapshot(&immutable).await;
+            immutable.close().await;
+            fallback
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Releases the worker read connection of a backing once its last handle is dropped.
+#[derive(Debug)]
+struct BackingLease {
+    opens: Arc<AtomicU64>,
+}
+
+impl Drop for BackingLease {
+    fn drop(&mut self) {
+        if let Some(Ok(tx)) = SQLITE_WORKER.get() {
+            let _ = tx.send(SqliteWorkerReq::Release {
+                opens: self.opens.clone(),
+            });
+        }
+    }
 }
 
 /// Backing handle for on-demand lazy CRDT hydration from an on-disk SQLite workspace file.
@@ -187,9 +313,26 @@ pub struct SqliteLazyBacking {
     pub path: PathBuf,
     pub space_id: String,
     pub blob_count: usize,
+    lease: Arc<BackingLease>,
 }
 
 impl SqliteLazyBacking {
+    pub fn new(path: impl Into<PathBuf>, space_id: impl Into<String>, blob_count: usize) -> Self {
+        Self {
+            lease: Arc::new(BackingLease {
+                opens: Arc::default(),
+            }),
+            path: path.into(),
+            space_id: space_id.into(),
+            blob_count,
+        }
+    }
+
+    /// Number of read connections the worker opened for this backing.
+    pub fn read_connection_opens(&self) -> u64 {
+        self.lease.opens.load(Ordering::Relaxed)
+    }
+
     /// Read and merge one document's `snapshots` + `updates` from SQLite without writing back.
     pub fn load_doc_update(&self, doc_id: &str) -> Result<Option<Vec<u8>>> {
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -197,6 +340,7 @@ impl SqliteLazyBacking {
             .send(SqliteWorkerReq::LoadDoc {
                 path: self.path.clone(),
                 doc_id: doc_id.to_string(),
+                opens: Arc::clone(&self.lease.opens),
                 reply: reply_tx,
             })
             .map_err(|_| anyhow::anyhow!("sqlite read-only worker channel closed"))?;
@@ -351,7 +495,7 @@ pub fn open_sqlite_workspace(path: impl AsRef<Path>) -> Result<(DesktopDocStore,
         directory,
         docs,
         folder_rows,
-        folder_cache: FolderForestCache::default(),
+        folder_cache: Default::default(),
         collections: vec![DesktopCollection {
             id: "col-edgeless".into(),
             name: "Whiteboards".into(),
@@ -365,13 +509,11 @@ pub fn open_sqlite_workspace(path: impl AsRef<Path>) -> Result<(DesktopDocStore,
         next_seq: 1000,
         env_rev: 1,
         workspace_buckets: BTreeMap::new(),
-        sqlite_backing: Some(SqliteLazyBacking {
-            path,
-            space_id,
-            blob_count,
-        }),
+        derived: crate::doc_store::DerivedCache::default(),
+        writer: None,
+        sqlite_backing: Some(SqliteLazyBacking::new(path, space_id, blob_count)),
     };
-    store.rebuild_derived();
+    store.reindex_all();
 
     let stats = SqliteLoadStats {
         total_docs: store.docs.len(),

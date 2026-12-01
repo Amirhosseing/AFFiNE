@@ -186,7 +186,7 @@ pub(crate) fn render_quick_search_modal(
                     div()
                         .id(ui::SharedString::from(format!("desktop.qs.doc.{doc_id}")))
                         .snapshot(
-                            ui::SharedString::from(format!("desktop.qs.doc.{doc_id}")),
+                            format_args!("desktop.qs.doc.{doc_id}"),
                             Some("desktop.qs.modal"),
                         )
                         .flex()

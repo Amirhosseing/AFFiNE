@@ -40,8 +40,6 @@ pub struct DesktopEditorHost {
     pane_editors: HashMap<PaneId, MountedEditor>,
     peek_editor: Option<MountedEditor>,
     syncing: bool,
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) connected_updates: Option<crate::workbench::EditorUpdates>,
 }
 
 fn to_pg_mode(mode: DocViewMode) -> PlaygroundMode {
@@ -198,17 +196,6 @@ impl DesktopEditorHost {
         // 2. Apply view-originated incremental edits into `DesktopDocStore`.
         for (doc_id, bytes) in dirty_updates {
             if store.apply_remote_doc_update(&doc_id, &bytes) {
-                #[cfg(not(target_family = "wasm"))]
-                if let Some(updates) = self.connected_updates.as_mut()
-                    && let Some(entry) = store.get_doc(&doc_id)
-                {
-                    updates.record(
-                        store.active_workspace().id.as_str(),
-                        &doc_id,
-                        &entry.session,
-                        bytes,
-                    );
-                }
                 changed = true;
             }
         }
@@ -251,128 +238,140 @@ impl DesktopEditorHost {
         changed
     }
 
-    /// Shared constructor and incremental-sync updater for both split-pane and PeekView editors.
+    /// Mount a new interactive editor for `doc_id`.
     #[allow(clippy::too_many_arguments)]
-    fn ensure_mounted_editor(
-        slot: &mut Option<MountedEditor>,
+    fn mount_editor(
         origin: Option<&str>,
         doc_id: &str,
         pg_mode: PlaygroundMode,
         theme: ThemeMode,
         width: f32,
         height: f32,
-        store: &mut DesktopDocStore,
+        store: &DesktopDocStore,
         cx: &mut Context<DesktopShellView>,
-    ) -> Option<Entity<PlaygroundView>> {
-        if store.ensure_doc_hydrated(doc_id).is_err() {
-            return None;
-        }
+    ) -> Option<MountedEditor> {
         let readonly = store.is_readonly_sqlite();
         let entry = store.get_doc(doc_id)?;
-        let pg_theme = playground_theme_for(theme);
-        let store_sv = entry.session.encode_state_vector_v1().unwrap_or_default();
-
-        if slot.is_none() {
-            let shell = cx.weak_entity();
-            let entity = cx.new(|cx| {
-                PlaygroundView::with_options(
-                    PlaygroundOptions {
-                        theme: pg_theme,
-                        mode: pg_mode,
-                        hide_chrome: true,
-                        page_readonly: readonly,
-                        edgeless_readonly: readonly,
-                        database_readonly: readonly,
-                        ..PlaygroundOptions::default()
-                    },
-                    cx,
-                )
-            });
-            let (view_rev, view_sv) = entity.update(cx, |view, cx| {
-                view.set_block_link_origin(origin);
-                view.set_embedded_bounds(width, height);
-                view.set_block_link_handler(move |target, url, app| {
-                    let shell = shell.clone();
-                    let url = url.to_owned();
-                    app.defer(move |app| {
-                        if shell
-                            .update(app, |shell, cx| shell.open_block_link(target, cx))
-                            .ok()
-                            != Some(true)
-                        {
-                            app.open_url(&url);
-                        }
-                    });
+        let shell = cx.weak_entity();
+        let entity = cx.new(|cx| {
+            PlaygroundView::with_options(
+                PlaygroundOptions {
+                    theme: playground_theme_for(theme),
+                    mode: pg_mode,
+                    hide_chrome: true,
+                    page_readonly: readonly,
+                    edgeless_readonly: readonly,
+                    database_readonly: readonly,
+                    ..PlaygroundOptions::default()
+                },
+                cx,
+            )
+        });
+        let (view_rev, view_sv) = entity.update(cx, |view, cx| {
+            view.set_block_link_origin(origin);
+            view.set_embedded_bounds(width, height);
+            view.set_block_link_handler(move |target, url, app| {
+                let shell = shell.clone();
+                let url = url.to_owned();
+                app.defer(move |app| {
+                    if shell
+                        .update(app, |shell, cx| shell.open_block_link(target, cx))
+                        .ok()
+                        != Some(true)
+                    {
+                        app.open_url(&url);
+                    }
                 });
-                load_doc_into_playground(
-                    view,
-                    doc_id,
-                    &store.active_workspace().id,
-                    &entry.session,
-                    cx,
-                )
             });
-            let subscription = cx.observe(&entity, |this: &mut DesktopShellView, _view, cx| {
-                this.sync_editors_from_observer(cx);
-            });
-            *slot = Some(MountedEditor {
-                workspace_id: store.active_workspace().id.clone(),
-                doc_id: doc_id.to_string(),
-                last_synced_store_rev: entry.revision,
-                last_synced_store_sv: store_sv,
-                last_seen_view_rev: view_rev,
-                last_seen_view_sv: view_sv,
-                entity: entity.clone(),
-                _subscription: subscription,
-            });
-            return Some(entity);
-        }
+            load_doc_into_playground(
+                view,
+                doc_id,
+                &store.active_workspace().id,
+                &entry.session,
+                cx,
+            )
+        });
+        let subscription = cx.observe(&entity, |this: &mut DesktopShellView, _view, cx| {
+            this.sync_editors_from_observer(cx);
+        });
+        Some(MountedEditor {
+            workspace_id: store.active_workspace().id.clone(),
+            doc_id: doc_id.to_string(),
+            last_synced_store_rev: entry.revision,
+            last_synced_store_sv: entry.session.encode_state_vector_v1().unwrap_or_default(),
+            last_seen_view_rev: view_rev,
+            last_seen_view_sv: view_sv,
+            entity,
+            _subscription: subscription,
+        })
+    }
 
-        let mounted = slot.as_mut()?;
-        let switched_doc =
-            mounted.doc_id != doc_id || mounted.workspace_id != store.active_workspace().id;
+    /// Update a mounted editor: sync bounds, theme, mode, and read-only state, then load a
+    /// switched document or apply the store diff since the last synced revision.
+    ///
+    /// When the editor already shows `doc_id` at the current store revision, encodes no state
+    /// vector and copies no buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn update_mounted(
+        mounted: &mut MountedEditor,
+        origin: Option<&str>,
+        doc_id: &str,
+        pg_mode: PlaygroundMode,
+        theme: ThemeMode,
+        width: f32,
+        height: f32,
+        store: &DesktopDocStore,
+        cx: &mut Context<DesktopShellView>,
+    ) -> Option<Entity<PlaygroundView>> {
+        let readonly = store.is_readonly_sqlite();
+        let entry = store.get_doc(doc_id)?;
+        let workspace_id = &store.active_workspace().id;
+        let switched_doc = mounted.doc_id != doc_id || &mounted.workspace_id != workspace_id;
+        let stale = entry.revision > mounted.last_synced_store_rev;
+        let pg_theme = playground_theme_for(theme);
         let entity = mounted.entity.clone();
-        let prev_store_sv = mounted.last_synced_store_sv.clone();
-        let prev_view = (
-            mounted.last_seen_view_rev,
-            mounted.last_seen_view_sv.clone(),
-        );
-        let (new_view_rev, new_view_sv) = entity.update(cx, |view, cx| {
+        let base_sv = &mounted.last_synced_store_sv;
+        let synced = entity.update(cx, |view, cx| {
             view.set_block_link_origin(origin);
             view.set_theme(pg_theme, cx);
             view.set_mode_immediate(pg_mode, cx);
             view.set_readonly_immediate(readonly, cx);
             view.set_embedded_bounds(width, height);
             if switched_doc {
-                load_doc_into_playground(
+                Some(load_doc_into_playground(
                     view,
                     doc_id,
-                    &store.active_workspace().id,
+                    workspace_id,
                     &entry.session,
                     cx,
-                )
-            } else if entry.revision > mounted.last_synced_store_rev {
-                let update = if prev_store_sv.is_empty() {
-                    entry.session.encode_update_v1().unwrap_or_default()
+                ))
+            } else if stale {
+                let update = if base_sv.is_empty() {
+                    entry.session.encode_update_v1()
                 } else {
-                    entry
-                        .session
-                        .encode_diff_v1(&prev_store_sv)
-                        .unwrap_or_default()
+                    entry.session.encode_diff_v1(base_sv)
                 };
-                apply_update_to_playground(view, doc_id, &update, cx)
+                Some(apply_update_to_playground(
+                    view,
+                    doc_id,
+                    &update.unwrap_or_default(),
+                    cx,
+                ))
             } else {
-                prev_view
+                None
             }
         });
-        if switched_doc {
-            mounted.workspace_id = store.active_workspace().id.clone();
-            mounted.doc_id = doc_id.to_string();
+        if let Some((view_rev, view_sv)) = synced {
+            if switched_doc {
+                mounted.workspace_id = workspace_id.clone();
+                mounted.doc_id = doc_id.to_string();
+            }
+            mounted.last_synced_store_rev = entry.revision;
+            mounted.last_synced_store_sv =
+                entry.session.encode_state_vector_v1().unwrap_or_default();
+            mounted.last_seen_view_rev = view_rev;
+            mounted.last_seen_view_sv = view_sv;
         }
-        mounted.last_synced_store_rev = entry.revision;
-        mounted.last_synced_store_sv = store_sv;
-        mounted.last_seen_view_rev = new_view_rev;
-        mounted.last_seen_view_sv = new_view_sv;
         Some(entity)
     }
 
@@ -391,24 +390,40 @@ impl DesktopEditorHost {
         store: &mut DesktopDocStore,
         cx: &mut Context<DesktopShellView>,
     ) -> Option<Entity<PlaygroundView>> {
-        let mut slot = self.pane_editors.remove(&pane_id);
-        let res = Self::ensure_mounted_editor(
-            &mut slot,
-            self.workspace_origins
-                .get(&store.active_workspace().id)
-                .map(String::as_str),
+        if store.ensure_doc_hydrated(doc_id).is_err() {
+            return None;
+        }
+        let origin = self
+            .workspace_origins
+            .get(&store.active_workspace().id)
+            .map(String::as_str);
+        let pg_mode = to_pg_mode(mode);
+        if let Some(mounted) = self.pane_editors.get_mut(&pane_id) {
+            return Self::update_mounted(
+                mounted,
+                origin,
+                doc_id,
+                pg_mode,
+                theme,
+                pane_width,
+                pane_height,
+                store,
+                cx,
+            );
+        }
+        let mounted = Self::mount_editor(
+            origin,
             doc_id,
-            to_pg_mode(mode),
+            pg_mode,
             theme,
             pane_width,
             pane_height,
             store,
             cx,
-        );
-        if let Some(mounted) = slot {
-            self.pane_editors.insert(pane_id, mounted);
-        }
-        res
+        )?;
+        let entity = mounted.entity.clone();
+        self.pane_editors.insert(pane_id, mounted);
+        Some(entity)
     }
 
     /// Ensure an interactive `Entity<PlaygroundView>` is mounted for the centered `PeekView`.
@@ -424,11 +439,28 @@ impl DesktopEditorHost {
         store: &mut DesktopDocStore,
         cx: &mut Context<DesktopShellView>,
     ) -> Option<Entity<PlaygroundView>> {
-        Self::ensure_mounted_editor(
-            &mut self.peek_editor,
-            self.workspace_origins
-                .get(&store.active_workspace().id)
-                .map(String::as_str),
+        if store.ensure_doc_hydrated(doc_id).is_err() {
+            return None;
+        }
+        let origin = self
+            .workspace_origins
+            .get(&store.active_workspace().id)
+            .map(String::as_str);
+        if let Some(mounted) = self.peek_editor.as_mut() {
+            return Self::update_mounted(
+                mounted,
+                origin,
+                doc_id,
+                PlaygroundMode::Page,
+                theme,
+                width,
+                height,
+                store,
+                cx,
+            );
+        }
+        let mounted = Self::mount_editor(
+            origin,
             doc_id,
             PlaygroundMode::Page,
             theme,
@@ -436,7 +468,10 @@ impl DesktopEditorHost {
             height,
             store,
             cx,
-        )
+        )?;
+        let entity = mounted.entity.clone();
+        self.peek_editor = Some(mounted);
+        Some(entity)
     }
 
     /// Drop any mounted pane editors for panes that have been closed.
@@ -680,6 +715,163 @@ mod tests {
     }
 
     #[test]
+    fn clicking_peek_body_moves_keyboard_input_to_the_peek_editor() {
+        use blocksuite_playground_doc::read::BlockContent;
+        use ui::PlatformWindow as _;
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-11-28");
+        state.open_peek_view("doc-sync");
+        let (platform, app, wh, hw) = open_test_shell(state, 1440, 900);
+        hw.request_frame();
+        platform.run_until_parked();
+        let text_of = |shell: &DesktopShellView, doc: &str| -> Vec<String> {
+            let snap = &shell.state().store.get_doc(doc).unwrap().snapshot;
+            snap.root
+                .as_ref()
+                .unwrap()
+                .walk()
+                .filter_map(|n| match &n.content {
+                    BlockContent::Paragraph { text, .. } => Some(text.plain.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (click, arch_before, sync_before) = app
+            .update(|cx| {
+                wh.update(cx, |shell, window, cx| {
+                    let pg = shell.editor_host().peek_entity().unwrap();
+                    let pg = pg.read(cx);
+                    let layout = pg.flow_layout().expect("peek flow layout");
+                    let block = layout.block("p-sync").expect("peek text block");
+                    let (origin, canvas) = pg.canvas_rect(window);
+                    let geom = playground::block_flow::page_geometry(f32::from(canvas.width));
+                    let x = f32::from(origin.x) + geom.column_x + block.x + 12.0;
+                    let y = f32::from(origin.y) + block.y - pg.scroll_offset()
+                        + block.body.height * 0.5;
+                    (
+                        point(px(x), px(y)),
+                        text_of(shell, "doc-arch"),
+                        text_of(shell, "doc-sync"),
+                    )
+                })
+            })
+            .unwrap();
+        hw.simulate_click(click);
+        hw.request_frame();
+        platform.run_until_parked();
+        let mut platform_window = hw.clone();
+        let mut handler = platform_window
+            .take_input_handler()
+            .expect("focused editor input handler");
+        handler.replace_text_in_range(None, "Z");
+        platform_window.set_input_handler(handler);
+        hw.request_frame();
+        platform.run_until_parked();
+        app.update(|cx| {
+            wh.update(cx, |shell, _, _| {
+                assert_eq!(text_of(shell, "doc-arch"), arch_before);
+                let sync_after = text_of(shell, "doc-sync");
+                assert_ne!(
+                    sync_after, sync_before,
+                    "typing must reach the peek document"
+                );
+                assert!(sync_after.iter().any(|t| t.contains('Z')));
+            })
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn cross_workspace_block_link_keeps_split_panes_on_their_own_workspace() {
+        use blocksuite_playground_doc::read::BlockContent;
+        const DOC: &str = "doc-arch";
+        let marker = |index: usize| format!("Only in workspace {index}");
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+        let mut other = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+        state.store.switch_workspace(1);
+        state
+            .store
+            .docs
+            .insert(DOC.into(), other.store.docs.remove(DOC).unwrap());
+        for index in [1, 0] {
+            state.store.switch_workspace(index);
+            state
+                .store
+                .append_paragraph(DOC, &marker(index), 1_764_302_000)
+                .unwrap();
+        }
+        state.open_split_edgeless_for_active_doc();
+        let (platform, app, wh, hw) = open_test_shell(state, 1280, 680);
+        let frame = || {
+            for _ in 0..2 {
+                hw.request_frame();
+                platform.run_until_parked();
+            }
+        };
+        // Every mounted pane shows its workspace's room and that workspace's copy of `DOC`.
+        let assert_panes = |expected_panes: usize, index: usize| {
+            app.update(|cx| {
+                wh.update(cx, |shell, _, cx| {
+                    let workspace = shell.state.store.workspaces[index].id.clone();
+                    assert_eq!(shell.state.store.active_workspace().id, workspace);
+                    assert_eq!(shell.state.split.panes.len(), expected_panes);
+                    for pane in &shell.state.split.panes {
+                        assert_eq!(pane.tabs.len(), 1, "{workspace}: tab count");
+                        assert_eq!(pane.active_route().doc_id(), Some(DOC));
+                        let pg = shell.editor_host().pane_entity(pane.id).unwrap();
+                        let pg = pg.read(cx);
+                        assert_eq!(pg.document().workspace.room(), workspace);
+                        let snap = pg
+                            .document()
+                            .workspace
+                            .page(DOC)
+                            .unwrap()
+                            .read_page_snapshot()
+                            .unwrap();
+                        let texts: Vec<String> = snap
+                            .root
+                            .unwrap()
+                            .walk()
+                            .filter_map(|n| match &n.content {
+                                BlockContent::Paragraph { text, .. } => Some(text.plain.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        assert!(texts.contains(&marker(index)), "{workspace}: content");
+                        assert!(!texts.contains(&marker(1 - index)), "{workspace}: leak");
+                    }
+                })
+                .unwrap()
+            });
+        };
+        frame();
+        assert_panes(2, 0);
+        let opened = app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                let target = playground::BlockLink {
+                    origin: playground::default_block_link_origin(),
+                    workspace_id: shell.state.store.workspaces[1].id.clone(),
+                    doc_id: DOC.into(),
+                    block_id: "p-1".into(),
+                };
+                shell.open_block_link(target, cx)
+            })
+            .unwrap()
+        });
+        assert!(opened);
+        frame();
+        assert_panes(1, 1);
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                shell.state.switch_workspace(0);
+                cx.notify();
+            })
+            .unwrap()
+        });
+        frame();
+        assert_panes(2, 0);
+    }
+
+    #[test]
     fn short_window_contains_peek_close_and_split_actions() {
         let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-11-28");
         state.open_peek_view("doc-sync");
@@ -770,7 +962,7 @@ mod tests {
         for index in [0, 1] {
             app.update(|cx| {
                 wh.update(cx, |shell, _, cx| {
-                    shell.state.store.switch_workspace(index);
+                    shell.state.switch_workspace(index);
                     cx.notify();
                 })
                 .unwrap()

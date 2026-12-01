@@ -35,7 +35,8 @@ use ui_tokens::{DARK_THEME, LIGHT_THEME, Rgba, ThemeMode};
 use ui_tokens::{bundled_font_bytes, bundled_script_font_bytes};
 
 pub use doc_store::{
-    DesktopCollection, DesktopDocMeta, DesktopDocStore, DesktopWorkspace, WorkspaceKind,
+    DerivedWork, DesktopCollection, DesktopDocMeta, DesktopDocStore, DesktopWorkspace,
+    WorkspaceKind,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use draft_store::DiskDraftBackend;
@@ -49,6 +50,7 @@ pub use editor_host::DesktopEditorHost;
 pub use peek_view::{PeekAction, PeekViewState};
 pub use quick_search::{QuickCommandId, QuickSearchItem, QuickSearchState};
 pub use sidebar::{SidebarSection, SidebarState};
+pub use sidebar_tree::SidebarRowIndex;
 pub use split_view::{DesktopRoute, DocViewMode, PaneId, PaneState, SplitLayout, TabItem};
 pub use state::ThemePreference;
 pub use wasm_entry::WebDesktopMountOptions;

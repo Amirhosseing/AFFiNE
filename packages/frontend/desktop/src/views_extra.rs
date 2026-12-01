@@ -281,7 +281,7 @@ pub(crate) fn render_trash_view(
                         doc.id
                     )))
                     .snapshot(
-                        ui::SharedString::from(format!("desktop.trash.row.{}", doc.id)),
+                        format_args!("desktop.trash.row.{}", doc.id),
                         Some("desktop.workbench"),
                     )
                     .flex()

@@ -1,61 +1,11 @@
 //! Connected workspace lifecycle of the desktop workbench.
 
 use super::DesktopShellView;
+use crate::doc_store::{PendingUpdates, SessionWriter, merge_pending_updates};
 use affine_client::{ClientError, ClientResult, SqliteSyncHost, WorkspaceSession};
 use affine_store::sync::SpaceSyncEvent;
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 use ui::Context;
-
-type PendingUpdates = Arc<Mutex<VecDeque<(String, Vec<u8>)>>>;
-
-pub(crate) struct EditorUpdates {
-    workspace_id: String,
-    started: HashSet<String>,
-    pending: PendingUpdates,
-}
-
-impl EditorUpdates {
-    pub(crate) fn record(
-        &mut self,
-        workspace_id: &str,
-        doc_id: &str,
-        page: &blocksuite_playground_doc::session::PageDocSession,
-        delta: Vec<u8>,
-    ) {
-        if self.workspace_id != workspace_id {
-            return;
-        }
-        // A newly bound SQLite store may not have the mounted editor's base.
-        let bytes = if self.started.contains(doc_id) {
-            delta
-        } else if let Ok(base) = page.encode_update_v1() {
-            self.started.insert(doc_id.to_owned());
-            base
-        } else {
-            delta
-        };
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back((doc_id.to_owned(), bytes));
-    }
-}
-
-fn merge_editor_updates(
-    pending: &PendingUpdates,
-    session: &mut WorkspaceSession,
-    time: i64,
-) -> ClientResult<()> {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    while let Some((doc_id, bytes)) = pending.front() {
-        session.merge_local_doc_update(doc_id, bytes, time)?;
-        pending.pop_front();
-    }
-    Ok(())
-}
 
 pub(super) struct ConnectedWorkspace {
     pub(super) workspace_id: String,
@@ -107,15 +57,16 @@ impl DesktopShellView {
                         clock.now().saturating_duration_since(start).as_millis() as i64
                     );
                 let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
-                merge_editor_updates(&pending, &mut session, time)?;
+                merge_pending_updates(&pending, &mut session, time)?;
                 host.save_local(&mut session, time)
             })
         };
-        self.editor_host.connected_updates = Some(EditorUpdates {
-            workspace_id: workspace_id.clone(),
-            started: HashSet::new(),
-            pending: pending.clone(),
-        });
+        self.state.store.bind_writer(SessionWriter::new(
+            workspace_id.clone(),
+            session.clone(),
+            pending.clone(),
+            now_ms,
+        ));
         self.connection = Some(ConnectedWorkspace {
             workspace_id,
             save,
@@ -133,7 +84,7 @@ impl DesktopShellView {
                         .run_tick(
                             session.clone(),
                             move |session, runtime, store, transport, url| {
-                                merge_editor_updates(&pending, session, time)?;
+                                merge_pending_updates(&pending, session, time)?;
                                 runtime.block_on(store.on_sync_tick(session, transport, url, time))
                             },
                         )
@@ -154,7 +105,7 @@ impl DesktopShellView {
 
     pub fn disconnect_workspace(&mut self) -> ClientResult<()> {
         self.save_connected_workspace()?;
-        self.editor_host.connected_updates = None;
+        self.state.store.unbind_writer();
         self.connection = None;
         Ok(())
     }
@@ -163,13 +114,27 @@ impl DesktopShellView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use affine_client::{EditorDocMode, HostKind, MemoryHostBridge, SqliteWorkspaceStore};
+    use affine_client::{HostKind, MemoryHostBridge, SqliteWorkspaceStore};
+    use affine_store::{
+        directory::DocMode,
+        workspace_db::{FolderRow, WorkspaceDbTableName},
+    };
+    use blocksuite_playground_doc::read::BlockContent;
     use ui::{Application, HeadlessPlatform, prelude::*};
     use ui_tokens::ThemeMode;
 
+    struct SavedDoc {
+        space: &'static str,
+        store: Arc<SqliteWorkspaceStore>,
+        id: String,
+        title: String,
+        body: String,
+        folder_id: String,
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn replacement_and_disconnect_save_each_session_to_its_own_database() {
-        let dir = std::env::temp_dir().join(format!("desktop-switch-save-{}", std::process::id()));
+    async fn shell_commands_persist_through_each_connected_session_and_reopen_isolated() {
+        let dir = std::env::temp_dir().join(format!("desktop-shell-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let app =
             Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
@@ -207,9 +172,11 @@ mod tests {
                 "wss://app.affine.pro/socket.io/?EIO=4&transport=websocket".into(),
                 tokio::runtime::Handle::current(),
             );
-            app.update(|cx| {
+            let title = format!("Saved in {space}");
+            let body = format!("Body written in {space}");
+            let (id, folder_id) = app.update(|cx| {
                 shell.update(cx, |view, cx| {
-                    view.state.store.switch_workspace(index);
+                    view.state.switch_workspace(index);
                     view.connect_workspace(
                         session.clone(),
                         host,
@@ -218,39 +185,176 @@ mod tests {
                         cx,
                     )
                     .unwrap();
+                    let state = &mut view.state;
+                    let id = state.create_new_doc(DocMode::Page);
+                    assert!(!id.is_empty(), "{space}: create_new_doc failed");
+                    let now = state.logical_clock_ms;
+                    state.store.append_paragraph(&id, &body, now).unwrap();
+                    assert!(state.store.rename_doc(&id, &title, now + 1));
+                    let folder_id = state.create_folder("Saved Folder", None);
+                    state.store.move_doc_to_folder(&id, Some(&folder_id));
+                    (id, folder_id)
                 })
             });
-            let title = format!("Saved in {space}");
-            let id = {
-                let mut session = session.lock().unwrap();
-                let (summary, pending) = session
-                    .create_document("", EditorDocMode::Page, None, 1_010)
-                    .unwrap();
-                session.enqueue_pending_persist_updates(pending);
-                let id = summary.id.as_str().to_owned();
-                assert!(session.rename_document(&id, &title, 1_020).unwrap());
-                id
-            };
-            saved.push((space, store, id, title));
+            saved.push(SavedDoc {
+                space,
+                store,
+                id,
+                title,
+                body,
+                folder_id,
+            });
         }
         app.update(|cx| shell.update(cx, |view, _| view.disconnect_workspace().unwrap()));
-        for (space, store, id, title) in saved {
-            store.close().await;
-            let reopened = SqliteWorkspaceStore::open(&dir, "workspace", "local", space)
+        for doc in &saved {
+            doc.store.close().await;
+        }
+        for (index, doc) in saved.iter().enumerate() {
+            let reopened = SqliteWorkspaceStore::open(&dir, "workspace", "local", doc.space)
                 .await
                 .unwrap();
             let page = reopened
-                .load_doc_session(&id, 42)
+                .load_doc_session(&doc.id, 42)
                 .await
                 .unwrap()
-                .unwrap()
+                .unwrap_or_else(|| panic!("{}: page `{}` was not saved", doc.space, doc.id))
                 .read_page_snapshot()
                 .unwrap();
+            let root = page.root.as_ref().unwrap();
             assert!(
-                matches!(page.root.unwrap().content, blocksuite_playground_doc::read::BlockContent::Page { title: stored } if stored.plain == title)
+                matches!(&root.content, BlockContent::Page { title } if title.plain == doc.title),
+                "{}: page title",
+                doc.space
+            );
+            assert!(
+                root.walk().any(|n| matches!(
+                    &n.content,
+                    BlockContent::Paragraph { text, .. } if text.plain == doc.body
+                )),
+                "{}: page body",
+                doc.space
+            );
+            let session = reopened
+                .load_workspace_session(
+                    "desktop",
+                    43,
+                    HostKind::Native,
+                    "local",
+                    "https://app.affine.pro",
+                    2_000,
+                )
+                .await
+                .unwrap();
+            let other = &saved[1 - index];
+            {
+                let dir_lock = session.directory().lock_directory();
+                let db = dir_lock.db();
+                let meta = db.root().get_page(&doc.id).unwrap().unwrap();
+                assert_eq!(meta.title, doc.title, "{}: directory title", doc.space);
+                let folders: Vec<FolderRow> = db
+                    .db_table(WorkspaceDbTableName::Folders)
+                    .unwrap()
+                    .list_rows()
+                    .unwrap();
+                assert!(
+                    folders
+                        .iter()
+                        .any(|r| r.id == doc.folder_id && r.folder_type == "folder"),
+                    "{}: folder row",
+                    doc.space
+                );
+                assert!(
+                    folders.iter().any(|r| r.folder_type == "doc"
+                        && r.data == doc.id
+                        && r.parent_id.as_deref() == Some(doc.folder_id.as_str())),
+                    "{}: placement row",
+                    doc.space
+                );
+                assert!(db.root().get_page(&other.id).unwrap().is_none());
+            }
+            assert!(
+                reopened
+                    .load_doc_session(&other.id, 44)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{}: holds the page of {}",
+                doc.space,
+                other.space
             );
             reopened.close().await;
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_folder_and_favorite_write_clocks_at_or_after_connect_time() {
+        const NOW_MS: i64 = 1_764_400_000_000;
+        let dir = std::env::temp_dir().join(format!("desktop-shell-clocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = crate::DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+        let space = state.store.active_workspace().id.clone();
+        let store = Arc::new(
+            SqliteWorkspaceStore::open(&dir, "workspace", "local", &space)
+                .await
+                .unwrap(),
+        );
+        let session = Arc::new(Mutex::new(
+            store
+                .load_workspace_session(
+                    "desktop",
+                    41,
+                    HostKind::Native,
+                    "local",
+                    "https://app.affine.pro",
+                    NOW_MS,
+                )
+                .await
+                .unwrap(),
+        ));
+        let host = SqliteSyncHost::new(
+            store.clone(),
+            Arc::new(Mutex::new(MemoryHostBridge::new(
+                HostKind::Native,
+                "desktop",
+            ))),
+            "wss://app.affine.pro/socket.io/?EIO=4&transport=websocket".into(),
+            tokio::runtime::Handle::current(),
+        );
+        let app =
+            Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
+        app.update(|cx| {
+            let shell = cx.new(|cx| DesktopShellView::new(state, cx));
+            shell.update(cx, |view, cx| {
+                view.connect_workspace(session, host, NOW_MS, |_| panic!("unexpected tick"), cx)
+                    .unwrap();
+                assert!(!view.state.create_folder("New Folder", None).is_empty());
+                assert!(view.state.store.toggle_favorite("doc-board"));
+                view.disconnect_workspace().unwrap();
+            });
+        });
+        store.close().await;
+
+        let reopened = SqliteWorkspaceStore::open(&dir, "workspace", "local", &space)
+            .await
+            .unwrap();
+        for table in [
+            WorkspaceDbTableName::Folders,
+            WorkspaceDbTableName::DocProperties,
+        ] {
+            let id = table.local_doc_id();
+            let clock = reopened
+                .storage()
+                .get_doc_clock(&id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{id} has no clock"));
+            let timestamp = clock.timestamp.and_utc().timestamp_millis();
+            assert!(
+                timestamp >= NOW_MS,
+                "{id} clock {timestamp} precedes {NOW_MS}"
+            );
+        }
+        reopened.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

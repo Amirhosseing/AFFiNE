@@ -6,6 +6,10 @@
 //! - `stress-sqlite --db <path>`: opens a real `.affine` SQLite workspace in place, asserts
 //!   zero writeback (byte-identical SHA-256), renders AppSidebar + SplitView + QuickSearch,
 //!   and prints strictly sanitized aggregate metrics.
+//! - `scale`: renders `10 / 100 / 1,000` document workspaces at `1280×720` and asserts
+//!   deterministic work counts: mounted sidebar rows stay within the viewport and overscan,
+//!   warm frames rebuild no derived view, row index, or search index, and cold reads of
+//!   every document from one SQLite file open one read connection.
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
@@ -13,6 +17,7 @@ use affine_desktop::{
     ContentHash, DesktopAppState, DesktopDocStore, DesktopRoute, DesktopShellView, DocInspectorTab,
     register_desktop_fonts,
 };
+use affine_store::directory::DocMode;
 use anyhow::{Context as _, Result, bail};
 use serde_json::json;
 use ui::{
@@ -186,11 +191,12 @@ fn setup_states() -> Vec<(&'static str, Box<dyn Fn(&mut DesktopAppState)>)> {
         (
             "readonly-sqlite",
             Box::new(|s| {
-                s.store.sqlite_backing = Some(affine_desktop::sqlite_loader::SqliteLazyBacking {
-                    path: PathBuf::from("readonly-preview.affine"),
-                    space_id: "ws-readonly-preview".to_string(),
-                    blob_count: 0,
-                });
+                s.store.sqlite_backing =
+                    Some(affine_desktop::sqlite_loader::SqliteLazyBacking::new(
+                        PathBuf::from("readonly-preview.affine"),
+                        "ws-readonly-preview".to_string(),
+                        0,
+                    ));
                 s.inspector_tab = Some(DocInspectorTab::Info);
             }),
         ),
@@ -328,13 +334,206 @@ fn run_stress_sqlite(db_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Workspace sizes of the `scale` scenario.
+const SCALE_DOC_COUNTS: [usize; 3] = [10, 100, 1_000];
+/// Tallest sidebar viewport plus overscan above and below, over the shortest row extent.
+const SCALE_MAX_MOUNTED_ROWS: usize = ((720 - 229 + 2 * 240) / 28) + 2;
+
+fn scale_state(docs: usize) -> DesktopAppState {
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-11-28");
+    let folder = state.create_folder("Scale", None);
+    for i in 0..docs {
+        let id = state.store.create_doc(
+            format!("Scale Doc {i:04}"),
+            DocMode::Page,
+            None,
+            1_764_400_000 + i as i64,
+        );
+        state.store.move_doc_to_folder(&id, Some(&folder));
+        if i % 10 == 0 {
+            state.store.toggle_favorite(&id);
+        }
+    }
+    state
+}
+
+/// Write a SQLite workspace whose root lists `docs` pages that each have one stored update.
+fn write_scale_sqlite(path: &std::path::Path, docs: usize) -> Result<Vec<String>> {
+    use affine_store::{directory::CreateDocId, sqlite::SqliteDocStorage};
+    use blocksuite_playground_doc::{client_id_from_seed, schema::BlockSpec};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let storage = SqliteDocStorage::new(path.to_string_lossy().into_owned());
+        storage.connect().await?;
+        let mut db = affine_store::workspace_db::WorkspaceDb::new(
+            "ws-scale",
+            "local-user",
+            client_id_from_seed(7),
+        );
+        db.initialize_meta()?;
+        let mut dir = affine_store::directory::WorkspaceDirectory::new(db);
+        let mut ids = Vec::new();
+        for i in 0..docs {
+            let id = format!("scale-{i:04}");
+            dir.create_doc(affine_store::directory::CreateDocRequest {
+                id: CreateDocId::explicit(affine_store::directory::DocId::new(id.clone())?),
+                title: format!("Scale Doc {i:04}"),
+                mode: DocMode::Page,
+                now_ms: 1_764_400_000,
+            })?;
+            let mut page = blocksuite_playground_doc::session::PageDocSession::new(
+                &id,
+                client_id_from_seed(100 + i as u64),
+            )?;
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: format!("Scale Doc {i:04}"),
+                },
+                None,
+                None,
+                1,
+            )?;
+            storage
+                .push_update(&id, &page.encode_update_v1()?, 1_764_400_001)
+                .await?;
+            ids.push(id);
+        }
+        storage.set_space_id("ws-scale").await?;
+        storage
+            .push_update(
+                "ws-scale",
+                &dir.db().root().encode_update_v1()?,
+                1_764_400_000,
+            )
+            .await?;
+        storage.checkpoint().await?;
+        storage.close().await;
+        Ok::<_, anyhow::Error>(ids)
+    })
+}
+
+fn run_scale() -> Result<()> {
+    let mut report = Vec::new();
+    for docs in SCALE_DOC_COUNTS {
+        let session = start_session(1280, 720, 1.0, scale_state(docs))?;
+        let read = |s: &DesktopSession| {
+            s.app.update(|cx| {
+                s.window_handle.update(cx, |view, _, _| {
+                    let rows = view.sidebar_rows();
+                    (
+                        view.state().store.derived_work(),
+                        rows.builds(),
+                        rows.mounted_rows(),
+                        rows.row_count(),
+                        rows.max_scroll(),
+                    )
+                })
+            })
+        };
+        session.frame()?;
+        let (cold, cold_rows, first_mounted, row_count, max_scroll) = read(&session)?;
+        session.frame()?;
+        let (warm, warm_rows, ..) = read(&session)?;
+        anyhow::ensure!(
+            warm == cold && warm_rows == cold_rows,
+            "{docs} docs: warm frame rebuilt derived state ({cold:?} -> {warm:?})"
+        );
+        let mut max_mounted = first_mounted;
+        for step in 0..8 {
+            session.update_state(|s| s.sidebar.scroll_y = max_scroll * step as f32 / 7.0)?;
+            session.frame()?;
+            let (work, rows, mounted, ..) = read(&session)?;
+            anyhow::ensure!(
+                work == cold && rows == cold_rows,
+                "{docs} docs: sidebar scroll rebuilt derived state"
+            );
+            max_mounted = max_mounted.max(mounted);
+        }
+        anyhow::ensure!(
+            max_mounted <= SCALE_MAX_MOUNTED_ROWS,
+            "{docs} docs: mounted {max_mounted} sidebar rows (limit {SCALE_MAX_MOUNTED_ROWS})"
+        );
+        session.update_state(|s| {
+            s.open_quick_search();
+            s.quick_search.set_query("Scale Doc 00");
+        })?;
+        session.frame()?;
+        let (searched, ..) = read(&session)?;
+        session.frame()?;
+        let (search_warm, ..) = read(&session)?;
+        anyhow::ensure!(
+            search_warm == searched,
+            "{docs} docs: warm Quick Search frame rebuilt its index or results"
+        );
+        let link_updates_before = search_warm.link_index_updates;
+        session.update_state(|s| {
+            s.quick_search.close();
+            let target = s.create_folder("Moved", None);
+            let first = s.store.visible_docs()[0].id.clone();
+            s.store.move_doc_to_folder(&first, Some(&target));
+        })?;
+        let (moved, ..) = read(&session)?;
+        anyhow::ensure!(
+            moved.link_index_updates == link_updates_before,
+            "{docs} docs: a folder move reindexed links"
+        );
+
+        let db = std::env::temp_dir().join(format!(
+            "desktop-harness-scale-{}-{docs}.affine",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db);
+        let ids = write_scale_sqlite(&db, docs)?;
+        let (mut store, _) = DesktopDocStore::open_sqlite_file(&db)?;
+        for id in &ids {
+            store
+                .ensure_doc_hydrated(id)
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        let opens = store
+            .sqlite_backing
+            .as_ref()
+            .map_or(0, |b| b.read_connection_opens());
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        anyhow::ensure!(
+            opens == 1,
+            "{docs} docs: cold reads opened {opens} read connections"
+        );
+        report.push(json!({
+            "docs": docs,
+            "sidebar_rows": row_count,
+            "max_mounted_rows": max_mounted,
+            "mounted_row_limit": SCALE_MAX_MOUNTED_ROWS,
+            "view_builds_first_frame": cold.view_builds,
+            "warm_view_builds": warm.view_builds - cold.view_builds,
+            "warm_row_index_builds": warm_rows - cold_rows,
+            "search_index_builds": searched.search_index_builds,
+            "warm_search_runs": search_warm.search_runs - searched.search_runs,
+            "move_link_index_updates": moved.link_index_updates - link_updates_before,
+            "cold_read_docs": ids.len(),
+            "cold_read_connection_opens": opens,
+        }));
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
-        bail!("usage: desktop-harness <audit | gallery --out <dir> | stress-sqlite --db <path>>");
+        bail!(
+            "usage: desktop-harness <audit | gallery --out <dir> | stress-sqlite --db <path> | scale>"
+        );
     };
     match cmd.as_str() {
         "audit" => run_audit(),
+        "scale" => run_scale(),
         "gallery" => {
             let mut out_dir = PathBuf::from("evidence/desktop");
             while let Some(arg) = args.next() {

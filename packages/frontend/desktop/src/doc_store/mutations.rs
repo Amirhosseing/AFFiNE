@@ -1,7 +1,10 @@
-//! Document creation, editing, search, outline, SQLite hydration, and remote sync
-//! methods for [`DesktopDocStore`].
+//! Document creation, rename, favorite, trash, outline, and link index methods for
+//! [`DesktopDocStore`].
+//!
+//! When the active workspace has a connected session, each command writes to that session
+//! first and the store projects the session result.
 
-use affine_client::{LinkGraph, SearchDocument, SearchHit};
+use affine_client::{ClientError, EditorDocMode, LinkGraph};
 use affine_store::directory::{CreateDocId, CreateDocRequest, DocId, DocMode};
 use blocksuite_playground_doc::{
     read::BlockContent,
@@ -11,9 +14,44 @@ use blocksuite_playground_doc::{
     try_random_client_id,
 };
 
-use crate::showcase::{build_basic_doc_session, populate_note_and_surface_ids};
+use super::{
+    DesktopDocMeta, DesktopDocStore, DocHydrationState, LiveDocEntry, OutlineHeading,
+    build_basic_doc_session, populate_note_and_surface_ids,
+};
 
-use super::{DesktopDocMeta, DesktopDocStore, DocHydrationState, LiveDocEntry, OutlineHeading};
+const NEW_DOC_SUMMARY: &str = "New document ready for collaborative Page and Edgeless editing.";
+
+fn doc_edges(entry: &LiveDocEntry) -> Vec<DocRefEdge> {
+    entry
+        .meta
+        .outgoing_refs
+        .iter()
+        .map(|target| DocRefEdge {
+            source_doc_id: entry.meta.id.clone(),
+            target_doc_id: target.clone(),
+            source_block_id: entry.note_id.clone(),
+            kind: OutboundRefKind::InlineMention,
+        })
+        .collect()
+}
+
+/// Give a store replica a fresh client ID when merged history reuses its current one.
+pub(crate) fn adopt_client_if_required(page: &mut PageDocSession) {
+    if page.inner().client_required()
+        && let Ok(cid) = try_random_client_id()
+    {
+        page.inner_mut().set_client(cid);
+    }
+}
+
+/// Merge `update` into a store replica. Returns `false` when the update does not apply.
+pub(crate) fn merge_into_replica(page: &mut PageDocSession, update: &[u8]) -> bool {
+    if page.apply_remote_update_v1(update).is_err() {
+        return false;
+    }
+    adopt_client_if_required(page);
+    true
+}
 
 impl DesktopDocStore {
     /// Create a new live document backed by both `WorkspaceDirectory` and `PageDocSession`.
@@ -24,18 +62,13 @@ impl DesktopDocStore {
         journal_date: Option<String>,
         now_ms: i64,
     ) -> String {
-        let Ok(client_id) = try_random_client_id() else {
-            return String::new();
-        };
-        self.next_seq += 1;
-        let id = format!("doc-{}", self.next_seq);
-        let Ok(typed_id) = DocId::new(id.clone()) else {
-            return String::new();
-        };
         let title = title.into();
-        let Some((session, note_id, surface_id)) =
-            build_basic_doc_session(&id, &title, now_ms as u64, client_id)
+        let Some((id, session, note_id, surface_id)) =
+            self.new_doc_session(&title, mode, journal_date.as_deref(), now_ms)
         else {
+            return String::new();
+        };
+        let Ok(typed_id) = DocId::new(id.clone()) else {
             return String::new();
         };
         let Ok(snapshot) = session.read_page_snapshot() else {
@@ -59,32 +92,78 @@ impl DesktopDocStore {
         } else {
             Vec::new()
         };
-        let meta = DesktopDocMeta {
-            id: id.clone(),
-            title,
-            summary: "New document ready for collaborative Page and Edgeless editing.".into(),
-            default_mode: mode,
-            tags,
-            is_favorite: false,
-            trashed: false,
-            journal_date,
-            updated_at_ms: now_ms,
-            outgoing_refs: Vec::new(),
-        };
-        self.docs.insert(
-            id.clone(),
-            LiveDocEntry {
-                meta,
-                session,
-                note_id,
-                surface_id,
-                snapshot,
-                revision,
-                hydration: DocHydrationState::Hydrated,
+        let mut entry = LiveDocEntry {
+            meta: DesktopDocMeta {
+                id: id.clone(),
+                title,
+                summary: NEW_DOC_SUMMARY.into(),
+                default_mode: mode,
+                tags,
+                is_favorite: false,
+                trashed: false,
+                journal_date,
+                updated_at_ms: now_ms,
+                outgoing_refs: Vec::new(),
             },
-        );
-        self.rebuild_derived();
+            session,
+            note_id,
+            surface_id,
+            snapshot,
+            revision,
+            hydration: DocHydrationState::Hydrated,
+        };
+        let snap = entry.snapshot.clone();
+        populate_note_and_surface_ids(&mut entry, &snap);
+        self.docs.insert(id.clone(), entry);
+        self.index_doc_links(&id);
+        self.touch_meta();
         id
+    }
+
+    /// Build the page of a new document. With a connected session, the session creates the
+    /// document and the store keeps a replica of its page under a client ID of its own.
+    fn new_doc_session(
+        &mut self,
+        title: &str,
+        mode: DocMode,
+        journal_date: Option<&str>,
+        now_ms: i64,
+    ) -> Option<(String, PageDocSession, String, String)> {
+        let client_id = try_random_client_id().ok()?;
+        let editor_mode = match mode {
+            DocMode::Page => EditorDocMode::Page,
+            DocMode::Edgeless => EditorDocMode::Edgeless,
+        };
+        let created = self.with_session(now_ms, |s| {
+            let (summary, pending) = s.create_document(title, editor_mode, None, now_ms)?;
+            s.enqueue_pending_persist_updates(pending);
+            let id = summary.id.as_str().to_owned();
+            if let Some(date) = journal_date {
+                s.set_doc_journal_date(&id, date, now_ms)?;
+            }
+            let bytes = s
+                .doc_update_v1(&id)
+                .ok_or_else(|| ClientError::DocNotFound(id.clone()))?;
+            Ok((id, bytes))
+        });
+        match created {
+            Some(Ok((id, bytes))) => {
+                let mut session = PageDocSession::new(&id, client_id).ok()?;
+                if !merge_into_replica(&mut session, &bytes) {
+                    return None;
+                }
+                self.mark_writer_started(&id);
+                Some((id, session, String::new(), String::new()))
+            }
+            Some(Err(_)) => None,
+            None => {
+                self.next_seq += 1;
+                let id = format!("doc-{}", self.next_seq);
+                let (session, note_id, surface_id) =
+                    build_basic_doc_session(&id, title, now_ms as u64, client_id)?;
+                Some((id, session, note_id, surface_id))
+            }
+        }
     }
 
     /// Open or create the daily journal document for `date` (`YYYY-MM-DD`).
@@ -112,6 +191,7 @@ impl DesktopDocStore {
         let block_id = format!("p-{}", self.next_seq);
         let entry = self.docs.get_mut(doc_id)?;
         let note_id = entry.note_id.clone();
+        let before = entry.session.encode_state_vector_v1().ok()?;
         entry
             .session
             .add_block(
@@ -129,7 +209,9 @@ impl DesktopDocStore {
         entry.revision = entry.session.revision();
         entry.meta.updated_at_ms = now_ms;
         entry.meta.summary = text.to_string();
-        self.env_rev += 1;
+        let delta = entry.session.encode_diff_v1(&before).ok()?;
+        self.enqueue_doc_update(doc_id, delta);
+        self.touch_meta();
         Some(block_id)
     }
 
@@ -137,15 +219,22 @@ impl DesktopDocStore {
     ///
     /// Mutates the real root block's `prop:title` `Y.Text` in place via `set_block_title_text`
     /// so concurrent character-level CRDT edits are preserved and non-`"root"` NanoIDs work.
+    /// With a connected session, the session renames the document and its page, and the store
+    /// merges the renamed page.
     pub fn rename_doc(&mut self, doc_id: &str, new_title: &str, now_ms: i64) -> bool {
-        if self.ensure_doc_hydrated(doc_id).is_err() {
-            return false;
-        }
-        if !self.docs.contains_key(doc_id) {
+        if self.ensure_doc_hydrated(doc_id).is_err() || !self.docs.contains_key(doc_id) {
             return false;
         }
         let Ok(id) = DocId::new(doc_id) else {
             return false;
+        };
+        let renamed_page = match self.with_session(now_ms, |s| {
+            s.rename_document(doc_id, new_title, now_ms)?;
+            Ok(s.doc_update_v1(doc_id))
+        }) {
+            Some(Ok(page)) => page,
+            Some(Err(_)) => return false,
+            None => None,
         };
         if self.directory.db().root().is_meta_initialized()
             && self.directory.rename_doc(&id, new_title).is_err()
@@ -157,136 +246,115 @@ impl DesktopDocStore {
         };
         entry.meta.title = new_title.to_string();
         entry.meta.updated_at_ms = now_ms;
-        if let Some(root_id) = entry.snapshot.root.as_ref().map(|r| r.id.clone()) {
-            let _ = entry
+        let mut delta = None;
+        if let Some(bytes) = renamed_page {
+            merge_into_replica(&mut entry.session, &bytes);
+        } else if let Some(root_id) = entry.snapshot.root.as_ref().map(|r| r.id.clone())
+            && let Ok(before) = entry.session.encode_state_vector_v1()
+            && entry
                 .session
-                .set_block_title_text(&root_id, new_title, now_ms as u64);
+                .set_block_title_text(&root_id, new_title, now_ms as u64)
+                .is_ok()
+        {
+            delta = entry.session.encode_diff_v1(&before).ok();
         }
         if let Ok(snap) = entry.session.read_page_snapshot() {
             populate_note_and_surface_ids(entry, &snap);
             entry.snapshot = snap;
             entry.revision = entry.session.revision();
         }
-        self.env_rev += 1;
+        if let Some(delta) = delta {
+            self.enqueue_doc_update(doc_id, delta);
+        }
+        self.touch_meta();
         true
     }
 
     pub fn toggle_favorite(&mut self, doc_id: &str) -> bool {
-        let Some(entry) = self.docs.get_mut(doc_id) else {
+        let Some(next) = self.docs.get(doc_id).map(|e| !e.meta.is_favorite) else {
             return false;
         };
-        entry.meta.is_favorite = !entry.meta.is_favorite;
-        self.env_rev += 1;
-        entry.meta.is_favorite
+        let now = self.writer_now();
+        if let Some(Err(_)) = self.with_session(now, |s| s.set_doc_favorite(doc_id, next, now)) {
+            return !next;
+        }
+        if let Some(entry) = self.docs.get_mut(doc_id) {
+            entry.meta.is_favorite = next;
+        }
+        self.touch_meta();
+        next
     }
 
     /// Soft-delete a document into Trash.
     pub fn trash_doc(&mut self, doc_id: &str, now_ms: i64) -> bool {
-        let Some(trashed) = self.docs.get(doc_id).map(|e| e.meta.trashed) else {
-            return false;
-        };
-        if trashed {
-            return false;
-        }
-        let Ok(id) = DocId::new(doc_id) else {
-            return false;
-        };
-        if self.directory.db().root().is_meta_initialized()
-            && self.directory.trash_doc(&id, now_ms).is_err()
-        {
-            return false;
-        }
-        let Some(entry) = self.docs.get_mut(doc_id) else {
-            return false;
-        };
-        entry.meta.trashed = true;
-        entry.meta.updated_at_ms = now_ms;
-        self.rebuild_derived();
-        true
+        self.set_trashed(doc_id, true, now_ms)
     }
 
     /// Restore a soft-deleted document from Trash.
     pub fn restore_doc(&mut self, doc_id: &str, now_ms: i64) -> bool {
-        let Some(trashed) = self.docs.get(doc_id).map(|e| e.meta.trashed) else {
-            return false;
-        };
-        if !trashed {
+        self.set_trashed(doc_id, false, now_ms)
+    }
+
+    fn set_trashed(&mut self, doc_id: &str, trashed: bool, now_ms: i64) -> bool {
+        if self.docs.get(doc_id).map(|e| e.meta.trashed) != Some(!trashed) {
             return false;
         }
         let Ok(id) = DocId::new(doc_id) else {
             return false;
         };
-        if self.directory.db().root().is_meta_initialized()
-            && self.directory.restore_doc(&id).is_err()
-        {
+        let written = self.with_session(now_ms, |s| {
+            if trashed {
+                s.trash_document(doc_id, now_ms)
+            } else {
+                s.restore_document(doc_id, now_ms)
+            }
+        });
+        if let Some(Err(_)) = written {
             return false;
+        }
+        if self.directory.db().root().is_meta_initialized() {
+            let local = if trashed {
+                self.directory.trash_doc(&id, now_ms)
+            } else {
+                self.directory.restore_doc(&id)
+            };
+            if local.is_err() {
+                return false;
+            }
         }
         let Some(entry) = self.docs.get_mut(doc_id) else {
             return false;
         };
-        entry.meta.trashed = false;
+        entry.meta.trashed = trashed;
         entry.meta.updated_at_ms = now_ms;
-        self.rebuild_derived();
+        self.touch_meta();
         true
     }
 
     /// Permanently delete a trashed document from the workspace.
     pub fn permanently_delete_doc(&mut self, doc_id: &str) -> bool {
-        let Some(entry) = self.docs.get(doc_id) else {
-            return false;
-        };
-        if !entry.meta.trashed {
+        if !self.docs.get(doc_id).is_some_and(|e| e.meta.trashed) {
             return false;
         }
         let Ok(id) = DocId::new(doc_id) else {
             return false;
         };
+        let now = self.writer_now();
+        if let Some(Err(_)) = self.with_session(now, |s| s.delete_document_permanently(doc_id, now))
+        {
+            return false;
+        }
         if self.directory.db().root().is_meta_initialized()
             && self.directory.delete_doc(&id).is_err()
         {
             return false;
         }
         self.docs.remove(doc_id);
+        self.link_graph.remove_doc(doc_id);
         self.folder_rows
             .retain(|r| !(r.folder_type == "doc" && r.data == doc_id));
-        self.rebuild_derived();
+        self.folders_changed();
         true
-    }
-
-    /// Search visible documents using `WeightedSearchEngine` plus fuzzy subsequence fallback.
-    pub fn search_docs(&self, query: &str, limit: usize) -> Vec<SearchHit> {
-        let docs: Vec<SearchDocument> = self
-            .visible_docs()
-            .into_iter()
-            .map(|d| SearchDocument {
-                id: d.id.clone(),
-                title: d.title.clone(),
-                tags: d.tags.clone(),
-                body_preview: d.summary.clone(),
-                updated_at_ms: d.updated_at_ms,
-            })
-            .collect();
-        let mut hits = self.search_engine.search(&docs, query, limit);
-        if hits.is_empty() && !query.trim().is_empty() {
-            let q = query.trim().to_ascii_lowercase();
-            for d in &docs {
-                if is_subsequence(&q, &d.title.to_ascii_lowercase())
-                    || is_subsequence(&q, &d.body_preview.to_ascii_lowercase())
-                {
-                    hits.push(SearchHit {
-                        doc_id: d.id.clone(),
-                        title: d.title.clone(),
-                        score: 0.5,
-                        title_highlights: Vec::new(),
-                        matched_tags: Vec::new(),
-                        body_highlights: Vec::new(),
-                        updated_at_ms: d.updated_at_ms,
-                    });
-                }
-            }
-            hits.truncate(limit);
-        }
-        hits
     }
 
     /// Extract H1-H6 outline headings from a live document snapshot.
@@ -328,27 +396,26 @@ impl DesktopDocStore {
             .collect()
     }
 
-    pub(crate) fn rebuild_derived(&mut self) {
-        self.env_rev += 1;
-        let _ = self
-            .folder_cache
-            .resolve(true, self.env_rev, &self.folder_rows);
+    /// Replace the outbound link edges of one document.
+    pub(crate) fn index_doc_links(&mut self, doc_id: &str) {
+        match self.docs.get(doc_id) {
+            Some(entry) => self
+                .link_graph
+                .replace_edges(doc_id, doc_edges(entry), entry.revision),
+            None => self.link_graph.remove_doc(doc_id),
+        }
+        self.derived.count_link_update();
+    }
+
+    /// Index every document link and resolve the folder forest after a bulk load.
+    pub(crate) fn reindex_all(&mut self) {
         self.link_graph = LinkGraph::default();
         for entry in self.docs.values() {
-            let edges: Vec<DocRefEdge> = entry
-                .meta
-                .outgoing_refs
-                .iter()
-                .map(|target| DocRefEdge {
-                    source_doc_id: entry.meta.id.clone(),
-                    target_doc_id: target.clone(),
-                    source_block_id: entry.note_id.clone(),
-                    kind: OutboundRefKind::InlineMention,
-                })
-                .collect();
             self.link_graph
-                .replace_edges(&entry.meta.id, edges, entry.revision);
+                .replace_edges(&entry.meta.id, doc_edges(entry), entry.revision);
+            self.derived.count_link_update();
         }
+        self.folders_changed();
     }
 
     pub(crate) fn register_seeded(
@@ -386,131 +453,6 @@ impl DesktopDocStore {
                 hydration: DocHydrationState::Hydrated,
             },
         );
+        self.touch_meta();
     }
-
-    /// Returns `true` when this store is backed by an opened read-only SQLite `.affine` file.
-    pub fn is_readonly_sqlite(&self) -> bool {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.sqlite_backing.is_some()
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            false
-        }
-    }
-
-    /// Open a real `.affine` / `<spaceId>.db` SQLite workspace in place with lazy hydration.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn open_sqlite_file(
-        path: impl AsRef<std::path::Path>,
-    ) -> anyhow::Result<(Self, crate::sqlite_loader::SqliteLoadStats)> {
-        crate::sqlite_loader::open_sqlite_workspace(path)
-    }
-
-    /// Lazily hydrate one document's CRDT state from its SQLite backing store if not yet loaded.
-    ///
-    /// Distinguishes confirmed local documents from uncached remote documents: when SQLite has no
-    /// row for `doc_id`, marks the entry as [`DocHydrationState::DocumentLoading`] and returns
-    /// `Err` so callers never render an unhydrated remote document as an editable blank page.
-    pub fn ensure_doc_hydrated(&mut self, doc_id: &str) -> Result<bool, String> {
-        let Some(entry) = self.docs.get(doc_id) else {
-            return Ok(false);
-        };
-        if entry.is_hydrated() {
-            return Ok(true);
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(backing) = self.sqlite_backing.clone() {
-            let maybe_bytes = backing
-                .load_doc_update(doc_id)
-                .map_err(|e| format!("failed to read SQLite doc `{doc_id}`: {e}"))?;
-            let Some(entry) = self.docs.get_mut(doc_id) else {
-                return Ok(false);
-            };
-            let Some(bytes) = maybe_bytes else {
-                entry.hydration = DocHydrationState::DocumentLoading;
-                return Err(format!(
-                    "DocumentLoading: `{doc_id}` has no local SQLite data"
-                ));
-            };
-            if !bytes.is_empty() && bytes.as_slice() != [0, 0] {
-                entry
-                    .session
-                    .apply_remote_update_v1(&bytes)
-                    .map_err(|e| format!("failed to apply CRDT update for `{doc_id}`: {e}"))?;
-                if entry.session.inner().client_required()
-                    && let Ok(cid) = try_random_client_id()
-                {
-                    entry.session.inner_mut().set_client(cid);
-                }
-            }
-            let snap = entry
-                .session
-                .read_page_snapshot()
-                .map_err(|e| format!("failed to read page snapshot for `{doc_id}`: {e}"))?;
-            populate_note_and_surface_ids(entry, &snap);
-            if entry.meta.summary.is_empty() {
-                entry.meta.summary = crate::sqlite_loader::extract_snapshot_summary(&snap);
-            }
-            entry.snapshot = snap;
-            entry.revision = entry.session.revision();
-            entry.hydration = DocHydrationState::Hydrated;
-            return Ok(true);
-        }
-        if let Some(entry) = self.docs.get_mut(doc_id) {
-            entry.hydration = DocHydrationState::Hydrated;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// Apply a Yjs V1 update originated by a mounted `Entity<PlaygroundView>` into the shared doc.
-    pub fn apply_remote_doc_update(&mut self, doc_id: &str, update: &[u8]) -> bool {
-        if update.is_empty() {
-            return false;
-        }
-        let Some(entry) = self.docs.get_mut(doc_id) else {
-            return false;
-        };
-        if entry.session.apply_remote_update_v1(update).is_err() {
-            return false;
-        }
-        if entry.session.inner().client_required()
-            && let Ok(cid) = try_random_client_id()
-        {
-            entry.session.inner_mut().set_client(cid);
-        }
-        if let Ok(snap) = entry.session.read_page_snapshot() {
-            populate_note_and_surface_ids(entry, &snap);
-            if let Some(root) = &snap.root
-                && let BlockContent::Page { title } = &root.content
-                && !title.plain.trim().is_empty()
-            {
-                entry.meta.title = title.plain.clone();
-            }
-            entry.snapshot = snap;
-        }
-        entry.revision = entry.session.revision();
-        entry.hydration = DocHydrationState::Hydrated;
-        self.env_rev += 1;
-        true
-    }
-}
-
-fn is_subsequence(needle: &str, haystack: &str) -> bool {
-    let mut chars = needle.chars();
-    let mut current = match chars.next() {
-        Some(c) => c,
-        None => return true,
-    };
-    for h in haystack.chars() {
-        if h == current {
-            match chars.next() {
-                Some(next) => current = next,
-                None => return true,
-            }
-        }
-    }
-    false
 }

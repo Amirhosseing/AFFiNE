@@ -5,7 +5,9 @@
 ## Scope and architecture
 
 - `affine-desktop` owns the multi-pane `Workbench`, collapsible and resizable `AppSidebar` (workspace switcher, Quick Search, New Page/Edgeless, All Docs, Favorites, Journals, Folders/Collections/Tags tree, Trash, and Settings), multi-tab Split View with per-pane `Entity<playground::PlaygroundView>` synchronized incrementally via Yjs V1 state-vector diffs (`encode_diff_v1`) through `DesktopDocStore` and per-pane `NavHistory`, `Cmd/Ctrl+K` `QuickSearch`, centered `PeekView`, physically isolated `ComposerDraftStore` with SHA-256 content-addressed attachments and one-way idempotent importers, `wasm32` Web Desktop mount entry (`wasm_desktop_main`), and the `desktop-harness` offscreen verification CLI.
-- Native read-only `.affine` / `<spaceId>.db` inspection opens via `SqliteDocStorage::open_read_only` (`sqlite_loader.rs`) with lazy per-document hydration and zero CRDT writeback; interactive mutations operate on in-memory `DesktopDocStore` sessions (the native host binds the active writable session and transport with `DesktopShellView::connect_workspace`).
+- Native read-only `.affine` / `<spaceId>.db` inspection opens via `SqliteDocStorage::open_read_only` (`sqlite_loader.rs`) with lazy per-document hydration and zero CRDT writeback. The read worker reuses one read-only connection of the current backing and reopens it when the backing changes, the file is replaced, or the last backing handle is dropped. It holds no read transaction between requests.
+- Interactive mutations operate on in-memory `DesktopDocStore` sessions until the native host binds the active writable session and transport with `DesktopShellView::connect_workspace`. From then on that `WorkspaceSession` is the single writer of the workspace (`doc_store/writer.rs`): shell commands (create, journal, rename, favorite, trash, restore, delete, folder placement) write to it first and the store projects the result. Editor and store document edits join one ordered queue, and every session write merges that queue first.
+- `doc_store/views.rs` builds the ordered document lists, sidebar counts, sidebar folder tree, and Quick Search index at most once per metadata revision. The sidebar tree flattens into rows by expansion state and mounts only the rows that `ui_kit::VirtualList` places in the viewport and overscan.
 
 The workbench drives the connected session every second on the UI scheduler clock. SQLite runs on the host runtime. When the workbench switches workspaces or disconnects, it commits the bound session to its original SQLite store before it stops the timer.
 
@@ -27,5 +29,6 @@ CARGO_ENCODED_RUSTFLAGS="" cargo check --locked -p affine-desktop --target wasm3
 CARGO_ENCODED_RUSTFLAGS="" cargo test --locked -p affine-desktop
 CARGO_ENCODED_RUSTFLAGS="" cargo run --locked -p affine-desktop --features harness --bin desktop-harness -- audit
 CARGO_ENCODED_RUSTFLAGS="" cargo run --locked -p affine-desktop --features harness --bin desktop-harness -- gallery --out evidence/desktop
+CARGO_ENCODED_RUSTFLAGS="" cargo run --locked -p affine-desktop --features harness --bin desktop-harness -- scale
 ./scripts/check-invariants.sh
 ```

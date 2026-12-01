@@ -3,8 +3,6 @@
 
 #[cfg(not(target_family = "wasm"))]
 mod connected_workspace;
-#[cfg(not(target_family = "wasm"))]
-pub(crate) use connected_workspace::EditorUpdates;
 mod topbar;
 
 use ui::{
@@ -19,8 +17,8 @@ use crate::{
     CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, EDGELESS_ICON_SVG,
     editor_host::DesktopEditorHost, palette_for, pane_render::render_pane_content,
     peek_view::render_peek_view_modal, quick_search::render_quick_search_modal,
-    settings_modal::render_settings_modal, sidebar::render_sidebar, split_view::DocViewMode,
-    views_extra::render_doc_inspector,
+    settings_modal::render_settings_modal, sidebar::render_sidebar, sidebar_tree::SidebarRowIndex,
+    split_view::DocViewMode, views_extra::render_doc_inspector,
 };
 
 /// Interactive GPU UI root view for AFFiNE Web Desktop & Electron shell.
@@ -28,6 +26,7 @@ pub struct DesktopShellView {
     pub state: DesktopAppState,
     editor_host: DesktopEditorHost,
     pending_block: Option<playground::BlockLink>,
+    pub(crate) sidebar_rows: SidebarRowIndex,
     focus_handle: FocusHandle,
     #[cfg(not(target_family = "wasm"))]
     connection: Option<connected_workspace::ConnectedWorkspace>,
@@ -39,6 +38,7 @@ impl DesktopShellView {
             state,
             editor_host: DesktopEditorHost::new(),
             pending_block: None,
+            sidebar_rows: SidebarRowIndex::default(),
             #[cfg(not(target_family = "wasm"))]
             connection: None,
             focus_handle: cx.focus_handle(),
@@ -55,6 +55,11 @@ impl DesktopShellView {
 
     pub fn editor_host(&self) -> &DesktopEditorHost {
         &self.editor_host
+    }
+
+    /// Flattened sidebar tree rows and the window the last frame mounted.
+    pub fn sidebar_rows(&self) -> &SidebarRowIndex {
+        &self.sidebar_rows
     }
 
     /// Synchronize live CRDT edits across all mounted `Entity<PlaygroundView>` panes.
@@ -87,16 +92,17 @@ impl DesktopShellView {
         }
         self.editor_host.sync_all(store, cx);
         let previous = store.active_workspace_idx;
-        store.switch_workspace(index);
+        self.state.switch_workspace(index);
+        let store = &mut self.state.store;
         if store.active_workspace_idx != index
             || store.ensure_doc_hydrated(&target.doc_id) != Ok(true)
         {
-            store.switch_workspace(previous);
+            self.state.switch_workspace(previous);
             return false;
         }
         #[cfg(not(target_family = "wasm"))]
         if previous != index && self.disconnect_workspace().is_err() {
-            self.state.store.switch_workspace(previous);
+            self.state.switch_workspace(previous);
             return false;
         }
         self.state.peek_view.close();
@@ -210,7 +216,7 @@ impl Render for DesktopShellView {
                 .position(|ws| ws.id == connection.workspace_id)
             && self.disconnect_workspace().is_err()
         {
-            self.state.store.switch_workspace(index);
+            self.state.switch_workspace(index);
         }
         // Sync all mounted editors BEFORE pruning closed panes so closing a split pane
         // never discards uncommitted Yjs V1 edits.
@@ -462,7 +468,7 @@ impl Render for DesktopShellView {
             let mut pane_el = div()
                 .id(ui::SharedString::from(format!("desktop.pane.{idx}")))
                 .snapshot(
-                    ui::SharedString::from(format!("desktop.pane.{idx}")),
+                    format_args!("desktop.pane.{idx}"),
                     Some("desktop.workbench"),
                 )
                 .w(px(pane_w))
@@ -512,9 +518,11 @@ impl Render for DesktopShellView {
 
         if self.state.sidebar.open {
             root = root.child(render_sidebar(
-                &self.state.sidebar,
+                &mut self.state.sidebar,
                 &self.state.store,
+                &mut self.sidebar_rows,
                 &active_route,
+                vp_h,
                 palette,
                 cx,
             ));
@@ -573,5 +581,106 @@ impl Render for DesktopShellView {
         }
 
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn all_docs_stays_visible_when_a_deep_sidebar_scroll_loses_rows() {
+        use super::DesktopShellView;
+        use crate::{DesktopAppState, register_desktop_fonts, sidebar::SidebarSection};
+        use affine_store::directory::DocMode;
+        use ui::{
+            Application, Bounds, HeadlessPlatform, WindowBounds, WindowOptions, point, prelude::*,
+            px, size,
+        };
+        use ui_tokens::ThemeMode;
+
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+        let folder = state.create_folder("Scale", None);
+        for i in 0..1_000 {
+            let doc = state.store.create_doc(
+                format!("Scale Doc {i:04}"),
+                DocMode::Page,
+                None,
+                1_764_400_000 + i,
+            );
+            state.store.move_doc_to_folder(&doc, Some(&folder));
+        }
+        let platform = HeadlessPlatform::new(900, 720, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            register_desktop_fonts(cx).unwrap();
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(900.0), px(720.0)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+            )
+            .unwrap()
+        });
+        let window = platform.windows().into_iter().next().unwrap();
+
+        for switch_workspace in [false, true] {
+            app.update(|cx| {
+                handle
+                    .update(cx, |view, _, cx| {
+                        view.state
+                            .sidebar
+                            .expanded_sections
+                            .insert(SidebarSection::Folders);
+                        cx.notify();
+                    })
+                    .unwrap();
+            });
+            window.request_frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |view, _, cx| {
+                        let max_scroll = view.sidebar_rows.max_scroll();
+                        assert!(max_scroll > 10_000.0);
+                        view.state.sidebar.scroll_y = max_scroll;
+                        cx.notify();
+                    })
+                    .unwrap();
+            });
+            window.request_frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |view, _, cx| {
+                        assert!(view.state.sidebar.scroll_y > 10_000.0);
+                        if switch_workspace {
+                            view.state.switch_workspace(1);
+                            assert_eq!(view.state.sidebar.scroll_y, 0.0);
+                        } else {
+                            view.state.sidebar.toggle_section(SidebarSection::Folders);
+                        }
+                        cx.notify();
+                    })
+                    .unwrap();
+            });
+            window.request_frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |view, window, _| {
+                        let row = &window.frame_snapshot().elements["desktop.sidebar.all_docs"];
+                        let bounds = row.bounds;
+                        let clip = row.content_mask;
+                        assert!(
+                            bounds.height > 0.0
+                                && bounds.y >= clip.y - 0.5
+                                && bounds.y + bounds.height <= clip.y + clip.height + 0.5,
+                            "All Docs bounds {bounds:?} must fit the tree viewport {clip:?}"
+                        );
+                        assert!(view.state.sidebar.scroll_y <= view.sidebar_rows.max_scroll());
+                    })
+                    .unwrap();
+            });
+        }
     }
 }

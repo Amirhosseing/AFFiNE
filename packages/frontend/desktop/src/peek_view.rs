@@ -81,6 +81,8 @@ pub(crate) fn render_peek_view_modal(
 
     div()
         .id("desktop.peek.backdrop")
+        // Keeps pointer presses on the modal from also focusing the editors behind it.
+        .occlude()
         .absolute()
         .top(px(0.0))
         .left(px(0.0))

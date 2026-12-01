@@ -9,10 +9,10 @@ use blocksuite_playground_doc::{
 use y_octo::Any;
 
 use crate::doc_store::{
-    DesktopCollection, DesktopDocMeta, DesktopDocStore, DesktopWorkspace, LiveDocEntry,
-    WorkspaceKind,
+    DesktopCollection, DesktopDocMeta, DesktopDocStore, DesktopWorkspace, WorkspaceKind,
+    build_basic_doc_session,
 };
-use affine_client::{FolderForestCache, LinkGraph, WeightedSearchEngine, domain::CollectionRule};
+use affine_client::{LinkGraph, WeightedSearchEngine, domain::CollectionRule};
 use affine_store::{
     directory::WorkspaceDirectory,
     workspace_db::{FolderRow, WorkspaceDb},
@@ -49,7 +49,7 @@ impl DesktopDocStore {
             directory,
             docs: BTreeMap::new(),
             folder_rows: Vec::new(),
-            folder_cache: FolderForestCache::default(),
+            folder_cache: Default::default(),
             collections: vec![
                 DesktopCollection {
                     id: "col-rust-core".into(),
@@ -74,6 +74,8 @@ impl DesktopDocStore {
             next_seq: 100,
             env_rev: 1,
             workspace_buckets: BTreeMap::new(),
+            derived: crate::doc_store::DerivedCache::default(),
+            writer: None,
             #[cfg(not(target_family = "wasm"))]
             sqlite_backing: None,
         };
@@ -134,7 +136,7 @@ impl DesktopDocStore {
                 index: "a0".into(),
             },
         ];
-        store.rebuild_derived();
+        store.reindex_all();
         store
     }
 
@@ -564,91 +566,4 @@ fn seed_surface_diagram(session: &mut PageDocSession, surface_id: &str, base_ms:
         y_octo::SessionValue::Any(color("#7c3aed", "#a78bfa")),
         base_ms + 13,
     );
-}
-
-/// Resolve and backfill `note_id` (first page-visible note) and `surface_id` from a hydrated snapshot.
-pub(crate) fn populate_note_and_surface_ids(
-    entry: &mut LiveDocEntry,
-    snap: &blocksuite_playground_doc::read::PageSnapshot,
-) {
-    let Some(root) = &snap.root else {
-        return;
-    };
-    let mut fallback_note: Option<String> = None;
-    let mut visible_note: Option<String> = None;
-    let mut surface_id: Option<String> = None;
-    for child in &root.children {
-        match &child.content {
-            blocksuite_playground_doc::read::BlockContent::Note { .. } => {
-                if child.is_page_visible_note() && visible_note.is_none() {
-                    visible_note = Some(child.id.clone());
-                } else if fallback_note.is_none() {
-                    fallback_note = Some(child.id.clone());
-                }
-            }
-            blocksuite_playground_doc::read::BlockContent::Surface { .. }
-                if surface_id.is_none() =>
-            {
-                surface_id = Some(child.id.clone());
-            }
-            _ => {}
-        }
-    }
-    if let Some(id) = visible_note.or(fallback_note) {
-        entry.note_id = id;
-    }
-    if let Some(id) = surface_id {
-        entry.surface_id = id;
-    }
-}
-
-pub(crate) fn build_basic_doc_session(
-    doc_id: &str,
-    title: &str,
-    now_ms: u64,
-    client_id: u64,
-) -> Option<(PageDocSession, String, String)> {
-    let mut s = PageDocSession::new(doc_id, client_id).ok()?;
-    let note_id = format!("note-{doc_id}");
-    let surface_id = format!("surface-{doc_id}");
-    s.add_block(
-        "root",
-        BlockSpec::Page {
-            title: title.to_string(),
-        },
-        None,
-        None,
-        now_ms,
-    )
-    .ok()?;
-    s.add_block(
-        &surface_id,
-        BlockSpec::Surface,
-        Some("root"),
-        None,
-        now_ms + 1,
-    )
-    .ok()?;
-    s.add_block(
-        &note_id,
-        BlockSpec::Note {
-            xywh: Some("[60,80,500,260]".into()),
-        },
-        Some("root"),
-        None,
-        now_ms + 2,
-    )
-    .ok()?;
-    s.add_block(
-        &format!("p-init-{doc_id}"),
-        BlockSpec::Paragraph {
-            paragraph_type: ParagraphType::Text,
-            text: format!("{title} — live collaborative Page & Edgeless document."),
-        },
-        Some(&note_id),
-        None,
-        now_ms + 3,
-    )
-    .ok()?;
-    Some((s, note_id, surface_id))
 }

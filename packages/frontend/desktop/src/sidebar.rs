@@ -11,11 +11,18 @@ use ui::{
 use ui_tokens::FONT_SANS;
 
 use crate::{
-    CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, COLLECTION_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt,
-    DesktopPalette, EDGELESS_ICON_SVG, JOURNAL_ICON_SVG, PLUS_ICON_SVG, SEARCH_ICON_SVG,
-    SETTINGS_ICON_SVG, STAR_ICON_SVG, TAG_ICON_SVG, TRASH_ICON_SVG, doc_store::DesktopDocStore,
-    sidebar_tree::append_folder_rows, split_view::DesktopRoute, workbench::DesktopShellView,
+    DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG, PLUS_ICON_SVG, SEARCH_ICON_SVG,
+    SETTINGS_ICON_SVG, TRASH_ICON_SVG,
+    doc_store::DesktopDocStore,
+    sidebar_tree::{SidebarRowIndex, nav_row, render_tree_rows},
+    split_view::DesktopRoute,
+    workbench::DesktopShellView,
 };
+
+/// Height of everything in `AppSidebar` except the scrollable tree: `10 px` padding above and
+/// below, the `40 px` workspace switcher, the `68 px` quick actions, the `71 px` footer, and
+/// three `10 px` gaps.
+pub(crate) const SIDEBAR_CHROME_HEIGHT: f32 = 229.0;
 
 /// Expandable section identifiers in `AppSidebar`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Hash)]
@@ -94,344 +101,28 @@ pub(crate) fn clip_label(s: &str, max: usize) -> String {
     }
 }
 
-fn nav_row(
-    id: impl Into<ui::SharedString>,
-    icon: &'static [u8],
-    label: impl Into<String>,
-    badge: Option<String>,
-    active: bool,
-    palette: DesktopPalette,
-) -> ui::Stateful<ui::Div> {
-    let id_str: ui::SharedString = id.into();
-    let label_text = clip_label(&label.into(), 25);
-    let mut row = div()
-        .id(id_str)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .h(px(30.0))
-        .px(px(10.0))
-        .rounded(px(7.0))
-        .overflow_hidden()
-        .bg(if active {
-            palette.bg_active
-        } else {
-            ui::hsla(0.0, 0.0, 0.0, 0.0)
-        })
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .child(
-                    svg()
-                        .data(icon)
-                        .w(px(15.0))
-                        .h(px(15.0))
-                        .flex_shrink(0.0)
-                        .text_color(if active {
-                            palette.accent
-                        } else {
-                            palette.text_secondary
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            palette.accent
-                        } else {
-                            palette.text_primary
-                        })
-                        .child(label_text),
-                ),
-        );
-    if let Some(badge_text) = badge {
-        row = row.child(
-            div()
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(px(5.0))
-                .bg(palette.bg_pill)
-                .text_size(px(11.0))
-                .text_color(palette.text_muted)
-                .child(badge_text),
-        );
-    }
-    row
-}
-
-fn section_header(
-    id: &'static str,
-    title: &'static str,
-    expanded: bool,
-    palette: DesktopPalette,
-    section: SidebarSection,
-    cx: &mut Context<DesktopShellView>,
-) -> ui::Stateful<ui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .w_full()
-        .h(px(24.0))
-        .px(px(8.0))
-        .mt(px(6.0))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.sidebar.toggle_section(section);
-            cx.notify();
-        }))
-        .child(
-            svg()
-                .data(if expanded {
-                    CHEVRON_DOWN_SVG
-                } else {
-                    CHEVRON_RIGHT_SVG
-                })
-                .w(px(12.0))
-                .h(px(12.0))
-                .text_color(palette.text_muted),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_muted)
-                .child(title),
-        )
-}
-
 /// Render the full left `AppSidebar` panel.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_sidebar(
-    sidebar: &SidebarState,
+    sidebar: &mut SidebarState,
     store: &DesktopDocStore,
+    rows: &mut SidebarRowIndex,
     active_route: &DesktopRoute,
+    viewport_height: f32,
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement {
     let ws = store.active_workspace();
-    let visible_count = store.visible_docs().len();
-    let trash_count = store.trashed_docs().len();
-    let journal_count = store.journal_docs().len();
-
-    let mut tree_col = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .gap(px(2.0))
-        .flex_1()
-        .min_h_0();
-
-    // Primary Navigation: All Docs, Favorites, Journals
-    tree_col = tree_col
-        .child(
-            nav_row(
-                "desktop.sidebar.all_docs",
-                DOC_ICON_SVG,
-                "All Docs",
-                Some(visible_count.to_string()),
-                matches!(active_route, DesktopRoute::AllDocs),
-                palette,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.navigate_active_pane(DesktopRoute::AllDocs);
-                cx.notify();
-            })),
-        )
-        .child(
-            nav_row(
-                "desktop.sidebar.journals",
-                JOURNAL_ICON_SVG,
-                "Journals",
-                Some(journal_count.to_string()),
-                matches!(active_route, DesktopRoute::Journals),
-                palette,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.open_today_journal();
-                cx.notify();
-            })),
-        );
-
-    // Favorites section
-    let fav_open = sidebar
-        .expanded_sections
-        .contains(&SidebarSection::Favorites);
-    tree_col = tree_col.child(section_header(
-        "desktop.sidebar.sec.favorites",
-        "Favorites",
-        fav_open,
+    let trash_count = store.views().trashed.len();
+    let tree_col = render_tree_rows(
+        rows,
+        sidebar,
+        store,
+        active_route,
+        (viewport_height - SIDEBAR_CHROME_HEIGHT).max(0.0),
         palette,
-        SidebarSection::Favorites,
         cx,
-    ));
-    if fav_open {
-        for doc in store.favorite_docs() {
-            let doc_id = doc.id.clone();
-            let active = matches!(active_route, DesktopRoute::Doc(id) if id == &doc_id);
-            tree_col = tree_col.child(
-                nav_row(
-                    format!("desktop.sidebar.fav.{doc_id}"),
-                    STAR_ICON_SVG,
-                    doc.title.clone(),
-                    None,
-                    active,
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.open_doc_in_active_pane(&doc_id);
-                    cx.notify();
-                })),
-            );
-        }
-    }
-
-    // Folders section
-    let folders_open = sidebar.expanded_sections.contains(&SidebarSection::Folders);
-    tree_col = tree_col.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .child(section_header(
-                "desktop.sidebar.sec.folders",
-                "Folders",
-                folders_open,
-                palette,
-                SidebarSection::Folders,
-                cx,
-            ))
-            .child({
-                let readonly = store.is_readonly_sqlite();
-                let btn = div()
-                    .id("desktop.sidebar.new_folder")
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .mr(px(6.0))
-                    .mt(px(6.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(readonly, |el| el.opacity(0.35))
-                    .child(
-                        svg()
-                            .data(PLUS_ICON_SVG)
-                            .w(px(13.0))
-                            .h(px(13.0))
-                            .text_color(palette.text_muted),
-                    );
-                if readonly {
-                    btn
-                } else {
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.state.create_folder("New Folder", None);
-                        cx.notify();
-                    }))
-                }
-            }),
     );
-    if folders_open {
-        let root_folders: Vec<_> = store
-            .folder_rows
-            .iter()
-            .filter(|r| r.folder_type == "folder" && r.parent_id.is_none())
-            .collect();
-        for folder in root_folders {
-            tree_col = append_folder_rows(
-                tree_col,
-                sidebar,
-                store,
-                active_route,
-                folder.id.as_str(),
-                0,
-                palette,
-                cx,
-            );
-        }
-    }
-
-    // Collections section
-    let cols_open = sidebar
-        .expanded_sections
-        .contains(&SidebarSection::Collections);
-    tree_col = tree_col.child(section_header(
-        "desktop.sidebar.sec.collections",
-        "Collections",
-        cols_open,
-        palette,
-        SidebarSection::Collections,
-        cx,
-    ));
-    if cols_open {
-        for col in &store.collections {
-            let col_id = col.id.clone();
-            let count = store.docs_for_collection(&col_id).len();
-            let active = matches!(active_route, DesktopRoute::Collection(id) if id == &col_id);
-            tree_col = tree_col.child(
-                nav_row(
-                    format!("desktop.sidebar.col.{col_id}"),
-                    COLLECTION_ICON_SVG,
-                    col.name.clone(),
-                    Some(count.to_string()),
-                    active,
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state
-                        .navigate_active_pane(DesktopRoute::Collection(col_id.clone()));
-                    cx.notify();
-                })),
-            );
-        }
-    }
-
-    // Tags section
-    let tags_open = sidebar.expanded_sections.contains(&SidebarSection::Tags);
-    tree_col = tree_col.child(section_header(
-        "desktop.sidebar.sec.tags",
-        "Tags",
-        tags_open,
-        palette,
-        SidebarSection::Tags,
-        cx,
-    ));
-    if tags_open {
-        for (tag, _color, count) in store.all_tags_with_counts() {
-            let tag_clone = tag.clone();
-            let active = matches!(active_route, DesktopRoute::Tag(t) if t == &tag_clone);
-            tree_col = tree_col.child(
-                nav_row(
-                    format!("desktop.sidebar.tag.{tag}"),
-                    TAG_ICON_SVG,
-                    format!("#{tag}"),
-                    Some(count.to_string()),
-                    active,
-                    palette,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state
-                        .navigate_active_pane(DesktopRoute::Tag(tag_clone.clone()));
-                    cx.notify();
-                })),
-            );
-        }
-    }
 
     // Workspace header & quick actions
     let ws_header = div()
@@ -459,7 +150,7 @@ pub(crate) fn render_sidebar(
             {
                 return;
             }
-            this.state.store.switch_workspace(next);
+            this.state.switch_workspace(next);
             cx.notify();
         }))
         .child(
@@ -731,10 +422,7 @@ pub(crate) fn render_sidebar(
                 .overflow_hidden()
                 .on_scroll(cx.listener(|this, event: &ui::ScrollEvent, _, cx| {
                     let dy: f32 = event.delta.pixel_delta(px(20.0)).y.into();
-                    let est_rows = (this.state.store.docs.len()
-                        + this.state.store.folder_rows.len()
-                        + 12) as f32;
-                    let max_scroll = (est_rows * 30.0 - 360.0).max(0.0);
+                    let max_scroll = this.sidebar_rows.max_scroll();
                     this.state.sidebar.scroll_y =
                         (this.state.sidebar.scroll_y - dy).clamp(0.0, max_scroll);
                     cx.notify();

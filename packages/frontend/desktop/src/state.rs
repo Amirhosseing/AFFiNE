@@ -1,5 +1,7 @@
 //! Complete deterministic state for the AFFiNE Desktop shell (`DesktopAppState`).
 
+use std::collections::BTreeMap;
+
 use affine_client::Scope;
 use affine_store::directory::DocMode;
 use ui_tokens::ThemeMode;
@@ -64,6 +66,8 @@ pub struct DesktopAppState {
     pub draft_store_error: Option<String>,
     pub sidebar: SidebarState,
     pub split: SplitLayout,
+    /// Workbench layouts of the inactive workspaces, keyed by workspace ID.
+    pub parked_layouts: BTreeMap<String, SplitLayout>,
     pub quick_search: QuickSearchState,
     pub peek_view: PeekViewState,
     pub inspector_tab: Option<DocInspectorTab>,
@@ -186,14 +190,7 @@ impl DesktopAppState {
             "https://app.affine.pro",
             &store.active_workspace().id,
         );
-        let initial_route = if store.get_doc("doc-arch").is_some() {
-            DesktopRoute::Doc("doc-arch".into())
-        } else if let Some(first) = store.visible_docs().first() {
-            DesktopRoute::Doc(first.id.clone())
-        } else {
-            DesktopRoute::AllDocs
-        };
-        let split = SplitLayout::single(scope, initial_route, DocViewMode::Page);
+        let split = SplitLayout::single(scope, initial_route(&store), DocViewMode::Page);
         let theme_preference = match theme {
             ThemeMode::Light => ThemePreference::Light,
             ThemeMode::Dark => ThemePreference::Dark,
@@ -210,12 +207,37 @@ impl DesktopAppState {
             draft_store_error,
             sidebar: SidebarState::default(),
             split,
+            parked_layouts: BTreeMap::new(),
             quick_search: QuickSearchState::default(),
             peek_view: PeekViewState::default(),
             inspector_tab: None,
             modal: None,
             settings_scroll_y: 0.0,
         }
+    }
+
+    /// Make workspace `index` active with its own workbench layout.
+    ///
+    /// Panes, tabs, and history belong to one workspace: the layout of the old workspace is
+    /// parked and the new workspace gets its parked layout back, or a fresh single pane.
+    pub fn switch_workspace(&mut self, index: usize) {
+        let old_id = self.store.active_workspace().id.clone();
+        self.store.switch_workspace(index);
+        let new_id = self.store.active_workspace().id.clone();
+        if new_id == old_id {
+            return;
+        }
+        let next = self.parked_layouts.remove(&new_id).unwrap_or_else(|| {
+            SplitLayout::single(
+                self.current_scope(),
+                initial_route(&self.store),
+                DocViewMode::Page,
+            )
+        });
+        let previous = std::mem::replace(&mut self.split, next);
+        self.parked_layouts.insert(old_id, previous);
+        self.sidebar.scroll_y = 0.0;
+        self.peek_view.close();
     }
 
     pub fn set_theme_preference(&mut self, pref: ThemePreference) {
@@ -353,7 +375,9 @@ impl DesktopAppState {
             return String::new();
         }
         let id = self.store.create_folder(name, parent_id);
-        self.sidebar.expanded_folders.insert(id.clone());
+        if !id.is_empty() {
+            self.sidebar.expanded_folders.insert(id.clone());
+        }
         id
     }
 
@@ -494,6 +518,17 @@ impl DesktopAppState {
             DesktopRoute::Tag(tag) => format!("#{tag}"),
             DesktopRoute::Trash => "Trash".to_string(),
         }
+    }
+}
+
+/// First route of a workspace that has no layout yet.
+fn initial_route(store: &DesktopDocStore) -> DesktopRoute {
+    if store.get_doc("doc-arch").is_some() {
+        DesktopRoute::Doc("doc-arch".into())
+    } else if let Some(first) = store.visible_docs().first() {
+        DesktopRoute::Doc(first.id.clone())
+    } else {
+        DesktopRoute::AllDocs
     }
 }
 
@@ -791,11 +826,11 @@ mod tests {
         std::fs::write(temp_root.join(".affine-desktop-drafts"), b"blocker").unwrap();
 
         let mut store = DesktopDocStore::seed_showcase("2026-11-28");
-        store.sqlite_backing = Some(crate::sqlite_loader::SqliteLazyBacking {
-            path: temp_root.join("sample.affine"),
-            space_id: "ws-blocked".to_string(),
-            blob_count: 0,
-        });
+        store.sqlite_backing = Some(crate::sqlite_loader::SqliteLazyBacking::new(
+            temp_root.join("sample.affine"),
+            "ws-blocked".to_string(),
+            0,
+        ));
         let mut state = DesktopAppState::from_doc_store(store, ThemeMode::Light, "2026-11-28");
         assert!(
             state.draft_store_error.is_some(),
@@ -820,11 +855,11 @@ mod tests {
         // Path-traversal and forbidden-DB-suffix space_ids must fail closed without panicking.
         for bad_space_id in ["../escape", "evil.db", "ws.affine"] {
             let mut store_bad = DesktopDocStore::seed_showcase("2026-11-28");
-            store_bad.sqlite_backing = Some(crate::sqlite_loader::SqliteLazyBacking {
-                path: temp_root.join("sample.affine"),
-                space_id: bad_space_id.to_string(),
-                blob_count: 0,
-            });
+            store_bad.sqlite_backing = Some(crate::sqlite_loader::SqliteLazyBacking::new(
+                temp_root.join("sample.affine"),
+                bad_space_id.to_string(),
+                0,
+            ));
             let mut state_bad =
                 DesktopAppState::from_doc_store(store_bad, ThemeMode::Light, "2026-11-28");
             assert!(

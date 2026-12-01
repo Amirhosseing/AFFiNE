@@ -5,9 +5,10 @@
 //! synchronize incrementally via Yjs V1 state-vector diffs (`encode_diff_v1`) through
 //! `DesktopEditorHost::sync_all`.
 
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 
 use affine_client::{FolderForestCache, LinkGraph, WeightedSearchEngine, domain::CollectionRule};
+
 use affine_store::{
     directory::{DocMode, WorkspaceDirectory},
     workspace_db::{FolderRow, WorkspaceDb},
@@ -15,6 +16,10 @@ use affine_store::{
 use blocksuite_playground_doc::{
     read::PageSnapshot, session::PageDocSession, try_random_client_id,
 };
+pub(crate) use skeleton::{build_basic_doc_session, populate_note_and_surface_ids};
+pub use views::DerivedWork;
+pub(crate) use views::{DerivedCache, DocViews, SidebarFolderTree};
+pub use writer::{PendingUpdates, SessionWriter, merge_pending_updates};
 
 /// Local vs Cloud workspace sync flavour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,7 +164,7 @@ pub struct DesktopDocStore {
     pub directory: WorkspaceDirectory,
     pub docs: BTreeMap<String, LiveDocEntry>,
     pub folder_rows: Vec<FolderRow>,
-    pub folder_cache: FolderForestCache,
+    pub folder_cache: RefCell<FolderForestCache>,
     pub collections: Vec<DesktopCollection>,
     pub tag_colors: BTreeMap<String, u32>,
     pub link_graph: LinkGraph,
@@ -167,6 +172,8 @@ pub struct DesktopDocStore {
     pub next_seq: u64,
     pub env_rev: u64,
     pub(crate) workspace_buckets: BTreeMap<usize, WorkspaceBucket>,
+    pub(crate) derived: DerivedCache,
+    pub(crate) writer: Option<SessionWriter>,
     #[cfg(not(target_family = "wasm"))]
     pub sqlite_backing: Option<crate::sqlite_loader::SqliteLazyBacking>,
 }
@@ -192,13 +199,13 @@ impl DesktopDocStore {
         std::mem::swap(&mut self.directory, &mut incoming.directory);
         std::mem::swap(&mut self.docs, &mut incoming.docs);
         std::mem::swap(&mut self.folder_rows, &mut incoming.folder_rows);
-        std::mem::swap(&mut self.folder_cache, &mut incoming.folder_cache);
+        std::mem::swap(self.folder_cache.get_mut(), &mut incoming.folder_cache);
         std::mem::swap(&mut self.collections, &mut incoming.collections);
         std::mem::swap(&mut self.tag_colors, &mut incoming.tag_colors);
         std::mem::swap(&mut self.link_graph, &mut incoming.link_graph);
         self.workspace_buckets.insert(old_idx, incoming);
         self.active_workspace_idx = index;
-        self.env_rev += 1;
+        self.folders_changed();
     }
 
     pub fn page_titles(&self) -> BTreeMap<String, String> {
@@ -212,48 +219,21 @@ impl DesktopDocStore {
         self.docs.get(doc_id)
     }
 
+    /// Non-trashed documents, most recently updated first.
     pub fn visible_docs(&self) -> Vec<&DesktopDocMeta> {
-        let mut out: Vec<&DesktopDocMeta> = self
-            .docs
-            .values()
-            .filter(|e| !e.meta.trashed)
-            .map(|e| &e.meta)
-            .collect();
-        out.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        out
+        self.metas(&self.views().visible)
     }
 
     pub fn favorite_docs(&self) -> Vec<&DesktopDocMeta> {
-        self.visible_docs()
-            .into_iter()
-            .filter(|d| d.is_favorite)
-            .collect()
+        self.metas(&self.views().favorites)
     }
 
     pub fn trashed_docs(&self) -> Vec<&DesktopDocMeta> {
-        let mut out: Vec<&DesktopDocMeta> = self
-            .docs
-            .values()
-            .filter(|e| e.meta.trashed)
-            .map(|e| &e.meta)
-            .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
-        out
+        self.metas(&self.views().trashed)
     }
 
     pub fn journal_docs(&self) -> Vec<&DesktopDocMeta> {
-        let mut out: Vec<&DesktopDocMeta> = self
-            .docs
-            .values()
-            .filter(|e| !e.meta.trashed && e.meta.journal_date.is_some())
-            .map(|e| &e.meta)
-            .collect();
-        out.sort_by(|a, b| b.journal_date.cmp(&a.journal_date));
-        out
+        self.metas(&self.views().journals)
     }
 
     pub fn docs_for_collection(&self, col_id: &str) -> Vec<&DesktopDocMeta> {
@@ -273,84 +253,111 @@ impl DesktopDocStore {
             .collect()
     }
 
+    /// Non-trashed documents placed directly in `folder_id`, in sidebar tree order.
     pub fn docs_in_folder(&self, folder_id: &str) -> Vec<&DesktopDocMeta> {
-        let mut doc_ids = Vec::new();
-        for row in &self.folder_rows {
-            if row.folder_type == "doc" && row.parent_id.as_deref() == Some(folder_id) {
-                doc_ids.push(row.data.as_str());
-            }
-        }
-        doc_ids
-            .into_iter()
+        self.metas(self.views().folders.docs(folder_id))
+    }
+
+    pub fn all_tags_with_counts(&self) -> Vec<(String, u32, usize)> {
+        self.views().tags.clone()
+    }
+
+    fn metas(&self, ids: &[String]) -> Vec<&DesktopDocMeta> {
+        ids.iter()
             .filter_map(|id| self.docs.get(id))
-            .filter(|e| !e.meta.trashed)
             .map(|e| &e.meta)
             .collect()
     }
 
-    pub fn all_tags_with_counts(&self) -> Vec<(String, u32, usize)> {
-        let mut counts = BTreeMap::<String, usize>::new();
-        for tag in self.tag_colors.keys() {
-            counts.insert(tag.clone(), 0);
-        }
-        for entry in self.docs.values().filter(|e| !e.meta.trashed) {
-            for tag in &entry.meta.tags {
-                *counts.entry(tag.clone()).or_insert(0) += 1;
-            }
-        }
-        counts
-            .into_iter()
-            .map(|(tag, n)| {
-                let color = self.tag_colors.get(&tag).copied().unwrap_or(0x1E96EB);
-                (tag, color, n)
-            })
-            .collect()
-    }
-
     /// Compute the next fractional-index key after all existing sibling rows under `parent_id`.
-    fn next_folder_index(&self, parent_id: Option<&str>) -> String {
+    fn next_folder_index(&self, parent_id: Option<&str>, excluded_doc: Option<&str>) -> String {
         let max_idx = self
             .folder_rows
             .iter()
-            .filter(|r| r.parent_id.as_deref() == parent_id)
+            .filter(|r| {
+                r.parent_id.as_deref() == parent_id
+                    && !(r.folder_type == "doc" && excluded_doc == Some(r.data.as_str()))
+            })
             .map(|r| r.index.as_str())
             .max();
         blocksuite_playground_doc::fractional_index::generate_key_between(max_idx, None)
             .unwrap_or_else(|_| format!("{}V", max_idx.unwrap_or("a0")))
     }
 
+    fn next_folder_row_id(&mut self, prefix: &str) -> String {
+        loop {
+            self.next_seq += 1;
+            let id = format!("{prefix}-{}", self.next_seq);
+            if !self.folder_rows.iter().any(|row| row.id == id) {
+                return id;
+            }
+        }
+    }
+
+    fn change_folder_rows(
+        &mut self,
+        remove: impl Fn(&FolderRow) -> bool,
+        insert: Option<FolderRow>,
+    ) -> Vec<String> {
+        let removed: Vec<_> = self
+            .folder_rows
+            .iter()
+            .filter(|row| remove(row))
+            .map(|row| row.id.clone())
+            .collect();
+        if removed.is_empty() && insert.is_none() {
+            return removed;
+        }
+
+        let now = self.writer_now();
+        if let Some(Err(_)) = self.with_session(now, |session| {
+            for id in &removed {
+                session.soft_delete_folder_row(id, now)?;
+            }
+            if let Some(row) = &insert {
+                session.upsert_folder_row(row, now)?;
+            }
+            Ok(())
+        }) {
+            return Vec::new();
+        }
+
+        self.folder_rows.retain(|row| !remove(row));
+        self.folder_rows.extend(insert);
+        self.folders_changed();
+        removed
+    }
+
     /// Create a new folder node in the sidebar tree with a valid fractional index.
     pub fn create_folder(&mut self, name: impl Into<String>, parent_id: Option<String>) -> String {
-        self.next_seq += 1;
-        let id = format!("f-{}", self.next_seq);
-        let idx = self.next_folder_index(parent_id.as_deref());
-        self.folder_rows.push(FolderRow {
-            id: id.clone(),
+        let row = FolderRow {
+            id: self.next_folder_row_id("f"),
+            index: self.next_folder_index(parent_id.as_deref(), None),
             parent_id,
             data: name.into(),
             folder_type: "folder".into(),
-            index: idx,
-        });
-        self.rebuild_derived();
+        };
+        let now = self.writer_now();
+        if let Some(Err(_)) = self.with_session(now, |session| session.upsert_folder_row(&row, now))
+        {
+            return String::new();
+        }
+        let id = row.id.clone();
+        self.folder_rows.push(row);
+        self.folders_changed();
         id
     }
 
     /// Move (or add) a document placement into a folder with a valid fractional index.
     pub fn move_doc_to_folder(&mut self, doc_id: &str, target_folder_id: Option<&str>) {
-        self.folder_rows
-            .retain(|r| !(r.folder_type == "doc" && r.data == doc_id));
-        if let Some(folder_id) = target_folder_id {
-            self.next_seq += 1;
-            let idx = self.next_folder_index(Some(folder_id));
-            self.folder_rows.push(FolderRow {
-                id: format!("link-{}", self.next_seq),
-                parent_id: Some(folder_id.to_string()),
-                data: doc_id.to_string(),
-                folder_type: "doc".into(),
-                index: idx,
-            });
-        }
-        self.rebuild_derived();
+        let row = target_folder_id.map(|folder_id| FolderRow {
+            id: self.next_folder_row_id("link"),
+            index: self.next_folder_index(Some(folder_id), Some(doc_id)),
+            parent_id: Some(folder_id.to_string()),
+            data: doc_id.to_string(),
+            folder_type: "doc".into(),
+        });
+        self.change_folder_rows(|row| row.folder_type == "doc" && row.data == doc_id, row);
     }
 
     /// Recursively delete a folder and every descendant folder and doc placement under it.
@@ -374,38 +381,35 @@ impl DesktopDocStore {
                 break;
             }
         }
-        let mut removed = Vec::new();
-        self.folder_rows.retain(|row| {
-            let drop_row = folders.contains(&row.id)
-                || row
-                    .parent_id
-                    .as_deref()
-                    .is_some_and(|pid| folders.contains(pid));
-            if drop_row {
-                removed.push(row.id.clone());
-            }
-            !drop_row
-        });
-        if !removed.is_empty() {
-            self.rebuild_derived();
-        }
-        removed
+        self.change_folder_rows(
+            |row| {
+                folders.contains(&row.id)
+                    || row
+                        .parent_id
+                        .as_deref()
+                        .is_some_and(|pid| folders.contains(pid))
+            },
+            None,
+        )
     }
 
     /// Remove a document from a specific folder without trashing the document.
     pub fn remove_doc_from_folder(&mut self, doc_id: &str, folder_id: &str) -> bool {
-        let before = self.folder_rows.len();
-        self.folder_rows.retain(|r| {
-            !(r.folder_type == "doc"
-                && r.data == doc_id
-                && r.parent_id.as_deref() == Some(folder_id))
-        });
-        let changed = self.folder_rows.len() != before;
-        if changed {
-            self.rebuild_derived();
-        }
-        changed
+        !self
+            .change_folder_rows(
+                |row| {
+                    row.folder_type == "doc"
+                        && row.data == doc_id
+                        && row.parent_id.as_deref() == Some(folder_id)
+                },
+                None,
+            )
+            .is_empty()
     }
 }
 
+mod hydration;
 mod mutations;
+mod skeleton;
+mod views;
+mod writer;
