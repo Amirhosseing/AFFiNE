@@ -1,6 +1,8 @@
 //! PlaygroundView glue for `blocksuite_editor::edgeless`.
 
 mod align_ops;
+#[cfg(test)]
+mod canvas_interaction_tests;
 mod commands;
 mod commit;
 mod connector_edit;
@@ -36,6 +38,8 @@ mod mindmap_ops;
 mod note_slicer;
 mod paste;
 pub(crate) mod paste_convert;
+mod paste_url;
+pub(crate) use paste_url::linked_card_url;
 mod quick_connect;
 mod remote_presence;
 mod shape_picker;
@@ -404,5 +408,203 @@ mod tests {
             rotated_deg.abs() > 10.0,
             "expected outer-corner drag to rotate, got {rotated_deg}"
         );
+    }
+
+    #[test]
+    fn right_click_outside_inline_edit_uses_the_card_or_empty_canvas_at_the_pointer() {
+        use super::{
+            canvas_interaction_tests::{pointer, press},
+            edgeless_canvas_media_tests::seed_canvas_blocks,
+            edgeless_toolbar_tests::start_edgeless_toolbar_view,
+        };
+        for editor in ["shape-a", "note-main"] {
+            let (_, app, win, hw) = start_edgeless_toolbar_view();
+            seed_canvas_blocks(&app, win);
+            hw.request_frame();
+            app.update(|cx| {
+                win.update(cx, |v, w, cx| {
+                    for target in [Some("bm-style"), None, Some("shape-b")] {
+                        assert!(v.edgeless_begin_inline_edit(editor, w, cx));
+                        let pos = target
+                            .map(|id| {
+                                v.edgeless
+                                    .authoring
+                                    .painted_items
+                                    .iter()
+                                    .find(|i| i.id == id)
+                                    .unwrap()
+                                    .rect
+                                    .center()
+                            })
+                            .unwrap_or((2500., 2500.));
+                        let mut event = press(pointer(v, w, pos), 1);
+                        event.button = ui::MouseButton::Right;
+                        v.edgeless_right_mouse_down(&event, w, cx);
+                        assert!(v.edgeless.authoring.inline_edit.is_none());
+                        if target == Some("bm-style") {
+                            let menu = v.overlays.context_menu().unwrap();
+                            let card = v.page_snapshot().unwrap().block("bm-style").unwrap();
+                            assert_eq!(menu.link_url.as_deref(), card.props["prop:url"].as_str());
+                        } else {
+                            assert!(v.overlays.context_menu().is_none());
+                        }
+                    }
+                })
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn branch_drag_preserves_stationary_layout_and_concurrent_moves() {
+        use super::{
+            canvas_interaction_tests::{pointer, press, release},
+            edgeless_toolbar_tests::start_edgeless_toolbar_view,
+        };
+        let explicit = "[670.00,555.00,140,48]";
+        for (origin, peer_move) in [
+            (Some(0.), false),
+            (Some(0.), true),
+            (Some(300.), false),
+            (Some(300.), true),
+            (None, false),
+        ] {
+            let (_, app, win, hw) = start_edgeless_toolbar_view();
+            app.update(|cx| {
+                win.update(cx, |v, _, cx| {
+                    let commit = v
+                        .page_mut()
+                        .unwrap()
+                        .structural_edit(200, |p| {
+                            for id in ["mm-root", "mm-c1", "mm-c2"] {
+                                let xywh = match origin {
+                                    Some(n) => format!("[{n},{n},140,48]"),
+                                    None if id == "mm-c2" => explicit.to_owned(),
+                                    None => continue,
+                                };
+                                p.set_surface_element_field(
+                                    "surf",
+                                    id,
+                                    "xywh",
+                                    y_octo::SessionValue::Any(y_octo::Any::String(xywh)),
+                                    200,
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap()
+                        .unwrap();
+                    v.did_edgeless_doc_commit(commit, cx);
+                })
+            })
+            .unwrap();
+            let rects = |v: &crate::PlaygroundView| {
+                ["mm-root", "mm-c2", "mm-c1"].map(|id| {
+                    v.edgeless
+                        .authoring
+                        .painted_items
+                        .iter()
+                        .find(|i| i.id == id)
+                        .unwrap()
+                        .rect
+                })
+            };
+            hw.request_frame();
+            let (before, end) = app
+                .update(|cx| {
+                    win.update(cx, |v, w, cx| {
+                        let before = rects(v);
+                        let expected = origin.map_or((670., 555.), |n| (n + 340., n + 46.5));
+                        assert_eq!((before[1].x, before[1].y), expected);
+                        let (x, y) = before[2].center();
+                        let start = pointer(v, w, (x, y));
+                        let end = pointer(v, w, (x + 54., y + 72.));
+                        v.on_edgeless_left_down(&press(start, 1), w, cx);
+                        v.on_edgeless_pointer_move(
+                            &ui::MouseMoveEvent {
+                                position: end,
+                                pressed_button: Some(ui::MouseButton::Left),
+                                modifiers: Default::default(),
+                            },
+                            w,
+                            cx,
+                        );
+                        (before, end)
+                    })
+                })
+                .unwrap();
+            hw.request_frame();
+            let live = app
+                .update(|cx| {
+                    win.update(cx, |v, w, cx| {
+                        let live = rects(v);
+                        assert_eq!(live[..2], before[..2]);
+                        assert_ne!(live[2], before[2]);
+                        if peer_move {
+                            let page = v.page_mut().unwrap();
+                            let mut peer = blocksuite_playground_doc::session::PageDocSession::new(
+                                page.guid(),
+                                33105,
+                            )
+                            .unwrap();
+                            peer.apply_remote_update_v1(&page.encode_update_v1().unwrap())
+                                .unwrap();
+                            let commit = peer
+                                .set_surface_element_field(
+                                    "surf",
+                                    "mm-c2",
+                                    "xywh",
+                                    y_octo::SessionValue::Any(y_octo::Any::String(
+                                        "[1110,924,140,48]".into(),
+                                    )),
+                                    450,
+                                )
+                                .unwrap()
+                                .unwrap();
+                            page.apply_remote_update_v1(&commit.update).unwrap();
+                            v.refresh_document();
+                            assert_eq!(
+                                super::find_surface_element(v.page_snapshot().unwrap(), "mm-c2")
+                                    .unwrap()
+                                    .1
+                                    .props["xywh"],
+                                "[1110,924,140,48]"
+                            );
+                        }
+                        v.on_edgeless_left_up(&release(end), w, cx);
+                        live
+                    })
+                })
+                .unwrap();
+            hw.request_frame();
+            app.update(|cx| {
+                win.update(cx, |v, _, _| {
+                    let saved = rects(v);
+                    assert_eq!(saved[0], before[0]);
+                    assert_eq!(saved[2], live[2]);
+                    let expected = if peer_move {
+                        (1110., 924.)
+                    } else {
+                        (before[1].x, before[1].y)
+                    };
+                    assert_eq!((saved[1].x, saved[1].y), expected);
+                    let (_, el) =
+                        super::find_surface_element(v.page_snapshot().unwrap(), "mm-c2").unwrap();
+                    if origin.is_none() {
+                        assert_eq!(el.props["xywh"], explicit);
+                    }
+                    let blocksuite_playground_doc::read::SurfaceElementKind::Shape(shape) =
+                        &el.kind
+                    else {
+                        panic!("expected a mindmap shape")
+                    };
+                    assert_eq!(
+                        shape.xywh,
+                        [expected.0.into(), expected.1.into(), 140., 48.]
+                    );
+                })
+            })
+            .unwrap();
+        }
     }
 }

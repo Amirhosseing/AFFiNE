@@ -49,6 +49,26 @@ pub(super) struct MindmapDeletePlan {
     pub relayout_xywh: Vec<(String, String, [f64; 4])>,
 }
 
+fn subtree_ids(mm: &SurfaceMindmap, mut nodes: BTreeSet<String>) -> BTreeSet<String> {
+    let mut by_parent = BTreeMap::<&str, Vec<&str>>::new();
+    for (id, detail) in &mm.nodes {
+        if let Some(parent) = detail.parent.as_deref() {
+            by_parent.entry(parent).or_default().push(id);
+        }
+    }
+    let mut pending: Vec<_> = nodes.iter().cloned().collect();
+    while let Some(id) = pending.pop() {
+        if let Some(children) = by_parent.get(id.as_str()) {
+            for &child in children {
+                if nodes.insert(child.to_owned()) {
+                    pending.push(child.to_owned());
+                }
+            }
+        }
+    }
+    nodes
+}
+
 fn detail_to_spec(d: &MindmapNodeDetail) -> MindmapNodeSpec {
     MindmapNodeSpec {
         index: d.index.clone(),
@@ -113,6 +133,62 @@ fn collect_mindmap_geometry(
         }
     }
     (node_rects, node_min_sizes)
+}
+
+/// When node origins still coincide on the wire, preserve the layout the user sees
+/// before a drag gives the first node an explicit position.
+fn initial_drag_layout(
+    elements: &[blocksuite_playground_doc::read::SurfaceElement],
+    mm: &SurfaceMindmap,
+    painted: &[super::SpatialItemInfo],
+) -> BTreeMap<String, super::WorldRect> {
+    let raw: BTreeMap<_, _> = elements
+        .iter()
+        .filter_map(|el| {
+            if let SurfaceElementKind::Shape(shape) = &el.kind
+                && mm.nodes.contains_key(&el.id)
+            {
+                Some((
+                    el.id.clone(),
+                    WorldBounds {
+                        xywh: shape.xywh,
+                        rotate: el.rotate,
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !blocksuite_editor::surface::mindmap::needs_auto_layout(mm, &raw) {
+        return BTreeMap::new();
+    }
+    let visible: BTreeMap<_, _> = painted
+        .iter()
+        .filter(|i| mm.nodes.contains_key(&i.id))
+        .map(|i| (i.id.as_str(), i.rect))
+        .collect();
+    let mut expanded = mm.clone();
+    for node in expanded.nodes.values_mut() {
+        node.collapsed = false;
+    }
+    let layout = compute_mindmap_layout(&expanded, &raw);
+    let mut rects = BTreeMap::new();
+    for (id, b) in &layout {
+        let [mut x, mut y, w, h] = b.xywh.map(|v| v as f32);
+        let mut ancestor = Some(id.as_str());
+        for _ in 0..mm.nodes.len() {
+            let Some(parent) = ancestor else { break };
+            if let (Some(rect), Some(base)) = (visible.get(parent), layout.get(parent)) {
+                x += rect.x - base.xywh[0] as f32;
+                y += rect.y - base.xywh[1] as f32;
+                break;
+            }
+            ancestor = mm.nodes.get(parent).and_then(|n| n.parent.as_deref());
+        }
+        rects.insert(id.clone(), super::WorldRect::new(x, y, w, h));
+    }
+    rects
 }
 
 fn find_mindmap_containing<'a>(
@@ -256,22 +332,7 @@ pub(super) fn plan_mindmap_deletes(
             }
 
             // Expand non-root deletions to all descendants in `mm.nodes`.
-            let mut cascade: BTreeSet<String> = hit_nodes.clone();
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for (nid, detail) in &mm.nodes {
-                    if !cascade.contains(nid)
-                        && detail
-                            .parent
-                            .as_deref()
-                            .is_some_and(|p| cascade.contains(p))
-                    {
-                        cascade.insert(nid.clone());
-                        changed = true;
-                    }
-                }
-            }
+            let cascade = subtree_ids(mm, hit_nodes.clone());
             if cascade.iter().any(|nid| locked_ids.contains(nid.as_str())) {
                 plan.refused_surface_elements.extend(hit_nodes);
                 continue;
@@ -408,6 +469,96 @@ impl PlaygroundView {
             return true;
         }
         false
+    }
+
+    pub(super) fn collect_move_initials(&mut self) -> Vec<super::DragItemInitial> {
+        self.edgeless.authoring.stationary_mindmap_nodes.clear();
+        let mut items = self.collect_drag_initials();
+        if !self
+            .edgeless
+            .authoring
+            .painted_items
+            .iter()
+            .any(|item| item.in_mindmap && self.edgeless.authoring.selection.contains(&item.id))
+        {
+            return items;
+        }
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return items;
+        };
+        let mut known: BTreeSet<_> = items.iter().map(|item| item.id.clone()).collect();
+        for node in snapshot.root.iter().flat_map(|root| root.walk()) {
+            let BlockContent::Surface { elements, .. } = &node.content else {
+                continue;
+            };
+            for el in elements {
+                let SurfaceElementKind::Mindmap(mm) = &el.kind else {
+                    continue;
+                };
+                let roots = mm
+                    .nodes
+                    .keys()
+                    .filter(|id| known.contains(*id))
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                if roots.is_empty() {
+                    continue;
+                }
+                let moving = subtree_ids(mm, roots);
+                if el.locked_by_self
+                    || elements
+                        .iter()
+                        .any(|n| moving.contains(&n.id) && n.locked_by_self)
+                {
+                    items.retain(|n| !moving.contains(&n.id));
+                    continue;
+                }
+                let layout =
+                    initial_drag_layout(elements, mm, &self.edgeless.authoring.painted_items);
+                for el in elements {
+                    if !moving.contains(&el.id)
+                        && let Some(rect) = layout.get(&el.id)
+                    {
+                        self.edgeless.authoring.stationary_mindmap_nodes.push((
+                            node.id.clone(),
+                            el.id.clone(),
+                            *rect,
+                            el.props.get("xywh").cloned(),
+                        ));
+                    }
+                }
+                for child in elements.iter().filter(|n| moving.contains(&n.id)) {
+                    let SurfaceElementKind::Shape(shape) = &child.kind else {
+                        continue;
+                    };
+                    if !known.insert(child.id.clone()) {
+                        continue;
+                    }
+                    let [x, y, w, h] = shape.xywh.map(|v| v as f32);
+                    let rect = self
+                        .edgeless
+                        .authoring
+                        .painted_items
+                        .iter()
+                        .find(|i| i.id == child.id)
+                        .map(|i| i.rect)
+                        .or_else(|| layout.get(&child.id).copied())
+                        .unwrap_or(super::WorldRect::new(x, y, w, h));
+                    items.push(super::DragItemInitial {
+                        id: child.id.clone(),
+                        kind: super::SpatialItemKind::Shape,
+                        surface_id: Some(node.id.clone()),
+                        rect,
+                        rotate_deg: child.rotate as f32,
+                        points: None,
+                        connector_source: None,
+                        connector_target: None,
+                        connector_label_xywh: None,
+                    });
+                }
+            }
+        }
+        items
     }
 
     /// Toggle `collapsed` on the currently selected Mindmap node in one atomic undo step
@@ -595,7 +746,30 @@ impl PlaygroundView {
         if let Some(commit) = commit {
             self.did_edgeless_doc_commit(commit, cx);
             self.edgeless.authoring.selection.clear();
-            self.edgeless.authoring.selection.insert(new_id);
+            self.edgeless.authoring.selection.insert(new_id.clone());
+            if let Some((sid, el)) = self
+                .snapshot
+                .as_deref()
+                .and_then(|s| super::find_surface_element(s, &new_id))
+                && let SurfaceElementKind::Shape(shape) = &el.kind
+            {
+                let [x, y, w, h] = new_xywh.map(|v| v as f32);
+                let mut editor = super::EdgelessLabelEditor::new(
+                    super::LabelTarget::Shape {
+                        surface_id: sid.to_owned(),
+                        id: new_id,
+                    },
+                    shape.text.plain.clone(),
+                    super::WorldRect::new(x, y, w, h),
+                    el.rotate as f32,
+                    false,
+                )
+                .with_shape_style(super::inline_edit::shape_label_style(shape));
+                editor.select_all();
+                self.edgeless.authoring.inline_edit =
+                    Some(super::EdgelessInlineEdit::Label(editor));
+                self.edgeless_update_label_anchors();
+            }
             self.dismiss_edgeless_element_popovers();
             return true;
         }

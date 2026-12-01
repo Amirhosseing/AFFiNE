@@ -215,6 +215,7 @@ pub struct PageDocSession {
     surface_element_order: RefCell<BTreeMap<String, Vec<String>>>,
     revision: Cell<u64>,
     order_key_counter: Cell<u64>,
+    last_text_deletion: Option<(String, u64)>,
 }
 
 impl PageDocSession {
@@ -241,6 +242,7 @@ impl PageDocSession {
             surface_element_order: RefCell::new(BTreeMap::new()),
             revision: Cell::new(0),
             order_key_counter: Cell::new(0),
+            last_text_deletion: None,
         })
     }
 
@@ -269,8 +271,9 @@ impl PageDocSession {
         self.revision.set(self.revision.get().wrapping_add(1));
     }
 
-    pub(super) fn record_commit(&self, commit: PageCommit) -> PageCommit {
+    pub(super) fn record_commit(&mut self, commit: PageCommit) -> PageCommit {
         if commit.is_some() {
+            self.last_text_deletion = None;
             self.bump_revision();
         }
         commit
@@ -365,6 +368,7 @@ impl PageDocSession {
     }
 
     pub fn inner_mut(&mut self) -> &mut DocSession<SelectionSnapshot> {
+        self.last_text_deletion = None;
         self.bump_revision();
         &mut self.session
     }
@@ -586,11 +590,11 @@ impl PageDocSession {
         index: u64,
         len: u64,
         now_ms: u64,
-    ) -> DocResult<Option<SessionCommit<SelectionSnapshot>>> {
+    ) -> DocResult<PageCommit> {
         self.advance_time(now_ms);
         let target = TypeTarget::Path(TypePath::root("blocks").key(block_id).key(prop_key));
         let commit = self.session.text_remove(&target, index, len)?;
-        Ok(self.record_commit(commit))
+        Ok(self.record_text_change(commit, block_id, prop_key, true, now_ms))
     }
 
     /// Apply formatting attributes to a range in a block's `Y.Text` property.
@@ -620,7 +624,10 @@ impl PageDocSession {
         self.advance_time(now_ms);
         let target = TypeTarget::Path(TypePath::root("blocks").key(block_id).key(prop_key));
         let commit = self.session.text_apply_delta(&target, delta)?;
-        Ok(self.record_commit(commit))
+        let deleted = delta
+            .iter()
+            .any(|op| matches!(op, TextDeltaOp::Delete { .. }));
+        Ok(self.record_text_change(commit, block_id, prop_key, deleted, now_ms))
     }
 
     /// Splice a UTF-16 range on an existing `Y.Text` target via a single tracked

@@ -17,7 +17,11 @@ use super::{
 
 type Win = ui::WindowHandle<PlaygroundView>;
 
-fn frame(app: &ui::ApplicationHandle, win: Win, hw: &ui::HeadlessWindow) -> ui::FrameSnapshot {
+pub(super) fn frame(
+    app: &ui::ApplicationHandle,
+    win: Win,
+    hw: &ui::HeadlessWindow,
+) -> ui::FrameSnapshot {
     hw.request_frame();
     app.update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
         .unwrap()
@@ -41,7 +45,7 @@ fn click(
 }
 
 /// Send one key the way a keyboard does: key handlers first, then text input.
-fn keystroke(
+pub(super) fn keystroke(
     app: &ui::ApplicationHandle,
     win: Win,
     hw: &ui::HeadlessWindow,
@@ -66,7 +70,7 @@ fn keystroke(
 }
 
 /// Write the current frame to `$EDGELESS_EVIDENCE_DIR/<name>` when that variable is set.
-fn save_evidence(app: &ui::ApplicationHandle, win: Win, name: &str) {
+pub(super) fn save_evidence(app: &ui::ApplicationHandle, win: Win, name: &str) {
     let Ok(dir) = std::env::var("EDGELESS_EVIDENCE_DIR") else {
         return;
     };
@@ -86,7 +90,7 @@ fn command() -> Modifiers {
     }
 }
 
-fn seed_canvas_blocks(app: &ui::ApplicationHandle, win: Win) {
+pub(super) fn seed_canvas_blocks(app: &ui::ApplicationHandle, win: Win) {
     let png: Vec<u8> = {
         let mut buf = Vec::new();
         image::RgbaImage::from_fn(96, 96, |x, y| {
@@ -518,7 +522,7 @@ fn quick_connect_south_clone_avoids_highlighter_stroke() {
             win.update(cx, |v, _, _| {
                 let single = v.edgeless.authoring.single_selected().unwrap().clone();
                 auto_complete_arrow_center(
-                    single.rect,
+                    &single,
                     QuickConnectDirection::South,
                     v.edgeless.camera,
                     point(px(0.0), px(crate::TOPBAR_HEIGHT)),

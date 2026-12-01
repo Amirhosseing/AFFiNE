@@ -2,7 +2,9 @@
 
 use std::rc::Rc;
 
-use blocksuite_playground_doc::read::{BlockContent, BlockNode, NoteDisplayMode};
+use blocksuite_playground_doc::read::{
+    BlockContent, BlockNode, NoteDisplayMode, SurfaceElementKind,
+};
 use ui::Window;
 
 use crate::{
@@ -398,11 +400,11 @@ pub fn prepare_edgeless_scene(
                                         ov.rect.h as f64,
                                     ];
                                     match &mut el.kind {
-                                        blocksuite_playground_doc::read::SurfaceElementKind::Shape(s) => s.xywh = xywh,
-                                        blocksuite_playground_doc::read::SurfaceElementKind::Text(t) => t.xywh = xywh,
-                                        blocksuite_playground_doc::read::SurfaceElementKind::Brush(b)
-                                        | blocksuite_playground_doc::read::SurfaceElementKind::Highlighter(b) => b.xywh = xywh,
-                                        blocksuite_playground_doc::read::SurfaceElementKind::Connector(c) => {
+                                        SurfaceElementKind::Shape(s) => s.xywh = xywh,
+                                        SurfaceElementKind::Text(t) => t.xywh = xywh,
+                                        SurfaceElementKind::Brush(b)
+                                        | SurfaceElementKind::Highlighter(b) => b.xywh = xywh,
+                                        SurfaceElementKind::Connector(c) => {
                                             let (dx, dy) = (ov.delta.0 as f64, ov.delta.1 as f64);
                                             if c.source.id.is_none()
                                                 && let Some([sx, sy]) = c.source.position
@@ -462,6 +464,8 @@ pub fn prepare_edgeless_scene(
                 .into();
 
             // Build painted_items in exact paint order once per doc/theme/env revision (or during live drag).
+            state.authoring.image_ids.clear();
+            state.authoring.mindmap_branches.clear();
             let mut built_items = Vec::with_capacity(order.len());
             let surface_nodes: Vec<(&str, &[blocksuite_playground_doc::read::SurfaceElement])> =
                 input
@@ -485,10 +489,7 @@ pub fn prepare_edgeless_scene(
             for (_, elements) in &surface_nodes {
                 for el in *elements {
                     match &el.kind {
-                        blocksuite_playground_doc::read::SurfaceElementKind::Group {
-                            children,
-                            ..
-                        } => {
+                        SurfaceElementKind::Group { children, .. } => {
                             if el.locked_by_self {
                                 locked_group_ids.insert(el.id.clone());
                             }
@@ -496,7 +497,8 @@ pub fn prepare_edgeless_scene(
                                 direct_parent_group.insert(cid.clone(), el.id.clone());
                             }
                         }
-                        blocksuite_playground_doc::read::SurfaceElementKind::Mindmap(mm) => {
+                        SurfaceElementKind::Mindmap(mm) => {
+                            state.authoring.record_mindmap_branches(mm);
                             for nid in mm.nodes.keys() {
                                 mindmap_of_node
                                     .insert(nid.as_str(), (el.id.as_str(), el.locked_by_self));
@@ -607,6 +609,13 @@ pub fn prepare_edgeless_scene(
                     }
                     PaintItem::SurfaceBlock(i) => {
                         let b = &surface_blocks[i];
+                        if input
+                            .snapshot
+                            .block(&b.id)
+                            .is_some_and(|n| matches!(n.content, BlockContent::Image { .. }))
+                        {
+                            state.authoring.image_ids.insert(b.id.clone());
+                        }
                         built_items.push(SpatialItemInfo {
                             id: b.id.clone(),
                             kind: SpatialItemKind::SurfaceBlock,
@@ -648,44 +657,21 @@ pub fn prepare_edgeless_scene(
                         let [lx, ly, lw, lh] = layouts[l].item_local_xywh(i);
                         let local_rect = WorldRect::new(lx as f32, ly as f32, lw as f32, lh as f32);
                         let (kind, rect) = match &el.kind {
-                            blocksuite_playground_doc::read::SurfaceElementKind::Shape(_) => {
-                                (SpatialItemKind::Shape, local_rect)
-                            }
-                            blocksuite_playground_doc::read::SurfaceElementKind::Connector(_) => {
+                            SurfaceElementKind::Shape(_) => (SpatialItemKind::Shape, local_rect),
+                            SurfaceElementKind::Connector(_) => {
                                 (SpatialItemKind::Connector, bounds_rect)
                             }
-                            blocksuite_playground_doc::read::SurfaceElementKind::Brush(s) => (
-                                SpatialItemKind::Brush,
-                                WorldRect::new(
-                                    s.xywh[0] as f32,
-                                    s.xywh[1] as f32,
-                                    s.xywh[2] as f32,
-                                    s.xywh[3] as f32,
-                                ),
-                            ),
-                            blocksuite_playground_doc::read::SurfaceElementKind::Highlighter(s) => {
-                                (
-                                    SpatialItemKind::Highlighter,
-                                    WorldRect::new(
-                                        s.xywh[0] as f32,
-                                        s.xywh[1] as f32,
-                                        s.xywh[2] as f32,
-                                        s.xywh[3] as f32,
-                                    ),
-                                )
+                            SurfaceElementKind::Brush(_) => (SpatialItemKind::Brush, local_rect),
+                            SurfaceElementKind::Highlighter(_) => {
+                                (SpatialItemKind::Highlighter, local_rect)
                             }
-                            blocksuite_playground_doc::read::SurfaceElementKind::Text(_) => {
+                            SurfaceElementKind::Text(_) => {
                                 (SpatialItemKind::SurfaceText, local_rect)
                             }
-                            blocksuite_playground_doc::read::SurfaceElementKind::Group {
-                                ..
-                            }
-                            | blocksuite_playground_doc::read::SurfaceElementKind::Mindmap(_) => {
+                            SurfaceElementKind::Group { .. } | SurfaceElementKind::Mindmap(_) => {
                                 (SpatialItemKind::Group, bounds_rect)
                             }
-                            blocksuite_playground_doc::read::SurfaceElementKind::Unknown {
-                                ..
-                            } => {
+                            SurfaceElementKind::Unknown { .. } => {
                                 continue;
                             }
                         };
@@ -697,10 +683,7 @@ pub fn prepare_edgeless_scene(
                             .and_then(|o| o.rotate_deg)
                             .unwrap_or(el.rotate as f32);
                         let group_children = match &el.kind {
-                            blocksuite_playground_doc::read::SurfaceElementKind::Group {
-                                children,
-                                ..
-                            } => children.clone(),
+                            SurfaceElementKind::Group { children, .. } => children.clone(),
                             _ => Vec::new(),
                         };
                         let parent_group_id = resolve_outermost_group(&el.id);
@@ -708,9 +691,7 @@ pub fn prepare_edgeless_scene(
                             id: el.id.clone(),
                             kind,
                             shape_type: match &el.kind {
-                                blocksuite_playground_doc::read::SurfaceElementKind::Shape(s) => {
-                                    Some(s.shape_type)
-                                }
+                                SurfaceElementKind::Shape(s) => Some(s.shape_type),
                                 _ => None,
                             },
                             surface_id: Some((*surface_id).to_string()),
@@ -723,7 +704,7 @@ pub fn prepare_edgeless_scene(
                             frame_children: Vec::new(),
                             group_children,
                             parent_group_id,
-                            title_pill_rect: None,
+                            title_pill_rect: layouts[l].group_pill(i).map(world_rect),
                             locked: el.locked_by_self
                                 || has_locked_ancestor_group(&el.id)
                                 || mindmap_of_node.get(el.id.as_str()).is_some_and(
@@ -773,6 +754,26 @@ pub fn prepare_edgeless_scene(
         painted_items
     };
     state.authoring.painted_items = painted_items;
+    let authoring = &state.authoring;
+    let has_groups = authoring
+        .painted_items
+        .iter()
+        .any(|i| i.kind == SpatialItemKind::Group);
+    let order = if has_groups {
+        let hovered = authoring.hovered_group();
+        order
+            .iter()
+            .copied()
+            .filter(|entry| match *entry {
+                PaintItem::Surface(l, i) => surfaces[l]
+                    .group_id(i)
+                    .is_none_or(|id| hovered == Some(id) || authoring.selection.contains(id)),
+                _ => true,
+            })
+            .collect()
+    } else {
+        order
+    };
 
     PreparedEdgelessScene {
         frames,

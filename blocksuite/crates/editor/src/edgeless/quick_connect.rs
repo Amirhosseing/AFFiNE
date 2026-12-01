@@ -47,14 +47,15 @@ impl QuickConnectDirection {
     }
 
     /// World-space anchor point on the source shape's edge for this direction.
-    pub fn source_world_anchor(self, rect: WorldRect) -> (f32, f32) {
+    pub fn source_world_anchor(self, rect: WorldRect, rotation: f32) -> (f32, f32) {
         let (cx, cy) = rect.center();
-        match self {
+        let (x, y) = match self {
             Self::North => (cx, rect.y),
             Self::East => (rect.right(), cy),
             Self::South => (cx, rect.bottom()),
             Self::West => (rect.x, cy),
-        }
+        };
+        super::rotate_point_around(x, y, cx, cy, rotation)
     }
 
     /// Unit direction vector in screen/world coordinates.
@@ -163,25 +164,19 @@ pub fn cloned_shape_world_rect_avoiding(
 
 /// Screen-space center `(x, y)` of the auto-complete arrow pill for `dir` around `sel_box`.
 pub fn auto_complete_arrow_center(
-    sel_box: WorldRect,
+    single: &SpatialItemInfo,
     dir: QuickConnectDirection,
     camera: EdgelessCamera,
     vp_origin: Point<Pixels>,
 ) -> (f32, f32) {
-    let tl = camera.world_to_screen(point(px(sel_box.x), px(sel_box.y)), vp_origin);
-    let br = camera.world_to_screen(point(px(sel_box.right()), px(sel_box.bottom())), vp_origin);
-    let x0 = f32::from(tl.x);
-    let y0 = f32::from(tl.y);
-    let x1 = f32::from(br.x);
-    let y1 = f32::from(br.y);
-    let mx = (x0 + x1) * 0.5;
-    let my = (y0 + y1) * 0.5;
-    match dir {
-        QuickConnectDirection::North => (mx, y0 - AUTO_COMPLETE_OFFSET_PX),
-        QuickConnectDirection::East => (x1 + AUTO_COMPLETE_OFFSET_PX, my),
-        QuickConnectDirection::South => (mx, y1 + AUTO_COMPLETE_OFFSET_PX),
-        QuickConnectDirection::West => (x0 - AUTO_COMPLETE_OFFSET_PX, my),
-    }
+    let (x, y) = dir.source_world_anchor(single.rect, single.rotate_deg);
+    let anchor = camera.world_to_screen(point(px(x), px(y)), vp_origin);
+    let (dx, dy) = dir.unit_vec();
+    let (dx, dy) = super::rotate_point_around(dx, dy, 0.0, 0.0, single.rotate_deg);
+    (
+        f32::from(anchor.x) + dx * AUTO_COMPLETE_OFFSET_PX,
+        f32::from(anchor.y) + dy * AUTO_COMPLETE_OFFSET_PX,
+    )
 }
 
 fn active_directions_for(
@@ -219,7 +214,7 @@ pub fn hit_test_auto_complete_arrow(
     let sy = f32::from(screen_pt.y);
     let hit_r = AUTO_COMPLETE_SIZE_PX * 0.75;
     for &dir in dirs {
-        let (cx, cy) = auto_complete_arrow_center(single.rect, dir, camera, vp_origin);
+        let (cx, cy) = auto_complete_arrow_center(single, dir, camera, vp_origin);
         if (sx - cx).hypot(sy - cy) <= hit_r {
             return Some(dir);
         }
@@ -272,7 +267,7 @@ pub fn build_auto_complete_arrows(
     }
 
     for &dir in dirs {
-        let (cx, cy) = auto_complete_arrow_center(single.rect, dir, camera, vp_origin);
+        let (cx, cy) = auto_complete_arrow_center(single, dir, camera, vp_origin);
         let lx = (cx - half).round();
         let ty = (cy - half).round();
         if lx < 0.0
@@ -294,16 +289,19 @@ pub fn build_auto_complete_arrows(
             border_col.opacity(0.7)
         };
         let glyph_col = if is_hovered { brand } else { icon_muted };
+        let rotation = single.rotate_deg;
         let mut el = div()
             .absolute()
             .left(px(lx))
             .top(px(ty))
             .w(px(AUTO_COMPLETE_SIZE_PX))
             .h(px(AUTO_COMPLETE_SIZE_PX))
-            .rounded(px(half))
-            .bg(disc_bg)
-            .border_1()
-            .border_color(disc_border)
+            .when(is_note, |el| {
+                el.rounded(px(half))
+                    .bg(disc_bg)
+                    .border_1()
+                    .border_color(disc_border)
+            })
             .flex()
             .items_center()
             .justify_center()
@@ -314,10 +312,8 @@ pub fn build_auto_complete_arrows(
                     move |bounds, _, window, _| {
                         if is_note {
                             paint_plus_glyph(bounds, glyph_col, window);
-                        } else if is_hovered {
-                            paint_solid_arrow(bounds, dir, glyph_col, window);
                         } else {
-                            paint_direction_chevron(bounds, dir, glyph_col, window);
+                            paint_arrow(bounds, dir, rotation, glyph_col, window);
                         }
                     },
                 )
@@ -343,59 +339,37 @@ fn paint_plus_glyph(bounds: Bounds<Pixels>, color: Hsla, window: &mut ui::Window
     }
 }
 
-fn paint_solid_arrow(
+fn paint_arrow(
     bounds: Bounds<Pixels>,
     dir: QuickConnectDirection,
+    rotation: f32,
     color: Hsla,
     window: &mut ui::Window,
 ) {
     let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
     let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
     let (dx, dy) = dir.unit_vec();
-    let (px_v, py_v) = (-dy, dx);
-    let tip = point(px(cx + dx * 4.5), px(cy + dy * 4.5));
-    let wing_a = point(
-        px(cx - dx * 2.5 + px_v * 4.2),
-        px(cy - dy * 2.5 + py_v * 4.2),
-    );
-    let wing_b = point(
-        px(cx - dx * 2.5 - px_v * 4.2),
-        px(cy - dy * 2.5 - py_v * 4.2),
-    );
-    let mut pb = PathBuilder::fill();
-    pb.move_to(tip);
-    pb.line_to(wing_a);
-    pb.line_to(wing_b);
-    pb.close();
-    if let Ok(path) = pb.build() {
-        window.paint_path(path, color);
+    let (dx, dy) = super::rotate_point_around(dx, dy, 0.0, 0.0, rotation);
+    let vertex = |along, across| {
+        point(
+            px(cx + along * dx - across * dy),
+            px(cy + along * dy + across * dx),
+        )
+    };
+    let mut path = PathBuilder::fill();
+    path.move_to(vertex(7.0, 0.0));
+    for (along, across) in [
+        (0.0, 6.0),
+        (0.0, 2.5),
+        (-6.0, 2.5),
+        (-6.0, -2.5),
+        (0.0, -2.5),
+        (0.0, -6.0),
+    ] {
+        path.line_to(vertex(along, across));
     }
-}
-
-fn paint_direction_chevron(
-    bounds: Bounds<Pixels>,
-    dir: QuickConnectDirection,
-    color: Hsla,
-    window: &mut ui::Window,
-) {
-    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
-    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
-    let (dx, dy) = dir.unit_vec();
-    let (px_v, py_v) = (-dy, dx);
-    let tip = point(px(cx + dx * 3.5), px(cy + dy * 3.5));
-    let wing_a = point(
-        px(cx - dx * 2.0 + px_v * 3.5),
-        px(cy - dy * 2.0 + py_v * 3.5),
-    );
-    let wing_b = point(
-        px(cx - dx * 2.0 - px_v * 3.5),
-        px(cy - dy * 2.0 - py_v * 3.5),
-    );
-    let mut pb = PathBuilder::stroke(px(1.5));
-    pb.move_to(wing_a);
-    pb.line_to(tip);
-    pb.line_to(wing_b);
-    if let Ok(path) = pb.build() {
+    path.close();
+    if let Ok(path) = path.build() {
         window.paint_path(path, color);
     }
 }

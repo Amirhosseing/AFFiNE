@@ -57,7 +57,7 @@ pub fn build_quick_connect_ghost_preview(
         return None;
     }
 
-    let (sx_w, sy_w) = dir.source_world_anchor(single.rect);
+    let (sx_w, sy_w) = dir.source_world_anchor(single.rect, single.rotate_deg);
     let (tx_w, ty_w) = match dir {
         QuickConnectDirection::North => {
             (target_world.x + target_world.w * 0.5, target_world.bottom())

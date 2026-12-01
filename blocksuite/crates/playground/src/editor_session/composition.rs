@@ -694,6 +694,16 @@ impl PlaygroundView {
             &end.block_id,
         )
         .ok_or_else(|| DocError::InvalidState("selection outside page content".into()))?;
+        let text_frame = self
+            .edgeless
+            .authoring
+            .editing_spatial_block()
+            .filter(|(_, note)| !note && insert_text.is_empty() && !sel.empty())
+            .and_then(|(id, _)| self.page_snapshot()?.block(id));
+        let capture_time = text_frame.and_then(|frame| self.page()?.text_deletion_time(frame));
+        let frame_id = text_frame.filter(|_| cross).map(|frame| frame.id.clone());
+        let edit_time = capture_time.unwrap_or(now);
+        let group = group || capture_time.is_some();
         let page = self.page_mut()?;
         let snapshot = sel.snapshot(page)?;
         if !group {
@@ -721,7 +731,16 @@ impl PlaygroundView {
                 format: (!marks.is_empty()).then_some(marks),
             });
         }
-        let commit = if cross {
+        let commit = if let Some(frame) = frame_id {
+            page.delete_spatial_text_range(
+                &frame,
+                (&id, start.offset()),
+                (&end.block_id, end.offset()),
+                &blocks.intermediate,
+                &blocks.survivors,
+                edit_time,
+            )?
+        } else if cross {
             page.structural_edit(now, |page| {
                 page.delete_cross_block_range(
                     (&id, start.offset()),
@@ -736,7 +755,7 @@ impl PlaygroundView {
                 Ok(())
             })?
         } else {
-            page.apply_text_delta(&id, key, &delta, now)?
+            page.apply_text_delta(&id, key, &delta, edit_time)?
         };
         if commit.is_some() && !group {
             page.set_undo_selection_snapshot(snapshot)?;

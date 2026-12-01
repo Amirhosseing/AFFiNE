@@ -6,6 +6,131 @@ use super::{PageCommit, PageDocSession};
 use crate::DocResult;
 
 impl PageDocSession {
+    /// Write the layout position only while the shape still has its original wire value.
+    pub fn materialize_shape_position(
+        &mut self,
+        surface: &str,
+        id: &str,
+        original: Option<&serde_json::Value>,
+        xywh: [f64; 4],
+        now_ms: u64,
+    ) -> DocResult<()> {
+        let target = TypeTarget::Path(
+            TypePath::root("blocks")
+                .key(surface)
+                .key("prop:elements")
+                .key("value")
+                .key(id),
+        );
+        if !matches!(self.session.get_map_value(&target, "type"), Ok(Some(SessionReadValue::Any(Any::String(kind)))) if kind == "shape")
+        {
+            return Ok(());
+        }
+        let live = self
+            .session
+            .get_map_value(&target, "xywh")?
+            .as_ref()
+            .map(|value| self.export_y_value(value))
+            .transpose()?;
+        if live.as_ref() == original {
+            self.set_surface_element_field(
+                surface,
+                id,
+                "xywh",
+                SessionValue::Any(Any::String(Self::format_xywh(xywh))),
+                now_ms,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Delete across paragraphs and retain the surviving paragraph as the undo capture owner.
+    pub fn delete_spatial_text_range(
+        &mut self,
+        frame: &str,
+        start: (&str, u64),
+        end: (&str, u64),
+        intermediate: &[String],
+        survivors: &[String],
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        let children = self.unique_children(frame)?;
+        self.join_paragraphs_with_capture(start.0, Some(&children), now_ms, |page, time| {
+            page.delete_cross_block_range(start, end, intermediate, survivors, time)?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn join_paragraphs_with_capture(
+        &mut self,
+        owner: &str,
+        frame_children: Option<&[String]>,
+        now_ms: u64,
+        apply: impl FnOnce(&mut Self, u64) -> DocResult + Clone,
+    ) -> DocResult<PageCommit> {
+        let capture = frame_children
+            .and_then(|ids| self.deletion_capture_for(ids.iter().map(String::as_str)));
+        let time = capture.unwrap_or(now_ms);
+        let commit =
+            self.compound_edit(time, capture.is_none(), frame_children.is_none(), |page| {
+                apply(page, time)
+            })?;
+        if frame_children.is_some() && commit.is_some() {
+            self.last_text_deletion = Some((owner.to_owned(), time));
+        }
+        Ok(commit)
+    }
+
+    /// Return the capture time if this frame owns the latest local undoable edit.
+    pub fn text_deletion_time(&self, frame: &crate::read::BlockNode) -> Option<u64> {
+        self.deletion_capture_for(frame.children.iter().map(|child| child.id.as_str()))
+    }
+
+    fn deletion_capture_for<'a>(&self, mut children: impl Iterator<Item = &'a str>) -> Option<u64> {
+        let (owner, time) = self.last_text_deletion.as_ref()?;
+        children.any(|child| child == owner).then_some(*time)
+    }
+
+    /// Remove an empty frame in the same undo item as its last local deletion.
+    pub fn remove_empty_edgeless_text(&mut self, id: &str, now_ms: u64) -> DocResult<PageCommit> {
+        use crate::read::BlockContent;
+        let snap = self.read_page_snapshot()?;
+        let Some(block) = snap.block(id) else {
+            return Ok(None);
+        };
+        let last = self.text_deletion_time(block);
+        self.last_text_deletion = None;
+        let empty_paragraph = |child: &crate::read::BlockNode| {
+            child.children.is_empty()
+                && matches!(&child.content, BlockContent::Paragraph { text, .. } if text.is_empty())
+        };
+        if !matches!(block.content, BlockContent::EdgelessText { .. })
+            || !block.children.iter().all(empty_paragraph)
+        {
+            return Ok(None);
+        }
+        let time = last.unwrap_or(now_ms);
+        self.compound_edit(time, last.is_none(), true, |page| {
+            page.delete_blocks_and_elements_with_connectors(&[id], &[], time)?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn record_text_change(
+        &mut self,
+        commit: PageCommit,
+        block: &str,
+        key: &str,
+        deleted: bool,
+        time: u64,
+    ) -> PageCommit {
+        let commit = self.record_commit(commit);
+        if deleted && commit.is_some() && key == "prop:text" {
+            self.last_text_deletion = Some((block.to_owned(), time));
+        }
+        commit
+    }
+
     /// Delete the given blocks and surface elements, recursively expanding any deleted
     /// `affine:frame`'s `prop:childElementIds` (`true` entries only), deduplicating ancestors,
     /// pruning deleted IDs from surviving frames, and cascading connected `Connector`s,
@@ -627,4 +752,125 @@ fn any_object_to_nested_map_entries(
             other => (k, SessionValue::Any(other)),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PageDocSession;
+    use crate::schema::{BlockSpec, ParagraphType};
+    use y_octo::{Any, TextDeltaOp, TextInsert};
+
+    fn paragraph(text: &str) -> BlockSpec {
+        BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: text.into(),
+        }
+    }
+
+    fn text_box() -> PageDocSession {
+        let mut page = PageDocSession::new("canvas", 17).unwrap();
+        page.structural_edit(1, |page| {
+            for (id, spec, parent) in [
+                (
+                    "root",
+                    BlockSpec::Page {
+                        title: "Canvas".into(),
+                    },
+                    None,
+                ),
+                ("surf", BlockSpec::Surface, Some("root")),
+                (
+                    "box",
+                    BlockSpec::EdgelessText {
+                        xywh: Some("[30,50,220,44]".into()),
+                    },
+                    Some("surf"),
+                ),
+                ("line", paragraph("🌳"), Some("box")),
+                ("tail", paragraph(""), Some("box")),
+            ] {
+                page.add_block(id, spec, parent, None, 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        page
+    }
+
+    #[test]
+    fn cleanup_restores_the_text_and_frame_together_only_for_its_own_last_deletion() {
+        for (intervening, cross) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut page = text_box();
+            let before = page
+                .read_page_snapshot()
+                .unwrap()
+                .block("box")
+                .unwrap()
+                .clone();
+            if cross {
+                page.delete_spatial_text_range("box", ("line", 0), ("tail", 0), &[], &[], 100)
+                    .unwrap();
+            } else {
+                page.remove_text("line", "prop:text", 0, 2, 100).unwrap();
+            }
+            if intervening {
+                page.insert_text("root", "prop:title", 0, "X", 1_000)
+                    .unwrap();
+            }
+            let empty = page
+                .read_page_snapshot()
+                .unwrap()
+                .block("box")
+                .unwrap()
+                .clone();
+            assert!(
+                page.remove_empty_edgeless_text("box", 20_000)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(page.read_page_snapshot().unwrap().block("box").is_none());
+            page.undo().unwrap().unwrap();
+            assert_eq!(
+                page.read_page_snapshot().unwrap().block("box"),
+                Some(if intervening { &empty } else { &before })
+            );
+            page.redo().unwrap().unwrap();
+            assert!(page.read_page_snapshot().unwrap().block("box").is_none());
+        }
+    }
+
+    #[test]
+    fn cleanup_preserves_whitespace_embed_nested_and_nontext_children() {
+        for case in ["space", "embed", "nested", "divider"] {
+            let mut page = text_box();
+            page.remove_text("line", "prop:text", 0, 2, 100).unwrap();
+            match case {
+                "space" => page.insert_text("tail", "prop:text", 0, " ", 200).unwrap(),
+                "embed" => page
+                    .apply_text_delta(
+                        "tail",
+                        "prop:text",
+                        &[TextDeltaOp::Insert {
+                            insert: TextInsert::Embed(vec![Any::String("reference".into())]),
+                            format: None,
+                        }],
+                        200,
+                    )
+                    .unwrap(),
+                "nested" => page
+                    .add_block("child", paragraph(""), Some("tail"), None, 200)
+                    .unwrap(),
+                _ => page
+                    .add_block("divider", BlockSpec::Divider, Some("box"), None, 200)
+                    .unwrap(),
+            };
+            assert!(
+                page.remove_empty_edgeless_text("box", 2_000)
+                    .unwrap()
+                    .is_none(),
+                "{case}"
+            );
+            assert!(page.read_page_snapshot().unwrap().block("box").is_some());
+        }
+    }
 }

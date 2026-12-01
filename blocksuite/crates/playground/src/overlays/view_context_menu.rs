@@ -90,20 +90,16 @@ impl PlaygroundView {
         self.open_context_menu_at(x, y, window, cx);
     }
 
-    /// Handle right mouse-down on the Edgeless canvas when inline text editing is active.
+    /// Open the desktop menu for inline text or a link card on the canvas.
     pub(crate) fn edgeless_right_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.edgeless.authoring.inline_edit.is_none() {
-            return;
+        if self.open_context_menu_at(event.position.x.into(), event.position.y.into(), window, cx) {
+            cx.stop_propagation();
         }
-        cx.stop_propagation();
-        let x = f32::from(event.position.x);
-        let y = f32::from(event.position.y);
-        self.open_context_menu_at(x, y, window, cx);
     }
 
     pub(crate) fn open_context_menu_at(
@@ -112,14 +108,19 @@ impl PlaygroundView {
         y: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.form_factor.is_touch_form_factor() || self.edgeless_readonly {
-            return;
+            return false;
         }
         let now_ms = self.now_ms(cx);
         self.overlays.close_slash(now_ms);
         self.overlays.close_linked_doc(now_ms);
-        let resolved = self.resolve_context_menu_at(x, y, window, cx);
+        let Some(resolved) = self.resolve_context_menu_at(x, y, window, cx) else {
+            self.context_menu_target = None;
+            self.overlays.close_context_menu(now_ms);
+            cx.notify();
+            return false;
+        };
         self.context_menu_target = resolved.target;
         self.overlays.open_context_menu(
             (x, y),
@@ -130,6 +131,7 @@ impl PlaygroundView {
             now_ms,
         );
         cx.notify();
+        true
     }
 
     /// Single-point resolution for right-click `(x, y)`: transitions editor focus cleanly
@@ -141,7 +143,7 @@ impl PlaygroundView {
         y: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> ResolvedContextMenu {
+    ) -> Option<ResolvedContextMenu> {
         let non_editable = |this: &Self, link_url: Option<String>| ResolvedContextMenu {
             target: Some(ContextTargetSnapshot {
                 doc_epoch: this.doc_epoch,
@@ -155,7 +157,7 @@ impl PlaygroundView {
             link_url,
         };
 
-        match self.mode {
+        Some(match self.mode {
             PlaygroundMode::Page => {
                 let (_, canvas_size) = self.canvas_rect(window);
                 let geom = self.current_page_geometry(f32::from(canvas_size.width));
@@ -174,20 +176,20 @@ impl PlaygroundView {
                         .table_cell
                         .as_ref()
                         .is_some_and(|c| !c.input.selection.is_empty());
-                    return ResolvedContextMenu {
+                    return Some(ResolvedContextMenu {
                         target: self.capture_context_target(),
                         can_copy: has_sel,
                         can_cut: has_sel,
                         can_paste: true,
                         link_url,
-                    };
+                    });
                 }
 
                 self.dismiss_overlay_text_fields(window, cx);
                 self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
                 let Some(layout) = self.flow_layout() else {
                     self.clear_body_selection(window, cx);
-                    return non_editable(self, link_url);
+                    return Some(non_editable(self, link_url));
                 };
                 let Some(block) = layout.blocks.iter().find(|b| b.rect().contains(wx, wy)) else {
                     let row_hits_only_non_editable = layout
@@ -203,16 +205,16 @@ impl PlaygroundView {
                         .flatten()
                     else {
                         self.clear_body_selection(window, cx);
-                        return non_editable(self, link_url);
+                        return Some(non_editable(self, link_url));
                     };
                     self.change_selection(DocumentSelection::caret(pt), window, cx);
-                    return ResolvedContextMenu {
+                    return Some(ResolvedContextMenu {
                         target: self.capture_context_target(),
                         can_copy: false,
                         can_cut: false,
                         can_paste: true,
                         link_url,
-                    };
+                    });
                 };
                 if !self.editor.block_selection.is_empty()
                     && self.editor.block_selection.contains(&block.block_id)
@@ -230,17 +232,17 @@ impl PlaygroundView {
                         self.editor.block_selection.contains(&b.block_id)
                             && !matches!(b.body.kind, FlowKind::Title)
                     });
-                    return ResolvedContextMenu {
+                    return Some(ResolvedContextMenu {
                         target: self.capture_context_target(),
                         can_copy: true,
                         can_cut: true,
                         can_paste,
                         link_url,
-                    };
+                    });
                 }
                 if !block.editable() {
                     self.clear_body_selection(window, cx);
-                    return non_editable(self, link_url);
+                    return Some(non_editable(self, link_url));
                 }
                 let max_u16 = block.body.plain.encode_utf16().count() as u64;
                 let scroll = self.overlays.code_scroll_x(&block.block_id);
@@ -294,47 +296,32 @@ impl PlaygroundView {
                         .authoring
                         .label_editor()
                         .is_some_and(|e| !e.input.selection.is_empty());
-                    return ResolvedContextMenu {
+                    return Some(ResolvedContextMenu {
                         target: self.capture_context_target(),
                         can_copy: has_sel,
                         can_cut: has_sel,
                         can_paste: true,
                         link_url: None,
-                    };
+                    });
                 }
-                if self.edgeless.authoring.label_editor().is_some() {
-                    self.finish_inline_targets(
-                        InlineTargetEnd::CommitPreedit,
-                        Some(window),
-                        Some(cx),
-                    );
-                    return non_editable(self, None);
-                }
-
-                let link_url = self.hit_link_url_at(x, y, window);
-                let Some((editing_id, is_note)) = self
-                    .edgeless
-                    .authoring
-                    .editing_spatial_block()
-                    .map(|(id, n)| (id.to_string(), n))
-                else {
+                let spatial_hit =
+                    self.edgeless
+                        .authoring
+                        .editing_spatial_block()
+                        .and_then(|(id, note)| {
+                            let (x, y) = self.edgeless_screen_to_spatial_flow(x, y, id, note)?;
+                            Some((id.to_owned(), note, x, y))
+                        });
+                let Some((editing_id, is_note, flow_x, flow_y)) = spatial_hit else {
+                    self.edgeless_commit_inline_edit(window, cx);
                     self.clear_body_selection(window, cx);
-                    return non_editable(self, link_url);
+                    let url = self.edgeless_context_link_at(x, y, window)?;
+                    return Some(non_editable(self, Some(url)));
                 };
-                let Some((flow_x, flow_y)) =
-                    self.edgeless_screen_to_spatial_flow(x, y, &editing_id, is_note)
-                else {
-                    self.finish_inline_targets(
-                        InlineTargetEnd::CommitPreedit,
-                        Some(window),
-                        Some(cx),
-                    );
-                    self.clear_body_selection(window, cx);
-                    return non_editable(self, None);
-                };
+                let link_url = self.edgeless_context_link_at(x, y, window);
                 let Some(layout) = self.edgeless.cached_block_layout(&editing_id, is_note) else {
                     self.clear_body_selection(window, cx);
-                    return non_editable(self, link_url);
+                    return Some(non_editable(self, link_url));
                 };
                 if let Some((_, hit_block)) = layout
                     .blocks
@@ -344,11 +331,11 @@ impl PlaygroundView {
                     && !hit_block.editable()
                 {
                     self.clear_body_selection(window, cx);
-                    return non_editable(self, link_url);
+                    return Some(non_editable(self, link_url));
                 }
                 let Some(pt) = Self::hit_test_flow_layout(&layout, flow_x, flow_y) else {
                     self.clear_body_selection(window, cx);
-                    return non_editable(self, link_url);
+                    return Some(non_editable(self, link_url));
                 };
                 if !self.editor.composing()
                     && self.point_in_painted_selection(&layout, flow_x, flow_y)
@@ -366,7 +353,7 @@ impl PlaygroundView {
                     link_url,
                 }
             }
-        }
+        })
     }
 
     fn dismiss_overlay_text_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -437,6 +424,42 @@ impl PlaygroundView {
 
     /// Detect whether window coordinates `(x, y)` hit an inline link mark or a Bookmark block,
     /// returning only allowlisted external URLs.
+    pub(crate) fn edgeless_context_link_at(
+        &self,
+        x: f32,
+        y: f32,
+        window: &Window,
+    ) -> Option<String> {
+        if self.edgeless.authoring.inline_edit.is_none() {
+            let snapshot = self.page_snapshot()?;
+            let (origin, _) = self.canvas_rect(window);
+            let pos = self
+                .edgeless
+                .camera
+                .screen_to_world(point(px(x), px(y)), origin);
+            let hit = self.edgeless.authoring.hit_test_world(
+                pos.x.into(),
+                pos.y.into(),
+                self.edgeless.camera.zoom,
+            )?;
+            let block = snapshot.block(&hit.id)?;
+            return match &block.content {
+                BlockContent::Bookmark { url, .. } | BlockContent::ExternalEmbed { url, .. } => {
+                    sanitize_external_link_url(url)
+                }
+                BlockContent::EmbedLinkedDoc { page_id, .. } if !page_id.is_empty() => {
+                    Some(crate::edgeless::linked_card_url(
+                        self.state.workspace.room(),
+                        page_id,
+                        block.props.get("prop:params"),
+                    ))
+                }
+                _ => None,
+            };
+        }
+        self.hit_link_url_at(x, y, window)
+    }
+
     pub(crate) fn hit_link_url_at(&self, x: f32, y: f32, window: &Window) -> Option<String> {
         let snapshot = self.page_snapshot()?;
         if self.mode == PlaygroundMode::Page {

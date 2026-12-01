@@ -164,6 +164,15 @@ impl PlaygroundView {
 
         match self.edgeless.authoring.tool {
             EdgelessTool::Select => {
+                if let Some(id) =
+                    self.edgeless
+                        .authoring
+                        .hit_mindmap_button(wx, wy, self.edgeless.camera.zoom)
+                {
+                    self.edgeless_set_selection([id], cx);
+                    self.edgeless_toggle_mindmap_collapse(cx);
+                    return;
+                }
                 // 0. Check quick-connect arrows on a single selected unlocked Shape or Note.
                 if self.edgeless.authoring.inline_edit.is_none()
                     && let Some(single) = self.edgeless.authoring.single_selected().cloned()
@@ -180,7 +189,7 @@ impl PlaygroundView {
                         return;
                     }
                     if let Some(surface_id) = single.surface_id.clone() {
-                        let src_world = dir.source_world_anchor(single.rect);
+                        let src_world = dir.source_world_anchor(single.rect, single.rotate_deg);
                         self.edgeless.authoring.gesture = Some(EdgelessGesture::QuickConnect {
                             source_id: single.id,
                             source_surface_id: surface_id,
@@ -235,7 +244,7 @@ impl PlaygroundView {
                             }
                         }
                         HandleKind::DragHandle => {
-                            let initial = self.collect_drag_initials();
+                            let initial = self.collect_move_initials();
                             if !initial.is_empty() {
                                 self.edgeless.authoring.gesture =
                                     Some(EdgelessGesture::DragSelection {
@@ -294,6 +303,16 @@ impl PlaygroundView {
                     } else {
                         hit.id.clone()
                     };
+                    let edit_selected = !hit.locked
+                        && matches!(
+                            hit.kind,
+                            SpatialItemKind::Note | SpatialItemKind::EdgelessText
+                        )
+                        && self
+                            .edgeless
+                            .authoring
+                            .single_selected()
+                            .is_some_and(|i| i.id == hit.id);
                     if event.modifiers.shift {
                         if !self.edgeless.authoring.selection.remove(&select_id) {
                             self.edgeless.authoring.selection.insert(select_id.clone());
@@ -302,14 +321,19 @@ impl PlaygroundView {
                         self.edgeless.authoring.selection.clear();
                         self.edgeless.authoring.selection.insert(select_id.clone());
                     }
-                    let pending_dblclick =
-                        if event.click_count >= 2 && !event.modifiers.shift && !event.modifiers.alt
-                        {
-                            Some((hit.id.clone(), (wx, wy)))
-                        } else {
-                            None
-                        };
-                    let initial = self.collect_drag_initials();
+                    let pending_dblclick = if (event.click_count >= 2 || edit_selected)
+                        && !event.modifiers.shift
+                        && !event.modifiers.alt
+                    {
+                        Some((hit.id.clone(), (wx, wy)))
+                    } else {
+                        None
+                    };
+                    let initial = if event.modifiers.alt {
+                        self.collect_drag_initials()
+                    } else {
+                        self.collect_move_initials()
+                    };
                     if !initial.is_empty() || pending_dblclick.is_some() {
                         self.edgeless.authoring.gesture = Some(EdgelessGesture::DragSelection {
                             start_world: (wx, wy),
@@ -576,9 +600,7 @@ impl PlaygroundView {
                     .painted_items
                     .iter()
                     .filter(|item| {
-                        if item.kind == SpatialItemKind::Frame {
-                            // Align with Web `frame-block.ts:72-80`: a Frame is only marquee-selected
-                            // when the marquee rectangle fully contains it.
+                        if item.kind == SpatialItemKind::Frame && !item.frame_children.is_empty() {
                             marquee.contains_rect(item.rect)
                         } else if item.kind == SpatialItemKind::Group {
                             false
@@ -594,8 +616,15 @@ impl PlaygroundView {
             Some(EdgelessGesture::DragSelection {
                 current_world,
                 shift: g_shift,
+                start_world,
+                pending_dblclick,
                 ..
             }) => {
+                if pending_dblclick.is_some()
+                    && (wx - start_world.0).hypot(wy - start_world.1) * zoom > 3.0
+                {
+                    *pending_dblclick = None;
+                }
                 let (sdx, sdy) = drag_snap.unwrap_or((0.0, 0.0));
                 *current_world = (wx + sdx, wy + sdy);
                 *g_shift = shift;
@@ -694,6 +723,30 @@ impl PlaygroundView {
                 .edgeless
                 .authoring
                 .point_in_toolbar(event.position, vp_origin);
+        let hovered = (!over_toolbar
+            && !self.is_edgeless_write_readonly()
+            && self.edgeless.authoring.gesture.is_none())
+        .then(|| {
+            self.edgeless
+                .authoring
+                .hit_mindmap_button(wx, wy, zoom)
+                .or_else(|| {
+                    self.edgeless
+                        .authoring
+                        .hit_test_world(wx, wy, zoom)
+                        .filter(|item| {
+                            item.in_mindmap
+                                || item.kind == SpatialItemKind::Group
+                                || item.parent_group_id.is_some()
+                        })
+                        .map(|item| item.id.clone())
+                })
+        })
+        .flatten();
+        if self.edgeless.authoring.hovered_item != hovered {
+            self.edgeless.authoring.hovered_item = hovered;
+            cx.notify();
+        }
         self.update_quick_connect_hover(over_toolbar, event.position, vp_origin, cx);
 
         let next_slice_hover = if !over_toolbar

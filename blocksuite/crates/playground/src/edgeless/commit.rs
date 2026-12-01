@@ -31,6 +31,7 @@ impl PlaygroundView {
             return;
         };
         self.edgeless.authoring.hover_cursor = None;
+        let stationary = std::mem::take(&mut self.edgeless.authoring.stationary_mindmap_nodes);
         let now_ms = self.now_ms(cx) as u64;
         match gesture {
             EdgelessGesture::Pan { moved, .. } => {
@@ -70,12 +71,22 @@ impl PlaygroundView {
                 };
                 let dx = dx_f32 as f64;
                 let dy = dy_f32 as f64;
-                if dx.hypot(dy) < 0.5 {
-                    if let Some((item_id, world_pos)) = pending_dblclick {
+                if let Some((item_id, world_pos)) = pending_dblclick {
+                    let (origin, _) = self.canvas_rect(window);
+                    let press = self.edgeless.camera.world_to_screen(
+                        ui::point(ui::px(world_pos.0), ui::px(world_pos.1)),
+                        origin,
+                    );
+                    if f32::from(event.position.x - press.x)
+                        .hypot(f32::from(event.position.y - press.y))
+                        <= 3.0
+                    {
                         self.edgeless_begin_inline_edit_at(&item_id, Some(world_pos), window, cx);
-                    } else {
-                        cx.notify();
+                        return;
                     }
+                }
+                if dx.hypot(dy) < 0.5 {
+                    cx.notify();
                     return;
                 }
                 if alt_clone {
@@ -90,6 +101,15 @@ impl PlaygroundView {
                 );
                 let commit = self.page_mut().ok().and_then(|page| {
                     page.structural_edit(now_ms, move |page| {
+                        for (surface, id, r, original) in &stationary {
+                            page.materialize_shape_position(
+                                surface,
+                                id,
+                                original.as_ref(),
+                                [r.x.into(), r.y.into(), r.w.into(), r.h.into()],
+                                now_ms,
+                            )?;
+                        }
                         for item in &initial {
                             let new_xywh = [
                                 item.rect.x as f64 + dx,

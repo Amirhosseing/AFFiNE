@@ -31,6 +31,45 @@ pub fn build_edgeless_authoring_overlay(
     let brand = palette.brand;
     let white = Hsla::white();
 
+    for (id, x, y, collapsed) in authoring.mindmap_buttons(camera.zoom) {
+        let pos = camera.world_to_screen(point(px(x), px(y)), vp_origin);
+        let (x, y) = (f32::from(pos.x), f32::from(pos.y));
+        if x < 12.0 || y < 12.0 || x + 12.0 > viewport_width || y + 12.0 > viewport_height {
+            continue;
+        }
+        let circle = div()
+            .w(px(16.))
+            .h(px(16.))
+            .rounded(px(8.))
+            .bg(palette.background_secondary)
+            .border_1()
+            .border_color(brand)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.))
+            .text_color(brand)
+            .child(if collapsed { "+" } else { "−" });
+        elements.push(
+            div()
+                .absolute()
+                .left(pos.x - px(12.))
+                .top(pos.y - px(12.))
+                .w(px(24.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(circle)
+                .cursor_pointer()
+                .snapshot(
+                    format!("edgeless.mindmap.toggle.{id}"),
+                    Some(EDGELESS_VIEWPORT_ID),
+                )
+                .into_any_element(),
+        );
+    }
+
     // 1. Selection box + 8 resize handles + rotation handle + connector handles + Edgeless gfx drag handle.
     if let Some(sel_box) = authoring.selection_world_box() {
         let tl = camera.world_to_screen(point(px(sel_box.x), px(sel_box.y)), vp_origin);
@@ -46,10 +85,9 @@ pub fn build_edgeless_authoring_overlay(
         let mx = (x0 + x1) * 0.5;
         let my = (y0 + y1) * 0.5;
         let live_overrides = authoring.live_overrides();
-        let single_rotatable = authoring
-            .single_selected()
-            .filter(|s| s.kind.is_rotatable());
-        let rot_deg = single_rotatable
+        let single = authoring.single_selected();
+        let single_rotatable = single.filter(|s| authoring.can_rotate(s));
+        let rot_deg = single
             .map(|s| {
                 live_overrides
                     .get(&s.id)

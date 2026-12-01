@@ -36,7 +36,21 @@ impl PageDocSession {
         close_capture_after: bool,
         apply: impl FnOnce(&mut Self) -> DocResult + Clone,
     ) -> DocResult<PageCommit> {
-        if self.session.tx_depth() == 0 {
+        self.compound_edit(now_ms, true, close_capture_after, apply)
+    }
+
+    pub(super) fn compound_edit(
+        &mut self,
+        now_ms: u64,
+        start_capture: bool,
+        close_capture_after: bool,
+        apply: impl FnOnce(&mut Self) -> DocResult + Clone,
+    ) -> DocResult<PageCommit> {
+        if self.session.tx_depth() > 0 {
+            apply(self)?;
+            return Ok(None);
+        }
+        {
             let mut validation = Self::new(self.guid(), self.client_id())?;
             validation.apply_remote_update_v1(&self.encode_update_v1()?)?;
             // The private replica continues the source clock and never publishes its writes.
@@ -44,7 +58,9 @@ impl PageDocSession {
             validation.session.begin_tx(SessionTxOrigin::Tracked)?;
             apply.clone()(&mut validation)?;
         }
-        self.stop_capturing()?;
+        if start_capture {
+            self.stop_capturing()?;
+        }
         self.advance_time(now_ms);
         self.session.begin_tx(SessionTxOrigin::Tracked)?;
         let result = apply(self);
@@ -483,24 +499,29 @@ impl PageDocSession {
         let source = self.editable_text_target(source_id)?;
         let delta = self.session.read_text_delta(&source)?;
         let source_len = self.session.read_text_len(&source)?;
+        let parent_flavour = self.read_unknown_block(source_parent_id)?.flavour;
         let keep = self.read_unknown_block(target_id)?.flavour == "affine:page"
-            && self.read_unknown_block(source_parent_id)?.flavour == "affine:note"
+            && parent_flavour == "affine:note"
             && graph[source_parent_id].len() == 1
             && graph[source_id].is_empty();
-        let commit = self.structural_edit(now_ms, |page| {
-            let mut append = vec![TextDeltaOp::Retain {
-                retain: join,
-                format: None,
-            }];
-            append.extend(delta);
-            page.session.text_apply_delta(&target, &append)?;
-            if keep {
-                page.session.text_remove(&source, 0, source_len)?;
-            } else {
-                page.remove_lifting_children(source_id, now_ms)?;
-            }
-            Ok(())
-        })?;
+        let frame_children = (parent_flavour == "affine:edgeless-text"
+            && graph[source_parent_id].iter().any(|id| id == target_id))
+        .then_some(graph[source_parent_id].as_slice());
+        let commit =
+            self.join_paragraphs_with_capture(target_id, frame_children, now_ms, |page, time| {
+                let mut append = vec![TextDeltaOp::Retain {
+                    retain: join,
+                    format: None,
+                }];
+                append.extend(delta);
+                page.session.text_apply_delta(&target, &append)?;
+                if keep {
+                    page.session.text_remove(&source, 0, source_len)?;
+                } else {
+                    page.remove_lifting_children(source_id, time)?;
+                }
+                Ok(())
+            })?;
         Ok((join, commit))
     }
 

@@ -40,6 +40,11 @@ impl PlaygroundView {
             ) {
                 return false;
             }
+        } else if item.metadata().is_none()
+            && let Some(raw) = item.text()
+            && let Some(spec) = super::paste_url::canvas_url_card(&raw, self.state.workspace.room())
+        {
+            return self.paste_canvas_url(spec, window, cx);
         } else if let Some(fallback) = extract_edgeless_fallback_blocks(item) {
             loose_blocks = fallback;
         } else {

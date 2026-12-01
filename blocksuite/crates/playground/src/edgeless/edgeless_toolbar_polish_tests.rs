@@ -655,7 +655,7 @@ fn quick_connect_300ms_ghost_preview_and_outer_corner_rotate_zones() {
                 let single = v.edgeless.authoring.single_selected().unwrap().clone();
                 let vp_origin = point(px(0.0), px(crate::TOPBAR_HEIGHT));
                 let (cx_s, cy_s) = auto_complete_arrow_center(
-                    single.rect,
+                    &single,
                     QuickConnectDirection::East,
                     v.edgeless.camera,
                     vp_origin,

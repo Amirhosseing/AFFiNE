@@ -112,6 +112,11 @@ pub struct EdgelessAuthoringState {
     pub custom_color_hex: String,
     pub custom_color_editing: bool,
     pub hovered_note_slice: Option<(String, usize)>,
+    pub(super) image_ids: BTreeSet<String>,
+    pub hovered_item: Option<String>,
+    /// Display positions of stationary siblings in an auto-laid-out tree during a drag.
+    pub stationary_mindmap_nodes: Vec<(String, String, WorldRect, Option<serde_json::Value>)>,
+    pub(super) mindmap_branches: BTreeMap<String, (bool, bool)>,
     pub quick_connect_hover: Option<super::QuickConnectHoverState>,
     pub toolbar_hitboxes: Vec<crate::block_flow::FlowRect>,
     pub last_frame_now_ms: f64,
@@ -140,6 +145,10 @@ impl Default for EdgelessAuthoringState {
             custom_color_hex: String::new(),
             custom_color_editing: false,
             hovered_note_slice: None,
+            image_ids: BTreeSet::new(),
+            hovered_item: None,
+            stationary_mindmap_nodes: Vec::new(),
+            mindmap_branches: BTreeMap::new(),
             quick_connect_hover: None,
             toolbar_hitboxes: Vec::new(),
             last_frame_now_ms: 0.0,
@@ -240,6 +249,16 @@ impl EdgelessAuthoringState {
                         current_world.1 - start_world.1,
                     )
                 };
+                for (_, id, rect, _) in &self.stationary_mindmap_nodes {
+                    out.insert(
+                        id.clone(),
+                        LiveGeomOverride {
+                            rect: *rect,
+                            rotate_deg: None,
+                            delta: (0., 0.),
+                        },
+                    );
+                }
                 for item in initial {
                     out.insert(
                         item.id.clone(),
@@ -382,7 +401,72 @@ impl EdgelessAuthoringState {
         any.then_some(combined)
     }
 
-    /// Return the single selected item if `selection.len() == 1`.
+    pub(super) fn record_mindmap_branches(
+        &mut self,
+        mm: &blocksuite_playground_doc::read::SurfaceMindmap,
+    ) {
+        let Some(tree) = crate::surface::build_mindmap_tree(mm) else {
+            return;
+        };
+        let mut pending = vec![(&tree.root, tree.right_ids.is_empty())];
+        while let Some((node, left)) = pending.pop() {
+            if !node.children.is_empty() {
+                self.mindmap_branches
+                    .insert(node.id.clone(), (node.collapsed, left));
+                pending.extend(node.children.iter().map(|child| {
+                    (
+                        child,
+                        if node.id == tree.root.id {
+                            tree.left_ids.contains(&child.id)
+                        } else {
+                            left
+                        },
+                    )
+                }));
+            }
+        }
+    }
+
+    pub(super) fn mindmap_buttons(
+        &self,
+        zoom: f32,
+    ) -> impl Iterator<Item = (&str, f32, f32, bool)> {
+        self.painted_items.iter().filter_map(move |item| {
+            let &(collapsed, left) = self.mindmap_branches.get(&item.id)?;
+            if item.locked
+                || self.inline_edit.is_some()
+                || self.tool != EdgelessTool::Select
+                || (self.hovered_item.as_ref() != Some(&item.id)
+                    && !self.selection.contains(&item.id))
+            {
+                return None;
+            }
+            let offset = 8.0 / zoom;
+            let x = if left {
+                item.rect.x - offset
+            } else {
+                item.rect.right() + offset
+            };
+            Some((item.id.as_str(), x, item.rect.center().1, collapsed))
+        })
+    }
+
+    pub fn hit_mindmap_button(&self, x: f32, y: f32, zoom: f32) -> Option<String> {
+        self.mindmap_buttons(zoom)
+            .find(|(_, bx, by, _)| (x - bx).hypot(y - by) * zoom <= 12.0)
+            .map(|(id, ..)| id.to_owned())
+    }
+
+    pub(super) fn hovered_group(&self) -> Option<&str> {
+        let hovered = self.hovered_item.as_deref()?;
+        let item = self.painted_items.iter().find(|item| item.id == hovered)?;
+        if item.kind == SpatialItemKind::Group {
+            Some(hovered)
+        } else {
+            item.parent_group_id.as_deref()
+        }
+    }
+
     pub fn single_selected(&self) -> Option<&SpatialItemInfo> {
         if self.selection.len() != 1 {
             return None;
@@ -471,10 +555,7 @@ impl EdgelessAuthoringState {
                 viewport_height,
                 camera,
             ) {
-                let rot_deg = self
-                    .single_selected()
-                    .filter(|s| s.kind.is_rotatable())
-                    .map_or(0.0, |s| s.rotate_deg);
+                let rot_deg = self.single_selected().map_or(0.0, |s| s.rotate_deg);
                 return Some(edgeless_handle_cursor(handle, rot_deg));
             }
         }
@@ -508,7 +589,7 @@ impl EdgelessAuthoringState {
 
         let single = self.single_selected();
         let rot_deg = single
-            .filter(|s| s.kind.is_rotatable() && s.rotate_deg.abs() > 1e-3)
+            .filter(|s| s.rotate_deg.abs() > 1e-3)
             .map_or(0.0, |s| s.rotate_deg);
         let (rx_pt, ry_pt) = if rot_deg.abs() > 1e-3 {
             rotate_point_around(px_s, py_s, mx, my, -rot_deg)
@@ -553,7 +634,7 @@ impl EdgelessAuthoringState {
         }
 
         let resize_mode = self.selection_resize_mode();
-        let rotatable = single.is_some_and(|s| s.kind.is_rotatable());
+        let rotatable = single.is_some_and(|s| self.can_rotate(s));
         if resize_mode == ResizeMode::None && !rotatable {
             return None;
         }
@@ -667,7 +748,14 @@ impl EdgelessAuthoringState {
                         return Some(item);
                     }
                 }
-                SpatialItemKind::Group => {}
+                SpatialItemKind::Group => {
+                    if item
+                        .title_pill_rect
+                        .is_some_and(|rect| point_in_rotated_rect(world_x, world_y, rect, 0.0))
+                    {
+                        return Some(item);
+                    }
+                }
             }
         }
         None
@@ -1078,6 +1166,9 @@ mod tests {
         ];
         for &(kind, exp_mode, exp_nw, exp_n, exp_e, exp_rot) in mode_cases {
             let mut m = EdgelessAuthoringState::default();
+            if kind == SpatialItemKind::SurfaceBlock {
+                m.image_ids.insert("item".into());
+            }
             m.painted_items = vec![mk_item("item", kind, rect, 0.0)].into();
             m.selection.insert("item".into());
             assert_eq!(m.selection_resize_mode(), exp_mode, "mode for {kind:?}");

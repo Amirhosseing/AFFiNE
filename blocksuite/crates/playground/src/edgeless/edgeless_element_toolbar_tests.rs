@@ -111,10 +111,8 @@ fn first_frame_element_toolbar_after_quick_connect_note_slice_and_mindmap() {
         .update(|cx| tb_win.update(cx, |_, w, _| w.frame_snapshot().clone()))
         .unwrap();
     assert!(
-        snap_mm
-            .elements
-            .contains_key("chrome.edgeless_element_toolbar"),
-        "Element Toolbar must appear on Frame 1 immediately after MindMap child creation"
+        snap_mm.elements.contains_key("edgeless.inline_edit"),
+        "The new MindMap child opens in its label editor on the first frame"
     );
 }
 

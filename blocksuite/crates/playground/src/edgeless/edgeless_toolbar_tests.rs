@@ -29,7 +29,7 @@ use super::{
 };
 
 fn build_edgeless_toolbar_test_doc() -> DocState {
-    let mut state = DocState::new("edgeless-toolbar-test", 201).unwrap();
+    let mut state = DocState::new("w", 201).unwrap();
     state
         .workspace
         .create_page(HOME_PAGE_ID, "Edgeless Authoring Showcase", 1)
@@ -711,18 +711,20 @@ fn edgeless_brush_panel_quick_connect_mindmap_remote_and_note_slicer() {
     .unwrap();
     hw.request_frame();
 
-    // Press Enter on the newly added child to add a sibling, then verify MindMap + Remote presence!
-    hw.dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
-        keystroke: Keystroke {
-            modifiers: Modifiers::default(),
-            key: "enter".into(),
-            key_char: None,
-        },
-        is_held: false,
-        prefer_character_input: false,
-    }));
-    platform.run_until_parked();
-    hw.request_frame();
+    // Commit the child label, add its sibling, and commit the sibling label.
+    for _ in 0..3 {
+        hw.dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: "enter".into(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }));
+        platform.run_until_parked();
+        hw.request_frame();
+    }
 
     // Select mm-root, verify collapse works, then re-expand so both states are verified and
     // the expanded MindMap renders cleanly with no collapse stub line.

@@ -662,7 +662,19 @@ impl PlaygroundView {
                 if self.edgeless_add_mindmap_node(false, cx) {
                     return true;
                 }
-                return false;
+                return self
+                    .edgeless
+                    .authoring
+                    .single_selected()
+                    .filter(|item| {
+                        !item.locked
+                            && matches!(
+                                item.kind,
+                                SpatialItemKind::Connector | SpatialItemKind::EdgelessText
+                            )
+                    })
+                    .map(|item| item.id.clone())
+                    .is_some_and(|id| self.edgeless_begin_inline_edit(&id, window, cx));
             }
             "backspace" | "delete" => {
                 self.edgeless_delete_selection(cx);

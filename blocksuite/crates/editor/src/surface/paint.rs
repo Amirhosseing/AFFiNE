@@ -14,13 +14,8 @@ use y_octo::{Any, TextDeltaOp};
 fn themed_value(theme: PlaygroundTheme, color: &ColorValue) -> &str {
     match color {
         ColorValue::Single(v) => v,
-        ColorValue::Themed { light, dark } => {
-            if theme == PlaygroundTheme::Light {
-                light
-            } else {
-                dark
-            }
-        }
+        ColorValue::Themed { light, .. } if theme == PlaygroundTheme::Light => light,
+        ColorValue::Themed { dark, .. } => dark,
     }
 }
 fn resolve(theme: PlaygroundTheme, color: &ColorValue) -> Hsla {
@@ -111,6 +106,12 @@ impl SurfaceLayout {
     }
     pub(crate) fn item_local_xywh(&self, index: usize) -> [f64; 4] {
         self.items[index].local_xywh
+    }
+    pub(crate) fn group_id(&self, index: usize) -> Option<&str> {
+        self.items[index].group.then_some(&self.items[index].id)
+    }
+    pub(crate) fn group_pill(&self, index: usize) -> Option<Bounds<Pixels>> {
+        Some(self.items[index].label.as_ref()?.pill.as_ref()?.0.ui())
     }
     pub(crate) fn item_polyline(&self, index: usize) -> &[(f32, f32)] {
         &self.items[index].polyline

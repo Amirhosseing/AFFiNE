@@ -67,18 +67,20 @@ impl ResizeMode {
     }
 }
 
+impl super::EdgelessAuthoringState {
+    pub fn can_rotate(&self, item: &SpatialItemInfo) -> bool {
+        matches!(
+            item.kind,
+            SpatialItemKind::Shape | SpatialItemKind::EdgelessText | SpatialItemKind::SurfaceText
+        ) || (item.kind == SpatialItemKind::SurfaceBlock && self.image_ids.contains(&item.id))
+    }
+}
+
 impl SpatialItemKind {
     pub fn is_block(self) -> bool {
         matches!(
             self,
             Self::Note | Self::Frame | Self::EdgelessText | Self::SurfaceBlock
-        )
-    }
-
-    pub fn is_rotatable(self) -> bool {
-        matches!(
-            self,
-            Self::Shape | Self::EdgelessText | Self::SurfaceText | Self::SurfaceBlock
         )
     }
 

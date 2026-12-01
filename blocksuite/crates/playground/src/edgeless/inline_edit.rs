@@ -19,6 +19,25 @@ use super::{
     find_block, find_surface_element, layout_label_editor_paragraph, rotate_point_around,
 };
 
+pub(super) fn shape_label_style(
+    s: &blocksuite_playground_doc::read::SurfaceShape,
+) -> super::ShapeTextStyle {
+    super::ShapeTextStyle {
+        font_family: s.font_family.clone(),
+        font_size: s.font_size as f32,
+        font_weight: s.font_weight.parse().unwrap_or(if s.font_weight == "bold" {
+            700.0
+        } else {
+            400.0
+        }),
+        font_style: s.font_style.clone(),
+        color: s.color.clone(),
+        text_align: s.text_align,
+        vertical_align: s.text_vertical_align,
+        padding: [s.padding[0] as f32, s.padding[1] as f32],
+    }
+}
+
 impl PlaygroundView {
     /// Apply a live UTF-16 splice on the active inline label editor directly into `PageDocSession`,
     /// auto-grow Shape height when multiline text overflows (`AUTO_HEIGHT`), and update CRDT anchors.
@@ -295,41 +314,31 @@ impl PlaygroundView {
             cx.notify();
             return;
         }
-        let Some(EdgelessInlineEdit::SpatialBlock {
-            block_id,
-            is_note,
-            created_new,
-        }) = self.edgeless.authoring.inline_edit.take()
+        let Some((block_id, is_note)) = self
+            .edgeless
+            .authoring
+            .editing_spatial_block()
+            .map(|(id, note)| (id.to_owned(), note))
         else {
             return;
         };
+        let discard_preedit = window.is_none() && self.editor.preedit.is_some();
         if let Some(w) = window.as_deref_mut() {
             self.commit_active_preedit(w, cx);
-        } else if self.editor.preedit.is_some() {
+        } else if discard_preedit {
             self.editor.preedit = None;
             self.dirty_text = None;
             self.doc_rev += 1;
         }
-        if created_new
-            && !is_note
-            && let Some(snap) = self.snapshot.as_deref()
-            && let Some(node) = find_block(snap, &block_id)
-            && node.children.len() == 1
-            && node.children[0].children.is_empty()
-            && matches!(
-                &node.children[0].content,
-                blocksuite_playground_doc::read::BlockContent::Paragraph { text, .. }
-                    if text.plain.trim().is_empty()
-            )
-        {
-            self.edgeless.authoring.selection.remove(&block_id);
-            let now_ms = self.now_ms(cx) as u64;
-            let commit = self.page_mut().ok().and_then(|page| {
-                page.delete_blocks_and_elements_with_connectors(&[block_id.as_str()], &[], now_ms)
+        self.edgeless.authoring.inline_edit = None;
+        if !is_note && !discard_preedit {
+            let now = self.now_ms(cx) as u64;
+            if let Some(commit) = self.page_mut().ok().and_then(|page| {
+                page.remove_empty_edgeless_text(&block_id, now)
                     .ok()
                     .flatten()
-            });
-            if let Some(commit) = commit {
+            }) {
+                self.edgeless.authoring.selection.remove(&block_id);
                 self.did_edgeless_doc_commit(commit, cx);
             }
         }
@@ -400,16 +409,15 @@ impl PlaygroundView {
                 });
                 let fallback_pt = || {
                     find_block(&snapshot, item_id).and_then(|node| {
-                        node.walk()
-                            .find(|n| {
-                                matches!(
-                                    n.content,
-                                    BlockContent::Paragraph { .. }
-                                        | BlockContent::List { .. }
-                                        | BlockContent::Code { .. }
-                                )
-                            })
-                            .map(|n| DocPoint::new(&n.id, 0))
+                        let mut blocks = node.walk().filter_map(|n| {
+                            crate::editor_session::text_content(n).map(|text| (&n.id, text))
+                        });
+                        if !is_note && world_pos.is_none() {
+                            let (id, text) = blocks.last()?;
+                            Some(DocPoint::new(id, text.encode_utf16().count() as u64))
+                        } else {
+                            blocks.next().map(|(id, _)| DocPoint::new(id, 0))
+                        }
                     })
                 };
                 self.edgeless.authoring.selection.clear();
@@ -444,24 +452,9 @@ impl PlaygroundView {
                             id: el.id.clone(),
                         },
                         s.text.plain.clone(),
-                        true,
+                        !info.in_mindmap,
                         info.rect,
-                        Some(super::ShapeTextStyle {
-                            font_family: s.font_family.clone(),
-                            font_size: s.font_size as f32,
-                            font_weight: s.font_weight.parse().unwrap_or(
-                                if s.font_weight == "bold" {
-                                    700.0
-                                } else {
-                                    400.0
-                                },
-                            ),
-                            font_style: s.font_style.clone(),
-                            color: s.color.clone(),
-                            text_align: s.text_align,
-                            vertical_align: s.text_vertical_align,
-                            padding: [s.padding[0] as f32, s.padding[1] as f32],
-                        }),
+                        Some(shape_label_style(s)),
                     ),
                     SurfaceElementKind::Connector(c) => {
                         let edit_rect = if let Some([lx, ly, lw, lh]) = c.label_xywh
@@ -556,6 +549,51 @@ impl PlaygroundView {
                 self.editor_focus.focus(window, cx);
                 window.notify_text_input_changed(&self.editor_focus);
                 cx.notify();
+                true
+            }
+            SpatialItemKind::SurfaceBlock => {
+                use crate::overlays::{AttachmentToolbarAction, OverlayEvent};
+                let block = snapshot.block(item_id);
+                let params = block
+                    .and_then(|node| node.props.get("prop:params"))
+                    .filter(|v| v.as_object().is_some_and(|p| !p.is_empty()));
+                let event = match block.map(|n| &n.content) {
+                    Some(BlockContent::Image { .. }) => {
+                        OverlayEvent::OpenImageLightbox(item_id.into())
+                    }
+                    Some(BlockContent::Attachment {
+                        name, mime_type, ..
+                    }) if mime_type.eq_ignore_ascii_case("application/pdf")
+                        || name.to_ascii_lowercase().ends_with(".pdf") =>
+                    {
+                        OverlayEvent::AttachmentToolbarAction {
+                            block_id: item_id.into(),
+                            action: AttachmentToolbarAction::OpenViewer,
+                        }
+                    }
+                    Some(BlockContent::Attachment { .. }) => {
+                        return self.download_media_block(item_id, cx);
+                    }
+                    Some(BlockContent::EmbedLinkedDoc { page_id, .. }) if params.is_some() => {
+                        OverlayEvent::OpenBookmarkUrl(super::linked_card_url(
+                            self.state.workspace.room(),
+                            page_id,
+                            params,
+                        ))
+                    }
+                    Some(
+                        BlockContent::EmbedLinkedDoc { page_id, .. }
+                        | BlockContent::EmbedSyncedDoc { page_id, .. },
+                    ) => OverlayEvent::OpenEmbedDoc {
+                        page_id: page_id.clone(),
+                    },
+                    Some(
+                        BlockContent::Bookmark { url, .. }
+                        | BlockContent::ExternalEmbed { url, .. },
+                    ) => OverlayEvent::OpenBookmarkUrl(url.clone()),
+                    _ => return false,
+                };
+                self.dispatch_overlay(event, window, cx);
                 true
             }
             SpatialItemKind::Frame => {
