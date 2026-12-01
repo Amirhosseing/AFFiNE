@@ -4,13 +4,13 @@
 mod cache;
 mod navigation;
 mod render;
+mod sessions;
+#[cfg(test)]
+mod tests_sharing;
 
 pub(crate) use render::GRABBER_DISMISS_THRESHOLD_PT;
 
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::collections::{HashMap, HashSet};
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
@@ -21,8 +21,8 @@ use ui::{
 use crate::{
     PlaygroundMode, PlaygroundView,
     block_flow::{
-        EmbeddedPdfDocument, FlowKind, FlowLayout, InlineAlign, InlineBaseline, InlineStyle,
-        PdfPreviewPage, format_attachment_byte_size, layout_inline,
+        FlowKind, FlowLayout, InlineAlign, InlineBaseline, InlineStyle, PdfPreviewPage,
+        format_attachment_byte_size, layout_inline,
     },
     image_cache::ImageStore,
     theme::{FONT_SANS, IconPaint, Palette, TYPOGRAPHY},
@@ -34,7 +34,8 @@ use super::{
 };
 #[cfg(test)]
 pub(crate) use cache::pdf_viewer_scale_tier as cache_tier_for_test;
-use cache::{SharedPdfLookup, pdf_viewer_scale_tier};
+use cache::pdf_viewer_scale_tier;
+use sessions::{PdfSessions, SharedPdfLookup};
 
 #[cfg(target_arch = "wasm32")]
 fn next_pdf_viewer_scope_id() -> u64 {
@@ -48,7 +49,7 @@ pub(crate) struct PdfViewerOverlay {
     pub(super) scope_id: u64,
     pub(crate) preview_rev: u64,
     pub(crate) state: Option<PdfViewerState>,
-    pub(super) doc_sessions: HashMap<String, (usize, u64, Rc<EmbeddedPdfDocument>)>,
+    pub(super) doc_sessions: PdfSessions,
     pub(super) pages: HashMap<(usize, u16), (PdfPreviewPage, usize)>,
     pub(super) total_page_bytes: usize,
     pub(super) thumbs: HashMap<usize, PdfPreviewPage>,
@@ -83,7 +84,7 @@ impl Default for PdfViewerOverlay {
             scope_id: allocate_pdf_viewer_scope_id(),
             preview_rev: 0,
             state: None,
-            doc_sessions: HashMap::new(),
+            doc_sessions: PdfSessions::default(),
             pages: HashMap::new(),
             total_page_bytes: 0,
             thumbs: HashMap::new(),
@@ -134,8 +135,9 @@ impl PdfViewerOverlay {
                 images.retire_render_image(thumb.image);
             }
         }
-        if let Some(prev) = _prev_state {
-            let keep_embed = self.pending_embed_job_keys(&prev.source_id);
+        if let Some(prev) = _prev_state
+            && let Some(keep_embed) = self.pending_embed_job_keys(&prev.source_id)
+        {
             #[cfg(not(target_arch = "wasm32"))]
             let retired = {
                 crate::block_flow::prune_unstarted_native_pdf_jobs_for_source(
@@ -232,6 +234,7 @@ impl PlaygroundView {
             let live = self.live_embedded_pdf_image_ids();
             self.pdf_viewer
                 .close_modal_with_live(&mut self.images, &live);
+            self.resume_blocked_pdf_previews();
         }
     }
 
@@ -583,6 +586,7 @@ impl PlaygroundView {
             let live = self.live_embedded_pdf_image_ids();
             self.pdf_viewer
                 .close_modal_with_live(&mut self.images, &live);
+            self.resume_blocked_pdf_previews();
             cx.notify();
         }
     }

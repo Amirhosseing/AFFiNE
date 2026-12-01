@@ -1,11 +1,9 @@
-//! Shared parsed `EmbeddedPdfDocument` session cache, embedded `affine:attachment` PDF preview
-//! refresh, and multi-scale byte-bounded `CenterPeek` page + thumbnail raster caches with
-//! cross-frame `window.drop_image` GPU reclamation.
+//! Embedded `affine:attachment` PDF preview refresh, and multi-scale byte-bounded `CenterPeek`
+//! page + thumbnail raster caches with cross-frame `window.drop_image` GPU reclamation.
 
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
-    rc::Rc,
     sync::Arc,
 };
 
@@ -15,29 +13,23 @@ use ui::{Context, ImageId, RenderImage};
 use crate::{
     PlaygroundView,
     block_flow::{
-        EmbeddedPdfDocument, MAX_SINGLE_PDF_PAGE_RGBA_BYTES, PdfAsyncPageResult, PdfParseResult,
-        PdfPreviewPage, can_render_pdf_pages, clamp_pdf_raster_scale, fast_pdf_content_hash,
-        parse_pdf_document_scoped, request_pdf_page_for_ui, rgba_pixels_to_render_image,
+        EmbeddedPdfDocument, MAX_SINGLE_PDF_PAGE_RGBA_BYTES, PdfAsyncPageResult, PdfPreviewPage,
+        can_render_pdf_pages, clamp_pdf_raster_scale, rgba_pixels_to_render_image,
     },
     overlays::{
         PdfViewerStatus, compute_pdf_thumbnail_layout, current_page_for_scroll, visible_page_range,
     },
 };
 
-const MAX_CACHED_PDF_DOCS: usize = 8;
+use super::sessions::{
+    PDF_CARD_RASTER_SCALE, PDF_THUMB_RASTER_SCALE, PdfContent, PdfDelivered, SharedPdfLookup,
+};
+
 const MAX_PDF_VIEWER_CACHED_PAGES: usize = 16;
 const MAX_PDF_VIEWER_CACHE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_PDF_VIEWER_THUMBS: usize = 32;
-const PDF_THUMB_RASTER_SCALE: f32 = 0.35;
 const FALLBACK_NEIGHBOR_TIER: u16 = 4;
 const FALLBACK_NEIGHBOR_SCALE: f32 = 1.0;
-
-pub(super) enum SharedPdfLookup {
-    Ready(Rc<EmbeddedPdfDocument>),
-    Pending,
-    Invalid,
-    MissingBlob,
-}
 
 /// Quantize `CenterPeek` zoom (`[0.5, 3.0]`) into a discrete raster tier (`tier / 4.0` in `[1.0, 3.5]`)
 /// so zooming up to `300%` re-rasterizes crisp high-DPI pages without unbounded intermediate tiers.
@@ -77,23 +69,30 @@ fn invalid_pdf_sentinel() -> Option<PdfPreviewPage> {
 }
 
 impl super::PdfViewerOverlay {
-    pub(super) fn pending_embed_job_keys(&self, source_id: &str) -> HashSet<(usize, u32)> {
-        let doc_sizes = self
-            .doc_sessions
-            .get(source_id)
-            .map(|(_, _, d)| d.page_sizes());
-        self.pending_previews
+    /// Exact `(page, scale bits)` jobs that embedded cards wait on for `source_id`. `None` while
+    /// a card waits for the document itself to open, because the provider then delivers the
+    /// first page at a scale only it knows, so nothing of `source_id` may be pruned.
+    pub(super) fn pending_embed_job_keys(&self, source_id: &str) -> Option<HashSet<(usize, u32)>> {
+        let doc_sizes = self.doc_sessions.doc(source_id).map(|d| d.page_sizes());
+        let mut waiting = self
+            .pending_previews
             .iter()
             .filter(|(_, src, _, _)| src == source_id)
+            .peekable();
+        if doc_sizes.is_none() && waiting.peek().is_some() {
+            return None;
+        }
+        let keys = waiting
             .map(|(_, _, embed_idx, _)| {
                 let pt = doc_sizes
                     .and_then(|s| s.get(*embed_idx).copied())
                     .or_else(|| self.page_sizes.get(embed_idx).copied())
                     .unwrap_or(super::PDF_DEFAULT_PAGE_PT);
-                let eff = clamp_pdf_raster_scale(pt.0, pt.1, 1.5);
+                let eff = clamp_pdf_raster_scale(pt.0, pt.1, PDF_CARD_RASTER_SCALE);
                 (*embed_idx, eff.to_bits())
             })
-            .collect()
+            .collect();
+        Some(keys)
     }
 }
 
@@ -108,7 +107,7 @@ impl PlaygroundView {
             || self.pdf_viewer.thumbs.values().any(|p| p.image.id == id)
     }
 
-    fn retire_pdf_image_if_unreferenced(&mut self, img: Arc<RenderImage>) {
+    pub(super) fn retire_pdf_image_if_unreferenced(&mut self, img: Arc<RenderImage>) {
         if !self.is_pdf_image_referenced(img.id) {
             self.images.retire_render_image(img);
         }
@@ -126,51 +125,70 @@ impl PlaygroundView {
             .map(|(_, (page, _))| page.clone())
     }
 
-    /// Look up or parse the shared `EmbeddedPdfDocument` for `source_id` at most once per
-    /// `(source_id, blob_len, content_hash)` across embedded previews and `CenterPeek`, sharing
-    /// `Arc<Vec<u8>>` with zero byte-buffer duplication.
-    pub(super) fn resolve_shared_pdf_doc(&mut self, source_id: &str) -> SharedPdfLookup {
-        let Some(bytes) = self.state.blobs.get(source_id) else {
-            return SharedPdfLookup::MissingBlob;
-        };
-        let blob_len = bytes.len();
-        let content_hash = fast_pdf_content_hash(bytes);
-        let fail_key = (source_id.to_string(), blob_len, content_hash);
-        if self.failed_pdf_blobs.contains(&fail_key) {
-            return SharedPdfLookup::Invalid;
+    /// Shows `preview` on the card `block_id`, drawn from `content`, under the preview key
+    /// `(source_id, key_page, content hash)`.
+    fn set_pdf_card_preview(
+        &mut self,
+        block_id: &str,
+        source_id: &str,
+        key_page: usize,
+        content: PdfContent,
+        preview: PdfPreviewPage,
+    ) {
+        self.pdf_preview_keys.insert(
+            block_id.to_string(),
+            (source_id.to_string(), key_page, content.hash()),
+        );
+        self.pdf_viewer
+            .doc_sessions
+            .cards
+            .insert(block_id.to_string(), content);
+        if let Some(prev) = self.pdf_previews.insert(block_id.to_string(), preview) {
+            self.retire_pdf_image_if_unreferenced(prev.image);
         }
-        if let Some((cached_len, cached_hash, doc)) = self.pdf_viewer.doc_sessions.get(source_id)
-            && *cached_len == blob_len
-            && *cached_hash == content_hash
-        {
-            return SharedPdfLookup::Ready(Rc::clone(doc));
-        }
-        let bytes_arc = Arc::clone(bytes);
-        match parse_pdf_document_scoped(self.pdf_viewer.scope_id, source_id, bytes_arc) {
-            PdfParseResult::Ready(doc) => {
-                if doc.page_count() == 0 {
-                    self.failed_pdf_blobs.insert(fail_key);
-                    return SharedPdfLookup::Invalid;
-                }
-                if self.pdf_viewer.doc_sessions.len() >= MAX_CACHED_PDF_DOCS
-                    && !self.pdf_viewer.doc_sessions.contains_key(source_id)
-                    && let Some(evict_key) = self.pdf_viewer.doc_sessions.keys().next().cloned()
-                {
-                    self.pdf_viewer.doc_sessions.remove(&evict_key);
-                }
-                let rc = Rc::new(doc);
-                self.pdf_viewer.doc_sessions.insert(
-                    source_id.to_string(),
-                    (blob_len, content_hash, Rc::clone(&rc)),
-                );
-                SharedPdfLookup::Ready(rc)
+        self.pdf_viewer.preview_rev = self.pdf_viewer.preview_rev.wrapping_add(1);
+    }
+
+    /// Requests page `page_idx` of `doc` (the session of `source_id`) for the card `block_id`
+    /// and applies a page that is ready. Returns the content when the page failed.
+    fn request_pdf_card_page(
+        &mut self,
+        block_id: &str,
+        source_id: &str,
+        doc: &EmbeddedPdfDocument,
+        page_idx: usize,
+        delivered: &mut Option<PdfDelivered>,
+    ) -> Option<PdfContent> {
+        let content = self.pdf_viewer.doc_sessions.content(source_id).cloned()?;
+        let pending_key = (
+            block_id.to_string(),
+            source_id.to_string(),
+            page_idx,
+            content.hash(),
+        );
+        match self.request_shared_pdf_page(
+            doc,
+            source_id,
+            page_idx,
+            PDF_CARD_RASTER_SCALE,
+            delivered,
+        ) {
+            PdfAsyncPageResult::Ready(preview) => {
+                self.pdf_viewer.pending_previews.remove(&pending_key);
+                let actual_idx = preview.page_index;
+                self.pdf_page_indices
+                    .insert(block_id.to_string(), actual_idx);
+                self.set_pdf_card_preview(block_id, source_id, actual_idx, content, preview);
             }
-            PdfParseResult::Pending => SharedPdfLookup::Pending,
-            PdfParseResult::Invalid => {
-                self.failed_pdf_blobs.insert(fail_key);
-                SharedPdfLookup::Invalid
+            PdfAsyncPageResult::Pending => {
+                self.pdf_viewer.pending_previews.insert(pending_key);
+            }
+            PdfAsyncPageResult::Failed => {
+                self.pdf_viewer.pending_previews.remove(&pending_key);
+                return Some(content);
             }
         }
+        None
     }
 
     pub(crate) fn step_attachment_pdf_page(
@@ -189,53 +207,17 @@ impl PlaygroundView {
         }) else {
             return;
         };
-        let SharedPdfLookup::Ready(renderer) = self.resolve_shared_pdf_doc(&source_id) else {
+        let SharedPdfLookup::Ready(doc) = self.resolve_shared_pdf_doc(&source_id) else {
             return;
         };
-        let total = renderer.page_count();
+        let total = doc.page_count();
         if total == 0 {
             return;
         }
         let current = self.pdf_page_indices.get(block_id).copied().unwrap_or(0) as i64;
         let next = (current + i64::from(delta)).clamp(0, (total - 1) as i64) as usize;
         self.pdf_page_indices.insert(block_id.to_string(), next);
-        let content_hash = renderer.content_hash();
-        match request_pdf_page_for_ui(&renderer, next, 1.5) {
-            PdfAsyncPageResult::Ready(preview) => {
-                self.pdf_viewer.pending_previews.remove(&(
-                    block_id.to_string(),
-                    source_id.clone(),
-                    next,
-                    content_hash,
-                ));
-                self.pdf_page_indices
-                    .insert(block_id.to_string(), preview.page_index);
-                self.pdf_preview_keys.insert(
-                    block_id.to_string(),
-                    (source_id, preview.page_index, content_hash),
-                );
-                if let Some(prev) = self.pdf_previews.insert(block_id.to_string(), preview) {
-                    self.retire_pdf_image_if_unreferenced(prev.image);
-                }
-                self.pdf_viewer.preview_rev = self.pdf_viewer.preview_rev.wrapping_add(1);
-            }
-            PdfAsyncPageResult::Pending => {
-                self.pdf_viewer.pending_previews.insert((
-                    block_id.to_string(),
-                    source_id,
-                    next,
-                    content_hash,
-                ));
-            }
-            PdfAsyncPageResult::Failed => {
-                self.pdf_viewer.pending_previews.remove(&(
-                    block_id.to_string(),
-                    source_id,
-                    next,
-                    content_hash,
-                ));
-            }
-        }
+        let _ = self.request_pdf_card_page(block_id, &source_id, &doc, next, &mut None);
         cx.notify();
     }
 
@@ -267,6 +249,7 @@ impl PlaygroundView {
 
     /// Refresh cached PDF attachment previews off the UI thread, retiring superseded GPU
     /// textures when a block switches to `Card view`, is deleted, or updates its `sourceId`.
+    /// A card whose preview is fresh costs one pointer check: no hash, no session, no provider.
     pub(crate) fn refresh_pdf_previews(&mut self, pdf_attachments: &[(String, String)]) {
         let active_pdf_map: HashMap<&str, &str> = pdf_attachments
             .iter()
@@ -276,19 +259,20 @@ impl PlaygroundView {
         let to_remove: Vec<String> = self
             .pdf_preview_keys
             .iter()
-            .filter_map(|(block_id, (cached_source, _, cached_hash))| {
+            .filter_map(|(block_id, (cached_source, _, _))| {
                 let Some(&current_source) = active_pdf_map.get(block_id.as_str()) else {
                     return Some(block_id.clone());
                 };
                 if current_source != cached_source.as_str() {
                     return Some(block_id.clone());
                 }
-                if let Some(bytes) = self.state.blobs.get(current_source)
-                    && fast_pdf_content_hash(bytes) != *cached_hash
-                {
+                let Some(shown) = self.pdf_viewer.doc_sessions.cards.get_mut(block_id) else {
                     return Some(block_id.clone());
+                };
+                match self.state.blobs.get(current_source) {
+                    Some(bytes) if !shown.adopt(bytes) => Some(block_id.clone()),
+                    _ => None,
                 }
-                None
             })
             .collect();
         for block_id in to_remove {
@@ -313,16 +297,39 @@ impl PlaygroundView {
         }
         self.pdf_page_indices
             .retain(|block_id, _| active_pdf_map.contains_key(block_id.as_str()));
+        let keys = &self.pdf_preview_keys;
+        self.pdf_viewer
+            .doc_sessions
+            .cards
+            .retain(|block_id, _| keys.contains_key(block_id));
+        // A card waits only for the source it shows now, and only for its current bytes.
         let mut dropped_pending_sources: HashSet<String> = HashSet::new();
+        let sessions = &self.pdf_viewer.doc_sessions;
         self.pdf_viewer
             .pending_previews
-            .retain(|(block_id, src, _, _)| {
-                let keep = active_pdf_map.contains_key(block_id.as_str());
+            .retain(|(block_id, src, _, hash)| {
+                let keep = active_pdf_map.get(block_id.as_str()) == Some(&src.as_str())
+                    && sessions.content(src).is_none_or(|c| c.hash() == *hash);
                 if !keep {
                     dropped_pending_sources.insert(src.clone());
                 }
                 keep
             });
+        let viewer_source = self
+            .pdf_viewer
+            .state
+            .as_ref()
+            .map(|st| st.source_id.as_str());
+        let shown: HashSet<&str> = active_pdf_map
+            .values()
+            .copied()
+            .chain(viewer_source)
+            .collect();
+        let abandoned = self
+            .pdf_viewer
+            .doc_sessions
+            .drop_abandoned_opening(|src| shown.contains(src));
+        dropped_pending_sources.extend(abandoned);
         for src in dropped_pending_sources {
             if self
                 .pdf_viewer
@@ -332,7 +339,9 @@ impl PlaygroundView {
             {
                 continue;
             }
-            let keep_embed = self.pdf_viewer.pending_embed_job_keys(&src);
+            let Some(keep_embed) = self.pdf_viewer.pending_embed_job_keys(&src) else {
+                continue;
+            };
             #[cfg(not(target_arch = "wasm32"))]
             let retired = {
                 crate::block_flow::prune_native_pdf_jobs_to_exact_keys(
@@ -359,84 +368,75 @@ impl PlaygroundView {
         if !can_render_pdf_pages() {
             return;
         }
+        // A pass can free sessions after an earlier card had to wait for one, so it runs again
+        // while a waiting card can open. Each extra pass opens a document, so the cards bound it.
+        for _ in 0..=pdf_attachments.len() {
+            self.refresh_pdf_cards(pdf_attachments);
+            if !self.retry_blocked_pdf_cards() {
+                break;
+            }
+        }
+    }
+
+    fn refresh_pdf_cards(&mut self, pdf_attachments: &[(String, String)]) {
+        let mut delivered: Option<PdfDelivered> = None;
         for (block_id, source_id) in pdf_attachments {
             let page_idx = self.pdf_page_indices.get(block_id).copied().unwrap_or(0);
-            match self.resolve_shared_pdf_doc(source_id) {
-                SharedPdfLookup::Ready(renderer) => {
-                    let content_hash = renderer.content_hash();
-                    let cache_key = (source_id.clone(), page_idx, content_hash);
-                    let already_fresh = self.pdf_previews.contains_key(block_id)
-                        && self.pdf_preview_keys.get(block_id) == Some(&cache_key);
-                    if already_fresh {
-                        continue;
-                    }
-                    match request_pdf_page_for_ui(&renderer, page_idx, 1.5) {
-                        PdfAsyncPageResult::Ready(preview) => {
-                            let actual_idx = preview.page_index;
-                            self.pdf_viewer.pending_previews.remove(&(
-                                block_id.clone(),
-                                source_id.clone(),
-                                page_idx,
-                                content_hash,
-                            ));
-                            self.pdf_page_indices.insert(block_id.clone(), actual_idx);
-                            self.pdf_preview_keys.insert(
-                                block_id.clone(),
-                                (source_id.clone(), actual_idx, content_hash),
-                            );
-                            if let Some(prev) = self.pdf_previews.insert(block_id.clone(), preview)
-                            {
-                                self.retire_pdf_image_if_unreferenced(prev.image);
-                            }
-                            self.pdf_viewer.preview_rev =
-                                self.pdf_viewer.preview_rev.wrapping_add(1);
-                        }
-                        PdfAsyncPageResult::Pending => {
-                            self.pdf_viewer.pending_previews.insert((
-                                block_id.clone(),
-                                source_id.clone(),
-                                page_idx,
-                                content_hash,
-                            ));
-                        }
-                        PdfAsyncPageResult::Failed => {
-                            self.pdf_viewer.pending_previews.remove(&(
-                                block_id.clone(),
-                                source_id.clone(),
-                                page_idx,
-                                content_hash,
-                            ));
-                            if let Some(sentinel) = invalid_pdf_sentinel() {
-                                self.pdf_preview_keys.insert(block_id.clone(), cache_key);
-                                if let Some(prev) =
-                                    self.pdf_previews.insert(block_id.clone(), sentinel)
-                                {
-                                    self.retire_pdf_image_if_unreferenced(prev.image);
-                                }
-                                self.pdf_viewer.preview_rev =
-                                    self.pdf_viewer.preview_rev.wrapping_add(1);
-                            }
-                        }
+            let Some(bytes) = self.state.blobs.get(source_id).cloned() else {
+                continue;
+            };
+            let fresh = self.pdf_previews.contains_key(block_id)
+                && self
+                    .pdf_preview_keys
+                    .get(block_id)
+                    .is_some_and(|(s, p, _)| s == source_id && *p == page_idx)
+                && self
+                    .pdf_viewer
+                    .doc_sessions
+                    .cards
+                    .get(block_id)
+                    .is_some_and(|content| content.is(&bytes));
+            if fresh {
+                continue;
+            }
+            let content = match self.resolve_shared_pdf_doc(source_id) {
+                SharedPdfLookup::Ready(doc) => {
+                    match self.request_pdf_card_page(
+                        block_id,
+                        source_id,
+                        &doc,
+                        page_idx,
+                        &mut delivered,
+                    ) {
+                        Some(failed) => failed,
+                        None => continue,
                     }
                 }
-                SharedPdfLookup::Invalid => {
-                    let content_hash = self
-                        .state
-                        .blobs
-                        .get(source_id)
-                        .map_or(0, |b| fast_pdf_content_hash(b));
-                    let cache_key = (source_id.clone(), page_idx, content_hash);
-                    if self.pdf_preview_keys.get(block_id) != Some(&cache_key)
-                        && let Some(sentinel) = invalid_pdf_sentinel()
-                    {
-                        self.pdf_preview_keys.insert(block_id.clone(), cache_key);
-                        if let Some(prev) = self.pdf_previews.insert(block_id.clone(), sentinel) {
-                            self.retire_pdf_image_if_unreferenced(prev.image);
-                        }
-                        self.pdf_viewer.preview_rev = self.pdf_viewer.preview_rev.wrapping_add(1);
+                SharedPdfLookup::Invalid => self
+                    .pdf_viewer
+                    .doc_sessions
+                    .failed
+                    .get(source_id)
+                    .cloned()
+                    .unwrap_or_else(|| PdfContent::new(&bytes)),
+                SharedPdfLookup::Pending => {
+                    // A card that waits for its document to open keeps the first page the
+                    // provider delivers with it.
+                    if let Some(content) = self.pdf_viewer.doc_sessions.content(source_id) {
+                        let pending = (
+                            block_id.clone(),
+                            source_id.clone(),
+                            page_idx,
+                            content.hash(),
+                        );
+                        self.pdf_viewer.pending_previews.insert(pending);
                     }
+                    continue;
                 }
-                SharedPdfLookup::Pending | SharedPdfLookup::MissingBlob => {}
+                SharedPdfLookup::MissingBlob => continue,
+            };
+            if let Some(sentinel) = invalid_pdf_sentinel() {
+                self.set_pdf_card_preview(block_id, source_id, page_idx, content, sentinel);
             }
         }
     }
@@ -457,6 +457,7 @@ impl PlaygroundView {
             let live = self.live_embedded_pdf_image_ids();
             self.pdf_viewer
                 .close_modal_with_live(&mut self.images, &live);
+            self.resume_blocked_pdf_previews();
             return;
         }
 
@@ -517,16 +518,18 @@ impl PlaygroundView {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let candidate_set: HashSet<usize> = candidates.iter().copied().collect();
-            let keep_embed = self.pdf_viewer.pending_embed_job_keys(&state.source_id);
-            crate::block_flow::prune_unstarted_native_pdf_jobs_for_source(
-                self.pdf_viewer.scope_id,
-                &state.source_id,
-                &candidate_set,
-                &keep_embed,
-                true,
-            );
+            if let Some(keep_embed) = self.pdf_viewer.pending_embed_job_keys(&state.source_id) {
+                crate::block_flow::prune_unstarted_native_pdf_jobs_for_source(
+                    self.pdf_viewer.scope_id,
+                    &state.source_id,
+                    &candidate_set,
+                    &keep_embed,
+                    true,
+                );
+            }
         }
 
+        let mut delivered: Option<PdfDelivered> = None;
         let mut pinned_keys: HashSet<(usize, u16)> = HashSet::with_capacity(candidates.len());
         let mut active_staged_keys: HashSet<(usize, u32)> = HashSet::new();
         let mut budget_used: usize = 0;
@@ -592,7 +595,13 @@ impl PlaygroundView {
                 continue;
             }
             let est_reserve = estimate_dims_rgba_bytes(page_pt, req_scale);
-            match request_pdf_page_for_ui(&renderer, page_idx, req_scale) {
+            match self.request_shared_pdf_page(
+                &renderer,
+                &state.source_id,
+                page_idx,
+                req_scale,
+                &mut delivered,
+            ) {
                 PdfAsyncPageResult::Ready(rendered) => {
                     self.pdf_viewer.failed_pages.remove(&(page_idx, req_tier));
                     let bytes = estimated_rgba_bytes(&rendered, req_scale);
@@ -684,7 +693,13 @@ impl PlaygroundView {
                     .unwrap_or(default_pt);
                 let eff_thumb_scale =
                     clamp_pdf_raster_scale(thumb_pt.0, thumb_pt.1, PDF_THUMB_RASTER_SCALE);
-                match request_pdf_page_for_ui(&renderer, idx, eff_thumb_scale) {
+                match self.request_shared_pdf_page(
+                    &renderer,
+                    &state.source_id,
+                    idx,
+                    eff_thumb_scale,
+                    &mut delivered,
+                ) {
                     PdfAsyncPageResult::Ready(rendered) => {
                         self.pdf_viewer
                             .page_sizes
@@ -721,7 +736,12 @@ impl PlaygroundView {
             }
         }
 
-        active_staged_keys.extend(self.pdf_viewer.pending_embed_job_keys(&state.source_id));
+        active_staged_keys.extend(
+            self.pdf_viewer
+                .pending_embed_job_keys(&state.source_id)
+                .into_iter()
+                .flatten(),
+        );
         #[cfg(not(target_arch = "wasm32"))]
         let retired = {
             crate::block_flow::prune_native_pdf_jobs_to_exact_keys(

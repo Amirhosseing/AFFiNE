@@ -73,14 +73,18 @@ pub struct HayroPdfRenderer {
 }
 
 impl HayroPdfRenderer {
-    /// Parses a PDF byte buffer into a reusable renderer.
-    pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self, PreviewError> {
-        let data = bytes.into();
-        if data.is_empty() {
+    /// Parses a shared PDF byte buffer into a reusable renderer without copying it.
+    pub fn from_shared(bytes: Arc<Vec<u8>>) -> Result<Self, PreviewError> {
+        if bytes.is_empty() {
             return Err(PreviewError::EmptyInput);
         }
-        let pdf = Pdf::new(Arc::new(data)).map_err(|err| PreviewError::Pdf(format!("{err:?}")))?;
+        let pdf = Pdf::new(bytes).map_err(|err| PreviewError::Pdf(format!("{err:?}")))?;
         Ok(Self { pdf })
+    }
+
+    /// Parses a PDF byte buffer into a reusable renderer.
+    pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self, PreviewError> {
+        Self::from_shared(Arc::new(bytes.into()))
     }
 }
 
@@ -305,6 +309,27 @@ mod tests {
                 index: 3,
                 page_count: 3
             })
+        ));
+    }
+
+    #[test]
+    fn shared_bytes_parse_without_copy_and_render_like_owned_bytes() {
+        let shared = Arc::new(build_multipage_pdf_fixture());
+        let from_shared = HayroPdfRenderer::from_shared(Arc::clone(&shared)).unwrap();
+        let from_owned = HayroPdfRenderer::from_bytes(shared.to_vec()).unwrap();
+        assert!(
+            Arc::strong_count(&shared) > 1,
+            "the parsed document keeps the caller's allocation instead of a copy"
+        );
+        assert_eq!(from_shared.page_count(), from_owned.page_count());
+        let req = PdfRenderRequest::for_page(1, 1.5);
+        assert_eq!(
+            from_shared.render_page(req).unwrap().sha256(),
+            from_owned.render_page(req).unwrap().sha256()
+        );
+        assert!(matches!(
+            HayroPdfRenderer::from_shared(Arc::new(Vec::new())),
+            Err(PreviewError::EmptyInput)
         ));
     }
 

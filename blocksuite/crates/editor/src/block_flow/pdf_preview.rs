@@ -2,6 +2,7 @@
 //! extraction, and synchronous + non-blocking UI-thread page rasterization ports.
 
 use std::{
+    any::Any,
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     hash::Hash,
@@ -39,6 +40,23 @@ pub enum PdfParseResult {
     Ready(EmbeddedPdfDocument),
     Pending,
     Invalid,
+}
+
+/// Outcome of opening a PDF for one view.
+pub enum PdfOpenResult {
+    Ready(PdfOpened),
+    Pending,
+    Invalid,
+}
+
+/// An opened PDF as one view sees it.
+pub struct PdfOpened {
+    /// Number of pages.
+    pub page_count: usize,
+    /// One entry per page, or empty when the provider does not report page sizes.
+    pub page_sizes: Arc<[(f32, f32)]>,
+    /// Keeps the provider's parsed document alive for as long as the caller keeps it.
+    pub lease: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// Non-blocking outcome of requesting a rasterized PDF page from the UI thread.
@@ -129,6 +147,38 @@ pub trait PdfPageProvider: Send + Sync {
     ) -> PdfAsyncPageResult {
         self.request_pdf_page_async(cache_key, bytes, page_index, scale)
     }
+
+    /// Opens `bytes` for the view `scope_id`. The UI opens documents only through this method.
+    /// The default answers from [`Self::page_count`] and [`Self::page_dimensions`].
+    fn open_document(
+        &self,
+        _scope_id: u64,
+        cache_key: &str,
+        bytes: &Arc<Vec<u8>>,
+    ) -> PdfOpenResult {
+        match self.page_count(cache_key, bytes) {
+            PdfPageCount::Ready(0) | PdfPageCount::Invalid => PdfOpenResult::Invalid,
+            PdfPageCount::Pending => PdfOpenResult::Pending,
+            PdfPageCount::Ready(page_count) => PdfOpenResult::Ready(PdfOpened {
+                page_count,
+                page_sizes: self
+                    .page_dimensions(cache_key, bytes)
+                    .map_or_else(|| Arc::from([]), Arc::from),
+                lease: None,
+            }),
+        }
+    }
+
+    /// Requests one page of an opened document. The UI requests pages only through this method.
+    /// The default forwards to [`Self::request_pdf_page_scoped`].
+    fn request_page(
+        &self,
+        doc: &EmbeddedPdfDocument,
+        page_index: usize,
+        scale: f32,
+    ) -> PdfAsyncPageResult {
+        self.request_pdf_page_scoped(doc.scope_id, &doc.cache_key, &doc.bytes, page_index, scale)
+    }
 }
 
 pub(super) fn pdf_provider_slot() -> &'static RwLock<Option<Arc<dyn PdfPageProvider>>> {
@@ -149,37 +199,27 @@ pub fn can_render_pdf_pages() -> bool {
     pdf_provider_slot().read().ok().is_some_and(|g| g.is_some())
 }
 
-/// Parsed PDF handle sharing an `Arc<Vec<u8>>` payload (zero duplicate byte copies across
-/// `DocState.blobs`, `EmbeddedPdfDocument`, and `CenterPeek`).
+/// Opened PDF handle sharing the `Arc<Vec<u8>>` payload of `DocState.blobs` without a copy.
 pub struct EmbeddedPdfDocument {
     #[cfg(not(target_arch = "wasm32"))]
-    renderer: Option<Arc<HayroPdfRenderer>>,
-    scope_id: u64,
-    cache_key: String,
-    bytes: Arc<Vec<u8>>,
-    content_hash: u64,
-    page_count: usize,
-    page_sizes: Arc<Vec<(f32, f32)>>,
+    pub(super) renderer: Option<Arc<HayroPdfRenderer>>,
+    pub(super) scope_id: u64,
+    pub(super) cache_key: String,
+    pub(super) bytes: Arc<Vec<u8>>,
+    pub(super) page_count: usize,
+    pub(super) page_sizes: Arc<[(f32, f32)]>,
+    /// Keeps the provider's parsed document alive while this handle lives.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "Web providers hand out no lease")
+    )]
+    pub(super) lease: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl EmbeddedPdfDocument {
     /// Total number of pages in this PDF without rasterizing any page.
     pub fn page_count(&self) -> usize {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.renderer
-                .as_ref()
-                .map_or(self.page_count, |r| r.page_count())
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.page_count
-        }
-    }
-
-    /// Content hash of the underlying PDF payload.
-    pub fn content_hash(&self) -> u64 {
-        self.content_hash
+        self.page_count
     }
 
     /// Up-front intrinsic `(width_pt, height_pt)` dimensions of all pages when known.
@@ -245,14 +285,7 @@ pub fn request_pdf_page_for_ui(
         if total == 0 {
             return PdfAsyncPageResult::Failed;
         }
-        let idx = page_index.min(total - 1);
-        return provider.request_pdf_page_scoped(
-            doc.scope_id,
-            &doc.cache_key,
-            &doc.bytes,
-            idx,
-            scale,
-        );
+        return provider.request_page(doc, page_index.min(total - 1), scale);
     }
     match render_pdf_page(doc, page_index, scale) {
         Some(page) => PdfAsyncPageResult::Ready(page),
@@ -275,53 +308,36 @@ pub fn parse_pdf_document_scoped(
     if !bytes.starts_with(b"%PDF-") {
         return PdfParseResult::Invalid;
     }
-    let content_hash = fast_pdf_content_hash(&bytes);
+    let doc = |page_count, page_sizes, lease| EmbeddedPdfDocument {
+        #[cfg(not(target_arch = "wasm32"))]
+        renderer: None,
+        scope_id,
+        cache_key: cache_key.to_string(),
+        bytes: Arc::clone(&bytes),
+        page_count,
+        page_sizes,
+        lease,
+    };
     if let Ok(guard) = pdf_provider_slot().read()
         && let Some(provider) = guard.as_ref()
     {
-        return match provider.page_count(cache_key, &bytes) {
-            PdfPageCount::Ready(0) | PdfPageCount::Invalid => PdfParseResult::Invalid,
-            PdfPageCount::Pending => PdfParseResult::Pending,
-            PdfPageCount::Ready(page_count) => {
-                let dims = provider
-                    .page_dimensions(cache_key, &bytes)
-                    .unwrap_or_default();
-                PdfParseResult::Ready(EmbeddedPdfDocument {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    renderer: None,
-                    scope_id,
-                    cache_key: cache_key.to_string(),
-                    bytes,
-                    content_hash,
-                    page_count,
-                    page_sizes: Arc::new(dims),
-                })
+        return match provider.open_document(scope_id, cache_key, &bytes) {
+            PdfOpenResult::Ready(opened) => {
+                PdfParseResult::Ready(doc(opened.page_count, opened.page_sizes, opened.lease))
             }
+            PdfOpenResult::Pending => PdfParseResult::Pending,
+            PdfOpenResult::Invalid => PdfParseResult::Invalid,
         };
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = cache_key;
-        match HayroPdfRenderer::from_bytes((*bytes).clone()) {
+        match HayroPdfRenderer::from_shared(Arc::clone(&bytes)) {
             Ok(renderer) if renderer.page_count() > 0 => {
-                let count = renderer.page_count();
-                let mut dims = Vec::with_capacity(count);
-                for idx in 0..count {
-                    let sz = renderer
-                        .page_size(idx)
-                        .map(|s| (s.width_pt.max(1.0), s.height_pt.max(1.0)))
-                        .unwrap_or((595.0, 842.0));
-                    dims.push(sz);
-                }
+                let page_sizes = hayro_page_sizes(&renderer);
                 PdfParseResult::Ready(EmbeddedPdfDocument {
                     renderer: Some(Arc::new(renderer)),
-                    scope_id,
-                    cache_key: String::new(),
-                    bytes: Arc::new(Vec::new()),
-                    content_hash,
-                    page_count: count,
-                    page_sizes: Arc::new(dims),
+                    ..doc(page_sizes.len(), page_sizes, None)
                 })
             }
             _ => PdfParseResult::Invalid,
@@ -329,9 +345,22 @@ pub fn parse_pdf_document_scoped(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (scope_id, cache_key, bytes, content_hash);
+        let _ = doc;
         PdfParseResult::Pending
     }
+}
+
+/// Intrinsic point size of every page of `renderer`, clamped to at least 1 pt per axis.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn hayro_page_sizes(renderer: &HayroPdfRenderer) -> Arc<[(f32, f32)]> {
+    (0..renderer.page_count())
+        .map(|idx| {
+            renderer
+                .page_size(idx)
+                .map(|s| (s.width_pt.max(1.0), s.height_pt.max(1.0)))
+                .unwrap_or((595.0, 842.0))
+        })
+        .collect()
 }
 
 /// Parse an [`EmbeddedPdfDocument`] with explicit `Pending` vs `Invalid` outcome.
