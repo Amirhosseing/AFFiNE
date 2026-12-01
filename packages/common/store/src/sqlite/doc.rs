@@ -7,7 +7,7 @@ use y_octo::{
 use super::{DocClock, DocDiff, DocRecord, DocUpdate, SqliteDocStorage, millis_to_naive_utc};
 use crate::error::{StoreError, StoreResult};
 
-fn is_empty_update(bin: &[u8]) -> bool {
+pub(super) fn is_empty_update(bin: &[u8]) -> bool {
     bin.is_empty() || bin == [0, 0]
 }
 
@@ -46,8 +46,8 @@ fn row_to_doc_update(row: &sqlx::sqlite::SqliteRow) -> StoreResult<DocUpdate> {
     })
 }
 
-const PENDING_REMOTE_DELETE_PEER: &str = "__pending_remote_delete__";
-const LOCAL_DELETED_DOC_PEER: &str = "__deleted_doc__";
+pub(super) const PENDING_REMOTE_DELETE_PEER: &str = "__pending_remote_delete__";
+pub(super) const LOCAL_DELETED_DOC_PEER: &str = "__deleted_doc__";
 
 impl SqliteDocStorage {
     /// Read the workspace `space_id` from `meta` without mutating the database.
@@ -127,7 +127,11 @@ impl SqliteDocStorage {
         let committed = self
             .push_updates_in_immediate_tx(&[(doc_id, update.as_ref())], create_for_peer, now_ms)
             .await?;
-        Ok(committed[0].1)
+        Ok(committed
+            .into_iter()
+            .next()
+            .map(|(_, ts)| ts)
+            .unwrap_or_else(|| millis_to_naive_utc(now_ms)))
     }
 
     /// Atomically persist a batch of [`crate::workspace_db::PendingDocUpdate`] entries inside a
@@ -171,82 +175,12 @@ impl SqliteDocStorage {
             &[],
             &[],
             updates,
+            &[],
             create_for_peer,
+            None,
             now_ms,
         )
         .await
-    }
-
-    /// Atomically delete `deleted_doc_ids`, record durable remote-delete tombstones, clear
-    /// server-acknowledged tombstones, and persist `updates` inside one `BEGIN IMMEDIATE`
-    /// SQLite transaction. Any update targeting a `doc_id` in `deleted_doc_ids` is filtered out
-    /// so a deleted document can never be resurrected inside the same batch.
-    pub async fn apply_session_mutations_atomic(
-        &self,
-        deleted_doc_ids: &[String],
-        tombstone_remote_deletes: &[String],
-        acked_remote_deletes: &[String],
-        updates: &[crate::workspace_db::PendingDocUpdate],
-        create_for_peer: Option<&str>,
-        now_ms: i64,
-    ) -> StoreResult<usize> {
-        let deleted_set: std::collections::HashSet<&str> =
-            deleted_doc_ids.iter().map(String::as_str).collect();
-        let non_empty: Vec<(&str, &[u8])> = updates
-            .iter()
-            .filter(|u| !is_empty_update(&u.update) && !deleted_set.contains(u.doc_id.as_str()))
-            .map(|u| (u.doc_id.as_str(), u.update.as_slice()))
-            .collect();
-        if deleted_doc_ids.is_empty()
-            && tombstone_remote_deletes.is_empty()
-            && acked_remote_deletes.is_empty()
-            && non_empty.is_empty()
-        {
-            return Ok(0);
-        }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        for doc_id in deleted_doc_ids {
-            Self::delete_doc_on_tx(&mut tx, doc_id).await?;
-            sqlx::query(
-                "INSERT INTO peer_clocks (peer, doc_id, inventory_kind, lifecycle, lifecycle_changed_at) \
-                 VALUES ($1, $2, 'tombstone', 'deleted', $3) \
-                 ON CONFLICT(peer, doc_id) DO UPDATE SET inventory_kind = 'tombstone', \
-                   lifecycle = 'deleted', lifecycle_changed_at = excluded.lifecycle_changed_at",
-            )
-            .bind(LOCAL_DELETED_DOC_PEER)
-            .bind(doc_id)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-        }
-        for doc_id in tombstone_remote_deletes {
-            sqlx::query(
-                "INSERT INTO peer_clocks (peer, doc_id, inventory_kind, lifecycle, lifecycle_changed_at) \
-                 VALUES ($1, $2, 'tombstone', 'deleted', $3) \
-                 ON CONFLICT(peer, doc_id) DO UPDATE SET \
-                   inventory_kind = 'tombstone', \
-                   lifecycle = 'deleted', \
-                   lifecycle_changed_at = excluded.lifecycle_changed_at",
-            )
-            .bind(PENDING_REMOTE_DELETE_PEER)
-            .bind(doc_id)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-        }
-        for doc_id in acked_remote_deletes {
-            if !tombstone_remote_deletes.iter().any(|d| d == doc_id) {
-                sqlx::query("DELETE FROM peer_clocks WHERE peer = $1 AND doc_id = $2")
-                    .bind(PENDING_REMOTE_DELETE_PEER)
-                    .bind(doc_id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-        let committed =
-            Self::apply_updates_on_tx(&mut tx, &non_empty, create_for_peer, now_ms).await?;
-        tx.commit().await?;
-        Ok(committed.len())
     }
 
     /// List durable remote-delete tombstones persisted in `peer_clocks` that have not yet been
@@ -295,22 +229,25 @@ impl SqliteDocStorage {
         create_for_peer: Option<&str>,
         now_ms: i64,
     ) -> StoreResult<Vec<(String, NaiveDateTime)>> {
+        let stamped: Vec<(&str, &[u8], i64)> = items
+            .iter()
+            .map(|&(doc_id, update)| (doc_id, update, now_ms))
+            .collect();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let committed = Self::apply_updates_on_tx(&mut tx, items, create_for_peer, now_ms).await?;
+        let committed = Self::apply_updates_on_tx(&mut tx, &stamped, create_for_peer).await?;
         tx.commit().await?;
         Ok(committed)
     }
 
-    async fn apply_updates_on_tx(
+    pub(super) async fn apply_updates_on_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        items: &[(&str, &[u8])],
+        items: &[(&str, &[u8], i64)],
         create_for_peer: Option<&str>,
-        now_ms: i64,
     ) -> StoreResult<Vec<(String, NaiveDateTime)>> {
-        let base_ts = millis_to_naive_utc(now_ms);
         let mut committed = Vec::with_capacity(items.len());
 
-        for &(doc_id, update) in items {
+        for &(doc_id, update, item_ms) in items {
+            let base_ts = millis_to_naive_utc(item_ms);
             let is_tombstoned: bool = sqlx::query(
                 "SELECT EXISTS(SELECT 1 FROM peer_clocks WHERE doc_id = $1 AND peer IN ($2, $3))",
             )
@@ -378,7 +315,7 @@ impl SqliteDocStorage {
         Ok(committed)
     }
 
-    async fn delete_doc_on_tx(
+    pub(super) async fn delete_doc_on_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         doc_id: &str,
     ) -> StoreResult<()> {
@@ -417,10 +354,10 @@ impl SqliteDocStorage {
         row.as_ref().map(row_to_doc_record).transpose()
     }
 
-    /// Read and merge `snapshots` + `updates` for `doc_id` in memory without writing back.
-    ///
-    /// Safe on strictly read-only SQLite connections even when uncompacted `updates` rows exist.
-    pub async fn get_doc_readonly(&self, doc_id: &str) -> StoreResult<Option<DocRecord>> {
+    async fn read_snapshot_and_updates(
+        &self,
+        doc_id: &str,
+    ) -> StoreResult<(Option<DocRecord>, Vec<DocUpdate>)> {
         let mut read_tx = self.pool.begin().await?;
         let snapshot_row = sqlx::query(
             "SELECT doc_id, data AS bin, updated_at AS timestamp FROM snapshots WHERE doc_id = ?",
@@ -429,7 +366,6 @@ impl SqliteDocStorage {
         .fetch_optional(&mut *read_tx)
         .await?;
         let snapshot = snapshot_row.as_ref().map(row_to_doc_record).transpose()?;
-
         let update_rows = sqlx::query(
             "SELECT doc_id, created_at AS timestamp, data AS bin \
              FROM updates WHERE doc_id = ? ORDER BY created_at ASC",
@@ -442,7 +378,14 @@ impl SqliteDocStorage {
             .map(row_to_doc_update)
             .collect::<StoreResult<_>>()?;
         read_tx.commit().await?;
+        Ok((snapshot, updates))
+    }
 
+    /// Read and merge `snapshots` + `updates` for `doc_id` in memory without writing back.
+    ///
+    /// Safe on strictly read-only SQLite connections even when uncompacted `updates` rows exist.
+    pub async fn get_doc_readonly(&self, doc_id: &str) -> StoreResult<Option<DocRecord>> {
+        let (snapshot, updates) = self.read_snapshot_and_updates(doc_id).await?;
         if updates.is_empty() {
             return Ok(snapshot);
         }
@@ -479,28 +422,7 @@ impl SqliteDocStorage {
             return self.get_doc_readonly(doc_id).await;
         }
         for _ in 0..8 {
-            let mut read_tx = self.pool.begin().await?;
-            let snapshot_row = sqlx::query(
-                "SELECT doc_id, data AS bin, updated_at AS timestamp FROM snapshots WHERE doc_id = ?",
-            )
-            .bind(doc_id)
-            .fetch_optional(&mut *read_tx)
-            .await?;
-            let snapshot = snapshot_row.as_ref().map(row_to_doc_record).transpose()?;
-
-            let update_rows = sqlx::query(
-                "SELECT doc_id, created_at AS timestamp, data AS bin \
-                 FROM updates WHERE doc_id = ? ORDER BY created_at",
-            )
-            .bind(doc_id)
-            .fetch_all(&mut *read_tx)
-            .await?;
-            let updates: Vec<DocUpdate> = update_rows
-                .iter()
-                .map(row_to_doc_update)
-                .collect::<StoreResult<_>>()?;
-            read_tx.commit().await?;
-
+            let (snapshot, updates) = self.read_snapshot_and_updates(doc_id).await?;
             if updates.is_empty() {
                 return Ok(snapshot);
             }
@@ -590,28 +512,7 @@ impl SqliteDocStorage {
         doc_id: &str,
         remote_state_vector: Option<&[u8]>,
     ) -> StoreResult<Option<DocDiff>> {
-        let mut read_tx = self.pool.begin().await?;
-        let snapshot_row = sqlx::query(
-            "SELECT doc_id, data AS bin, updated_at AS timestamp FROM snapshots WHERE doc_id = ?",
-        )
-        .bind(doc_id)
-        .fetch_optional(&mut *read_tx)
-        .await?;
-        let snapshot = snapshot_row.as_ref().map(row_to_doc_record).transpose()?;
-
-        let update_rows = sqlx::query(
-            "SELECT doc_id, created_at AS timestamp, data AS bin \
-             FROM updates WHERE doc_id = ? ORDER BY created_at",
-        )
-        .bind(doc_id)
-        .fetch_all(&mut *read_tx)
-        .await?;
-        let updates: Vec<DocUpdate> = update_rows
-            .iter()
-            .map(row_to_doc_update)
-            .collect::<StoreResult<_>>()?;
-        read_tx.commit().await?;
-
+        let (snapshot, updates) = self.read_snapshot_and_updates(doc_id).await?;
         if snapshot.is_none() && updates.is_empty() {
             return Ok(None);
         }
@@ -813,5 +714,25 @@ mod tests {
         storage.delete_doc("doc-1").await.unwrap();
         assert!(storage.get_doc("doc-1").await.unwrap().is_none());
         assert!(storage.get_doc_clock("doc-1").await.unwrap().is_none());
+
+        storage
+            .apply_session_mutations_atomic(
+                &["doc-1".to_string()],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                30_000,
+            )
+            .await
+            .unwrap();
+        let tomb_ts = storage
+            .push_update("doc-1", &first, 31_000)
+            .await
+            .expect("push_update on tombstoned doc must not panic on empty committed vec");
+        assert_eq!(tomb_ts, millis_to_naive_utc(31_000));
+        assert!(storage.get_doc("doc-1").await.unwrap().is_none());
     }
 }

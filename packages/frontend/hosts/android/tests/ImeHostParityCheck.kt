@@ -2935,15 +2935,39 @@ fun main() {
     checkEq(decoded30.size, 1, "seq30 decoded 1 pending batch")
     checkEq(decoded30[0].items[0].content, cjkLarge, "seq30 >64 KiB CJK text round-trips losslessly")
 
-    // Quarantine files inside invalid/ count toward total inbox bytes and are bounded to 16 MiB.
+    // Quarantine files inside invalid/ count toward total inbox bytes and are bounded to 80 MiB
+    // (>= 64 MiB single-attachment cap so >16 MiB quarantined batches survive intact without self-eviction).
     val invalidDir30 = inbox30.invalidDir
     invalidDir30.mkdirs()
+    val largeFailedBatch = inbox30.writeBatch(
+      action = "android.intent.action.SEND",
+      mimeType = "application/pdf",
+      subject = "Large Quarantined PDF",
+      text = null,
+      streamUris = listOf("content://provider/large.pdf"),
+      streamBytes = mapOf("content://provider/large.pdf" to ByteArray(16) { 0x25 }),
+      batchId = "seq30-large-quarantine",
+    )!!
+    java.io.RandomAccessFile(java.io.File(inbox30Dir, "seq30-large-quarantine-att-0.bin"), "rw").use {
+      it.setLength(24L * 1024L * 1024L)
+    }
+    val pending30b = inbox30.listPendingBatches().first { it.batchId == largeFailedBatch.batchId }
+    inbox30.quarantineBatch(pending30b)
+    checkEq(
+      java.io.File(invalidDir30, "seq30-large-quarantine.manifest").isFile &&
+        java.io.File(invalidDir30, "seq30-large-quarantine-att-0.bin").isFile,
+      true,
+      "seq30 >16 MiB quarantined batch retains both manifest and attachment in invalid/",
+    )
+
     val oldQuarantine = java.io.File(invalidDir30, "old-corrupt.bin")
-    java.io.RandomAccessFile(oldQuarantine, "rw").use { it.setLength(12L * 1024L * 1024L) }
+    java.io.RandomAccessFile(oldQuarantine, "rw").use { it.setLength(50L * 1024L * 1024L) }
     oldQuarantine.setLastModified(1_000L)
     val newerQuarantine = java.io.File(invalidDir30, "newer-corrupt.bin")
-    java.io.RandomAccessFile(newerQuarantine, "rw").use { it.setLength(10L * 1024L * 1024L) }
+    java.io.RandomAccessFile(newerQuarantine, "rw").use { it.setLength(20L * 1024L * 1024L) }
     newerQuarantine.setLastModified(2_000L)
+    java.io.File(invalidDir30, "seq30-large-quarantine.manifest").setLastModified(3_000L)
+    java.io.File(invalidDir30, "seq30-large-quarantine-att-0.bin").setLastModified(3_000L)
     inbox30.quarantineBatch(decoded30[0])
     val invalidBytesAfter = invalidDir30.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     checkEq(

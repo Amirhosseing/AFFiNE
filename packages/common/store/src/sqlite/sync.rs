@@ -148,6 +148,40 @@ impl SqliteDocStorage {
         Ok(())
     }
 
+    /// List all document IDs whose local `clocks.timestamp` is strictly newer than
+    /// `peer_clocks.pushed_clock` for `peer` (or that have no `peer_clocks` row for `peer`).
+    pub async fn list_unpushed_doc_ids(&self, peer: &str) -> StoreResult<Vec<String>> {
+        Ok(self
+            .list_unpushed_doc_clocks(peer)
+            .await?
+            .into_iter()
+            .map(|(doc_id, _)| doc_id)
+            .collect())
+    }
+
+    /// List `(doc_id, local_clock_ms)` pairs for all documents whose local `clocks.timestamp` is
+    /// strictly newer than `peer_clocks.pushed_clock` for `peer` (or lacking a `peer_clocks` row).
+    pub async fn list_unpushed_doc_clocks(&self, peer: &str) -> StoreResult<Vec<(String, i64)>> {
+        let local_clocks = self.get_doc_clocks(None).await?;
+        let pushed_clocks: HashMap<String, NaiveDateTime> = self
+            .get_peer_pushed_clocks(peer)
+            .await?
+            .into_iter()
+            .map(|c| (c.doc_id, c.timestamp))
+            .collect();
+        let mut out: Vec<(String, i64)> = local_clocks
+            .into_iter()
+            .filter(|c| {
+                pushed_clocks
+                    .get(&c.doc_id)
+                    .is_none_or(|&pushed| c.timestamp > pushed)
+            })
+            .map(|c| (c.doc_id, naive_utc_to_millis(c.timestamp)))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
     pub async fn get_peer_workspace_state(
         &self,
         peer: &str,

@@ -417,7 +417,7 @@ async fn sqlite_lazy_doc_hydration_uncached_remote_load_and_permanent_delete() {
         .expect("uncached remote document should return DocNotHydrated");
     assert_eq!(
         loading_err,
-        affine_client::ClientError::DocNotHydrated("cloud-uncached-doc".into())
+        affine_client::ClientError::DocumentLoading("cloud-uncached-doc".into())
     );
     assert!(!session.is_doc_loaded("cloud-uncached-doc"));
 

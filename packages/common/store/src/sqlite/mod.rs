@@ -2,6 +2,7 @@ pub mod blob;
 pub mod doc;
 pub mod migrations;
 pub mod paths;
+pub mod session_mutations;
 pub mod storage;
 pub mod sync;
 
@@ -79,6 +80,13 @@ pub struct ListedBlob {
     pub size: i64,
     pub mime: String,
     pub created_at: NaiveDateTime,
+}
+
+/// A blob that is not yet uploaded to a peer, with its byte size.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingBlobUpload {
+    pub key: String,
+    pub size: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

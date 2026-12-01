@@ -123,6 +123,41 @@ pub fn prepare_ingested_blob(
     })
 }
 
+/// Select the next collision-free `"media-<replica_seed>-<seq>"` block ID against all existing
+/// blocks in `session` (both tree-attached and detached) so independent offline replicas starting
+/// from the same baseline and reopened sessions never collide on media block IDs.
+pub(crate) fn next_available_media_block_id(
+    session: &PageDocSession,
+    replica_seed: &str,
+    seq: &mut u64,
+) -> String {
+    let mut existing = std::collections::HashSet::new();
+    if let Ok(snap) = session.read_page_snapshot() {
+        fn collect(
+            node: &blocksuite_playground_doc::read::BlockNode,
+            out: &mut std::collections::HashSet<String>,
+        ) {
+            out.insert(node.id.clone());
+            for child in &node.children {
+                collect(child, out);
+            }
+        }
+        if let Some(root) = &snap.root {
+            collect(root, &mut existing);
+        }
+        for det in &snap.detached {
+            collect(det, &mut existing);
+        }
+    }
+    loop {
+        let candidate = format!("media-{replica_seed}-{}", *seq);
+        *seq = seq.saturating_add(1);
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 /// Atomically insert an `affine:image` or `affine:attachment` block into `session` at
 /// `(parent_id, insert_index)` inside a single undoable [`PageDocSession::structural_edit`].
 ///

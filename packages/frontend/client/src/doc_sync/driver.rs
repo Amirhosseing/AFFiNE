@@ -1,0 +1,560 @@
+//! Bidirectional per-document sync event driver for [`WorkspaceSession`].
+
+use std::collections::BTreeMap;
+
+use affine_store::{
+    sync::{
+        DocLifecycleAction, PushDocIntent, SPACE_DELETE_DOC, SPACE_DOC_LIFECYCLE, SPACE_JOIN_BATCH,
+        SPACE_LOAD_DOC, SPACE_LOAD_DOC_TIMESTAMPS, SpaceSyncEvent, SpaceSyncState,
+    },
+    workspace_db::{PendingDocUpdate, WORKSPACE_DB_TABLE_NAMES, WorkspaceDbTableName},
+};
+use blocksuite_playground_doc::session::PageDocSession;
+
+use crate::{ClientError, ClientResult, session::WorkspaceSession};
+
+pub(crate) fn is_non_empty_update(bin: &[u8]) -> bool {
+    !bin.is_empty() && bin != [0, 0]
+}
+
+fn is_usable_state_vector(sv: &[u8]) -> bool {
+    !sv.is_empty() && sv != [0, 0]
+}
+
+pub(crate) fn parse_db_table_doc_id(doc_id: &str) -> Option<WorkspaceDbTableName> {
+    let suffix = doc_id.strip_prefix("db$")?;
+    match suffix {
+        "folders" => Some(WorkspaceDbTableName::Folders),
+        "docProperties" => Some(WorkspaceDbTableName::DocProperties),
+        "docCustomPropertyInfo" => Some(WorkspaceDbTableName::DocCustomPropertyInfo),
+        "pinnedCollections" => Some(WorkspaceDbTableName::PinnedCollections),
+        "explorerIcon" => Some(WorkspaceDbTableName::ExplorerIcon),
+        _ => None,
+    }
+}
+
+impl WorkspaceSession {
+    /// Ensure an already-hydrated local document has initiated its incremental `space:load-doc`
+    /// handshake when connected (`Ready`). Marks `load_in_flight` only after dispatch succeeds.
+    pub(crate) fn ensure_loaded_doc_synced(&mut self, doc_id: &str, now_ms: i64) {
+        if self.sync.state() != SpaceSyncState::Ready
+            || self.doc_sync.is_permanently_deleted(doc_id)
+            || self.doc_sync.is_synced(doc_id)
+            || self.doc_sync.is_load_in_flight(doc_id)
+            || (self.doc_sync.is_missing_on_server(doc_id)
+                && !self.doc_sync.has_pending_push(doc_id))
+        {
+            return;
+        }
+        self.dispatch_incremental_load(doc_id, now_ms);
+    }
+
+    /// Request a remote full-document load for an absent local document, deduplicating in-flight
+    /// requests while `LoadingRemote` and returning `DocNotFound` when confirmed absent on server.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn request_remote_doc_load<T>(
+        &mut self,
+        doc_id: &str,
+        now_ms: i64,
+    ) -> ClientResult<T> {
+        let Ok(can_dispatch) = self.doc_sync.begin_remote_load(doc_id) else {
+            return Err(ClientError::DocNotFound(doc_id.to_string()));
+        };
+        if can_dispatch
+            && self.sync.state() == SpaceSyncState::Ready
+            && self.sync.load_doc(doc_id, None, now_ms).is_ok()
+        {
+            self.doc_sync.mark_load_in_flight(doc_id);
+        }
+        Err(ClientError::DocumentLoading(doc_id.to_string()))
+    }
+
+    pub(crate) fn poll_invalidation_repair(&mut self, now_ms: i64) {
+        if self.sync.state() == SpaceSyncState::Ready
+            && self.doc_sync.take_due_invalidation_repair(now_ms)
+        {
+            if self.sync.load_doc_timestamps(None, now_ms).is_ok() {
+                self.doc_sync.on_invalidation_repair_started();
+            } else {
+                self.doc_sync.on_doc_invalidated(now_ms);
+            }
+        }
+    }
+
+    pub(crate) fn process_sync_events(&mut self, now_ms: i64) -> ClientResult<Vec<SpaceSyncEvent>> {
+        let events = self.sync.drain_events();
+        let mut first_err: Option<ClientError> = None;
+        for ev in &events {
+            let res: ClientResult<()> = match ev {
+                SpaceSyncEvent::Joined { .. } => {
+                    self.handle_joined(now_ms);
+                    Ok(())
+                }
+                SpaceSyncEvent::DocLoaded {
+                    doc_id,
+                    missing,
+                    state,
+                    timestamp,
+                } => self.handle_doc_loaded(doc_id, missing, state, *timestamp, now_ms),
+                SpaceSyncEvent::DocNotFound { doc_id } => self.handle_doc_not_found(doc_id, now_ms),
+                SpaceSyncEvent::DocUpdatePushed {
+                    doc_id, timestamp, ..
+                } => {
+                    self.doc_sync.on_doc_update_pushed(doc_id, *timestamp);
+                    Ok(())
+                }
+                SpaceSyncEvent::DocTimestampsLoaded { timestamps } => {
+                    self.handle_doc_timestamps_loaded(timestamps, now_ms);
+                    Ok(())
+                }
+                SpaceSyncEvent::DocDeleted { doc_id } => {
+                    self.doc_sync.mark_delete_acked(doc_id);
+                    Ok(())
+                }
+                SpaceSyncEvent::DocLifecycleApplied {
+                    doc_id,
+                    lifecycle,
+                    deleted_doc_ids,
+                    ..
+                } => {
+                    if *lifecycle == DocLifecycleAction::Delete {
+                        self.doc_sync.mark_delete_acked(doc_id);
+                        if let Some(ids) = deleted_doc_ids {
+                            for id in ids {
+                                self.doc_sync.mark_delete_acked(id);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                SpaceSyncEvent::RemoteDocUpdates {
+                    doc_id,
+                    updates,
+                    timestamp,
+                    ..
+                } => self.handle_remote_doc_updates(doc_id, updates, *timestamp, now_ms),
+                SpaceSyncEvent::DocInvalidated {
+                    inventory_changed, ..
+                } => {
+                    if !*inventory_changed {
+                        self.doc_sync.on_doc_invalidated(now_ms);
+                    }
+                    Ok(())
+                }
+                SpaceSyncEvent::RequestFailed { op, doc_id, .. } => {
+                    self.handle_request_failed(op, doc_id.as_deref(), now_ms);
+                    Ok(())
+                }
+                SpaceSyncEvent::PermissionRevoked { doc_id, .. } => {
+                    if self.sync.state() == SpaceSyncState::Ready {
+                        if let Some(id) = doc_id {
+                            self.doc_sync.on_doc_permission_revoked(id);
+                            self.unopened_unpushed_docs.remove(id);
+                        }
+                    } else {
+                        self.doc_sync.on_disconnected();
+                    }
+                    Ok(())
+                }
+                SpaceSyncEvent::Disconnected { .. } | SpaceSyncEvent::AuthRequired { .. } => {
+                    self.doc_sync.on_disconnected();
+                    Ok(())
+                }
+                SpaceSyncEvent::DocsJoined { .. } => Ok(()),
+            };
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(events)
+    }
+
+    fn handle_joined(&mut self, now_ms: i64) {
+        for doc_id in self.doc_sync.pending_delete_doc_ids_to_dispatch() {
+            if self.sync.delete_doc(&doc_id, now_ms).is_ok() {
+                self.doc_sync.mark_delete_in_flight(&doc_id);
+            }
+        }
+        let root_id = self.space_id.clone();
+        if !self.doc_sync.is_load_in_flight(&root_id) {
+            self.dispatch_incremental_load(&root_id, now_ms);
+        }
+        for &table in WORKSPACE_DB_TABLE_NAMES {
+            let table_doc_id = table.local_doc_id();
+            if !self.doc_sync.is_load_in_flight(&table_doc_id)
+                && !self.doc_sync.is_synced(&table_doc_id)
+            {
+                self.dispatch_incremental_load(&table_doc_id, now_ms);
+            }
+        }
+        for doc_id in self.doc_sync.loading_doc_ids_to_dispatch() {
+            if self.sync.load_doc(&doc_id, None, now_ms).is_ok() {
+                self.doc_sync.mark_load_in_flight(&doc_id);
+            }
+        }
+        let open_ids: Vec<String> = self.open_docs.keys().cloned().collect();
+        for doc_id in open_ids {
+            self.ensure_loaded_doc_synced(&doc_id, now_ms);
+        }
+        // An unopened subdoc reconciles once `SqliteWorkspaceStore::flush_session_mutations`
+        // loads it.
+        for doc_id in self.doc_sync.pending_push_doc_ids() {
+            if self.has_local_state(&doc_id) {
+                self.ensure_loaded_doc_synced(&doc_id, now_ms);
+            }
+        }
+    }
+
+    fn dispatch_incremental_load(&mut self, doc_id: &str, now_ms: i64) {
+        let state_vector = self.local_state_vector_for_doc(doc_id);
+        if self
+            .sync
+            .load_doc(doc_id, state_vector.as_deref(), now_ms)
+            .is_ok()
+        {
+            self.doc_sync.mark_load_in_flight(doc_id);
+        }
+    }
+
+    fn local_state_vector_for_doc(&self, doc_id: &str) -> Option<Vec<u8>> {
+        if doc_id == self.space_id {
+            return self
+                .directory
+                .lock_directory()
+                .db()
+                .root()
+                .encode_state_vector_v1()
+                .ok();
+        }
+        if let Some(table) = parse_db_table_doc_id(doc_id) {
+            return self
+                .directory
+                .lock_directory()
+                .db()
+                .db_table(table)
+                .and_then(|t| t.encode_state_vector_v1().ok());
+        }
+        self.open_docs
+            .get(doc_id)
+            .or_else(|| self.unopened_unpushed_docs.get(doc_id))
+            .and_then(|p| p.encode_state_vector_v1().ok())
+    }
+
+    fn handle_doc_loaded(
+        &mut self,
+        doc_id: &str,
+        missing: &[u8],
+        state: &[u8],
+        timestamp: i64,
+        now_ms: i64,
+    ) -> ClientResult<()> {
+        let res = self.apply_doc_loaded(doc_id, missing, state, timestamp, now_ms);
+        if self.doc_sync.take_stale_reload_needed(doc_id)
+            && self.sync.state() == SpaceSyncState::Ready
+            && !self.doc_sync.is_permanently_deleted(doc_id)
+            && !self.doc_sync.is_load_in_flight(doc_id)
+        {
+            self.dispatch_incremental_load(doc_id, now_ms);
+        }
+        res
+    }
+
+    fn apply_doc_loaded(
+        &mut self,
+        doc_id: &str,
+        missing: &[u8],
+        state: &[u8],
+        timestamp: i64,
+        now_ms: i64,
+    ) -> ClientResult<()> {
+        if self.doc_sync.is_permanently_deleted(doc_id) {
+            return Ok(());
+        }
+        let needs_reconcile_push = self.doc_sync.needs_reconcile_push(doc_id);
+        let staged_deltas = self.doc_sync.on_doc_loaded(doc_id, timestamp);
+        let unacked_pushes = self
+            .doc_sync
+            .entry(doc_id)
+            .map_or(0, |e| e.unacked_pushes());
+        let needs_push = self.doc_sync.has_pending_push(doc_id);
+        let should_reconcile = needs_push && (needs_reconcile_push || unacked_pushes == 0);
+
+        if doc_id == self.space_id {
+            let remote_wm = if is_non_empty_update(missing) {
+                self.apply_remote_update_bytes(doc_id, missing, now_ms)?
+            } else {
+                None
+            };
+            if should_reconcile {
+                if is_usable_state_vector(state) {
+                    let diff = self
+                        .directory
+                        .lock_directory()
+                        .db()
+                        .root()
+                        .encode_diff_v1(state)
+                        .map_err(|e| ClientError::Store(e.to_string()))?;
+                    if is_non_empty_update(&diff) {
+                        self.push_reconcile_doc_update(
+                            doc_id,
+                            diff,
+                            PushDocIntent::Update,
+                            now_ms,
+                        )?;
+                    } else {
+                        self.doc_sync.mark_push_clean_after_load(doc_id);
+                    }
+                } else {
+                    self.doc_sync.clear_reconcile_push(doc_id);
+                }
+            } else if remote_wm.is_some() {
+                self.doc_sync.mark_synced_with_remote_if_clean(doc_id);
+            }
+            return Ok(());
+        }
+
+        if let Some(table) = parse_db_table_doc_id(doc_id) {
+            let remote_wm = if is_non_empty_update(missing) {
+                self.apply_remote_db_table_update(doc_id, missing, now_ms)?
+            } else {
+                None
+            };
+            if should_reconcile {
+                if is_usable_state_vector(state) {
+                    let diff_opt = self
+                        .directory
+                        .lock_directory()
+                        .db()
+                        .db_table(table)
+                        .map(|t| {
+                            t.encode_diff_v1(state)
+                                .map_err(|e| ClientError::Store(e.to_string()))
+                        })
+                        .transpose()?;
+                    if let Some(diff) = diff_opt
+                        && is_non_empty_update(&diff)
+                    {
+                        self.push_reconcile_doc_update(
+                            doc_id,
+                            diff,
+                            PushDocIntent::Update,
+                            now_ms,
+                        )?;
+                    } else {
+                        self.doc_sync.mark_push_clean_after_load(doc_id);
+                    }
+                } else {
+                    self.doc_sync.clear_reconcile_push(doc_id);
+                }
+            } else if remote_wm.is_some() {
+                self.doc_sync.mark_synced_with_remote_if_clean(doc_id);
+            }
+            return Ok(());
+        }
+
+        if self.open_docs.contains_key(doc_id) || self.unopened_unpushed_docs.contains_key(doc_id) {
+            let mut remote_wm = if is_non_empty_update(missing) {
+                self.apply_remote_update_bytes(doc_id, missing, now_ms)?
+            } else {
+                None
+            };
+            for delta in &staged_deltas {
+                if is_non_empty_update(delta) {
+                    if let Some(wm) = self.apply_remote_update_bytes(doc_id, delta, now_ms)? {
+                        remote_wm = Some(wm);
+                    }
+                }
+            }
+            if should_reconcile {
+                if is_usable_state_vector(state) {
+                    let diff_opt = self
+                        .open_docs
+                        .get(doc_id)
+                        .or_else(|| self.unopened_unpushed_docs.get(doc_id))
+                        .map(|p| {
+                            p.encode_diff_v1(state)
+                                .map_err(|e| ClientError::Store(e.to_string()))
+                        })
+                        .transpose()?;
+                    if let Some(diff) = diff_opt
+                        && is_non_empty_update(&diff)
+                    {
+                        self.push_reconcile_doc_update(
+                            doc_id,
+                            diff,
+                            PushDocIntent::Update,
+                            now_ms,
+                        )?;
+                    } else {
+                        self.doc_sync.mark_push_clean_after_load(doc_id);
+                    }
+                } else {
+                    self.doc_sync.clear_reconcile_push(doc_id);
+                }
+            } else if remote_wm.is_some() {
+                self.doc_sync.mark_synced_with_remote_if_clean(doc_id);
+            }
+            return Ok(());
+        }
+
+        if is_non_empty_update(missing) {
+            let mut page = PageDocSession::new(doc_id, self.client_id())
+                .map_err(|e| ClientError::Store(e.to_string()))?;
+            page.apply_remote_update_v1(missing)
+                .map_err(|e| ClientError::Store(e.to_string()))?;
+            crate::session::rotate_page_client_if_required(&mut page)?;
+            let mut last_wm = self.doc_sync.next_local_clock_ms(doc_id, now_ms);
+            self.push_stamped_persist_update(
+                PendingDocUpdate {
+                    doc_id: doc_id.to_string(),
+                    update: missing.to_vec(),
+                },
+                Some(last_wm),
+            );
+            for delta in staged_deltas {
+                if is_non_empty_update(&delta) {
+                    page.apply_remote_update_v1(&delta)
+                        .map_err(|e| ClientError::Store(e.to_string()))?;
+                    crate::session::rotate_page_client_if_required(&mut page)?;
+                    last_wm = self.doc_sync.next_local_clock_ms(doc_id, now_ms);
+                    self.push_stamped_persist_update(
+                        PendingDocUpdate {
+                            doc_id: doc_id.to_string(),
+                            update: delta,
+                        },
+                        Some(last_wm),
+                    );
+                }
+            }
+            self.register_loaded_doc(doc_id, page);
+            self.doc_sync.mark_synced_with_remote_if_clean(doc_id);
+        } else {
+            self.doc_sync.on_empty_remote_load(doc_id);
+        }
+        Ok(())
+    }
+
+    fn handle_doc_not_found(&mut self, doc_id: &str, now_ms: i64) -> ClientResult<()> {
+        if doc_id == self.space_id {
+            let should_create = self.doc_sync.on_doc_not_found(doc_id, true);
+            if should_create && self.doc_sync.has_pending_push(doc_id) {
+                let full = self
+                    .directory
+                    .lock_directory()
+                    .db()
+                    .root()
+                    .encode_update_v1()
+                    .map_err(|e| ClientError::Store(e.to_string()))?;
+                if is_non_empty_update(&full) {
+                    self.push_reconcile_doc_update(doc_id, full, PushDocIntent::Create, now_ms)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(table) = parse_db_table_doc_id(doc_id) {
+            let full_opt = self
+                .directory
+                .lock_directory()
+                .db()
+                .db_table(table)
+                .and_then(|t| t.encode_update_v1().ok());
+            let exists_locally = full_opt.is_some();
+            let should_create = self.doc_sync.on_doc_not_found(doc_id, exists_locally);
+            if should_create
+                && self.doc_sync.has_pending_push(doc_id)
+                && let Some(full) = full_opt
+                && is_non_empty_update(&full)
+            {
+                self.push_reconcile_doc_update(doc_id, full, PushDocIntent::Create, now_ms)?;
+            }
+            return Ok(());
+        }
+        let exists_locally =
+            self.open_docs.contains_key(doc_id) || self.unopened_unpushed_docs.contains_key(doc_id);
+        let should_create = self.doc_sync.on_doc_not_found(doc_id, exists_locally);
+        if should_create
+            && self.doc_sync.has_pending_push(doc_id)
+            && let Some(full) = self.local_doc_update_v1(doc_id)
+            && is_non_empty_update(&full)
+        {
+            self.push_reconcile_doc_update(doc_id, full, PushDocIntent::Create, now_ms)?;
+        }
+        Ok(())
+    }
+
+    fn handle_remote_doc_updates(
+        &mut self,
+        doc_id: &str,
+        updates: &[Vec<u8>],
+        timestamp: i64,
+        now_ms: i64,
+    ) -> ClientResult<()> {
+        self.doc_sync.record_remote_timestamp(doc_id, timestamp);
+        if self.doc_sync.is_permanently_deleted(doc_id) {
+            return Ok(());
+        }
+        let mut applied = false;
+        for bin in updates {
+            if !is_non_empty_update(bin) {
+                continue;
+            }
+            if self
+                .doc_sync
+                .stage_remote_delta_if_loading(doc_id, bin.clone())
+            {
+                continue;
+            }
+            applied |= self
+                .apply_remote_update_bytes(doc_id, bin, now_ms)?
+                .is_some();
+        }
+        if applied {
+            self.doc_sync.mark_synced_with_remote_if_clean(doc_id);
+        }
+        Ok(())
+    }
+
+    fn handle_doc_timestamps_loaded(&mut self, timestamps: &BTreeMap<String, i64>, now_ms: i64) {
+        let advanced = self.doc_sync.on_doc_timestamps_loaded(timestamps, now_ms);
+        if self.sync.state() != SpaceSyncState::Ready {
+            return;
+        }
+        for doc_id in advanced {
+            let is_managed = doc_id == self.space_id
+                || doc_id.starts_with("db$")
+                || self.open_docs.contains_key(&doc_id);
+            if !is_managed || self.doc_sync.is_permanently_deleted(&doc_id) {
+                continue;
+            }
+            if self.doc_sync.is_load_in_flight(&doc_id) {
+                self.doc_sync.mark_stale_reload_needed(&doc_id);
+                continue;
+            }
+            self.dispatch_incremental_load(&doc_id, now_ms);
+        }
+    }
+
+    fn handle_request_failed(&mut self, op: &str, doc_id: Option<&str>, now_ms: i64) {
+        match op {
+            SPACE_LOAD_DOC | SPACE_JOIN_BATCH => {
+                if let Some(id) = doc_id {
+                    self.doc_sync.on_load_request_failed(id);
+                }
+            }
+            SPACE_LOAD_DOC_TIMESTAMPS => {
+                self.doc_sync.on_load_timestamps_failed(now_ms);
+            }
+            SPACE_DELETE_DOC | SPACE_DOC_LIFECYCLE => {
+                if let Some(id) = doc_id {
+                    self.doc_sync.mark_delete_failed(id);
+                }
+            }
+            _ => {}
+        }
+    }
+}

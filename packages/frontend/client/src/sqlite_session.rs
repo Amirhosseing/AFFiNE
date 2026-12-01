@@ -7,10 +7,10 @@ use std::path::Path;
 
 use affine_store::{
     sqlite::{
-        BlobRecord, ListedBlob, SetBlob, SqliteDocStorage, millis_to_naive_utc,
-        resolve_workspace_db_path,
+        BlobRecord, PendingBlobUpload, SetBlob, SqliteDocStorage, millis_to_naive_utc,
+        naive_utc_to_millis, resolve_workspace_db_path,
     },
-    workspace_db::{PendingDocUpdate, WorkspaceDb, WorkspaceDbTableName},
+    workspace_db::{PendingDocUpdate, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb, WorkspaceDbTableName},
 };
 use blocksuite_playground_doc::session::PageDocSession;
 
@@ -18,6 +18,9 @@ use crate::{
     ClientError, ClientResult, blob_ingest::IngestedBlobRecord, host::HostKind,
     session::WorkspaceSession,
 };
+
+/// Most unopened subdocs with unpushed local changes that a session holds in memory at once.
+const UNPUSHED_SUBDOC_BATCH: usize = 16;
 
 /// Native SQLite WAL workspace store bound to a single `<spaceId>.db`.
 pub struct SqliteWorkspaceStore {
@@ -90,8 +93,10 @@ impl SqliteWorkspaceStore {
     }
 
     /// Load or initialize a [`WorkspaceSession`] from the persisted root document and `db$*`
-    /// metadata tables ONLY (zero eager subdoc loading at startup; individual documents hydrate
-    /// lazily on demand via [`Self::open_or_hydrate_document`]).
+    /// metadata tables. Subdocs hydrate lazily on demand via [`Self::open_or_hydrate_document`].
+    /// When `server_id` is not empty, the session records the IDs and clocks of the documents
+    /// whose local changes are not yet pushed to that server, and loads no subdoc for them:
+    /// [`Self::flush_session_mutations`] loads them in small batches once connected.
     pub async fn load_workspace_session(
         &self,
         user_id: &str,
@@ -103,21 +108,22 @@ impl SqliteWorkspaceStore {
     ) -> ClientResult<WorkspaceSession> {
         let root_opt = self.storage.get_doc(&self.space_id).await?;
         let db = if let Some(root_rec) = root_opt {
-            let props = self.storage.get_doc("db$docProperties").await?;
-            let folders = self.storage.get_doc("db$folders").await?;
-            let mut tables: Vec<(WorkspaceDbTableName, &[u8])> = Vec::new();
-            if let Some(ref p) = props {
-                tables.push((WorkspaceDbTableName::DocProperties, p.bin.as_slice()));
+            let mut loaded_tables: Vec<(WorkspaceDbTableName, Vec<u8>)> = Vec::new();
+            for &table in WORKSPACE_DB_TABLE_NAMES {
+                if let Some(rec) = self.storage.get_doc(&table.local_doc_id()).await? {
+                    loaded_tables.push((table, rec.bin));
+                }
             }
-            if let Some(ref f) = folders {
-                tables.push((WorkspaceDbTableName::Folders, f.bin.as_slice()));
-            }
+            let table_refs: Vec<(WorkspaceDbTableName, &[u8])> = loaded_tables
+                .iter()
+                .map(|(t, bin)| (*t, bin.as_slice()))
+                .collect();
             WorkspaceDb::from_root_update_v1(
                 &self.space_id,
                 user_id,
                 client_id,
                 &root_rec.bin,
-                &tables,
+                &table_refs,
             )?
         } else if self.storage.is_read_only() {
             return Err(ClientError::Store(
@@ -128,60 +134,155 @@ impl SqliteWorkspaceStore {
             fresh.initialize_meta()?;
             let init_updates = fresh.drain_pending_updates();
             if !init_updates.is_empty() {
-                self.storage
+                let committed = self
+                    .storage
                     .push_updates_batch(&init_updates, None, now_ms)
                     .await?;
+                if let Some((_, ts)) = committed.iter().find(|(id, _)| id == &self.space_id) {
+                    self.storage
+                        .set_peer_pushed_clock(server_id, &self.space_id, *ts)
+                        .await?;
+                }
             }
             fresh
         };
 
+        let root_is_empty_bootstrap = db
+            .root()
+            .list_pages()
+            .map(|pages| pages.is_empty())
+            .unwrap_or(false)
+            && db
+                .root()
+                .subdoc_guids()
+                .map(|guids| guids.is_empty())
+                .unwrap_or(false);
+
         let mut session = WorkspaceSession::from_workspace_db(
             db, client_id, host_kind, server_id, base_url, now_ms,
         )?;
-        let tombstones = self.storage.list_permanently_deleted_doc_ids().await?;
-        session.seed_persisted_delete_tombstones(tombstones);
+        let all_deleted = self.storage.list_permanently_deleted_doc_ids().await?;
+        let deleted_set: std::collections::HashSet<&str> =
+            all_deleted.iter().map(String::as_str).collect();
+        if !self.storage.is_read_only() {
+            let pending_remote_deletes =
+                self.storage.list_pending_remote_delete_tombstones().await?;
+            let unpushed: Vec<(String, i64)> = if server_id.trim().is_empty() {
+                Vec::new()
+            } else {
+                self.storage.list_unpushed_doc_clocks(server_id).await?
+            }
+            .into_iter()
+            .filter(|(doc_id, _)| {
+                !deleted_set.contains(doc_id.as_str())
+                    && !(root_is_empty_bootstrap && doc_id == &self.space_id)
+            })
+            .collect();
+            session.seed_persisted_delete_tombstones(pending_remote_deletes);
+            session.seed_unpushed_docs(unpushed);
+        }
+        session.seed_acked_local_delete_tombstones(all_deleted);
         Ok(session)
     }
 
     /// Lazily open `doc_id` from local SQLite WAL (`updates` + `snapshots`): returns immediately
     /// if already hydrated in `session`, verifies that a complete root page baseline is present,
-    /// and registers it in `session`. Returns [`ClientError::DocNotFound`] if tombstoned (or
-    /// absent in a strictly read-only backup), and [`ClientError::DocNotHydrated`] when not yet
-    /// hydrated in local SQLite.
+    /// and registers it in `session`. When connected, initiates a deduplicated incremental or
+    /// full `space:load-doc`. Returns [`ClientError::DocNotFound`] if tombstoned, confirmed
+    /// absent on the server, or absent in a strictly read-only backup, and
+    /// [`ClientError::DocumentLoading`] while waiting for remote hydration.
     pub async fn open_or_hydrate_document<'a>(
         &self,
         session: &'a mut WorkspaceSession,
         doc_id: &str,
-        _now_ms: i64,
+        now_ms: i64,
     ) -> ClientResult<&'a PageDocSession> {
         if session.is_permanently_deleted(doc_id) {
             return Err(ClientError::DocNotFound(doc_id.to_string()));
         }
         if session.is_doc_loaded(doc_id) {
+            session.ensure_loaded_doc_synced(doc_id, now_ms);
             return session.open_document(doc_id);
         }
-        if let Some(page) = self.load_doc_session(doc_id, session.client_id()).await? {
+        let from_unopened = session.take_unopened_unpushed_doc(doc_id);
+        let was_unopened = from_unopened.is_some();
+        let has_pending_deltas = session.has_unhydrated_pending_deltas(doc_id);
+        let candidate = match from_unopened {
+            Some(page) => Some((page, None)),
+            None => match self.load_doc_page(doc_id, session.client_id()).await? {
+                Some((page, clock_ms)) => Some((page, Some(clock_ms))),
+                None if has_pending_deltas => Some((
+                    PageDocSession::new(doc_id, session.client_id())
+                        .map_err(|e| ClientError::Store(e.to_string()))?,
+                    None,
+                )),
+                None => None,
+            },
+        };
+        if let Some((mut page, clock_ms)) = candidate {
+            if has_pending_deltas {
+                session.replay_unhydrated_deltas_into(doc_id, &mut page);
+            }
             let has_root_baseline = page
                 .read_page_snapshot()
                 .ok()
                 .and_then(|snap| snap.root)
                 .is_some();
             if has_root_baseline {
+                // Another session can write this document after this session started: push those
+                // rows through reconciliation instead of counting them as already pushed.
+                let server_id = session.auth().server_id().to_string();
+                if let Some(clock_ms) = clock_ms
+                    && !server_id.trim().is_empty()
+                    && !self.storage.is_read_only()
+                    && !session.doc_sync().needs_reconcile_push(doc_id)
+                    && self
+                        .storage
+                        .get_peer_pushed_clock(&server_id, doc_id)
+                        .await?
+                        .is_none_or(|pushed| naive_utc_to_millis(pushed.timestamp) < clock_ms)
+                {
+                    session.seed_unpushed_docs(vec![(doc_id.to_string(), clock_ms)]);
+                }
                 session.register_loaded_doc(doc_id, page);
+                session.ensure_loaded_doc_synced(doc_id, now_ms);
                 return session.open_document(doc_id);
+            }
+            if was_unopened {
+                session.seed_unpushed_subdoc_baseline(doc_id.to_string(), page);
             }
         }
         if self.storage.is_read_only() {
             return Err(ClientError::DocNotFound(doc_id.to_string()));
         }
-        Err(ClientError::DocNotHydrated(doc_id.to_string()))
+        session.request_remote_doc_load(doc_id, now_ms)
     }
 
-    /// Atomically flush all pending CRDT updates, permanent document deletions, and durable
-    /// remote-delete tombstones from `session` inside one `BEGIN IMMEDIATE` SQLite transaction.
+    /// Atomically flush all pending CRDT updates, permanent document deletions, durable
+    /// remote-delete tombstones, server-acknowledged tombstone removals, and `pushed_clock`
+    /// advances from `session` inside one `BEGIN IMMEDIATE` SQLite transaction.
+    /// `pushed_clock` advances only over the SQLite rows that the in-memory state of a document
+    /// contains while the server holds that whole state, so rows of another writer stay pending.
+    /// After the commit, unopened subdocs with no change left to push leave memory, and while
+    /// the session is connected the flush loads the next batch of unopened subdocs with unpushed
+    /// local changes and starts their reconciliation, so the periodic flush of a host drives them
+    /// to the server.
     /// Cancellation-safe: if the returned future is dropped before commit or fails, an RAII guard
     /// restores all drained queues in `session` so a subsequent retry commits without loss.
+    /// Returns the number of committed update rows.
     pub async fn flush_session_mutations(
+        &self,
+        session: &mut WorkspaceSession,
+        peer: Option<&str>,
+        now_ms: i64,
+    ) -> ClientResult<usize> {
+        let written = self.commit_session_mutations(session, peer, now_ms).await?;
+        session.release_settled_unopened_docs();
+        self.hydrate_unpushed_subdocs(session, now_ms).await?;
+        Ok(written)
+    }
+
+    async fn commit_session_mutations(
         &self,
         session: &mut WorkspaceSession,
         peer: Option<&str>,
@@ -190,7 +291,9 @@ impl SqliteWorkspaceStore {
         struct FlushRollbackGuard<'a> {
             session: &'a mut WorkspaceSession,
             deleted: Vec<String>,
-            updates: Vec<PendingDocUpdate>,
+            acked_remote_deletes: Vec<String>,
+            server_held_states: Vec<(String, Vec<u8>)>,
+            stamped_updates: Vec<(PendingDocUpdate, Option<i64>)>,
             committed: bool,
         }
 
@@ -198,36 +301,104 @@ impl SqliteWorkspaceStore {
             fn drop(&mut self) {
                 if !self.committed {
                     let deleted = std::mem::take(&mut self.deleted);
-                    let updates = std::mem::take(&mut self.updates);
-                    self.session.restore_failed_flush(deleted, updates);
+                    let acked_remote_deletes = std::mem::take(&mut self.acked_remote_deletes);
+                    let server_held_docs = std::mem::take(&mut self.server_held_states)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    let stamped_updates = std::mem::take(&mut self.stamped_updates);
+                    self.session.restore_failed_flush(
+                        deleted,
+                        acked_remote_deletes,
+                        server_held_docs,
+                        stamped_updates,
+                    );
                 }
             }
         }
 
+        let mut existing_unhydrated = Vec::new();
+        for doc_id in session.unhydrated_delta_doc_ids() {
+            if self.storage.get_doc_clock(&doc_id).await?.is_some() {
+                existing_unhydrated.push(doc_id);
+            }
+        }
         let deleted = session.drain_pending_deleted_docs();
-        let updates = session.drain_pending_persist_updates();
-        if deleted.is_empty() && updates.is_empty() {
+        let acked_remote_deletes = session.drain_acked_remote_deletes_for_flush();
+        let server_held_states = session.drain_server_held_states_for_flush();
+        let mut stamped_updates = session.drain_stamped_persist_updates();
+        stamped_updates.extend(session.drain_unhydrated_deltas_for_docs(&existing_unhydrated));
+        if deleted.is_empty()
+            && acked_remote_deletes.is_empty()
+            && server_held_states.is_empty()
+            && stamped_updates.is_empty()
+        {
             return Ok(0);
         }
-        let mut guard = FlushRollbackGuard {
+        let sync_peer = peer
+            .map(str::to_string)
+            .unwrap_or_else(|| session.auth().server_id().to_string());
+        let mut rollback = FlushRollbackGuard {
             session,
             deleted,
-            updates,
+            acked_remote_deletes,
+            server_held_states,
+            stamped_updates,
             committed: false,
         };
+        let acked_set: std::collections::HashSet<&str> = rollback
+            .acked_remote_deletes
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let tombstone_remote_deletes: Vec<String> = rollback
+            .deleted
+            .iter()
+            .filter(|id| !acked_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let updates: Vec<PendingDocUpdate> = rollback
+            .stamped_updates
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect();
+        let update_timestamps: Vec<Option<i64>> =
+            rollback.stamped_updates.iter().map(|(_, ts)| *ts).collect();
         let written = self
             .storage
             .apply_session_mutations_atomic(
-                &guard.deleted,
-                &guard.deleted,
-                &[],
-                &guard.updates,
+                &rollback.deleted,
+                &tombstone_remote_deletes,
+                &rollback.acked_remote_deletes,
+                &updates,
+                &update_timestamps,
                 peer,
+                Some((sync_peer.as_str(), &rollback.server_held_states)),
                 now_ms,
             )
             .await?;
-        guard.committed = true;
+        rollback.committed = true;
         Ok(written)
+    }
+
+    /// Load the next batch of unopened subdocs whose local changes the server has not
+    /// acknowledged, and start their reconciliation. Loads nothing while the session is offline,
+    /// and holds at most 16 such subdocs in memory.
+    async fn hydrate_unpushed_subdocs(
+        &self,
+        session: &mut WorkspaceSession,
+        now_ms: i64,
+    ) -> ClientResult<()> {
+        for doc_id in session.unpushed_subdocs_to_hydrate(UNPUSHED_SUBDOC_BATCH) {
+            let Some((mut page, _)) = self.load_doc_page(&doc_id, session.client_id()).await?
+            else {
+                continue;
+            };
+            session.replay_unhydrated_deltas_into(&doc_id, &mut page);
+            session.seed_unpushed_subdoc_baseline(doc_id.clone(), page);
+            session.ensure_loaded_doc_synced(&doc_id, now_ms);
+        }
+        Ok(())
     }
 
     /// Atomically persist a batch of pending CRDT updates in one `BEGIN IMMEDIATE` WAL transaction.
@@ -262,6 +433,19 @@ impl SqliteWorkspaceStore {
         doc_id: &str,
         client_id: u64,
     ) -> ClientResult<Option<PageDocSession>> {
+        Ok(self
+            .load_doc_page(doc_id, client_id)
+            .await?
+            .map(|(page, _)| page))
+    }
+
+    /// Load `doc_id` like [`Self::load_doc_session`], with the `clocks.timestamp` (Unix ms) of
+    /// the loaded state.
+    async fn load_doc_page(
+        &self,
+        doc_id: &str,
+        client_id: u64,
+    ) -> ClientResult<Option<(PageDocSession, i64)>> {
         let rec_opt = self.storage.get_doc(doc_id).await?;
         let Some(rec) = rec_opt else {
             return Ok(None);
@@ -273,16 +457,19 @@ impl SqliteWorkspaceStore {
                 .map_err(|e| ClientError::Store(e.to_string()))?;
             crate::session::rotate_page_client_if_required(&mut page)?;
         }
-        Ok(Some(page))
+        Ok(Some((page, naive_utc_to_millis(rec.timestamp))))
     }
 
-    /// Persist an ingested blob into `blobs` and register an un-uploaded queue row in `peer_blob_sync`.
+    /// Persist an ingested blob into `blobs` and register an un-uploaded queue row in
+    /// `peer_blob_sync` (preserving any existing `uploaded_at` receipt when re-ingesting an
+    /// already-active identical content-addressed blob).
     pub async fn persist_ingested_blob(
         &self,
         peer: &str,
         record: &IngestedBlobRecord,
         bytes: &[u8],
     ) -> ClientResult<()> {
+        let already_active = self.storage.get_blob(&record.key).await?.is_some();
         self.storage
             .set_blob(SetBlob {
                 key: record.key.clone(),
@@ -290,9 +477,17 @@ impl SqliteWorkspaceStore {
                 mime: record.mime_type.clone(),
             })
             .await?;
-        self.storage
-            .set_blob_uploaded_at(peer, &record.key, None)
-            .await?;
+        let preserve_uploaded = already_active
+            && self
+                .storage
+                .get_blob_uploaded_at(peer, &record.key)
+                .await?
+                .is_some();
+        if !preserve_uploaded {
+            self.storage
+                .set_blob_uploaded_at(peer, &record.key, None)
+                .await?;
+        }
         Ok(())
     }
 
@@ -300,7 +495,7 @@ impl SqliteWorkspaceStore {
         Ok(self.storage.get_blob(key).await?)
     }
 
-    pub async fn pending_blob_uploads(&self, peer: &str) -> ClientResult<Vec<ListedBlob>> {
+    pub async fn pending_blob_uploads(&self, peer: &str) -> ClientResult<Vec<PendingBlobUpload>> {
         Ok(self.storage.list_pending_blob_uploads(peer).await?)
     }
 

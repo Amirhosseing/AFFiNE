@@ -9,6 +9,7 @@ pub mod auth;
 pub mod blob_ingest;
 pub mod bootstrap;
 pub mod doc_directory;
+pub mod doc_sync;
 pub mod domain;
 pub mod draft_store;
 pub mod host;
@@ -43,6 +44,9 @@ pub use blocksuite_editor::{
 };
 pub use bootstrap::{BootstrapDecision, WorkspaceBootstrapGate};
 pub use doc_directory::{CreateIntentEntry, CreateIntentLedger, StoreBackedDocDirectory};
+pub use doc_sync::{
+    DocSyncCoordinator, DocSyncEntry, DocSyncPhase, INVALIDATION_COALESCE_WINDOW_MS,
+};
 pub use domain::{
     CollectionModel, DocModel, FavoriteItem, FolderNode, JournalEntry, TagModel, TrashItem,
     WorkspaceDomainService, WorkspaceModel,
@@ -89,6 +93,9 @@ pub enum ClientError {
 
     #[error("document `{0}` not found")]
     DocNotFound(String),
+
+    #[error("document `{0}` is loading from remote sync")]
+    DocumentLoading(String),
 
     #[error("document `{0}` is not locally hydrated (no remote fetch initiated)")]
     DocNotHydrated(String),

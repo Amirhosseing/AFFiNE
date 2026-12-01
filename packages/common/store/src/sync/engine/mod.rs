@@ -433,6 +433,13 @@ impl SpaceSyncEngine {
         before - self.offline_queue.len()
     }
 
+    /// Explicitly discard queued offline writes targeting `doc_id` (e.g. after permanent deletion).
+    pub fn discard_offline_writes_for_doc(&mut self, doc_id: &str) -> usize {
+        let before = self.offline_queue.len();
+        self.offline_queue.retain(|entry| entry.doc_id != doc_id);
+        before - self.offline_queue.len()
+    }
+
     /// Begin connecting to the remote sync server at deterministic timestamp `now_ms`.
     pub fn connect(&mut self, now_ms: i64) {
         if matches!(

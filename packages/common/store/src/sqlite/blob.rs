@@ -1,8 +1,10 @@
 use chrono::NaiveDateTime;
 use sqlx::Row;
 
-use super::{BlobRecord, ListedBlob, SetBlob, SqliteDocStorage, millis_to_naive_utc};
-use crate::error::StoreResult;
+use super::{
+    BlobRecord, ListedBlob, PendingBlobUpload, SetBlob, SqliteDocStorage, millis_to_naive_utc,
+};
+use crate::error::{StoreError, StoreResult};
 
 impl SqliteDocStorage {
     /// Read a non-deleted blob by key.
@@ -133,14 +135,18 @@ impl SqliteDocStorage {
         }
     }
 
-    /// List all non-deleted blobs that have not yet been uploaded to `peer`.
-    pub async fn list_pending_blob_uploads(&self, peer: &str) -> StoreResult<Vec<ListedBlob>> {
+    /// List all non-deleted blobs that have not yet been uploaded to `peer` without reading
+    /// trailing columns after `blobs.data` (`SELECT b.key, length(b.data)`).
+    pub async fn list_pending_blob_uploads(
+        &self,
+        peer: &str,
+    ) -> StoreResult<Vec<PendingBlobUpload>> {
         let rows = sqlx::query(
-            "SELECT b.key, b.size, b.mime, b.created_at \
+            "SELECT b.key, length(b.data) AS size \
              FROM blobs b \
              LEFT JOIN peer_blob_sync s ON s.peer = ? AND s.blob_id = b.key \
              WHERE b.deleted_at IS NULL AND s.uploaded_at IS NULL \
-             ORDER BY b.created_at ASC;",
+             ORDER BY b.key ASC;",
         )
         .bind(peer)
         .fetch_all(&self.pool)
@@ -148,12 +154,12 @@ impl SqliteDocStorage {
 
         rows.iter()
             .map(|r| {
-                Ok(ListedBlob {
-                    key: r.try_get("key")?,
-                    size: r.try_get("size")?,
-                    mime: r.try_get("mime")?,
-                    created_at: r.try_get("created_at")?,
-                })
+                let key: String = r.try_get("key")?;
+                let size: i64 = r.try_get("size")?;
+                let size = usize::try_from(size).map_err(|_| {
+                    StoreError::InvalidBinary(format!("blob `{key}` has invalid length {size}"))
+                })?;
+                Ok(PendingBlobUpload { key, size })
             })
             .collect()
     }

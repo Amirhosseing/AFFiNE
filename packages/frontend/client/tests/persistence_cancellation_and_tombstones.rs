@@ -385,7 +385,7 @@ async fn skeletonless_partial_row_on_disk_never_hydrates_as_complete_document() 
             .open_or_hydrate_document(&mut session, "doc-partial", 2_100)
             .await
             .err(),
-        Some(ClientError::DocNotHydrated("doc-partial".into())),
+        Some(ClientError::DocumentLoading("doc-partial".into())),
         "skeletonless delta row lacking root block must return DocNotHydrated instead of empty doc"
     );
     assert!(!session.is_doc_loaded("doc-partial"));
@@ -494,7 +494,16 @@ async fn cross_session_late_flush_cannot_resurrect_tombstoned_doc_and_media_undo
     // and verify replaying `"op-shared"` still returns `DocNotFound` without directory resurrection!
     store
         .storage()
-        .apply_session_mutations_atomic(&[], &[], std::slice::from_ref(&doc_id), &[], None, 1_400)
+        .apply_session_mutations_atomic(
+            &[],
+            &[],
+            std::slice::from_ref(&doc_id),
+            &[],
+            &[],
+            None,
+            None,
+            1_400,
+        )
         .await
         .unwrap();
     assert!(
@@ -603,6 +612,29 @@ async fn cross_session_late_flush_cannot_resurrect_tombstoned_doc_and_media_undo
             .block(&picked.block_id)
             .is_some()
     );
+    let picked_reopened = check_after_ingest
+        .ingest_picked_media(
+            &m_id,
+            &media_note_id,
+            None,
+            &affine_client::PickedMediaInput {
+                filename: "second.txt".into(),
+                mime_type: "text/plain".into(),
+                bytes: b"second".to_vec(),
+                dimensions: None,
+                caption: String::new(),
+            },
+            2_250,
+        )
+        .expect("reopened session must skip existing media-1 block ID without colliding");
+    assert_ne!(picked_reopened.block_id, picked.block_id);
+    assert!(
+        check_after_ingest
+            .doc_snapshot(&m_id)
+            .unwrap()
+            .block(&picked_reopened.block_id)
+            .is_some()
+    );
 
     assert!(sess_a.undo_doc(&m_id, 2_300).unwrap().is_some());
     store
@@ -622,6 +654,527 @@ async fn cross_session_late_flush_cannot_resurrect_tombstoned_doc_and_media_undo
             .block(&picked.block_id)
             .is_none(),
         "undo_doc must durably persist removal to SQLite WAL"
+    );
+
+    store.close().await;
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[tokio::test]
+async fn offline_replicas_inserting_distinct_media_attachments_merge_without_block_id_collision() {
+    let base_dir =
+        std::env::temp_dir().join(format!("affine-media-dual-offline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let store = SqliteWorkspaceStore::open(&base_dir, "workspace", "affine-cloud", "ws-media-dup")
+        .await
+        .unwrap();
+
+    // Seed an empty-media baseline document in SQLite.
+    let doc_id = {
+        let mut seed = open_session(&store, 1001, 1_000).await;
+        let (created, pending) = seed
+            .create_document("Shared Media Page", EditorDocMode::Page, None, 1_100)
+            .unwrap();
+        store
+            .persist_pending_updates(&pending, None, 1_100)
+            .await
+            .unwrap();
+        created.id.as_str().to_string()
+    };
+
+    // Replica A and Replica B both open the exact same SQLite baseline offline.
+    let mut replica_a = open_session(&store, 1002, 2_000).await;
+    let mut replica_b = open_session(&store, 1003, 2_000).await;
+    let _ = store
+        .open_or_hydrate_document(&mut replica_a, &doc_id, 2_050)
+        .await
+        .unwrap();
+    let _ = store
+        .open_or_hydrate_document(&mut replica_b, &doc_id, 2_050)
+        .await
+        .unwrap();
+
+    let att_a = replica_a
+        .ingest_picked_media(
+            &doc_id,
+            "note-1",
+            None,
+            &affine_client::PickedMediaInput {
+                filename: "from-a.txt".into(),
+                mime_type: "text/plain".into(),
+                bytes: b"payload-from-replica-a".to_vec(),
+                dimensions: None,
+                caption: String::new(),
+            },
+            2_100,
+        )
+        .unwrap();
+    let att_b = replica_b
+        .ingest_picked_media(
+            &doc_id,
+            "note-1",
+            None,
+            &affine_client::PickedMediaInput {
+                filename: "from-b.txt".into(),
+                mime_type: "text/plain".into(),
+                bytes: b"payload-from-replica-b".to_vec(),
+                dimensions: None,
+                caption: String::new(),
+            },
+            2_100,
+        )
+        .unwrap();
+    assert_ne!(
+        att_a.block_id, att_b.block_id,
+        "independent offline replicas must generate distinct media block IDs"
+    );
+
+    // Bidirectional merge: A -> B and B -> A must both keep BOTH attachment blocks in the page tree.
+    let bytes_a = replica_a.doc_update_v1(&doc_id).unwrap();
+    let bytes_b = replica_b.doc_update_v1(&doc_id).unwrap();
+    assert!(
+        replica_a
+            .merge_local_doc_update(&doc_id, &bytes_b, 2_200)
+            .unwrap()
+    );
+    assert!(
+        replica_b
+            .merge_local_doc_update(&doc_id, &bytes_a, 2_200)
+            .unwrap()
+    );
+
+    for (label, sess) in [("A", &replica_a), ("B", &replica_b)] {
+        let snap = sess.doc_snapshot(&doc_id).unwrap();
+        assert!(
+            snap.block(&att_a.block_id).is_some(),
+            "replica {label} lost attachment A after merge"
+        );
+        assert!(
+            snap.block(&att_b.block_id).is_some(),
+            "replica {label} lost attachment B after merge"
+        );
+    }
+
+    // Flush merged state, restart, and insert a third attachment without collision.
+    store
+        .flush_session_mutations(&mut replica_a, None, 2_300)
+        .await
+        .unwrap();
+    let mut reopened = open_session(&store, 1004, 3_000).await;
+    let _ = store
+        .open_or_hydrate_document(&mut reopened, &doc_id, 3_050)
+        .await
+        .unwrap();
+    let att_c = reopened
+        .ingest_picked_media(
+            &doc_id,
+            "note-1",
+            None,
+            &affine_client::PickedMediaInput {
+                filename: "from-c.txt".into(),
+                mime_type: "text/plain".into(),
+                bytes: b"payload-from-reopened".to_vec(),
+                dimensions: None,
+                caption: String::new(),
+            },
+            3_100,
+        )
+        .unwrap();
+    assert_ne!(att_c.block_id, att_a.block_id);
+    assert_ne!(att_c.block_id, att_b.block_id);
+    let snap = reopened.doc_snapshot(&doc_id).unwrap();
+    assert!(snap.block(&att_a.block_id).is_some());
+    assert!(snap.block(&att_b.block_id).is_some());
+    assert!(snap.block(&att_c.block_id).is_some());
+
+    store.close().await;
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[tokio::test]
+async fn workspace_session_reopen_preserves_all_five_workspace_db_tables() {
+    use affine_store::workspace_db::{
+        DocCustomPropertyInfoRow, ExplorerIconRow, PinnedCollectionRow, WorkspaceDbTableName,
+    };
+
+    let base_dir =
+        std::env::temp_dir().join(format!("affine-all-five-db-tables-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    {
+        let store = SqliteWorkspaceStore::open(&base_dir, "workspace", "affine-cloud", "ws-5tab")
+            .await
+            .unwrap();
+        let mut session = open_session(&store, 1101, 1_000).await;
+        let (created, pending) = session
+            .create_document("Table Check", EditorDocMode::Page, None, 1_100)
+            .unwrap();
+        store
+            .persist_pending_updates(&pending, None, 1_100)
+            .await
+            .unwrap();
+        let doc_id = created.id.as_str().to_string();
+        session
+            .set_doc_journal_date(&doc_id, "2026-12-01", 1_150)
+            .unwrap();
+        session
+            .upsert_folder_row(
+                &affine_store::workspace_db::FolderRow {
+                    id: "folder-1".into(),
+                    parent_id: None,
+                    data: "Work".into(),
+                    folder_type: "folder".into(),
+                    index: "a0".into(),
+                },
+                1_160,
+            )
+            .unwrap();
+        {
+            let mut dir = session.directory_mut().lock_directory();
+            dir.db_mut()
+                .upsert_db_row(
+                    WorkspaceDbTableName::DocCustomPropertyInfo,
+                    &DocCustomPropertyInfoRow {
+                        id: "cp-status".into(),
+                        name: Some("Status".into()),
+                        property_type: "text".into(),
+                        show: Some("always-show".into()),
+                        index: Some("a0".into()),
+                        icon: None,
+                        additional_data: None,
+                        is_deleted: Some(false),
+                    },
+                )
+                .unwrap();
+            dir.db_mut()
+                .upsert_db_row(
+                    WorkspaceDbTableName::PinnedCollections,
+                    &PinnedCollectionRow {
+                        collection_id: "col-pinned-1".into(),
+                        index: "a0".into(),
+                    },
+                )
+                .unwrap();
+            dir.db_mut()
+                .upsert_db_row(
+                    WorkspaceDbTableName::ExplorerIcon,
+                    &ExplorerIconRow {
+                        id: format!("doc:{doc_id}"),
+                        icon: serde_json::json!({"type": "emoji", "unicode": "1f4dd"}),
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .flush_session_mutations(&mut session, None, 1_200)
+            .await
+            .unwrap();
+        store.checkpoint().await.unwrap();
+        store.close().await;
+    }
+
+    let store = SqliteWorkspaceStore::open(&base_dir, "workspace", "affine-cloud", "ws-5tab")
+        .await
+        .unwrap();
+    let session = open_session(&store, 1102, 2_000).await;
+    {
+        let dir = session.directory().lock_directory();
+        assert_eq!(
+            dir.db()
+                .db_table(WorkspaceDbTableName::DocCustomPropertyInfo)
+                .unwrap()
+                .list_rows::<DocCustomPropertyInfoRow>()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            dir.db()
+                .db_table(WorkspaceDbTableName::PinnedCollections)
+                .unwrap()
+                .list_rows::<PinnedCollectionRow>()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            dir.db()
+                .db_table(WorkspaceDbTableName::ExplorerIcon)
+                .unwrap()
+                .list_rows::<ExplorerIconRow>()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            dir.db()
+                .db_table(WorkspaceDbTableName::Folders)
+                .unwrap()
+                .list_rows::<affine_store::workspace_db::FolderRow>()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            dir.db()
+                .db_table(WorkspaceDbTableName::DocProperties)
+                .unwrap()
+                .list_rows::<affine_store::workspace_db::DocPropertiesRow>()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    store.close().await;
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[tokio::test]
+async fn unhydrated_subdoc_deltas_merge_with_sqlite_baseline_and_reingested_blob_keeps_uploaded_at()
+{
+    use blocksuite_playground_doc::{
+        schema::{BlockSpec, ParagraphType},
+        session::PageDocSession,
+    };
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "affine-unhydrated-deltas-and-blob-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let store = SqliteWorkspaceStore::open(&base_dir, "workspace", "affine-cloud", "ws-unhyd")
+        .await
+        .unwrap();
+
+    // Seed a complete baseline doc in SQLite and close.
+    let (doc_id, baseline_bytes) = {
+        let mut seed = open_session(&store, 1201, 1_000).await;
+        let (created, pending) = seed
+            .create_document("Baseline Doc", EditorDocMode::Page, None, 1_100)
+            .unwrap();
+        store
+            .persist_pending_updates(&pending, None, 1_100)
+            .await
+            .unwrap();
+        let id = created.id.as_str().to_string();
+        let bytes = seed.doc_update_v1(&id).unwrap();
+        (id, bytes)
+    };
+
+    // Build an incremental local delta from the baseline.
+    let mut editor = PageDocSession::new(&doc_id, 1202).unwrap();
+    editor.apply_remote_update_v1(&baseline_bytes).unwrap();
+    let sv = editor.encode_state_vector_v1().unwrap();
+    editor
+        .add_block(
+            "p-local-unhyd",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "Written before hydration".into(),
+            },
+            Some("note-1"),
+            None,
+            1_200,
+        )
+        .unwrap();
+    let local_delta = editor.encode_diff_v1(&sv).unwrap();
+
+    // Fresh session where `doc_id` is NOT opened yet: merge local delta first, then hydrate.
+    let mut session = open_session(&store, 1203, 2_000).await;
+    assert!(!session.is_doc_loaded(&doc_id));
+    assert!(
+        session
+            .merge_local_doc_update(&doc_id, &local_delta, 2_100)
+            .unwrap()
+    );
+    assert!(
+        !session.is_doc_loaded(&doc_id),
+        "merging into an unhydrated subdoc must not insert an empty PageDocSession into open_docs"
+    );
+    let _ = store
+        .open_or_hydrate_document(&mut session, &doc_id, 2_200)
+        .await
+        .unwrap();
+    let snap = session.doc_snapshot(&doc_id).unwrap();
+    assert!(
+        snap.root.is_some(),
+        "SQLite root baseline must not be masked"
+    );
+    assert!(
+        snap.block("p-1").is_some(),
+        "baseline paragraph must survive"
+    );
+    assert!(
+        snap.block("p-local-unhyd").is_some(),
+        "pre-hydration local delta must merge onto SQLite baseline"
+    );
+
+    // Re-ingesting an already uploaded identical SHA blob must preserve `uploaded_at`.
+    let blob_input = affine_client::PickedMediaInput {
+        filename: "same.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        bytes: b"identical-content-bytes".to_vec(),
+        dimensions: None,
+        caption: String::new(),
+    };
+    let rec = affine_client::prepare_ingested_blob(&blob_input, 2_300).unwrap();
+    store
+        .persist_ingested_blob("affine-cloud", &rec, &blob_input.bytes)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .pending_blob_uploads("affine-cloud")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    store
+        .mark_blob_uploaded("affine-cloud", &rec.key, 2_400)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .pending_blob_uploads("affine-cloud")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    store
+        .persist_ingested_blob("affine-cloud", &rec, &blob_input.bytes)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .pending_blob_uploads("affine-cloud")
+            .await
+            .unwrap()
+            .is_empty(),
+        "re-ingesting an already-active uploaded blob must not clear uploaded_at"
+    );
+
+    store.close().await;
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[tokio::test]
+async fn online_delete_acked_before_flush_leaves_no_orphan_pending_remote_delete_and_clears_offline_queue()
+ {
+    let base_dir = std::env::temp_dir().join(format!(
+        "affine-online-delete-acked-before-flush-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let store = SqliteWorkspaceStore::open(&base_dir, "workspace", "affine-cloud", "ws-del-ack")
+        .await
+        .unwrap();
+    let mut session = open_session(&store, 1301, 1_000).await;
+    let (created, pending) = session
+        .create_document("To Delete Online", EditorDocMode::Page, None, 1_100)
+        .unwrap();
+    store
+        .persist_pending_updates(&pending, None, 1_100)
+        .await
+        .unwrap();
+    let doc_id = created.id.as_str().to_string();
+
+    assert!(
+        session
+            .sync_engine()
+            .offline_queue()
+            .iter()
+            .any(|e| e.doc_id == doc_id)
+    );
+    let mut host = affine_client::MemoryHostBridge::new(HostKind::Native, "inst-del-ack");
+    let ws_url = "wss://app.affine.pro/socket.io/?EIO=4&transport=websocket";
+    session.connect_sync(&mut host, ws_url, 1_200).unwrap();
+    session.on_ws_open(&mut host, ws_url, 1_250).unwrap();
+    session
+        .on_ws_text(
+            &mut host,
+            ws_url,
+            r#"0{"sid":"eio-1","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#,
+            1_300,
+        )
+        .unwrap();
+    session
+        .on_ws_text(&mut host, ws_url, r#"40{"sid":"sio-1"}"#, 1_350)
+        .unwrap();
+    session
+        .on_ws_text(
+            &mut host,
+            ws_url,
+            r#"430[{"data":{"clientId":"c-1","success":true,"protocolVersion":1}}]"#,
+            1_400,
+        )
+        .unwrap();
+
+    assert!(session.delete_document_permanently(&doc_id, 1_500).unwrap());
+    assert!(
+        !session
+            .sync_engine()
+            .offline_queue()
+            .iter()
+            .any(|e| e.doc_id == doc_id),
+        "permanent deletion must clear residual offline_queue entries for the deleted doc"
+    );
+    let _ = session.on_tick(&mut host, ws_url, 1_520);
+    let del_ack_id = (0..8u64)
+        .filter_map(|h| host.ws_sent(affine_client::WsHandle(h)))
+        .flatten()
+        .find_map(|f| {
+            if f.contains("\"space:delete-doc\"") && f.contains(&doc_id) {
+                let digits: String = f
+                    .strip_prefix("42")?
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                digits.parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+        .expect("online delete must emit space:delete-doc");
+    let events = session
+        .on_ws_text(
+            &mut host,
+            ws_url,
+            &format!(r#"43{del_ack_id}[{{"data":{{}}}}]"#),
+            1_550,
+        )
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SpaceSyncEvent::DocDeleted { doc_id: id } if id == &doc_id)),
+        "space:delete-doc ACK must emit DocDeleted"
+    );
+
+    store
+        .flush_session_mutations(&mut session, None, 1_600)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .storage()
+            .list_pending_remote_delete_tombstones()
+            .await
+            .unwrap()
+            .is_empty(),
+        "already-ACKed online delete must not leave an orphan __pending_remote_delete__ row"
+    );
+    assert!(
+        store
+            .storage()
+            .list_permanently_deleted_doc_ids()
+            .await
+            .unwrap()
+            .contains(&doc_id)
     );
 
     store.close().await;

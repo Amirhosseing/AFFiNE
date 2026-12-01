@@ -1,6 +1,6 @@
 //! Deterministic native SQLite WAL tests for multi-document persistence, content-addressed
 //! blob ingestion (`compute_blob_key` + `detect_image_dimensions`), upload queue tracking
-//! (`list_pending_blob_uploads`), and WAL checkpoint reload.
+//! (`list_pending_blob_uploads` keys and sizes), and WAL checkpoint reload.
 
 #![cfg(not(target_family = "wasm"))]
 
@@ -112,6 +112,7 @@ async fn sqlite_wal_persists_multi_doc_updates_and_blob_upload_queue_across_relo
         let remaining = storage.list_pending_blob_uploads("cloud").await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].key, pdf_key);
+        assert_eq!(remaining[0].size, pdf.len());
 
         storage.checkpoint().await.unwrap();
         storage.close().await;

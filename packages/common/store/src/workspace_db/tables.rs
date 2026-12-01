@@ -236,9 +236,10 @@ pub struct YjsTableDoc {
 }
 
 impl YjsTableDoc {
-    fn rotate_client_if_colliding(&mut self) -> StoreResult<()> {
+    fn rotate_client_if_external_advanced(&mut self, prev_own_clock: u64) -> StoreResult<()> {
         let sv = self.doc.get_state_vector();
-        if sv.contains_key(&self.client_id) {
+        let after_own_clock = sv.get(&self.client_id);
+        if after_own_clock > prev_own_clock {
             for _ in 0..16 {
                 let next_id = blocksuite_playground_doc::try_random_client_id()
                     .map_err(|err| StoreError::YOcto(err.to_string()))?;
@@ -287,7 +288,7 @@ impl YjsTableDoc {
                 .doc
                 .apply_update_from_binary_v1(update)
                 .map_err(|err| StoreError::InvalidBinary(err.to_string()))?;
-            table.rotate_client_if_colliding()?;
+            table.rotate_client_if_external_advanced(0)?;
             table.revision = table.revision.wrapping_add(1);
         }
         table.baseline_sv = table.doc.get_state_vector();
@@ -298,10 +299,11 @@ impl YjsTableDoc {
     /// CRDT-merge an encoded v1 update into this table document without losing local writes.
     pub fn apply_update_v1(&mut self, update: &[u8]) -> StoreResult<()> {
         if !update.is_empty() && update != [0, 0] {
+            let prev_own_clock = self.doc.get_state_vector().get(&self.client_id);
             self.doc
                 .apply_update_from_binary_v1(update)
                 .map_err(|err| StoreError::InvalidBinary(err.to_string()))?;
-            self.rotate_client_if_colliding()?;
+            self.rotate_client_if_external_advanced(prev_own_clock)?;
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(())
@@ -326,6 +328,17 @@ impl YjsTableDoc {
         self.doc
             .encode_update_v1()
             .map_err(|err| StoreError::YOcto(err.to_string()))
+    }
+
+    pub fn encode_state_vector_v1(&self) -> StoreResult<Vec<u8>> {
+        let bin = self.encode_update_v1()?;
+        y_octo::encode_state_vector_from_update_v1(&bin)
+            .map_err(|err| StoreError::YOcto(err.to_string()))
+    }
+
+    pub fn encode_diff_v1(&self, remote_sv: &[u8]) -> StoreResult<Vec<u8>> {
+        let bin = self.encode_update_v1()?;
+        y_octo::diff_update_v1(&bin, remote_sv).map_err(|err| StoreError::YOcto(err.to_string()))
     }
 
     /// Capture only the incremental Yjs V1 update emitted by `f` (without re-encoding the
@@ -1088,5 +1101,53 @@ mod tests {
             !table.has_local_writeback().unwrap(),
             "local_writeback must remain false when no CRDT diff was emitted"
         );
+    }
+
+    #[test]
+    fn apply_update_v1_preserves_client_id_across_non_colliding_peer_updates_and_rotates_on_collision()
+     {
+        let mut local = YjsTableDoc::new(
+            WorkspaceDbTableName::DocProperties.local_doc_id(),
+            WorkspaceDbTableName::DocProperties.primary_key_field(),
+            WorkspaceDbTableName::DocProperties.known_fields(),
+            42,
+        );
+        let local_delta = local
+            .upsert_row(&json!({ "id": "doc-a", "primaryMode": "page" }))
+            .unwrap();
+        assert_eq!(local.client_id, 42);
+
+        let mut remote_peer = YjsTableDoc::new(
+            WorkspaceDbTableName::DocProperties.local_doc_id(),
+            WorkspaceDbTableName::DocProperties.primary_key_field(),
+            WorkspaceDbTableName::DocProperties.known_fields(),
+            99,
+        );
+        let peer_delta = remote_peer
+            .upsert_row(&json!({ "id": "doc-b", "primaryMode": "edgeless" }))
+            .unwrap();
+
+        // Applying an unrelated peer update (or server echo of our own delta) must NOT rotate `client_id`.
+        local.apply_update_v1(&peer_delta).unwrap();
+        assert_eq!(local.client_id, 42);
+        local.apply_update_v1(&local_delta).unwrap();
+        assert_eq!(local.client_id, 42);
+
+        // Applying an external update authored by another instance colliding on `client_id == 42` MUST rotate.
+        let mut colliding_peer = YjsTableDoc::from_update_v1(
+            WorkspaceDbTableName::DocProperties.local_doc_id(),
+            WorkspaceDbTableName::DocProperties.primary_key_field(),
+            WorkspaceDbTableName::DocProperties.known_fields(),
+            77,
+            &local.encode_update_v1().unwrap(),
+        )
+        .unwrap();
+        colliding_peer.client_id = 42;
+        colliding_peer.doc.set_client(42);
+        let colliding_delta = colliding_peer
+            .upsert_row(&json!({ "id": "doc-c", "primaryMode": "page" }))
+            .unwrap();
+        local.apply_update_v1(&colliding_delta).unwrap();
+        assert_ne!(local.client_id, 42);
     }
 }

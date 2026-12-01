@@ -29,7 +29,7 @@ class ShareDiskInbox(
     const val MAX_BATCH_ITEMS: Int = 256
     const val MAX_PENDING_BATCHES: Int = 64
     const val MAX_TOTAL_INBOX_BYTES: Long = 128L * 1024L * 1024L
-    const val MAX_INVALID_QUARANTINE_BYTES: Long = 16L * 1024L * 1024L
+    const val MAX_INVALID_QUARANTINE_BYTES: Long = 80L * 1024L * 1024L
     const val ORPHAN_SWEEP_AGE_MS: Long = 60_000L
     private const val MAX_MANIFEST_STRING_BYTES: Int = 16 * 1024 * 1024
     private const val MANIFEST_MAGIC: Int = 0x41465348 // "AFSH"
@@ -131,18 +131,33 @@ class ShareDiskInbox(
     return String(buf, Charsets.UTF_8)
   }
 
+  private fun quarantineGroupKey(fileName: String): String = when {
+    fileName.endsWith(".manifest") -> fileName.removeSuffix(".manifest")
+    fileName.contains("-att-") -> fileName.substringBeforeLast("-att-")
+    else -> fileName
+  }
+
   private fun pruneInvalidDirIfNeeded() {
     val dir = invalidDir
     if (!dir.isDirectory) return
-    val files = dir.listFiles { f -> f.isFile }?.sortedWith(
-      compareBy<File> { it.lastModified() }.thenBy { it.name },
-    )?.toMutableList() ?: return
+    val files = dir.listFiles { f -> f.isFile } ?: return
+    val groups = files.groupBy { quarantineGroupKey(it.name) }
+      .entries
+      .sortedWith(
+        compareBy<Map.Entry<String, List<File>>> { entry ->
+          entry.value.minOf { it.lastModified() }
+        }.thenBy { it.key },
+      )
+      .map { it.value }
+      .toMutableList()
     var total = files.sumOf { it.length() }
-    while (total > MAX_INVALID_QUARANTINE_BYTES && files.isNotEmpty()) {
-      val oldest = files.removeAt(0)
-      val len = oldest.length()
-      if (runCatching { oldest.delete() }.getOrDefault(false)) {
-        total = (total - len).coerceAtLeast(0L)
+    while (total > MAX_INVALID_QUARANTINE_BYTES && groups.isNotEmpty()) {
+      val oldestGroup = groups.removeAt(0)
+      for (member in oldestGroup) {
+        val len = member.length()
+        if (runCatching { member.delete() }.getOrDefault(false)) {
+          total = (total - len).coerceAtLeast(0L)
+        }
       }
     }
   }

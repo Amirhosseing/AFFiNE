@@ -1,6 +1,7 @@
-//! Deterministic integration tests for lazy SQLite document hydration, open-doc remote broadcast
-//! persistence, unhydrated subdoc broadcast isolation, and atomic flush rollback/retry on storage
-//! errors.
+//! Deterministic integration tests for lazy SQLite document hydration, remote broadcast
+//! persistence for open docs and for docs opened before the next flush, unhydrated subdoc
+//! broadcast isolation, zero subdoc seeding for local workspaces without a server, and atomic
+//! flush rollback/retry on storage errors.
 
 #![cfg(not(target_family = "wasm"))]
 
@@ -81,7 +82,8 @@ async fn open_session(store: &SqliteWorkspaceStore, client: u64, t: i64) -> Work
 }
 
 #[tokio::test]
-async fn lazy_hydration_persists_open_doc_broadcasts_and_isolates_unhydrated_subdocs() {
+async fn lazy_hydration_persists_broadcasts_for_open_and_later_opened_docs_and_isolates_server_only_subdocs()
+ {
     let base_dir =
         std::env::temp_dir().join(format!("affine-lazy-remote-persist-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base_dir);
@@ -104,6 +106,18 @@ async fn lazy_hydration_persists_open_doc_broadcasts_and_isolates_unhydrated_sub
             .unwrap();
         store
             .persist_pending_updates(&pending_b, None, 1_200)
+            .await
+            .unwrap();
+        // Doc B is already synced, so a reopened session leaves it unhydrated on disk.
+        let doc_b_clock = store
+            .storage()
+            .get_doc_clock(b.id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .storage()
+            .set_peer_pushed_clock("affine-cloud", b.id.as_str(), doc_b_clock.timestamp)
             .await
             .unwrap();
         store.checkpoint().await.unwrap();
@@ -167,6 +181,43 @@ async fn lazy_hydration_persists_open_doc_broadcasts_and_isolates_unhydrated_sub
         .on_ws_text(&mut host, WS_URL, &unhydrated_broadcast, 2_550)
         .unwrap();
 
+    // A broadcast for on-disk Doc B arrives while Doc B is unhydrated, and Doc B opens before the
+    // next flush: the flush must still persist the broadcast.
+    let doc_b_disk = store
+        .storage()
+        .get_doc_readonly(&doc_b)
+        .await
+        .unwrap()
+        .map(|r| r.bin)
+        .unwrap();
+    let mut peer_b = PageDocSession::new(&doc_b, 998).unwrap();
+    peer_b.apply_remote_update_v1(&doc_b_disk).unwrap();
+    let sv_b = peer_b.encode_state_vector_v1().unwrap();
+    peer_b
+        .add_block(
+            "remote-b-1",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "Live broadcast before open".into(),
+            },
+            Some("note-1"),
+            None,
+            2_600,
+        )
+        .unwrap();
+    let broadcast_b = format!(
+        r#"42["space:broadcast-doc-updates",{{"spaceType":"workspace","spaceId":"ws-sync","docId":"{doc_b}","updates":["{}"],"timestamp":2600,"editor":"peer-2"}}]"#,
+        encode_base64_std(&peer_b.encode_diff_v1(&sv_b).unwrap())
+    );
+    session
+        .on_ws_text(&mut host, WS_URL, &broadcast_b, 2_600)
+        .unwrap();
+    assert!(!session.is_doc_loaded(&doc_b));
+    let _ = store
+        .open_or_hydrate_document(&mut session, &doc_b, 2_650)
+        .await
+        .unwrap();
+
     let written = store
         .flush_session_mutations(&mut session, None, 2_700)
         .await
@@ -186,7 +237,7 @@ async fn lazy_hydration_persists_open_doc_broadcasts_and_isolates_unhydrated_sub
             .open_or_hydrate_document(&mut session, "server-only-doc", 2_750)
             .await
             .err(),
-        Some(ClientError::DocNotHydrated("server-only-doc".into()))
+        Some(ClientError::DocumentLoading("server-only-doc".into()))
     );
     store.checkpoint().await.unwrap();
     store.close().await;
@@ -203,6 +254,18 @@ async fn lazy_hydration_persists_open_doc_broadcasts_and_isolates_unhydrated_sub
     for block_id in ["root", "surface", "note-1", "p-1", "remote-p-1"] {
         assert!(snap.block(block_id).is_some(), "missing `{block_id}`");
     }
+    let _ = store
+        .open_or_hydrate_document(&mut reopened, &doc_b, 3_200)
+        .await
+        .unwrap();
+    assert!(
+        reopened
+            .doc_snapshot(&doc_b)
+            .unwrap()
+            .block("remote-b-1")
+            .is_some(),
+        "broadcast received before Doc B opened must be persisted"
+    );
     store.close().await;
     let _ = std::fs::remove_dir_all(&base_dir);
 }
@@ -276,5 +339,55 @@ async fn atomic_flush_failure_preserves_sqlite_state_and_retries_cleanly() {
             .is_none()
     );
     rw_store.close().await;
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[tokio::test]
+async fn local_workspace_without_server_seeds_no_unpushed_subdoc_at_startup() {
+    let base_dir =
+        std::env::temp_dir().join(format!("affine-local-zero-preload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let store = SqliteWorkspaceStore::open(&base_dir, "workspace", "local", "ws-local")
+        .await
+        .unwrap();
+    let open_local = |client: u64, server_id: &'static str| {
+        let store = &store;
+        async move {
+            store
+                .load_workspace_session(
+                    "u-local",
+                    client,
+                    HostKind::Native,
+                    server_id,
+                    "https://app.affine.pro",
+                    1_000,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let mut writer = open_local(801, "").await;
+    let (doc, pending) = writer
+        .create_document("Local Doc", EditorDocMode::Page, None, 1_100)
+        .unwrap();
+    let doc_id = doc.id.as_str().to_string();
+    store
+        .persist_pending_updates(&pending, None, 1_100)
+        .await
+        .unwrap();
+
+    // The same rows count as unpushed for a cloud server, and as nothing to push without one.
+    assert!(
+        open_local(802, "affine-cloud")
+            .await
+            .pending_push_doc_ids()
+            .contains(&doc_id)
+    );
+    let local = open_local(803, "").await;
+    assert!(local.pending_push_doc_ids().is_empty());
+    assert_eq!(local.loaded_doc_count(), 0);
+
+    store.close().await;
     let _ = std::fs::remove_dir_all(&base_dir);
 }
