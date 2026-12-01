@@ -72,7 +72,7 @@ pub(super) fn render_calendar_view(
 
     // Determine displayed month via the single authoritative resolver.
     let today_day = local_day_index(ctx.now_ms, ctx.offset_at_ms);
-    let entries = super::calendar_edit::collect_calendar_entries(ctx, start_col_id, end_col_id);
+    let mut entries = super::calendar_edit::collect_calendar_entries(ctx, start_col_id, end_col_id);
 
     let is_phone = ctx.form_factor == crate::block_flow::FormFactor::Phone;
     let (year, month) = resolve_calendar_display_month(
@@ -85,6 +85,22 @@ pub(super) fn render_calendar_view(
         ctx.offset_at_ms,
     );
 
+    let preview_range = ctx
+        .ui_state
+        .authoring
+        .calendar_drag
+        .as_ref()
+        .and_then(|drag| {
+            let entry = entries
+                .iter_mut()
+                .find(|entry| entry.row_id == drag.row_id)?;
+            Some(super::calendar_edit::preview_event_range(
+                entry,
+                drag.target_day,
+                ctx.ui_state.authoring.calendar_resize_end,
+                ctx.offset_at_ms,
+            ))
+        });
     let layout = create_calendar_month_layout(year, month, &entries, 0, ctx.offset_at_ms);
     let grid_w = (ctx.width - 2.0 * PAD_X).max(280.0);
     let col_w = (grid_w / 7.0).floor();
@@ -519,14 +535,11 @@ pub(super) fn render_calendar_view(
             let visual_col = axis.map_col_span(7, col_idx, 1);
             let cell_rect = FlowRect::new(PAD_X + visual_col as f32 * col_w, y, col_w, week_h);
             let is_today = day.day_index == today_day;
-            let is_drag_target = ctx
-                .ui_state
-                .authoring
-                .calendar_drag
+            let is_drag_target = preview_range
                 .as_ref()
-                .is_some_and(|d| d.target_day == day.day_index);
+                .is_some_and(|range| range.contains(&day.day_index));
             let cell_fill = if is_drag_target {
-                Some(ctx.palette.brand.opacity(0.10))
+                Some(ctx.palette.brand.opacity(0.04))
             } else if is_today {
                 Some(ctx.palette.brand.opacity(0.06))
             } else if !day.in_month {
@@ -534,11 +547,11 @@ pub(super) fn render_calendar_view(
             } else {
                 None
             };
-            if cell_fill.is_some() || is_drag_target {
+            if cell_fill.is_some() {
                 prims.push(DatabasePrim::Quad {
                     rect: cell_rect,
                     fill: cell_fill,
-                    border: is_drag_target.then_some(ctx.palette.brand),
+                    border: None,
                     radius: 0.0,
                     dashed: false,
                 });
@@ -551,7 +564,8 @@ pub(super) fn render_calendar_view(
                 FlowRect::new(cell_rect.x, cell_rect.bottom() - 1.0, cell_rect.w, 1.0),
                 grid_border,
             ));
-            let show_plus = day_plus_allowed
+            let show_plus = day.in_month
+                && day_plus_allowed
                 && ctx.form_factor.is_touch_form_factor()
                 && ctx.ui_state.calendar_selected_day == Some(day.day_index);
             super::calendar_edit::render_calendar_day_controls(
@@ -578,9 +592,9 @@ pub(super) fn render_calendar_view(
                 ctx.palette.text_secondary.opacity(0.6)
             };
             let day_align = if ctx.direction.is_rtl() {
-                InlineAlign::Left
-            } else {
                 InlineAlign::Right
+            } else {
+                InlineAlign::Left
             };
             prims.push(ctx.single_line_clipped(
                 &day_label,
@@ -679,6 +693,42 @@ pub(super) fn render_calendar_view(
         grid_border,
     ));
 
+    if layout.segments.is_empty()
+        && layout
+            .weeks
+            .iter()
+            .flatten()
+            .all(|day| day.entries.is_empty())
+    {
+        prims.push(ctx.single_line_clipped(
+            "Nothing here yet",
+            InlineStyle::new(
+                FONT_SANS,
+                TYPOGRAPHY.font_sm_px,
+                500.0,
+                ctx.palette.text_secondary,
+            ),
+            PAD_X,
+            grid_top_y + (y - grid_top_y) * 0.5 - 14.0,
+            actual_grid_w,
+            24.0,
+            InlineAlign::Center,
+        ));
+        prims.push(ctx.single_line_clipped(
+            "Add a row to any date, it'll appear here on the calendar.",
+            InlineStyle::new(
+                FONT_SANS,
+                TYPOGRAPHY.font_xs_px + 1.0,
+                400.0,
+                ctx.palette.text_secondary,
+            ),
+            PAD_X,
+            grid_top_y + (y - grid_top_y) * 0.5 + 10.0,
+            actual_grid_w,
+            20.0,
+            InlineAlign::Center,
+        ));
+    }
     let max_scroll_x = (actual_grid_w + 2.0 * PAD_X - ctx.width).max(0.0).ceil();
     (y - top_y, max_scroll_x, prims, hits, authoring_hits, None)
 }

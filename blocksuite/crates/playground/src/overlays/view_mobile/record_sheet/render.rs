@@ -29,243 +29,285 @@ impl PlaygroundView {
             y >= -0.5 && (y + h) <= p.body_viewport_h + 0.5
         };
 
-        let render_field_row =
-            |idx: usize, row: &PreparedFieldRow, visible_in_snap: bool, cx: &mut Context<Self>| {
-                let mut row_el = div()
-                    .w_full()
-                    .h(px(row.row_h))
-                    .py(px(8.0))
-                    .px(px(4.0))
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(96.0))
-                            .h(px(row.label_h))
-                            .overflow_hidden()
-                            .child(inline_canvas(row.label_layout.clone(), 96.0, row.label_h)),
-                    );
-                match &row.value {
-                    PreparedFieldValue::Checkbox { checked } => {
-                        let icon = crate::theme::IconPaint::named(if *checked {
-                            "CheckBoxCheckSolidIcon"
-                        } else {
-                            "CheckBoxUnIcon"
-                        });
-                        let color = if *checked {
-                            palette.brand
-                        } else {
-                            palette.icon
-                        };
-                        let mut el = div()
-                            .id(SharedString::from(format!("db-record-checkbox-{idx}")))
-                            .w(px(value_w))
-                            .min_w(px(0.0))
-                            .h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .child(
-                                ui::canvas(
-                                    |_, _, _| {},
-                                    move |bounds, _, window, cx| {
-                                        icon.paint(bounds, color, window, cx);
-                                    },
-                                )
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .flex_none(),
-                            );
-                        if !p.readonly {
-                            let bid = p.block_id.clone();
-                            let rid = p.row_id.clone();
-                            let cid = row.col_id.clone();
-                            let next_val = !*checked;
-                            el = el
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.commit_record_title_edit(Some(window), cx);
-                                    }),
-                                )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    let now_ms = this.now_ms(cx) as u64;
-                                    let commit = this
-                                        .page_mut()
+        let render_field_row = |idx: usize,
+                                row: &PreparedFieldRow,
+                                visible_in_snap: bool,
+                                cx: &mut Context<Self>| {
+            let mut row_el = div()
+                .w_full()
+                .h(px(row.row_h))
+                .py(px(8.0))
+                .px(px(4.0))
+                .border_b_1()
+                .border_color(palette.border)
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(96.0))
+                        .h(px(row.label_h))
+                        .overflow_hidden()
+                        .child(inline_canvas(row.label_layout.clone(), 96.0, row.label_h)),
+                );
+            let field_editable = p.is_desktop_peek
+                && !p.readonly
+                && !matches!(row.value, PreparedFieldValue::Checkbox { .. })
+                && row.editable;
+            if field_editable {
+                let column = row.col_id.clone();
+                row_el = row_el.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &ui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.record_field_press(&column, event.position, window, cx);
+                    }),
+                );
+            }
+            if self.record_field_input_active(&row.col_id) {
+                return row_el.child(
+                    div()
+                        .w(px(value_w))
+                        .h(px(row.row_h - 6.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(palette.brand),
+                );
+            }
+            match &row.value {
+                PreparedFieldValue::Checkbox { checked } => {
+                    let icon = crate::theme::IconPaint::named(if *checked {
+                        "CheckBoxCheckSolidIcon"
+                    } else {
+                        "CheckBoxUnIcon"
+                    });
+                    let color = if *checked {
+                        palette.brand
+                    } else {
+                        palette.icon
+                    };
+                    let mut el = div()
+                        .id(SharedString::from(format!("db-record-checkbox-{idx}")))
+                        .w(px(value_w))
+                        .min_w(px(0.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .child(
+                            ui::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    icon.paint(bounds, color, window, cx);
+                                },
+                            )
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .flex_none(),
+                        );
+                    if !p.readonly {
+                        let bid = p.block_id.clone();
+                        let rid = p.row_id.clone();
+                        let cid = row.col_id.clone();
+                        let next_val = !*checked;
+                        el = el
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.finish_record_edit(Some(window), cx);
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                let now_ms = this.now_ms(cx) as u64;
+                                let commit = this
+                                    .page_mut()
+                                    .ok()
+                                    .and_then(|page| {
+                                        page.set_database_cell_bool(
+                                            &bid, &rid, &cid, next_val, now_ms,
+                                        )
                                         .ok()
-                                        .and_then(|page| {
-                                            page.set_database_cell_bool(
-                                                &bid, &rid, &cid, next_val, now_ms,
-                                            )
-                                            .ok()
-                                        })
-                                        .flatten();
-                                    this.apply_database_commit(commit, Some(window), cx);
-                                }));
-                        }
-                        if visible_in_snap {
-                            el = el.snapshot(
+                                    })
+                                    .flatten();
+                                this.apply_database_commit(commit, Some(window), cx);
+                            }));
+                    }
+                    if visible_in_snap {
+                        el = el.snapshot(
+                            SharedString::from(format!(
+                                "overlay.database_record_sheet.checkbox.{idx}"
+                            )),
+                            Some("overlay.database_record_sheet"),
+                        );
+                    }
+                    row_el = row_el.child(el);
+                }
+                PreparedFieldValue::Progress { ratio, label } => {
+                    let bar_w = (value_w - 46.0).max(32.0);
+                    let fill_w = if *ratio > 0.0 {
+                        (bar_w * *ratio).max(4.0)
+                    } else {
+                        0.0
+                    };
+                    let mut track = div()
+                        .w(px(bar_w))
+                        .h(px(8.0))
+                        .rounded(px(4.0))
+                        .bg(palette.background_secondary)
+                        .border_1()
+                        .border_color(palette.border)
+                        .overflow_hidden();
+                    if fill_w > 0.0 {
+                        track = track.child(
+                            div()
+                                .w(px(fill_w))
+                                .h(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(palette.brand),
+                        );
+                    }
+                    let mut el = div()
+                        .w(px(value_w))
+                        .min_w(px(0.0))
+                        .h(px(20.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(track)
+                        .child(
+                            div()
+                                .w(px(38.0))
+                                .text_size(px(TYPOGRAPHY.font_xs_px))
+                                .line_height(px(16.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_secondary)
+                                .child(label.clone()),
+                        );
+                    if visible_in_snap {
+                        el = el
+                            .snapshot(
                                 SharedString::from(format!(
-                                    "overlay.database_record_sheet.checkbox.{idx}"
+                                    "overlay.database_record_sheet.progress.{idx}"
                                 )),
                                 Some("overlay.database_record_sheet"),
-                            );
-                        }
-                        row_el = row_el.child(el);
+                            )
+                            .snapshot_text(label.clone());
                     }
-                    PreparedFieldValue::Progress { ratio, label } => {
-                        let bar_w = (value_w - 46.0).max(32.0);
-                        let fill_w = if *ratio > 0.0 {
-                            (bar_w * *ratio).max(4.0)
-                        } else {
-                            0.0
-                        };
-                        let mut track = div()
-                            .w(px(bar_w))
-                            .h(px(8.0))
-                            .rounded(px(4.0))
-                            .bg(palette.background_secondary)
-                            .border_1()
-                            .border_color(palette.border)
-                            .overflow_hidden();
-                        if fill_w > 0.0 {
-                            track = track.child(
+                    row_el = row_el.child(el);
+                }
+                PreparedFieldValue::Pills { rows, height } => {
+                    let mut col = div()
+                        .w(px(value_w))
+                        .min_w(px(0.0))
+                        .h(px(*height))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0));
+                    for pill_row in rows {
+                        let mut line = div().h(px(22.0)).flex().items_center().gap(px(6.0));
+                        for (lbl, pw, bg, ink) in pill_row {
+                            line = line.child(
                                 div()
-                                    .w(px(fill_w))
-                                    .h(px(8.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette.brand),
-                            );
-                        }
-                        let mut el = div()
-                            .w(px(value_w))
-                            .min_w(px(0.0))
-                            .h(px(20.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(track)
-                            .child(
-                                div()
-                                    .w(px(38.0))
+                                    .w(px(*pw))
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(*bg)
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
                                     .text_size(px(TYPOGRAPHY.font_xs_px))
                                     .line_height(px(16.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .child(label.clone()),
+                                    .text_color(*ink)
+                                    .child(lbl.clone()),
                             );
-                        if visible_in_snap {
-                            el = el
-                                .snapshot(
-                                    SharedString::from(format!(
-                                        "overlay.database_record_sheet.progress.{idx}"
-                                    )),
-                                    Some("overlay.database_record_sheet"),
-                                )
-                                .snapshot_text(label.clone());
                         }
-                        row_el = row_el.child(el);
+                        col = col.child(line);
                     }
-                    PreparedFieldValue::Pills { rows, height } => {
-                        let mut col = div()
-                            .w(px(value_w))
-                            .min_w(px(0.0))
-                            .h(px(*height))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0));
-                        for pill_row in rows {
-                            let mut line = div().h(px(22.0)).flex().items_center().gap(px(6.0));
-                            for (lbl, pw, bg, ink) in pill_row {
-                                line = line.child(
-                                    div()
-                                        .w(px(*pw))
-                                        .h(px(22.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(*bg)
-                                        .flex()
-                                        .items_center()
-                                        .overflow_hidden()
-                                        .text_size(px(TYPOGRAPHY.font_xs_px))
-                                        .line_height(px(16.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(*ink)
-                                        .child(lbl.clone()),
-                                );
-                            }
-                            col = col.child(line);
-                        }
-                        row_el = row_el.child(col);
-                    }
-                    PreparedFieldValue::Text {
-                        layout,
-                        raw,
-                        url: Some(valid_url),
-                        height,
-                    } => {
-                        let open_url = valid_url.clone();
-                        let mut el = div()
-                            .id(SharedString::from(format!("db-record-url-{idx}")))
-                            .w(px(value_w))
-                            .min_w(px(0.0))
-                            .h(px(*height))
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.last_opened_link_url = Some(open_url.clone());
-                                cx.open_url(&open_url);
-                                cx.notify();
-                            }))
-                            .child(inline_canvas(layout.clone(), value_w, *height));
-                        if visible_in_snap {
-                            el = el
-                                .snapshot(
-                                    SharedString::from(format!(
-                                        "overlay.database_record_sheet.url.{idx}"
-                                    )),
-                                    Some("overlay.database_record_sheet"),
-                                )
-                                .snapshot_text(raw.clone());
-                        }
-                        row_el = row_el.child(el);
-                    }
-                    PreparedFieldValue::Text {
-                        layout,
-                        raw,
-                        url: None,
-                        height,
-                    } => {
-                        let mut el = div()
-                            .w(px(value_w))
-                            .min_w(px(0.0))
-                            .h(px(*height))
-                            .overflow_hidden()
-                            .child(inline_canvas(layout.clone(), value_w, *height));
-                        if visible_in_snap {
-                            el = el
-                                .snapshot(
-                                    SharedString::from(format!(
-                                        "overlay.database_record_sheet.field.{idx}"
-                                    )),
-                                    Some("overlay.database_record_sheet"),
-                                )
-                                .snapshot_text(raw.clone());
-                        }
-                        row_el = row_el.child(el);
-                    }
+                    row_el = row_el.child(col);
                 }
-                row_el
-            };
+                PreparedFieldValue::Text {
+                    layout,
+                    raw,
+                    url: Some(valid_url),
+                    height,
+                } => {
+                    let open_url = valid_url.clone();
+                    let mut opener = div()
+                        .id(SharedString::from(format!("db-record-open-url-{idx}")))
+                        .h(px(*height))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.last_opened_link_url = Some(open_url.clone());
+                            cx.open_url(&open_url);
+                            cx.notify();
+                        }));
+                    let mut el = div()
+                        .id(SharedString::from(format!("db-record-url-{idx}")))
+                        .w(px(value_w))
+                        .min_w(px(0.0))
+                        .h(px(*height))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden();
+                    if field_editable {
+                        let edit_w = (value_w - 28.0).max(1.0);
+                        el = el.child(div().w(px(edit_w)).overflow_hidden().child(inline_canvas(
+                            layout.clone(),
+                            edit_w,
+                            *height,
+                        )));
+                        opener = opener.w(px(28.0)).justify_center().child("↗");
+                    } else {
+                        opener = opener.child(inline_canvas(layout.clone(), value_w, *height));
+                    }
+                    el = el.child(opener);
+                    if visible_in_snap {
+                        el = el
+                            .snapshot(
+                                SharedString::from(format!(
+                                    "overlay.database_record_sheet.url.{idx}"
+                                )),
+                                Some("overlay.database_record_sheet"),
+                            )
+                            .snapshot_text(raw.clone());
+                    }
+                    row_el = row_el.child(el);
+                }
+                PreparedFieldValue::Text {
+                    layout,
+                    raw,
+                    url: None,
+                    height,
+                } => {
+                    let mut el = div()
+                        .w(px(value_w))
+                        .min_w(px(0.0))
+                        .h(px(*height))
+                        .overflow_hidden()
+                        .child(inline_canvas(layout.clone(), value_w, *height));
+                    if visible_in_snap {
+                        el = el
+                            .snapshot(
+                                SharedString::from(format!(
+                                    "overlay.database_record_sheet.field.{idx}"
+                                )),
+                                Some("overlay.database_record_sheet"),
+                            )
+                            .snapshot_text(raw.clone());
+                    }
+                    row_el = row_el.child(el);
+                }
+            }
+            row_el
+        };
 
         let mut cursor_y = 0.0_f32;
         let title_editing = self.record_title_editing();
@@ -360,7 +402,7 @@ impl PlaygroundView {
                     MouseButton::Left,
                     cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        this.commit_record_title_edit(Some(window), cx);
+                        this.finish_record_edit(Some(window), cx);
                     }),
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -393,6 +435,71 @@ impl PlaygroundView {
             }
         }
 
+        if p.is_desktop_peek {
+            let mut add = div()
+                .w_full()
+                .h(px(34.0))
+                .flex()
+                .items_center()
+                .text_color(palette.text_secondary);
+            if !p.readonly {
+                add = add
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &ui::MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            this.record_add_property(w, cx);
+                        }),
+                    )
+                    .snapshot(
+                        "overlay.database_record_sheet.add_property",
+                        Some("overlay.database_record_sheet"),
+                    )
+                    .child("+ Add Property");
+            }
+            body_content = body_content.child(add);
+            for (index, (id, text, height)) in p.notes.iter().enumerate() {
+                let active = self
+                    .database_record_sheet
+                    .as_ref()
+                    .is_some_and(|s| s.note_editing.as_ref().is_some_and(|note| note.id() == id));
+                let mut note = div()
+                    .w_full()
+                    .flex_none()
+                    .h(px(*height))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .overflow_hidden()
+                    .border_t(px(1.0))
+                    .border_color(palette.border)
+                    .text_size(px(14.0))
+                    .line_height(px(20.0));
+                if !active {
+                    if text.is_empty() {
+                        note = note
+                            .text_color(palette.text_secondary)
+                            .child("Write a note…");
+                    } else {
+                        note = note.text_color(palette.text_primary).child(text.clone());
+                    }
+                }
+                if !p.readonly {
+                    let child = id.clone();
+                    note = note.cursor(ui::CursorStyle::IBeam).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &ui::MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            this.record_note_press(&child, event.position, w, cx);
+                        }),
+                    );
+                }
+                body_content = body_content.child(note.snapshot(
+                    SharedString::from(format!("overlay.database_record_sheet.note.{index}")),
+                    Some("overlay.database_record_sheet"),
+                ));
+            }
+        }
         let body = div()
             .w_full()
             .flex_1()
@@ -426,7 +533,7 @@ impl PlaygroundView {
             .snapshot_text("Close")
             .child("\u{00D7}");
 
-        let header = div()
+        let mut header = div()
             .relative()
             .w_full()
             .h(px(p.close_sz + 8.0))
@@ -454,6 +561,54 @@ impl PlaygroundView {
                     .child(close_btn),
             );
 
+        if p.is_desktop_peek {
+            let mut nav = div()
+                .absolute()
+                .left(px(16.0))
+                .top(px(4.0))
+                .flex()
+                .gap(px(4.0));
+            for (idx, (target, label)) in self
+                .record_neighbours()
+                .into_iter()
+                .zip(["↑", "↓"])
+                .enumerate()
+            {
+                let mut btn = div()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(label);
+                if let Some(row) = target {
+                    let block = p.block_id.clone();
+                    btn = btn
+                        .cursor_pointer()
+                        .text_color(palette.text_primary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &ui::MouseDownEvent, w, cx| {
+                                cx.stop_propagation();
+                                this.finish_record_edit(Some(w), cx);
+                                this.open_database_record_sheet(&block, &row, cx);
+                            }),
+                        );
+                } else {
+                    btn = btn.text_color(palette.placeholder);
+                }
+                nav = nav.child(btn.snapshot(
+                    if idx == 0 {
+                        "overlay.database_record_sheet.previous"
+                    } else {
+                        "overlay.database_record_sheet.next"
+                    },
+                    Some("overlay.database_record_sheet"),
+                ));
+            }
+            header = header.child(nav);
+        }
         let grabber = div()
             .id("db-record-sheet-grabber")
             .w_full()
@@ -512,10 +667,15 @@ impl PlaygroundView {
                 MouseButton::Left,
                 cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.commit_record_title_edit(Some(window), cx);
+                    this.finish_record_edit(Some(window), cx);
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &ui::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &ui::MouseMoveEvent, w, cx| {
+                if this.database_drag.is_some() && this.database_authoring_mouse_move(event, w, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 let start_y = this
                     .database_record_sheet
                     .as_ref()
@@ -532,7 +692,11 @@ impl PlaygroundView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event: &ui::MouseUpEvent, _, cx| {
+                cx.listener(|this, event: &ui::MouseUpEvent, w, cx| {
+                    if this.database_drag.is_some() && this.database_authoring_mouse_up(w, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if let Some(y0) = this
                         .database_record_sheet
                         .as_mut()
@@ -588,12 +752,31 @@ impl PlaygroundView {
                     }
                 }),
             )
+            .on_mouse_move(cx.listener(|this, event: &ui::MouseMoveEvent, w, cx| {
+                if this.database_drag.is_some() && this.database_authoring_mouse_move(event, w, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &ui::MouseUpEvent, w, cx| {
+                    if this.database_drag.is_some() && this.database_authoring_mouse_up(w, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.close_database_record_sheet(cx);
             }))
             .child(sheet_el)
-            .children(self.record_title_edit_elements(palette, window, cx));
+            .children(self.record_title_edit_elements(palette, window, cx))
+            .children(self.flow_layout().and_then(|layout| {
+                let picker = self.record_picker_elements(&layout, window, cx);
+                (!picker.is_empty())
+                    .then(|| ui::deferred(div().absolute().inset_0().children(picker)))
+            }));
 
         Some(scrim.into_any_element())
     }

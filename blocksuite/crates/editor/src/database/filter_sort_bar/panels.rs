@@ -8,8 +8,8 @@ use crate::{
 };
 
 use super::{
-    ActiveToolbarPanel, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabasePrim, DbRenderCtx,
-    parse_sort_rules,
+    ActiveToolbarPanel, COLUMN_TYPES, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabasePrim,
+    DbRenderCtx, parse_sort_rules,
 };
 
 pub(super) fn column_name_for<'a>(view_cols: &'a [DatabaseColumn], col_id: &'a str) -> &'a str {
@@ -68,191 +68,206 @@ pub(super) fn toolbar_buttons<'a>(
         view.group_by.is_some(),
         DatabaseAuthoringHitKind::ToolbarToggleGroupBy,
     ));
+    out.push((
+        ActiveToolbarPanel::Properties,
+        "Properties".into(),
+        false,
+        DatabaseAuthoringHitKind::ToolbarProperties,
+    ));
     out
 }
 
-pub(super) fn render_sort_panel_at(
+pub(super) fn render_column_list(
     ctx: &DbRenderCtx<'_>,
     view: &DatabaseView,
-    panel_rect: FlowRect,
+    panel: ActiveToolbarPanel,
+    rect: FlowRect,
     prims: &mut Vec<DatabasePrim>,
     hits: &mut Vec<DatabaseAuthoringHit>,
 ) {
-    let sort_rules = parse_sort_rules(view.sort.as_ref());
+    use DatabaseAuthoringHitKind as Hit;
     prims.push(DatabasePrim::Quad {
-        rect: panel_rect,
-        fill: Some(ctx.palette.background),
+        rect,
+        fill: Some(ctx.palette.panel),
         border: Some(ctx.palette.border),
         radius: 8.0,
         dashed: false,
     });
-    let mut py = panel_rect.y + 8.0;
+    let title = match panel {
+        ActiveToolbarPanel::Properties => "Properties",
+        ActiveToolbarPanel::NewView => "New view",
+        ActiveToolbarPanel::NewProperty => "Add property",
+        ActiveToolbarPanel::GroupBy => "Group by",
+        _ => "Sort by column",
+    };
+    let style = InlineStyle::new(
+        FONT_SANS,
+        TYPOGRAPHY.font_xs_px + 1.0,
+        500.0,
+        ctx.palette.text_primary,
+    );
     prims.push(ctx.single_line_clipped(
-        "Sort by column",
-        InlineStyle::new(
-            FONT_SANS,
-            TYPOGRAPHY.font_xs_px,
-            600.0,
-            ctx.palette.text_secondary,
-        ),
-        panel_rect.x + 10.0,
-        py,
-        panel_rect.w - 20.0,
-        18.0,
+        title,
+        style.clone(),
+        rect.x + 12.0,
+        rect.y + 4.0,
+        rect.w - 24.0,
+        24.0,
         InlineAlign::Left,
     ));
-    py += 22.0;
-
-    for col in ctx.data.columns.iter().take(8) {
-        let active = sort_rules.iter().find(|r| r.column_id == col.id);
-        let row_rect = FlowRect::new(panel_rect.x + 6.0, py, panel_rect.w - 12.0, 24.0);
-        if active.is_some() {
-            prims.push(DatabasePrim::Quad {
-                rect: row_rect,
-                fill: Some(ctx.palette.brand.opacity(0.1)),
-                border: None,
-                radius: 4.0,
-                dashed: false,
-            });
+    let top = rect.y + 30.0;
+    let count = super::panel_row_count(ctx.data.columns.len(), panel);
+    let max_scroll = (count as f32 * 28.0 - (rect.h - 36.0)).max(0.0);
+    let scroll = ctx
+        .ui_state
+        .authoring
+        .toolbar_scroll_y
+        .clamp(0.0, max_scroll);
+    let mut button = |index: usize, x: f32, width: f32, label: &str, kind: Hit| {
+        let y = top + index as f32 * 28.0 - scroll;
+        let y1 = y.max(top);
+        let y2 = (y + 28.0).min(rect.bottom() - 6.0);
+        if y2 <= y1 {
+            return;
         }
-        let suffix = match active {
-            Some(r) if r.desc => " ↓",
-            Some(_) => " ↑",
-            None => "",
-        };
-        prims.push(ctx.single_line_clipped(
-            &format!("{}{suffix}", col.name),
-            InlineStyle::new(
-                FONT_SANS,
-                TYPOGRAPHY.font_xs_px,
-                if active.is_some() { 600.0 } else { 400.0 },
-                if active.is_some() {
-                    ctx.palette.brand
-                } else {
-                    ctx.palette.text_primary
-                },
-            ),
-            row_rect.x + 8.0,
-            row_rect.y,
-            row_rect.w - 16.0,
-            row_rect.h,
-            InlineAlign::Left,
-        ));
+        let visible = FlowRect::new(x, y1, width, y2 - y1);
+        let (_, layout) = ctx.truncate_text(label, style.clone(), (width - 8.0).max(1.0), 28.0);
+        prims.push(DatabasePrim::Text {
+            x: x + 4.0,
+            y,
+            layout,
+            clip: Some(visible),
+        });
         hits.push(DatabaseAuthoringHit {
-            rect: row_rect,
-            kind: DatabaseAuthoringHitKind::ToolbarAddOrFlipSort {
-                column_id: col.id.clone(),
-            },
+            rect: visible,
+            kind,
             scrolls_x: false,
         });
-        py += 26.0;
-    }
-}
-
-pub(super) fn render_group_by_panel_at(
-    ctx: &DbRenderCtx<'_>,
-    view: &DatabaseView,
-    panel_rect: FlowRect,
-    prims: &mut Vec<DatabasePrim>,
-    hits: &mut Vec<DatabaseAuthoringHit>,
-) {
-    let cur_gb = view.group_by.as_ref().map(|g| g.column_id.as_str());
-    prims.push(DatabasePrim::Quad {
-        rect: panel_rect,
-        fill: Some(ctx.palette.background),
-        border: Some(ctx.palette.border),
-        radius: 8.0,
-        dashed: false,
-    });
-    let mut py = panel_rect.y + 8.0;
-    prims.push(ctx.single_line_clipped(
-        "Group by",
-        InlineStyle::new(
-            FONT_SANS,
-            TYPOGRAPHY.font_xs_px,
-            600.0,
-            ctx.palette.text_secondary,
-        ),
-        panel_rect.x + 10.0,
-        py,
-        panel_rect.w - 20.0,
-        18.0,
-        InlineAlign::Left,
-    ));
-    py += 22.0;
-
-    let none_rect = FlowRect::new(panel_rect.x + 6.0, py, panel_rect.w - 12.0, 24.0);
-    if cur_gb.is_none() {
-        prims.push(DatabasePrim::Quad {
-            rect: none_rect,
-            fill: Some(ctx.palette.brand.opacity(0.1)),
-            border: None,
-            radius: 4.0,
-            dashed: false,
-        });
-    }
-    prims.push(ctx.single_line_clipped(
-        "None",
-        InlineStyle::new(
-            FONT_SANS,
-            TYPOGRAPHY.font_xs_px,
-            if cur_gb.is_none() { 600.0 } else { 400.0 },
-            if cur_gb.is_none() {
-                ctx.palette.brand
-            } else {
-                ctx.palette.text_primary
-            },
-        ),
-        none_rect.x + 8.0,
-        none_rect.y,
-        none_rect.w - 16.0,
-        none_rect.h,
-        InlineAlign::Left,
-    ));
-    hits.push(DatabaseAuthoringHit {
-        rect: none_rect,
-        kind: DatabaseAuthoringHitKind::ToolbarSetGroupBy { column_id: None },
-        scrolls_x: false,
-    });
-    py += 26.0;
-
-    for col in ctx.data.columns.iter().take(8) {
-        let active = cur_gb == Some(col.id.as_str());
-        let row_rect = FlowRect::new(panel_rect.x + 6.0, py, panel_rect.w - 12.0, 24.0);
-        if active {
-            prims.push(DatabasePrim::Quad {
-                rect: row_rect,
-                fill: Some(ctx.palette.brand.opacity(0.1)),
-                border: None,
-                radius: 4.0,
-                dashed: false,
-            });
-        }
-        prims.push(ctx.single_line_clipped(
-            &col.name,
-            InlineStyle::new(
-                FONT_SANS,
-                TYPOGRAPHY.font_xs_px,
-                if active { 600.0 } else { 400.0 },
-                if active {
-                    ctx.palette.brand
-                } else {
-                    ctx.palette.text_primary
+    };
+    let x = rect.x + 8.0;
+    let w = rect.w - 16.0;
+    if panel == ActiveToolbarPanel::NewProperty {
+        for (i, (id, label)) in COLUMN_TYPES
+            .iter()
+            .filter(|(id, _)| *id != "title")
+            .enumerate()
+        {
+            button(
+                i,
+                x,
+                w,
+                label,
+                Hit::CreateProperty {
+                    column_type: (*id).into(),
                 },
-            ),
-            row_rect.x + 8.0,
-            row_rect.y,
-            row_rect.w - 16.0,
-            row_rect.h,
-            InlineAlign::Left,
-        ));
-        hits.push(DatabaseAuthoringHit {
-            rect: row_rect,
-            kind: DatabaseAuthoringHitKind::ToolbarSetGroupBy {
-                column_id: Some(col.id.clone()),
-            },
-            scrolls_x: false,
+            );
+        }
+        return;
+    }
+    if panel == ActiveToolbarPanel::NewView {
+        for (i, (label, mode)) in [
+            ("Table", DatabaseViewMode::Table),
+            ("Kanban", DatabaseViewMode::Kanban),
+            ("Calendar", DatabaseViewMode::Calendar),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            button(i, x, w, label, Hit::CreateView { mode });
+        }
+        return;
+    }
+    let mut columns: Vec<_> = ctx.data.columns.iter().collect();
+    if panel == ActiveToolbarPanel::Properties {
+        columns.sort_by_key(|c| {
+            view.columns
+                .iter()
+                .position(|vc| vc.id == c.id)
+                .unwrap_or(usize::MAX)
         });
-        py += 26.0;
+    }
+    let sort = parse_sort_rules(view.sort.as_ref());
+    let group = view.group_by.as_ref().map(|g| &g.column_id);
+    if panel == ActiveToolbarPanel::GroupBy {
+        button(
+            0,
+            x,
+            w,
+            if group.is_none() { "✓ None" } else { "None" },
+            Hit::ToolbarSetGroupBy { column_id: None },
+        );
+    }
+    for (i, col) in columns.iter().enumerate() {
+        let id = &col.id;
+        match panel {
+            ActiveToolbarPanel::Properties => {
+                let hidden = view
+                    .columns
+                    .iter()
+                    .any(|c| c.id == *id && c.hide == Some(true));
+                let label = format!("{} {}", if hidden { "□" } else { "☑" }, col.name);
+                button(
+                    i,
+                    x,
+                    w - 56.0,
+                    &label,
+                    Hit::SetColumnHidden {
+                        column_id: id.clone(),
+                        hidden: !hidden,
+                    },
+                );
+                if i > 0 {
+                    button(
+                        i,
+                        x + w - 56.0,
+                        28.0,
+                        "↑",
+                        Hit::ReorderProperty {
+                            column_id: id.clone(),
+                            to_index: i - 1,
+                        },
+                    );
+                }
+                if i + 1 < columns.len() {
+                    button(
+                        i,
+                        x + w - 28.0,
+                        28.0,
+                        "↓",
+                        Hit::ReorderProperty {
+                            column_id: id.clone(),
+                            to_index: i + 1,
+                        },
+                    );
+                }
+            }
+            ActiveToolbarPanel::GroupBy => {
+                let label = format!("{}{}", if group == Some(id) { "✓ " } else { "" }, col.name);
+                button(
+                    i + 1,
+                    x,
+                    w,
+                    &label,
+                    Hit::ToolbarSetGroupBy {
+                        column_id: Some(id.clone()),
+                    },
+                );
+            }
+            _ => {
+                let suffix = sort
+                    .iter()
+                    .find(|r| r.column_id == *id)
+                    .map_or("", |r| if r.desc { " ↓" } else { " ↑" });
+                button(
+                    i,
+                    x,
+                    w,
+                    &format!("{}{suffix}", col.name),
+                    Hit::ToolbarAddOrFlipSort {
+                        column_id: id.clone(),
+                    },
+                );
+            }
+        }
     }
 }

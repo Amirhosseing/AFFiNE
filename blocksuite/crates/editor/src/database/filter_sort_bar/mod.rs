@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{
-    InlineAxis,
+    COLUMN_TYPES, InlineAxis,
     authoring::{ActiveToolbarPanel, DatabaseAuthoringHit, DatabaseAuthoringHitKind},
     cell_editor::parse_date_input_ms,
     format_database_date,
@@ -391,14 +391,10 @@ pub(super) fn measure_toolbar_panel_size(
             let rows_h = existing.len().min(5) as f32 * 24.0;
             (310.0, 96.0 + extra_chips_h + rows_h)
         }
-        ActiveToolbarPanel::Sort => {
-            let count = ctx.data.columns.len().min(8);
-            (228.0, 34.0 + count as f32 * 26.0 + 10.0)
-        }
-        ActiveToolbarPanel::GroupBy => {
-            let count = ctx.data.columns.len().min(8);
-            (228.0, 34.0 + (count + 1) as f32 * 26.0 + 10.0)
-        }
+        _ => (
+            248.0,
+            (36.0 + 28.0 * panel_row_count(ctx.data.columns.len(), panel) as f32).min(360.0),
+        ),
     }
 }
 
@@ -414,12 +410,8 @@ pub(super) fn render_toolbar_panel_at(
 ) -> Option<FlowRect> {
     match panel {
         ActiveToolbarPanel::Filter => render_filter_panel_at(ctx, view, panel_rect, prims, hits),
-        ActiveToolbarPanel::Sort => {
-            panels::render_sort_panel_at(ctx, view, panel_rect, prims, hits);
-            None
-        }
-        ActiveToolbarPanel::GroupBy => {
-            panels::render_group_by_panel_at(ctx, view, panel_rect, prims, hits);
+        _ => {
+            panels::render_column_list(ctx, view, panel, panel_rect, prims, hits);
             None
         }
     }
@@ -709,4 +701,13 @@ fn render_filter_panel_at(
     }
 
     input_rect_out
+}
+
+pub fn panel_row_count(cols: usize, panel: ActiveToolbarPanel) -> usize {
+    match panel {
+        ActiveToolbarPanel::NewView => 3,
+        ActiveToolbarPanel::NewProperty => COLUMN_TYPES.len() - 1,
+        ActiveToolbarPanel::GroupBy => cols + 1,
+        _ => cols,
+    }
 }

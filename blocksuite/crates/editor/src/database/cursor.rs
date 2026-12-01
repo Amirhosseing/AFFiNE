@@ -74,6 +74,11 @@ pub fn database_authoring_hit_cursor(
         | DatabaseAuthoringHitKind::OpenRowPeek { .. }
         | DatabaseAuthoringHitKind::SwitchView { .. } => CursorStyle::PointingHand,
         DatabaseAuthoringHitKind::AddColumn
+        | DatabaseAuthoringHitKind::CreateProperty { .. }
+        | DatabaseAuthoringHitKind::ToolbarProperties
+        | DatabaseAuthoringHitKind::SetColumnHidden { .. }
+        | DatabaseAuthoringHitKind::ReorderProperty { .. }
+        | DatabaseAuthoringHitKind::CreateView { .. }
         | DatabaseAuthoringHitKind::AddView
         | DatabaseAuthoringHitKind::OpenColumnMenu { .. }
         | DatabaseAuthoringHitKind::OpenRowMenu { .. }
@@ -91,6 +96,8 @@ pub fn database_authoring_hit_cursor(
         | DatabaseAuthoringHitKind::ColumnMenuDelete { .. }
         | DatabaseAuthoringHitKind::SelectToggleOption { .. }
         | DatabaseAuthoringHitKind::SelectCreateOption { .. }
+        | DatabaseAuthoringHitKind::SelectOptionMenu { .. }
+        | DatabaseAuthoringHitKind::SelectSaveOption { .. }
         | DatabaseAuthoringHitKind::SelectDeleteOption { .. }
         | DatabaseAuthoringHitKind::ToolbarToggleFilter
         | DatabaseAuthoringHitKind::ToolbarToggleSort
@@ -108,7 +115,7 @@ pub fn database_authoring_hit_cursor(
         | DatabaseAuthoringHitKind::KanbanAddRowAtStart { .. }
         | DatabaseAuthoringHitKind::KanbanLaneMenu { .. }
         | DatabaseAuthoringHitKind::KanbanLaneMenuAddCard { .. }
-        | DatabaseAuthoringHitKind::KanbanLaneMenuDeleteGroup { .. }
+        | DatabaseAuthoringHitKind::KanbanLaneCards { .. }
         | DatabaseAuthoringHitKind::CalendarAddRowOnDay { .. } => {
             if readonly {
                 CursorStyle::Arrow

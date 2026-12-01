@@ -17,8 +17,8 @@ use super::{
     AuthoringActionResult, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseFlowState,
     DatabasePrim,
     authoring::resolve_active_view,
-    authoring_dispatch::fresh_database_id,
-    calendar_edit::{local_wall_ms_to_utc_ms, resolve_calendar_date_columns},
+    authoring_id::fresh_database_id,
+    calendar_edit::{resolve_calendar_date_columns, timestamp_on_day},
     group::UNGROUPS_KEY,
     render::DbRenderCtx,
     resolve_effective_group_by,
@@ -185,24 +185,6 @@ pub(super) fn render_row_menu_at(
     }
 }
 
-fn resolve_lane_delete_option(
-    data: &DatabaseData,
-    column_id: &str,
-    bucket_key: &str,
-) -> Option<String> {
-    if bucket_key == UNGROUPS_KEY {
-        return None;
-    }
-    let col = data.columns.iter().find(|c| c.id == column_id)?;
-    if !matches!(col.column_type.as_str(), "select" | "multi-select") {
-        return None;
-    }
-    col.select_options()
-        .into_iter()
-        .find(|opt| opt.id == bucket_key)
-        .map(|opt| opt.id)
-}
-
 fn resolve_lane_seed_value(
     data: &DatabaseData,
     column_id: &str,
@@ -220,15 +202,13 @@ fn resolve_lane_seed_value(
     }
 }
 
-pub(super) fn measure_lane_menu_size(ctx: &DbRenderCtx<'_>, menu: &LaneMenuState) -> (f32, f32) {
-    let has_delete =
-        resolve_lane_delete_option(ctx.data, &menu.column_id, &menu.bucket_key).is_some();
-    let h = if has_delete {
-        ROW_MENU_PAD * 2.0 + 2.0 * ROW_MENU_ITEM_H + 5.0
+pub(super) fn measure_lane_menu_size(menu: &LaneMenuState) -> (f32, f32) {
+    let rows = if menu.bucket_key == UNGROUPS_KEY {
+        2.0
     } else {
-        ROW_MENU_PAD * 2.0 + ROW_MENU_ITEM_H
+        3.0
     };
-    (ROW_MENU_W, h)
+    (ROW_MENU_W, ROW_MENU_PAD * 2.0 + rows * ROW_MENU_ITEM_H)
 }
 
 pub(super) fn render_lane_menu_at(
@@ -261,32 +241,45 @@ pub(super) fn render_lane_menu_at(
         hits,
     );
     y += ROW_MENU_ITEM_H;
-    if let Some(option_id) = resolve_lane_delete_option(ctx.data, &menu.column_id, &menu.bucket_key)
-    {
-        prims.push(DbRenderCtx::hairline(
-            FlowRect::new(
-                menu_rect.x + 6.0,
-                y + 2.0,
-                (menu_rect.w - 12.0).max(1.0),
-                1.0,
-            ),
-            ctx.palette.border,
-        ));
-        y += 5.0;
+    let Some(group) = resolve_effective_group_by(ctx.view, ctx.data) else {
+        return;
+    };
+    let buckets = super::group_view_rows_with_titles(
+        ctx.rows,
+        ctx.view,
+        &group,
+        ctx.data,
+        ctx.now_ms,
+        ctx.offset_at_ms,
+        ctx.page_titles,
+    );
+    let rows: Vec<String> = buckets
+        .into_iter()
+        .find(|b| b.key == menu.bucket_key)
+        .into_iter()
+        .flat_map(|b| b.rows)
+        .map(|r| r.row_id)
+        .collect();
+    for (label, delete) in [("Ungroup", false), ("Delete Cards", true)] {
+        if !delete && menu.bucket_key == UNGROUPS_KEY {
+            continue;
+        }
         push_menu_item(
             ctx,
             menu_rect,
             y,
-            "Delete Group",
-            IconPaint::from_def(&ui_tokens::icons::DELETE),
-            DatabaseAuthoringHitKind::KanbanLaneMenuDeleteGroup {
+            label,
+            IconPaint::named(if delete { "DeleteIcon" } else { "GroupByIcon" }),
+            DatabaseAuthoringHitKind::KanbanLaneCards {
                 column_id: menu.column_id.clone(),
-                option_id,
+                rows: rows.clone(),
+                delete,
             },
-            true,
+            delete,
             prims,
             hits,
         );
+        y += ROW_MENU_ITEM_H;
     }
 }
 
@@ -428,7 +421,7 @@ pub(super) fn handle_row_menu_action(
     }
 }
 
-/// Handle Kanban lane header `…` menu open and actions (`Insert Card`, `Delete Group`).
+/// Handle Kanban lane header `…` menu open and actions.
 pub(super) fn handle_lane_menu_action(
     page: &mut PageDocSession,
     flow_state: &mut DatabaseFlowState,
@@ -474,12 +467,27 @@ pub(super) fn handle_lane_menu_action(
                 now_ms,
             )
         }
-        DatabaseAuthoringHitKind::KanbanLaneMenuDeleteGroup {
+        DatabaseAuthoringHitKind::KanbanLaneCards {
             column_id,
-            option_id,
+            rows,
+            delete,
         } => {
-            let commit =
-                page.delete_database_select_option(block_id, column_id, option_id, now_ms)?;
+            let commit = page.structural_edit(now_ms, |page| {
+                for row in rows {
+                    if *delete {
+                        page.delete_database_row(block_id, row, now_ms)?;
+                    } else {
+                        page.set_database_cell_value(
+                            block_id,
+                            row,
+                            column_id,
+                            DatabaseCellSpec::Null,
+                            now_ms,
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
             flow_state.authoring_mut(block_id).dismiss_popovers();
             Ok(AuthoringActionResult {
                 handled: true,
@@ -530,17 +538,10 @@ pub fn resize_calendar_event_day(
     } else {
         (cur_start_ms, cur_end_ms)
     };
-    let moved_local_ms =
-        moved_ms.saturating_add(i64::from(offset_at_ms(moved_ms)).saturating_mul(60_000));
-    if moved_local_ms.div_euclid(86_400_000) == target_day {
+    let new_moved_ms = timestamp_on_day(moved_ms, target_day, offset_at_ms);
+    if new_moved_ms == moved_ms {
         return Ok(false);
     }
-    let new_moved_ms = local_wall_ms_to_utc_ms(
-        target_day
-            .saturating_mul(86_400_000)
-            .saturating_add(moved_local_ms.rem_euclid(86_400_000)),
-        offset_at_ms,
-    );
     let (new_start_ms, new_end_ms) = if is_end {
         (kept_ms, new_moved_ms)
     } else {
@@ -565,6 +566,7 @@ pub(super) fn handle_add_view(
     flow_state: &mut DatabaseFlowState,
     block_id: &str,
     data: &DatabaseData,
+    mode: &blocksuite_playground_doc::read::DatabaseViewMode,
     now_ms: u64,
 ) -> DocResult<AuthoringActionResult> {
     let idx = data.views.len() + 1;
@@ -574,14 +576,44 @@ pub(super) fn handle_add_view(
         .iter()
         .find(|c| c.column_type == "title")
         .map_or("title", |c| c.id.as_str());
-    let view_json = serde_json::json!({
+    use blocksuite_playground_doc::read::DatabaseViewMode;
+    let label = match mode {
+        DatabaseViewMode::Table => "Table",
+        DatabaseViewMode::Kanban => "Kanban",
+        DatabaseViewMode::Calendar => "Calendar",
+        DatabaseViewMode::Unknown(_) => {
+            return Ok(AuthoringActionResult {
+                handled: false,
+                doc_mutated: false,
+            });
+        }
+    };
+    let mut view_json = serde_json::json!({
         "id": view_id,
-        "name": format!("Table {idx}"),
-        "mode": "table",
+        "name": format!("{label} {idx}"),
+        "mode": mode.as_str(),
         "columns": [],
         "filter": { "type": "group", "op": "and", "conditions": [] },
         "header": { "titleColumn": title_col_id, "iconColumn": "type" },
     });
+    if mode.as_str() == "calendar" {
+        let dates: Vec<_> = data
+            .columns
+            .iter()
+            .filter(|c| c.column_type == "date")
+            .take(2)
+            .collect();
+        view_json["date"] = serde_json::json!({"startColumnId": dates.first().map(|c| &c.id), "endColumnId": dates.get(1).map(|c| &c.id)});
+    } else if mode.as_str() == "kanban"
+        && let Some(col) = data
+            .columns
+            .iter()
+            .find(|c| matches!(c.column_type.as_str(), "select" | "multi-select"))
+            .or_else(|| data.columns.first())
+    {
+        view_json["groupBy"] =
+            serde_json::json!({"type":"groupBy", "columnId":col.id,"name":col.column_type});
+    }
     let commit = page.add_database_view(block_id, view_json, now_ms)?;
     if commit.is_some() {
         flow_state.set_active_view(block_id, view_id);

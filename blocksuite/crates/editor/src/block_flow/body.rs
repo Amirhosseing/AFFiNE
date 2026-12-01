@@ -343,6 +343,14 @@ impl BlockBody {
                 for (_, prim) in prims().filter(|(idx, prim)| fixed(*idx, prim)) {
                     self.paint_single_prim(prim, origin, state, window, cx);
                 }
+                if let Some(frozen) = crate::database::frozen_table_area(scroll_cfg.area) {
+                    window.with_local_paint_mask(
+                        ui::ContentMask {
+                            bounds: frozen.bounds(origin),
+                        },
+                        |window| self.paint_prims(origin, state, window, cx),
+                    );
+                }
                 window.with_local_paint_mask(ui::ContentMask { bounds }, |window| {
                     for (_, prim) in prims().filter(|(idx, prim)| !fixed(*idx, prim)) {
                         self.paint_single_prim(prim, shifted, state, window, cx);
@@ -356,7 +364,7 @@ impl BlockBody {
 
     /// Paint everything but the caption slot, so a canvas block can clip its content to its
     /// frame and place the caption with [`Self::paint_caption`].
-    pub(crate) fn paint_content(
+    pub fn paint_content(
         &self,
         origin: Point<Pixels>,
         state: BlockPaint,

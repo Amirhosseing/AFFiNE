@@ -17,8 +17,9 @@ use super::{
     DatabaseUiState,
     authoring::{DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabasePopoverAnchor},
     column_ops, eval_database_filter_with_titles, filter_sort_bar,
-    render::{DatabasePrim, DbRenderCtx, tab_label_for},
+    render::{DatabasePrim, DbRenderCtx},
     select_popover, sort_database_rows_with_titles,
+    view_tabs::tab_label_for,
 };
 
 /// Screen-space geometry, paint primitives, and hit targets for an active database popover.
@@ -28,6 +29,7 @@ pub struct DatabasePopoverOverlay {
     pub bounds: FlowRect,
     /// Optional floating submenu bounds in screen space (e.g. column type submenu).
     pub submenu_bounds: Option<FlowRect>,
+    submenu_hit_start: usize,
     /// Paint primitives in screen space (absolute window coordinates).
     pub prims: Vec<DatabasePrim>,
     /// Interactive hit targets in screen space.
@@ -37,7 +39,34 @@ pub struct DatabasePopoverOverlay {
     pub text_input_rect: Option<FlowRect>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopoverTarget {
+    Item(usize),
+    Input,
+    Background,
+}
+
 impl DatabasePopoverOverlay {
+    /// Pick only within the topmost panel under the pointer, including its padding.
+    pub fn target_at(&self, x: f32, y: f32) -> Option<PopoverTarget> {
+        let submenu = self.submenu_bounds.is_some_and(|rect| rect.contains(x, y));
+        if !submenu && !self.bounds.contains(x, y) {
+            return None;
+        }
+        let range = if submenu {
+            self.submenu_hit_start..self.hits.len()
+        } else {
+            0..self.submenu_hit_start
+        };
+        if let Some(index) = range.rev().find(|&i| self.hits[i].rect.contains(x, y)) {
+            return Some(PopoverTarget::Item(index));
+        }
+        if !submenu && self.text_input_rect.is_some_and(|rect| rect.contains(x, y)) {
+            return Some(PopoverTarget::Input);
+        }
+        Some(PopoverTarget::Background)
+    }
+
     /// Whether `(x, y)` in screen coordinates falls inside this popover or its open submenu.
     pub fn contains(&self, x: f32, y: f32) -> bool {
         self.bounds.contains(x, y) || self.submenu_bounds.is_some_and(|r| r.contains(x, y))
@@ -182,7 +211,7 @@ pub fn layout_database_popover_overlay(
         super::row_ops::render_row_menu_at(&ctx, menu, placed.rect, &mut prims, &mut hits);
         (placed.rect, None, None)
     } else if !mobile_readonly && let Some(menu) = &auth.lane_menu {
-        let size = super::row_ops::measure_lane_menu_size(&ctx, menu);
+        let size = super::row_ops::measure_lane_menu_size(menu);
         let placed = place_popover(
             anchor_screen,
             size,
@@ -260,7 +289,8 @@ pub fn layout_database_popover_overlay(
 
     Some(DatabasePopoverOverlay {
         bounds,
-        submenu_bounds,
+        submenu_bounds: submenu_bounds.map(|(rect, _)| rect),
+        submenu_hit_start: submenu_bounds.map_or(hits.len(), |(_, start)| start),
         prims,
         hits,
         text_input_rect,

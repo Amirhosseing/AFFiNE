@@ -204,6 +204,14 @@ impl PlaygroundView {
         ))
     }
 
+    pub(super) fn table_rect_scrolls(&self, block_id: &str, rect: FlowRect) -> bool {
+        self.flow_layout()
+            .and_then(|l| l.block(block_id).and_then(|b| b.body.code_scroll))
+            .is_none_or(|cs| {
+                cs.area.x <= 8.0 || rect.x >= cs.area.x || rect.right() > cs.area.x + 4.0
+            })
+    }
+
     /// Convert a block-local database rect to screen space and clip horizontally to the visible
     /// bounds of `block_id` (`[column_x + block.x, column_x + block.x + block.body.width]`).
     pub(crate) fn database_clipped_local_rect_to_screen(
@@ -219,7 +227,7 @@ impl PlaygroundView {
         let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
         let (vis_left, vis_right) = if let Some(cs) = block.body.code_scroll {
             (
-                geom.column_x + block.x + cs.area.x,
+                geom.column_x + block.x + if scrolls_x { cs.area.x } else { 8.0 },
                 geom.column_x + block.x + cs.area.right(),
             )
         } else {
@@ -296,6 +304,24 @@ impl PlaygroundView {
         if matches!(session.target, DatabaseInlineTarget::RecordTitle { .. }) {
             return self.record_title_screen_box(w);
         }
+        if self.database_record_sheet.is_some() {
+            match &session.target {
+                DatabaseInlineTarget::RecordBody { child_id, .. } => {
+                    return Some((
+                        self.record_value_rect(super::RecordSlot::Note(child_id), w)?,
+                        (14.0, 400.0),
+                    ));
+                }
+                DatabaseInlineTarget::ScalarCell { column_id, .. }
+                | DatabaseInlineTarget::LiveRichCell { column_id, .. } => {
+                    return Some((
+                        self.record_value_rect(super::RecordSlot::Field(column_id), w)?,
+                        (14.0, 400.0),
+                    ));
+                }
+                _ => {}
+            }
+        }
         let layout = self.flow_layout()?;
         if session.target.is_popover_field() {
             let (_, overlay) = self.database_popover_overlay(&layout, w)?;
@@ -304,22 +330,12 @@ impl PlaygroundView {
         let block_id = session.target.block_id();
         let block = layout.block(block_id)?;
         let (cell_rect, scrolls_x) = self.resolve_active_cell_local_rect(session)?;
-        let scroll_x = if scrolls_x {
-            block
-                .body
-                .code_scroll
-                .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs))
+        let rect = if scrolls_x && block.body.code_scroll.is_some() {
+            self.database_clipped_local_rect_to_screen(block_id, cell_rect, true, w)?
         } else {
-            0.0
+            self.database_local_rect_to_screen(block_id, cell_rect, scrolls_x, w)?
         };
-        let (origin, canvas_size) = self.canvas_rect(w);
-        let geom = self.current_page_geometry(f32::from(canvas_size.width));
-        let screen_x = f32::from(origin.x) + geom.column_x + block.x + cell_rect.x - scroll_x;
-        let screen_y = f32::from(origin.y) + block.y + cell_rect.y - self.scroll_y;
-        Some((
-            FlowRect::new(screen_x, screen_y, cell_rect.w, cell_rect.h),
-            inline_cell_font(&session.target, cell_rect.h),
-        ))
+        Some((rect, inline_cell_font(&session.target, cell_rect.h)))
     }
 
     /// Map a screen-space click inside the active database inline input to its UTF-16 offset.
@@ -329,7 +345,7 @@ impl PlaygroundView {
         w: &Window,
     ) -> Option<usize> {
         let session = self.database_input.as_ref()?;
-        if !session.target.is_popover_field() {
+        if self.database_record_sheet.is_none() && !session.target.is_popover_field() {
             let block_id = session.target.block_id();
             let target_ids = match &session.target {
                 DatabaseInlineTarget::LiveRichCell {
@@ -411,7 +427,7 @@ impl PlaygroundView {
         w: &Window,
     ) -> Option<Bounds<Pixels>> {
         let session = self.database_input.as_ref()?;
-        if !session.target.is_popover_field() {
+        if self.database_record_sheet.is_none() && !session.target.is_popover_field() {
             let block_id = session.target.block_id();
             if let Some(layout) = self.flow_layout()
                 && let Some(block) = layout.block(block_id)

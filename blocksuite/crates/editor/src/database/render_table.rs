@@ -33,6 +33,7 @@ const PAD_X: f32 = 8.0;
 pub(super) fn render_table_view(
     ctx: &DbRenderCtx<'_>,
     top_y: f32,
+    frozen_width: &mut f32,
 ) -> (
     f32,
     f32,
@@ -352,6 +353,21 @@ pub(super) fn render_table_view(
     }
 
     let max_scroll_x = (total_table_w + 2.0 * PAD_X - ctx.width).max(0.0).ceil();
+    if max_scroll_x > 0.0
+        && !ctx.direction.is_rtl()
+        && !ctx.form_factor.is_touch_form_factor()
+        && let Some(first) = cols.first()
+        && (first.col_type == "title"
+            || ctx
+                .view
+                .header
+                .as_ref()
+                .and_then(|h| h.title_column.as_deref())
+                == Some(&first.id))
+        && ctx.width - first.width > 100.0
+    {
+        *frozen_width = first.width;
+    }
     (
         y - top_y,
         max_scroll_x,

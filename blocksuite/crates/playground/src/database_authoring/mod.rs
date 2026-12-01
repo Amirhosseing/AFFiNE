@@ -13,6 +13,7 @@ mod paint;
 mod paint_dnd;
 mod paint_hover;
 mod pointer;
+mod popover_layout;
 mod record_title;
 #[cfg(test)]
 mod tests;
@@ -58,6 +59,45 @@ use blocksuite_playground_doc::read::{BlockContent, DatabaseData};
 use ui::{Context, Window};
 
 use crate::PlaygroundView;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordParagraph {
+    Draft(String),
+    Existing(String),
+}
+
+impl RecordParagraph {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::Draft(id) | Self::Existing(id) => id,
+        }
+    }
+
+    pub(crate) fn text<'a>(
+        &self,
+        row: &'a blocksuite_playground_doc::read::BlockNode,
+    ) -> Option<&'a str> {
+        match self {
+            Self::Draft(_) => Some(""),
+            Self::Existing(id) => row
+                .children
+                .iter()
+                .find(|n| n.id == *id)
+                .and_then(|n| match &n.content {
+                    BlockContent::Paragraph { text, .. } | BlockContent::List { text, .. } => {
+                        Some(text.plain.as_str())
+                    }
+                    _ => None,
+                }),
+        }
+    }
+}
+
+pub(crate) enum RecordSlot<'a> {
+    Field(&'a str),
+    Note(&'a str),
+    AddProperty,
+}
 
 impl PlaygroundView {
     /// Unified read-only gate for all `affine:database` write and authoring controls:
@@ -352,38 +392,37 @@ impl PlaygroundView {
                         cx,
                     );
                 }
-                let (span_days, event_title) = self
-                    .database_snapshot_data(block_id)
-                    .map(|db| {
-                        let active_view = self
-                            .flow
-                            .database_state
-                            .state_for(block_id)
-                            .active_view_id
-                            .clone();
-                        let span =
-                            dnd::calendar_event_span_days(&db, active_view.as_deref(), row_id);
-                        let title = db
-                            .rows
-                            .iter()
-                            .find(|r| r.row_id == *row_id)
-                            .map(|r| {
-                                blocksuite_editor::database::resolve_rich_text_plain(
-                                    &r.title,
-                                    &self.page_titles,
-                                )
-                            })
-                            .filter(|t| !t.trim().is_empty())
-                            .unwrap_or_else(|| "Event".to_string());
-                        (span, title)
+                let origin_day = self
+                    .calendar_event_range(block_id, row_id)
+                    .map_or(*day_index, |range| range.0);
+                let grabbed_day = self
+                    .flow
+                    .database_authoring_hits(block_id)
+                    .iter()
+                    .find_map(|h| match h.kind {
+                        DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index }
+                            if h.rect.contains(local_x, local_y) =>
+                        {
+                            Some(day_index)
+                        }
+                        _ => None,
                     })
-                    .unwrap_or_else(|| (1, "Event".to_string()));
+                    .unwrap_or(*day_index);
+                let event_title =
+                    self.database_snapshot_data(block_id)
+                        .and_then(|db| {
+                            db.rows.iter().find(|r| r.row_id == *row_id).map(|r| {
+                                database::resolve_rich_text_plain(&r.title, &self.page_titles)
+                            })
+                        })
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or_else(|| "Event".to_string());
                 self.database_drag = Some(DatabaseDragState::CalendarReschedule {
                     block_id: block_id.to_string(),
                     row_id: row_id.clone(),
-                    origin_day: *day_index,
-                    target_day: *day_index,
-                    span_days,
+                    origin_day,
+                    target_day: origin_day,
+                    grab_day_offset: grabbed_day - origin_day,
                     source_chip_rect: hit.rect,
                     grab_offset_x: (local_x - hit.rect.x).clamp(0.0, hit.rect.w),
                     grab_offset_y: (local_y - hit.rect.y).clamp(0.0, hit.rect.h),
@@ -404,23 +443,7 @@ impl PlaygroundView {
                 }
             }
             DatabaseAuthoringHitKind::SetProgress { row_id, column_id } => {
-                let value = database::progress_from_bar_x(click_x, hit.rect.x, hit.rect.w);
-                self.database_drag = Some(DatabaseDragState::ProgressScrub {
-                    block_id: block_id.to_string(),
-                    row_id: row_id.clone(),
-                    column_id: column_id.clone(),
-                    bar_x: hit.rect.x,
-                    bar_w: hit.rect.w,
-                    scrolls_x: hit.scrolls_x,
-                });
-                self.flow
-                    .database_state
-                    .authoring_mut(block_id)
-                    .progress_preview = Some(ProgressScrubPreview {
-                    row_id: row_id.clone(),
-                    column_id: column_id.clone(),
-                    value,
-                });
+                self.start_database_progress_scrub(block_id, row_id, column_id, &hit, click_x, cx);
                 if let Some(w) = window {
                     self.editor_focus.focus(w, cx);
                 }
@@ -478,7 +501,36 @@ impl PlaygroundView {
         self.dispatch_database_authoring_hit(block_id, &hit, click_x, window, cx)
     }
 
-    pub(super) fn dispatch_database_authoring_hit(
+    pub(crate) fn start_database_progress_scrub(
+        &mut self,
+        block_id: &str,
+        row_id: &str,
+        column_id: &str,
+        hit: &database::DatabaseAuthoringHit,
+        click_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let value = database::progress_from_bar_x(click_x, hit.rect.x, hit.rect.w);
+        self.database_drag = Some(DatabaseDragState::ProgressScrub {
+            block_id: block_id.to_string(),
+            row_id: row_id.to_string(),
+            column_id: column_id.to_string(),
+            bar_x: hit.rect.x,
+            bar_w: hit.rect.w,
+            scrolls_x: hit.scrolls_x,
+        });
+        self.flow
+            .database_state
+            .authoring_mut(block_id)
+            .progress_preview = Some(ProgressScrubPreview {
+            row_id: row_id.to_string(),
+            column_id: column_id.to_string(),
+            value,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dispatch_database_authoring_hit(
         &mut self,
         block_id: &str,
         hit: &database::DatabaseAuthoringHit,
@@ -514,7 +566,7 @@ impl PlaygroundView {
                 &mut self.flow.database_state,
                 block_id,
                 &db_data,
-                &hit,
+                hit,
                 click_x,
                 &offset_at,
                 now_ms,

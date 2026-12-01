@@ -14,6 +14,7 @@ use crate::{
 
 pub(super) use super::render_types::DbRenderCtx;
 pub use super::render_types::{DatabaseLayoutOutput, DatabasePrim};
+use super::view_tabs::{partition_desktop_view_tabs, tab_label_for};
 use super::{
     DatabaseHitKind, DatabaseHitTarget, DatabasePopoverAnchor, DatabaseUiState, InlineAxis,
     MOBILE_DATABASE_READONLY_NOTICE, filter_and_sort_view_rows, filter_sort_bar, render_calendar,
@@ -558,6 +559,7 @@ pub fn layout_database_block(
 
     // 5. Render active view content starting at `y`.
     let content_top = y;
+    let mut frozen = 0.0;
     let (
         content_h,
         content_max_x,
@@ -567,7 +569,7 @@ pub fn layout_database_block(
         view_popover_anchor,
         active_cell,
     ) = match active_view.mode {
-        DatabaseViewMode::Table => render_table::render_table_view(&ctx, content_top),
+        DatabaseViewMode::Table => render_table::render_table_view(&ctx, content_top, &mut frozen),
         DatabaseViewMode::Kanban => render_kanban::render_kanban_view(&ctx, content_top),
         DatabaseViewMode::Calendar => {
             let (h, mx, vp, vh, vah, pa) = render_calendar::render_calendar_view(&ctx, content_top);
@@ -606,7 +608,9 @@ pub fn layout_database_block(
                 cal_active,
             )
         }
-        DatabaseViewMode::Unknown(_) => render_table::render_table_view(&ctx, content_top),
+        DatabaseViewMode::Unknown(_) => {
+            render_table::render_table_view(&ctx, content_top, &mut frozen)
+        }
     };
 
     prims.extend(view_prims);
@@ -623,6 +627,14 @@ pub fn layout_database_block(
             .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select"))
     {
         view_popover_anchor
+    } else if ui_state.authoring.toolbar_panel == Some(super::ActiveToolbarPanel::NewView) {
+        authoring_hits
+            .iter()
+            .find(|h| matches!(h.kind, super::DatabaseAuthoringHitKind::AddView))
+            .map(|h| DatabasePopoverAnchor {
+                rect: h.rect,
+                scrolls_x: false,
+            })
     } else if ui_state.authoring.toolbar_panel.is_some() {
         toolbar_anchor.map(|rect| DatabasePopoverAnchor {
             rect,
@@ -655,8 +667,57 @@ pub fn layout_database_block(
     } else {
         0.0
     };
+    let right = 8.0 + frozen;
+    let pinned =
+        |r: FlowRect| frozen > 0.0 && r.x >= 4.0 && r.x < right && r.right() <= right + 4.0;
+    if frozen > 0.0 {
+        for hit in &mut authoring_hits {
+            if hit.scrolls_x && pinned(hit.rect) {
+                hit.scrolls_x = false;
+            }
+        }
+        let mut fixed_controls = Vec::new();
+        for hit in &mut hits {
+            if hit.scrolls_x
+                && hit.rect.x < right
+                && hit.rect.right() > right
+                && matches!(
+                    hit.kind,
+                    DatabaseHitKind::AddRow
+                        | DatabaseHitKind::ToggleGroup { .. }
+                        | DatabaseHitKind::OpenRecord { .. }
+                )
+            {
+                let mut fixed = hit.clone();
+                fixed.rect.w = right - fixed.rect.x;
+                fixed.scrolls_x = false;
+                fixed_controls.push(fixed);
+            }
+            if hit.scrolls_x && pinned(hit.rect) {
+                hit.scrolls_x = false;
+            }
+        }
+        hits.extend(fixed_controls);
+    }
+    let popover_anchor = popover_anchor.map(|mut a| {
+        if pinned(a.rect) {
+            a.scrolls_x = false;
+        }
+        a
+    });
+    let active_cell = active_cell.map(|mut a| {
+        if pinned(a.rect) {
+            a.scrolls_x = false;
+        }
+        a
+    });
     let code_scroll = (content_max_x > 0.0).then(|| CodeScroll {
-        area: FlowRect::new(8.0, content_top, (width - 16.0).max(1.0), content_h),
+        area: FlowRect::new(
+            8.0 + frozen,
+            content_top,
+            (width - 16.0 - frozen).max(1.0),
+            content_h,
+        ),
         max_x: content_max_x,
         initial_x,
     });
@@ -701,56 +762,4 @@ pub fn layout_database_block(
         view_tabs_scroll_px,
         view_tabs_max_scroll_px,
     }
-}
-
-pub(super) fn tab_label_for(view: &DatabaseView) -> &str {
-    if view.name.is_empty() {
-        match view.mode {
-            DatabaseViewMode::Table => "Table View",
-            DatabaseViewMode::Kanban => "Kanban View",
-            DatabaseViewMode::Calendar => "Calendar View",
-            DatabaseViewMode::Unknown(ref s) => s.as_str(),
-        }
-    } else {
-        view.name.as_str()
-    }
-}
-
-/// Partition desktop view tabs into `(visible_indices, overflow_indices)` within `avail_w`,
-/// guaranteeing that `active_idx` always stays visible in natural order rather than hiding behind
-/// an inactive index-0 tab.
-pub(super) fn partition_desktop_view_tabs(
-    tab_widths: &[f32],
-    active_idx: usize,
-    avail_w: f32,
-    tab_gap: f32,
-) -> (Vec<usize>, Vec<usize>) {
-    if tab_widths.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let total_w: f32 =
-        tab_widths.iter().sum::<f32>() + tab_widths.len().saturating_sub(1) as f32 * tab_gap;
-    if total_w <= avail_w + 0.5 {
-        return ((0..tab_widths.len()).collect(), Vec::new());
-    }
-    let active_idx = active_idx.min(tab_widths.len() - 1);
-    let more_reserve = 68.0_f32 + tab_gap;
-    let limit = (avail_w - more_reserve).max(tab_widths[active_idx]);
-    let mut visible = Vec::with_capacity(tab_widths.len());
-    let mut overflow = Vec::new();
-    let mut used = tab_widths[active_idx];
-    for (idx, &w) in tab_widths.iter().enumerate() {
-        if idx == active_idx {
-            visible.push(idx);
-            continue;
-        }
-        let step = w + tab_gap;
-        if used + step <= limit + 0.5 {
-            used += step;
-            visible.push(idx);
-        } else {
-            overflow.push(idx);
-        }
-    }
-    (visible, overflow)
 }

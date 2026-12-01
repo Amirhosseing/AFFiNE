@@ -144,9 +144,12 @@ impl PlaygroundView {
                 }
             }
             DatabaseHoverTargetKind::TableHeader { rect, .. } => {
-                if let Some(sr) =
-                    self.database_clipped_local_rect_to_screen(block_id, *rect, true, window)
-                {
+                if let Some(sr) = self.database_clipped_local_rect_to_screen(
+                    block_id,
+                    *rect,
+                    self.table_rect_scrolls(block_id, *rect),
+                    window,
+                ) {
                     out.push(paint_hover_fill(
                         sr,
                         0.0,
@@ -224,9 +227,12 @@ impl PlaygroundView {
                     && !row_editing(row_id)
                 {
                     let (peek_local, menu_local) = table_row_ops_rects(*tr);
-                    if let Some(sr) = self
-                        .database_clipped_local_rect_to_screen(block_id, peek_local, true, window)
-                    {
+                    if let Some(sr) = self.database_clipped_local_rect_to_screen(
+                        block_id,
+                        peek_local,
+                        self.table_rect_scrolls(block_id, *tr),
+                        window,
+                    ) {
                         out.push(paint_op_button(
                             sr,
                             IconPaint::from_def(&icons::CENTER_PEEK),
@@ -237,7 +243,10 @@ impl PlaygroundView {
                     }
                     if !readonly
                         && let Some(sr) = self.database_clipped_local_rect_to_screen(
-                            block_id, menu_local, true, window,
+                            block_id,
+                            menu_local,
+                            self.table_rect_scrolls(block_id, *tr),
+                            window,
                         )
                     {
                         out.push(paint_op_button(
@@ -400,7 +409,8 @@ impl PlaygroundView {
             }
             DatabaseHoverTargetKind::CalendarEvent {
                 event_rect,
-                can_resize,
+                start_handle,
+                end_handle,
                 resize_edge,
                 ..
             } => {
@@ -413,7 +423,7 @@ impl PlaygroundView {
                         palette.brand.opacity(0.18),
                         Some("overlay.calendar_event_hover"),
                     ));
-                    if *can_resize && !readonly && sr.w >= 20.0 {
+                    if !readonly && sr.w >= 20.0 {
                         let start_c = if *resize_edge == Some(false) {
                             palette.brand
                         } else {
@@ -424,18 +434,30 @@ impl PlaygroundView {
                         } else {
                             palette.brand.opacity(0.55)
                         };
-                        out.push(paint_hover_fill(
-                            FlowRect::new(sr.x + 1.0, sr.y + 3.0, 3.0, (sr.h - 6.0).max(4.0)),
-                            1.5,
-                            start_c,
-                            Some("overlay.calendar_event_resize_start"),
-                        ));
-                        out.push(paint_hover_fill(
-                            FlowRect::new(sr.right() - 4.0, sr.y + 3.0, 3.0, (sr.h - 6.0).max(4.0)),
-                            1.5,
-                            end_c,
-                            Some("overlay.calendar_event_resize_end"),
-                        ));
+                        for (enabled, left, color, id) in [
+                            (
+                                *start_handle,
+                                !window.layout_direction().is_rtl(),
+                                start_c,
+                                "overlay.calendar_event_resize_start",
+                            ),
+                            (
+                                *end_handle,
+                                window.layout_direction().is_rtl(),
+                                end_c,
+                                "overlay.calendar_event_resize_end",
+                            ),
+                        ] {
+                            if enabled {
+                                let x = if left { sr.x + 1.0 } else { sr.right() - 4.0 };
+                                out.push(paint_hover_fill(
+                                    FlowRect::new(x, sr.y + 3.0, 3.0, (sr.h - 6.0).max(4.0)),
+                                    1.5,
+                                    color,
+                                    Some(id),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -555,7 +577,7 @@ impl PlaygroundView {
         if let Some(sr) = self.database_local_rect_to_screen(
             block_id,
             FlowRect::new(guide_x, top, 2.0, guide_h),
-            true,
+            handle.scrolls_x,
             window,
         ) {
             out.push(

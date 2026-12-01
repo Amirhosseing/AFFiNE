@@ -80,23 +80,25 @@ impl PlaygroundView {
                 ..
             } => {
                 if let Some(tr) = title_rect {
+                    let scrolls = self.table_rect_scrolls(block_id, tr);
+                    let tx = if scrolls { sx } else { local_x };
                     let (peek_r, menu_r) = table_row_ops_rects(tr);
-                    if peek_r.contains(sx, local_y) {
+                    if peek_r.contains(tx, local_y) {
                         self.open_database_record_sheet(block_id, &row_id, cx);
                         self.clear_database_hover(cx);
                         return true;
                     }
-                    if !readonly && menu_r.contains(sx, local_y) {
+                    if !readonly && menu_r.contains(tx, local_y) {
                         let hit = database::DatabaseAuthoringHit {
                             rect: menu_r,
                             kind: DatabaseAuthoringHitKind::OpenRowMenu {
                                 row_id,
                                 is_kanban: false,
                             },
-                            scrolls_x: true,
+                            scrolls_x: scrolls,
                         };
                         return self
-                            .dispatch_database_authoring_hit(block_id, &hit, sx, window, cx);
+                            .dispatch_database_authoring_hit(block_id, &hit, tx, window, cx);
                     }
                 }
                 if !readonly
@@ -193,6 +195,13 @@ impl PlaygroundView {
                 resize_edge: Some(is_end),
                 ..
             } if !readonly => {
+                let auth = self.flow.database_state.authoring_mut(block_id);
+                auth.calendar_resize_end = Some(is_end);
+                auth.calendar_drag = Some(database::CalendarDragState {
+                    row_id: row_id.clone(),
+                    origin_day: day_index,
+                    target_day: day_index,
+                });
                 self.database_drag = Some(DatabaseDragState::CalendarResize {
                     block_id: block_id.to_string(),
                     row_id,

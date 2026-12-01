@@ -10,6 +10,7 @@
 //! - On a writable page, clicking the title edits it in place and clicking a checkbox flips it,
 //!   each written as one undo step.
 
+use crate::database_authoring::RecordParagraph;
 use std::rc::Rc;
 
 use blocksuite_playground_doc::read::{
@@ -34,6 +35,7 @@ pub struct DatabaseRecordSheetState {
     pub row_id: String,
     /// Whether the title is edited in the sheet, keystroke by keystroke in its live `Y.Text`.
     pub title_editing: bool,
+    pub note_editing: Option<RecordParagraph>,
     pub hidden_expanded: bool,
     pub scroll_y: f32,
     pub grabber_drag_start_y: Option<f32>,
@@ -45,6 +47,7 @@ pub struct DatabaseRecordSheetState {
 }
 
 struct FieldEntry {
+    editable: bool,
     col_id: String,
     label: String,
     value: String,
@@ -102,8 +105,8 @@ fn format_field_entry(
             checkbox = Some(checked);
             String::new()
         }
-        ("progress", Some(v)) => {
-            let pct = v.as_i64().unwrap_or(0).clamp(0, 100);
+        ("progress", value) => {
+            let pct = value.and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 100);
             let (ratio, lbl) = format_database_progress(pct);
             progress = Some((ratio, lbl));
             String::new()
@@ -171,6 +174,10 @@ fn format_field_entry(
         (_, None) => "-".to_string(),
     };
     FieldEntry {
+        editable: !matches!(
+            col.column_type.as_str(),
+            "created-time" | "last-edited-time" | "image"
+        ),
         col_id: col.id.clone(),
         label: if col.name.is_empty() {
             col.column_type.clone()
@@ -217,6 +224,7 @@ fn partition_view_columns<'a>(
     (visible, hidden)
 }
 
+mod editing;
 mod render;
 
 enum PreparedFieldValue {
@@ -240,6 +248,7 @@ enum PreparedFieldValue {
 }
 
 struct PreparedFieldRow {
+    editable: bool,
     col_id: String,
     label_layout: Rc<InlineLayout>,
     label_h: f32,
@@ -267,6 +276,7 @@ struct PreparedRecordSheet {
     title_card_h: f32,
     title_layout: Rc<InlineLayout>,
     value_w: f32,
+    notes: Vec<(String, String, f32)>,
     visible_rows: Vec<PreparedFieldRow>,
     hidden_rows: Vec<PreparedFieldRow>,
     hidden_expanded: bool,
@@ -299,6 +309,7 @@ impl PlaygroundView {
             block_id: block_id.into(),
             row_id: row_id.into(),
             title_editing: false,
+            note_editing: None,
             hidden_expanded: false,
             scroll_y: 0.0,
             grabber_drag_start_y: None,
@@ -311,7 +322,7 @@ impl PlaygroundView {
 
     /// Close the `"Record"` detail sheet if open, writing a title edit in progress first.
     pub fn close_database_record_sheet(&mut self, cx: &mut Context<Self>) -> bool {
-        self.commit_record_title_edit(None, cx);
+        self.finish_record_edit(None, cx);
         if self.database_record_sheet.take().is_some() {
             cx.notify();
             true
@@ -328,7 +339,7 @@ impl PlaygroundView {
     /// Clear the open record sheet if its target database block or row no longer exists in the
     /// latest document snapshot (e.g. after a remote collaborator delete or Undo).
     pub(crate) fn sync_database_record_sheet_from_snapshot(&mut self) -> bool {
-        let Some(sheet) = self.database_record_sheet.as_ref() else {
+        let Some(sheet) = self.database_record_sheet.as_mut() else {
             return false;
         };
         let still_exists = self
@@ -343,6 +354,17 @@ impl PlaygroundView {
             });
         if !still_exists {
             self.database_record_sheet = None;
+            return true;
+        }
+        if let Some(note) = &sheet.note_editing
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.block(&sheet.row_id))
+                .and_then(|row| note.text(row))
+                .is_none()
+        {
+            sheet.note_editing = None;
             return true;
         }
         false
@@ -392,7 +414,7 @@ impl PlaygroundView {
         let sheet_w = if is_phone {
             win_w.max(280.0)
         } else if is_desktop_peek {
-            (win_w - 64.0).clamp(440.0, 580.0)
+            (win_w - 64.0).min(760.0)
         } else {
             win_w.min(480.0)
         };
@@ -477,10 +499,16 @@ impl PlaygroundView {
             let (value, value_h) = if let Some(checked) = field.checkbox {
                 (PreparedFieldValue::Checkbox { checked }, 24.0)
             } else if let Some((ratio, label)) = &field.progress {
+                let preview = ui_state
+                    .authoring
+                    .progress_preview
+                    .as_ref()
+                    .filter(|p| p.row_id == row.row_id && p.column_id == field.col_id)
+                    .map(|p| p.value);
                 (
                     PreparedFieldValue::Progress {
-                        ratio: *ratio,
-                        label: label.clone(),
+                        ratio: preview.map_or(*ratio, |v| v as f32 / 100.0),
+                        label: preview.map_or_else(|| label.clone(), |v| format!("{v}%")),
                     },
                     20.0,
                 )
@@ -547,6 +575,7 @@ impl PlaygroundView {
             };
             let row_h = label_h.max(value_h) + 17.0;
             PreparedFieldRow {
+                editable: field.editable,
                 col_id: field.col_id.clone(),
                 label_layout,
                 label_h,
@@ -568,8 +597,54 @@ impl PlaygroundView {
         } else {
             0.0
         };
-        let body_total_h =
-            title_card_h + 10.0 + visible_h + hidden_toggle_h + hidden_rows_h + 20.0 + safe_bottom;
+        let mut notes = Vec::new();
+        if is_desktop_peek {
+            if let Some(node) = snapshot.block(&row.row_id) {
+                for child in &node.children {
+                    if let BlockContent::Paragraph { text, .. } | BlockContent::List { text, .. } =
+                        &child.content
+                    {
+                        let h = layout_inline(
+                            &text.plain,
+                            &val_style,
+                            (sheet_w - 64.0).max(1.0),
+                            20.0,
+                            InlineBaseline::At(15.0),
+                            InlineAlign::Left,
+                            window,
+                        )
+                        .height()
+                        .max(44.0)
+                            + 8.0;
+                        notes.push((child.id.clone(), text.plain.clone(), h));
+                    }
+                }
+            }
+            if notes.is_empty() {
+                notes.push((
+                    sheet
+                        .note_editing
+                        .as_ref()
+                        .map_or("", RecordParagraph::id)
+                        .to_string(),
+                    String::new(),
+                    64.0,
+                ));
+            }
+        }
+        let extra_h = if is_desktop_peek {
+            44.0 + notes.iter().map(|n| n.2 + 10.0).sum::<f32>()
+        } else {
+            0.0
+        };
+        let body_total_h = extra_h
+            + title_card_h
+            + 10.0
+            + visible_h
+            + hidden_toggle_h
+            + hidden_rows_h
+            + 20.0
+            + safe_bottom;
         let chrome_h = border_top_h + grabber_h + header_h;
         let total_h = chrome_h + body_total_h;
         let sheet_h = total_h.min(max_sheet_h).round();
@@ -603,6 +678,7 @@ impl PlaygroundView {
             title_card_h,
             title_layout,
             value_w,
+            notes,
             visible_rows,
             hidden_rows,
             hidden_expanded: sheet.hidden_expanded,

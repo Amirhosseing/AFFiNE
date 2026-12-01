@@ -16,7 +16,9 @@ use blocksuite_editor::{
     inline_input::{AnchoredInlineInput, TextSplice},
 };
 use blocksuite_playground_doc::read::BlockContent;
+use blocksuite_playground_doc::session::PageDocSession;
 use ui::{Context, Window};
+use y_octo::{RelativePosition, SessionReadValue, TypePath, TypeTarget};
 
 use crate::{PlaygroundView, overlays::InlineTargetEnd};
 
@@ -38,6 +40,11 @@ pub(crate) enum DatabaseInlineTarget {
         column_id: String,
         col_type: String,
         initial: String,
+    },
+    RecordBody {
+        block_id: String,
+        row_id: String,
+        child_id: String,
     },
     ColumnRename {
         block_id: String,
@@ -64,6 +71,7 @@ impl DatabaseInlineTarget {
     pub(crate) fn block_id(&self) -> &str {
         match self {
             Self::LiveRichCell { block_id, .. }
+            | Self::RecordBody { block_id, .. }
             | Self::ScalarCell { block_id, .. }
             | Self::ColumnRename { block_id, .. }
             | Self::SelectFilter { block_id, .. }
@@ -87,12 +95,62 @@ impl DatabaseInlineTarget {
         }
     }
 
+    pub(super) fn tracks_text(&self) -> bool {
+        matches!(self, Self::RecordBody { .. }) || self.live_text().is_some()
+    }
+
+    fn paragraph_text(&self, page: &PageDocSession) -> Option<TypeTarget> {
+        let Self::RecordBody { child_id, .. } = self else {
+            return None;
+        };
+        let block = TypeTarget::Path(TypePath::root("blocks").key(child_id.as_str()));
+        match page.inner().get_map_value(&block, "prop:text").ok()?? {
+            SessionReadValue::Text(id) => Some(TypeTarget::Identity(id)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn encode_anchor(
+        &self,
+        page: &PageDocSession,
+        offset: usize,
+    ) -> Option<RelativePosition> {
+        if let Some((block, row, col, title)) = self.live_text() {
+            return page
+                .encode_database_cell_relative_position(block, row, col, title, offset as u64)
+                .ok()
+                .flatten();
+        }
+        let target = self.paragraph_text(page)?;
+        let len = page.inner().read_text_len(&target).ok()?;
+        page.inner()
+            .create_relative_position(&target, len.min(offset as u64), -1)
+            .ok()
+    }
+
+    pub(super) fn resolve_anchor(
+        &self,
+        page: &PageDocSession,
+        pos: &RelativePosition,
+    ) -> Option<usize> {
+        if let Some((block, row, col, title)) = self.live_text() {
+            return page
+                .resolve_database_cell_relative_position(block, row, col, title, pos)
+                .ok()
+                .flatten()
+                .map(|i| i as usize);
+        }
+        let target = self.paragraph_text(page)?;
+        let absolute = page.inner().resolve_relative_position(pos, true)?;
+        (target == TypeTarget::Identity(absolute.r#type)).then_some(absolute.index as usize)
+    }
     pub(crate) fn is_popover_field(&self) -> bool {
         matches!(
             self,
             Self::ColumnRename { .. }
                 | Self::SelectFilter { .. }
                 | Self::FilterValue { .. }
+                | Self::RecordBody { .. }
                 | Self::RecordTitle { .. }
         )
     }
@@ -164,6 +222,7 @@ impl DatabaseInlineTarget {
                     row_id: r2,
                 },
             ) => b1 == b2 && r1 == r2,
+            (Self::RecordBody { .. }, Self::RecordBody { .. }) => self == other,
             _ => false,
         }
     }
@@ -299,6 +358,20 @@ impl PlaygroundView {
                 false,
             ));
         }
+        if let Some(sheet) = &self.database_record_sheet
+            && let Some(note) = &sheet.note_editing
+        {
+            let text = note.text(self.snapshot.as_ref()?.block(&sheet.row_id)?)?;
+            return Some((
+                DatabaseInlineTarget::RecordBody {
+                    block_id: sheet.block_id.clone(),
+                    row_id: sheet.row_id.clone(),
+                    child_id: note.id().to_string(),
+                },
+                text.to_string(),
+                true,
+            ));
+        }
         for (block_id, st) in self.flow.database_state.states() {
             let a = &st.authoring;
             if let Some(menu) = &a.column_menu {
@@ -391,7 +464,7 @@ impl PlaygroundView {
         let desired = self.desired_database_inline_target();
         let changed = match (&self.database_input, desired) {
             (Some(cur), Some((target, text, _))) if cur.target.same_slot(&target) => {
-                if target.live_text().is_none()
+                if !target.tracks_text()
                     && !cur.anchored.input.composing()
                     && cur.anchored.input.text != text
                     && let Some(cur_mut) = self.database_input.as_mut()
@@ -415,16 +488,10 @@ impl PlaygroundView {
                     }
                 }
                 let mut anchored = AnchoredInlineInput::new(text, multiline);
-                if let Some((block_id, row_id, column_id, is_title)) = target.live_text()
+                if target.tracks_text()
                     && let Some(page) = self.page()
                 {
-                    anchored.update_anchors(|off| {
-                        page.encode_database_cell_relative_position(
-                            block_id, row_id, column_id, is_title, off as u64,
-                        )
-                        .ok()
-                        .flatten()
-                    });
+                    anchored.update_anchors(|off| target.encode_anchor(page, off));
                 }
                 let opened_ms = (self.now_ms(cx) as u64).max(1);
                 self.database_input = Some(DatabaseInlineSession {
@@ -478,35 +545,25 @@ impl PlaygroundView {
             session.dirty = true;
         }
 
-        if let Some((block_id, row_id, column_id, is_title)) = target.live_text() {
-            let mut pending_sync: Option<Option<Vec<u8>>> = None;
-            if let Some((start, del, insert)) = splice {
-                let now_ms = self.now_ms(cx) as u64;
-                let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-                if self.splice_database_live_text(
-                    (block_id, row_id, column_id, is_title),
-                    (start, del, &insert),
-                    now_ms,
-                ) {
-                    pending_sync = Some(before_sv);
-                }
-            }
+        if target.tracks_text() {
+            let before = splice
+                .as_ref()
+                .and_then(|_| self.page()?.encode_state_vector_v1().ok());
+            let changed = splice.is_some_and(|(start, del, insert)| {
+                self.splice_database_input(&target, (start, del, &insert), edit_ms)
+            });
             if let Some(session) = self.database_input.as_mut()
                 && let Some(page) = self
                     .page_id
                     .as_deref()
                     .and_then(|id| self.state.workspace.page(id))
             {
-                session.anchored.update_anchors(|off| {
-                    page.encode_database_cell_relative_position(
-                        block_id, row_id, column_id, is_title, off as u64,
-                    )
-                    .ok()
-                    .flatten()
-                });
+                session
+                    .anchored
+                    .update_anchors(|off| target.encode_anchor(page, off));
             }
-            if let Some(before_sv) = pending_sync {
-                self.sync_after_database_mutation(before_sv, cx);
+            if changed {
+                self.sync_after_database_mutation(before, cx);
             }
         }
         match &target {
@@ -553,7 +610,7 @@ impl PlaygroundView {
                 let auth = self.flow.database_state.authoring_mut(block_id);
                 auth.filter_draft.value = display;
             }
-            DatabaseInlineTarget::RecordTitle { .. } => {}
+            DatabaseInlineTarget::RecordBody { .. } | DatabaseInlineTarget::RecordTitle { .. } => {}
         }
 
         self.reset_caret_blink(cx);
@@ -601,13 +658,15 @@ impl PlaygroundView {
             let offset_at = self.utc_offset_resolver();
             match &session.target {
                 DatabaseInlineTarget::LiveRichCell { .. }
+                | DatabaseInlineTarget::RecordBody { .. }
                 | DatabaseInlineTarget::RecordTitle { .. } => {
-                    if let Some(live) = session.target.live_text()
-                        && let Some((start, del, insert)) = unmark_splice
-                    {
+                    if let Some((start, del, insert)) = unmark_splice {
                         let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-                        let mutated =
-                            self.splice_database_live_text(live, (start, del, &insert), now_ms);
+                        let mutated = self.splice_database_input(
+                            &session.target,
+                            (start, del, &insert),
+                            now_ms,
+                        );
                         if mutated && let Some(cx_ref) = cx {
                             self.sync_after_database_mutation(before_sv, cx_ref);
                         } else if mutated {
@@ -672,6 +731,7 @@ impl PlaygroundView {
         }
         if let Some(sheet) = self.database_record_sheet.as_mut() {
             sheet.title_editing = false;
+            sheet.note_editing = None;
         }
         self.flow
             .database_state
@@ -682,12 +742,21 @@ impl PlaygroundView {
 
     /// Splice `(start, delete_len, insert)` UTF-16 units into the live `Y.Text` of
     /// [`DatabaseInlineTarget::live_text`]. Returns whether the document changed.
-    fn splice_database_live_text(
+    fn splice_database_input(
         &mut self,
-        (block_id, row_id, column_id, is_title): (&str, &str, &str, bool),
+        target: &DatabaseInlineTarget,
         (start, del, insert): (usize, usize, &str),
         now_ms: u64,
     ) -> bool {
+        if let DatabaseInlineTarget::RecordBody {
+            row_id, child_id, ..
+        } = target
+        {
+            return self.splice_record_note(row_id, child_id, start, del, insert, now_ms);
+        }
+        let Some((block_id, row_id, column_id, is_title)) = target.live_text() else {
+            return false;
+        };
         self.page_mut().is_ok_and(|page| {
             let res = if is_title {
                 page.splice_database_row_title(

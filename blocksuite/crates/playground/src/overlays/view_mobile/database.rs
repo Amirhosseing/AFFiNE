@@ -562,7 +562,11 @@ impl PlaygroundView {
         }
     }
 
-    fn resolve_database_calendar_month(&self, block_id: &str, cx: &Context<Self>) -> (i32, u32) {
+    pub(crate) fn resolve_database_calendar_month(
+        &self,
+        block_id: &str,
+        cx: &Context<Self>,
+    ) -> (i32, u32) {
         let ui_state = self.flow.database_state.state_for(block_id);
         let offset_at = self.utc_offset_resolver();
         let (now_ms, _) = self.local_calendar_now(cx);

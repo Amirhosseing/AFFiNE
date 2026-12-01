@@ -4,6 +4,7 @@
 
 mod authoring;
 mod authoring_dispatch;
+mod authoring_id;
 mod calendar;
 mod calendar_edit;
 mod cell_editor;
@@ -23,6 +24,7 @@ mod render_types;
 mod row_ops;
 mod select_popover;
 mod sort_key;
+mod view_tabs;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -57,8 +59,8 @@ pub use cursor::{database_authoring_hit_cursor, database_hit_cursor};
 pub use filter_sort_bar::{
     FilterRuleItem, SortRuleItem, append_filter_rule_json, build_group_by_for_column,
     default_operator_for_column_type, filter_op_label, filter_op_takes_no_arg,
-    normalize_operator_for_column_type, operators_for_column_type, parse_sort_rules,
-    remove_filter_condition_json, remove_sort_rule_json, rule_to_condition_json,
+    normalize_operator_for_column_type, operators_for_column_type, panel_row_count,
+    parse_sort_rules, remove_filter_condition_json, remove_sort_rule_json, rule_to_condition_json,
     toggle_sort_rule_dir_json, upsert_sort_rule_json,
 };
 pub use format::{
@@ -67,7 +69,7 @@ pub use format::{
     resolve_rich_text_plain, resolve_rich_text_query, resolve_tag_accent, resolve_tag_color,
 };
 pub use group::{DatabaseGroupBucket, group_database_rows_with_titles};
-pub use popover_overlay::{DatabasePopoverOverlay, layout_database_popover_overlay};
+pub use popover_overlay::{DatabasePopoverOverlay, PopoverTarget, layout_database_popover_overlay};
 pub use query::{eval_database_filter_with_titles, sort_database_rows_with_titles};
 pub use render::{DatabaseLayoutOutput, DatabasePrim, layout_database_block};
 pub use render_calendar::resolve_calendar_display_month;
@@ -712,4 +714,12 @@ mod tests {
             assert!(state.take_dirty_blocks().is_empty(), "{name}");
         }
     }
+}
+
+pub(crate) fn frozen_table_area(
+    scroll_area: crate::block_flow::FlowRect,
+) -> Option<crate::block_flow::FlowRect> {
+    let width = scroll_area.x - 8.0;
+    (width > 0.0)
+        .then(|| crate::block_flow::FlowRect::new(8.0, scroll_area.y, width, scroll_area.h))
 }

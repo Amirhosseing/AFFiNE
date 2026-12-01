@@ -73,7 +73,7 @@ impl PlaygroundView {
             return false;
         }
         let (_, dy) = blocksuite_editor::scroll::wheel_delta(event, overlay.bounds.h);
-        let _ = self.scroll_open_select_popover(dy, cx);
+        let _ = self.scroll_database_panel(dy, overlay.bounds.h, cx);
         true
     }
 

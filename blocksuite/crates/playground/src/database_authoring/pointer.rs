@@ -10,6 +10,38 @@ use super::DatabaseDragState;
 use crate::PlaygroundView;
 
 impl PlaygroundView {
+    pub(crate) fn scroll_database_panel(
+        &mut self,
+        dy: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(block_id) = self.active_database_authoring_block() else {
+            return false;
+        };
+        let state = self.flow.database_state.state_for(&block_id);
+        let Some(panel) = state.authoring.toolbar_panel else {
+            return self.scroll_open_select_popover(dy, cx);
+        };
+        if panel == database::ActiveToolbarPanel::Filter {
+            return false;
+        }
+        let Some(db) = self.database_snapshot_data(&block_id) else {
+            return false;
+        };
+        let max = (36.0 + 28.0 * database::panel_row_count(db.columns.len(), panel) as f32
+            - height)
+            .max(0.0);
+        let auth = self.flow.database_state.authoring_mut(&block_id);
+        let mut axis = blocksuite_editor::scroll::ScrollAxis::new(auth.toolbar_scroll_y, max);
+        if axis.apply(dy) {
+            auth.toolbar_scroll_y = axis.offset;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     /// Continue an active database column resize, progress scrub, or calendar reschedule drag,
     /// or update desktop Calendar day-cell hover (`+` button visibility) when idle.
     pub(crate) fn database_authoring_mouse_move(
@@ -48,7 +80,11 @@ impl PlaygroundView {
                     .flow_layout()
                     .and_then(|l| l.block(&block_id).and_then(|b| b.body.code_scroll))
                     .map_or(0.0, |cs| self.overlays.code_scroll_x_for(&block_id, cs));
-                let cur_x = local_x + scroll_x;
+                let frozen = self.flow.database_authoring_hits(&block_id).iter().any(|hit| {
+                    !hit.scrolls_x && matches!(&hit.kind,
+                        DatabaseAuthoringHitKind::ResizeColumnHandle { column_id: id, .. } if *id == column_id)
+                });
+                let cur_x = if frozen { local_x } else { local_x + scroll_x };
                 let next_w = (start_width + (cur_x - start_x)).max(65.0).round() as i32;
                 self.flow
                     .database_state
@@ -80,7 +116,12 @@ impl PlaygroundView {
                 } else {
                     0.0
                 };
-                let value = database::progress_from_bar_x(local_x + scroll_x, bar_x, bar_w);
+                let x = if self.database_record_sheet.is_some() {
+                    pos_x
+                } else {
+                    local_x + scroll_x
+                };
+                let value = database::progress_from_bar_x(x, bar_x, bar_w);
                 self.flow
                     .database_state
                     .authoring_mut(&block_id)
@@ -97,7 +138,7 @@ impl PlaygroundView {
                 row_id,
                 origin_day,
                 target_day,
-                span_days,
+                grab_day_offset,
                 source_chip_rect,
                 grab_offset_x,
                 grab_offset_y,
@@ -112,7 +153,7 @@ impl PlaygroundView {
                         row_id,
                         origin_day,
                         target_day,
-                        span_days,
+                        grab_day_offset,
                         source_chip_rect,
                         grab_offset_x,
                         grab_offset_y,
@@ -151,13 +192,13 @@ impl PlaygroundView {
                         }
                         _ => None,
                     });
-                let next_day = hovered_day.unwrap_or(target_day);
+                let next_day = hovered_day.map_or(target_day, |day| day - grab_day_offset);
                 self.database_drag = Some(DatabaseDragState::CalendarReschedule {
                     block_id: block_id.clone(),
                     row_id: row_id.clone(),
                     origin_day,
                     target_day: next_day,
-                    span_days,
+                    grab_day_offset,
                     source_chip_rect,
                     grab_offset_x,
                     grab_offset_y,
@@ -167,6 +208,10 @@ impl PlaygroundView {
                     promoted: true,
                 });
                 if !promoted || next_day != target_day {
+                    self.flow
+                        .database_state
+                        .authoring_mut(&block_id)
+                        .calendar_resize_end = None;
                     self.flow
                         .database_state
                         .authoring_mut(&block_id)

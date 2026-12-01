@@ -18,7 +18,7 @@ use ui::{
 use crate::{HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme, PlaygroundView};
 
 use super::{
-    inline::DatabaseInlineTarget, tests_inline_and_overflow::build_roadmap_doc,
+    RecordSlot, inline::DatabaseInlineTarget, tests_inline_and_overflow::build_roadmap_doc,
     tests_inline_and_popovers::open_authoring_window,
 };
 
@@ -103,7 +103,7 @@ impl Fixture {
                 .expect("r1 capsule");
             point(
                 px(geom.column_x + bx + rect.x + 18.0),
-                px(crate::TOPBAR_HEIGHT + by + rect.y + rect.h * 0.5 - v.scroll_y),
+                px(v.topbar_height() + by + rect.y + rect.h * 0.5 - v.scroll_y),
             )
         });
         f
@@ -494,3 +494,280 @@ fn record_peek_title_typing_merges_with_a_peer_edit_and_undoes_only_the_local_ty
         "one undo removes only the local typing"
     );
 }
+
+impl Fixture {
+    fn edit_note(&self) {
+        self.click(
+            self.snapshot_bounds("overlay.database_record_sheet.note.0")
+                .unwrap()
+                .center(),
+            1,
+        );
+    }
+
+    fn receive_update(&self, update: &[u8]) {
+        self.update(|v, _, cx| {
+            v.page_mut()
+                .unwrap()
+                .apply_remote_update_v1(update)
+                .unwrap();
+            v.refresh_document();
+            cx.notify();
+        });
+    }
+
+    fn create_note(&self) -> String {
+        self.click(self.capsule, 1);
+        self.edit_note();
+        self.type_text("abcdef");
+        self.update(|v, _, _| {
+            v.snapshot.as_ref().unwrap().block("r1").unwrap().children[0]
+                .id
+                .clone()
+        })
+    }
+}
+
+#[test]
+fn record_note_selection_and_composition_follow_a_remote_prefix() {
+    for compose in [false, true] {
+        let f = Fixture::open();
+        let child = f.create_note();
+        f.key("enter");
+        f.edit_note();
+        f.update(|v, w, cx| {
+            assert!(v.database_authoring_input_edit(w, cx, |input| {
+                input.input.select(1..2);
+                None
+            }));
+            if compose {
+                v.replace_and_mark_text_in_range(None, "X", None, w, cx);
+            }
+        });
+        let mut peer = f.peer();
+        let sv = peer.encode_state_vector_v1().unwrap();
+        peer.apply_text_delta(
+            &child,
+            "prop:text",
+            &[y_octo::TextDeltaOp::Insert {
+                insert: y_octo::TextInsert::Text("PEER ".into()),
+                format: None,
+            }],
+            900,
+        )
+        .unwrap();
+        f.receive_update(&peer.encode_diff_v1(&sv).unwrap());
+        if compose {
+            f.update(|v, w, cx| v.unmark_text(w, cx));
+        } else {
+            f.type_text("X");
+        }
+        let reopened_text = || f.peer().read_editable_text(&child).unwrap().0.plain;
+        assert_eq!(reopened_text(), "PEER aXcdef");
+        f.undo_once();
+        assert_eq!(reopened_text(), "PEER abcdef");
+    }
+}
+
+#[test]
+fn remote_note_deletion_discards_typing_and_composition_on_both_replicas() {
+    for reopen in [false, true] {
+        for compose in [false, true] {
+            let f = Fixture::open();
+            let child = f.create_note();
+            if reopen {
+                f.key("enter");
+                f.edit_note();
+            }
+            if compose {
+                f.update(|v, w, cx| v.replace_and_mark_text_in_range(None, "L", None, w, cx));
+            }
+            let mut peer = f.peer();
+            let sv = peer.encode_state_vector_v1().unwrap();
+            peer.delete_block_subtree("r1", &child, 900).unwrap();
+            f.receive_update(&peer.encode_diff_v1(&sv).unwrap());
+            let before = f.peer().encode_update_v1().unwrap();
+            if compose {
+                f.update(|v, w, cx| v.unmark_text(w, cx));
+            } else {
+                f.type_text("L");
+            }
+            assert_eq!(f.peer().encode_update_v1().unwrap(), before);
+            f.update(|v, _, _| {
+                assert!(v.database_record_sheet().unwrap().note_editing.is_none());
+                assert!(v.database_input.is_none());
+            });
+            let local = f.peer();
+            peer.apply_remote_update_v1(&local.encode_update_v1().unwrap())
+                .unwrap();
+            for replica in [local, peer] {
+                let mut cold = PageDocSession::new(HOME_PAGE_ID, 91).unwrap();
+                cold.apply_remote_update_v1(&replica.encode_update_v1().unwrap())
+                    .unwrap();
+                assert!(
+                    cold.inner()
+                        .get_map_value(cold.blocks_target(), &child)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    cold.read_page_snapshot()
+                        .unwrap()
+                        .block("r1")
+                        .unwrap()
+                        .children
+                        .is_empty()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn record_note_typing_and_navigation_use_the_selected_row() {
+    let f = Fixture::open();
+    f.click(f.capsule, 1);
+    let target = |id: &str| {
+        f.snapshot_bounds(&format!("overlay.database_record_sheet.{id}"))
+            .unwrap()
+            .center()
+    };
+    f.click(target("note.0"), 1);
+    f.type_text("Release ");
+    f.type_text("notes");
+    f.key("enter");
+    let notes = || {
+        f.update(|v, _, _| {
+            let row = v.snapshot.as_ref().unwrap().block("r1").unwrap();
+            row.children
+                .iter()
+                .filter_map(|n| match &n.content {
+                    blocksuite_playground_doc::read::BlockContent::Paragraph { text, .. } => {
+                        Some(text.plain.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(notes(), ["Release notes"]);
+    f.undo_once();
+    assert!(notes().is_empty());
+    for (button, row) in [("next", "r2"), ("previous", "r1")] {
+        f.click(target(button), 1);
+        assert_eq!(
+            f.update(|v, _, _| v.database_record_sheet().unwrap().row_id.clone()),
+            row
+        );
+    }
+}
+
+#[test]
+fn calendar_drag_and_resize_preview_matches_committed_week_segments_and_undo() {
+    for (segment, at, target_day, expected, timed) in [
+        (1, 0.50, 20525, (20523, 20526), false),
+        (0, 0.01, 20517, (20517, 20522), false),
+        (1, 0.99, 20528, (20519, 20528), false),
+        (0, 0.50, 20523, (20523, 20523), true),
+    ] {
+        let f = Fixture::open();
+        let times = (1_772_875_800_000, 1_772_881_200_000);
+        f.update(|v, _, cx| {
+            v.set_calendar_clock(Some(std::rc::Rc::new(|| (1_772_841_600_000, 0))));
+            if timed {
+                let page = v.page_mut().unwrap();
+                for (column, ms) in [("c-due", times.0), ("c-end", times.1)] {
+                    page.set_database_cell_value(
+                        &f.db_id,
+                        "r1",
+                        column,
+                        blocksuite_playground_doc::schema::DatabaseCellSpec::Integer(ms),
+                        100,
+                    )
+                    .unwrap();
+                }
+                page.stop_capturing().unwrap();
+            }
+            v.refresh_document();
+            cx.notify();
+        });
+        let reopened_times = || {
+            let snap = f.peer().read_page_snapshot().unwrap();
+            let blocksuite_playground_doc::read::BlockContent::Database(db) =
+                &snap.block(&f.db_id).unwrap().content
+            else {
+                panic!("expected database")
+            };
+            let ms = |col: &str| db.cells[&("r1".into(), col.into())].as_i64().unwrap();
+            (ms("c-due"), ms("c-end"))
+        };
+        let chips = || {
+            f.update(|v, _, _| {
+                v.database_authoring_hits(&f.db_id)
+                    .iter()
+                    .filter_map(|h| match &h.kind {
+                        DatabaseAuthoringHitKind::CalendarDragEventStart { row_id, .. }
+                            if row_id == "r1" =>
+                        {
+                            Some(h.rect)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let original = chips();
+        let (start,end)=f.update(|v,w,_|{
+            let r=v.database_local_rect_to_screen(&f.db_id,original[segment],false,w).unwrap();
+            let pt=point(px(r.x+r.w*at),px(r.y+r.h*0.5));
+            let dest=v.database_authoring_hit_screen_center(&f.db_id,w,|k|matches!(k,DatabaseAuthoringHitKind::CalendarDayDropTarget {day_index} if *day_index==target_day)).unwrap();
+            (pt,point(px(dest.0),px(dest.1)))
+        });
+        let move_to = |position, pressed_button| {
+            f.headless
+                .dispatch_input(PlatformInput::MouseMove(ui::MouseMoveEvent {
+                    position,
+                    pressed_button,
+                    modifiers: Modifiers::default(),
+                }));
+            f.tick();
+        };
+        move_to(start, None);
+        f.headless
+            .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: start,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }));
+        f.tick();
+        move_to(end, Some(MouseButton::Left));
+        let preview = chips();
+        assert_ne!(preview, original);
+        let range = || f.update(|v, _, _| v.calendar_event_range(&f.db_id, "r1").unwrap());
+        assert_eq!(range(), (20519, if timed { 20519 } else { 20522 }));
+        f.headless
+            .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: end,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }));
+        f.tick();
+        assert_eq!(range(), expected);
+        assert_eq!(chips(), preview);
+        if timed {
+            let (a, b) = reopened_times();
+            assert_eq!(b - a, 5_400_000);
+            assert_eq!((a, b), (times.0 + 4 * 86_400_000, times.1 + 4 * 86_400_000));
+        }
+        f.undo_once();
+        if timed {
+            assert_eq!(reopened_times(), times);
+        }
+        assert_eq!(chips(), original);
+    }
+}
+
+mod properties;

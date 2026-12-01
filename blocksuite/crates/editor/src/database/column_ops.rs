@@ -318,7 +318,7 @@ pub(super) fn render_column_menu_at(
     viewport: FlowRect,
     prims: &mut Vec<DatabasePrim>,
     hits: &mut Vec<DatabaseAuthoringHit>,
-) -> (FlowRect, Option<FlowRect>) {
+) -> (FlowRect, Option<(FlowRect, usize)>) {
     let col = ctx.data.columns.iter().find(|c| c.id == menu.column_id);
     let current_type = col.map_or("rich-text", |c| c.column_type.as_str());
     let (is_title, rows) = column_menu_rows(ctx, menu);
@@ -485,7 +485,7 @@ pub(super) fn render_column_menu_at(
             .min((viewport.bottom() - 8.0 - sub_h).max(viewport.y + 8.0))
             .max(viewport.y + 8.0);
         let sub_rect = FlowRect::new(sub_x, sub_y, sub_w, sub_h);
-        submenu_rect = Some(sub_rect);
+        submenu_rect = Some((sub_rect, hits.len()));
         prims.push(DatabasePrim::Quad {
             rect: sub_rect,
             fill: Some(ctx.palette.panel),

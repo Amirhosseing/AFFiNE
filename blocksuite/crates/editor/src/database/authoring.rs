@@ -67,6 +67,9 @@ pub enum ActiveToolbarPanel {
     Filter,
     Sort,
     GroupBy,
+    Properties,
+    NewView,
+    NewProperty,
 }
 
 /// Transient draft rule inside the Filter panel before clicking Apply.
@@ -112,10 +115,13 @@ pub struct DatabaseAuthoringState {
     pub column_resize: Option<ColumnResizePreview>,
     pub progress_preview: Option<ProgressScrubPreview>,
     pub active_cell: Option<ActiveCellEditor>,
+    pub option_menu: Option<String>,
     pub select_scroll_y: f32,
+    pub toolbar_scroll_y: f32,
     pub toolbar_panel: Option<ActiveToolbarPanel>,
     pub filter_draft: FilterDraftState,
     pub calendar_drag: Option<CalendarDragState>,
+    pub calendar_resize_end: Option<bool>,
     pub kanban_drag: Option<KanbanDragState>,
 }
 
@@ -125,7 +131,9 @@ impl DatabaseAuthoringState {
         self.row_menu = None;
         self.lane_menu = None;
         self.active_cell = None;
+        self.option_menu = None;
         self.select_scroll_y = 0.0;
+        self.toolbar_scroll_y = 0.0;
         self.toolbar_panel = None;
     }
 }
@@ -134,6 +142,9 @@ impl DatabaseAuthoringState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DatabaseAuthoringHitKind {
     AddColumn,
+    CreateProperty {
+        column_type: String,
+    },
     OpenColumnMenu {
         column_id: String,
     },
@@ -184,6 +195,12 @@ pub enum DatabaseAuthoringHitKind {
         column_id: String,
         label: String,
         color: String,
+    },
+    SelectOptionMenu {
+        option_id: String,
+    },
+    SelectSaveOption {
+        color: Option<String>,
     },
     SelectDeleteOption {
         column_id: String,
@@ -241,6 +258,18 @@ pub enum DatabaseAuthoringHitKind {
         view_id: String,
     },
     AddView,
+    CreateView {
+        mode: blocksuite_playground_doc::read::DatabaseViewMode,
+    },
+    ToolbarProperties,
+    SetColumnHidden {
+        column_id: String,
+        hidden: bool,
+    },
+    ReorderProperty {
+        column_id: String,
+        to_index: usize,
+    },
     OpenRowPeek {
         row_id: String,
     },
@@ -275,9 +304,10 @@ pub enum DatabaseAuthoringHitKind {
         column_id: String,
         bucket_key: String,
     },
-    KanbanLaneMenuDeleteGroup {
+    KanbanLaneCards {
         column_id: String,
-        option_id: String,
+        rows: Vec<String>,
+        delete: bool,
     },
     CalendarResizeEvent {
         row_id: String,
@@ -345,6 +375,28 @@ pub fn handle_authoring_key(
         });
     }
 
+    if flow_state
+        .state_for(block_id)
+        .authoring
+        .option_menu
+        .is_some()
+    {
+        match key {
+            DatabaseAuthoringKey::Enter => {
+                return super::select_popover::save_option(
+                    page, flow_state, block_id, data, None, now_ms,
+                );
+            }
+            DatabaseAuthoringKey::Escape => {
+                super::select_popover::close_option_menu(flow_state, block_id);
+                return Ok(AuthoringActionResult {
+                    handled: true,
+                    doc_mutated: false,
+                });
+            }
+            _ => {}
+        }
+    }
     if let Some(menu) = flow_state.state_for(block_id).authoring.column_menu {
         match key {
             DatabaseAuthoringKey::Escape => {
@@ -909,6 +961,107 @@ mod tests {
             panic!("expected database");
         };
         db.clone()
+    }
+
+    #[test]
+    fn view_and_lane_actions_and_chip_removal_are_isolated_undo_steps() {
+        use DatabaseAuthoringHitKind as Hit;
+        use blocksuite_playground_doc::read::DatabaseViewMode;
+        let actions = [
+            Hit::SetColumnHidden {
+                column_id: "c-prog".into(),
+                hidden: true,
+            },
+            Hit::ReorderProperty {
+                column_id: "c-prog".into(),
+                to_index: 0,
+            },
+            Hit::CreateView {
+                mode: DatabaseViewMode::Table,
+            },
+            Hit::CreateView {
+                mode: DatabaseViewMode::Calendar,
+            },
+            Hit::CreateView {
+                mode: DatabaseViewMode::Kanban,
+            },
+            Hit::SelectToggleOption {
+                row_id: "r1".into(),
+                column_id: "c-tags".into(),
+                option_id: "t-ui".into(),
+            },
+            Hit::SelectToggleOption {
+                row_id: "r1".into(),
+                column_id: "c-status".into(),
+                option_id: "s-todo".into(),
+            },
+            Hit::KanbanLaneCards {
+                column_id: "c-status".into(),
+                rows: vec!["r1".into(), "r2".into()],
+                delete: false,
+            },
+            Hit::KanbanLaneCards {
+                column_id: "c-status".into(),
+                rows: vec!["r1".into(), "r2".into()],
+                delete: true,
+            },
+        ];
+        for kind in actions {
+            let (mut page, id) = seed_editor_db();
+            let before = snap_db(&page, &id);
+            let mut state = DatabaseFlowState::default();
+            page.stop_capturing().unwrap();
+            let hit = DatabaseAuthoringHit {
+                kind,
+                rect: FlowRect::new(0.0, 0.0, 100.0, 24.0),
+                scrolls_x: false,
+            };
+            let result =
+                handle_authoring_hit(&mut page, &mut state, &id, &before, &hit, 0.0, &|_| 0, 100)
+                    .unwrap();
+            assert!(result.doc_mutated, "{:?}", hit.kind);
+            let after = snap_db(&page, &id);
+            assert_eq!(after.columns, before.columns);
+            match &hit.kind {
+                Hit::CreateView { mode } => assert_eq!(&after.views.last().unwrap().mode, mode),
+                Hit::SetColumnHidden { column_id, .. } => assert_eq!(
+                    after.views[0]
+                        .columns
+                        .iter()
+                        .find(|c| &c.id == column_id)
+                        .unwrap()
+                        .hide,
+                    Some(true)
+                ),
+                Hit::ReorderProperty { column_id, .. } => {
+                    assert_eq!(&after.views[0].columns[0].id, column_id)
+                }
+                Hit::KanbanLaneCards { delete: true, .. } => assert!(after.rows.is_empty()),
+                Hit::KanbanLaneCards {
+                    column_id, rows, ..
+                } => {
+                    for row in rows {
+                        assert!(
+                            after
+                                .cells
+                                .get(&(row.clone(), column_id.clone()))
+                                .is_none_or(|v| v.as_string_list().is_empty())
+                        );
+                    }
+                }
+                Hit::SelectToggleOption {
+                    row_id, column_id, ..
+                } => assert!(
+                    after
+                        .cells
+                        .get(&(row_id.clone(), column_id.clone()))
+                        .is_none_or(|v| v.as_string_list().is_empty())
+                ),
+                _ => unreachable!(),
+            }
+            assert!(page.undo().unwrap().is_some());
+            assert_eq!(snap_db(&page, &id), before, "{:?}", hit.kind);
+        }
     }
 
     #[test]

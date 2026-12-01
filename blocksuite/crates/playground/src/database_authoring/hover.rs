@@ -101,7 +101,8 @@ pub(crate) enum DatabaseHoverTargetKind {
         row_id: String,
         day_index: i64,
         event_rect: FlowRect,
-        can_resize: bool,
+        start_handle: bool,
+        end_handle: bool,
         resize_edge: Option<bool>,
     },
     ControlRect {
@@ -235,22 +236,6 @@ impl PlaygroundView {
             || self.overlays.code_lang_picker().is_some()
     }
 
-    fn calendar_view_has_end_column(&self, block_id: &str) -> bool {
-        let Some(db) = self.database_snapshot_data(block_id) else {
-            return false;
-        };
-        let active_id = self.flow.database_state.state_for(block_id).active_view_id;
-        let Some(view) = active_id
-            .as_deref()
-            .and_then(|id| db.views.iter().find(|v| v.id == id))
-            .or_else(|| db.views.first())
-        else {
-            return false;
-        };
-        let (start, end) = database::resolve_calendar_date_columns(view, &db);
-        matches!((start, end), (Some(s), Some(e)) if s != e)
-    }
-
     /// Resolve paint-only [`DatabaseHoverState`] and cursor from cached hits and open popovers.
     /// Zero writes to `DatabaseUiState` or `env_rev` → zero block relayouts.
     pub(crate) fn update_database_hover(
@@ -295,35 +280,28 @@ impl PlaygroundView {
         // 1. Popover isolation: an open database popover always captures hover first and blocks
         //    any underlying Table / Kanban / Calendar hover or cursor from bleeding through.
         if let Some((pop_block, overlay)) = self.database_popover_overlay(&layout, window)
-            && overlay.contains(pos_x, pos_y)
+            && let Some(target) = overlay.target_at(pos_x, pos_y)
         {
-            let (target, cursor) = if let Some((idx, hit)) = overlay
-                .hits
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, h)| h.rect.contains(pos_x, pos_y))
-            {
-                (
-                    DatabaseHoverTargetKind::PopoverItem {
-                        index: idx,
-                        rect: hit.rect,
-                    },
-                    database_authoring_hit_cursor(&hit.kind, readonly),
-                )
-            } else if overlay
-                .text_input_rect
-                .is_some_and(|r| r.contains(pos_x, pos_y))
-            {
-                (
+            use blocksuite_editor::database::PopoverTarget;
+            let (target, cursor) = match target {
+                PopoverTarget::Item(index) => {
+                    let hit = &overlay.hits[index];
+                    (
+                        DatabaseHoverTargetKind::PopoverItem {
+                            index,
+                            rect: hit.rect,
+                        },
+                        database_authoring_hit_cursor(&hit.kind, readonly),
+                    )
+                }
+                PopoverTarget::Input => (
                     DatabaseHoverTargetKind::PopoverBackground,
                     CursorStyle::IBeam,
-                )
-            } else {
-                (
+                ),
+                PopoverTarget::Background => (
                     DatabaseHoverTargetKind::PopoverBackground,
                     CursorStyle::Arrow,
-                )
+                ),
             };
             self.apply_database_hover(Some(pop_block), Some(target), Some(cursor), cx);
             return;
@@ -426,10 +404,10 @@ impl PlaygroundView {
 
         // 4. Table column resize handle & column header hover.
         if !readonly
-            && in_scroll_area
             && let Some(hit) = auth_hits.iter().find(|h| {
                 matches!(h.kind, DatabaseAuthoringHitKind::ResizeColumnHandle { .. })
-                    && h.rect.contains(sx, ly)
+                    && (!h.scrolls_x || in_scroll_area)
+                    && h.rect.contains(if h.scrolls_x { sx } else { lx }, ly)
             })
             && let DatabaseAuthoringHitKind::ResizeColumnHandle { column_id, .. } = &hit.kind
         {
@@ -446,10 +424,12 @@ impl PlaygroundView {
         }
 
         if !readonly
-            && in_scroll_area
             && let Some((col_id, col_rect)) = collect_table_column_rects(auth_hits)
                 .into_iter()
-                .find(|(_, r)| r.contains(sx, ly))
+                .find(|(_, r)| {
+                    let scrolls = self.table_rect_scrolls(&block_id, *r);
+                    (!scrolls || in_scroll_area) && r.contains(if scrolls { sx } else { lx }, ly)
+                })
         {
             self.apply_database_hover(
                 Some(block_id),
@@ -487,6 +467,7 @@ impl PlaygroundView {
                     column_id,
                     col_type,
                 } if rid == &row_id
+                    && in_scroll_area
                     && col_type == "link"
                     && (h.rect.y - row_rect.y).abs() < 2.0
                     && h.rect.contains(sx, ly) =>
@@ -505,10 +486,15 @@ impl PlaygroundView {
                     cursor = CursorStyle::OpenHand;
                 } else if let Some(tr) = title_rect {
                     let (peek_r, menu_r) = table_row_ops_rects(tr);
-                    if peek_r.contains(sx, ly) {
+                    let tx = if self.table_rect_scrolls(&block_id, tr) {
+                        sx
+                    } else {
+                        lx
+                    };
+                    if peek_r.contains(tx, ly) {
                         op_hover = Some(RowOpHover::Peek);
                         cursor = CursorStyle::PointingHand;
-                    } else if !readonly && menu_r.contains(sx, ly) {
+                    } else if !readonly && menu_r.contains(tx, ly) {
                         op_hover = Some(RowOpHover::Menu);
                         cursor = CursorStyle::PointingHand;
                     }
@@ -525,18 +511,16 @@ impl PlaygroundView {
                     cursor = CursorStyle::PointingHand;
                 }
             }
-            if op_hover.is_none() && in_scroll_area {
-                if let Some(hit) = base_hits
-                    .iter()
-                    .rev()
-                    .find(|h| h.scrolls_x && h.rect.contains(sx, ly))
-                {
+            if op_hover.is_none() {
+                if let Some(hit) = base_hits.iter().rev().find(|h| {
+                    (!h.scrolls_x || in_scroll_area)
+                        && h.rect.contains(if h.scrolls_x { sx } else { lx }, ly)
+                }) {
                     cursor = database_hit_cursor(&hit.kind, readonly);
-                } else if let Some(hit) = auth_hits
-                    .iter()
-                    .rev()
-                    .find(|h| h.scrolls_x && h.rect.contains(sx, ly))
-                {
+                } else if let Some(hit) = auth_hits.iter().rev().find(|h| {
+                    (!h.scrolls_x || in_scroll_area)
+                        && h.rect.contains(if h.scrolls_x { sx } else { lx }, ly)
+                }) {
                     cursor = database_authoring_hit_cursor(&hit.kind, readonly);
                 }
             }
@@ -561,15 +545,32 @@ impl PlaygroundView {
             &hit.kind
         {
             let row_editing = editing_row_id == Some(row_id.as_str());
-            let can_resize = self.calendar_view_has_end_column(&block_id);
-            let resize_edge = if can_resize && !readonly && !row_editing && hit.rect.w >= 20.0 {
-                if lx <= hit.rect.x + 6.0 {
-                    Some(false)
-                } else if lx >= hit.rect.right() - 6.0 {
-                    Some(true)
-                } else {
-                    None
-                }
+            let range = self.calendar_event_range(&block_id, row_id);
+            let segment_contains = |day| {
+                auth_hits.iter().any(|h| {
+                    let DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index } = h.kind
+                    else {
+                        return false;
+                    };
+                    day_index == day
+                        && h.rect.y <= hit.rect.y
+                        && hit.rect.y < h.rect.bottom()
+                        && hit.rect.x < h.rect.right()
+                        && h.rect.x < hit.rect.right()
+                })
+            };
+            let start_handle =
+                range.is_some_and(|(start, end)| start < end && segment_contains(start));
+            let end_handle = range.is_some_and(|(start, end)| start < end && segment_contains(end));
+            let rtl = window.layout_direction().is_rtl();
+            let at_left = lx <= hit.rect.x + 6.0;
+            let at_right = lx >= hit.rect.right() - 6.0;
+            let resize_edge = if readonly || row_editing || hit.rect.w < 20.0 {
+                None
+            } else if start_handle && if rtl { at_right } else { at_left } {
+                Some(false)
+            } else if end_handle && if rtl { at_left } else { at_right } {
+                Some(true)
             } else {
                 None
             };
@@ -582,9 +583,16 @@ impl PlaygroundView {
                 Some(block_id),
                 (!row_editing).then_some(DatabaseHoverTargetKind::CalendarEvent {
                     row_id: row_id.clone(),
-                    day_index: *day_index,
+                    day_index: range.map_or(*day_index, |(start, end)| {
+                        if resize_edge == Some(true) {
+                            end
+                        } else {
+                            start
+                        }
+                    }),
                     event_rect: hit.rect,
-                    can_resize,
+                    start_handle,
+                    end_handle,
                     resize_edge,
                 }),
                 Some(cursor),
@@ -601,6 +609,11 @@ impl PlaygroundView {
             ) && h.rect.contains(lx, ly)
         }) && let DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index } = &hit.kind
         {
+            let (year, month, _) = crate::block_flow::civil_from_days(*day_index);
+            if self.resolve_database_calendar_month(&block_id, cx) != (year as i32, month) {
+                self.clear_database_hover(cx);
+                return;
+            }
             let offset_at = self.utc_offset_resolver();
             let today_day =
                 database::local_day_index(self.flow.database_state.clock_ms, &offset_at);

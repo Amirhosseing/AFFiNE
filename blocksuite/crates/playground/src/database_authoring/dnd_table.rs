@@ -151,15 +151,6 @@ impl PlaygroundView {
         let Some(origin_idx) = cols.iter().position(|(id, _)| id == column_id) else {
             return;
         };
-        let col_name = self
-            .database_snapshot_data(block_id)
-            .and_then(|db| {
-                db.columns
-                    .iter()
-                    .find(|c| c.id == column_id)
-                    .map(|c| c.name.clone())
-            })
-            .unwrap_or_else(|| column_id.to_string());
         self.database_drag = Some(DatabaseDragState::TableColumnReorder {
             block_id: block_id.to_string(),
             column_id: column_id.to_string(),
@@ -170,8 +161,7 @@ impl PlaygroundView {
             grab_offset_x: (click_x - header_rect.x).clamp(0.0, header_rect.w),
             grab_offset_y: (local_y - header_rect.y).clamp(0.0, header_rect.h),
             pointer_screen: (pos_x, pos_y),
-            col_name,
-            start_x: click_x,
+            start_x: pos_x,
             promoted: false,
             pending_click,
         });
@@ -341,7 +331,6 @@ impl PlaygroundView {
             source_header_rect,
             grab_offset_x,
             grab_offset_y,
-            col_name,
             start_x,
             promoted,
             pending_click,
@@ -365,7 +354,6 @@ impl PlaygroundView {
                 grab_offset_x,
                 grab_offset_y,
                 pointer_screen: (pos_x, pos_y),
-                col_name,
                 start_x,
                 promoted,
                 pending_click,
@@ -375,10 +363,11 @@ impl PlaygroundView {
         let scroll_x = self
             .flow_layout()
             .and_then(|l| l.block(&block_id).and_then(|b| b.body.code_scroll))
+            .filter(|cs| local_x >= cs.area.x)
             .map_or(0.0, |cs| self.overlays.code_scroll_x_for(&block_id, cs));
         let cur_x = local_x + scroll_x;
         if !promoted {
-            if (cur_x - start_x).abs() < 6.0 {
+            if (pos_x - start_x).abs() < 6.0 {
                 self.database_drag = Some(DatabaseDragState::TableColumnReorder {
                     block_id,
                     column_id,
@@ -389,7 +378,6 @@ impl PlaygroundView {
                     grab_offset_x,
                     grab_offset_y,
                     pointer_screen: (pos_x, pos_y),
-                    col_name,
                     start_x,
                     promoted: false,
                     pending_click,
@@ -447,7 +435,6 @@ impl PlaygroundView {
             grab_offset_x,
             grab_offset_y,
             pointer_screen: (pos_x, pos_y),
-            col_name,
             start_x,
             promoted: true,
             pending_click: None,

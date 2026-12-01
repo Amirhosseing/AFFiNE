@@ -13,6 +13,7 @@ use super::{
         ActiveCellEditor, ActiveToolbarPanel, AuthoringActionResult, CalendarDragState,
         ColumnMenuState, DatabaseAuthoringHit, DatabaseAuthoringHitKind, resolve_active_view,
     },
+    authoring_id::fresh_database_id,
     calendar_edit::{create_calendar_row_on_day, reschedule_calendar_row_to_day},
     cell_editor::{is_editable_column_type, progress_from_bar_x},
     column_ops::{insert_column_relative, make_new_column_spec, resolve_visible_columns},
@@ -22,47 +23,6 @@ use super::{
         remove_sort_rule_json, toggle_sort_rule_dir_json, upsert_sort_rule_json,
     },
 };
-
-/// Generate a collision-free identifier scoped to `page.client_id()` and verified against all
-/// existing column, option, view, and row identifiers in `data` (plus page blocks for `"row"`).
-pub(super) fn fresh_database_id(
-    page: &PageDocSession,
-    data: &DatabaseData,
-    prefix: &str,
-) -> String {
-    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for col in &data.columns {
-        used.insert(col.id.clone());
-        if let Some(opts) = col.data.get("options").and_then(|v| v.as_array()) {
-            for opt in opts {
-                if let Some(id) = opt.get("id").and_then(|v| v.as_str()) {
-                    used.insert(id.to_string());
-                }
-            }
-        }
-    }
-    for view in &data.views {
-        used.insert(view.id.clone());
-    }
-    for row in &data.rows {
-        used.insert(row.row_id.clone());
-    }
-    let snap = if prefix == "row" {
-        page.read_page_snapshot().ok()
-    } else {
-        None
-    };
-    let client_id = page.client_id();
-    let mut seq = page.revision().saturating_add(1);
-    loop {
-        let candidate = format!("{prefix}-{client_id:x}-{seq:x}");
-        let exists_in_page = snap.as_ref().is_some_and(|s| s.block(&candidate).is_some());
-        if !used.contains(&candidate) && !exists_in_page {
-            return candidate;
-        }
-        seq = seq.wrapping_add(1);
-    }
-}
 
 /// Dispatch a click on one [`DatabaseAuthoringHit`] and commit any resulting CRDT mutation.
 #[allow(clippy::too_many_arguments)]
@@ -90,10 +50,14 @@ pub fn handle_authoring_hit(
     };
 
     match &hit.kind {
-        DatabaseAuthoringHitKind::AddColumn => {
+        DatabaseAuthoringHitKind::AddColumn | DatabaseAuthoringHitKind::CreateProperty { .. } => {
+            let column_type = match &hit.kind {
+                DatabaseAuthoringHitKind::CreateProperty { column_type } => column_type.as_str(),
+                _ => "rich-text",
+            };
             let col_id = fresh_database_id(page, data, "col");
             let name = format!("Column {}", data.columns.len() + 1);
-            let spec = make_new_column_spec(col_id, name, "rich-text");
+            let spec = make_new_column_spec(col_id, name, column_type);
             let commit = page.add_database_column(block_id, Some(&view.id), spec, None, now_ms)?;
             flow_state.authoring_mut(block_id).dismiss_popovers();
             Ok(AuthoringActionResult {
@@ -381,12 +345,38 @@ pub fn handle_authoring_hit(
                 doc_mutated: commit.is_some(),
             })
         }
+        DatabaseAuthoringHitKind::SelectOptionMenu { option_id } => {
+            let auth = flow_state.authoring_mut(block_id);
+            if let Some(ed) = auth.active_cell.as_mut()
+                && let Some(opt) = data
+                    .columns
+                    .iter()
+                    .find(|c| c.id == ed.column_id)
+                    .and_then(|c| c.select_options().into_iter().find(|o| o.id == *option_id))
+            {
+                ed.select_filter = opt.value;
+                auth.option_menu = Some(option_id.clone());
+            }
+            Ok(AuthoringActionResult {
+                handled: true,
+                doc_mutated: false,
+            })
+        }
+        DatabaseAuthoringHitKind::SelectSaveOption { color } => super::select_popover::save_option(
+            page,
+            flow_state,
+            block_id,
+            data,
+            color.as_deref(),
+            now_ms,
+        ),
         DatabaseAuthoringHitKind::SelectDeleteOption {
             column_id,
             option_id,
         } => {
             let commit =
                 page.delete_database_select_option(block_id, column_id, option_id, now_ms)?;
+            super::select_popover::close_option_menu(flow_state, block_id);
             Ok(AuthoringActionResult {
                 handled: true,
                 doc_mutated: commit.is_some(),
@@ -415,30 +405,42 @@ pub fn handle_authoring_hit(
                 doc_mutated: false,
             })
         }
-        DatabaseAuthoringHitKind::ToolbarToggleSort => {
+        DatabaseAuthoringHitKind::ToolbarToggleSort
+        | DatabaseAuthoringHitKind::ToolbarToggleGroupBy
+        | DatabaseAuthoringHitKind::ToolbarProperties
+        | DatabaseAuthoringHitKind::AddView => {
+            let panel = match hit.kind {
+                DatabaseAuthoringHitKind::ToolbarToggleSort => ActiveToolbarPanel::Sort,
+                DatabaseAuthoringHitKind::ToolbarToggleGroupBy => ActiveToolbarPanel::GroupBy,
+                DatabaseAuthoringHitKind::ToolbarProperties => ActiveToolbarPanel::Properties,
+                _ => ActiveToolbarPanel::NewView,
+            };
             let auth = flow_state.authoring_mut(block_id);
-            if auth.toolbar_panel == Some(ActiveToolbarPanel::Sort) {
-                auth.toolbar_panel = None;
-            } else {
-                auth.dismiss_popovers();
-                auth.toolbar_panel = Some(ActiveToolbarPanel::Sort);
-            }
+            let open = auth.toolbar_panel != Some(panel);
+            auth.dismiss_popovers();
+            auth.toolbar_panel = open.then_some(panel);
             Ok(AuthoringActionResult {
                 handled: true,
                 doc_mutated: false,
             })
         }
-        DatabaseAuthoringHitKind::ToolbarToggleGroupBy => {
-            let auth = flow_state.authoring_mut(block_id);
-            if auth.toolbar_panel == Some(ActiveToolbarPanel::GroupBy) {
-                auth.toolbar_panel = None;
-            } else {
-                auth.dismiss_popovers();
-                auth.toolbar_panel = Some(ActiveToolbarPanel::GroupBy);
-            }
+        DatabaseAuthoringHitKind::SetColumnHidden { column_id, hidden } => {
+            let commit = page
+                .set_database_view_column_hidden(block_id, &view.id, column_id, *hidden, now_ms)?;
             Ok(AuthoringActionResult {
                 handled: true,
-                doc_mutated: false,
+                doc_mutated: commit.is_some(),
+            })
+        }
+        DatabaseAuthoringHitKind::ReorderProperty {
+            column_id,
+            to_index,
+        } => {
+            let commit = page
+                .reorder_database_view_column(block_id, &view.id, column_id, *to_index, now_ms)?;
+            Ok(AuthoringActionResult {
+                handled: true,
+                doc_mutated: commit.is_some(),
             })
         }
         DatabaseAuthoringHitKind::FilterDraftCycleColumn => {
@@ -688,6 +690,7 @@ pub fn handle_authoring_hit(
             })
         }
         DatabaseAuthoringHitKind::CalendarDragEventStart { row_id, day_index } => {
+            flow_state.authoring_mut(block_id).calendar_resize_end = None;
             flow_state.authoring_mut(block_id).calendar_drag = Some(CalendarDragState {
                 row_id: row_id.clone(),
                 origin_day: *day_index,
@@ -733,8 +736,8 @@ pub fn handle_authoring_hit(
             seed_value.as_ref(),
             now_ms,
         ),
-        DatabaseAuthoringHitKind::AddView => {
-            super::row_ops::handle_add_view(page, flow_state, block_id, data, now_ms)
+        DatabaseAuthoringHitKind::CreateView { mode } => {
+            super::row_ops::handle_add_view(page, flow_state, block_id, data, mode, now_ms)
         }
         DatabaseAuthoringHitKind::OpenRowMenu { .. }
         | DatabaseAuthoringHitKind::RowMenuInsertAbove { .. }
@@ -745,7 +748,7 @@ pub fn handle_authoring_hit(
         ),
         DatabaseAuthoringHitKind::KanbanLaneMenu { .. }
         | DatabaseAuthoringHitKind::KanbanLaneMenuAddCard { .. }
-        | DatabaseAuthoringHitKind::KanbanLaneMenuDeleteGroup { .. } => {
+        | DatabaseAuthoringHitKind::KanbanLaneCards { .. } => {
             super::row_ops::handle_lane_menu_action(
                 page, flow_state, block_id, data, &hit.kind, now_ms,
             )

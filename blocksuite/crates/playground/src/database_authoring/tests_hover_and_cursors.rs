@@ -320,14 +320,19 @@ fn database_hover_cursors_popover_isolation_and_desktop_peek_and_row_ops() {
         Some(CursorStyle::PointingHand)
     );
     if let Some(er) = event_rect {
-        let (esx, esy) = to_screen(er.right() - 2.0, er.y + er.h * 0.5, false);
-        mouse_move(&headless, esx, esy, false);
-        tick();
-        assert_eq!(
-            app.update(|cx| win.read(cx).unwrap().database_hover_cursor()),
-            Some(CursorStyle::ResizeLeftRight),
-            "hovering Calendar event right 6px handle must show ResizeLeftRight"
-        );
+        for (x, cursor) in [
+            (er.x + 2.0, CursorStyle::ResizeLeftRight),
+            (er.right() - 2.0, CursorStyle::OpenHand),
+        ] {
+            let (esx, esy) = to_screen(x, er.y + er.h * 0.5, false);
+            mouse_move(&headless, esx, esy, false);
+            tick();
+            assert_eq!(
+                app.update(|cx| win.read(cx).unwrap().database_hover_cursor()),
+                Some(cursor),
+                "only the start of the first week segment is a date endpoint"
+            );
+        }
     }
 
     // Check CalendarToday hidden when on current month.

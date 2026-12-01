@@ -693,7 +693,7 @@ impl PlaygroundView {
         // closes the record sheet.
         if self.database_record_sheet.is_some()
             && event.keystroke.key.as_str() == "escape"
-            && !self.record_title_editing()
+            && !self.record_input_active()
         {
             self.close_database_record_sheet(cx);
             return true;

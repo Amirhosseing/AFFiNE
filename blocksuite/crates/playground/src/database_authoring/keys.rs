@@ -98,6 +98,7 @@ impl PlaygroundView {
             matches!(
                 d.target,
                 DatabaseInlineTarget::LiveRichCell { .. }
+                    | DatabaseInlineTarget::RecordBody { .. }
                     | DatabaseInlineTarget::RecordTitle { .. }
             )
         }) && matches!(
@@ -212,57 +213,49 @@ impl PlaygroundView {
         let Some(mut session) = self.database_input.take() else {
             return;
         };
-        if !self
+        let Some((_, desired_text, _)) = self
             .desired_database_inline_target()
-            .is_some_and(|(desired, _, _)| session.target.same_slot(&desired))
-        {
+            .filter(|(desired, _, _)| session.target.same_slot(desired))
+        else {
             // The layout of the session's block can show the preedit of the session.
             self.flow
                 .database_state
                 .mark_dirty(session.target.block_id());
             return;
-        }
-        if let Some((block_id, row_id, column_id, is_title)) = session.target.live_text() {
-            let latest = self
-                .database_snapshot_data(block_id)
-                .and_then(|db| {
-                    let row = db.rows.iter().find(|r| r.row_id == row_id)?;
-                    if is_title {
-                        Some(row.title.plain.clone())
-                    } else {
-                        match db.cells.get(&(row_id.to_string(), column_id.to_string())) {
-                            Some(DatabaseCellValue::RichText(rt)) => Some(rt.plain.clone()),
-                            Some(DatabaseCellValue::Text(s)) => Some(s.clone()),
-                            _ => Some(String::new()),
-                        }
-                    }
-                })
-                .unwrap_or_default();
-            session.anchored.reconcile_from_text(latest.clone(), |pos| {
-                self.page()
-                    .and_then(|p| {
-                        p.resolve_database_cell_relative_position(
-                            block_id, row_id, column_id, is_title, pos,
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                    .map(|off| off as usize)
-            });
+        };
+        if session.target.tracks_text() {
+            let latest =
+                if let Some((block_id, row_id, column_id, is_title)) = session.target.live_text() {
+                    self.database_snapshot_data(block_id)
+                        .and_then(|db| {
+                            let row = db.rows.iter().find(|r| r.row_id == row_id)?;
+                            if is_title {
+                                Some(row.title.plain.clone())
+                            } else {
+                                match db.cells.get(&(row_id.to_string(), column_id.to_string())) {
+                                    Some(DatabaseCellValue::RichText(rt)) => Some(rt.plain.clone()),
+                                    Some(DatabaseCellValue::Text(s)) => Some(s.clone()),
+                                    _ => Some(String::new()),
+                                }
+                            }
+                        })
+                        .unwrap_or_default()
+                } else {
+                    desired_text
+                };
             if let Some(page) = self.page() {
-                session.anchored.update_anchors(|off| {
-                    page.encode_database_cell_relative_position(
-                        block_id, row_id, column_id, is_title, off as u64,
-                    )
-                    .ok()
-                    .flatten()
+                session.anchored.reconcile_from_text(latest.clone(), |pos| {
+                    session.target.resolve_anchor(page, pos)
                 });
+                session
+                    .anchored
+                    .update_anchors(|off| session.target.encode_anchor(page, off));
             }
             if matches!(session.target, DatabaseInlineTarget::LiveRichCell { .. })
                 && let Some(ed) = self
                     .flow
                     .database_state
-                    .authoring_mut(block_id)
+                    .authoring_mut(session.target.block_id())
                     .active_cell
                     .as_mut()
             {

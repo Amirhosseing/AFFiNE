@@ -7,7 +7,7 @@ use blocksuite_editor::{
     block_flow::FlowRect,
     database::{self, DatabaseAuthoringHitKind},
 };
-use blocksuite_playground_doc::read::DatabaseData;
+
 use ui::{Context, Window};
 
 use crate::PlaygroundView;
@@ -26,8 +26,7 @@ pub(crate) enum DatabaseSettleKind {
     KanbanCard {
         block_id: String,
         row_id: String,
-        title: String,
-        tags: Vec<String>,
+        source: FlowRect,
         from_rect: FlowRect,
         to_rect: FlowRect,
     },
@@ -105,76 +104,28 @@ impl DatabaseDropSettle {
     }
 }
 
-pub(crate) fn kanban_card_summary(
-    db: &DatabaseData,
-    row_id: &str,
-    page_titles: &std::collections::BTreeMap<String, String>,
-) -> (String, Vec<String>) {
-    let title = db
-        .rows
-        .iter()
-        .find(|r| r.row_id == row_id)
-        .map(|r| blocksuite_editor::database::resolve_rich_text_plain(&r.title, page_titles))
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| "Untitled".to_string());
-    let mut tags = Vec::new();
-    for col in &db.columns {
-        if matches!(col.column_type.as_str(), "select" | "multi-select")
-            && let Some(val) = db.cells.get(&(row_id.to_string(), col.id.clone()))
-        {
-            let opts = col.select_options();
-            for id in val.as_string_list() {
-                if tags.len() >= 3 {
-                    break;
-                }
-                let lbl = opts
-                    .iter()
-                    .find(|o| o.id == id || o.value == id)
-                    .map_or(id, |o| o.value.clone());
-                if !lbl.is_empty() {
-                    tags.push(lbl);
-                }
-            }
-        }
-    }
-    (title, tags)
-}
-
-pub(crate) fn calendar_event_span_days(
-    db: &DatabaseData,
-    view_id: Option<&str>,
-    row_id: &str,
-) -> i64 {
-    let view = view_id
-        .and_then(|id| db.views.iter().find(|v| v.id == id))
-        .or_else(|| db.views.first());
-    let start_col = view
-        .and_then(|v| v.date.as_ref().and_then(|d| d.start_column_id.as_deref()))
-        .or_else(|| {
-            db.columns
-                .iter()
-                .find(|c| c.column_type == "date")
-                .map(|c| c.id.as_str())
-        });
-    let end_col = view.and_then(|v| v.date.as_ref().and_then(|d| d.end_column_id.as_deref()));
-    let (Some(sc), Some(ec)) = (start_col, end_col) else {
-        return 1;
-    };
-    let start_ms = db
-        .cells
-        .get(&(row_id.to_string(), sc.to_string()))
-        .and_then(|v| v.as_i64());
-    let end_ms = db
-        .cells
-        .get(&(row_id.to_string(), ec.to_string()))
-        .and_then(|v| v.as_i64());
-    match (start_ms, end_ms) {
-        (Some(s), Some(e)) if e > s => ((e - s) / 86_400_000 + 1).clamp(1, 14),
-        _ => 1,
-    }
-}
-
 impl PlaygroundView {
+    pub(super) fn calendar_event_range(&self, block_id: &str, row_id: &str) -> Option<(i64, i64)> {
+        let db = self.database_snapshot_data(block_id)?;
+        let state = self.flow.database_state.state_for(block_id);
+        let view = state
+            .active_view_id
+            .as_ref()
+            .and_then(|id| db.views.iter().find(|v| v.id == *id))
+            .or_else(|| db.views.first())?;
+        let (start_col, end_col) = database::resolve_calendar_date_columns(view, &db);
+        let offset = self.utc_offset_resolver();
+        let day = |col: &str| {
+            db.cells
+                .get(&(row_id.to_string(), col.to_string()))
+                .and_then(|value| value.as_i64())
+                .map(|ms| database::local_day_index(ms, &offset))
+        };
+        let start = day(start_col?)?;
+        let end = end_col.and_then(day).unwrap_or(start).max(start);
+        Some((start, end))
+    }
+
     /// Edge auto-scroll helper shared by Kanban card drag and Table drag:
     /// scrolls Page `scroll_y` near viewport top/bottom (`56px`) and, when `horizontal` is
     /// true, `code_scroll_x` near block edges (`48px`).
@@ -294,10 +245,6 @@ impl PlaygroundView {
                 }
             });
         if let Some((row_id, column_id, origin_bucket_key, card_rect)) = card {
-            let (card_title, card_tags) = self
-                .database_snapshot_data(block_id)
-                .map(|db| kanban_card_summary(&db, &row_id, &self.page_titles))
-                .unwrap_or_else(|| ("Card".to_string(), Vec::new()));
             self.database_drag = Some(DatabaseDragState::KanbanMoveCard {
                 block_id: block_id.to_string(),
                 row_id,
@@ -311,8 +258,6 @@ impl PlaygroundView {
                 grab_offset_x: (click_x - card_rect.x).clamp(0.0, card_rect.w),
                 grab_offset_y: (local_y - card_rect.y).clamp(0.0, card_rect.h),
                 pointer_screen: (pos_x, pos_y),
-                card_title,
-                card_tags,
                 start_x: click_x,
                 start_y: local_y,
                 promoted: false,
@@ -341,8 +286,6 @@ impl PlaygroundView {
             source_card_rect,
             grab_offset_x,
             grab_offset_y,
-            card_title,
-            card_tags,
             start_x,
             start_y,
             promoted,
@@ -371,8 +314,6 @@ impl PlaygroundView {
                 grab_offset_x,
                 grab_offset_y,
                 pointer_screen: (pos_x, pos_y),
-                card_title,
-                card_tags,
                 start_x,
                 start_y,
                 promoted,
@@ -400,8 +341,6 @@ impl PlaygroundView {
                     grab_offset_x,
                     grab_offset_y,
                     pointer_screen: (pos_x, pos_y),
-                    card_title,
-                    card_tags,
                     start_x,
                     start_y,
                     promoted: false,
@@ -526,8 +465,6 @@ impl PlaygroundView {
             grab_offset_x,
             grab_offset_y,
             pointer_screen: (pos_x, pos_y),
-            card_title,
-            card_tags,
             start_x,
             start_y,
             promoted: true,
@@ -563,8 +500,6 @@ impl PlaygroundView {
             grab_offset_x,
             grab_offset_y,
             pointer_screen,
-            card_title,
-            card_tags,
             promoted,
             pending_click,
             ..
@@ -627,8 +562,7 @@ impl PlaygroundView {
             kind: DatabaseSettleKind::KanbanCard {
                 block_id: block_id.clone(),
                 row_id: row_id.clone(),
-                title: card_title,
-                tags: card_tags,
+                source: source_card_rect,
                 from_rect,
                 to_rect,
             },

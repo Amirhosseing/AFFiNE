@@ -724,3 +724,64 @@ fn selection_move_tracks_remote_insert_and_remote_col_type_change_invalidates_ed
         "stale rich-text editor must not overwrite collaborator's numeric cell value 42"
     );
 }
+
+#[test]
+fn folded_type_picker_padding_shields_the_delete_column_action() {
+    use blocksuite_editor::database::{DatabaseAuthoringHitKind as Hit, PopoverTarget};
+    let (state, db_id) = seed_authoring_doc(false);
+    let (platform, app, win, headless) =
+        open_authoring_window(360, 760, PlaygroundOptions::default(), state);
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.update_database_authoring(
+                &db_id,
+                |a| {
+                    a.column_menu = Some(ColumnMenuState {
+                        column_id: "col-note".into(),
+                        rename_draft: "Notes".into(),
+                        type_submenu_open: true,
+                    });
+                },
+                cx,
+            );
+        })
+        .unwrap()
+    });
+    platform.run_until_parked();
+    headless.request_frame();
+    platform.run_until_parked();
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            let (_, panel) = v
+                .database_popover_overlay(&v.flow_layout().unwrap(), w)
+                .unwrap();
+            let submenu = panel.submenu_bounds.unwrap();
+            let delete = panel
+                .hits
+                .iter()
+                .find(|h| matches!(h.kind, Hit::ColumnMenuDelete { .. }))
+                .unwrap()
+                .rect;
+            let x = submenu.right() - 2.0;
+            let y = delete.y + delete.h * 0.5;
+            assert!(
+                delete.contains(x, y) && submenu.contains(x, y),
+                "parent {delete:?} submenu {submenu:?}"
+            );
+            assert_eq!(panel.target_at(x, y), Some(PopoverTarget::Background));
+            v.update_database_hover(Some((x, y)), w, cx);
+            assert_eq!(v.database_hover.cursor, Some(ui::CursorStyle::Arrow));
+            let before = v.page().unwrap().encode_state_vector_v1().unwrap();
+            assert!(v.try_click_database_popover(x, y, w, cx));
+            assert_eq!(v.page().unwrap().encode_state_vector_v1().unwrap(), before);
+            assert!(
+                v.database_snapshot_data(&db_id)
+                    .unwrap()
+                    .columns
+                    .iter()
+                    .any(|c| c.id == "col-note")
+            );
+        })
+        .unwrap()
+    });
+}

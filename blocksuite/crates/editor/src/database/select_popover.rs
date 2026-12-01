@@ -66,7 +66,11 @@ fn compute_select_popover_layout(
     } else {
         0.0
     };
-    let content_h = list_rows as f32 * SELECT_ROW_H;
+    let chip_rows = data
+        .cells
+        .get(&(editor.row_id.clone(), editor.column_id.clone()))
+        .map_or(0, |v| v.as_string_list().len().div_ceil(2));
+    let content_h = (list_rows + chip_rows) as f32 * SELECT_ROW_H;
     let max_list_h = (SELECT_POPOVER_MAX_HEIGHT - SELECT_CHROME_H - create_section_h).max(0.0);
     let list_h = content_h.min(max_list_h);
     let max_scroll = (content_h - list_h).max(0.0);
@@ -92,6 +96,9 @@ pub(super) fn measure_select_popover_size(
     ctx: &DbRenderCtx<'_>,
     editor: &ActiveCellEditor,
 ) -> Option<(f32, f32)> {
+    if ctx.ui_state.authoring.option_menu.is_some() {
+        return Some((260.0, 144.0));
+    }
     let layout = compute_select_popover_layout(ctx.data, editor)?;
     Some((236.0, layout.total_h))
 }
@@ -151,6 +158,72 @@ pub(super) fn render_select_popover_at(
         radius: 4.0,
         dashed: false,
     });
+    if let Some(option_id) = &ctx.ui_state.authoring.option_menu {
+        let mut colors = super::column_ops::TAG_COLOR_PALETTE.to_vec();
+        colors.extend(["var(--affine-tag-white)", "#bfa889"]);
+        for (i, color) in colors.into_iter().enumerate() {
+            let size = ((pop_w - 12.0) / 11.0).min(22.0);
+            let rect = FlowRect::new(
+                input_rect.x + i as f32 * size,
+                input_rect.bottom() + 14.0,
+                size - 2.0,
+                22.0,
+            );
+            let (fill, _) = resolve_tag_color(color, ctx.theme);
+            prims.push(DatabasePrim::Quad {
+                rect,
+                fill: Some(fill),
+                border: Some(ctx.palette.border),
+                radius: 6.0,
+                dashed: false,
+            });
+            authoring_hits.push(DatabaseAuthoringHit {
+                rect,
+                kind: DatabaseAuthoringHitKind::SelectSaveOption {
+                    color: Some(color.into()),
+                },
+                scrolls_x: false,
+            });
+        }
+        for (i, (label, kind)) in [
+            (
+                "Save name",
+                DatabaseAuthoringHitKind::SelectSaveOption { color: None },
+            ),
+            (
+                "Delete option",
+                DatabaseAuthoringHitKind::SelectDeleteOption {
+                    column_id: editor.column_id.clone(),
+                    option_id: option_id.clone(),
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rect = FlowRect::new(
+                input_rect.x,
+                input_rect.bottom() + 42.0 + i as f32 * 28.0,
+                input_rect.w,
+                28.0,
+            );
+            prims.push(ctx.single_line_clipped(
+                label,
+                InlineStyle::new(FONT_SANS, 13.0, 500.0, ctx.palette.text_primary),
+                rect.x + 6.0,
+                rect.y,
+                rect.w - 12.0,
+                rect.h,
+                InlineAlign::Left,
+            ));
+            authoring_hits.push(DatabaseAuthoringHit {
+                rect,
+                kind,
+                scrolls_x: false,
+            });
+        }
+        return Some(input_rect);
+    }
     if editor.select_filter.is_empty() {
         prims.push(ctx.single_line_clipped(
             "Search or create option…",
@@ -170,19 +243,6 @@ pub(super) fn render_select_popover_at(
 
     let layout = compute_select_popover_layout(ctx.data, editor)?;
     let div_y = input_rect.bottom() + SELECT_DIV_GAP;
-    prims.push(DatabasePrim::Quad {
-        rect: FlowRect::new(
-            pop_rect.x + pad,
-            div_y,
-            (pop_w - 2.0 * pad).max(1.0),
-            SELECT_DIV_H,
-        ),
-        fill: Some(ctx.palette.border),
-        border: None,
-        radius: 0.0,
-        dashed: false,
-    });
-
     let list_top = div_y + SELECT_DIV_H + SELECT_DIV_GAP;
     let avail_body_h = (pop_rect.bottom() - pad - list_top).max(0.0);
     let list_h = (avail_body_h - layout.create_section_h).max(0.0);
@@ -199,8 +259,71 @@ pub(super) fn render_select_popover_at(
     let row_w = (pop_w - 2.0 * pad - scrollbar_gutter).max(1.0);
 
     let mut ry = list_top - paint_scroll;
+    for pair in selected_ids.chunks(2) {
+        for (i, id) in pair.iter().enumerate() {
+            let opt = options.iter().find(|o| &o.id == id || &o.value == id);
+            let chip_w = row_w * 0.5 - 3.0;
+            let visible_top = (ry + 2.0).max(list_top);
+            let visible_bottom = (ry + row_h - 2.0).min(list_bottom);
+            if visible_bottom <= visible_top {
+                continue;
+            }
+            let chip = FlowRect::new(
+                pop_rect.x + pad + i as f32 * (chip_w + 3.0),
+                visible_top,
+                chip_w,
+                visible_bottom - visible_top,
+            );
+            let (bg, ink) = resolve_tag_color(opt.map_or("", |o| o.color.as_str()), ctx.theme);
+            prims.push(DatabasePrim::Quad {
+                rect: chip,
+                fill: Some(bg),
+                border: None,
+                radius: 5.0,
+                dashed: false,
+            });
+            let style = InlineStyle::new(FONT_SANS, 12.0, 500.0, ink);
+            let (_, layout) = ctx.truncate_text(
+                opt.map_or(id.as_str(), |o| o.value.as_str()),
+                style.clone(),
+                (chip_w - 28.0).max(1.0),
+                row_h,
+            );
+            prims.push(DatabasePrim::Text {
+                x: chip.x + 6.0,
+                y: ry,
+                layout,
+                clip: Some(chip),
+            });
+            let close = FlowRect::new(chip.right() - 22.0, chip.y, 22.0, chip.h);
+            prims.push(ctx.single_line_clipped(
+                "×",
+                style,
+                close.x,
+                close.y,
+                close.w,
+                close.h,
+                InlineAlign::Center,
+            ));
+            authoring_hits.push(DatabaseAuthoringHit {
+                rect: close,
+                kind: DatabaseAuthoringHitKind::SelectToggleOption {
+                    row_id: editor.row_id.clone(),
+                    column_id: editor.column_id.clone(),
+                    option_id: id.clone(),
+                },
+                scrolls_x: false,
+            });
+        }
+        ry += row_h;
+    }
     if filtered.is_empty() && !show_create {
-        let empty_rect = FlowRect::new(pop_rect.x + pad, list_top, row_w, row_h);
+        let empty_rect = FlowRect::new(
+            pop_rect.x + pad,
+            ry.max(list_top),
+            row_w,
+            (list_bottom - ry.max(list_top)).clamp(0.0, row_h),
+        );
         prims.push(ctx.single_line_clipped(
             "No options yet",
             InlineStyle::new(
@@ -290,7 +413,7 @@ pub(super) fn render_select_popover_at(
                     ctx.palette.text_secondary,
                 );
                 let del_layout = std::rc::Rc::new(crate::block_flow::layout_inline(
-                    "×",
+                    "···",
                     &del_style,
                     del_rect.w,
                     22.0,
@@ -320,8 +443,7 @@ pub(super) fn render_select_popover_at(
             if del_h > 0.0 {
                 authoring_hits.push(DatabaseAuthoringHit {
                     rect: del_rect,
-                    kind: DatabaseAuthoringHitKind::SelectDeleteOption {
-                        column_id: editor.column_id.clone(),
+                    kind: DatabaseAuthoringHitKind::SelectOptionMenu {
                         option_id: opt.id.clone(),
                     },
                     scrolls_x: false,
@@ -426,4 +548,45 @@ pub(super) fn render_select_popover_at(
     }
 
     Some(input_rect)
+}
+
+pub(super) fn close_option_menu(flow: &mut super::DatabaseFlowState, block: &str) {
+    let auth = flow.authoring_mut(block);
+    auth.option_menu = None;
+    if let Some(ed) = auth.active_cell.as_mut() {
+        ed.select_filter.clear();
+    }
+}
+
+pub(super) fn save_option(
+    page: &mut blocksuite_playground_doc::session::PageDocSession,
+    flow: &mut super::DatabaseFlowState,
+    block: &str,
+    data: &DatabaseData,
+    color: Option<&str>,
+    now: u64,
+) -> blocksuite_playground_doc::DocResult<super::AuthoringActionResult> {
+    let auth = &flow.state_for(block).authoring;
+    let mut mutated = false;
+    if let Some(ed) = &auth.active_cell
+        && let Some(id) = &auth.option_menu
+        && let Some(opt) = data
+            .columns
+            .iter()
+            .find(|c| c.id == ed.column_id)
+            .and_then(|c| c.select_options().into_iter().find(|o| o.id == *id))
+    {
+        let label = ed.select_filter.trim();
+        let color = color.unwrap_or(&opt.color);
+        if !label.is_empty() && (label != opt.value || color != opt.color) {
+            mutated = page
+                .upsert_database_select_option(block, &ed.column_id, id, label, color, now)?
+                .is_some();
+        }
+    }
+    close_option_menu(flow, block);
+    Ok(super::AuthoringActionResult {
+        handled: true,
+        doc_mutated: mutated,
+    })
 }

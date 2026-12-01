@@ -17,6 +17,21 @@ use super::{inline::DatabaseInlineTarget, paint::paint_inline_box_elements};
 const RECORD_TITLE_FONT: (f32, f32) = (16.0, 600.0);
 
 impl PlaygroundView {
+    pub(crate) fn record_input_active(&self) -> bool {
+        self.database_record_sheet.as_ref().is_some_and(|sheet| {
+            self.database_input
+                .as_ref()
+                .is_some_and(|input| input.target.block_id() == sheet.block_id)
+                || self
+                    .flow
+                    .database_state
+                    .state_for(&sheet.block_id)
+                    .authoring
+                    .toolbar_panel
+                    == Some(database::ActiveToolbarPanel::NewProperty)
+        })
+    }
+
     pub(crate) fn record_title_editing(&self) -> bool {
         self.database_input
             .as_ref()
@@ -42,6 +57,7 @@ impl PlaygroundView {
             return;
         };
         if !self.record_title_editing() {
+            self.finish_record_edit(Some(window), cx);
             let row_exists = self
                 .database_snapshot_data(&block_id)
                 .is_some_and(|db| db.rows.iter().any(|r| r.row_id == row_id));
@@ -73,19 +89,38 @@ impl PlaygroundView {
         }
     }
 
-    /// End an edit of the record peek title, committing an IME composition in progress. Returns
-    /// whether an edit was in progress.
-    pub(crate) fn commit_record_title_edit(
+    pub(crate) fn finish_record_edit(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.record_title_editing() {
-            return false;
+    ) {
+        if let Some(sheet) = &self.database_record_sheet
+            && self
+                .flow
+                .database_state
+                .state_for(&sheet.block_id)
+                .authoring
+                .toolbar_panel
+                == Some(database::ActiveToolbarPanel::NewProperty)
+        {
+            self.flow
+                .database_state
+                .authoring_mut(&sheet.block_id)
+                .toolbar_panel = None;
         }
-        self.finish_inline_targets(InlineTargetEnd::CommitPreedit, window, Some(cx));
-        cx.notify();
-        true
+        if self.database_record_sheet.is_some() && self.database_input.is_some() {
+            self.finish_inline_targets(InlineTargetEnd::CommitPreedit, window, Some(cx));
+        }
+    }
+
+    pub(crate) fn record_field_input_active(&self, column: &str) -> bool {
+        self.database_input
+            .as_ref()
+            .is_some_and(|s| match &s.target {
+                DatabaseInlineTarget::LiveRichCell { column_id, .. }
+                | DatabaseInlineTarget::ScalarCell { column_id, .. } => column_id == column,
+                _ => false,
+            })
     }
 
     /// Screen box and font of the title field of the open record peek.
@@ -104,14 +139,17 @@ impl PlaygroundView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(session) = self
-            .database_input
-            .as_ref()
-            .filter(|_| self.record_title_editing())
-        else {
+        let Some(session) = self.database_input.as_ref().filter(|s| {
+            !matches!(
+                s.target,
+                DatabaseInlineTarget::SelectFilter { .. }
+                    | DatabaseInlineTarget::ColumnRename { .. }
+                    | DatabaseInlineTarget::FilterValue { .. }
+            )
+        }) else {
             return Vec::new();
         };
-        let Some((rect, (font_size, weight))) = self.record_title_screen_box(window) else {
+        let Some((rect, (font_size, weight))) = self.database_inline_screen_box(window) else {
             return Vec::new();
         };
         paint_inline_box_elements(
@@ -123,7 +161,15 @@ impl PlaygroundView {
             weight,
             palette,
             self.caret_blink_alpha(self.now_ms(cx)),
-            Some("overlay.database_record_sheet.title_caret"),
+            Some(match session.target {
+                DatabaseInlineTarget::RecordTitle { .. } => {
+                    "overlay.database_record_sheet.title_caret"
+                }
+                DatabaseInlineTarget::RecordBody { .. } => {
+                    "overlay.database_record_sheet.note_caret"
+                }
+                _ => "overlay.database_record_sheet.property_caret",
+            }),
             window,
         )
     }

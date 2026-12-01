@@ -6,11 +6,10 @@ use blocksuite_editor::{
         FlowLayout, FlowRect, InlineAlign, InlineBaseline, InlineLayout, InlineStyle,
         PAGE_SURFACE_ID, PageViewport, layout_inline,
     },
-    database::{self, DatabasePopoverOverlay, DatabasePrim, layout_database_popover_overlay},
+    database::{self, DatabasePrim},
     inline_input::Utf16ImeBuffer,
     theme::{FONT_SANS, Palette},
 };
-use blocksuite_playground_doc::read::BlockContent;
 use ui::{
     AnyElement, BorderStyle, Context, Window, canvas, div, fill, point, prelude::*, px, quad,
 };
@@ -279,58 +278,6 @@ pub(super) fn paint_inline_box_elements(
 }
 
 impl PlaygroundView {
-    /// Compute the active screen-space [`DatabasePopoverOverlay`] (`ColumnMenu`, `SelectPicker`,
-    /// or `ToolbarPanel`) if any writable database block currently has one open.
-    pub(crate) fn database_popover_overlay(
-        &self,
-        layout: &FlowLayout,
-        window: &Window,
-    ) -> Option<(String, DatabasePopoverOverlay)> {
-        let block_id = self.active_database_authoring_block()?;
-        let ui_state = self.flow.database_state.state_for(&block_id);
-        let block = layout.block(&block_id)?;
-        let data =
-            self.snapshot
-                .as_ref()
-                .and_then(|snap| match &snap.block(&block_id)?.content {
-                    BlockContent::Database(db) => Some(db),
-                    _ => None,
-                })?;
-        let (_, canvas_size) = self.canvas_rect(window);
-        let topbar = self.topbar_height();
-        let geom = self.current_page_geometry(f32::from(canvas_size.width));
-        let paint_scroll_y =
-            blocksuite_editor::scroll::snap_device_pixel(self.scroll_y, window.scale_factor());
-        let block_screen_origin = (geom.column_x + block.x, topbar + block.y - paint_scroll_y);
-        let scroll_x = block
-            .body
-            .code_scroll
-            .map_or(0.0, |cs| self.overlays.code_scroll_x_for(&block_id, cs));
-        let anchor = self.flow.database_popover_anchor(&block_id);
-        let overflow_tabs = self.flow.database_overflow_tabs(&block_id);
-        let offset_at = self.utc_offset_resolver();
-        let overlay = layout_database_popover_overlay(
-            data,
-            &ui_state,
-            block_screen_origin,
-            block.body.width,
-            scroll_x,
-            anchor,
-            overflow_tabs,
-            self.window_size,
-            topbar,
-            self.theme,
-            window.layout_direction(),
-            self.form_factor,
-            self.is_database_write_readonly(),
-            self.flow.database_state.clock_ms,
-            &offset_at,
-            &self.page_titles,
-            window,
-        )?;
-        Some((block_id, overlay))
-    }
-
     /// In-place visual elements for a focused database cell (`LiveRichCell` or `ScalarCell`):
     /// focus ring, live scalar draft text, selection highlight, IME underline, and 500 ms
     /// blinking caret.
@@ -368,8 +315,9 @@ impl PlaygroundView {
         if cell_world.bottom() < v.scroll_y || cell_world.y > v.scroll_y + v.height {
             return out;
         }
-        let vis_left = block.x;
-        let vis_right = block.x + block.body.width;
+        let clip = block.body.code_scroll.filter(|_| scrolls_x);
+        let vis_left = block.x + clip.map_or(0.0, |cs| cs.area.x);
+        let vis_right = block.x + clip.map_or(block.body.width, |cs| cs.area.right());
         let left = cell_world.x.max(vis_left);
         let right = cell_world.right().min(vis_right);
         if right <= left {
@@ -468,9 +416,9 @@ impl PlaygroundView {
                 }
             } else {
                 let page_local_rect = FlowRect::new(
-                    v.column_x + cell_world.x,
-                    cell_world.y - v.scroll_y,
-                    cell_world.w,
+                    v.column_x + clipped.x,
+                    clipped.y - v.scroll_y,
+                    clipped.w,
                     cell_world.h,
                 );
                 let (font_px, weight) = inline_cell_font(&session.target, cell_world.h);
@@ -494,6 +442,18 @@ impl PlaygroundView {
     /// Screen-space overlay elements for any open database popover (`ColumnMenu`, `SelectPicker`,
     /// `ToolbarPanel`) plus live `InlineBoxPaint` inside its text input field.
     pub(crate) fn database_popover_elements(
+        &self,
+        layout: &FlowLayout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if self.database_record_sheet.is_some() {
+            return Vec::new();
+        }
+        self.record_picker_elements(layout, window, cx)
+    }
+
+    pub(crate) fn record_picker_elements(
         &self,
         layout: &FlowLayout,
         window: &Window,
@@ -533,6 +493,14 @@ impl PlaygroundView {
                         }
                     }),
                 );
+            if self.database_record_sheet.is_some() {
+                shield = shield.occlude().on_scroll(cx.listener(
+                    |this, event: &ui::ScrollEvent, w, cx| {
+                        this.try_scroll_database_popover(event, w, cx);
+                        cx.stop_propagation();
+                    },
+                ));
+            }
             if idx == 0 {
                 shield = shield.snapshot("overlay.database_popover", None);
             }
@@ -676,20 +644,18 @@ impl PlaygroundView {
         let Some((block_id, overlay)) = self.database_popover_overlay(&layout, window) else {
             return false;
         };
-        let hit = overlay
-            .hits
-            .iter()
-            .rev()
-            .find(|h| h.rect.contains(screen_x, screen_y))
-            .cloned();
-        let inside_popover = hit.is_some() || overlay.contains(screen_x, screen_y);
-        if !inside_popover {
+        let Some(target) = overlay.target_at(screen_x, screen_y) else {
             return false;
-        }
-
-        // Clicking inside the popover's text field repositions the caret cleanly.
-        if let Some(input_rect) = overlay.text_input_rect
-            && input_rect.contains(screen_x, screen_y)
+        };
+        let input = match target {
+            database::PopoverTarget::Input => true,
+            database::PopoverTarget::Item(i) => matches!(
+                overlay.hits[i].kind,
+                database::DatabaseAuthoringHitKind::ColumnMenuRenameInput
+            ),
+            database::PopoverTarget::Background => false,
+        };
+        if input
             && let Some(off) = self.database_inline_character_index_for_point(
                 point(px(screen_x), px(screen_y)),
                 window,
@@ -703,12 +669,13 @@ impl PlaygroundView {
             return true;
         }
 
-        let Some(hit) = hit else {
+        let database::PopoverTarget::Item(index) = target else {
             // Click landed on non-button background inside the popover: keep popover open.
             self.editor_focus.focus(window, cx);
             return true;
         };
 
+        let hit = &overlay.hits[index];
         if let database::DatabaseAuthoringHitKind::SwitchView { view_id } = &hit.kind {
             self.set_database_active_view(&block_id, view_id, cx);
             self.editor_focus.focus(window, cx);
@@ -751,7 +718,7 @@ impl PlaygroundView {
                 &mut self.flow.database_state,
                 &block_id,
                 &db_data,
-                &hit,
+                hit,
                 screen_x,
                 &offset_at,
                 now_ms,

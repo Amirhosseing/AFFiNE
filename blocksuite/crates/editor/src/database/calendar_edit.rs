@@ -18,6 +18,25 @@ use super::{
     resolve_rich_text_plain,
 };
 
+/// Move the transient entry onto its destination before assigning its weekly slots.
+pub(super) fn preview_event_range(
+    entry: &mut CalendarEntry,
+    target_day: i64,
+    resize_end: Option<bool>,
+    offset: &dyn Fn(i64) -> i32,
+) -> std::ops::RangeInclusive<i64> {
+    let start = entry.start_at_ms;
+    let end = entry.end_at_ms.unwrap_or(start);
+    let (a, b) = match resize_end {
+        Some(true) => (start, timestamp_on_day(end, target_day, offset)),
+        Some(false) => (timestamp_on_day(start, target_day, offset), end),
+        None => move_event_times(start, end, target_day, offset),
+    };
+    entry.start_at_ms = a.min(b);
+    entry.end_at_ms = Some(a.max(b));
+    local_day_index(a.min(b), offset)..=local_day_index(a.max(b), offset)
+}
+
 pub(super) fn collect_calendar_entries(
     ctx: &DbRenderCtx<'_>,
     start_col_id: &str,
@@ -66,10 +85,59 @@ pub(super) fn collect_calendar_entries(
                 color,
                 start_at_ms: start_at,
                 end_at_ms: end_at,
-                badges: Vec::new(),
+                badges: calendar_badges(ctx, row),
             })
         })
         .collect()
+}
+
+fn calendar_badges(
+    ctx: &DbRenderCtx<'_>,
+    row: &blocksuite_playground_doc::read::DatabaseRow,
+) -> Vec<(String, Option<String>)> {
+    let mut badges = Vec::new();
+    let Some(card) = &ctx.view.card else {
+        return badges;
+    };
+    for id in &card.visible_property_ids {
+        let Some(col) = ctx.data.columns.iter().find(|c| c.id == *id) else {
+            continue;
+        };
+        let Some(value) = ctx
+            .data
+            .cells
+            .get(&(row.row_id.clone(), id.clone()))
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        if matches!(col.column_type.as_str(), "select" | "multi-select") {
+            let options = col.select_options();
+            for id in value.as_string_list() {
+                let option = options.iter().find(|o| o.id == id || o.value == id);
+                badges.push(
+                    option.map_or_else(|| (id, None), |o| (o.value.clone(), Some(o.color.clone()))),
+                );
+            }
+        } else {
+            let label = match col.column_type.as_str() {
+                "progress" => value.as_i64().map(|v| super::format_database_progress(v).1),
+                "checkbox" => value
+                    .as_bool()
+                    .map(|checked| format!("{} {}", if checked { "☑" } else { "□" }, col.name)),
+                _ => Some(super::initial_cell_draft(
+                    ctx.data,
+                    row,
+                    col,
+                    ctx.offset_at_ms,
+                )),
+            };
+            if let Some(label) = label.filter(|s| !s.is_empty()) {
+                badges.push((label, None));
+            }
+        }
+    }
+    badges
 }
 
 /// Single authoritative resolver for a Calendar view's displayed `(year, month 1..=12)`,
@@ -120,9 +188,9 @@ pub(super) fn render_calendar_day_controls(
         return;
     }
     let plus_x = if ctx.direction.is_rtl() {
-        cell_rect.right() - 22.0
-    } else {
         cell_rect.x + 4.0
+    } else {
+        cell_rect.right() - 22.0
     };
     let plus_rect = FlowRect::new(plus_x, cell_rect.y + 3.0, 18.0, 18.0);
     if show_plus {
@@ -154,6 +222,24 @@ pub(super) fn render_calendar_day_controls(
 /// Compute local midnight UTC epoch milliseconds for civil `day_index` using `offset_at_ms`.
 pub fn day_index_to_local_midnight_ms(day_index: i64, offset_at_ms: &dyn Fn(i64) -> i32) -> i64 {
     local_wall_ms_to_utc_ms(day_index.saturating_mul(86_400_000), offset_at_ms)
+}
+
+pub(super) fn timestamp_on_day(ms: i64, day: i64, offset: &dyn Fn(i64) -> i32) -> i64 {
+    let wall = ms.saturating_add(i64::from(offset(ms)) * 60_000);
+    if wall.div_euclid(86_400_000) == day {
+        return ms;
+    }
+    local_wall_ms_to_utc_ms(
+        day.saturating_mul(86_400_000)
+            .saturating_add(wall.rem_euclid(86_400_000)),
+        offset,
+    )
+}
+
+fn move_event_times(start: i64, end: i64, day: i64, offset: &dyn Fn(i64) -> i32) -> (i64, i64) {
+    let duration_ms = end.saturating_sub(start);
+    let moved_start = timestamp_on_day(start, day, offset);
+    (moved_start, moved_start.saturating_add(duration_ms))
 }
 
 /// Convert local wall-clock epoch milliseconds (`day_index * 86_400_000 + time of day`) to a UTC
@@ -194,14 +280,24 @@ pub(super) fn push_calendar_event_chip(
     let accent = entry.color.as_deref().map_or(ctx.palette.brand, |c| {
         super::resolve_tag_accent(c, ctx.theme)
     });
+    let is_preview = ctx
+        .ui_state
+        .authoring
+        .calendar_drag
+        .as_ref()
+        .is_some_and(|drag| drag.row_id == entry.row_id);
     prims.push(DatabasePrim::Quad {
         rect,
-        fill: Some(accent.opacity(chip_tint_alpha)),
+        fill: Some(if is_preview {
+            ctx.palette.brand.opacity(0.10)
+        } else {
+            accent.opacity(chip_tint_alpha)
+        }),
         border: None,
         radius,
         dashed: false,
     });
-    if draw_stripe {
+    if draw_stripe && !is_preview {
         let bar_x = if ctx.direction.is_rtl() {
             rect.right() - 3.0
         } else {
@@ -225,6 +321,37 @@ pub(super) fn push_calendar_event_chip(
             && drag_start_day.is_some()
             && active_day.is_none_or(|d| Some(d) == drag_start_day)
     });
+    let mut badge_space = 0.0;
+    for (label, color) in &entry.badges {
+        let (bg, ink) = super::resolve_tag_color(color.as_deref().unwrap_or(""), ctx.theme);
+        let style = crate::block_flow::InlineStyle::new(crate::theme::FONT_SANS, 11.0, 500.0, ink);
+        let available = rect.w - 36.0 - badge_space;
+        if available < 24.0 {
+            break;
+        }
+        let (_, layout) = ctx.truncate_text(label, style, available - 10.0, 16.0);
+        let width = (layout.content_width().ceil() + 10.0).min(available);
+        let x = if ctx.direction.is_rtl() {
+            rect.x + badge_space + 4.0
+        } else {
+            rect.right() - badge_space - width - 4.0
+        };
+        let pill = FlowRect::new(x, rect.y + (rect.h - 16.0) * 0.5, width, 16.0);
+        prims.push(DatabasePrim::Quad {
+            rect: pill,
+            fill: Some(bg),
+            border: None,
+            radius: 5.0,
+            dashed: false,
+        });
+        prims.push(DatabasePrim::Text {
+            x: x + 5.0,
+            y: pill.y,
+            layout,
+            clip: Some(pill),
+        });
+        badge_space += width + 4.0;
+    }
     if should_hide_title {
         *hide_active_chip = None;
     } else {
@@ -236,9 +363,15 @@ pub(super) fn push_calendar_event_chip(
                 500.0,
                 ctx.palette.text_primary,
             ),
-            rect.x + text_pad_x,
+            rect.x
+                + text_pad_x
+                + if ctx.direction.is_rtl() {
+                    badge_space
+                } else {
+                    0.0
+                },
             rect.y,
-            (rect.w - text_pad_x - 4.0).max(1.0),
+            (rect.w - text_pad_x - 4.0 - badge_space).max(1.0),
             rect.h,
             align,
         ));
@@ -337,21 +470,25 @@ pub fn reschedule_calendar_row_to_day(
         .cells
         .get(&(row_id.to_string(), start_col.to_string()))
         .and_then(DatabaseCellValue::as_i64);
-    let new_start_ms = day_index_to_local_midnight_ms(target_day_index, offset_at_ms);
-    let new_end_ms = end_col.and_then(|eid| {
-        let old_end = data
-            .cells
-            .get(&(row_id.to_string(), eid.to_string()))
-            .and_then(DatabaseCellValue::as_i64)?;
-        let old_start = old_start_ms?;
-        let old_start_day = local_day_index(old_start, offset_at_ms);
-        let old_end_day = local_day_index(old_end, offset_at_ms);
-        let span_days = (old_end_day - old_start_day).max(0);
-        Some(day_index_to_local_midnight_ms(
-            target_day_index + span_days,
-            offset_at_ms,
-        ))
+    let old_end = end_col.filter(|id| *id != start_col).and_then(|id| {
+        data.cells
+            .get(&(row_id.to_string(), id.to_string()))
+            .and_then(DatabaseCellValue::as_i64)
     });
+    let (new_start_ms, new_end_ms) = match (old_start_ms, old_end) {
+        (Some(start), Some(end)) if end >= start => {
+            let (a, b) = move_event_times(start, end, target_day_index, offset_at_ms);
+            (a, Some(b))
+        }
+        (Some(start), _) => (
+            timestamp_on_day(start, target_day_index, offset_at_ms),
+            None,
+        ),
+        (None, _) => (
+            day_index_to_local_midnight_ms(target_day_index, offset_at_ms),
+            None,
+        ),
+    };
     let commit = page.reschedule_database_calendar_row(
         block_id,
         row_id,
@@ -420,6 +557,179 @@ mod tests {
                 local_day_index(utc, &sydney),
                 day,
                 "local midnight must round-trip to civil day {day}"
+            );
+        }
+    }
+
+    fn event(start: i64, end: i64) -> super::CalendarEntry {
+        super::CalendarEntry {
+            id: "event".into(),
+            row_id: "row".into(),
+            title: "Release".into(),
+            color: None,
+            start_at_ms: start,
+            end_at_ms: Some(end),
+            badges: vec![],
+        }
+    }
+
+    #[test]
+    fn spring_forward_previews_place_moved_and_resized_events_on_their_civil_dates() {
+        use crate::database::{create_calendar_month_layout, days_from_civil};
+        let day = days_from_civil(2026, 10, 4);
+        for (before, after, elapsed_minutes) in [(600, 660, 1380), (630, 660, 1410)] {
+            let transition = day * 86_400_000 + (120 - i64::from(before)) * 60_000;
+            let offset = |ms| if ms < transition { before } else { after };
+            let start = day_index_to_local_midnight_ms(day, &offset);
+            let end = day_index_to_local_midnight_ms(day + 1, &offset);
+            assert_eq!(end - start, elapsed_minutes * 60_000);
+            let saturday = day + 6;
+            for (edge, target, delay, expected_days) in [
+                (None, saturday, 0, vec![saturday]),
+                (None, saturday, 3_600_000, vec![saturday, saturday + 1]),
+                (Some(false), day, 0, vec![day, day + 1]),
+                (Some(true), day + 1, 0, vec![day, day + 1]),
+            ] {
+                let mut entry = event(start + delay, end + delay);
+                assert_eq!(
+                    super::preview_event_range(&mut entry, target, edge, &offset),
+                    expected_days[0]..=*expected_days.last().unwrap()
+                );
+                assert_eq!(entry.end_at_ms.unwrap() - entry.start_at_ms, end - start);
+                let month = create_calendar_month_layout(2026, 10, &[entry], 0, &offset);
+                let cells: Vec<_> = month
+                    .weeks
+                    .iter()
+                    .flatten()
+                    .filter(|day| day.segment_slots > 0 || !day.entries.is_empty())
+                    .map(|day| day.day_index)
+                    .collect();
+                assert_eq!(cells, expected_days);
+            }
+        }
+    }
+
+    #[test]
+    fn new_york_spring_forward_moves_preserve_duration_through_preview_reload_and_undo() {
+        use super::{DatabaseCellSpec, PageDocSession, reschedule_calendar_row_to_day};
+        use crate::database::days_from_civil;
+        use blocksuite_playground_doc::{
+            read::BlockContent,
+            schema::{BlockSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec},
+        };
+        use serde_json::json;
+
+        let day = days_from_civil(2026, 3, 8);
+        let utc_midnight = day * 86_400_000;
+        let hour = 3_600_000;
+        let offset = |ms| {
+            if ms < utc_midnight + 7 * hour {
+                -300
+            } else {
+                -240
+            }
+        };
+        let db = DatabaseSpec {
+            columns: ["start", "end"]
+                .map(|id| DatabaseColumnSpec {
+                    id: id.into(),
+                    name: id.into(),
+                    column_type: "date".into(),
+                    data: json!({}),
+                })
+                .into(),
+            views: vec![DatabaseViewSpec {
+                id: "calendar".into(),
+                name: "Calendar".into(),
+                mode: "calendar".into(),
+                raw: json!({"date": {"startColumnId": "start", "endColumnId": "end"}}),
+            }],
+            ..Default::default()
+        };
+        let mut page = PageDocSession::new("calendar", 7).unwrap();
+        page.add_block("db", BlockSpec::Database(db), None, None, 1)
+            .unwrap();
+        let read_db = |page: &PageDocSession| {
+            let snapshot = page.read_page_snapshot().unwrap();
+            let BlockContent::Database(data) = &snapshot.block("db").unwrap().content else {
+                panic!("expected calendar database")
+            };
+            data.clone()
+        };
+        // UTC minutes after midnight on March 7 and March 8; New York skips 02:00 on March 8.
+        for (row, start_min, duration_ms, moved_min) in [
+            ("01:30–03:00", 390, 5_400_000, 390),
+            ("02:30–03:30", 450, 3_600_000, 450),
+            ("01:30–03:30", 390, 7_200_000, 390),
+        ] {
+            let start = utc_midnight - 86_400_000 + start_min * 60_000;
+            let end = start + duration_ms;
+            let moved = utc_midnight + moved_min * 60_000;
+            page.add_database_row_with_cells(
+                "db",
+                row,
+                row,
+                vec![
+                    ("start".into(), DatabaseCellSpec::Integer(start)),
+                    ("end".into(), DatabaseCellSpec::Integer(end)),
+                ],
+                2,
+            )
+            .unwrap();
+            let read_times = |page: &PageDocSession| {
+                let data = read_db(page);
+                ["start", "end"].map(|id| data.cells[&(row.into(), id.into())].as_i64().unwrap())
+            };
+            let mut preview = event(start, end);
+            assert_eq!(
+                super::preview_event_range(&mut preview, day, None, &offset),
+                day..=day
+            );
+            let preview_times = [preview.start_at_ms, preview.end_at_ms.unwrap()];
+            assert_eq!(preview_times, [moved, moved + duration_ms], "{row}");
+            let data = read_db(&page);
+            assert!(
+                reschedule_calendar_row_to_day(
+                    &mut page,
+                    "db",
+                    &data.views[0],
+                    &data,
+                    row,
+                    day,
+                    &offset,
+                    1_000,
+                )
+                .unwrap()
+            );
+            let mut reopened = PageDocSession::new("calendar", 8).unwrap();
+            reopened
+                .apply_remote_update_v1(&page.encode_update_v1().unwrap())
+                .unwrap();
+            assert_eq!(read_times(&reopened), preview_times, "{row}");
+            assert!(page.undo().unwrap().is_some());
+            assert_eq!(read_times(&page), [start, end], "{row}");
+        }
+    }
+
+    #[test]
+    fn timed_events_keep_each_wall_time_across_spring_forward() {
+        let day = 20_730_i64;
+        let day_ms = 86_400_000;
+        for before in [600, 630] {
+            let after = 660;
+            let transition = day * day_ms + (120 - i64::from(before)) * 60_000;
+            let offset = |ms| if ms < transition { before } else { after };
+            let wall_start = (day - 1) * day_ms + 9 * 3_600_000 + 12_345;
+            let wall_end = wall_start + 5_400_000;
+            let slide = |wall| wall + day_ms - i64::from(after) * 60_000;
+            assert_eq!(
+                super::move_event_times(
+                    wall_start - i64::from(before) * 60_000,
+                    wall_end - i64::from(before) * 60_000,
+                    day,
+                    &offset,
+                ),
+                (slide(wall_start), slide(wall_end))
             );
         }
     }

@@ -6,7 +6,7 @@
 use blocksuite_editor::{
     block_flow::{FlowRect, InlineAlign, InlineBaseline, InlineStyle, layout_inline},
     database::DatabaseAuthoringHitKind,
-    theme::{FONT_SANS, Palette, TYPOGRAPHY},
+    theme::{FONT_SANS, TYPOGRAPHY},
 };
 use ui::{
     AnyElement, BorderStyle, Bounds, Context, Hsla, TransformationMatrix, Window, canvas, div,
@@ -27,117 +27,6 @@ fn rotation_matrix_around(cx: f32, cy: f32, angle_deg: f32) -> TransformationMat
         rotation_scale: [[cos_a, -sin_a], [sin_a, cos_a]],
         translation: [cx - cx * cos_a + cy * sin_a, cy - cx * sin_a - cy * cos_a],
     }
-}
-
-fn paint_floating_kanban_card(
-    rect: FlowRect,
-    angle_deg: f32,
-    title: String,
-    tags: Vec<String>,
-    palette: &Palette,
-    window: &Window,
-) -> AnyElement {
-    let bg = palette.background;
-    let brand = palette.brand;
-    let shadow_outer = Hsla::black().opacity(0.10);
-    let shadow_inner = Hsla::black().opacity(0.14);
-    let pill_bg = palette.hover;
-    let title_style = InlineStyle::new(
-        FONT_SANS,
-        TYPOGRAPHY.font_sm_px,
-        500.0,
-        palette.text_primary,
-    );
-    let title_laid = std::rc::Rc::new(layout_inline(
-        &title,
-        &title_style,
-        (rect.w - 20.0).max(20.0),
-        20.0,
-        InlineBaseline::Of(&title_style),
-        InlineAlign::Left,
-        window,
-    ));
-    let tag_style = InlineStyle::new(
-        FONT_SANS,
-        TYPOGRAPHY.font_xs_px - 1.0,
-        500.0,
-        palette.text_secondary,
-    );
-    let tag_layouts: Vec<(f32, std::rc::Rc<_>)> = tags
-        .iter()
-        .take(3)
-        .map(|t| {
-            let laid = std::rc::Rc::new(layout_inline(
-                t,
-                &tag_style,
-                100.0,
-                16.0,
-                InlineBaseline::Of(&tag_style),
-                InlineAlign::Left,
-                window,
-            ));
-            let w = (laid.content_width().ceil() + 10.0).clamp(24.0, 92.0);
-            (w, laid)
-        })
-        .collect();
-
-    canvas(
-        |_, _, _| (),
-        move |_, _, window, cx| {
-            let origin = point(px(0.0), px(0.0));
-            let cx_p = rect.x + rect.w * 0.5;
-            let cy_p = rect.y + rect.h * 0.5;
-            let xform = rotation_matrix_around(cx_p, cy_p, angle_deg);
-            window.with_paint_transformation(xform, |window| {
-                // Soft 2-layer elevation shadow.
-                let s1 = FlowRect::new(rect.x - 2.0, rect.y + 6.0, rect.w + 4.0, rect.h + 2.0);
-                window.paint_quad(fill(s1.bounds(origin), shadow_outer).corner_radii(px(10.0)));
-                let s2 = FlowRect::new(rect.x, rect.y + 3.0, rect.w, rect.h);
-                window.paint_quad(fill(s2.bounds(origin), shadow_inner).corner_radii(px(8.0)));
-                // Card body with focus brand border (matches JS `kanbanCard.isFocus$.value = true`).
-                window.paint_quad(quad(
-                    rect.bounds(origin),
-                    px(8.0),
-                    bg,
-                    px(1.5),
-                    brand,
-                    BorderStyle::Solid,
-                ));
-                let clip = FlowRect::new(
-                    rect.x + 10.0,
-                    rect.y + 8.0,
-                    (rect.w - 20.0).max(1.0),
-                    (rect.h - 14.0).max(1.0),
-                );
-                window.with_local_paint_mask(
-                    ui::ContentMask {
-                        bounds: clip.bounds(origin),
-                    },
-                    |window| {
-                        title_laid.paint(point(px(rect.x + 10.0), px(rect.y + 8.0)), window, cx);
-                        let mut tx = rect.x + 10.0;
-                        let ty = rect.y + 32.0;
-                        for (pw, t_laid) in &tag_layouts {
-                            if ty + 16.0 > rect.bottom() - 4.0 || tx + pw > rect.right() - 8.0 {
-                                break;
-                            }
-                            let pr = FlowRect::new(tx, ty, *pw, 16.0);
-                            window
-                                .paint_quad(fill(pr.bounds(origin), pill_bg).corner_radii(px(4.0)));
-                            t_laid.paint(point(px(tx + 5.0), px(ty)), window, cx);
-                            tx += pw + 4.0;
-                        }
-                    },
-                );
-            });
-        },
-    )
-    .absolute()
-    .left(px(0.0))
-    .top(px(0.0))
-    .w(px(1.0))
-    .h(px(1.0))
-    .into_any_element()
 }
 
 fn paint_floating_capsule(
@@ -236,6 +125,78 @@ fn paint_glowing_drop_line(
 }
 
 impl PlaygroundView {
+    fn floating_database_region(
+        &self,
+        block_id: &str,
+        source: FlowRect,
+        rect: FlowRect,
+        angle: f32,
+    ) -> Option<AnyElement> {
+        let body = self.flow_layout()?.block(block_id)?.body.clone();
+        Some(
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| {
+                    let matrix =
+                        rotation_matrix_around(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, angle);
+                    window.with_paint_transformation(matrix, |window| {
+                        window.with_local_paint_mask(
+                            ui::ContentMask {
+                                bounds: rect.bounds(point(px(0.0), px(0.0))),
+                            },
+                            |window| {
+                                body.paint_content(
+                                    point(px(rect.x - source.x), px(rect.y - source.y)),
+                                    Default::default(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        );
+                    });
+                },
+            )
+            .absolute()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+
+    fn paint_calendar_range_outline(
+        &self,
+        block_id: &str,
+        row_id: &str,
+        window: &Window,
+        out: &mut Vec<AnyElement>,
+    ) {
+        let color = self.theme.palette().border;
+        for hit in self.flow.database_authoring_hits(block_id) {
+            if matches!(&hit.kind, DatabaseAuthoringHitKind::CalendarDragEventStart { row_id: id, .. } if id == row_id)
+                && let Some(rect) =
+                    self.database_local_rect_to_screen(block_id, hit.rect, false, window)
+            {
+                out.push(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            window.paint_quad(quad(
+                                rect.bounds(point(px(0.0), px(0.0))),
+                                px(5.0),
+                                ui::transparent_black(),
+                                px(1.5),
+                                color,
+                                BorderStyle::Dashed,
+                            ));
+                        },
+                    )
+                    .absolute()
+                    .size_full()
+                    .into_any_element(),
+                );
+            }
+        }
+    }
+
     /// Screen-space overlay elements for active database drags (Kanban / Calendar / Table),
     /// hover grips & resize guide lines, and 160 ms ease-out post-drop settle transitions.
     pub(crate) fn database_dnd_overlay_elements(
@@ -269,8 +230,6 @@ impl PlaygroundView {
                     grab_offset_x,
                     grab_offset_y,
                     pointer_screen,
-                    card_title,
-                    card_tags,
                     promoted,
                     ..
                 } if promoted => {
@@ -329,14 +288,16 @@ impl PlaygroundView {
                             .snapshot("overlay.kanban_drag_ghost", None)
                             .into_any_element(),
                     );
-                    out.push(paint_floating_kanban_card(
-                        ghost_rect, -3.0, card_title, card_tags, &palette, window,
+                    out.extend(self.floating_database_region(
+                        &block_id,
+                        source_card_rect,
+                        ghost_rect,
+                        -3.0,
                     ));
                 }
                 DatabaseDragState::CalendarReschedule {
                     block_id,
-                    target_day,
-                    span_days,
+                    row_id,
                     source_chip_rect,
                     grab_offset_x,
                     grab_offset_y,
@@ -345,52 +306,7 @@ impl PlaygroundView {
                     promoted,
                     ..
                 } if promoted => {
-                    // Source chip 0.5 opacity dim placeholder.
-                    if let Some(src_screen) = self.database_local_rect_to_screen(
-                        &block_id,
-                        source_chip_rect,
-                        false,
-                        window,
-                    ) {
-                        out.push(
-                            div()
-                                .absolute()
-                                .left(px(src_screen.x))
-                                .top(px(src_screen.y))
-                                .w(px(src_screen.w))
-                                .h(px(src_screen.h))
-                                .rounded(px(4.0))
-                                .bg(palette.background.opacity(0.52))
-                                .into_any_element(),
-                        );
-                    }
-                    // Multi-day target range highlight across target_day .. target_day + span_days.
-                    if span_days > 1 {
-                        let hits = self.flow.database_authoring_hits(&block_id);
-                        for h in hits {
-                            if let DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index } =
-                                h.kind
-                                && day_index > target_day
-                                && day_index < target_day + span_days
-                                && let Some(dr) = self
-                                    .database_local_rect_to_screen(&block_id, h.rect, false, window)
-                            {
-                                out.push(
-                                    div()
-                                        .absolute()
-                                        .left(px(dr.x))
-                                        .top(px(dr.y))
-                                        .w(px(dr.w))
-                                        .h(px(dr.h))
-                                        .bg(palette.brand.opacity(0.14))
-                                        .border_1()
-                                        .border_color(palette.brand)
-                                        .snapshot("overlay.calendar_multiday_drop_highlight", None)
-                                        .into_any_element(),
-                                );
-                            }
-                        }
-                    }
+                    self.paint_calendar_range_outline(&block_id, &row_id, window, &mut out);
                     // Floating event capsule tracking pointer.
                     let ghost_rect = FlowRect::new(
                         (pointer_screen.0 - grab_offset_x).round(),
@@ -417,6 +333,11 @@ impl PlaygroundView {
                         0.95,
                         window,
                     ));
+                }
+                DatabaseDragState::CalendarResize {
+                    block_id, row_id, ..
+                } => {
+                    self.paint_calendar_range_outline(&block_id, &row_id, window, &mut out);
                 }
                 DatabaseDragState::TableRowReorder {
                     block_id,
@@ -496,14 +417,13 @@ impl PlaygroundView {
                     grab_offset_x,
                     grab_offset_y,
                     pointer_screen,
-                    col_name,
                     promoted,
                     ..
                 } if promoted => {
                     if let Some(src_screen) = self.database_clipped_local_rect_to_screen(
                         &block_id,
                         source_header_rect,
-                        true,
+                        self.table_rect_scrolls(&block_id, source_header_rect),
                         window,
                     ) {
                         out.push(
@@ -537,8 +457,8 @@ impl PlaygroundView {
                     let ghost_rect = FlowRect::new(
                         (pointer_screen.0 - grab_offset_x).round(),
                         (pointer_screen.1 - grab_offset_y).round(),
-                        source_header_rect.w.max(80.0),
-                        source_header_rect.h.max(30.0),
+                        source_header_rect.w,
+                        source_header_rect.h,
                     );
                     out.push(
                         div()
@@ -550,15 +470,14 @@ impl PlaygroundView {
                             .snapshot("overlay.table_column_drag_ghost", None)
                             .into_any_element(),
                     );
-                    out.push(paint_floating_capsule(
+                    if let Some(header) = self.floating_database_region(
+                        &block_id,
+                        source_header_rect,
                         ghost_rect,
-                        col_name,
-                        palette.background_secondary,
-                        palette.brand,
-                        palette.text_primary,
-                        0.97,
-                        window,
-                    ));
+                        0.0,
+                    ) {
+                        out.push(header);
+                    }
                 }
                 _ => {}
             }
@@ -574,12 +493,11 @@ impl PlaygroundView {
                     DatabaseSettleKind::KanbanCard {
                         block_id,
                         row_id,
-                        title,
-                        tags,
+                        source,
                         to_rect,
                         ..
                     } => {
-                        let landed_to = self
+                        let landed_source = self
                             .flow
                             .database_authoring_hits(block_id)
                             .iter()
@@ -587,10 +505,12 @@ impl PlaygroundView {
                                 DatabaseAuthoringHitKind::KanbanCardDragRegion {
                                     row_id: rid,
                                     ..
-                                } if rid == row_id => self
-                                    .database_local_rect_to_screen(block_id, h.rect, true, window),
+                                } if rid == row_id => Some(h.rect),
                                 _ => None,
                             })
+                            .unwrap_or(*source);
+                        let landed_to = self
+                            .database_local_rect_to_screen(block_id, landed_source, true, window)
                             .unwrap_or(*to_rect);
                         out.push(
                             div()
@@ -614,13 +534,11 @@ impl PlaygroundView {
                                 .snapshot("overlay.kanban_drop_settle", None)
                                 .into_any_element(),
                         );
-                        out.push(paint_floating_kanban_card(
+                        out.extend(self.floating_database_region(
+                            block_id,
+                            landed_source,
                             rect,
                             angle_deg,
-                            title.clone(),
-                            tags.clone(),
-                            &palette,
-                            window,
                         ));
                     }
                     DatabaseSettleKind::CalendarEvent { title, .. } => {
