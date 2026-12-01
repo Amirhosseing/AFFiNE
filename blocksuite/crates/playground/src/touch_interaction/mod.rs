@@ -495,13 +495,12 @@ impl PlaygroundView {
                         let geom = self.current_page_geometry(self.window_size.0);
                         let sx = geom.column_x + block.x + block.body.width * 0.5;
                         let sy = TOPBAR_HEIGHT + block.y + block.body.height * 0.5 - self.scroll_y;
-                        let local_collapsed = self.flow.local_collapsed.clone();
                         let scene = self.overlay_scene(
                             &snap,
                             &layout,
                             window.layout_direction(),
                             None,
-                            &local_collapsed,
+                            &self.flow.local_collapsed,
                         );
                         self.overlays.scroll_code(&scene, sx, sy, -delta, 0.0)
                     });

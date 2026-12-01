@@ -82,10 +82,7 @@ impl Overlays {
         let chrome = 2.0 * (TOOLBAR_PADDING + POPOVER_BORDER);
         let hover_bg = palette.hover;
         let brand_bg = palette.brand.opacity(0.14);
-        let danger = palette
-            .theme
-            .css_var("--affine-error-color")
-            .unwrap_or(palette.icon);
+        let danger = palette.error;
         let snap_prefix = flow_block.snapshot_id.clone();
 
         let make_icon_item = |suffix: &'static str,
@@ -96,7 +93,7 @@ impl Overlays {
                               cx: &mut Context<V>|
          -> (f32, Box<dyn FnOnce(bool) -> AnyElement>) {
             let click_handler = emit(cx, move |_: &ClickEvent| ev.clone());
-            let snap_id = SharedString::from(format!("{snap_prefix}.{suffix}"));
+            let snap_prefix = snap_prefix.clone();
             let dom_id = SharedString::from(format!("code-touch-{suffix}-{block_id}"));
             (
                 btn,
@@ -117,7 +114,7 @@ impl Overlays {
                         .child(glyph);
                     if fully_visible {
                         el = el
-                            .snapshot(snap_id, Some("root.canvas"))
+                            .snapshot(format_args!("{snap_prefix}.{suffix}"), Some("root.canvas"))
                             .snapshot_focused(active)
                             .snapshot_text(label);
                     }
@@ -134,7 +131,7 @@ impl Overlays {
             let lang_w = 80.0_f32;
             let lang_ev = OverlayEvent::OpenCodeLangPicker(block_id.to_string());
             let click_handler = emit(cx, move |_: &ClickEvent| lang_ev.clone());
-            let snap_id = SharedString::from(format!("{snap_prefix}.language"));
+            let snap_prefix = snap_prefix.clone();
             let dom_id = SharedString::from(format!("code-touch-lang-{block_id}"));
             let text_col = palette.text_primary;
             let chevron = icon("ArrowDownSmallIcon", 16.0, palette.icon);
@@ -163,7 +160,7 @@ impl Overlays {
                         .child(chevron);
                     if fully_visible {
                         el = el
-                            .snapshot(snap_id, Some("root.canvas"))
+                            .snapshot(format_args!("{snap_prefix}.language"), Some("root.canvas"))
                             .snapshot_text(lang_display);
                     }
                     el.into_any_element()
@@ -177,7 +174,7 @@ impl Overlays {
             let preview_label = if in_preview { "Code" } else { "Preview" };
             let preview_ev = OverlayEvent::ToggleCodePreview(block_id.to_string());
             let click_handler = emit(cx, move |_: &ClickEvent| preview_ev.clone());
-            let snap_id = SharedString::from(format!("{snap_prefix}.preview"));
+            let snap_prefix = snap_prefix.clone();
             let dom_id = SharedString::from(format!("code-touch-preview-{block_id}"));
             let text_col = if in_preview {
                 palette.brand
@@ -207,7 +204,7 @@ impl Overlays {
                         .child(preview_label);
                     if fully_visible {
                         el = el
-                            .snapshot(snap_id, Some("root.canvas"))
+                            .snapshot(format_args!("{snap_prefix}.preview"), Some("root.canvas"))
                             .snapshot_focused(in_preview)
                             .snapshot_text(preview_label);
                     }
@@ -353,10 +350,7 @@ impl Overlays {
             .flex()
             .items_center()
             .gap(px(gap))
-            .snapshot(
-                SharedString::from(format!("{snap_prefix}.toolbar")),
-                Some("root.canvas"),
-            )
+            .snapshot(format_args!("{snap_prefix}.toolbar"), Some("root.canvas"))
             .child(strip);
 
         if !scene.page_readonly {
@@ -377,10 +371,7 @@ impl Overlays {
                 .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(emit(cx, move |_: &ClickEvent| del_ev.clone()))
-                .snapshot(
-                    SharedString::from(format!("{snap_prefix}.delete")),
-                    Some("root.canvas"),
-                )
+                .snapshot(format_args!("{snap_prefix}.delete"), Some("root.canvas"))
                 .snapshot_text("Delete")
                 .child(icon("DeleteIcon", 16.0, danger));
             root = root

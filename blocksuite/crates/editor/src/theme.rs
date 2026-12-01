@@ -369,6 +369,12 @@ pub struct Palette {
     pub edgeless_grid: Hsla,
     /// `--affine-pure-white`, ink on saturated presence colors.
     pub on_accent: Hsla,
+    /// `--affine-error-color`, destructive actions.
+    pub error: Hsla,
+    /// `--affine-background-error-color`, the hover fill of destructive actions.
+    pub error_background: Hsla,
+    /// `--affine-blue-700`, the keyboard focus ring of list rows.
+    pub focus_ring: Hsla,
 }
 
 impl Palette {
@@ -395,6 +401,9 @@ impl Palette {
             card_border: var("--affine-v2-layer-background-tertiary", tokens.border),
             edgeless_grid: hsla(tokens.edgeless_grid),
             on_accent: var("--affine-pure-white", tokens::Rgba::new(255, 255, 255, 255)),
+            error: var("--affine-error-color", tokens.icon),
+            error_background: var("--affine-background-error-color", tokens.hover),
+            focus_ring: var("--affine-blue-700", tokens.primary),
         }
     }
 }
@@ -604,6 +613,30 @@ mod tests {
         assert_eq!(dark.toggled(), light);
         assert_eq!(light.palette().theme, light);
         assert_ne!(light.palette().background, dark.palette().background);
+    }
+
+    #[test]
+    fn palette_semantic_colors_match_their_tokens_in_both_themes() {
+        let rgba = |r, g, b| hsla(tokens::Rgba::new(r, g, b, 255));
+        for (theme, error, error_background, focus_ring) in [
+            (
+                PlaygroundTheme::Light,
+                rgba(235, 67, 53),
+                rgba(253, 236, 235),
+                rgba(28, 129, 217),
+            ),
+            (
+                PlaygroundTheme::Dark,
+                rgba(188, 54, 42),
+                rgba(46, 26, 24),
+                rgba(55, 106, 154),
+            ),
+        ] {
+            let palette = theme.palette();
+            assert_eq!(palette.error, error, "{theme:?}");
+            assert_eq!(palette.error_background, error_background, "{theme:?}");
+            assert_eq!(palette.focus_ring, focus_ring, "{theme:?}");
+        }
     }
 
     #[test]

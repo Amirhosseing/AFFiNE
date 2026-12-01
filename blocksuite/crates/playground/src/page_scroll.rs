@@ -285,13 +285,12 @@ impl PlaygroundView {
         if !horizontal_consumed
             && let Some((snapshot, layout)) = self.snapshot.clone().zip(self.flow_layout())
         {
-            let local_collapsed = self.flow.local_collapsed.clone();
             let scene = self.overlay_scene(
                 &snapshot,
                 &layout,
                 window.layout_direction(),
                 None,
-                &local_collapsed,
+                &self.flow.local_collapsed,
             );
             let outcome = self.overlays.scroll_code_split(
                 &scene,

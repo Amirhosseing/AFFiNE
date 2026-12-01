@@ -300,7 +300,7 @@ impl Overlays {
         if bar_visible {
             lang_btn = lang_btn
                 .snapshot(
-                    SharedString::from(format!("{}.language", block.snapshot_id)),
+                    format_args!("{}.language", block.snapshot_id),
                     Some(PAGE_SURFACE_ID),
                 )
                 .snapshot_text(lang_display);
@@ -355,7 +355,7 @@ impl Overlays {
                     if bar_visible {
                         el = el
                             .snapshot(
-                                SharedString::from(format!("{}.{suffix}", block.snapshot_id)),
+                                format_args!("{}.{suffix}", block.snapshot_id),
                                 Some(PAGE_SURFACE_ID),
                             )
                             .snapshot_focused(active)
@@ -409,7 +409,7 @@ impl Overlays {
         if bar_visible {
             copy_btn = copy_btn
                 .snapshot(
-                    SharedString::from(format!("{}.copy", block.snapshot_id)),
+                    format_args!("{}.copy", block.snapshot_id),
                     Some(PAGE_SURFACE_ID),
                 )
                 .snapshot_focused(copied)
@@ -449,7 +449,7 @@ impl Overlays {
             if bar_visible {
                 el = el
                     .snapshot(
-                        SharedString::from(format!("{}.{snap_suffix}", block.snapshot_id)),
+                        format_args!("{}.{snap_suffix}", block.snapshot_id),
                         Some(PAGE_SURFACE_ID),
                     )
                     .snapshot_focused(focused)
@@ -528,7 +528,7 @@ impl Overlays {
             .child(right_group);
         if bar_visible {
             bar = bar.snapshot(
-                SharedString::from(format!("{}.toolbar", block.snapshot_id)),
+                format_args!("{}.toolbar", block.snapshot_id),
                 Some(PAGE_SURFACE_ID),
             );
         }

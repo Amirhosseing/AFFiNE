@@ -93,14 +93,8 @@ impl Overlays {
         menu.rect = Some(placed.rect);
 
         let hover_bg = palette.hover;
-        let err_bg = palette
-            .theme
-            .css_var("--affine-background-error-color")
-            .unwrap_or(ui::rgb(0xfee2e2).into());
-        let err_fg = palette
-            .theme
-            .css_var("--affine-error-color")
-            .unwrap_or(ui::rgb(0xeb4335).into());
+        let err_bg = palette.error_background;
+        let err_fg = palette.error;
 
         let make_toggle_row = |suffix: &'static str,
                                icon_name: Option<&'static str>,
@@ -139,7 +133,7 @@ impl Overlays {
                 .child(div().flex_1())
                 .child(toggle_switch(on, palette))
                 .snapshot(
-                    SharedString::from(format!("overlay.code_more_menu.{suffix}")),
+                    format_args!("overlay.code_more_menu.{suffix}"),
                     Some("overlay.code_more_menu"),
                 )
                 .snapshot_focused(on)

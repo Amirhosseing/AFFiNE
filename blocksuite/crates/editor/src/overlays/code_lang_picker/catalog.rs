@@ -509,42 +509,63 @@ pub fn filter_code_languages_ordered(
     current_lang: &str,
     recent_langs: &[String],
 ) -> Vec<(&'static str, &'static str)> {
+    const N: usize = CODE_LANGUAGE_CATALOG.len();
+    // The active language has order 0, recent languages 1..=N, and all other languages N + 1.
+    const OTHER: u16 = N as u16 + 1;
     let needle = query.trim().to_ascii_lowercase();
     let active = canonical_code_language(current_lang);
 
-    let priority_bucket = |id: &str| -> (u8, usize) {
-        if id == active {
-            (0, 0)
-        } else if let Some(pos) = recent_langs.iter().position(|r| r == id) {
-            (1, pos)
-        } else {
-            (2, 0)
+    // Give each catalog entry the dense order of its first occurrence in the history.
+    let mut recent_order = [OTHER; N];
+    let mut next = 1;
+    for recent in recent_langs {
+        if let Some(idx) = CODE_LANGUAGE_CATALOG
+            .iter()
+            .position(|spec| spec.id == recent.as_str())
+            && recent_order[idx] == OTHER
+        {
+            recent_order[idx] = next;
+            next += 1;
         }
-    };
+    }
 
-    let mut ranked: Vec<(u8, u8, usize, usize, &'static str, &'static str)> = Vec::new();
+    // Sort key: match rank, then order, then catalog index. The index makes each key unique.
+    let mut keys = [0usize; N];
+    let mut len = 0;
     for (idx, spec) in CODE_LANGUAGE_CATALOG.iter().enumerate() {
-        let match_rank = if needle.is_empty() {
-            0
-        } else if (!spec.id.is_empty() && spec.id.starts_with(needle.as_str()))
+        let match_rank = if needle.is_empty()
+            || (!spec.id.is_empty() && spec.id.starts_with(needle.as_str()))
             || spec
                 .aliases
                 .iter()
                 .any(|alias| alias.starts_with(needle.as_str()))
         {
             0
-        } else if spec.label.to_ascii_lowercase().starts_with(needle.as_str()) {
+        } else if spec
+            .label
+            .as_bytes()
+            .get(..needle.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(needle.as_bytes()))
+        {
             1
         } else {
             continue;
         };
-        let (bucket, recent_pos) = priority_bucket(spec.id);
-        ranked.push((match_rank, bucket, recent_pos, idx, spec.id, spec.label));
+        let order = if spec.id == active {
+            0
+        } else {
+            usize::from(recent_order[idx])
+        };
+        keys[len] = (match_rank * (N + 2) + order) * N + idx;
+        len += 1;
     }
-    ranked.sort_by_key(|&(mr, bucket, rpos, idx, _, _)| (mr, bucket, rpos, idx));
-    ranked
-        .into_iter()
-        .map(|(_, _, _, _, id, label)| (id, label))
+    let keys = &mut keys[..len];
+    keys.sort_unstable();
+    keys.iter()
+        .map(|key| {
+            let spec = &CODE_LANGUAGE_CATALOG[key % N];
+            (spec.id, spec.label)
+        })
         .collect()
 }
 
@@ -582,5 +603,126 @@ mod tests {
         assert_eq!(ordered[0], ("rust", "Rust"));
         assert_eq!(ordered[1], ("python", "Python"));
         assert_eq!(ordered[2], ("go", "Go"));
+    }
+
+    /// The previous implementation: a stable sort of match rank, recent position and index.
+    fn reference_order(
+        query: &str,
+        current_lang: &str,
+        recent_langs: &[String],
+    ) -> Vec<(&'static str, &'static str)> {
+        let needle = query.trim().to_ascii_lowercase();
+        let active = canonical_code_language(current_lang);
+
+        let priority_bucket = |id: &str| -> (u8, usize) {
+            if id == active {
+                (0, 0)
+            } else if let Some(pos) = recent_langs.iter().position(|r| r == id) {
+                (1, pos)
+            } else {
+                (2, 0)
+            }
+        };
+
+        let mut ranked: Vec<(u8, u8, usize, usize, &'static str, &'static str)> = Vec::new();
+        for (idx, spec) in CODE_LANGUAGE_CATALOG.iter().enumerate() {
+            let match_rank = if needle.is_empty() {
+                0
+            } else if (!spec.id.is_empty() && spec.id.starts_with(needle.as_str()))
+                || spec
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.starts_with(needle.as_str()))
+            {
+                0
+            } else if spec.label.to_ascii_lowercase().starts_with(needle.as_str()) {
+                1
+            } else {
+                continue;
+            };
+            let (bucket, recent_pos) = priority_bucket(spec.id);
+            ranked.push((match_rank, bucket, recent_pos, idx, spec.id, spec.label));
+        }
+        ranked.sort_by_key(|&(mr, bucket, rpos, idx, _, _)| (mr, bucket, rpos, idx));
+        ranked
+            .into_iter()
+            .map(|(_, _, _, _, id, label)| (id, label))
+            .collect()
+    }
+
+    #[test]
+    fn ordered_filter_matches_the_reference_order_for_query_and_history_tables() {
+        let owned = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let mut short_queries: Vec<String> =
+            ["", " ", "zzzz", "TS", " Py ", "\u{e9}", "plain text"]
+                .iter()
+                .map(|q| q.to_string())
+                .collect();
+        let mut full_queries = std::collections::BTreeSet::from(
+            ["", " tS ", "\u{56fe}", "zzzz-no-match"].map(String::from),
+        );
+        for spec in CODE_LANGUAGE_CATALOG {
+            for word in [spec.id, spec.label]
+                .into_iter()
+                .chain(spec.aliases.iter().copied())
+            {
+                for n in 1..=word.len().min(3) {
+                    if word.is_char_boundary(n) {
+                        short_queries.push(word[..n].to_string());
+                        short_queries.push(word[..n].to_ascii_uppercase());
+                    }
+                }
+                for (n, _) in word.char_indices() {
+                    full_queries.insert(word[..n].to_string());
+                }
+                full_queries.insert(word.to_string());
+            }
+        }
+        short_queries.sort();
+        short_queries.dedup();
+        let short_histories = [
+            owned(&[]),
+            owned(&["rust"]),
+            owned(&["python", "rust", "python"]),
+            owned(&["nope", "typescript", "", "c"]),
+            CODE_LANGUAGE_CATALOG
+                .iter()
+                .rev()
+                .take(20)
+                .map(|spec| spec.id.to_string())
+                .collect(),
+        ];
+        let full_histories = [owned(&["javascript", "go", "rust", "go"]), owned(&[])];
+        let mut long_history = vec!["?".to_string(); 65_538];
+        long_history[0] = "yaml".to_string();
+        long_history[65_536] = "javascript".to_string();
+        long_history[65_537] = "go".to_string();
+
+        let mut cases: Vec<(&str, &str, &[String])> = Vec::new();
+        for query in &short_queries {
+            for current in ["", "rust", "ts", "Plain", "nope", "typescript", "c"] {
+                for history in &short_histories {
+                    cases.push((query.as_str(), current, history.as_slice()));
+                }
+            }
+        }
+        for query in &full_queries {
+            for current in ["", "PY", "plain text", "UNKNOWN", "Rust"] {
+                for history in &full_histories {
+                    cases.push((query.as_str(), current, history.as_slice()));
+                }
+            }
+        }
+        for query in ["", "j", "g"] {
+            cases.push((query, "", long_history.as_slice()));
+        }
+        for (query, current, history) in cases {
+            assert_eq!(
+                filter_code_languages_ordered(query, current, history),
+                reference_order(query, current, history),
+                "query {query:?} current {current:?} history length {}",
+                history.len()
+            );
+        }
     }
 }

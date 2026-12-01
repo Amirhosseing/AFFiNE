@@ -62,13 +62,6 @@ impl ScrollAxis {
         }
     }
 
-    /// Update the maximum scroll bound and clamp the current offset.
-    #[inline]
-    pub fn set_max(&mut self, max: f32) {
-        self.max = max.max(0.0);
-        self.offset = self.offset.clamp(0.0, self.max);
-    }
-
     /// Apply a signed scroll `delta`, returning `(consumed_delta, remaining_delta)`.
     ///
     /// Never rounds `self.offset` and never discards subpixel deltas.
@@ -90,12 +83,6 @@ impl ScrollAxis {
         let prev = self.offset;
         let _ = self.scroll_by(delta);
         self.offset != prev
-    }
-
-    /// Snap the current offset to the device pixel grid for painting.
-    #[inline]
-    pub fn snapped(&self, scale_factor: f32) -> f32 {
-        snap_device_pixel(self.offset, scale_factor)
     }
 }
 
@@ -267,7 +254,7 @@ mod tests {
             assert!(rem.abs() < 1e-6);
         }
         assert!((axis.offset - 5.0).abs() < 1e-5);
-        assert_eq!(axis.snapped(2.0), 5.0);
+        assert_eq!(snap_device_pixel(axis.offset, 2.0), 5.0);
 
         // Mixed subpixel sequence sums exactly.
         let mut sum_axis = ScrollAxis::new(0.0, 500.0);
