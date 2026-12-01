@@ -500,6 +500,9 @@ impl Overlays {
     /// Drop every popover, hover and gesture at once, e.g. when the page is hidden or
     /// replaced.
     pub fn reset(&mut self) {
+        self.reset_generation = self.reset_generation.wrapping_add(1);
+        self.toolbar_bounds = Default::default();
+        self.table_axis_scroll.set(0.0);
         self.hovered = None;
         self.hscroll_hovered = None;
         self.hscroll_drag = None;
@@ -524,8 +527,14 @@ impl Overlays {
         self.image_lightbox = None;
         self.image_toolbar_rect = None;
         self.attachment_toolbar_rect = None;
+        self.image_submenu_rect = None;
         self.bookmark_toolbar_rect = None;
+        self.bookmark_submenu_rect = None;
+        self.embed_toolbar_rect = None;
+        self.embed_submenu_rect = None;
         self.callout_toolbar_rect = None;
+        self.callout_submenu_rect = None;
+        self.block_submenu = None;
         self.callout_icon_picker_block = None;
         self.callout_icon_picker_rect = None;
         self.context_menu = None;
@@ -748,5 +757,35 @@ impl Overlays {
         {
             self.image_lightbox = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{BlockToolbarSubmenu, Overlays};
+    use crate::block_flow::FlowRect;
+
+    #[test]
+    fn reset_drops_block_toolbar_rects_submenus_and_table_axis_scroll() {
+        let mut overlays = Overlays::default();
+        let rect = Some(FlowRect::new(10.0, 10.0, 20.0, 20.0));
+        overlays.table_axis_scroll.set(48.0);
+        overlays.block_submenu = Some(BlockToolbarSubmenu::ImageMore("image".into()));
+        let rects: [fn(&mut Overlays) -> &mut Option<FlowRect>; 6] = [
+            |o| &mut o.image_submenu_rect,
+            |o| &mut o.bookmark_submenu_rect,
+            |o| &mut o.embed_toolbar_rect,
+            |o| &mut o.embed_submenu_rect,
+            |o| &mut o.callout_submenu_rect,
+            |o| &mut o.attachment_toolbar_rect,
+        ];
+        for slot in rects {
+            *slot(&mut overlays) = rect;
+            assert!(overlays.shields_point(15.0, 15.0));
+            overlays.reset();
+            assert!(!overlays.shields_point(15.0, 15.0));
+        }
+        assert!(overlays.block_submenu.is_none());
+        assert_eq!(overlays.table_axis_scroll.get(), 0.0);
     }
 }

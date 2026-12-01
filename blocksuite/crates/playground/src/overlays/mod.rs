@@ -80,6 +80,24 @@ impl OverlayHost for crate::PlaygroundView {
         )
     }
 
+    fn code_menu_source(
+        &self,
+        generation: u64,
+        doc_id: &str,
+        block_id: &str,
+    ) -> Option<(&str, &str)> {
+        let snapshot = self.snapshot.as_deref()?;
+        if snapshot.doc_id != doc_id || !self.overlays.code_menu_is_current(generation, block_id) {
+            return None;
+        }
+        match &snapshot.block(block_id)?.content {
+            blocksuite_playground_doc::read::BlockContent::Code { language, text, .. } => {
+                Some((language, text))
+            }
+            _ => None,
+        }
+    }
+
     fn dispatch_overlay(
         &mut self,
         event: OverlayEvent,
@@ -3286,5 +3304,129 @@ mod tests {
                 .as_deref(),
             Some("OldVal")
         );
+    }
+
+    #[test]
+    fn code_menu_formats_markdown_from_the_live_code_text_on_click() {
+        let session = open(1280, 800, PlaygroundTheme::Light);
+        let body = "let value = 1;\n".repeat(7_000);
+        assert!(body.len() > 100 * 1024);
+        session.edit(|page| {
+            let code = BlockSpec::Code {
+                language: Some("rust".into()),
+                text: body.clone(),
+                caption: String::new(),
+            };
+            page.add_block("big-code", code, Some("showcase-note"), Some(0), 0)
+                .expect("add code block");
+        });
+        session.overlay(OverlayEvent::ToggleCodeMoreMenu {
+            block_id: "big-code".into(),
+            anchor: FlowRect::new(400.0, 200.0, 28.0, 28.0),
+        });
+        let mut frame = session.settle();
+        for _ in 0..3 {
+            frame = session.frame();
+        }
+        // Edit the code after the last frame. A row that formatted at render time would copy
+        // the text of that frame.
+        session.view(|view, cx| {
+            view.edit_document(cx, |state| {
+                let page = state.workspace.page_mut(HOME_PAGE_ID).expect("page");
+                page.insert_text("big-code", "prop:text", 0, "// live\n", 10_000)
+                    .expect("edit code");
+            });
+        });
+        session.click(&frame, "overlay.code_more_menu.copy_markdown");
+        assert_eq!(
+            session
+                .app
+                .update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some(format!("```rust\n// live\n{body}```"))
+        );
+    }
+
+    #[test]
+    fn code_menu_copy_ignores_mouse_release_after_workspace_switch() {
+        fn document(room: &str, text: &str) -> crate::DocState {
+            let mut state = crate::DocState::new(room, 501).unwrap();
+            state
+                .workspace
+                .create_page(HOME_PAGE_ID, "Code", 1)
+                .unwrap();
+            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Code".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                2,
+            )
+            .unwrap();
+            page.add_block(
+                "code",
+                BlockSpec::Code {
+                    language: Some("rust".into()),
+                    text: text.into(),
+                    caption: String::new(),
+                },
+                Some("note"),
+                None,
+                3,
+            )
+            .unwrap();
+            state
+        }
+
+        let session = open(1280, 800, PlaygroundTheme::Light);
+        for action in ["copy_markdown", "copy_block_link"] {
+            session.view(|view, cx| view.set_document(document("workspace-a", "first"), cx));
+            session.overlay(OverlayEvent::ToggleCodeMoreMenu {
+                block_id: "code".into(),
+                anchor: FlowRect::new(400.0, 200.0, 28.0, 28.0),
+            });
+            let frame = session.settle();
+            let row = element(&frame, &format!("overlay.code_more_menu.{action}")).bounds;
+            let position = point(px(row.x + row.width * 0.5), px(row.y + row.height * 0.5));
+            session.app.update(|cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("previous clipboard".into()));
+            });
+            session
+                .headless
+                .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            session.view(|view, cx| view.set_document(document("workspace-b", "second"), cx));
+            session
+                .headless
+                .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }));
+
+            assert_eq!(
+                session
+                    .app
+                    .update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                Some("previous clipboard".into()),
+                "{action} must leave the clipboard alone after a workspace switch",
+            );
+        }
     }
 }

@@ -268,10 +268,14 @@ impl Overlays {
             .entry(id)
             .or_default()
             .clone();
-        let x = offset
-            .get()
+        let stored = offset.get();
+        let x = stored
             .unwrap_or(if rtl { max } else { 0.0 })
             .clamp(0.0, max);
+        // A narrower row lowers `max`: keep the stored offset on the position drawn.
+        if stored.is_some_and(|stored| stored != x) {
+            offset.set(Some(x));
+        }
         let mut clip = div()
             .relative()
             .flex_none()
@@ -281,7 +285,7 @@ impl Overlays {
         if max > 0.0 {
             clip = clip.on_scroll(cx.listener(move |_, ev, _, cx| {
                 let (dx, dy) = crate::scroll::wheel_delta(ev, height);
-                let current = offset.get().unwrap_or(x);
+                let current = offset.get().unwrap_or(x).clamp(0.0, max);
                 let next = (current - crate::scroll::dominant_axis_delta(dx, dy)).clamp(0.0, max);
                 if next != current {
                     offset.set(Some(next));
@@ -606,7 +610,91 @@ pub fn hostname_preview(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ui::{AppContext, Application, HeadlessPlatform, Render, Window, WindowOptions};
+
     use super::*;
+
+    /// A 100 px toolbar strip over a row of `content` px.
+    struct Strip {
+        overlays: Overlays,
+        content: f32,
+    }
+
+    impl Render for Strip {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.overlays.scroll_toolbar(
+                "strip",
+                (100.0, 36.0),
+                self.content,
+                false,
+                div(),
+                cx,
+            ))
+        }
+    }
+
+    #[test]
+    fn toolbar_scroll_clamps_to_a_narrower_row_and_restarts_after_reset() {
+        let platform = HeadlessPlatform::new(400, 200, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let win = app
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |_, cx| {
+                    cx.new(|_| Strip {
+                        overlays: Overlays::default(),
+                        content: 300.0,
+                    })
+                })
+            })
+            .expect("open window");
+        let headless = platform.windows().into_iter().next().expect("window");
+        let offset = |content: Option<f32>, reset: bool| {
+            app.update(|cx| {
+                win.update(cx, |strip, _, cx| {
+                    if let Some(content) = content {
+                        strip.content = content;
+                    }
+                    if reset {
+                        strip.overlays.reset();
+                    }
+                    cx.notify();
+                })
+                .expect("update strip")
+            });
+            headless.request_frame();
+            app.update(|cx| {
+                win.update(cx, |strip, _, _| {
+                    let scroll = strip.overlays.toolbar_bounds.scroll.borrow();
+                    scroll.get("strip").and_then(|offset| offset.get())
+                })
+                .expect("read strip")
+            })
+        };
+        let wheel = |dx: f32| {
+            headless.dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                position: ui::point(ui::px(50.0), ui::px(18.0)),
+                delta: ui::ScrollDelta::Pixels(ui::point(ui::px(dx), ui::px(0.0))),
+                modifiers: Default::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                source: ui::ScrollSource::Pointer,
+            }));
+        };
+        assert_eq!(offset(None, false), None);
+        wheel(-140.0);
+        // Rows: the new row width, whether the document was replaced, the wheel delta, and
+        // the stored offset after the next frame.
+        for (content, reset, dx, expected) in [
+            (None, false, 0.0, Some(140.0)),
+            (Some(150.0), false, 10.0, Some(50.0)),
+            (None, false, 0.0, Some(40.0)),
+            (None, true, 0.0, None),
+        ] {
+            assert_eq!(offset(content, reset), expected);
+            if dx != 0.0 {
+                wheel(dx);
+            }
+        }
+    }
 
     #[test]
     fn hover_controller_enter_500ms_leave_250ms_and_bridge_cancel() {

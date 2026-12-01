@@ -148,6 +148,14 @@ use ui::{Context, Motion, MotionCurve, Window};
 pub trait OverlayHost: 'static + Sized {
     fn block_url(&self, doc_id: &str, block_id: &str) -> String;
 
+    /// The current `(language, text)` for the open code menu in this overlay generation.
+    fn code_menu_source(
+        &self,
+        generation: u64,
+        doc_id: &str,
+        block_id: &str,
+    ) -> Option<(&str, &str)>;
+
     fn dispatch_overlay(
         &mut self,
         event: OverlayEvent,
@@ -327,6 +335,7 @@ impl OverlayScene<'_> {
 /// Overlay and block-control state of the Page view.
 #[derive(Default)]
 pub struct Overlays {
+    reset_generation: u64,
     toolbar_bounds: ToolbarBounds,
     pub table_axis_scroll: std::rc::Rc<std::cell::Cell<f32>>,
     pub(super) hovered: Option<String>,
@@ -399,6 +408,14 @@ pub struct Overlays {
 }
 
 impl Overlays {
+    /// Check that a rendered copy action still belongs to the open code menu.
+    pub fn code_menu_is_current(&self, generation: u64, block_id: &str) -> bool {
+        self.reset_generation == generation
+            && self
+                .code_more_menu()
+                .is_some_and(|menu| menu.block_id == block_id)
+    }
+
     /// True when `(x, y)` in screen coordinates falls inside any open floating overlay popover
     /// or toolbar, so pointer hover does not bleed through to underlying blocks.
     pub fn shields_point(&self, x: f32, y: f32) -> bool {

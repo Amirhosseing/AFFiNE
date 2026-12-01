@@ -67,15 +67,8 @@ impl Overlays {
 
         let block_id = menu.block_id.clone();
         let node = scene.snapshot.block(&block_id)?;
-        let (language, text, code_wrap, code_line_number) = match &node.content {
-            BlockContent::Code {
-                language,
-                text,
-                wrap,
-                ..
-            } => (
-                language,
-                text,
+        let (code_wrap, code_line_number) = match &node.content {
+            BlockContent::Code { wrap, .. } => (
                 *wrap,
                 node.props
                     .get("prop:lineNumber")
@@ -203,14 +196,10 @@ impl Overlays {
                 cx,
             ));
 
+        let generation = self.reset_generation;
         for (suffix, label, glyph, markdown) in [
-            (
-                "copy_markdown",
-                "Copy as Markdown",
-                "CopyIcon",
-                Some(fenced_markdown(language, text)),
-            ),
-            ("copy_block_link", "Copy link to block", "LinkIcon", None),
+            ("copy_markdown", "Copy as Markdown", "CopyIcon", true),
+            ("copy_block_link", "Copy link to block", "LinkIcon", false),
         ] {
             let doc_id = scene.snapshot.doc_id.clone();
             let target = block_id.clone();
@@ -237,9 +226,16 @@ impl Overlays {
                     .hover(move |s| s.bg(hover_bg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        let value = markdown
-                            .clone()
-                            .unwrap_or_else(|| view.block_url(&doc_id, &target));
+                        let Some((language, text)) =
+                            view.code_menu_source(generation, &doc_id, &target)
+                        else {
+                            return;
+                        };
+                        let value = if markdown {
+                            fenced_markdown(language, text)
+                        } else {
+                            view.block_url(&doc_id, &target)
+                        };
                         cx.write_to_clipboard(ui::ClipboardItem::new_string(value));
                         view.dispatch_overlay(OverlayEvent::CloseCodeMoreMenu, window, cx);
                     }));

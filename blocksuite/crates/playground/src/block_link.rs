@@ -1,15 +1,80 @@
 //! Workspace-scoped links to a block in a document.
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use url::Url;
+use std::fmt::Write as _;
 
 use crate::PlaygroundView;
 
-const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
+/// Percent-encode every byte outside the RFC 3986 unreserved set.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Decode `%HH` escapes. A `%` without two hex digits stays as it is, as in URL decoding.
+fn percent_decode(value: &str) -> Vec<u8> {
+    let digit = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut rest = value.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte == b'%'
+            && let (Some(hi), Some(lo)) = (digit(tail.first()), digit(tail.get(1)))
+        {
+            bytes.push(((hi << 4) | lo) as u8);
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+        }
+    }
+    bytes
+}
+
+/// The parts of an `http` or `https` URL that a block link reads, as the WHATWG URL
+/// parser serializes them: the browser's `URL` on the Web and the `url` crate elsewhere.
+struct HttpUrl {
+    origin: String,
+    path: String,
+    query: String,
+    has_fragment: bool,
+}
+
+impl HttpUrl {
+    #[cfg(target_family = "wasm")]
+    fn parse(raw: &str) -> Option<Self> {
+        let url = web_sys::Url::new(raw).ok()?;
+        if !matches!(url.protocol().as_str(), "http:" | "https:") {
+            return None;
+        }
+        let query = url.search();
+        Some(Self {
+            origin: url.origin(),
+            path: url.pathname(),
+            query: query.strip_prefix('?').unwrap_or(&query).to_owned(),
+            has_fragment: url.href().contains('#'),
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn parse(raw: &str) -> Option<Self> {
+        let url = url::Url::parse(raw).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        Some(Self {
+            origin: url.origin().ascii_serialization(),
+            path: url.path().to_owned(),
+            query: url.query().unwrap_or_default().to_owned(),
+            has_fragment: url.fragment().is_some(),
+        })
+    }
+}
 
 pub fn default_block_link_origin() -> String {
     #[cfg(target_family = "wasm")]
@@ -31,52 +96,51 @@ pub struct BlockLink {
 
 impl BlockLink {
     pub fn server_origin(base_url: &str) -> Option<String> {
-        let url = Url::parse(base_url).ok()?;
-        matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+        HttpUrl::parse(base_url).map(|url| url.origin)
     }
 
     pub(crate) fn url(origin: &str, workspace_id: &str, doc_id: &str, block_id: &str) -> String {
         format!(
             "{}/workspace/{}/{}?blockIds={}",
-            origin,
-            utf8_percent_encode(workspace_id, COMPONENT),
-            utf8_percent_encode(doc_id, COMPONENT),
-            utf8_percent_encode(block_id, COMPONENT)
+            origin.trim_end_matches('/'),
+            percent_encode(workspace_id),
+            percent_encode(doc_id),
+            percent_encode(block_id)
         )
     }
 
     fn parse(raw: &str) -> Option<Self> {
-        let url = Url::parse(raw).ok()?;
-        if !matches!(url.scheme(), "http" | "https") || url.fragment().is_some() {
+        let url = HttpUrl::parse(raw)?;
+        if url.has_fragment {
             return None;
         }
-        let mut path = url.path_segments()?;
+        let segment = |s: &str| String::from_utf8(percent_decode(s)).ok();
+        let mut path = url.path.strip_prefix('/')?.split('/');
         if path.next()? != "workspace" {
             return None;
         }
-        let workspace_id = percent_decode_str(path.next()?)
-            .decode_utf8()
-            .ok()?
-            .into_owned();
-        let doc_id = percent_decode_str(path.next()?)
-            .decode_utf8()
-            .ok()?
-            .into_owned();
+        let workspace_id = segment(path.next()?)?;
+        let doc_id = segment(path.next()?)?;
         if path.next().is_some() || workspace_id.is_empty() || doc_id.is_empty() {
             return None;
         }
+        // Read `application/x-www-form-urlencoded` pairs as `URLSearchParams` does.
+        let form =
+            |s: &str| String::from_utf8_lossy(&percent_decode(&s.replace('+', " "))).into_owned();
         let mut block_id = None;
-        for (key, value) in url.query_pairs() {
-            match key.as_ref() {
+        for pair in url.query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let value = form(value);
+            match form(key).as_str() {
                 "mode" if value == "page" => {}
                 "blockIds" if block_id.is_none() && !value.is_empty() && !value.contains(',') => {
-                    block_id = Some(value.into_owned());
+                    block_id = Some(value);
                 }
                 _ => return None,
             }
         }
         Some(Self {
-            origin: url.origin().ascii_serialization(),
+            origin: url.origin,
             workspace_id,
             doc_id,
             block_id: block_id?,
@@ -88,6 +152,7 @@ pub(crate) type OpenBlockLink = Box<dyn Fn(BlockLink, &str, &mut ui::App)>;
 
 impl PlaygroundView {
     pub fn set_block_link_origin(&mut self, origin: Option<&str>) {
+        let origin = origin.map(|origin| origin.trim_end_matches('/'));
         if self.block_link_origin.as_deref() != origin {
             self.block_link_origin = origin.map(str::to_owned);
         }
@@ -123,59 +188,220 @@ impl PlaygroundView {
 mod tests {
     use super::*;
 
-    #[test]
-    fn block_links_round_trip_literal_path_and_query_characters() {
-        let target = BlockLink {
-            origin: "https://docs.example.test:8080".into(),
-            workspace_id: "team /研".into(),
-            doc_id: "doc:%2F".into(),
-            block_id: "src#+&=".into(),
-        };
-        let raw = BlockLink::url(
-            &target.origin,
-            &target.workspace_id,
-            &target.doc_id,
-            &target.block_id,
-        );
-        assert_eq!(BlockLink::parse(&raw), Some(target));
-        for raw in [
-            "file:///workspace/a/b?blockIds=c",
-            "https://app.affine.pro/workspace/a/b",
-            "https://app.affine.pro/workspace/a/b/extra?blockIds=c",
-        ] {
-            assert_eq!(BlockLink::parse(raw), None);
+    fn link(origin: &str, workspace_id: &str, doc_id: &str, block_id: &str) -> BlockLink {
+        BlockLink {
+            origin: origin.into(),
+            workspace_id: workspace_id.into(),
+            doc_id: doc_id.into(),
+            block_id: block_id.into(),
         }
     }
 
     #[test]
-    fn single_page_block_links_resolve_workspace_document_and_block() {
-        for (query, block_id) in [
-            ("blockIds=code%26example", "code&example"),
-            ("mode=page&blockIds=code-1", "code-1"),
-            ("blockIds=code%2F1&mode=page", "code/1"),
+    fn block_links_round_trip_literal_path_and_query_characters() {
+        for (target, encoded) in [
+            (
+                link("https://h.test:8080", "team /研", "doc:%2F", "src#+&="),
+                "https://h.test:8080/workspace/team%20%2F%E7%A0%94/doc%3A%252F?blockIds=src%23%2B%26%3D",
+            ),
+            (
+                link("https://h.test", "a/b", "d", "line /甲&+"),
+                "https://h.test/workspace/a%2Fb/d?blockIds=line%20%2F%E7%94%B2%26%2B",
+            ),
+            (
+                link("http://[::1]:8080", "w", "d", "part.one_~-"),
+                "http://[::1]:8080/workspace/w/d?blockIds=part.one_~-",
+            ),
         ] {
-            let url = format!("https://docs.example.test/workspace/w/d?{query}");
+            let raw = BlockLink::url(
+                &format!("{}/", target.origin),
+                &target.workspace_id,
+                &target.doc_id,
+                &target.block_id,
+            );
+            assert_eq!(raw, encoded);
+            assert_eq!(BlockLink::parse(&raw), Some(target));
+        }
+    }
+
+    #[test]
+    fn block_links_follow_whatwg_origin_path_and_query_rules() {
+        for (raw, origin, workspace_id, block_id) in [
+            (
+                "https://h/workspace/w/d?blockIds=code%26example",
+                "https://h",
+                "w",
+                "code&example",
+            ),
+            (
+                "https://h/workspace/w/d?mode=page&blockIds=code-1",
+                "https://h",
+                "w",
+                "code-1",
+            ),
+            (
+                "https://h/workspace/w/d?blockIds=code%2F1&mode=page",
+                "https://h",
+                "w",
+                "code/1",
+            ),
+            (
+                "HTTPS://H.TEST:443/workspace/w/d?blockIds=b",
+                "https://h.test",
+                "w",
+                "b",
+            ),
+            ("http://h:80/workspace/w/d?blockIds=b", "http://h", "w", "b"),
+            (
+                "https://h:443/workspace/w/d?blockIds=b",
+                "https://h",
+                "w",
+                "b",
+            ),
+            (
+                "http://h:443/workspace/w/d?blockIds=b",
+                "http://h:443",
+                "w",
+                "b",
+            ),
+            ("https://h:/workspace/w/d?blockIds=b", "https://h", "w", "b"),
+            (
+                "http://[::1]:8080/workspace/w/d?blockIds=b",
+                "http://[::1]:8080",
+                "w",
+                "b",
+            ),
+            (
+                "https://[0:0::1]:443/workspace/w/d?blockIds=b",
+                "https://[::1]",
+                "w",
+                "b",
+            ),
+            (
+                "https://\u{e4}.test/workspace/w/d?blockIds=b",
+                "https://xn--4ca.test",
+                "w",
+                "b",
+            ),
+            (
+                "https://h/x/../workspace/./w/d?blockIds=b",
+                "https://h",
+                "w",
+                "b",
+            ),
+            (
+                "https://h/workspace/x/%2E%2e/w/%2e/d?blockIds=b",
+                "https://h",
+                "w",
+                "b",
+            ),
+            (
+                "https://h/workspace/a%2Fb/d?blockIds=b",
+                "https://h",
+                "a/b",
+                "b",
+            ),
+            (
+                "https://h/workspace/a b/d?blockIds=b",
+                "https://h",
+                "a b",
+                "b",
+            ),
+            (
+                "https://h/workspace/a%zz/d?blockIds=b",
+                "https://h",
+                "a%zz",
+                "b",
+            ),
+            (
+                "https://h/workspace/a+b/d?blockIds=a+b%2B",
+                "https://h",
+                "a+b",
+                "a b+",
+            ),
+            (
+                "https://h/workspace/w/d?blockIds=%FF",
+                "https://h",
+                "w",
+                "\u{fffd}",
+            ),
+            (
+                "https://h/workspace/w/d?blockIds=b&&mode=page&",
+                "https://h",
+                "w",
+                "b",
+            ),
+        ] {
             assert_eq!(
-                BlockLink::parse(&url),
-                Some(BlockLink {
-                    origin: "https://docs.example.test".into(),
-                    workspace_id: "w".into(),
-                    doc_id: "d".into(),
-                    block_id: block_id.into(),
-                })
+                BlockLink::parse(raw),
+                Some(link(origin, workspace_id, "d", block_id)),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_urls_are_not_block_links() {
+        for raw in [
+            "file:///workspace/a/b?blockIds=c",
+            "javascript://host/workspace/w/d?blockIds=b",
+            "https://app.affine.pro/workspace/a/b",
+            "https://app.affine.pro/workspace/a/b?",
+            "https://app.affine.pro/workspace/a/b/extra?blockIds=c",
+            "https://host/workspace/w/d/?blockIds=b",
+            "https://host//workspace/w/d?blockIds=b",
+            "https://host/workspace/w/d/.?blockIds=b",
+            "https://host/workspace/w/d/x/..?blockIds=b",
+            "https://host/workspace/w/%2e%2e?blockIds=b",
+            "https://host/workspace/%E7%94/d?blockIds=b",
+            "https://host/workspace/w/d?blockIds=part%2Cone",
+            "https://host/workspace/w/d?blockIds=b#",
+            "https://host/workspace/w/d?blockIds=b&tab=1",
+            "https://host:65536/workspace/w/d?blockIds=b",
+            "https://[::1/workspace/w/d?blockIds=b",
+        ] {
+            assert_eq!(BlockLink::parse(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn server_origins_serialize_like_block_link_origins() {
+        for (base_url, origin) in [
+            ("https://app.affine.pro/", Some("https://app.affine.pro")),
+            (
+                "HTTP://Example.TEST:80/api/v1?x=1",
+                Some("http://example.test"),
+            ),
+            ("https://[2001:0db8::1]:443", Some("https://[2001:db8::1]")),
+            (
+                "https://example.test:3010#top",
+                Some("https://example.test:3010"),
+            ),
+            ("ftp://example.test", None),
+            ("example.test", None),
+        ] {
+            assert_eq!(
+                BlockLink::server_origin(base_url).as_deref(),
+                origin,
+                "{base_url}"
             );
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
-    fn complex_share_urls_bypass_the_workspace_handler() {
+    fn hosts_store_trimmed_origins_and_complex_share_urls_bypass_the_handler() {
         use ui::AppContext;
 
         let platform = ui::HeadlessPlatform::new(800, 600, 1.0);
         ui::Application::with_platform(platform).run_embedded(|cx| {
             let editor = cx.new(PlaygroundView::new);
             editor.update(cx, |view, cx| {
+                view.set_block_link_origin(Some("https://docs.example.test//"));
+                assert_eq!(
+                    view.block_link_origin.as_deref(),
+                    Some("https://docs.example.test")
+                );
                 view.set_block_link_handler(|_, url, _| panic!("unexpected workspace link {url}"));
                 for query in [
                     "mode=edgeless&blockIds=note-1&elementIds=shape-1",

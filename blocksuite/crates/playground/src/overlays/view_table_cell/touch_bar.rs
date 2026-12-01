@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use ui::{AnyElement, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px};
+use ui::{AnyElement, FontWeight, MouseButton, Window, div, prelude::*, px};
 
 use crate::{
     PlaygroundView,
@@ -51,7 +51,7 @@ impl PlaygroundView {
                         let _ = on_click(this, win, cx);
                     }))
                     .snapshot(
-                        SharedString::from(format!("overlay.table_toolbar.{snap_suffix}")),
+                        format_args!("overlay.table_toolbar.{snap_suffix}"),
                         Some("overlay.table_toolbar"),
                     )
                     .snapshot_text(label)
@@ -150,8 +150,10 @@ impl PlaygroundView {
                     ui::canvas(
                         |_, _, _| (),
                         move |bounds, (), window, cx| {
-                            crate::theme::IconPaint::named("MoreHorizontalIcon")
-                                .paint(bounds, ink, window, cx);
+                            crate::theme::IconPaint::from_def(
+                                &crate::theme::icons::MORE_HORIZONTAL,
+                            )
+                            .paint(bounds, ink, window, cx);
                         },
                     )
                     .w(px(16.0))
@@ -246,9 +248,13 @@ impl PlaygroundView {
                     .on_scroll(cx.listener(move |this, event, _, cx| {
                         let dy = blocksuite_editor::scroll::wheel_delta(event, visible).1;
                         let offset = &this.overlays.table_axis_scroll;
-                        offset.set((offset.get() - dy).clamp(0.0, limit.get()));
+                        let cur = offset.get();
+                        let next = (cur - dy).clamp(0.0, limit.get());
                         cx.stop_propagation();
-                        cx.notify();
+                        if next != cur {
+                            offset.set(next);
+                            cx.notify();
+                        }
                     }));
             }
             let mut clip = div().overflow_hidden().child(menu);

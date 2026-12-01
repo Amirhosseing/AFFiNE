@@ -120,8 +120,7 @@ impl PlaygroundView {
                         if let Some(page_id) = self.hit_inline_reference_at(x, y, window) {
                             self.open_linked_doc(&page_id, Some(window), cx);
                         } else if let Some(url) = self.hit_link_url_at(x, y, window) {
-                            self.last_opened_link_url = Some(url.clone());
-                            cx.open_url(&url);
+                            self.open_editor_url(url, cx);
                             cx.notify();
                         } else if self.point_hits_active_selection(x, y, window) {
                             self.bump_selection_menu_request_seq();
@@ -680,8 +679,7 @@ impl PlaygroundView {
                 return true;
             }
             if let Some(url) = self.hit_link_in_layout(&layout, fx, fy, &snapshot) {
-                self.last_opened_link_url = Some(url.clone());
-                cx.open_url(&url);
+                self.open_editor_url(url, cx);
                 cx.notify();
                 return true;
             }
@@ -731,6 +729,140 @@ impl PlaygroundView {
                 cx.notify();
                 return;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
+    use ui::{
+        AppContext, HeadlessPlatform, PlatformInput, TouchEvent, TouchId, TouchPhase, WindowBounds,
+        WindowOptions, point, px, size,
+    };
+
+    use crate::{
+        BlockLink, HOME_PAGE_ID, PlaygroundOptions, PlaygroundView, block_flow::FormFactor,
+        room_client::DocState,
+    };
+
+    const BLOCK_URL: &str = "https://docs.example.test/workspace/w/d?blockIds=b";
+    const PLAIN_URL: &str = "https://affine.pro/";
+
+    fn linked_page() -> DocState {
+        let mut state = DocState::new("touch-links", 117).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Links", 1)
+            .unwrap();
+        let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        let root = BlockSpec::Page {
+            title: "Links".into(),
+        };
+        page.add_block("root", root, None, None, 1).unwrap();
+        let note = BlockSpec::Note { xywh: None };
+        page.add_block("note", note, Some("root"), None, 2).unwrap();
+        for (index, (id, url)) in [("p_block", BLOCK_URL), ("p_plain", PLAIN_URL)]
+            .into_iter()
+            .enumerate()
+        {
+            let text = BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "open this link".into(),
+            };
+            page.add_block(id, text, Some("note"), None, 3 + index as u64)
+                .unwrap();
+            let link =
+                y_octo::TextAttributes::from([("link".into(), y_octo::Any::String(url.into()))]);
+            page.format_text(id, "prop:text", 0, 14, link, 5 + index as u64)
+                .unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn read_only_page_link_taps_go_through_the_block_link_host() {
+        let platform = HeadlessPlatform::new(390, 844, 1.0);
+        let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        let options = PlaygroundOptions {
+            form_factor: FormFactor::Phone,
+            page_readonly: true,
+            ..Default::default()
+        };
+        let win = app.update(|cx| {
+            let bounds = ui::Bounds::new(point(px(0.0), px(0.0)), size(px(390.0), px(844.0)));
+            let window_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..WindowOptions::default()
+            };
+            cx.open_window(window_options, |window, cx| {
+                window.set_touch_gestures_enabled(true);
+                cx.new(|cx| {
+                    let mut view = PlaygroundView::with_options(options, cx);
+                    view.set_document(linked_page(), cx);
+                    view
+                })
+            })
+            .unwrap()
+        });
+        let hw = platform.windows().into_iter().next().unwrap();
+        hw.request_frame();
+        let opened: Rc<RefCell<Vec<BlockLink>>> = Rc::default();
+        // Rows: whether a host handler is registered, the tapped block, and what the host gets.
+        for (step, (with_host, block_id, url, host_target)) in [
+            (false, "p_block", BLOCK_URL, None),
+            (true, "p_block", BLOCK_URL, Some("b")),
+            (true, "p_plain", PLAIN_URL, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (x, y) = app.update(|cx| {
+                win.update(cx, |view, window, _| {
+                    if with_host {
+                        let opened = opened.clone();
+                        view.set_block_link_handler(move |target, _, _| {
+                            opened.borrow_mut().push(target);
+                        });
+                    }
+                    let bounds =
+                        window.frame_snapshot().elements[&format!("page.block.{block_id}")].bounds;
+                    (bounds.x + 12.0, bounds.y + bounds.height * 0.5)
+                })
+                .unwrap()
+            });
+            // Space the taps apart so the same spot never reads as a double tap.
+            platform.advance_clock(std::time::Duration::from_secs(1));
+            let id = step as u64 + 1;
+            for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                hw.dispatch_input(PlatformInput::Touch(TouchEvent {
+                    id: TouchId(id),
+                    phase,
+                    position: point(px(x), px(y)),
+                    predicted_position: None,
+                    force: None,
+                }));
+            }
+            hw.request_frame();
+            let last = app.update(|cx| {
+                win.update(cx, |view, _, _| view.last_opened_link_url.take())
+                    .unwrap()
+            });
+            assert_eq!(
+                last.as_deref(),
+                Some(url),
+                "{block_id} with host {with_host}"
+            );
+            let target = opened.borrow_mut().pop();
+            assert_eq!(
+                target.map(|link| link.block_id),
+                host_target.map(str::to_owned),
+                "{block_id} with host {with_host}"
+            );
         }
     }
 }
