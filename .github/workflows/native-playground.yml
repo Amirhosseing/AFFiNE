@@ -625,7 +625,7 @@ jobs:
         run: yarn install --immutable
 
       - name: Test Web host behavior in Chromium
-        run: node --test --test-concurrency=2 packages/frontend/hosts/web/tests/*.browser.mjs
+        run: node --test --test-concurrency=1 packages/frontend/hosts/web/tests/*.browser.mjs
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.98.1
