@@ -38,11 +38,14 @@ use playground::{
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use ui::EntityInputHandler;
 use ui::{
     Application, ApplicationHandle, Bounds, FrameSnapshot, HeadlessPlatform, HeadlessWindow,
-    WindowBounds, WindowHandle, WindowOptions, audit_frame_snapshot, point, prelude::*, px, size,
+    Platform as _, PlatformTextSystem, WindowBounds, WindowHandle, WindowOptions,
+    audit_frame_snapshot, point, prelude::*, px, size,
 };
 
 pub(crate) struct HeadlessSession {
@@ -52,19 +55,34 @@ pub(crate) struct HeadlessSession {
     pub(crate) headless_win: HeadlessWindow,
 }
 
+thread_local! {
+    /// The text system that the first session of this thread created and loaded with the
+    /// bundled fonts. Later sessions of the thread use it again instead of parsing the fonts.
+    static TEXT_SYSTEM: RefCell<Option<Arc<dyn PlatformTextSystem>>> = const { RefCell::new(None) };
+}
+
 pub(crate) fn start_headless_session(
     width: u32,
     height: u32,
     options: PlaygroundOptions,
 ) -> Result<HeadlessSession> {
-    let platform = HeadlessPlatform::new(width, height, 1.0);
+    let text_system = TEXT_SYSTEM.with_borrow(Clone::clone);
+    let fonts_loaded = text_system.is_some();
+    let platform = match text_system {
+        Some(text_system) => {
+            HeadlessPlatform::new_with_text_system(width, height, 1.0, text_system)
+        }
+        None => HeadlessPlatform::new(width, height, 1.0),
+    };
     let init_cell: Rc<RefCell<Option<Result<WindowHandle<PlaygroundView>>>>> =
         Rc::new(RefCell::new(None));
     let init_out = init_cell.clone();
 
     let app = Application::with_platform(platform.clone()).run_embedded(move |cx| {
         let res = (|| -> Result<WindowHandle<PlaygroundView>> {
-            register_bundled_fonts(cx).context("registering bundled fonts")?;
+            if !fonts_loaded {
+                register_bundled_fonts(cx).context("registering bundled fonts")?;
+            }
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -95,6 +113,9 @@ pub(crate) fn start_headless_session(
         .into_iter()
         .next()
         .context("headless window not registered")?;
+    if !fonts_loaded {
+        TEXT_SYSTEM.set(Some(platform.text_system()));
+    }
 
     Ok(HeadlessSession {
         platform,
@@ -366,6 +387,62 @@ pub(crate) fn probe_doc<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<
     Ok(doc)
 }
 
+/// Worker threads for the audit commands: the available cores, at most 4, so that memory
+/// stays bounded and the workers do not queue on the shared headless GPU device.
+fn default_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4)
+}
+
+/// Runs `work` on every item across `jobs` threads and returns the results in item order,
+/// whichever worker finishes first. Each worker keeps its own text system for its items.
+pub(crate) fn run_in_order<T: Sync, R: Send>(
+    items: &[T],
+    jobs: usize,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if jobs <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..jobs.min(items.len()))
+            .map(|index| {
+                std::thread::Builder::new()
+                    .name(format!("bs-harness-{index}"))
+                    // The same stack as the main thread, which ran these items before.
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut done = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = items.get(index) else {
+                                return done;
+                            };
+                            done.push((index, work(item)));
+                        }
+                    })
+                    .expect("spawning a harness worker thread")
+            })
+            .collect();
+        for worker in workers {
+            let done = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            for (index, result) in done {
+                results[index] = Some(result);
+            }
+        }
+    });
+    results
+        .into_iter()
+        .map(|result| result.expect("every item has a result"))
+        .collect()
+}
+
 pub(crate) fn run_audit(snapshot_path: PathBuf) -> Result<()> {
     let raw = std::fs::read_to_string(&snapshot_path)
         .with_context(|| format!("reading snapshot {}", snapshot_path.display()))?;
@@ -597,7 +674,27 @@ fn main() -> Result<()> {
             record_demo(dir.into(), theme)
         }
         "probes" => run_probes(),
-        "audit-states" => run_audit_states(),
+        "audit-states" => {
+            let mut jobs = default_jobs();
+            let mut only = None;
+            let mut snapshots = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--jobs" => {
+                        jobs = args.next().context("--jobs requires a count")?.parse()?;
+                        anyhow::ensure!(jobs >= 1, "--jobs must be at least 1");
+                    }
+                    "--only" => only = Some(args.next().context("--only requires a pattern")?),
+                    "--snapshots" => {
+                        snapshots = Some(PathBuf::from(
+                            args.next().context("--snapshots requires a directory")?,
+                        ))
+                    }
+                    other => bail!("unknown audit-states flag: {other}"),
+                }
+            }
+            run_audit_states(jobs, only.as_deref(), snapshots.as_deref())
+        }
         "fps-check" => run_fps_check(),
         "bench" => {
             let mut out_json = PathBuf::from("perf-metrics.json");
@@ -642,7 +739,12 @@ mod tests {
 
     #[test]
     fn every_overlay_state_audits_clean_in_both_themes_and_on_a_narrow_window() {
-        run_audit_states().unwrap();
+        run_audit_states(1, None, None).unwrap();
+    }
+
+    #[test]
+    fn slash_menu_open_audits_clean_on_two_threads() {
+        run_audit_states(2, Some("slash_menu_open"), None).unwrap();
     }
 
     #[test]

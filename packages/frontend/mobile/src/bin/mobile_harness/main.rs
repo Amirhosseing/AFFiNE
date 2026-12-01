@@ -5,25 +5,32 @@
 //! - `scale-probe [--json <path>] [--png <dir>]`: 10 / 100 / 1,000-document frame costs and
 //!   work counters, or 1,000-document list PNGs
 
+mod audit_matrix;
 mod scale;
 mod shell_gallery;
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use affine_client::{AccessibilityRole, DirectKind, Origin};
+use affine_client::{DirectKind, Origin};
 use affine_mobile::{
     BackOutcome, MobileAppState, MobileBackCoordinator, MobileLocale, MobileSheet, MobileShellView,
-    MobileTab, build_accessibility_tree, register_mobile_fonts, seed_showcase_state,
-    validate_accessibility_tree,
+    MobileTab, register_mobile_fonts, seed_showcase_state,
 };
 use anyhow::{Context as _, Result, bail};
-use serde_json::json;
 use ui::{
-    Application, ApplicationHandle, Bounds, Direction, FrameSnapshot, HeadlessPlatform,
-    HeadlessWindow, WindowBounds, WindowHandle, WindowOptions, audit_frame_snapshot, point,
+    Application, ApplicationHandle, Bounds, FrameSnapshot, HeadlessPlatform, HeadlessWindow,
+    Platform as _, PlatformTextSystem, WindowBounds, WindowHandle, WindowOptions, point,
     prelude::*, px, size,
 };
-use ui_kit::{BreadcrumbBarConfig, BreadcrumbItem, BreadcrumbItemKind, layout_breadcrumb_bar};
 use ui_tokens::ThemeMode;
 
 const VIEWPORTS: [(u32, u32); 6] = [
@@ -43,13 +50,26 @@ pub(crate) struct MobileSession {
     headless_win: HeadlessWindow,
 }
 
+thread_local! {
+    /// The text system that the first session of this thread created and loaded with the
+    /// mobile fonts. Later sessions of the thread use it again instead of parsing the fonts.
+    static TEXT_SYSTEM: RefCell<Option<Arc<dyn PlatformTextSystem>>> = const { RefCell::new(None) };
+}
+
 pub(crate) fn start_session(
     width: u32,
     height: u32,
     scale_factor: f32,
     state: MobileAppState,
 ) -> Result<MobileSession> {
-    let platform = HeadlessPlatform::new(width, height, scale_factor);
+    let text_system = TEXT_SYSTEM.with_borrow(Clone::clone);
+    let fonts_loaded = text_system.is_some();
+    let platform = match text_system {
+        Some(text_system) => {
+            HeadlessPlatform::new_with_text_system(width, height, scale_factor, text_system)
+        }
+        None => HeadlessPlatform::new(width, height, scale_factor),
+    };
     let init_cell: Rc<RefCell<Option<Result<WindowHandle<MobileShellView>>>>> =
         Rc::new(RefCell::new(None));
     let init_out = init_cell.clone();
@@ -57,7 +77,9 @@ pub(crate) fn start_session(
 
     let app = Application::with_platform(platform.clone()).run_embedded(move |cx| {
         let res = (|| -> Result<WindowHandle<MobileShellView>> {
-            register_mobile_fonts(cx).context("registering mobile fonts")?;
+            if !fonts_loaded {
+                register_mobile_fonts(cx).context("registering mobile fonts")?;
+            }
             let initial_state = state_cell
                 .borrow_mut()
                 .take()
@@ -86,6 +108,9 @@ pub(crate) fn start_session(
         .into_iter()
         .next()
         .context("headless window not registered")?;
+    if !fonts_loaded {
+        TEXT_SYSTEM.set(Some(platform.text_system()));
+    }
 
     Ok(MobileSession {
         platform,
@@ -128,7 +153,9 @@ impl MobileSession {
         })
     }
 
-    pub(crate) fn render_png(&self, out_path: &PathBuf) -> Result<usize> {
+    /// Renders the window into a PNG at `out_path`. With `fast_png`, the encoder uses the
+    /// `Sub` filter instead of the default adaptive one: same pixels, larger file.
+    pub(crate) fn render_png(&self, out_path: &Path, fast_png: bool) -> Result<usize> {
         self.headless_win.request_frame();
         let (image, glyph_count) = self.app.update(|cx| {
             self.window_handle.update(cx, |_, window, _| {
@@ -147,46 +174,24 @@ impl MobileSession {
         {
             std::fs::create_dir_all(parent)?;
         }
-        image
-            .save(out_path)
-            .with_context(|| format!("writing PNG {}", out_path.display()))?;
+        let written = if fast_png {
+            std::fs::File::create(out_path)
+                .map_err(anyhow::Error::from)
+                .and_then(|file| {
+                    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+                    let encoder = PngEncoder::new_with_quality(
+                        std::io::BufWriter::new(file),
+                        CompressionType::Fast,
+                        FilterType::Sub,
+                    );
+                    Ok(image.write_with_encoder(encoder)?)
+                })
+        } else {
+            image.save(out_path).map_err(anyhow::Error::from)
+        };
+        written.with_context(|| format!("writing PNG {}", out_path.display()))?;
         Ok(glyph_count)
     }
-}
-
-fn check_snapshot_bounds(
-    snapshot: &FrameSnapshot,
-    vp_w: f32,
-    vp_h: f32,
-    context: &str,
-) -> Vec<String> {
-    let mut violations = Vec::new();
-    for v in audit_frame_snapshot(snapshot) {
-        violations.push(format!("{context}: frame-audit {v:?}"));
-    }
-    for (id, el) in &snapshot.elements {
-        let b = &el.bounds;
-        if b.x < -0.5 || b.y < -0.5 || b.x + b.width > vp_w + 0.5 || b.y + b.height > vp_h + 0.5 {
-            violations.push(format!(
-                "{context}: element {id} out of bounds ({:.1},{:.1},{:.1}x{:.1}) in {vp_w}x{vp_h}",
-                b.x, b.y, b.width, b.height
-            ));
-        }
-        let is_touch_control = id.contains(".btn")
-            || id.contains("_btn")
-            || id.starts_with("mobile.tab.")
-            || id.starts_with("mobile.journals.day.")
-            || id.starts_with("mobile.settings.row.")
-            || id == "mobile.page.backlinks_pill"
-            || id == "mobile.page.breadcrumb_bar";
-        if is_touch_control && (b.height < 43.5 || b.width < 43.5) {
-            violations.push(format!(
-                "{context}: touch target {id} size {:.1}x{:.1} < 44x44pt",
-                b.width, b.height
-            ));
-        }
-    }
-    violations
 }
 
 fn current_seq(s: &MobileAppState) -> u64 {
@@ -205,238 +210,75 @@ pub(crate) fn open_doclink_multi(s: &mut MobileAppState) {
     );
 }
 
-fn check_doclink_switcher(
-    snap: &FrameSnapshot,
-    tree: &affine_client::AccessibilityTree,
-    measured_bc: Option<&ui_kit::BreadcrumbBarLayout>,
-    locale: MobileLocale,
-    ctx: &str,
-    violations: &mut Vec<String>,
-) {
-    if snap
-        .elements
-        .contains_key("mobile.page.breadcrumb.slot.breadcrumb.ellipsis")
-    {
-        violations.push(format!(
-            "{ctx}: doclink multi-location switcher degraded to bare ellipsis"
-        ));
-    }
-    let ok = tree
-        .nodes
-        .get("app.nav.breadcrumb")
-        .and_then(|nav| nav.children.first())
-        .and_then(|id| tree.nodes.get(id))
-        .is_some_and(|n| {
-            n.id != "breadcrumb.slot.breadcrumb.ellipsis"
-                && n.role == AccessibilityRole::Link
-                && n.state.expanded.is_some()
-        });
-    if !ok {
-        violations.push(format!(
-            "{ctx}: expected Switcher as first breadcrumb slot in accessibility tree"
-        ));
-    }
-    let expected_unit = match locale {
-        MobileLocale::En | MobileLocale::RtlFallback => "2 places",
-        MobileLocale::ZhHans => "2 处",
-        MobileLocale::Ar => "2 مواقع",
-    };
-    match measured_bc.and_then(|bc| bc.slots.first()) {
-        Some(slot) if slot.kind == ui_kit::BreadcrumbSlotKind::Switcher => {
-            let text = slot
-                .display_text
-                .trim_matches(|c| c == ui_kit::BIDI_FSI || c == ui_kit::BIDI_PDI);
-            let has_unit = text.contains(expected_unit);
-            let has_owner_prefix = text.rsplit_once(" · ").is_some_and(|(prefix, _)| {
-                !prefix
-                    .trim_matches(|c: char| c.is_whitespace() || c == '…')
-                    .is_empty()
-            });
-            if !has_unit || !has_owner_prefix {
-                violations.push(format!(
-                    "{ctx}: switcher text `{text}` must preserve owner prefix and `{expected_unit}`"
-                ));
-            }
-        }
-        _ => violations.push(format!("{ctx}: missing measured Switcher slot")),
-    }
+/// Worker threads for the audit and gallery commands: the available cores, at most 4, so
+/// that memory stays bounded and the workers do not queue on the shared headless GPU device.
+fn default_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4)
 }
 
-fn run_audit_matrix() -> Result<()> {
-    let mut all_violations: Vec<String> = Vec::new();
-    let mut states_audited = 0usize;
-    let mut frames_audited = 0usize;
-
-    let sample_bc_items = vec![
-        BreadcrumbItem {
-            id: "f-eng".into(),
-            label: "Engineering".into(),
-            kind: BreadcrumbItemKind::Segment,
-            clickable: true,
-        },
-        BreadcrumbItem {
-            id: "f-mob".into(),
-            label: "Mobile".into(),
-            kind: BreadcrumbItemKind::Segment,
-            clickable: true,
-        },
-        BreadcrumbItem {
-            id: "doc-arch".into(),
-            label: "Spec".into(),
-            kind: BreadcrumbItemKind::Current,
-            clickable: false,
-        },
-    ];
-
-    for (vp_w, vp_h) in VIEWPORTS {
-        // Verify RTL mirror symmetry for this viewport width.
-        let ltr = layout_breadcrumb_bar(
-            &sample_bc_items,
-            &BreadcrumbBarConfig::new(vp_w as f32, Direction::Ltr),
-        );
-        let rtl = layout_breadcrumb_bar(
-            &sample_bc_items,
-            &BreadcrumbBarConfig::new(vp_w as f32, Direction::Rtl),
-        );
-        for (l, r) in ltr.slots.iter().zip(rtl.slots.iter()) {
-            if ((r.x + r.width) - (vp_w as f32 - l.x)).abs() > 1e-3 {
-                all_violations.push(format!(
-                    "RTL mirror violation at {vp_w}x{vp_h} for slot {}",
-                    l.id
-                ));
-            }
-        }
-
-        for theme in [ThemeMode::Light, ThemeMode::Dark] {
-            for locale in MobileLocale::ALL {
-                states_audited += 1;
-                let state = seed_showcase_state(locale, theme, "2026-11-25");
-                let session = start_session(vp_w, vp_h, 1.0, state)?;
-                let tag_prefix = format!("{vp_w}x{vp_h}/{:?}/{}", theme, locale.code());
-
-                let routes: [(&str, Box<dyn Fn(&mut MobileAppState)>); 9] = [
-                    ("home", Box::new(|s| s.switch_tab(MobileTab::Home, 0.0))),
-                    (
-                        "explorer",
-                        Box::new(|s| s.switch_tab(MobileTab::Explorer, 50.0)),
-                    ),
-                    (
-                        "journals",
-                        Box::new(|s| s.switch_tab(MobileTab::Journals, 75.0)),
-                    ),
-                    (
-                        "page_multi",
-                        Box::new(|s| {
-                            s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
-                        }),
-                    ),
-                    ("page_doclink_multi", Box::new(open_doclink_multi)),
-                    (
-                        "page_trash",
-                        Box::new(|s| {
-                            s.open_doc("doc-trash", Origin::Direct(DirectKind::AllDocs));
-                        }),
-                    ),
-                    (
-                        "location_sheet",
-                        Box::new(|s| {
-                            s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
-                            s.open_sheet(MobileSheet::LocationAndTrail, 100.0);
-                            s.settle_animations(500.0);
-                        }),
-                    ),
-                    (
-                        "search",
-                        Box::new(|s| {
-                            s.close_sheet(600.0);
-                            s.settle_animations(1000.0);
-                            s.switch_tab(MobileTab::Search, 1000.0);
-                        }),
-                    ),
-                    ("settings", Box::new(|s| s.open_settings())),
-                ];
-
-                for (route_name, setup) in &routes {
-                    session.update_state(|s| setup(s))?;
-                    let snap = session.frame()?;
-                    frames_audited += 1;
-                    let ctx = format!("{tag_prefix}/{route_name}");
-                    all_violations.extend(check_snapshot_bounds(
-                        &snap,
-                        vp_w as f32,
-                        vp_h as f32,
-                        &ctx,
-                    ));
-                    let (a11y_errors, tree) = session.update_state(|s| {
-                        let tree = build_accessibility_tree(s, vp_w as f32, vp_h as f32);
-                        let errs = validate_accessibility_tree(&tree);
-                        (errs, tree)
-                    })?;
-                    if *route_name == "page_doclink_multi" {
-                        let measured_bc = session.measured_breadcrumb()?;
-                        check_doclink_switcher(
-                            &snap,
-                            &tree,
-                            measured_bc.as_ref(),
-                            locale,
-                            &ctx,
-                            &mut all_violations,
-                        );
-                    }
-                    for err in a11y_errors {
-                        all_violations.push(format!("{ctx}: a11y {err}"));
-                    }
-                }
-            }
-        }
+/// Runs `work` on every item across `jobs` threads and returns the results in item order,
+/// whichever worker finishes first. Each worker keeps its own text system for its items.
+pub(crate) fn run_in_order<T: Sync, R: Send>(
+    items: &[T],
+    jobs: usize,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if jobs <= 1 {
+        return items.iter().map(work).collect();
     }
-
-    // Extra 1.35x dynamic font-scale audit on the narrowest 320x568 viewport across all 3 locales.
-    for locale in MobileLocale::ALL {
-        states_audited += 1;
-        let mut state = seed_showcase_state(locale, ThemeMode::Light, "2026-11-25");
-        state.font_scale = 1.35;
-        let session = start_session(320, 568, 1.0, state)?;
-        for route_name in ["page_multi", "page_doclink_multi", "location_sheet"] {
-            session.update_state(|s| match route_name {
-                "page_doclink_multi" => open_doclink_multi(s),
-                "location_sheet" => {
-                    s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
-                    s.open_sheet(MobileSheet::LocationAndTrail, 100.0);
-                    s.settle_animations(500.0);
-                }
-                _ => s.open_doc("doc-arch", Origin::Direct(DirectKind::Home)),
-            })?;
-            let snap = session.frame()?;
-            frames_audited += 1;
-            let ctx = format!("320x568@1.35x/Light/{}/{route_name}", locale.code());
-            all_violations.extend(check_snapshot_bounds(&snap, 320.0, 568.0, &ctx));
-            if route_name == "page_doclink_multi" {
-                let tree = session.update_state(|s| build_accessibility_tree(s, 320.0, 568.0))?;
-                let measured_bc = session.measured_breadcrumb()?;
-                check_doclink_switcher(
-                    &snap,
-                    &tree,
-                    measured_bc.as_ref(),
-                    locale,
-                    &ctx,
-                    &mut all_violations,
-                );
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..jobs.min(items.len()))
+            .map(|index| {
+                std::thread::Builder::new()
+                    .name(format!("mobile-harness-{index}"))
+                    // The same stack as the main thread, which ran these items before.
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut done = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = items.get(index) else {
+                                return done;
+                            };
+                            done.push((index, work(item)));
+                        }
+                    })
+                    .expect("spawning a harness worker thread")
+            })
+            .collect();
+        for worker in workers {
+            let done = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            for (index, result) in done {
+                results[index] = Some(result);
             }
         }
-    }
-
-    let report = json!({
-        "states_audited": states_audited,
-        "frames_audited": frames_audited,
-        "violations": all_violations.len(),
-        "details": all_violations,
     });
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    if !all_violations.is_empty() {
-        bail!(
-            "audit-matrix failed with {} violations",
-            all_violations.len()
+    results
+        .into_iter()
+        .map(|result| result.expect("every item has a result"))
+        .collect()
+}
+
+/// Keeps the items whose name contains `only` (all items without it), and fails when no
+/// item is left, so that a misspelt pattern cannot pass with nothing checked.
+pub(crate) fn select_only<T>(
+    items: &mut Vec<T>,
+    only: Option<&str>,
+    name: impl Fn(&T) -> String,
+) -> Result<()> {
+    if let Some(pattern) = only {
+        let total = items.len();
+        items.retain(|item| name(item).contains(pattern));
+        anyhow::ensure!(
+            !items.is_empty(),
+            "--only {pattern:?} matches none of the {total} items"
         );
     }
     Ok(())
@@ -589,23 +431,48 @@ fn run_fps_replay() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn parse_jobs(value: Option<String>) -> Result<usize> {
+    let jobs: usize = value.context("--jobs requires a count")?.parse()?;
+    anyhow::ensure!(jobs >= 1, "--jobs must be at least 1");
+    Ok(jobs)
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
         bail!(
-            "usage: mobile-harness <audit-matrix | fps-replay | gallery | shell-gallery --out <dir> | scale-probe [--json <path>] [--png <dir>]>"
+            "usage: mobile-harness <audit-matrix [--jobs <n>] [--only <pattern>] [--snapshots <dir>] | fps-replay | gallery [--out <dir>] [--fast-png] | shell-gallery [--out <dir>] [--jobs <n>] [--only <pattern>] [--fast-png] | scale-probe [--json <path>] [--png <dir>]>"
         );
     };
     match cmd.as_str() {
-        "audit-matrix" => run_audit_matrix(),
+        "audit-matrix" => {
+            let mut jobs = default_jobs();
+            let mut only = None;
+            let mut snapshots = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--jobs" => jobs = parse_jobs(args.next())?,
+                    "--only" => only = Some(args.next().context("--only requires a pattern")?),
+                    "--snapshots" => {
+                        snapshots = Some(PathBuf::from(
+                            args.next().context("--snapshots requires a directory")?,
+                        ))
+                    }
+                    other => bail!("unknown audit-matrix flag `{other}`"),
+                }
+            }
+            audit_matrix::run_audit_matrix(jobs, only.as_deref(), snapshots.as_deref())
+        }
         "fps-replay" => run_fps_replay(),
-        "gallery" => shell_gallery::run_gallery(shell_gallery::parse_out_dir(
+        "gallery" => shell_gallery::run_gallery(shell_gallery::parse_gallery_args(
             &mut args,
             "evidence/mobile-gallery",
+            false,
         )?),
-        "shell-gallery" => shell_gallery::run_shell_gallery(shell_gallery::parse_out_dir(
+        "shell-gallery" => shell_gallery::run_shell_gallery(shell_gallery::parse_gallery_args(
             &mut args,
             "evidence/mobile-shell",
+            true,
         )?),
         "scale-probe" => {
             let rest: Vec<String> = args.collect();

@@ -502,107 +502,168 @@ pub(super) fn apply_overlay_state(session: &HeadlessSession, state: OverlayState
 }
 
 /// Audit every overlay state in both themes on a regular and a narrow window.
-pub(super) fn run_audit_states() -> Result<()> {
-    let mut audited = 0_usize;
+/// What one audited state shows: an overlay state in Page or Edgeless mode, or the
+/// Edgeless canvas at a fixed zoom.
+#[derive(Clone, Copy)]
+enum AuditView {
+    Page(OverlayState),
+    EdgelessZoom(&'static str, Option<f32>),
+    Edgeless(OverlayState),
+}
+
+#[derive(Clone, Copy)]
+struct AuditCase {
+    width: u32,
+    height: u32,
+    theme: PlaygroundTheme,
+    view: AuditView,
+}
+
+impl AuditCase {
+    fn context(&self) -> String {
+        let name = match self.view {
+            AuditView::Page(state) | AuditView::Edgeless(state) => state.name(),
+            AuditView::EdgelessZoom(label, _) => label,
+        };
+        format!(
+            "{name} {}x{} {}",
+            self.width,
+            self.height,
+            self.theme.as_str()
+        )
+    }
+}
+
+/// Every audited state, in the order of the report.
+fn audit_cases() -> Vec<AuditCase> {
+    let mut cases = Vec::new();
     for (width, height) in [(1280_u32, 800_u32), (320, 800)] {
         for theme in [PlaygroundTheme::Light, PlaygroundTheme::Dark] {
-            for state in OverlayState::ALL {
-                let context = format!("{} {width}x{height} {}", state.name(), theme.as_str());
-                let session = start_headless_session(
-                    width,
-                    height,
-                    PlaygroundOptions {
-                        theme,
-                        ..PlaygroundOptions::default()
-                    },
-                )?;
-                apply_overlay_state(&session, state).with_context(|| context.clone())?;
-                let snapshot = session.frame()?;
-                let violations = audit_frame_snapshot(&snapshot);
-                anyhow::ensure!(
-                    violations.is_empty(),
-                    "audit violations in {context}: {violations:#?}"
+            let views = OverlayState::ALL
+                .iter()
+                .map(|&state| AuditView::Page(state))
+                // Edgeless default and zoomed states (0.5x, 2.0x).
+                .chain([
+                    AuditView::EdgelessZoom("edgeless_default", None),
+                    AuditView::EdgelessZoom("edgeless_zoom_0.5x", Some(0.5)),
+                    AuditView::EdgelessZoom("edgeless_zoom_2.0x", Some(2.0)),
+                ])
+                // Edgeless interactive authoring states.
+                .chain(
+                    OverlayState::ALL_EDGELESS
+                        .iter()
+                        .map(|&state| AuditView::Edgeless(state)),
                 );
-                // Nothing an overlay draws leaves the window.
-                for (id, element) in &snapshot.elements {
-                    if id.starts_with("overlay.") {
-                        anyhow::ensure!(
-                            element.bounds.x >= 0.0
-                                && element.bounds.y >= 0.0
-                                && element.bounds.right() <= snapshot.viewport.width
-                                && element.bounds.bottom() <= snapshot.viewport.height,
-                            "{id} leaves the window in {context}: {:?}",
-                            element.bounds
-                        );
-                    }
-                }
-                audited += 1;
-            }
+            cases.extend(views.map(|view| AuditCase {
+                width,
+                height,
+                theme,
+                view,
+            }));
+        }
+    }
+    cases
+}
 
-            // Audit Edgeless default + zoomed states (0.5x, 2.0x) in both themes and widths.
-            for (label, zoom_opt) in [
-                ("edgeless_default", None),
-                ("edgeless_zoom_0.5x", Some(0.5_f32)),
-                ("edgeless_zoom_2.0x", Some(2.0_f32)),
-            ] {
-                let context = format!("{label} {width}x{height} {}", theme.as_str());
-                let session = start_headless_session(
-                    width,
-                    height,
-                    PlaygroundOptions {
-                        theme,
-                        mode: PlaygroundMode::Edgeless,
-                        ..PlaygroundOptions::default()
-                    },
-                )?;
-                let _ = session.frame()?;
-                if let Some(z) = zoom_opt {
-                    session.update(|v, _, cx| v.set_edgeless_zoom(z, cx))?;
-                }
-                let snapshot = session.frame()?;
-                let violations = audit_frame_snapshot(&snapshot);
-                anyhow::ensure!(
-                    violations.is_empty(),
-                    "audit violations in {context}: {violations:#?}"
-                );
-                anyhow::ensure!(
-                    snapshot.elements.contains_key("edgeless.viewport"),
-                    "edgeless.viewport missing in {context}"
-                );
-                anyhow::ensure!(
-                    snapshot.elements.contains_key("chrome.edgeless_zoom"),
-                    "chrome.edgeless_zoom missing in {context}"
-                );
-                anyhow::ensure!(
-                    snapshot.elements.contains_key("chrome.edgeless_toolbar"),
-                    "chrome.edgeless_toolbar missing in {context}"
-                );
-                audited += 1;
-            }
-
-            // Audit Edgeless interactive authoring states in both themes and widths.
-            for state in OverlayState::ALL_EDGELESS {
-                let context = format!("{} {width}x{height} {}", state.name(), theme.as_str());
-                let session = start_headless_session(
-                    width,
-                    height,
-                    PlaygroundOptions {
-                        theme,
-                        mode: PlaygroundMode::Edgeless,
-                        ..PlaygroundOptions::default()
-                    },
-                )?;
-                apply_overlay_state(&session, state).with_context(|| context.clone())?;
-                let snapshot = session.frame()?;
-                let violations = audit_frame_snapshot(&snapshot);
-                anyhow::ensure!(
-                    violations.is_empty(),
-                    "audit violations in {context}: {violations:#?}"
-                );
-                audited += 1;
+/// Starts a session in `case`, checks its frame, and returns the frame.
+fn audit_case(case: &AuditCase) -> Result<FrameSnapshot> {
+    let context = case.context();
+    let mode = match case.view {
+        AuditView::Page(_) => PlaygroundMode::Page,
+        AuditView::EdgelessZoom(..) | AuditView::Edgeless(_) => PlaygroundMode::Edgeless,
+    };
+    let session = start_headless_session(
+        case.width,
+        case.height,
+        PlaygroundOptions {
+            theme: case.theme,
+            mode,
+            ..PlaygroundOptions::default()
+        },
+    )?;
+    match case.view {
+        AuditView::Page(state) | AuditView::Edgeless(state) => {
+            apply_overlay_state(&session, state).with_context(|| context.clone())?;
+        }
+        AuditView::EdgelessZoom(_, zoom) => {
+            let _ = session.frame()?;
+            if let Some(z) = zoom {
+                session.update(|v, _, cx| v.set_edgeless_zoom(z, cx))?;
             }
         }
     }
-    println!("audit-states passed: 0 violations across {audited} states");
+    let snapshot = session.frame()?;
+    let violations = audit_frame_snapshot(&snapshot);
+    anyhow::ensure!(
+        violations.is_empty(),
+        "audit violations in {context}: {violations:#?}"
+    );
+    match case.view {
+        AuditView::Page(_) => {
+            // Nothing an overlay draws leaves the window.
+            for (id, element) in &snapshot.elements {
+                if id.starts_with("overlay.") {
+                    anyhow::ensure!(
+                        element.bounds.x >= 0.0
+                            && element.bounds.y >= 0.0
+                            && element.bounds.right() <= snapshot.viewport.width
+                            && element.bounds.bottom() <= snapshot.viewport.height,
+                        "{id} leaves the window in {context}: {:?}",
+                        element.bounds
+                    );
+                }
+            }
+        }
+        AuditView::EdgelessZoom(..) => {
+            for id in [
+                "edgeless.viewport",
+                "chrome.edgeless_zoom",
+                "chrome.edgeless_toolbar",
+            ] {
+                anyhow::ensure!(
+                    snapshot.elements.contains_key(id),
+                    "{id} missing in {context}"
+                );
+            }
+        }
+        AuditView::Edgeless(_) => {}
+    }
+    Ok(snapshot)
+}
+
+/// Audits every state whose context contains `only` (all states without it) on `jobs`
+/// threads. With `snapshots`, writes the frame of each state there as JSON.
+pub(super) fn run_audit_states(
+    jobs: usize,
+    only: Option<&str>,
+    snapshots: Option<&std::path::Path>,
+) -> Result<()> {
+    let mut cases = audit_cases();
+    if let Some(pattern) = only {
+        let total = cases.len();
+        cases.retain(|case| case.context().contains(pattern));
+        anyhow::ensure!(
+            !cases.is_empty(),
+            "--only {pattern:?} matches none of the {total} audit states"
+        );
+    }
+    if let Some(dir) = snapshots {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating snapshot directory {}", dir.display()))?;
+    }
+    for (case, snapshot) in cases.iter().zip(run_in_order(&cases, jobs, audit_case)) {
+        let snapshot = snapshot?;
+        if let Some(dir) = snapshots {
+            let name = case.context().replace(' ', "_");
+            std::fs::write(
+                dir.join(format!("{name}.json")),
+                serde_json::to_string_pretty(&snapshot)?,
+            )?;
+        }
+    }
+    println!(
+        "audit-states passed: 0 violations across {} states",
+        cases.len()
+    );
     Ok(())
 }

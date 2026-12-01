@@ -291,7 +291,10 @@ fn render_scale_pngs(out_dir: &std::path::Path) -> Result<()> {
                 session.update_state(|s| {
                     s.explorer_scroll_y = scroll;
                 })?;
-                session.render_png(&out_dir.join(format!("scale-{route}-{tag}-{scroll}.png")))?;
+                session.render_png(
+                    &out_dir.join(format!("scale-{route}-{tag}-{scroll}.png")),
+                    false,
+                )?;
             }
         }
     }

@@ -5,6 +5,11 @@
 //! - Document switch before (`doc-arch`) and after (`doc-sync`) via `open_document`
 //! - Inserted `affine:image` + `affine:attachment` blocks with blob metadata & upload badges
 //! - Live `SpaceSync` status indicator (`Synced`, `Syncing (2)`)
+//!
+//! `--only <pattern>` renders the shots whose file name contains the pattern, `--jobs <n>`
+//! sets the thread count (default: the available cores, at most 4; the phone and the tablet
+//! shots use one thread each), and `--fast-png` writes the same pixels with a faster PNG
+//! filter for local viewing.
 
 use std::path::PathBuf;
 
@@ -15,19 +20,43 @@ use affine_mobile::{
 use anyhow::{Context as _, Result};
 use ui_tokens::ThemeMode;
 
-use super::{open_doclink_multi, start_session};
+use super::{default_jobs, open_doclink_multi, parse_jobs, run_in_order, start_session};
 
-pub(crate) fn parse_out_dir(
+/// Options of `gallery` and `shell-gallery`.
+pub(crate) struct GalleryArgs {
+    pub(crate) out_dir: PathBuf,
+    pub(crate) only: Option<String>,
+    pub(crate) jobs: usize,
+    pub(crate) fast_png: bool,
+}
+
+/// Parses `--out <dir>`, `--fast-png`, and, with `select`, `--only <pattern>` and
+/// `--jobs <n>`.
+pub(crate) fn parse_gallery_args(
     args: &mut std::iter::Skip<std::env::Args>,
     default_dir: &str,
-) -> Result<PathBuf> {
-    let mut out_dir = PathBuf::from(default_dir);
+    select: bool,
+) -> Result<GalleryArgs> {
+    let mut parsed = GalleryArgs {
+        out_dir: PathBuf::from(default_dir),
+        only: None,
+        jobs: default_jobs(),
+        fast_png: false,
+    };
     while let Some(arg) = args.next() {
-        if arg == "--out" {
-            out_dir = PathBuf::from(args.next().context("--out requires a directory")?);
+        match arg.as_str() {
+            "--out" => {
+                parsed.out_dir = PathBuf::from(args.next().context("--out requires a directory")?)
+            }
+            "--fast-png" => parsed.fast_png = true,
+            "--only" if select => {
+                parsed.only = Some(args.next().context("--only requires a pattern")?)
+            }
+            "--jobs" if select => parsed.jobs = parse_jobs(args.next())?,
+            other => anyhow::bail!("unknown gallery flag `{other}`"),
         }
     }
-    Ok(out_dir)
+    Ok(parsed)
 }
 
 fn attach_sample_media_blocks(state: &mut MobileAppState) {
@@ -55,129 +84,166 @@ fn attach_sample_media_blocks(state: &mut MobileAppState) {
     }
 }
 
-pub(super) fn run_shell_gallery(out_dir: PathBuf) -> Result<()> {
-    std::fs::create_dir_all(&out_dir)?;
+/// One shell gallery shot: its file, its logical window size, and the state it shows.
+struct ShellShot {
+    filename: &'static str,
+    size: (u32, u32),
+    theme: ThemeMode,
+    setup: fn(&mut MobileAppState),
+}
 
-    type ShotSetup = Box<dyn Fn(&mut MobileAppState)>;
-    let phone_shots: Vec<(&str, ThemeMode, ShotSetup)> = vec![
-        (
-            "mobile-phone-drawer-light.png",
-            ThemeMode::Light,
-            Box::new(|s| {
-                s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
-                s.open_workspace_drawer(Some("mobile.page.drawer_btn"), 0.0);
-                s.settle_animations(500.0);
-            }),
-        ),
-        (
-            "mobile-phone-drawer-dark.png",
-            ThemeMode::Dark,
-            Box::new(|s| {
-                s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
-                s.open_workspace_drawer(Some("mobile.page.drawer_btn"), 0.0);
-                s.settle_animations(500.0);
-            }),
-        ),
-        (
-            "mobile-phone-doc-before-light.png",
-            ThemeMode::Light,
-            Box::new(|s| {
-                s.open_document("doc-arch", 0.0);
-            }),
-        ),
-        (
-            "mobile-phone-doc-after-light.png",
-            ThemeMode::Light,
-            Box::new(|s| {
-                s.open_document("doc-arch", 0.0);
-                s.open_document("doc-sync", 10.0);
-            }),
-        ),
-        (
-            "mobile-phone-media-blocks-light.png",
-            ThemeMode::Light,
-            Box::new(attach_sample_media_blocks),
-        ),
-        (
-            "mobile-phone-media-blocks-dark.png",
-            ThemeMode::Dark,
-            Box::new(attach_sample_media_blocks),
-        ),
-    ];
+const PHONE: (u32, u32) = (390, 844);
+const TABLET: (u32, u32) = (1024, 768);
 
-    let phone_session = start_session(
-        390,
-        844,
-        2.0,
-        seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-28"),
-    )?;
-    for (filename, theme, setup) in phone_shots {
-        let mut next = seed_showcase_state(MobileLocale::En, theme, "2026-11-28");
-        setup(&mut next);
-        phone_session.update_state(|s| *s = next)?;
-        let out_path = out_dir.join(filename);
-        let glyphs = phone_session.render_png(&out_path)?;
-        println!(
-            "shell-gallery: rendered {} (780x1688, {glyphs} glyphs)",
-            out_path.display()
-        );
+static SHELL_SHOTS: [ShellShot; 10] = [
+    ShellShot {
+        filename: "mobile-phone-drawer-light.png",
+        size: PHONE,
+        theme: ThemeMode::Light,
+        setup: open_phone_drawer,
+    },
+    ShellShot {
+        filename: "mobile-phone-drawer-dark.png",
+        size: PHONE,
+        theme: ThemeMode::Dark,
+        setup: open_phone_drawer,
+    },
+    ShellShot {
+        filename: "mobile-phone-doc-before-light.png",
+        size: PHONE,
+        theme: ThemeMode::Light,
+        setup: |s| s.open_document("doc-arch", 0.0),
+    },
+    ShellShot {
+        filename: "mobile-phone-doc-after-light.png",
+        size: PHONE,
+        theme: ThemeMode::Light,
+        setup: |s| {
+            s.open_document("doc-arch", 0.0);
+            s.open_document("doc-sync", 10.0);
+        },
+    },
+    ShellShot {
+        filename: "mobile-phone-media-blocks-light.png",
+        size: PHONE,
+        theme: ThemeMode::Light,
+        setup: attach_sample_media_blocks,
+    },
+    ShellShot {
+        filename: "mobile-phone-media-blocks-dark.png",
+        size: PHONE,
+        theme: ThemeMode::Dark,
+        setup: attach_sample_media_blocks,
+    },
+    ShellShot {
+        filename: "mobile-tablet-drawer-light.png",
+        size: TABLET,
+        theme: ThemeMode::Light,
+        setup: open_tablet_drawer,
+    },
+    ShellShot {
+        filename: "mobile-tablet-drawer-dark.png",
+        size: TABLET,
+        theme: ThemeMode::Dark,
+        setup: open_tablet_drawer,
+    },
+    ShellShot {
+        filename: "mobile-tablet-media-sync-light.png",
+        size: TABLET,
+        theme: ThemeMode::Light,
+        setup: attach_sample_media_blocks,
+    },
+    ShellShot {
+        filename: "mobile-tablet-media-sync-dark.png",
+        size: TABLET,
+        theme: ThemeMode::Dark,
+        setup: attach_sample_media_blocks,
+    },
+];
+
+fn open_phone_drawer(s: &mut MobileAppState) {
+    s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
+    s.open_workspace_drawer(Some("mobile.page.drawer_btn"), 0.0);
+    s.settle_animations(500.0);
+}
+
+fn open_tablet_drawer(s: &mut MobileAppState) {
+    s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
+    s.open_sheet(MobileSheet::WorkspaceDrawer, 0.0);
+    s.settle_animations(500.0);
+}
+
+/// Renders the selected shots at 2x with one session for each window size, the phone and
+/// the tablet sessions on parallel threads. Each session renders its shots in list order,
+/// because a shot can depend on the shots that its session rendered before it.
+pub(super) fn run_shell_gallery(args: GalleryArgs) -> Result<()> {
+    let matches = |shot: &ShellShot| {
+        args.only
+            .as_deref()
+            .is_none_or(|pattern| shot.filename.contains(pattern))
+    };
+    let mut sizes = Vec::new();
+    for (index, shot) in SHELL_SHOTS
+        .iter()
+        .enumerate()
+        .filter(|(_, shot)| matches(shot))
+    {
+        if let Some((_, last)) = sizes.iter_mut().find(|(size, _)| *size == shot.size) {
+            *last = index;
+        } else {
+            sizes.push((shot.size, index));
+        }
     }
-
-    let tablet_shots: Vec<(&str, ThemeMode, ShotSetup)> = vec![
-        (
-            "mobile-tablet-drawer-light.png",
-            ThemeMode::Light,
-            Box::new(|s| {
-                s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
-                s.open_sheet(MobileSheet::WorkspaceDrawer, 0.0);
-                s.settle_animations(500.0);
-            }),
-        ),
-        (
-            "mobile-tablet-drawer-dark.png",
-            ThemeMode::Dark,
-            Box::new(|s| {
-                s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
-                s.open_sheet(MobileSheet::WorkspaceDrawer, 0.0);
-                s.settle_animations(500.0);
-            }),
-        ),
-        (
-            "mobile-tablet-media-sync-light.png",
-            ThemeMode::Light,
-            Box::new(attach_sample_media_blocks),
-        ),
-        (
-            "mobile-tablet-media-sync-dark.png",
-            ThemeMode::Dark,
-            Box::new(attach_sample_media_blocks),
-        ),
-    ];
-
-    let tablet_session = start_session(
-        1024,
-        768,
-        2.0,
-        seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-28"),
-    )?;
-    for (filename, theme, setup) in tablet_shots {
-        let mut next = seed_showcase_state(MobileLocale::En, theme, "2026-11-28");
-        setup(&mut next);
-        tablet_session.update_state(|s| *s = next)?;
-        let out_path = out_dir.join(filename);
-        let glyphs = tablet_session.render_png(&out_path)?;
-        println!(
-            "shell-gallery: rendered {} (2048x1536, {glyphs} glyphs)",
-            out_path.display()
-        );
+    anyhow::ensure!(
+        !sizes.is_empty(),
+        "--only {:?} matches none of the {} items",
+        args.only.as_deref().unwrap_or_default(),
+        SHELL_SHOTS.len()
+    );
+    std::fs::create_dir_all(&args.out_dir)?;
+    let rendered = run_in_order(&sizes, args.jobs, |&((width, height), last)| {
+        let session = start_session(
+            width,
+            height,
+            2.0,
+            seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-28"),
+        )?;
+        let mut shots = Vec::new();
+        for shot in SHELL_SHOTS[..=last]
+            .iter()
+            .filter(|shot| shot.size == (width, height))
+        {
+            let mut next = seed_showcase_state(MobileLocale::En, shot.theme, "2026-11-28");
+            (shot.setup)(&mut next);
+            session.update_state(|s| *s = next)?;
+            if matches(shot) {
+                let glyphs =
+                    session.render_png(&args.out_dir.join(shot.filename), args.fast_png)?;
+                shots.push((shot, glyphs));
+            } else {
+                session.frame()?;
+            }
+        }
+        Ok::<_, anyhow::Error>(shots)
+    });
+    for shots in rendered {
+        for (shot, glyphs) in shots? {
+            let (width, height) = shot.size;
+            println!(
+                "shell-gallery: rendered {} ({}x{}, {glyphs} glyphs)",
+                args.out_dir.join(shot.filename).display(),
+                width * 2,
+                height * 2
+            );
+        }
     }
-
     Ok(())
 }
 
 pub(crate) fn run_narrow_gallery(
     out_dir: &std::path::Path,
     open_doclink_multi: fn(&mut MobileAppState),
+    fast_png: bool,
 ) -> Result<()> {
     let narrow_session = start_session(
         320,
@@ -205,7 +271,7 @@ pub(crate) fn run_narrow_gallery(
         setup(&mut next_state);
         narrow_session.update_state(|s| *s = next_state)?;
         let out_path = out_dir.join(filename);
-        let glyphs = narrow_session.render_png(&out_path)?;
+        let glyphs = narrow_session.render_png(&out_path, fast_png)?;
         println!(
             "gallery: rendered {} (640x1136, {glyphs} glyphs)",
             out_path.display()
@@ -215,7 +281,10 @@ pub(crate) fn run_narrow_gallery(
 }
 
 /// Render the 390×844 route gallery and the narrow-viewport gallery into `out_dir`.
-pub(super) fn run_gallery(out_dir: PathBuf) -> Result<()> {
+pub(super) fn run_gallery(args: GalleryArgs) -> Result<()> {
+    let GalleryArgs {
+        out_dir, fast_png, ..
+    } = args;
     std::fs::create_dir_all(&out_dir)?;
 
     type ShotSetup = Box<dyn Fn(&mut MobileAppState)>;
@@ -368,13 +437,13 @@ pub(super) fn run_gallery(out_dir: PathBuf) -> Result<()> {
         setup(&mut next_state);
         session.update_state(|s| *s = next_state)?;
         let out_path = out_dir.join(filename);
-        let glyphs = session.render_png(&out_path)?;
+        let glyphs = session.render_png(&out_path, fast_png)?;
         println!(
             "gallery: rendered {} (780x1688, {glyphs} glyphs)",
             out_path.display()
         );
     }
 
-    run_narrow_gallery(&out_dir, open_doclink_multi)?;
+    run_narrow_gallery(&out_dir, open_doclink_multi, fast_png)?;
     Ok(())
 }
