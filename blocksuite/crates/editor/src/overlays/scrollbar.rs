@@ -315,7 +315,7 @@ pub(super) fn build_block_hscrollbar<V: super::OverlayHost>(
                 }),
             )
             .snapshot(
-                ui::SharedString::from(format!("{snapshot_id}.hscrollbar")),
+                format_args!("{snapshot_id}.hscrollbar"),
                 Some(PAGE_SURFACE_ID),
             )
             .child(

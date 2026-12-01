@@ -458,6 +458,8 @@ impl PlaygroundView {
                 *has_math
             }
             _ => {
+                #[cfg(test)]
+                tests::MATH_WALKS.set(tests::MATH_WALKS.get() + 1);
                 let has_math = crate::block_flow::snapshot_has_math(snapshot);
                 self.flow.has_math_cache = Some((self.page_id.clone(), self.doc_rev, has_math));
                 has_math
@@ -465,11 +467,25 @@ impl PlaygroundView {
         }
     }
 
+    /// Carries the math memo across a text edit of one block that moved the document from
+    /// `prev_rev` to the current revision, given whether the block held math before and after
+    /// the edit. A block that lost its math may have held the last formula, so the memo is
+    /// dropped and the next frame walks the document again.
+    pub(crate) fn advance_math_cache(&mut self, prev_rev: u64, old_has: bool, new_has: bool) {
+        self.flow.has_math_cache = match self.flow.has_math_cache.take() {
+            Some((page_id, rev, has_math))
+                if page_id == self.page_id && rev == prev_rev && !(old_has && !new_has) =>
+            {
+                Some((page_id, self.doc_rev, has_math || new_has))
+            }
+            _ => None,
+        };
+    }
+
     pub(crate) fn ensure_layout(&mut self, width: f32, window: &Window) -> Option<Rc<FlowLayout>> {
         use std::hash::{Hash, Hasher};
 
         let snapshot = self.snapshot.clone()?;
-        let has_math = self.snapshot_has_math_cached(&snapshot);
         let is_rtl = window.layout_direction().is_rtl();
         let (now_ms, utc_offset_minutes) = self.local_calendar_clock();
         let local_day =
@@ -493,6 +509,11 @@ impl PlaygroundView {
                     latex: editor.committed_draft().to_string(),
                 },
             });
+        // An equation draft or a code preview already follows every preview result, so the
+        // document is not walked for math.
+        let has_math = equation_draft.is_none()
+            && self.flow.code_preview_blocks.is_empty()
+            && self.snapshot_has_math_cached(&snapshot);
         let focused_table = (!self.table_is_readonly())
             .then(|| self.table_cell.as_ref().map(|c| c.block_id.as_str()))
             .flatten();
@@ -584,5 +605,187 @@ impl PlaygroundView {
         self.dirty_text = Some(BTreeSet::new());
         self.layout = Some((key, layout.clone()));
         Some(layout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::{
+        schema::{BlockSpec, ParagraphType},
+        session::PageDocSession,
+    };
+    use ui::{AppContext, Context};
+    use y_octo::{Any, TextAttributes};
+
+    use super::*;
+    use crate::room_client::DocState;
+
+    thread_local! {
+        pub(super) static MATH_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    const PARAGRAPHS: usize = 10_000;
+
+    type Commit = y_octo::SessionCommit<blocksuite_playground_doc::session::SelectionSnapshot>;
+
+    /// `PARAGRAPHS` plain paragraphs `p<i>`, then the plain paragraphs `m1` and `m2`.
+    fn plain_page() -> DocState {
+        let mut state = DocState::new("math-memo", 21).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Page", 1)
+            .unwrap();
+        let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        let root = BlockSpec::Page {
+            title: "Page".into(),
+        };
+        page.add_block("root", root, None, None, 1).unwrap();
+        let note = BlockSpec::Note { xywh: None };
+        page.add_block("note", note, Some("root"), None, 2).unwrap();
+        let ids = (0..PARAGRAPHS).map(|i| format!("p{i}"));
+        for id in ids.chain(["m1".to_string(), "m2".to_string()]) {
+            let spec = BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "x y".into(),
+            };
+            page.add_block(&id, spec, Some("note"), None, 3).unwrap();
+        }
+        state
+    }
+
+    fn add_formula(page: &mut PageDocSession, id: &str, now: u64) -> Option<Commit> {
+        let latex = TextAttributes::from([("latex".to_string(), Any::String("x^2".into()))]);
+        page.format_text(id, "prop:text", 0, 1, latex, now).unwrap()
+    }
+
+    #[test]
+    fn text_edits_carry_the_math_memo_and_other_edits_walk_the_page() {
+        type TextEdit = fn(&mut PageDocSession, u64) -> Option<Commit>;
+        type ViewEdit = fn(&mut PlaygroundView, &mut Window, &mut Context<PlaygroundView>);
+        enum Step {
+            Text(&'static str, TextEdit),
+            View(ViewEdit),
+        }
+        let rows: [(&str, Step, usize, bool); 10] = [
+            (
+                "keystroke in a page without math",
+                Step::Text("p5000", |p, t| {
+                    p.insert_text("p5000", "prop:text", 0, "a", t).unwrap()
+                }),
+                0,
+                false,
+            ),
+            (
+                "formula added",
+                Step::Text("m1", |p, t| add_formula(p, "m1", t)),
+                0,
+                true,
+            ),
+            (
+                "second formula added",
+                Step::Text("m2", |p, t| add_formula(p, "m2", t)),
+                0,
+                true,
+            ),
+            (
+                "keystroke beside formulas",
+                Step::Text("p1", |p, t| {
+                    p.insert_text("p1", "prop:text", 0, "a", t).unwrap()
+                }),
+                0,
+                true,
+            ),
+            (
+                "keystroke in a block that keeps its formula",
+                Step::Text("m1", |p, t| {
+                    p.insert_text("m1", "prop:text", 2, "a", t).unwrap()
+                }),
+                0,
+                true,
+            ),
+            (
+                "a formula removed while another stays",
+                Step::Text("m1", |p, t| {
+                    p.remove_text("m1", "prop:text", 0, 1, t).unwrap()
+                }),
+                1,
+                true,
+            ),
+            (
+                "the last formula removed",
+                Step::Text("m2", |p, t| {
+                    p.remove_text("m2", "prop:text", 0, 1, t).unwrap()
+                }),
+                1,
+                false,
+            ),
+            (
+                "undo",
+                Step::View(|v, w, cx| v.history(false, w, cx).unwrap()),
+                1,
+                true,
+            ),
+            (
+                "redo",
+                Step::View(|v, w, cx| v.history(true, w, cx).unwrap()),
+                1,
+                false,
+            ),
+            (
+                "full document refresh",
+                Step::View(|v, _, _| v.refresh_document()),
+                1,
+                false,
+            ),
+        ];
+
+        let platform = ui::HeadlessPlatform::new(1280, 800, 1.0);
+        let app = ui::Application::with_platform(platform).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        let win = app
+            .update(|cx| {
+                cx.open_window(ui::WindowOptions::default(), |_, cx| {
+                    cx.new(PlaygroundView::new)
+                })
+            })
+            .unwrap();
+        app.update(|cx| {
+            win.update(cx, |view, w, cx| {
+                crate::block_flow::bump_preview_revision();
+                view.set_document(plain_page(), cx);
+                let snapshot = view.snapshot.clone().unwrap();
+                assert!(!view.snapshot_has_math_cached(&snapshot));
+                for (now, (name, step, walks, has_math)) in (1_000..).step_by(1_000).zip(rows) {
+                    match step {
+                        Step::Text(id, edit) => {
+                            let page = view.page_mut().unwrap();
+                            page.stop_capturing().unwrap();
+                            let commit = edit(page, now);
+                            page.stop_capturing().unwrap();
+                            assert!(commit.is_some(), "{name}: the edit writes");
+                            view.did_edit(commit, Some(id), w, cx);
+                        }
+                        Step::View(edit) => edit(view, w, cx),
+                    }
+                    let snapshot = view.snapshot.clone().unwrap();
+                    let before = MATH_WALKS.get();
+                    assert_eq!(view.snapshot_has_math_cached(&snapshot), has_math, "{name}");
+                    assert_eq!(MATH_WALKS.get() - before, walks, "{name}: page walks");
+                    assert_eq!(
+                        crate::block_flow::snapshot_has_math(&snapshot),
+                        has_math,
+                        "{name}: the memo matches a walk"
+                    );
+                    let preview_rev = crate::block_flow::document_preview_revision(
+                        has_math,
+                        None,
+                        &BTreeSet::new(),
+                    );
+                    assert_eq!(preview_rev != 0, has_math, "{name}: preview revision");
+                }
+            })
+            .unwrap()
+        });
     }
 }

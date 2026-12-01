@@ -102,14 +102,11 @@ fn rich_text_has_inline_latex(text: &RichText) -> bool {
     })
 }
 
-/// Whether `snapshot` holds any block or inline LaTeX: `affine:latex` blocks, and inline
-/// equations in paragraph, list, callout, simple table cell, and database title, row title,
-/// and rich-text cell text.
-pub fn snapshot_has_math(snapshot: &blocksuite_playground_doc::read::PageSnapshot) -> bool {
-    let Some(root) = snapshot.root.as_ref() else {
-        return false;
-    };
-    root.walk().any(|node| match &node.content {
+/// Whether `node` itself, without its children, holds block or inline LaTeX: an `affine:latex`
+/// block, or an inline equation in paragraph, list, callout, simple table cell, or database
+/// title, row title, and rich-text cell text.
+pub fn node_has_math(node: &BlockNode) -> bool {
+    match &node.content {
         BlockContent::Latex { .. } => true,
         BlockContent::Paragraph { text, .. }
         | BlockContent::List { text, .. }
@@ -120,7 +117,15 @@ pub fn snapshot_has_math(snapshot: &blocksuite_playground_doc::read::PageSnapsho
             .any(|c| rich_text_has_inline_latex(&c.text)),
         BlockContent::Database(db) => database_rich_texts(db).any(rich_text_has_inline_latex),
         _ => false,
-    })
+    }
+}
+
+/// Whether a block of `snapshot` holds math (see [`node_has_math`]).
+pub fn snapshot_has_math(snapshot: &blocksuite_playground_doc::read::PageSnapshot) -> bool {
+    snapshot
+        .root
+        .as_ref()
+        .is_some_and(|root| root.walk().any(node_has_math))
 }
 
 /// Every rich text an `affine:database` block renders: its title, row titles, and rich-text cells.

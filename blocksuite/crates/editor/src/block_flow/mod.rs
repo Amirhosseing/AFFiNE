@@ -72,10 +72,10 @@ pub use preview::{
     PdfPreviewPage, PdfStagingMailbox, bump_latex_formula_revision, bump_preview_revision,
     can_render_pdf_pages, clamp_pdf_raster_scale, document_preview_revision,
     downsample_rgba_2x_until_cap, fast_pdf_content_hash, hsla_to_css_hex, latex_formula_revision,
-    parse_pdf_document, parse_pdf_document_arc, parse_pdf_document_scoped, parse_pdf_renderer,
-    preview_revision, register_math_preview_provider, register_pdf_page_provider,
-    render_math_cached, render_pdf_page, request_pdf_page_for_ui, rgba_pixels_to_render_image,
-    snapshot_has_math,
+    node_has_math, parse_pdf_document, parse_pdf_document_arc, parse_pdf_document_scoped,
+    parse_pdf_renderer, preview_revision, register_math_preview_provider,
+    register_pdf_page_provider, render_math_cached, render_pdf_page, request_pdf_page_for_ui,
+    rgba_pixels_to_render_image, snapshot_has_math,
 };
 pub use surface_ref::surface_ref_target_bounds;
 pub use viewport::{

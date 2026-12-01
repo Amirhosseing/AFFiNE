@@ -21,6 +21,14 @@ impl Overlays {
         }
     }
 
+    /// Whether a link or reference popup is open or still fading out. A popup that fades out
+    /// opens again when the pointer comes back over it or its hover bridge.
+    pub fn has_live_or_closing_link_popup(&self, now_ms: f64) -> bool {
+        self.link_popup
+            .as_ref()
+            .is_some_and(|popup| !popup.presence.gone(now_ms))
+    }
+
     /// The primary button went down on the page: the slash menu, linked-doc menu, the link
     /// field, context menu, and a block drag end.
     pub fn pointer_pressed(&mut self, now_ms: f64) {

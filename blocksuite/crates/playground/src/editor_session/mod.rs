@@ -28,7 +28,7 @@ use blocksuite_playground_doc::{
 use ui::{MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point};
 
 use super::*;
-use crate::block_flow::{FlowBlock, FlowRect};
+use crate::block_flow::{FlowBlock, FlowRect, node_has_math};
 
 impl PlaygroundView {
     pub(crate) fn page(&self) -> Option<&PageDocSession> {
@@ -514,6 +514,7 @@ impl PlaygroundView {
         let Some(node) = node_mut(root, id) else {
             return false;
         };
+        let old_has_math = node_has_math(node);
         let key = match &mut node.content {
             BlockContent::Page { title } => {
                 *title = rich;
@@ -536,8 +537,10 @@ impl PlaygroundView {
                 id.to_owned()
             });
         }
+        let new_has_math = node_has_math(node);
         node.props.insert(key.into(), value);
         self.doc_rev += 1;
+        self.advance_math_cache(self.doc_rev - 1, old_has_math, new_has_math);
         true
     }
 

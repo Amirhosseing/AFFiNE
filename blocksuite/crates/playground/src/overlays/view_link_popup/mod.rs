@@ -3,6 +3,7 @@
 //! and `Open` / `Edit` / `Alias` / `Copy` / `Card` / `Embed` / `Unlink` actions.
 
 mod actions;
+mod memo;
 
 use blocksuite_editor::clipboard::sanitize::sanitize_url;
 use ui::{Context, Window, point, px};
@@ -20,13 +21,8 @@ use super::{
     find_parent,
 };
 
-/// Desktop hover transition of the link popup that waits for its delay.
-pub(crate) enum LinkHoverPending {
-    /// The pointer rests on a link or reference: open the popup after the enter delay.
-    Enter(LinkPopupTarget, FlowRect),
-    /// The pointer left the link and the popup: close the popup after the leave delay.
-    Leave,
-}
+pub(crate) use memo::LinkHoverPending;
+use memo::{LinkHoverTransition, kept, target_names_decoration};
 
 thread_local! {
     static LINK_HIT_TEXT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -199,29 +195,30 @@ fn has_block_or_element_params(ref_obj: &y_octo::AHashMap<String, Any>) -> bool 
     non_empty("blockIds") || non_empty("elementIds")
 }
 
-fn block_has_ancestor_flavour(
+/// Whether `target_id` or one of its ancestors is a table or a database, and whether it or one
+/// of its ancestors is an edgeless text or a synced doc, in one walk of the tree.
+fn reference_container_flags(
     node: &blocksuite_playground_doc::read::BlockNode,
     target_id: &str,
-    flavours: &[&str],
-) -> bool {
+) -> (bool, bool) {
     fn walk(
         cur: &blocksuite_playground_doc::read::BlockNode,
         target_id: &str,
-        flavours: &[&str],
-        in_match: bool,
-    ) -> Option<bool> {
-        let now_match = in_match || flavours.contains(&cur.flavour.as_str());
+        (in_table, in_edgeless): (bool, bool),
+    ) -> Option<(bool, bool)> {
+        let flavour = cur.flavour.as_str();
+        let flags = (
+            in_table || matches!(flavour, "affine:table" | "affine:database"),
+            in_edgeless || matches!(flavour, "affine:edgeless-text" | "affine:embed-synced-doc"),
+        );
         if cur.id == target_id {
-            return Some(now_match);
+            return Some(flags);
         }
-        for child in &cur.children {
-            if let Some(found) = walk(child, target_id, flavours, now_match) {
-                return Some(found);
-            }
-        }
-        None
+        cur.children
+            .iter()
+            .find_map(|child| walk(child, target_id, flags))
     }
-    walk(node, target_id, flavours, false).unwrap_or(false)
+    walk(node, target_id, (false, false)).unwrap_or((false, false))
 }
 
 impl PlaygroundView {
@@ -266,12 +263,17 @@ impl PlaygroundView {
         Some(self.page()?.read_editable_text(block_id).ok()?.0)
     }
 
+    /// The link or the reference under world `(wx, wy)` in `block`, with the line segment of
+    /// its decoration under the pointer. A decoration that names `known` gives it again
+    /// without a read of the text. The flag tells whether a new read found a target that names
+    /// its decoration, which a later hover may reuse.
     fn link_or_ref_in_block(
         &self,
         block: &FlowBlock,
         wx: f32,
         wy: f32,
-    ) -> Option<(LinkPopupTarget, FlowRect)> {
+        known: Option<&LinkPopupTarget>,
+    ) -> Option<(LinkPopupTarget, FlowRect, bool)> {
         let text = block.body.text.as_ref()?;
         let FlowTextLayout::Rich(rich) = &text.layout else {
             return None;
@@ -290,7 +292,14 @@ impl PlaygroundView {
                 f32::from(deco.bounds.size.width),
                 f32::from(deco.bounds.size.height),
             );
-            match &deco.kind {
+            let deco_start = deco.source_utf16.start as usize;
+            let names = |target: &LinkPopupTarget| {
+                target_names_decoration(target, &block.block_id, &deco.kind, deco_start)
+            };
+            if let Some(target) = known.filter(|target| names(target)) {
+                return Some((target.clone(), world_rect, false));
+            }
+            let target = match &deco.kind {
                 DecorationKind::ReferenceChip(r) if !r.page_id.is_empty() => {
                     let doc_text = self.link_hit_text(&block.block_id)?;
                     let match_ref = |o: usize| {
@@ -298,7 +307,7 @@ impl PlaygroundView {
                             .filter(|(_, pid)| pid == &r.page_id)
                             .map(|(pos, _)| pos)
                     };
-                    let off = match_ref(deco.source_utf16.start as usize).or_else(|| {
+                    let off = match_ref(deco_start).or_else(|| {
                         let hit = block.hit_text(wx, wy)?;
                         let o = hit.utf16_offset as usize;
                         match_ref(o).or_else(|| o.checked_sub(1).and_then(match_ref))
@@ -311,40 +320,37 @@ impl PlaygroundView {
                         &doc_text,
                         off,
                     );
-                    return Some((
-                        LinkPopupTarget::Reference {
-                            block_id: block.block_id.clone(),
-                            utf16_offset: off,
-                            page_id: r.page_id.clone(),
-                            title,
-                            can_convert,
-                            can_embed,
-                        },
-                        world_rect,
-                    ));
+                    LinkPopupTarget::Reference {
+                        block_id: block.block_id.clone(),
+                        utf16_offset: off,
+                        page_id: r.page_id.clone(),
+                        title,
+                        can_convert,
+                        can_embed,
+                    }
                 }
                 DecorationKind::Link(url) if !url.is_empty() => {
                     let doc_text = self.link_hit_text(&block.block_id)?;
                     let match_link =
                         |o: usize| link_range_at(&doc_text, o).filter(|(_, _, u)| u == url);
-                    let (start, end, resolved_url) = match_link(deco.source_utf16.start as usize)
-                        .or_else(|| {
+                    let (start, end, resolved_url) = match_link(deco_start).or_else(|| {
                         let hit = block.hit_text(wx, wy)?;
                         let o = hit.utf16_offset as usize;
                         match_link(o).or_else(|| o.checked_sub(1).and_then(match_link))
                     })?;
-                    return Some((
-                        LinkPopupTarget::Link {
-                            block_id: block.block_id.clone(),
-                            start_utf16: start,
-                            end_utf16: end,
-                            url: resolved_url,
-                        },
-                        world_rect,
-                    ));
+                    LinkPopupTarget::Link {
+                        block_id: block.block_id.clone(),
+                        start_utf16: start,
+                        end_utf16: end,
+                        url: resolved_url,
+                    }
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            // A target found from the point under the pointer, because the layout and the text
+            // disagree at the start of the decoration, does not name the decoration and is not kept.
+            let keep = names(&target);
+            return Some((target, world_rect, keep));
         }
         None
     }
@@ -356,18 +362,12 @@ impl PlaygroundView {
         doc_text: &blocksuite_playground_doc::read::RichText,
         utf16_offset: usize,
     ) -> (bool, bool) {
-        let root = self.snapshot.as_ref().and_then(|s| s.root.as_ref());
-        let in_table_or_db = root.is_some_and(|r| {
-            block_has_ancestor_flavour(r, block_id, &["affine:table", "affine:database"])
-        });
+        let (in_table_or_db, in_edgeless_or_synced) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.root.as_ref())
+            .map_or((false, false), |r| reference_container_flags(r, block_id));
         let can_convert = !in_table_or_db;
-        let in_edgeless_or_synced = root.is_some_and(|r| {
-            block_has_ancestor_flavour(
-                r,
-                block_id,
-                &["affine:edgeless-text", "affine:embed-synced-doc"],
-            )
-        });
         let links_to_node = reference_object_at(doc_text, utf16_offset, page_id)
             .is_some_and(|obj| has_block_or_element_params(&obj));
         let can_embed = can_convert
@@ -428,6 +428,17 @@ impl PlaygroundView {
         y: f32,
         window: &Window,
     ) -> Option<(LinkPopupTarget, FlowRect)> {
+        self.link_popup_target_at(x, y, window, None)
+            .map(|(target, anchor, _)| (target, anchor))
+    }
+
+    fn link_popup_target_at(
+        &self,
+        x: f32,
+        y: f32,
+        window: &Window,
+        known: Option<&LinkPopupTarget>,
+    ) -> Option<(LinkPopupTarget, FlowRect, bool)> {
         if self.mode != PlaygroundMode::Page {
             return None;
         }
@@ -439,7 +450,7 @@ impl PlaygroundView {
             if !block.rect().contains(wx, wy) {
                 continue;
             }
-            if let Some(hit) = self.link_or_ref_in_block(block, wx, wy) {
+            if let Some(hit) = self.link_or_ref_in_block(block, wx, wy, known) {
                 return Some(hit);
             }
         }
@@ -467,31 +478,42 @@ impl PlaygroundView {
             return;
         }
         let now_ms = self.now_ms(cx);
-        if let Some((snapshot, layout, transform)) = self.active_overlay_target() {
-            let local_collapsed = self.flow.local_collapsed.clone();
+        if self.overlays.has_live_or_closing_link_popup(now_ms)
+            && let Some((snapshot, layout, transform)) = self.active_overlay_target()
+        {
             let scene = self.overlay_scene_with_transform(
                 &snapshot,
                 &layout,
                 window.layout_direction(),
                 None,
                 transform,
-                &local_collapsed,
+                &self.flow.local_collapsed,
             );
             let (lx, ly) = self.window_to_canvas_local(point(px(x), px(y)));
-            if self.overlays.retain_or_reopen_link_popup_on_hover(
-                &scene,
-                lx,
-                ly + self.topbar_height(),
-                now_ms,
-            ) {
-                self.link_hover_pending = None;
+            let ly = ly + self.topbar_height();
+            if self
+                .overlays
+                .retain_or_reopen_link_popup_on_hover(&scene, lx, ly, now_ms)
+            {
+                self.link_hover_state().transition = None;
                 self.link_hover_timer = None;
                 cx.notify();
                 return;
             }
         }
-        let pending = match self.hit_link_popup_target_at(x, y, window) {
-            Some((target, _))
+        let key = self.link_read_key();
+        let known = self
+            .link_hover_pending
+            .as_ref()
+            .and_then(|state| kept(&state.hover, key.as_ref()));
+        let hit = self.link_popup_target_at(x, y, window, known);
+        if let Some((target, _, true)) = &hit
+            && let Some(key) = key
+        {
+            self.link_hover_state().hover = Some((key, target.clone()));
+        }
+        let next = match hit {
+            Some((target, ..))
                 if self
                     .overlays
                     .link_popup()
@@ -499,30 +521,37 @@ impl PlaygroundView {
             {
                 None
             }
-            Some((target, anchor_world)) => Some(LinkHoverPending::Enter(target, anchor_world)),
+            Some((target, anchor_world, _)) => {
+                Some(LinkHoverTransition::Enter(target, anchor_world))
+            }
             None if self.overlays.link_popup().is_some_and(|p| p.from_hover) => {
-                Some(LinkHoverPending::Leave)
+                Some(LinkHoverTransition::Leave)
             }
             None => None,
         };
-        let unchanged = match (&self.link_hover_pending, &pending) {
-            (Some(LinkHoverPending::Enter(a, _)), Some(LinkHoverPending::Enter(b, _))) => a == b,
-            (Some(LinkHoverPending::Leave), Some(LinkHoverPending::Leave)) => true,
-            _ => false,
-        };
-        if unchanged {
-            return;
+        // The same transition keeps its timer. A wrapped link moves its anchor to the line
+        // segment under the pointer.
+        match (&mut self.link_hover_state().transition, &next) {
+            (
+                Some(LinkHoverTransition::Enter(a, anchor)),
+                Some(LinkHoverTransition::Enter(b, next_anchor)),
+            ) if a == b => {
+                *anchor = *next_anchor;
+                return;
+            }
+            (Some(LinkHoverTransition::Leave), Some(LinkHoverTransition::Leave)) => return,
+            _ => {}
         }
-        let delay_ms = match &pending {
-            Some(LinkHoverPending::Enter(..)) => LINK_HOVER_DELAY_MS,
-            Some(LinkHoverPending::Leave) => super::HOVER_LEAVE_DELAY_MS,
+        let delay_ms = match &next {
+            Some(LinkHoverTransition::Enter(..)) => LINK_HOVER_DELAY_MS,
+            Some(LinkHoverTransition::Leave) => super::HOVER_LEAVE_DELAY_MS,
             None => {
-                self.link_hover_pending = None;
+                self.link_hover_state().transition = None;
                 self.link_hover_timer = None;
                 return;
             }
         };
-        self.link_hover_pending = pending;
+        self.link_hover_state().transition = next;
         // Replacing the task cancels the previous one, so only the latest transition fires.
         self.link_hover_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -530,11 +559,11 @@ impl PlaygroundView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let now_ms = this.now_ms(cx);
-                match this.link_hover_pending.take() {
-                    Some(LinkHoverPending::Enter(target, anchor)) => {
+                match this.link_hover_state().transition.take() {
+                    Some(LinkHoverTransition::Enter(target, anchor)) => {
                         this.overlays.open_link_popup(target, anchor, true, now_ms);
                     }
-                    Some(LinkHoverPending::Leave)
+                    Some(LinkHoverTransition::Leave)
                         if this.overlays.link_popup().is_some_and(|p| p.from_hover) =>
                     {
                         this.overlays.close_link_popup(now_ms);
@@ -553,39 +582,7 @@ impl PlaygroundView {
             return;
         }
         let page_rev = self.page().map_or(0, |p| p.revision());
-        if let Some(existing) = self
-            .overlays
-            .link_popup()
-            .map(|p| (p.target.clone(), p.from_hover))
-            && existing.1
-        {
-            let still_valid = self
-                .page()
-                .and_then(|page| page.read_editable_text(existing.0.block_id()).ok())
-                .is_some_and(|(doc_text, _)| match &existing.0 {
-                    LinkPopupTarget::Link {
-                        start_utf16,
-                        end_utf16,
-                        url,
-                        ..
-                    } => {
-                        let spans =
-                            matching_link_subranges(&doc_text, *start_utf16, *end_utf16, url);
-                        spans.len() == 1 && spans[0] == (*start_utf16, *end_utf16)
-                    }
-                    LinkPopupTarget::Reference {
-                        utf16_offset,
-                        page_id,
-                        ..
-                    } => {
-                        reference_at(&doc_text, *utf16_offset).as_ref()
-                            == Some(&(*utf16_offset, page_id.clone()))
-                    }
-                });
-            if !still_valid {
-                self.overlays.close_link_popup(now_ms);
-            }
-        }
+        self.confirm_hover_link_popup(now_ms);
         let Some(sel) = self.editor.selection.as_ref().filter(|s| s.empty()) else {
             self.last_link_popup_caret = None;
             if self.overlays.link_popup().is_some_and(|p| !p.from_hover) {
@@ -688,6 +685,421 @@ impl PlaygroundView {
             }
         } else if self.overlays.link_popup().is_some_and(|p| !p.from_hover) {
             self.overlays.close_link_popup(now_ms);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use blocksuite_playground_doc::{
+        schema::{BlockSpec, ParagraphType},
+        session::PageDocSession,
+    };
+    use y_octo::{Any, TextAttributes};
+
+    use crate::{
+        HOME_PAGE_ID, PlaygroundTheme, PlaygroundView, TOPBAR_HEIGHT,
+        block_flow::FlowRect,
+        editor_session::DocPoint,
+        overlays::{
+            HOVER_LEAVE_DELAY_MS, LINK_HOVER_DELAY_MS, LinkPopupAction, LinkPopupTarget,
+            OVERLAY_MOTION_MS, OverlayEvent,
+        },
+        room_client::DocState,
+    };
+
+    use super::super::tests::{Session, open};
+    use super::{LinkHoverTransition, matching_link_subranges};
+
+    const URL: &str = "https://same.example/";
+    const WRAPPED: &str = "https://wrapped.example/";
+
+    fn paragraph(page: &mut PageDocSession, id: &str, text: &str, clock: u64) {
+        let spec = BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: text.into(),
+        };
+        page.add_block(id, spec, Some("n"), None, clock).unwrap();
+    }
+
+    fn mark(page: &mut PageDocSession, id: &str, (at, len): (u64, u64), key: &str, value: Any) {
+        let attrs = TextAttributes::from([(key.to_string(), value)]);
+        page.format_text(id, "prop:text", at, len, attrs, 9)
+            .unwrap();
+    }
+
+    /// `p-two`: two links to one URL. `p-emoji`: a link after a surrogate pair. `p-wrap`: one
+    /// link over several lines. `p-ref`: a reference to the page `target`.
+    fn open_links() -> (Session, u64) {
+        let session = open(1280, 800, PlaygroundTheme::Light);
+        let mut state = DocState::new("link-hover-reuse", 94).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Page", 1)
+            .unwrap();
+        state.workspace.create_page("target", "Target", 2).unwrap();
+        let wrapped = "word ".repeat(60);
+        let wrapped_len = wrapped.len() as u64;
+        {
+            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            let root = BlockSpec::Page {
+                title: "Page".into(),
+            };
+            page.add_block("page-root", root, None, None, 3).unwrap();
+            let note = BlockSpec::Note {
+                xywh: Some("[0,0,800,600]".into()),
+            };
+            page.add_block("n", note, Some("page-root"), None, 4)
+                .unwrap();
+            paragraph(page, "p-two", "A link1 and link2 end", 5);
+            paragraph(page, "p-emoji", "\u{1F600} emoji link", 6);
+            paragraph(page, "p-wrap", &wrapped, 7);
+            paragraph(page, "p-ref", "See  here", 8);
+            for (id, range, url) in [
+                ("p-two", (2, 5), URL),
+                ("p-two", (12, 5), URL),
+                ("p-emoji", (9, 4), URL),
+                ("p-wrap", (0, wrapped_len), WRAPPED),
+            ] {
+                mark(page, id, range, "link", Any::String(url.into()));
+            }
+            let mut reference = y_octo::AHashMap::default();
+            reference.insert("type".to_string(), Any::String("LinkedPage".into()));
+            reference.insert("pageId".to_string(), Any::String("target".into()));
+            mark(
+                page,
+                "p-ref",
+                (4, 1),
+                "reference",
+                Any::Object(Box::new(reference)),
+            );
+        }
+        session.view(|v, cx| v.set_document(state, cx));
+        let _ = session.settle();
+        (session, wrapped_len)
+    }
+
+    /// The caret box of `offset` in `block`, in world coordinates.
+    fn caret_world(session: &Session, block: &str, offset: u64) -> FlowRect {
+        session.view(|v, _| {
+            v.flow_layout()
+                .unwrap()
+                .block(block)
+                .unwrap()
+                .caret_rect(DocPoint::new(block, offset).caret)
+                .unwrap()
+        })
+    }
+
+    fn screen_point(session: &Session, block: &str, offset: u64) -> (f32, f32) {
+        let caret = caret_world(session, block, offset);
+        let column_x = session.view(|v, _| v.current_page_geometry(1280.0).column_x);
+        (
+            column_x + caret.x + 2.0,
+            TOPBAR_HEIGHT + caret.y + caret.h * 0.5,
+        )
+    }
+
+    fn advance(session: &Session, ms: f64) {
+        session
+            .platform
+            .advance_clock(Duration::from_millis(ms as u64));
+        session.platform.run_until_parked();
+    }
+
+    /// Move the pointer over `offset` in `block`. Gives the target and the anchor that wait to
+    /// open, and how many times the move read the text.
+    fn hover(
+        session: &Session,
+        block: &str,
+        offset: u64,
+    ) -> (Option<(LinkPopupTarget, FlowRect)>, u64) {
+        let (x, y) = screen_point(session, block, offset);
+        let before = PlaygroundView::link_hit_text_reads();
+        session.pointer(x, y, false);
+        let reads = PlaygroundView::link_hit_text_reads() - before;
+        let pending =
+            session.view(
+                |v, _| match v.link_hover_pending.as_ref()?.transition.as_ref()? {
+                    LinkHoverTransition::Enter(target, anchor) => Some((target.clone(), *anchor)),
+                    LinkHoverTransition::Leave => None,
+                },
+            );
+        (pending, reads)
+    }
+
+    fn link(block: &str, start_utf16: usize, end_utf16: usize, url: &str) -> LinkPopupTarget {
+        LinkPopupTarget::Link {
+            block_id: block.into(),
+            start_utf16,
+            end_utf16,
+            url: url.into(),
+        }
+    }
+
+    fn reference(title: &str) -> LinkPopupTarget {
+        LinkPopupTarget::Reference {
+            block_id: "p-ref".into(),
+            utf16_offset: 4,
+            page_id: "target".into(),
+            title: title.into(),
+            can_convert: true,
+            can_embed: true,
+        }
+    }
+
+    #[test]
+    fn hover_reuses_link_and_reference_targets_until_text_or_titles_change() {
+        let (session, wrapped_len) = open_links();
+        let wrapped = link("p-wrap", 0, wrapped_len as usize, WRAPPED);
+        let append_text = |v: &mut PlaygroundView| {
+            let page = v.state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            page.insert_text("p-ref", "prop:text", 9, "!", 20).unwrap();
+            v.refresh_document();
+        };
+        let rename_target = |v: &mut PlaygroundView| {
+            v.state
+                .workspace
+                .set_page_title("target", "Renamed")
+                .unwrap();
+            v.refresh_document();
+        };
+        type Edit<'a> = Option<&'a dyn Fn(&mut PlaygroundView)>;
+        let rows: [(&str, Edit, &str, u64, u64, LinkPopupTarget); 11] = [
+            ("first hover", None, "p-two", 3, 1, link("p-two", 2, 7, URL)),
+            ("same link", None, "p-two", 5, 0, link("p-two", 2, 7, URL)),
+            (
+                "second link, same URL",
+                None,
+                "p-two",
+                14,
+                1,
+                link("p-two", 12, 17, URL),
+            ),
+            (
+                "link after an emoji",
+                None,
+                "p-emoji",
+                10,
+                1,
+                link("p-emoji", 9, 13, URL),
+            ),
+            (
+                "first line of a wrapped link",
+                None,
+                "p-wrap",
+                2,
+                1,
+                wrapped.clone(),
+            ),
+            (
+                "last line of the same link",
+                None,
+                "p-wrap",
+                wrapped_len - 3,
+                0,
+                wrapped,
+            ),
+            ("reference", None, "p-ref", 4, 1, reference("Target")),
+            ("same reference", None, "p-ref", 4, 0, reference("Target")),
+            (
+                "after a text edit",
+                Some(&append_text),
+                "p-ref",
+                4,
+                1,
+                reference("Target"),
+            ),
+            (
+                "after a target rename",
+                Some(&rename_target),
+                "p-ref",
+                4,
+                1,
+                reference("Renamed"),
+            ),
+            (
+                "same reference again",
+                None,
+                "p-ref",
+                4,
+                0,
+                reference("Renamed"),
+            ),
+        ];
+        for (name, edit, block, offset, reads, expected) in rows {
+            if let Some(edit) = edit {
+                session.view(|v, _| edit(v));
+                session.frame();
+            }
+            let (pending, read) = hover(&session, block, offset);
+            assert_eq!(pending.map(|(t, _)| t), Some(expected), "{name}: target");
+            assert_eq!(read, reads, "{name}: text reads");
+        }
+    }
+
+    /// Pages `m` and `z` hold the same paragraph `p` with a link to `URL` over `0..m_len` and
+    /// `0..z_len`. Both pages take the same edits, so their revisions match.
+    fn same_shape_pages(name: &str, m_len: u64, z_len: u64) -> DocState {
+        let mut state = DocState::new(name, 95).unwrap();
+        for (id, len) in [("m", m_len), ("z", z_len)] {
+            state.workspace.create_page(id, "Same", 1).unwrap();
+            let page = state.workspace.page_mut(id).unwrap();
+            let root = BlockSpec::Page {
+                title: "Same".into(),
+            };
+            page.add_block("page-root", root, None, None, 2).unwrap();
+            let note = BlockSpec::Note { xywh: None };
+            page.add_block("n", note, Some("page-root"), None, 3)
+                .unwrap();
+            paragraph(page, "p", "abcdefghij", 4);
+            mark(page, "p", (0, len), "link", Any::String(URL.into()));
+        }
+        state
+    }
+
+    #[test]
+    fn hover_targets_stay_in_their_page_document_and_view() {
+        let shown = |session: &Session, state: Option<DocState>, page: &str| {
+            session.view(|v, cx| {
+                if let Some(state) = state {
+                    v.set_document(state, cx);
+                }
+                v.set_active_page_id(page, cx);
+            });
+            session.frame();
+        };
+        let first = open(1280, 800, PlaygroundTheme::Light);
+        let second = open(1280, 800, PlaygroundTheme::Light);
+        let revisions =
+            |state: &DocState| ["m", "z"].map(|id| state.workspace.page(id).unwrap().revision());
+        let state = same_shape_pages("link-memo-a", 9, 3);
+        let [m_rev, z_rev] = revisions(&state);
+        assert_eq!(m_rev, z_rev, "both pages are at the same revision");
+        shown(&first, Some(state), "z");
+        type Step<'a> = (
+            &'a str,
+            &'a Session,
+            Option<(Option<DocState>, &'a str)>,
+            usize,
+            u64,
+        );
+        let run = |steps: Vec<Step>| {
+            for (name, session, switch, end, reads) in steps {
+                if let Some((state, page)) = switch {
+                    if state.is_none() {
+                        session.view(|v, _| {
+                            v.state.workspace.ensure_page("a").unwrap();
+                            v.refresh_document();
+                        });
+                    }
+                    shown(session, state, page);
+                }
+                let (pending, read) = hover(session, "p", 1);
+                assert_eq!(
+                    pending.map(|(t, _)| t),
+                    Some(link("p", 0, end, URL)),
+                    "{name}: target"
+                );
+                assert_eq!(read, reads, "{name}: text reads");
+            }
+        };
+        run(vec![
+            ("page z", &first, None, 3, 1),
+            ("page z again", &first, None, 3, 0),
+            ("page m after a new page", &first, Some((None, "m")), 9, 1),
+        ]);
+        advance(&first, LINK_HOVER_DELAY_MS + 10.0);
+        first.overlay(OverlayEvent::LinkPopupAction(LinkPopupAction::Unlink));
+        let left = first.view(|v, _| {
+            let (text, _) = v.page().unwrap().read_editable_text("p").unwrap();
+            matching_link_subranges(&text, 0, 10, URL)
+        });
+        assert_eq!(left, [], "unlink removes the whole link of page m");
+        run(vec![
+            (
+                "page m of another document",
+                &first,
+                Some((Some(same_shape_pages("link-memo-b", 6, 3)), "m")),
+                6,
+                1,
+            ),
+            (
+                "another view",
+                &second,
+                Some((Some(same_shape_pages("link-memo-a", 4, 3)), "m")),
+                4,
+                1,
+            ),
+            ("first view again", &first, None, 6, 0),
+        ]);
+    }
+
+    #[test]
+    fn open_reference_popup_takes_the_new_title_of_its_page() {
+        let (session, _) = open_links();
+        hover(&session, "p-ref", 4);
+        advance(&session, LINK_HOVER_DELAY_MS + 10.0);
+        let popup_target =
+            || session.view(|v, _| v.overlays.link_popup().map(|p| p.target.clone()));
+        assert_eq!(popup_target(), Some(reference("Target")));
+        session.view(|v, _| {
+            v.state
+                .workspace
+                .set_page_title("target", "Renamed")
+                .unwrap();
+            v.refresh_document();
+        });
+        session.frame();
+        assert_eq!(popup_target(), Some(reference("Renamed")));
+    }
+
+    #[test]
+    fn wrapped_link_popup_opens_at_the_line_under_the_pointer() {
+        let (session, wrapped_len) = open_links();
+        let first_line = caret_world(&session, "p-wrap", 2);
+        let second_line = (3..wrapped_len)
+            .find(|&o| caret_world(&session, "p-wrap", o).y > first_line.y)
+            .unwrap();
+        let line_y = caret_world(&session, "p-wrap", second_line + 1);
+        let (first, _) = hover(&session, "p-wrap", 2);
+        let first_anchor = first.unwrap().1;
+        advance(&session, 200.0);
+        let (second, _) = hover(&session, "p-wrap", second_line + 1);
+        let anchor = second.unwrap().1;
+        assert!(
+            anchor.y > first_anchor.y,
+            "the pending anchor follows the pointer"
+        );
+        // The timer of the first move still runs: the popup opens one delay after it.
+        advance(&session, LINK_HOVER_DELAY_MS - 190.0);
+        let opened = session.view(|v, _| v.overlays.link_popup().map(|p| p.anchor_world));
+        assert_eq!(opened, Some(anchor));
+        let mid = line_y.y + line_y.h * 0.5;
+        assert!((anchor.y..anchor.y + anchor.h).contains(&mid));
+    }
+
+    #[test]
+    fn hover_popup_returns_from_its_bridge_until_its_fade_ends() {
+        let (session, _) = open_links();
+        let (hx, hy) = screen_point(&session, "p-emoji", 10);
+        let advance = |ms: f64| advance(&session, ms);
+        let popup_open = || session.view(|v, _| v.overlays.link_popup().is_some());
+        session.pointer(hx, hy, false);
+        advance(LINK_HOVER_DELAY_MS + 10.0);
+        assert!(popup_open(), "the hover popup opens after the enter delay");
+        for (away_ms, open) in [
+            (HOVER_LEAVE_DELAY_MS - 1.0, true),
+            (HOVER_LEAVE_DELAY_MS + OVERLAY_MOTION_MS * 0.5, true),
+            (HOVER_LEAVE_DELAY_MS + OVERLAY_MOTION_MS + 50.0, false),
+        ] {
+            session.pointer(1200.0, 700.0, false);
+            advance(away_ms);
+            session.pointer(hx, hy, false);
+            assert_eq!(popup_open(), open, "back on the link after {away_ms} ms");
+            session.frame();
         }
     }
 }

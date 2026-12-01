@@ -31,6 +31,16 @@ use crate::{
 
 use super::*;
 
+/// Writes its text only when something formats it, so snapshot text costs nothing in builds
+/// without element snapshots.
+struct LazyDisplay<F>(F);
+
+impl<F: Fn(&mut std::fmt::Formatter<'_>) -> std::fmt::Result> std::fmt::Display for LazyDisplay<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (self.0)(f)
+    }
+}
+
 impl Overlays {
     /// Build what the overlays draw inside the page viewport, in the viewport element's
     /// coordinates and above every block: block controls, the drag handle and the drop
@@ -309,12 +319,9 @@ impl Overlays {
                         cx,
                         &mut elements,
                     );
-                    let table_cells = scene.snapshot.block(&block.block_id).and_then(|n| match &n
-                        .content
-                    {
-                        BlockContent::Table(t) => Some(&t.cells),
-                        _ => None,
-                    });
+                    // Only element snapshots read the cell text, so the table lookup runs on the
+                    // first formatted cell and never in a build without snapshots.
+                    let table_cells = std::cell::OnceCell::new();
                     let table_scroll_x = self.code_scroll_x(&block.block_id);
                     let vis_left = rect.x;
                     let vis_right = rect.right();
@@ -329,13 +336,6 @@ impl Overlays {
                         if !viewport.intersects(&target) {
                             continue;
                         }
-                        let initial = table_cells
-                            .and_then(|cells| {
-                                cells
-                                    .get(&(cell.row_id.clone(), cell.column_id.clone()))
-                                    .map(|c| c.text.plain.clone())
-                            })
-                            .unwrap_or_default();
                         let (bid, rid, cid) = (
                             block.block_id.clone(),
                             cell.row_id.clone(),
@@ -372,7 +372,24 @@ impl Overlays {
                                     ),
                                     Some(PAGE_SURFACE_ID),
                                 )
-                                .snapshot_text(initial);
+                                .snapshot_text(format_args!(
+                                    "{}",
+                                    LazyDisplay(|f: &mut std::fmt::Formatter<'_>| {
+                                        let cells = table_cells.get_or_init(|| {
+                                            scene.snapshot.block(&block.block_id).and_then(|n| {
+                                                match &n.content {
+                                                    BlockContent::Table(t) => Some(&t.cells),
+                                                    _ => None,
+                                                }
+                                            })
+                                        });
+                                        let key = (cell.row_id.clone(), cell.column_id.clone());
+                                        match cells.and_then(|cells| cells.get(&key)) {
+                                            Some(c) => f.write_str(&c.text.plain),
+                                            None => Ok(()),
+                                        }
+                                    })
+                                ));
                         }
                         elements.push(element.into_any_element());
                     }
