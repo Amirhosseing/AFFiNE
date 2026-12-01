@@ -288,12 +288,14 @@ impl PlaygroundView {
                         || (!self.editor.block_selection.is_empty()
                             && self.keep_keyboard_on_block_selection)
                         || self.table_cell.is_some()
+                        || self.caption_editor.is_some()
                         || self.database_input.is_some()
                         || self.overlays.active_text_field().is_some())
             }
             crate::PlaygroundMode::Edgeless => {
                 !self.edgeless_readonly
                     && (self.edgeless.authoring.editing_spatial_block().is_some()
+                        || self.caption_editor.is_some()
                         || self.overlays.active_text_field().is_some())
             }
         }

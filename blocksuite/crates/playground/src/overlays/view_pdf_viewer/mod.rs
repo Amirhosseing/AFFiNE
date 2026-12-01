@@ -661,7 +661,7 @@ impl PlaygroundView {
                     AttachmentToolbarAction::OpenViewer => self.open_pdf_viewer(block_id, cx),
                     AttachmentToolbarAction::Caption if !readonly => {
                         self.dispatch_overlay(
-                            OverlayEvent::OpenCaptionPrompt {
+                            OverlayEvent::EditCaption {
                                 block_id: block_id.clone(),
                             },
                             window,

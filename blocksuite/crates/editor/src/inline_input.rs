@@ -307,18 +307,77 @@ impl Utf16ImeBuffer {
         self.replace(Some(pos..next), "")
     }
 
+    /// Next or previous word boundary in UTF-16 code units starting from `from`.
+    pub fn word_boundary(&self, from: usize, forward: bool) -> usize {
+        let text = &self.text;
+        let byte = utf16_to_byte(text, from);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let next_byte = if forward {
+            let mut idx = byte;
+            let mut iter = text[byte..].char_indices().peekable();
+            while let Some((rel, ch)) = iter.peek().copied() {
+                if is_word(ch) {
+                    break;
+                }
+                idx = byte + rel + ch.len_utf8();
+                iter.next();
+            }
+            while let Some((rel, ch)) = iter.peek().copied() {
+                if !is_word(ch) {
+                    break;
+                }
+                idx = byte + rel + ch.len_utf8();
+                iter.next();
+            }
+            idx
+        } else {
+            let mut idx = byte;
+            let mut iter = text[..byte].char_indices().rev().peekable();
+            while let Some((pos, ch)) = iter.peek().copied() {
+                if is_word(ch) {
+                    break;
+                }
+                idx = pos;
+                iter.next();
+            }
+            while let Some((pos, ch)) = iter.peek().copied() {
+                if !is_word(ch) {
+                    break;
+                }
+                idx = pos;
+                iter.next();
+            }
+            idx
+        };
+        utf16_len(&text[..next_byte])
+    }
+
     /// Handle an editing or caret-movement key (`left`/`right`/`home`/`end`/`up`/`down`,
     /// `backspace`/`delete`, `Cmd+Arrow`, `Cmd+Backspace`, `Cmd+A`).
     ///
     /// Returns `None` when `key` is not handled by the buffer, `Some(None)` when handled
     /// without mutating text, or `Some(Some(splice))` when text was mutated.
     pub fn key(&mut self, key: &str, shift: bool, secondary: bool) -> Option<Option<TextSplice>> {
+        self.key_with_word(key, shift, secondary, false)
+    }
+
+    /// Like [`Self::key`], with `word` enabling word-granularity stepping and deletion
+    /// (`Alt`/`Ctrl` + `left`/`right`/`backspace`/`delete`).
+    pub fn key_with_word(
+        &mut self,
+        key: &str,
+        shift: bool,
+        secondary: bool,
+        word: bool,
+    ) -> Option<Option<TextSplice>> {
         let end = utf16_len(&self.text);
         let collapsed = self.selection.is_empty();
         match key {
             "left" | "right" | "home" | "end" | "up" | "down" => {
                 let forward = matches!(key, "right" | "end" | "down");
-                let to = if matches!(key, "left" | "right") && !secondary {
+                let to = if matches!(key, "left" | "right") && word {
+                    self.word_boundary(self.focus(), forward)
+                } else if matches!(key, "left" | "right") && !secondary {
                     if collapsed || shift {
                         self.step(self.focus(), forward)
                     } else if forward {
@@ -340,10 +399,14 @@ impl Utf16ImeBuffer {
                     self.selection.clone()
                 } else {
                     let caret = self.focus();
-                    let to = match (secondary, forward) {
-                        (true, true) => end,
-                        (true, false) => 0,
-                        (false, forward) => self.step(caret, forward),
+                    let to = if word {
+                        self.word_boundary(caret, forward)
+                    } else {
+                        match (secondary, forward) {
+                            (true, true) => end,
+                            (true, false) => 0,
+                            (false, forward) => self.step(caret, forward),
+                        }
                     };
                     caret.min(to)..caret.max(to)
                 };

@@ -5,9 +5,9 @@ use crate::block_flow::FlowRect;
 
 use super::{
     ActiveSelection, AttachmentToolbarAction, BlockMenuAction, BookmarkToolbarAction,
-    CalloutAction, ContextMenuAction, EquationTarget, FormatAction, FormatMoreAction,
-    HighlightColor, ImageResizeSide, ImageToolbarAction, KeyboardToolbarAction, LinkEditField,
-    LinkPopupAction, PdfViewerEvent, SlashCommand, SlashEmbedKind,
+    CalloutAction, CodeMoreActionKind, ContextMenuAction, EquationTarget, FormatAction,
+    FormatMoreAction, HighlightColor, ImageResizeSide, ImageToolbarAction, KeyboardToolbarAction,
+    LinkEditField, LinkPopupAction, PdfViewerEvent, SlashCommand, SlashEmbedKind,
 };
 
 /// A document edit an overlay asks the view for. The view carries each out through the
@@ -73,8 +73,6 @@ pub enum DocEdit {
         url: String,
         remove_empty_block: bool,
     },
-    /// Update `prop:caption` on `block_id` as one undo step.
-    SetCaption { block_id: String, caption: String },
     /// Set or clear `prop:icon` (`IconData` Map `{"type":"emoji","unicode":...}` or `Null`) on a Callout.
     SetCalloutIcon { block_id: String, unicode: String },
     /// Update custom alias (`reference.title`) on an inline `@reference` chip as one undo step.
@@ -290,13 +288,32 @@ pub enum OverlayEvent {
     OpenBookmarkPrompt {
         block_id: String,
     },
-    /// Open the caption editor anchored to `block_id`.
-    OpenCaptionPrompt {
+    /// Toggle the code block `⋮` More menu anchored to `anchor` in screen space.
+    ToggleCodeMoreMenu {
+        block_id: String,
+        anchor: FlowRect,
+    },
+    /// Dismiss the code block `⋮` More menu.
+    CloseCodeMoreMenu,
+    /// Execute an action from the code block `⋮` More menu.
+    CodeMoreAction {
+        block_id: String,
+        action: CodeMoreActionKind,
+    },
+    /// Focus the in-place caption editor for `block_id` (toolbar Caption button).
+    EditCaption {
         block_id: String,
     },
-    /// Commit the bookmark URL or caption prompt (no-op if empty/invalid or unchanged).
+    /// Pointer press inside a block's in-place caption slot.
+    CaptionMouseDown {
+        block_id: String,
+        screen_pos: (f32, f32),
+        click_count: usize,
+        shift: bool,
+    },
+    /// Commit the bookmark URL prompt (no-op if empty/invalid or unchanged).
     BookmarkApply,
-    /// Dismiss the bookmark URL or caption prompt without mutating the document.
+    /// Dismiss the bookmark URL prompt without mutating the document.
     CloseBookmarkPrompt,
     /// Select an `affine:image` block in Page mode.
     SelectImageBlock(String),

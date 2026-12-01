@@ -587,29 +587,16 @@ impl PlaygroundView {
     }
 
     pub(crate) fn hit_test_flow_layout(layout: &FlowLayout, x: f32, y: f32) -> Option<DocPoint> {
+        // Vertical distance from `y` to a block, `0.0` inside its rows.
+        let gap = |b: &FlowBlock| {
+            let r = b.rect();
+            (r.y - y).max(y - r.bottom()).max(0.0)
+        };
         let block = layout
             .blocks
             .iter()
             .filter(|b| b.editable())
-            .min_by(|a, b| {
-                let ar = a.rect();
-                let br = b.rect();
-                let da = if y < ar.y {
-                    ar.y - y
-                } else if y > ar.bottom() {
-                    y - ar.bottom()
-                } else {
-                    0.0
-                };
-                let db = if y < br.y {
-                    br.y - y
-                } else if y > br.bottom() {
-                    y - br.bottom()
-                } else {
-                    0.0
-                };
-                da.total_cmp(&db)
-            })?;
+            .min_by(|a, b| gap(a).total_cmp(&gap(b)))?;
         Some(DocPoint {
             block_id: block.block_id.clone(),
             caret: block.hit_text(x, y)?,
@@ -658,13 +645,13 @@ impl PlaygroundView {
         {
             return;
         }
-        // Focused in-place table cell intercepts keys before document commands.
-        if self.table_cell_key_down(e, w, cx) {
+        // Focused in-place table cell or caption editor intercepts keys before document commands.
+        if self.table_cell_key_down(e, w, cx) || self.caption_editor_key_down(e, w, cx) {
             w.prevent_default();
             cx.stop_propagation();
             return;
         }
-        if self.table_cell.is_some() {
+        if self.table_cell.is_some() || self.caption_editor.is_some() {
             return;
         }
         if self.database_authoring_key_down(e, w, cx) {

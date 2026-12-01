@@ -497,26 +497,6 @@ impl Overlays {
         self.todo_pulses.contains_key(block_id)
     }
 
-    pub(super) fn open_caption_for_block(
-        &mut self,
-        block_id: String,
-        scene: Option<&super::OverlayScene<'_>>,
-        now_ms: f64,
-    ) {
-        use blocksuite_playground_doc::read::BlockContent;
-        let initial = scene
-            .and_then(|s| s.snapshot.block(&block_id))
-            .map(|node| match &node.content {
-                BlockContent::Image { caption, .. }
-                | BlockContent::Code { caption, .. }
-                | BlockContent::Bookmark { caption, .. }
-                | BlockContent::Attachment { caption, .. } => caption.clone(),
-                _ => String::new(),
-            })
-            .unwrap_or_default();
-        self.open_caption_prompt(block_id, initial, now_ms);
-    }
-
     /// Drop every popover, hover and gesture at once, e.g. when the page is hidden or
     /// replaced.
     pub fn reset(&mut self) {
@@ -538,6 +518,9 @@ impl Overlays {
         self.equation = None;
         self.bookmark = None;
         self.code_lang_picker = None;
+        self.code_toolbar_hover = None;
+        self.code_toolbar_rect = None;
+        self.code_more_menu = None;
         self.image_lightbox = None;
         self.image_toolbar_rect = None;
         self.attachment_toolbar_rect = None;
@@ -602,6 +585,14 @@ impl Overlays {
                 .code_lang_picker
                 .as_ref()
                 .is_some_and(|p| p.presence.in_flight(now_ms) || p.presence.closing)
+            || self
+                .code_toolbar_hover
+                .as_ref()
+                .is_some_and(|h| h.in_flight(now_ms))
+            || self
+                .code_more_menu
+                .as_ref()
+                .is_some_and(|m| m.presence.in_flight(now_ms) || m.presence.closing)
             || self
                 .image_lightbox
                 .as_ref()
@@ -725,11 +716,67 @@ impl Overlays {
             self.code_lang_picker = None;
         }
         if self
+            .code_more_menu
+            .as_ref()
+            .is_some_and(|m| m.presence.gone(now_ms) || layout.block(&m.block_id).is_none())
+        {
+            self.code_more_menu = None;
+        }
+        self.sync_code_toolbar_hover(scene, now_ms);
+        if self
             .image_lightbox
             .as_ref()
             .is_some_and(|lb| lb.presence.gone(now_ms) || layout.block(&lb.block_id).is_none())
         {
             self.image_lightbox = None;
+        }
+    }
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reconcile popover state (formatting toolbar, slash/linked-doc fade-out) when editing
+    /// inside an Edgeless Note or EdgelessText where `page_layer` is not invoked.
+    pub fn reconcile_edgeless(
+        &mut self,
+        scene: &super::OverlayScene<'_>,
+        now_ms: f64,
+        window: &mut ui::Window,
+    ) {
+        self.reconcile(scene, now_ms);
+        if self.in_flight(now_ms) {
+            window.request_animation_frame();
+        }
+    }
+
+    /// Active `@` linked-document menu state, if open (not closing).
+    pub fn linked_doc_menu(&self) -> Option<&super::LinkedDocMenuState> {
+        self.linked_doc
+            .as_ref()
+            .filter(|menu| !menu.presence.closing)
+    }
+
+    /// Mutable access to the open `@` linked-document menu state.
+    pub fn linked_doc_menu_mut(&mut self) -> Option<&mut super::LinkedDocMenuState> {
+        self.linked_doc
+            .as_mut()
+            .filter(|menu| !menu.presence.closing)
+    }
+
+    /// Updates or clears the `@` linked-document menu state.
+    pub fn set_linked_doc_menu(&mut self, state: Option<super::LinkedDocMenuState>) {
+        self.linked_doc = state;
+    }
+
+    /// Dismiss the `@` linked-document menu with a fade-out transition.
+    pub fn close_linked_doc(&mut self, now_ms: f64) -> bool {
+        match self.linked_doc_menu_mut() {
+            Some(menu) => {
+                menu.presence.close(now_ms);
+                true
+            }
+            None => false,
         }
     }
 }

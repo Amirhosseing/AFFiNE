@@ -1677,14 +1677,52 @@ mod tests {
             "phone 360 initial code controls audit must pass"
         );
         assert!(
-            initial_phone
+            !initial_phone
                 .elements
-                .contains_key("page.block.b-code.line_number")
-                && initial_phone
+                .contains_key("page.block.b-code.toolbar")
+                && !initial_phone
+                    .elements
+                    .contains_key("page.block.b-code.language")
+                && !initial_phone
                     .elements
                     .contains_key("page.block.b-code.collapse"),
-            "360pt phone code header must expose >=44pt line_number and collapse controls"
+            "360pt phone must hide the code toolbar at rest"
         );
+        // Selecting the code block on 360pt phone docks the >=44x44pt bottom touch code toolbar.
+        phone.overlay(OverlayEvent::SelectBlock("b-code".into()));
+        let focused_code_phone = phone.settle();
+        assert!(
+            ui::audit_frame_snapshot(&focused_code_phone).is_empty(),
+            "phone 360 focused code touch toolbar audit must pass"
+        );
+        for id in [
+            "page.block.b-code.toolbar",
+            "page.block.b-code.language",
+            "page.block.b-code.copy",
+            "page.block.b-code.caption_btn",
+            "page.block.b-code.wrap",
+            "page.block.b-code.delete",
+        ] {
+            let b = element(&focused_code_phone, id).bounds;
+            assert!(
+                b.height >= 44.0,
+                "360pt phone {id} must be >= 44pt tall, got {}",
+                b.height
+            );
+        }
+        phone.overlay(OverlayEvent::TouchContextBarScroll(-160.0));
+        let scrolled_code_phone = phone.settle();
+        for id in [
+            "page.block.b-code.line_number",
+            "page.block.b-code.collapse",
+        ] {
+            let b = element(&scrolled_code_phone, id).bounds;
+            assert!(
+                b.width >= 44.0 && b.height >= 44.0,
+                "360pt phone scrolled {id} must be >= 44x44pt"
+            );
+        }
+        phone.overlay(OverlayEvent::SetSelection(None));
 
         for (blk, tb_id, del_id, scrolled_id, png_name) in [
             (

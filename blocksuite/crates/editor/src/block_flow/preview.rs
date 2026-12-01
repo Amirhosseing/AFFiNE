@@ -450,6 +450,7 @@ impl super::FlowPass<'_> {
                 code_scroll: None,
                 pdf_controls: None,
                 table_cells: Vec::new(),
+                caption_slot: None,
             };
         }
 
@@ -484,6 +485,7 @@ impl super::FlowPass<'_> {
                     code_scroll: None,
                     pdf_controls: None,
                     table_cells: Vec::new(),
+                    caption_slot: None,
                 }
             }
             MathRenderResult::Error => {
@@ -516,6 +518,7 @@ impl super::FlowPass<'_> {
                     code_scroll: None,
                     pdf_controls: None,
                     table_cells: Vec::new(),
+                    caption_slot: None,
                 }
             }
             MathRenderResult::Pending => {
@@ -548,6 +551,7 @@ impl super::FlowPass<'_> {
                     code_scroll: None,
                     pdf_controls: None,
                     table_cells: Vec::new(),
+                    caption_slot: None,
                 }
             }
         }
@@ -620,6 +624,7 @@ impl super::FlowPass<'_> {
             code_scroll: None,
             pdf_controls: None,
             table_cells: Vec::new(),
+            caption_slot: None,
         }
     }
 }

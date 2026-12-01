@@ -6,10 +6,13 @@
 
 mod attachment_toolbar;
 mod block_menu;
+mod block_toggles;
 mod bookmark_prompt;
 mod bookmark_toolbar;
 mod callout_bar;
+mod caption_editor;
 mod code_lang_picker;
+mod code_toolbar;
 mod context_menu;
 mod drag;
 mod embed_url;
@@ -43,10 +46,15 @@ pub use block_menu::{BLOCK_MENU_WIDTH, BlockMenuAction, BlockMenuState};
 pub use bookmark_prompt::{BookmarkPrompt, BookmarkPromptKind};
 pub use bookmark_toolbar::{BookmarkCardStyle, BookmarkToolbarAction};
 pub use callout_bar::{CALLOUT_BG_COLORS, CALLOUT_ICON_PRESETS, CalloutAction};
+pub use caption_editor::{InlineCaptionEditor, block_caption_text};
 pub use code_lang_picker::{
     CODE_LANGUAGE_CATALOG, CODE_LANGUAGES, CodeLangPicker, CodeLanguageSpec,
     canonical_code_language, display_code_language, filter_code_languages,
     filter_code_languages_ordered,
+};
+pub use code_toolbar::{
+    CODE_MORE_MENU_WIDTH, CODE_TOOLBAR_FADE_MS, CODE_TOOLBAR_LEAVE_DELAY_MS, CodeMoreActionKind,
+    CodeMoreMenuState, CodeToolbarHover,
 };
 pub use context_menu::{
     CONTEXT_MENU_PADDING, CONTEXT_MENU_RADIUS, CONTEXT_MENU_ROW_HEIGHT, CONTEXT_MENU_WIDTH,
@@ -63,6 +71,7 @@ pub use drag::{
 use drag::{BlockDrag, DropIndicatorMotion, PageMarquee};
 pub use embed_url::{card_embed_kind_for_url, embed_view_kind_for_url};
 pub use equation::{EquationEditor, EquationTarget};
+use helpers::place_touch_docked_toolbar;
 use helpers::typed_text;
 pub use image_lightbox::ImageLightboxState;
 pub use image_toolbar::{ImageResizeSide, ImageToolbarAction};
@@ -208,7 +217,6 @@ pub const DROP_INDICATOR_THICKNESS: f32 = 3.0;
 /// Side of the hit target of a to-do box, a toggle chevron and a heading chevron.
 pub const CONTROL_HIT_SIZE: f32 = 24.0;
 pub(super) const COPY_BUTTON_SIZE: f32 = 28.0;
-pub(super) const COPY_BUTTON_INSET: f32 = 4.0;
 /// A pointer this close to a block's row still counts as hovering it.
 pub(super) const HOVER_SLACK: f32 = 9.0;
 
@@ -344,6 +352,9 @@ pub struct Overlays {
     pub(super) bookmark: Option<BookmarkPrompt>,
     pub(super) code_lang_picker: Option<CodeLangPicker>,
     pub(super) recent_code_languages: Vec<String>,
+    pub(super) code_toolbar_hover: Option<CodeToolbarHover>,
+    pub(super) code_toolbar_rect: Option<FlowRect>,
+    pub(super) code_more_menu: Option<CodeMoreMenuState>,
     pub(super) image_lightbox: Option<ImageLightboxState>,
     pub(super) image_toolbar_rect: Option<FlowRect>,
     pub(super) attachment_toolbar_rect: Option<FlowRect>,
@@ -363,53 +374,4 @@ pub struct Overlays {
     pub block_selection_rects_cache: Option<BlockSelectionRectsCache>,
     pub text_selection_rects_cache: Option<TextSelectionRectsCache>,
     pub block_format_cache: Option<BlockFormatCache>,
-}
-
-impl Overlays {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Reconcile popover state (formatting toolbar, slash/linked-doc fade-out) when editing
-    /// inside an Edgeless Note or EdgelessText where `page_layer` is not invoked.
-    pub fn reconcile_edgeless(
-        &mut self,
-        scene: &OverlayScene<'_>,
-        now_ms: f64,
-        window: &mut Window,
-    ) {
-        self.reconcile(scene, now_ms);
-        if self.in_flight(now_ms) {
-            window.request_animation_frame();
-        }
-    }
-    /// Active `@` linked-document menu state, if open (not closing).
-    pub fn linked_doc_menu(&self) -> Option<&LinkedDocMenuState> {
-        self.linked_doc
-            .as_ref()
-            .filter(|menu| !menu.presence.closing)
-    }
-
-    /// Mutable access to the open `@` linked-document menu state.
-    pub fn linked_doc_menu_mut(&mut self) -> Option<&mut LinkedDocMenuState> {
-        self.linked_doc
-            .as_mut()
-            .filter(|menu| !menu.presence.closing)
-    }
-
-    /// Updates or clears the `@` linked-document menu state.
-    pub fn set_linked_doc_menu(&mut self, state: Option<LinkedDocMenuState>) {
-        self.linked_doc = state;
-    }
-
-    /// Dismiss the `@` linked-document menu with a fade-out transition.
-    pub fn close_linked_doc(&mut self, now_ms: f64) -> bool {
-        match self.linked_doc_menu_mut() {
-            Some(menu) => {
-                menu.presence.close(now_ms);
-                true
-            }
-            None => false,
-        }
-    }
 }

@@ -258,47 +258,7 @@ impl EdgelessLabelEditor {
     }
 
     pub fn word_boundary(&self, from: usize, forward: bool) -> usize {
-        let text = &self.input.text;
-        let byte = utf16_to_byte(text, from);
-        let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        let next_byte = if forward {
-            let mut idx = byte;
-            let mut iter = text[byte..].char_indices().peekable();
-            while let Some((rel, ch)) = iter.peek().copied() {
-                if is_word(ch) {
-                    break;
-                }
-                idx = byte + rel + ch.len_utf8();
-                iter.next();
-            }
-            while let Some((rel, ch)) = iter.peek().copied() {
-                if !is_word(ch) {
-                    break;
-                }
-                idx = byte + rel + ch.len_utf8();
-                iter.next();
-            }
-            idx
-        } else {
-            let mut idx = byte;
-            let mut iter = text[..byte].char_indices().rev().peekable();
-            while let Some((pos, ch)) = iter.peek().copied() {
-                if is_word(ch) {
-                    break;
-                }
-                idx = pos;
-                iter.next();
-            }
-            while let Some((pos, ch)) = iter.peek().copied() {
-                if !is_word(ch) {
-                    break;
-                }
-                idx = pos;
-                iter.next();
-            }
-            idx
-        };
-        utf16_len(&text[..next_byte])
+        self.input.word_boundary(from, forward)
     }
 
     pub fn move_word(&mut self, left: bool, extend: bool) {

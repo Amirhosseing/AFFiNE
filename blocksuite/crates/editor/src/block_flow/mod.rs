@@ -24,6 +24,7 @@ mod native_fonts;
 mod native_pdf_provider;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_providers;
+mod page_paint;
 mod pdf_preview;
 mod preview;
 mod rich_blocks;
@@ -33,9 +34,9 @@ mod viewport;
 
 pub use attachment_block::format_attachment_byte_size;
 pub use body::{
-    AttachmentPdfControls, BlockBody, BlockPaint, CodeScroll, EmbedCardState, EquationDraft,
-    FlowBlock, FlowInput, FlowKind, FlowLayout, FlowStats, FlowText, FlowTextLayout, FormFactor,
-    PagePaint, ScrolledCode, TableCellHit, paint_chevron,
+    AttachmentPdfControls, BlockBody, EmbedCardState, EquationDraft, FlowBlock, FlowInput,
+    FlowKind, FlowLayout, FlowStats, FlowText, FlowTextLayout, FormFactor, TableCellHit,
+    paint_chevron,
 };
 pub use code_preview::{
     CodePreviewKind, CodePreviewProvider, CodePreviewResult, CodePreviewSlot,
@@ -63,6 +64,7 @@ pub use native_providers::{
     ensure_native_preview_providers_installed, flush_native_code_previews,
     restore_native_pdf_page_provider,
 };
+pub use page_paint::{BlockPaint, CodeScroll, PagePaint, ScrolledCode};
 pub use preview::{
     EmbeddedPdfDocument, MAX_SINGLE_PDF_PAGE_RGBA_BYTES, MathPreviewProvider, MathRenderResult,
     MathRenderSlot, PdfAsyncPageResult, PdfPageCount, PdfPageProvider, PdfParseResult,
@@ -120,6 +122,75 @@ pub const CODE_PADDING: (f32, f32) = (32.0, 20.0);
 pub const CODE_RADIUS: f32 = 10.0;
 /// Width of the code line-number column, including its gap to the code.
 pub const CODE_GUTTER: f32 = 32.0;
+
+/// Default visibility of code block line numbers: on for Desktop, off for Phone and Tablet.
+pub const fn code_line_number_default(form_factor: FormFactor) -> bool {
+    matches!(form_factor, FormFactor::Desktop)
+}
+
+/// Vertical and horizontal padding `(pad_y, pad_x)` of a code block for `form_factor`.
+pub const fn code_padding_for_form_factor(form_factor: FormFactor) -> (f32, f32) {
+    match form_factor {
+        FormFactor::Desktop => CODE_PADDING,
+        FormFactor::Phone | FormFactor::Tablet => (12.0, 12.0),
+    }
+}
+
+/// Transient in-place caption editing state for a single captioned block.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CaptionDraft {
+    pub block_id: String,
+    pub text: String,
+}
+
+/// Laid-out caption slot at the bottom of a captioned block, relative to the block.
+#[derive(Clone)]
+pub struct CaptionSlot {
+    pub rect: FlowRect,
+    pub text_origin: (f32, f32),
+    pub layout: std::rc::Rc<InlineLayout>,
+    pub is_placeholder: bool,
+}
+
+impl CaptionSlot {
+    /// Hit-test block-local `(x, y)` against this caption slot's laid-out text.
+    pub fn hit_text(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        plain: &str,
+    ) -> crate::rich_text::CaretPosition {
+        if self.is_placeholder || plain.is_empty() {
+            return crate::rich_text::CaretPosition {
+                utf16_offset: 0,
+                affinity: crate::rich_text::WrapAffinity::Downstream,
+            };
+        }
+        let x = local_x - self.text_origin.0;
+        let y = local_y - self.text_origin.1;
+        let p = &self.layout;
+        let line =
+            ((y / p.line_height).floor().max(0.0) as usize).min(p.line_count.saturating_sub(1));
+        let index = crate::rich_text::TextBiIndex::new(plain);
+        let mut offset = 0;
+        let mut best = (usize::MAX, f32::MAX, 0);
+        loop {
+            let (at, row) = p.caret(offset as usize);
+            let distance = (line.abs_diff(row), (at - x).abs(), offset);
+            if distance < best {
+                best = distance;
+            }
+            if offset == index.utf16_len() {
+                break;
+            }
+            offset = index.next_grapheme_utf16(offset);
+        }
+        crate::rich_text::CaretPosition {
+            utf16_offset: best.2,
+            affinity: crate::rich_text::WrapAffinity::Downstream,
+        }
+    }
+}
 
 pub(super) const COLLAPSED_MARKER_SIZE: f32 = 16.0;
 

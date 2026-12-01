@@ -1,6 +1,5 @@
 use blocksuite_playground_doc::read::BlockContent;
 use ui::Keystroke;
-use y_octo::Any;
 
 use crate::block_flow::FlowRect;
 
@@ -34,6 +33,7 @@ impl Overlays {
         self.close_equation_editor_at(now_ms);
         self.close_bookmark_prompt_at(now_ms);
         self.close_code_lang_picker(now_ms);
+        self.close_code_more_menu(now_ms);
         self.callout_icon_picker_block = None;
         self.drag = None;
         self.drop_indicator_motion = None;
@@ -176,12 +176,14 @@ impl Overlays {
                         self.link_popup().and_then(|popup| popup.rect),
                         self.open_toolbar().and_then(|toolbar| toolbar.rect),
                         self.open_toolbar().and_then(|toolbar| toolbar.submenu_rect),
+                        self.code_toolbar_rect,
                         self.image_toolbar_rect,
                         self.attachment_toolbar_rect,
                         self.bookmark_toolbar_rect,
                         self.callout_toolbar_rect,
                         self.callout_icon_picker_rect,
                         self.code_lang_picker().and_then(|p| p.rect),
+                        self.code_more_menu().and_then(|m| m.rect),
                         self.equation_editor().and_then(|editor| editor.rect),
                         self.bookmark_prompt().and_then(|prompt| prompt.rect),
                         self.context_menu().and_then(|menu| menu.rect),
@@ -363,83 +365,10 @@ impl Overlays {
             OverlayEvent::LinkRemove => self.apply_link(true, &mut effects),
             OverlayEvent::Paste(text) => effects.redraw = self.link_insert(&text),
             OverlayEvent::ToggleChecked(block_id) => {
-                if let Some(scene) = scene
-                    && let Some(BlockContent::List { checked, .. }) =
-                        scene.snapshot.block(&block_id).map(|node| &node.content)
-                {
-                    if !*checked {
-                        self.todo_pulses.insert(
-                            block_id.clone(),
-                            Motion::new(0.0, 1.0, MotionCurve::Linear, now_ms, TODO_PULSE_MS),
-                        );
-                    } else {
-                        self.todo_pulses.remove(&block_id);
-                    }
-                    effects.edits.push(DocEdit::SetProp {
-                        block_id,
-                        key: "prop:checked",
-                        value: if *checked { Any::False } else { Any::True },
-                    });
-                    effects.redraw = true;
-                }
+                self.toggle_checked(block_id, scene, now_ms, &mut effects);
             }
             OverlayEvent::ToggleCollapsed(block_id) => {
-                let Some(scene) = scene else {
-                    return effects;
-                };
-                let Some(node) = scene.snapshot.block(&block_id) else {
-                    return effects;
-                };
-                let is_local_paragraph = matches!(
-                    node.content,
-                    BlockContent::Paragraph {
-                        kind: blocksuite_playground_doc::schema::ParagraphType::Text
-                            | blocksuite_playground_doc::schema::ParagraphType::Quote,
-                        ..
-                    }
-                );
-                if is_local_paragraph {
-                    // Non-heading Paragraph/Quote collapse is stored strictly in local view state
-                    // (zero CRDT `prop:collapsed` writeback) to prevent Web collaborative ping-pong.
-                    if node.children.is_empty() {
-                        return effects;
-                    }
-                    let collapsed = scene.local_collapsed.contains(&block_id);
-                    let rest = |c: bool| if c { 0.0 } else { 1.0 };
-                    let from = self
-                        .chevrons
-                        .get(&block_id)
-                        .map_or(rest(collapsed), |motion| motion.value_at(now_ms));
-                    self.chevrons.insert(
-                        block_id.clone(),
-                        EaseOut::new(from, rest(!collapsed), now_ms),
-                    );
-                    effects.toggle_local_collapse = Some(block_id);
-                    effects.redraw = true;
-                    return effects;
-                }
-                // A toggle without children shows no state to turn between.
-                let (collapsed, animated) = match &node.content {
-                    BlockContent::List { collapsed, .. } => (*collapsed, !node.children.is_empty()),
-                    BlockContent::Paragraph { collapsed, .. } => (*collapsed, true),
-                    _ => return effects,
-                };
-                if animated {
-                    let rest = |collapsed: bool| if collapsed { 0.0 } else { 1.0 };
-                    let from = self
-                        .chevrons
-                        .get(&block_id)
-                        .map_or(rest(collapsed), |motion| motion.value_at(now_ms));
-                    self.chevrons.insert(
-                        block_id.clone(),
-                        EaseOut::new(from, rest(!collapsed), now_ms),
-                    );
-                }
-                effects.edits.push(DocEdit::SetProp {
-                    block_id,
-                    key: "prop:collapsed",
-                    value: if collapsed { Any::False } else { Any::True },
-                });
+                self.toggle_collapsed(block_id, scene, now_ms, &mut effects);
             }
             OverlayEvent::CopyCode(block_id) => {
                 if let Some(scene) = scene
@@ -534,9 +463,17 @@ impl Overlays {
                 self.open_bookmark_prompt(block_id.clone(), now_ms);
                 effects.redraw = true;
             }
-            OverlayEvent::OpenCaptionPrompt { block_id } => {
-                self.open_caption_for_block(block_id, scene, now_ms);
+            OverlayEvent::EditCaption { .. }
+            | OverlayEvent::CaptionMouseDown { .. }
+            | OverlayEvent::CodeMoreAction { .. } => {}
+            OverlayEvent::ToggleCodeMoreMenu { block_id, anchor } => {
+                self.toggle_code_more_menu(block_id, anchor, now_ms);
                 effects.redraw = true;
+            }
+            OverlayEvent::CloseCodeMoreMenu => {
+                if self.close_code_more_menu(now_ms) {
+                    effects.redraw = true;
+                }
             }
             OverlayEvent::BookmarkApply => self.apply_bookmark(now_ms, &mut effects),
             OverlayEvent::CloseBookmarkPrompt => {
@@ -670,6 +607,11 @@ impl Overlays {
             return effects;
         }
         if key == "escape" && self.close_callout_icon_picker() {
+            effects.handled = true;
+            effects.redraw = true;
+            return effects;
+        }
+        if key == "escape" && self.close_code_more_menu(now_ms) {
             effects.handled = true;
             effects.redraw = true;
             return effects;

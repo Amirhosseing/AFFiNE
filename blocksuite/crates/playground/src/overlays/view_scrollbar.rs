@@ -44,6 +44,10 @@ impl PlaygroundView {
             return;
         }
         self.sync_link_popup_for_hover(mx, my, pressed, window, cx);
+        if self.caption_editor.as_ref().is_some_and(|ed| ed.dragging) {
+            self.caption_editor_mouse_move(event, window, cx);
+            return;
+        }
         if self.mode == PlaygroundMode::Edgeless {
             self.on_edgeless_pointer_move(event, window, cx);
             return;
@@ -103,6 +107,9 @@ impl PlaygroundView {
         }
         if let Some(cell) = self.table_cell.as_mut() {
             cell.dragging = false;
+        }
+        if let Some(ed) = self.caption_editor.as_mut() {
+            ed.dragging = false;
         }
         if self.mode == PlaygroundMode::Edgeless {
             self.on_edgeless_left_up(event, window, cx);

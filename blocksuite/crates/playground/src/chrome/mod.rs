@@ -97,10 +97,16 @@ impl PlaygroundView {
         }
         let bottom_inset = self.ime_insets.last_bottom;
         let avail_win_h = (self.window_size.1 - bottom_inset).max(TOPBAR_HEIGHT);
+        let is_touch_or_mobile = self.is_touch_host()
+            || matches!(self.form_factor, FormFactor::Phone | FormFactor::Tablet);
+        let has_focused_code = self.focused_code_block_id(&layout).is_some();
+        let code_toolbar_reserved = self
+            .overlays
+            .touch_code_toolbar_reserved_height(is_touch_or_mobile, has_focused_code);
         let toolbar_reserved = if table_bar_owns_slot {
             overlays::KEYBOARD_TOOLBAR_HEIGHT
         } else {
-            self.overlays.keyboard_toolbar_reserved_height(avail_win_h)
+            self.overlays.keyboard_toolbar_reserved_height(avail_win_h) + code_toolbar_reserved
         };
         let bottom_occlusion = bottom_inset + toolbar_reserved;
         let effective_viewport_height = (viewport_height - bottom_occlusion).max(40.0);
