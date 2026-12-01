@@ -93,21 +93,53 @@ impl PageDocSession {
 
     /// Remove an empty frame in the same undo item as its last local deletion.
     pub fn remove_empty_edgeless_text(&mut self, id: &str, now_ms: u64) -> DocResult<PageCommit> {
-        use crate::read::BlockContent;
-        let snap = self.read_page_snapshot()?;
-        let Some(block) = snap.block(id) else {
+        let Some(SessionReadValue::Map(block)) =
+            self.session.get_map_value(&self.blocks_target, id)?
+        else {
             return Ok(None);
         };
-        let last = self.text_deletion_time(block);
-        self.last_text_deletion = None;
-        let empty_paragraph = |child: &crate::read::BlockNode| {
-            child.children.is_empty()
-                && matches!(&child.content, BlockContent::Paragraph { text, .. } if text.is_empty())
-        };
-        if !matches!(block.content, BlockContent::EdgelessText { .. })
-            || !block.children.iter().all(empty_paragraph)
+        let flavour = self
+            .session
+            .get_map_value(&TypeTarget::Identity(block), "sys:flavour")?;
+        if !matches!(flavour, Some(SessionReadValue::Any(Any::String(name))) if name == "affine:edgeless-text")
         {
+            self.last_text_deletion = None;
             return Ok(None);
+        }
+        let children = self.unique_children(id)?;
+        let last = self.deletion_capture_for(children.iter().map(String::as_str));
+        self.last_text_deletion = None;
+        for child in children {
+            let Some(SessionReadValue::Map(block)) =
+                self.session.get_map_value(&self.blocks_target, &child)?
+            else {
+                continue;
+            };
+            let target = TypeTarget::Identity(block);
+            let flavour = self.session.get_map_value(&target, "sys:flavour")?;
+            if !matches!(flavour, Some(SessionReadValue::Any(Any::String(name))) if name == "affine:paragraph")
+            {
+                return Ok(None);
+            }
+            let empty = match self.session.get_map_value(&target, "prop:text")? {
+                Some(SessionReadValue::Text(text)) => crate::read::coalesce_delta(
+                    self.session.read_text_delta(&TypeTarget::Identity(text))?,
+                )
+                .is_empty(),
+                Some(SessionReadValue::Any(Any::String(text))) => text.is_empty(),
+                _ => true,
+            };
+            if !empty {
+                return Ok(None);
+            }
+            for id in self.unique_children(&child)? {
+                if matches!(
+                    self.session.get_map_value(&self.blocks_target, &id)?,
+                    Some(SessionReadValue::Map(_))
+                ) {
+                    return Ok(None);
+                }
+            }
         }
         let time = last.unwrap_or(now_ms);
         self.compound_edit(time, last.is_none(), true, |page| {
@@ -837,6 +869,34 @@ mod tests {
             page.redo().unwrap().unwrap();
             assert!(page.read_page_snapshot().unwrap().block("box").is_none());
         }
+    }
+
+    #[test]
+    fn nonempty_cleanup_consumes_capture_and_undo_restores_the_last_paragraph() {
+        let mut page = text_box();
+        page.insert_text("tail", "prop:text", 0, "X", 10).unwrap();
+        page.remove_text("line", "prop:text", 0, 2, 1_000).unwrap();
+        assert!(page.last_text_deletion.is_some());
+        assert!(
+            page.remove_empty_edgeless_text("box", 2_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(page.last_text_deletion.is_none());
+
+        page.remove_text("tail", "prop:text", 0, 1, 3_000).unwrap();
+        let before = page.read_page_snapshot().unwrap();
+        assert!(
+            page.remove_empty_edgeless_text("box", 4_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(page.read_page_snapshot().unwrap().block("box").is_none());
+        page.undo().unwrap().unwrap();
+        let restored = page.read_page_snapshot().unwrap();
+        assert!(restored.block("box").is_some());
+        assert_eq!(restored.block("line"), before.block("line"));
+        assert_ne!(restored.block("tail"), before.block("tail"));
     }
 
     #[test]

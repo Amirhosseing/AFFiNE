@@ -1,14 +1,12 @@
-//! MindMap node interaction & toolbar commands:
-//! layout/style switching, node collapse/expand, `Tab` add child, `Enter` add sibling,
-//! and atomic subtree deletion planning.
+//! Mindmap node interactions and toolbar commands.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use blocksuite_editor::surface::{WorldBounds, compute_mindmap_layout};
 use blocksuite_playground_doc::{
     read::{
         BlockContent, MindmapLayoutType, MindmapNodeDetail, MindmapStyle, PageSnapshot,
-        SurfaceElementKind, SurfaceMindmap, SurfaceShape,
+        SurfaceElement, SurfaceElementKind, SurfaceMindmap, SurfaceShape,
     },
     schema::{MindmapNodeSpec, SurfaceElementSpec},
     session::PageDocSession,
@@ -16,7 +14,7 @@ use blocksuite_playground_doc::{
 use ui::Context;
 use y_octo::{Any, SessionValue};
 
-use crate::PlaygroundView;
+use crate::{MindmapDrag, PlaygroundView};
 
 use super::{next_index_after, next_spatial_index};
 
@@ -35,7 +33,7 @@ struct FoundMindmap<'a> {
     node_min_sizes: BTreeMap<String, (f64, f64)>,
 }
 
-/// Planned MindMap cascading deletions and surviving-tree relayouts for `edgeless_delete_ids`.
+#[derive(Default)]
 pub(super) struct MindmapDeletePlan {
     /// Additional `(surface_id, element_id)` surface elements to delete (descendant shapes, or the
     /// entire `mindmap` + all its shapes when the root node is deleted).
@@ -49,24 +47,95 @@ pub(super) struct MindmapDeletePlan {
     pub relayout_xywh: Vec<(String, String, [f64; 4])>,
 }
 
-fn subtree_ids(mm: &SurfaceMindmap, mut nodes: BTreeSet<String>) -> BTreeSet<String> {
+fn subtree_ids(
+    mm: &SurfaceMindmap,
+    mut nodes: BTreeSet<String>,
+    can_visit: impl Fn(&str) -> bool,
+) -> BTreeSet<String> {
     let mut by_parent = BTreeMap::<&str, Vec<&str>>::new();
     for (id, detail) in &mm.nodes {
-        if let Some(parent) = detail.parent.as_deref() {
+        if let Some(parent) = detail.parent.as_deref().filter(|_| can_visit(id)) {
             by_parent.entry(parent).or_default().push(id);
         }
     }
     let mut pending: Vec<_> = nodes.iter().cloned().collect();
     while let Some(id) = pending.pop() {
-        if let Some(children) = by_parent.get(id.as_str()) {
-            for &child in children {
-                if nodes.insert(child.to_owned()) {
-                    pending.push(child.to_owned());
-                }
+        for &child in by_parent.get(id.as_str()).into_iter().flatten() {
+            if nodes.insert(child.to_owned()) {
+                pending.push(child.to_owned());
             }
         }
     }
     nodes
+}
+
+pub(super) fn page_group_parents(snapshot: &PageSnapshot) -> HashMap<&str, &SurfaceElement> {
+    let mut group_parents = HashMap::new();
+    for node in snapshot.root.iter().flat_map(|root| &root.children) {
+        let BlockContent::Surface { elements, .. } = &node.content else {
+            continue;
+        };
+        for group in elements {
+            if let SurfaceElementKind::Group { children, .. } = &group.kind {
+                group_parents.extend(children.iter().map(|id| (id.as_str(), group)));
+            }
+        }
+    }
+    group_parents
+}
+
+pub(super) fn eligible_mindmap_drag_nodes<'a>(
+    snapshot: &'a PageSnapshot,
+    group_parents: &HashMap<&str, &SurfaceElement>,
+    drag: &MindmapDrag,
+) -> Option<BTreeSet<&'a str>> {
+    let surface = super::find_block(snapshot, &drag.surface_id)?;
+    let BlockContent::Surface { elements, .. } = &surface.content else {
+        return None;
+    };
+    let has_locked_ancestor_group = |id: &str| {
+        let mut visited = BTreeSet::new();
+        let mut parent = group_parents.get(id);
+        while let Some(group) = parent.filter(|g| visited.insert(g.id.as_str())) {
+            if group.locked_by_self {
+                return true;
+            }
+            parent = group_parents.get(group.id.as_str());
+        }
+        false
+    };
+    let map = elements.iter().find(|el| el.id == drag.mindmap_id)?;
+    if map.locked_by_self || has_locked_ancestor_group(&map.id) {
+        return None;
+    }
+    let SurfaceElementKind::Mindmap(mindmap) = &map.kind else {
+        return None;
+    };
+    let mut unlocked: BTreeSet<_> = elements
+        .iter()
+        .filter(|el| {
+            matches!(el.kind, SurfaceElementKind::Shape(_))
+                && mindmap.nodes.contains_key(&el.id)
+                && !el.locked_by_self
+                && !has_locked_ancestor_group(&el.id)
+        })
+        .map(|el| el.id.as_str())
+        .collect();
+    let roots = drag
+        .roots
+        .iter()
+        .filter(|id| unlocked.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let moving = subtree_ids(mindmap, roots, |id| unlocked.contains(id));
+    unlocked.retain(|id| {
+        !moving.is_empty()
+            && drag
+                .members
+                .get(*id)
+                .is_some_and(|was_moving| !was_moving || moving.contains(*id))
+    });
+    Some(unlocked)
 }
 
 fn detail_to_spec(d: &MindmapNodeDetail) -> MindmapNodeSpec {
@@ -119,7 +188,7 @@ fn mindmap_node_min_size(shape: &SurfaceShape) -> (f64, f64) {
 }
 
 fn collect_mindmap_geometry(
-    elements: &[blocksuite_playground_doc::read::SurfaceElement],
+    elements: &[SurfaceElement],
     mm: &SurfaceMindmap,
 ) -> (BTreeMap<String, [f64; 4]>, BTreeMap<String, (f64, f64)>) {
     let mut node_rects = BTreeMap::new();
@@ -135,39 +204,29 @@ fn collect_mindmap_geometry(
     (node_rects, node_min_sizes)
 }
 
-/// When node origins still coincide on the wire, preserve the layout the user sees
-/// before a drag gives the first node an explicit position.
+/// Preserve the visible layout when node origins still coincide on the wire.
 fn initial_drag_layout(
-    elements: &[blocksuite_playground_doc::read::SurfaceElement],
+    elements: &[SurfaceElement],
     mm: &SurfaceMindmap,
-    painted: &[super::SpatialItemInfo],
+    visible: &HashMap<&str, super::WorldRect>,
 ) -> BTreeMap<String, super::WorldRect> {
     let raw: BTreeMap<_, _> = elements
         .iter()
+        .filter(|el| mm.nodes.contains_key(&el.id))
         .filter_map(|el| {
-            if let SurfaceElementKind::Shape(shape) = &el.kind
-                && mm.nodes.contains_key(&el.id)
-            {
-                Some((
-                    el.id.clone(),
-                    WorldBounds {
-                        xywh: shape.xywh,
-                        rotate: el.rotate,
-                    },
-                ))
-            } else {
-                None
-            }
+            let SurfaceElementKind::Shape(shape) = &el.kind else {
+                return None;
+            };
+            let bounds = WorldBounds {
+                xywh: shape.xywh,
+                rotate: el.rotate,
+            };
+            Some((el.id.clone(), bounds))
         })
         .collect();
     if !blocksuite_editor::surface::mindmap::needs_auto_layout(mm, &raw) {
         return BTreeMap::new();
     }
-    let visible: BTreeMap<_, _> = painted
-        .iter()
-        .filter(|i| mm.nodes.contains_key(&i.id))
-        .map(|i| (i.id.as_str(), i.rect))
-        .collect();
     let mut expanded = mm.clone();
     for node in expanded.nodes.values_mut() {
         node.collapsed = false;
@@ -195,8 +254,7 @@ fn find_mindmap_containing<'a>(
     snapshot: &'a PageSnapshot,
     node_id: &str,
 ) -> Option<FoundMindmap<'a>> {
-    let root = snapshot.root.as_ref()?;
-    for node in root.walk() {
+    for node in snapshot.root.as_ref()?.walk() {
         let BlockContent::Surface { elements, .. } = &node.content else {
             continue;
         };
@@ -252,22 +310,13 @@ fn compute_relayout_xywh(
         .collect()
 }
 
-/// Plan MindMap subtree cascade deletions, incremental `children` `Y.Map` removals, and
-/// surviving-node relayouts for `deleting_surface_ids` (already filtered to unlocked items).
+/// Plan subtree deletions and relayouts for unlocked items.
 pub(super) fn plan_mindmap_deletes(
     snapshot: &PageSnapshot,
     deleting_surface_ids: &BTreeSet<String>,
 ) -> MindmapDeletePlan {
-    let mut plan = MindmapDeletePlan {
-        extra_surface_elements: Vec::new(),
-        refused_surface_elements: BTreeSet::new(),
-        mindmap_removals: Vec::new(),
-        relayout_xywh: Vec::new(),
-    };
-    let Some(root) = snapshot.root.as_ref() else {
-        return plan;
-    };
-    for node in root.walk() {
+    let mut plan = MindmapDeletePlan::default();
+    for node in snapshot.root.iter().flat_map(|root| root.walk()) {
         let BlockContent::Surface { elements, .. } = &node.content else {
             continue;
         };
@@ -331,8 +380,7 @@ pub(super) fn plan_mindmap_deletes(
                 continue;
             }
 
-            // Expand non-root deletions to all descendants in `mm.nodes`.
-            let cascade = subtree_ids(mm, hit_nodes.clone());
+            let cascade = subtree_ids(mm, hit_nodes.clone(), |_| true);
             if cascade.iter().any(|nid| locked_ids.contains(nid.as_str())) {
                 plan.refused_surface_elements.extend(hit_nodes);
                 continue;
@@ -343,9 +391,11 @@ pub(super) fn plan_mindmap_deletes(
                         .push((node.id.clone(), nid.clone()));
                 }
             }
-            let removed_list: Vec<String> = cascade.iter().cloned().collect();
-            plan.mindmap_removals
-                .push((node.id.clone(), el.id.clone(), removed_list));
+            plan.mindmap_removals.push((
+                node.id.clone(),
+                el.id.clone(),
+                cascade.iter().cloned().collect(),
+            ));
 
             let mut updated_mm = mm.clone();
             updated_mm.nodes.retain(|nid, _| !cascade.contains(nid));
@@ -361,30 +411,27 @@ pub(super) fn plan_mindmap_deletes(
 }
 
 impl PlaygroundView {
-    /// Switch the layout direction (`Right` / `Left` / `Balance`) of the selected Mindmap.
+    fn selected_unlocked_mindmap(&self) -> Option<(&str, FoundMindmap<'_>)> {
+        if self.is_edgeless_write_readonly() {
+            return None;
+        }
+        let selected = self
+            .edgeless
+            .authoring
+            .single_selected()
+            .filter(|item| !item.locked)?;
+        let found = find_mindmap_containing(self.snapshot.as_deref()?, &selected.id)?;
+        (!found.mindmap_locked).then_some((&selected.id, found))
+    }
+
     pub(crate) fn edgeless_set_mindmap_layout(
         &mut self,
         layout_type: MindmapLayoutType,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_edgeless_write_readonly() {
-            return false;
-        }
-        let Some(selected) = self.edgeless.authoring.single_selected().cloned() else {
+        let Some((_, found)) = self.selected_unlocked_mindmap() else {
             return false;
         };
-        if selected.locked {
-            return false;
-        }
-        let Some(snapshot) = self.snapshot.clone() else {
-            return false;
-        };
-        let Some(found) = find_mindmap_containing(&snapshot, &selected.id) else {
-            return false;
-        };
-        if found.mindmap_locked {
-            return false;
-        }
         let surface_id = found.surface_id.to_string();
         let mindmap_id = found.mindmap_id.to_string();
         let mut updated_mm = found.mindmap.clone();
@@ -422,30 +469,14 @@ impl PlaygroundView {
         false
     }
 
-    /// Switch the 4-preset visual style (`One`..`Four`) of the selected Mindmap.
     pub(crate) fn edgeless_set_mindmap_style(
         &mut self,
         style: MindmapStyle,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_edgeless_write_readonly() {
-            return false;
-        }
-        let Some(selected) = self.edgeless.authoring.single_selected().cloned() else {
+        let Some((_, found)) = self.selected_unlocked_mindmap() else {
             return false;
         };
-        if selected.locked {
-            return false;
-        }
-        let Some(snapshot) = self.snapshot.clone() else {
-            return false;
-        };
-        let Some(found) = find_mindmap_containing(&snapshot, &selected.id) else {
-            return false;
-        };
-        if found.mindmap_locked {
-            return false;
-        }
         let surface_id = found.surface_id.to_string();
         let mindmap_id = found.mindmap_id.to_string();
         let now_ms = self.now_ms(cx) as u64;
@@ -473,13 +504,13 @@ impl PlaygroundView {
 
     pub(super) fn collect_move_initials(&mut self) -> Vec<super::DragItemInitial> {
         self.edgeless.authoring.stationary_mindmap_nodes.clear();
+        self.mindmap_drags.clear();
         let mut items = self.collect_drag_initials();
-        if !self
-            .edgeless
-            .authoring
+        let authoring = &mut self.edgeless.authoring;
+        if !authoring
             .painted_items
             .iter()
-            .any(|item| item.in_mindmap && self.edgeless.authoring.selection.contains(&item.id))
+            .any(|item| item.in_mindmap && authoring.selection.contains(&item.id))
         {
             return items;
         }
@@ -487,6 +518,12 @@ impl PlaygroundView {
             return items;
         };
         let mut known: BTreeSet<_> = items.iter().map(|item| item.id.clone()).collect();
+        let visible: HashMap<_, _> = authoring
+            .painted_items
+            .iter()
+            .rev()
+            .map(|i| (i.id.as_str(), i.rect))
+            .collect();
         for node in snapshot.root.iter().flat_map(|root| root.walk()) {
             let BlockContent::Surface { elements, .. } = &node.content else {
                 continue;
@@ -504,7 +541,7 @@ impl PlaygroundView {
                 if roots.is_empty() {
                     continue;
                 }
-                let moving = subtree_ids(mm, roots);
+                let moving = subtree_ids(mm, roots.clone(), |_| true);
                 if el.locked_by_self
                     || elements
                         .iter()
@@ -513,13 +550,12 @@ impl PlaygroundView {
                     items.retain(|n| !moving.contains(&n.id));
                     continue;
                 }
-                let layout =
-                    initial_drag_layout(elements, mm, &self.edgeless.authoring.painted_items);
+                let layout = initial_drag_layout(elements, mm, &visible);
                 for el in elements {
                     if !moving.contains(&el.id)
                         && let Some(rect) = layout.get(&el.id)
                     {
-                        self.edgeless.authoring.stationary_mindmap_nodes.push((
+                        authoring.stationary_mindmap_nodes.push((
                             node.id.clone(),
                             el.id.clone(),
                             *rect,
@@ -535,13 +571,9 @@ impl PlaygroundView {
                         continue;
                     }
                     let [x, y, w, h] = shape.xywh.map(|v| v as f32);
-                    let rect = self
-                        .edgeless
-                        .authoring
-                        .painted_items
-                        .iter()
-                        .find(|i| i.id == child.id)
-                        .map(|i| i.rect)
+                    let rect = visible
+                        .get(child.id.as_str())
+                        .copied()
                         .or_else(|| layout.get(&child.id).copied())
                         .unwrap_or(super::WorldRect::new(x, y, w, h));
                     items.push(super::DragItemInitial {
@@ -556,40 +588,33 @@ impl PlaygroundView {
                         connector_label_xywh: None,
                     });
                 }
+                self.mindmap_drags.push(MindmapDrag {
+                    surface_id: node.id.clone(),
+                    mindmap_id: el.id.clone(),
+                    roots,
+                    members: mm
+                        .nodes
+                        .keys()
+                        .map(|id| (id.clone(), moving.contains(id)))
+                        .collect(),
+                });
             }
         }
         items
     }
 
-    /// Toggle `collapsed` on the currently selected Mindmap node in one atomic undo step
-    /// using an incremental `Y.Map` entry update on `"children"`.
     pub(crate) fn edgeless_toggle_mindmap_collapse(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.is_edgeless_write_readonly() {
-            return false;
-        }
-        let Some(selected) = self.edgeless.authoring.single_selected().cloned() else {
+        let Some((selected, found)) = self.selected_unlocked_mindmap() else {
             return false;
         };
-        if selected.locked {
-            return false;
-        }
-        let Some(snapshot) = self.snapshot.clone() else {
-            return false;
-        };
-        let Some(found) = find_mindmap_containing(&snapshot, &selected.id) else {
-            return false;
-        };
-        if found.mindmap_locked {
-            return false;
-        }
-        let Some(existing) = found.mindmap.nodes.get(&selected.id) else {
+        let Some(existing) = found.mindmap.nodes.get(selected) else {
             return false;
         };
         let mut updated = existing.clone();
         updated.collapsed = !updated.collapsed;
         let surface_id = found.surface_id.to_string();
         let mindmap_id = found.mindmap_id.to_string();
-        let upserts = vec![(selected.id.clone(), detail_to_spec(&updated))];
+        let upserts = vec![(selected.to_owned(), detail_to_spec(&updated))];
         let now_ms = self.now_ms(cx) as u64;
         let commit = self.page_mut().ok().and_then(|page| {
             page.structural_edit(now_ms, move |page| {
@@ -607,31 +632,26 @@ impl PlaygroundView {
         false
     }
 
-    /// Add a Mindmap child (`add_child == true`, `Tab`) or sibling (`add_child == false`, `Enter`)
-    /// relative to the currently selected Mindmap node, relayouting the tree in one atomic undo step.
+    /// Add a child or sibling and lay out the tree in one undo step.
     pub(crate) fn edgeless_add_mindmap_node(
         &mut self,
         add_child: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_edgeless_write_readonly() {
-            return false;
-        }
         let Some(selected) = self.edgeless.authoring.single_selected().cloned() else {
             return false;
         };
-        if selected.locked {
+        if selected.locked || self.is_edgeless_write_readonly() {
             return false;
         }
         let Some(snapshot) = self.snapshot.clone() else {
             return false;
         };
-        let Some(found) = find_mindmap_containing(&snapshot, &selected.id) else {
+        let Some(found) =
+            find_mindmap_containing(&snapshot, &selected.id).filter(|m| !m.mindmap_locked)
+        else {
             return false;
         };
-        if found.mindmap_locked {
-            return false;
-        }
         let parent_id = if add_child {
             selected.id.clone()
         } else {

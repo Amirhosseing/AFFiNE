@@ -138,6 +138,15 @@ pub(crate) struct ImageResizeDrag {
     pub via_touch: bool,
 }
 
+/// The mindmap branches and node roles captured when a drag starts.
+#[derive(Clone)]
+pub(crate) struct MindmapDrag {
+    surface_id: String,
+    mindmap_id: String,
+    roots: BTreeSet<String>,
+    members: BTreeMap<String, bool>,
+}
+
 pub(crate) use touch_interaction::{ModalTouchTarget, PopoverFlingTarget, TouchStrokeOwner};
 
 /// Interactive GPUI root view for desktop, Web canvas, and headless verification sessions.
@@ -204,6 +213,7 @@ pub struct PlaygroundView {
     pub(crate) edgeless_shape_picker_presence: Option<edgeless::ShapePickerPresence>,
     pub(crate) edgeless_element_color_picker:
         Option<(edgeless::ElementColorSlot, BTreeSet<String>)>,
+    pub(crate) mindmap_drags: Vec<MindmapDrag>,
     pub(crate) pointer_kind: PointerKind,
     pub(crate) form_factor: FormFactor,
     pub(crate) page_readonly: bool,
@@ -384,6 +394,7 @@ impl PlaygroundView {
             edgeless_camera_transition: None,
             edgeless_shape_picker_presence: None,
             edgeless_element_color_picker: None,
+            mindmap_drags: Vec::new(),
             pointer_kind: options.pointer_kind,
             form_factor: options.form_factor,
             page_readonly: options.page_readonly,

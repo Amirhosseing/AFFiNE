@@ -57,6 +57,7 @@ pub fn prepare_edgeless_scene(
     let mut notes = Vec::new();
     let mut texts = Vec::new();
     let mut surface_blocks = Vec::new();
+    let mut surface_block_flags = Vec::new();
     // Preserve exact `sys:children` order across Frames, Notes, EdgelessTexts, and surface blocks
     // when merging equal-index items into `Layers::merge`.
     let mut spatial_order: Vec<(String, PaintItem)> = Vec::new();
@@ -64,7 +65,6 @@ pub fn prepare_edgeless_scene(
     if let Some(root) = &input.snapshot.root {
         let mut active_notes = Vec::new();
         let mut active_texts = Vec::new();
-        let mut active_surface_blocks = Vec::new();
         let mut next_page_order = 1usize;
 
         for child in spatial_blocks(root) {
@@ -327,7 +327,11 @@ pub fn prepare_edgeless_scene(
                         .get(&child.id)
                         .map(|o| (o.rect, o.rotate_deg));
                     if let Some(sb) = prepare_surface_block(state, child, input, ov, window) {
-                        active_surface_blocks.push(child.id.clone());
+                        surface_block_flags.push((
+                            child.id.as_str(),
+                            prop_bool(child, "prop:lockedBySelf", false),
+                            matches!(child.content, BlockContent::Image { .. }),
+                        ));
                         let idx = surface_blocks.len();
                         surface_blocks.push(sb);
                         spatial_order.push((child.id.clone(), PaintItem::SurfaceBlock(idx)));
@@ -343,10 +347,12 @@ pub fn prepare_edgeless_scene(
         if state.text_flows.len() > active_texts.len() {
             state.text_flows.retain(|id, _| active_texts.contains(id));
         }
-        if state.surface_block_flows.len() > active_surface_blocks.len() {
-            state
-                .surface_block_flows
-                .retain(|id, _| active_surface_blocks.contains(id));
+        if state.surface_block_flows.len() > surface_block_flags.len() {
+            state.surface_block_flows.retain(|id, _| {
+                surface_block_flags
+                    .iter()
+                    .any(|(active, _, _)| *active == id)
+            });
         }
         super::scene_headers::apply_nested_frame_title_offsets(&mut frames, state.camera.zoom);
     }
@@ -609,11 +615,8 @@ pub fn prepare_edgeless_scene(
                     }
                     PaintItem::SurfaceBlock(i) => {
                         let b = &surface_blocks[i];
-                        if input
-                            .snapshot
-                            .block(&b.id)
-                            .is_some_and(|n| matches!(n.content, BlockContent::Image { .. }))
-                        {
+                        let (_, locked, is_image) = surface_block_flags[i];
+                        if is_image {
                             state.authoring.image_ids.insert(b.id.clone());
                         }
                         built_items.push(SpatialItemInfo {
@@ -631,11 +634,7 @@ pub fn prepare_edgeless_scene(
                             group_children: Vec::new(),
                             parent_group_id: resolve_outermost_group(&b.id),
                             title_pill_rect: None,
-                            locked: input
-                                .snapshot
-                                .block(&b.id)
-                                .is_some_and(|n| prop_bool(n, "prop:lockedBySelf", false))
-                                || has_locked_ancestor_group(&b.id),
+                            locked: locked || has_locked_ancestor_group(&b.id),
                             in_mindmap: false,
                         });
                     }

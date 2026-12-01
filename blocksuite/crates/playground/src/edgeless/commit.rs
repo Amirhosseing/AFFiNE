@@ -1,6 +1,9 @@
 //! Pointer-up gesture commit to `PageDocSession` (shapes, connectors, brushes, notes, frames, transforms).
 
+use std::collections::BTreeSet;
+
 use blocksuite_playground_doc::{
+    DocResult,
     read::{BlockContent, SurfaceElementKind},
     schema::{ConnectorEndpointSpec, SurfaceElementSpec, map_array_any},
     session::PageDocSession,
@@ -9,16 +12,39 @@ use ui::{Context, MouseUpEvent, Window};
 use y_octo::{Any, SessionValue};
 
 use crate::{
-    PlaygroundView,
+    MindmapDrag, PlaygroundView,
     editor_session::{DocPoint, DocumentSelection},
 };
 
 use super::{
     EdgelessGesture, EdgelessInlineEdit, EdgelessTool, HandleKind, NOTE_MIN_WIDTH, SpatialItemKind,
     WorldRect, compute_frame_membership_updates, constrain_shift_drag, constrain_shift_square,
+    mindmap_ops::{eligible_mindmap_drag_nodes, page_group_parents},
     next_index_after, next_spatial_index, normalized_rect, resized_rect_constrained,
     rotated_bounds,
 };
+
+fn mindmap_drag_exclusions<'a>(
+    page: &PageDocSession,
+    drags: &'a [MindmapDrag],
+) -> DocResult<BTreeSet<&'a str>> {
+    let mut excluded = BTreeSet::new();
+    if drags.is_empty() {
+        return Ok(excluded);
+    }
+    let live = page.read_page_snapshot()?;
+    let group_parents = page_group_parents(&live);
+    for drag in drags {
+        let eligible = eligible_mindmap_drag_nodes(&live, &group_parents, drag).unwrap_or_default();
+        excluded.extend(
+            drag.members
+                .keys()
+                .map(String::as_str)
+                .filter(|id| !eligible.contains(id)),
+        );
+    }
+    Ok(excluded)
+}
 
 impl PlaygroundView {
     pub(crate) fn on_edgeless_left_up(
@@ -31,6 +57,7 @@ impl PlaygroundView {
             return;
         };
         self.edgeless.authoring.hover_cursor = None;
+        let mindmap_drags = std::mem::take(&mut self.mindmap_drags);
         let stationary = std::mem::take(&mut self.edgeless.authoring.stationary_mindmap_nodes);
         let now_ms = self.now_ms(cx) as u64;
         match gesture {
@@ -56,7 +83,7 @@ impl PlaygroundView {
             EdgelessGesture::DragSelection {
                 start_world,
                 current_world,
-                initial,
+                mut initial,
                 shift,
                 alt_clone,
                 pending_dblclick,
@@ -94,14 +121,17 @@ impl PlaygroundView {
                     return;
                 }
                 let constrained_world = (start_world.0 + dx_f32, start_world.1 + dy_f32);
-                let frame_updates = compute_frame_membership_updates(
-                    &self.edgeless.authoring.painted_items,
-                    &initial,
-                    constrained_world,
-                );
+                let painted = self.edgeless.authoring.painted_items.clone();
                 let commit = self.page_mut().ok().and_then(|page| {
                     page.structural_edit(now_ms, move |page| {
+                        let excluded = mindmap_drag_exclusions(page, &mindmap_drags)?;
+                        initial.retain(|item| !excluded.contains(item.id.as_str()));
+                        let frame_updates =
+                            compute_frame_membership_updates(&painted, &initial, constrained_world);
                         for (surface, id, r, original) in &stationary {
+                            if excluded.contains(id.as_str()) {
+                                continue;
+                            }
                             page.materialize_shape_position(
                                 surface,
                                 id,
@@ -761,6 +791,308 @@ impl PlaygroundView {
                         self.edgeless.authoring.selection.clear();
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edgeless::{
+        canvas_interaction_tests::{pointer, press, release},
+        edgeless_toolbar_tests::start_edgeless_toolbar_view,
+        find_surface_element,
+        group_ops::add_surface_group,
+    };
+    use blocksuite_playground_doc::{
+        read::PageSnapshot,
+        schema::{BlockSpec, MindmapNodeSpec},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PeerEdit {
+        LockChild,
+        RemoveChild,
+        LockOuterGroup,
+        GroupMindmap,
+        GroupRoot,
+        GroupChild,
+        GroupMindmapDuringBranchDrag,
+        CrossSurfaceGroup { locked: bool },
+    }
+
+    const NODES: [&str; 4] = ["mm-root", "mm-c1", "mm-c2", "mm-leaf"];
+
+    fn positions(snapshot: &PageSnapshot) -> [serde_json::Value; 4] {
+        NODES.map(|id| find_surface_element(snapshot, id).unwrap().1.props["xywh"].clone())
+    }
+
+    #[test]
+    fn mindmap_drag_commit_respects_live_membership_and_locks() {
+        use PeerEdit::*;
+        for (edit, moved) in [
+            (LockChild, [true, false, true, false]),
+            (RemoveChild, [true, false, true, false]),
+            (LockOuterGroup, [false; 4]),
+            (GroupMindmap, [false; 4]),
+            (GroupRoot, [false; 4]),
+            (GroupChild, [true, false, true, false]),
+            (GroupMindmapDuringBranchDrag, [false; 4]),
+            (CrossSurfaceGroup { locked: true }, [false; 4]),
+            (CrossSurfaceGroup { locked: false }, [true; 4]),
+        ] {
+            let branch_drag = edit == GroupMindmapDuringBranchDrag;
+            let start_id = if branch_drag { "mm-c1" } else { "mm-root" };
+            let (_, app, win, hw) = start_edgeless_toolbar_view();
+            app.update(|cx| {
+                win.update(cx, |v, _, cx| {
+                    let commit = v
+                        .page_mut()
+                        .unwrap()
+                        .structural_edit(200, |page| {
+                            page.add_surface_element(
+                                "surf",
+                                "mm-leaf",
+                                "aA",
+                                SurfaceElementSpec::Shape {
+                                    shape_type: "rect".into(),
+                                    xywh: "[890,475,140,48]".into(),
+                                    seed: 25,
+                                    filled: true,
+                                    text: Some("Leaf".into()),
+                                },
+                                200,
+                            )?;
+                            page.update_mindmap_children(
+                                "surf",
+                                "mm-1",
+                                &[
+                                    (
+                                        "mm-root".into(),
+                                        MindmapNodeSpec {
+                                            index: "a0".into(),
+                                            parent: None,
+                                            collapsed: !branch_drag,
+                                        },
+                                    ),
+                                    (
+                                        "mm-c1".into(),
+                                        MindmapNodeSpec {
+                                            index: "a1".into(),
+                                            parent: Some("mm-root".into()),
+                                            collapsed: branch_drag,
+                                        },
+                                    ),
+                                    (
+                                        "mm-leaf".into(),
+                                        MindmapNodeSpec {
+                                            index: "a3".into(),
+                                            parent: Some("mm-c1".into()),
+                                            collapsed: false,
+                                        },
+                                    ),
+                                ],
+                                &[],
+                                200,
+                            )?;
+                            if branch_drag {
+                                for id in NODES {
+                                    page.set_surface_element_field(
+                                        "surf",
+                                        id,
+                                        "xywh",
+                                        SessionValue::Any(Any::String("[430,520,140,48]".into())),
+                                        200,
+                                    )?;
+                                }
+                            }
+                            if edit == LockOuterGroup {
+                                for (id, index, child) in
+                                    [("inner", "aB", "mm-1"), ("outer", "aC", "inner")]
+                                {
+                                    add_surface_group(
+                                        page,
+                                        id.into(),
+                                        index,
+                                        26,
+                                        id.into(),
+                                        vec![child.into()],
+                                        false,
+                                        200,
+                                    )?;
+                                }
+                            }
+                            if matches!(edit, CrossSurfaceGroup { .. }) {
+                                page.add_block(
+                                    "surface-a",
+                                    BlockSpec::Surface,
+                                    Some("root"),
+                                    Some(0),
+                                    200,
+                                )?;
+                                let surface = add_surface_group(
+                                    page,
+                                    "outer".into(),
+                                    "aB",
+                                    28,
+                                    "Outer".into(),
+                                    vec!["mm-1".into()],
+                                    false,
+                                    200,
+                                )?;
+                                assert_eq!(surface, "surface-a");
+                            }
+                            Ok(())
+                        })
+                        .unwrap()
+                        .unwrap();
+                    v.did_edgeless_doc_commit(commit, cx);
+                })
+            })
+            .unwrap();
+            hw.request_frame();
+
+            let (before, end, mut peer) = app
+                .update(|cx| {
+                    win.update(cx, |v, w, cx| {
+                        let before = positions(v.page_snapshot().unwrap());
+                        let painted = &v.edgeless.authoring.painted_items;
+                        assert!(painted.iter().all(|item| item.id != "mm-leaf"), "{edit:?}");
+                        let (x, y) = painted
+                            .iter()
+                            .find(|i| i.id == start_id)
+                            .unwrap()
+                            .rect
+                            .center();
+                        let start = pointer(v, w, (x, y));
+                        let end = pointer(v, w, (x + 63., y + 37.));
+                        v.on_edgeless_left_down(&press(start, 1), w, cx);
+                        assert!(
+                            matches!(
+                                &v.edgeless.authoring.gesture,
+                                Some(EdgelessGesture::DragSelection { initial, .. })
+                                    if initial.iter().any(|item| item.id == "mm-leaf")
+                            ),
+                            "{edit:?}"
+                        );
+                        if branch_drag {
+                            assert!(
+                                v.edgeless
+                                    .authoring
+                                    .stationary_mindmap_nodes
+                                    .iter()
+                                    .any(|(_, id, _, _)| id == "mm-c2")
+                            );
+                        }
+                        v.on_edgeless_pointer_move(
+                            &ui::MouseMoveEvent {
+                                position: end,
+                                pressed_button: Some(ui::MouseButton::Left),
+                                modifiers: Default::default(),
+                            },
+                            w,
+                            cx,
+                        );
+                        let page = v.page_mut().unwrap();
+                        let mut peer = PageDocSession::new(page.guid(), 33105).unwrap();
+                        peer.apply_remote_update_v1(&page.encode_update_v1().unwrap())
+                            .unwrap();
+                        let remote = peer
+                            .structural_edit(300, |page| {
+                                match edit {
+                                    LockChild
+                                    | LockOuterGroup
+                                    | CrossSurfaceGroup { locked: true } => {
+                                        let surface = if matches!(edit, CrossSurfaceGroup { .. }) {
+                                            "surface-a"
+                                        } else {
+                                            "surf"
+                                        };
+                                        let id = if edit == LockChild { "mm-c1" } else { "outer" };
+                                        page.set_surface_element_field(
+                                            surface,
+                                            id,
+                                            "lockedBySelf",
+                                            SessionValue::Any(Any::True),
+                                            300,
+                                        )?;
+                                    }
+                                    CrossSurfaceGroup { locked: false } => {}
+                                    RemoveChild => {
+                                        page.update_mindmap_children(
+                                            "surf",
+                                            "mm-1",
+                                            &[],
+                                            &["mm-c1".into()],
+                                            300,
+                                        )?;
+                                    }
+                                    GroupMindmap
+                                    | GroupRoot
+                                    | GroupChild
+                                    | GroupMindmapDuringBranchDrag => {
+                                        let child = match edit {
+                                            GroupRoot => "mm-root",
+                                            GroupChild => "mm-c1",
+                                            _ => "mm-1",
+                                        };
+                                        add_surface_group(
+                                            page,
+                                            "peer-group".into(),
+                                            "aB",
+                                            27,
+                                            "Group".into(),
+                                            vec![child.into()],
+                                            true,
+                                            300,
+                                        )?;
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                        if let Some(remote) = remote {
+                            page.apply_remote_update_v1(&remote.update).unwrap();
+                        }
+                        v.refresh_document();
+                        (before, end, peer)
+                    })
+                })
+                .unwrap();
+            hw.request_frame();
+            let after = app
+                .update(|cx| {
+                    win.update(cx, |v, w, cx| {
+                        if let CrossSurfaceGroup { locked } = edit {
+                            let root = v
+                                .edgeless
+                                .authoring
+                                .painted_items
+                                .iter()
+                                .find(|item| item.id == start_id)
+                                .unwrap();
+                            assert_eq!(root.surface_id.as_deref(), Some("surf"));
+                            assert_eq!(root.locked, locked, "{edit:?}");
+                        }
+                        v.on_edgeless_left_up(&release(end), w, cx);
+                        peer.apply_remote_update_v1(&v.page().unwrap().encode_update_v1().unwrap())
+                            .unwrap();
+                        positions(v.page_snapshot().unwrap())
+                    })
+                })
+                .unwrap();
+            assert_eq!(
+                after,
+                positions(&peer.read_page_snapshot().unwrap()),
+                "{edit:?}"
+            );
+            for (index, id) in NODES.into_iter().enumerate() {
+                assert_eq!(
+                    after[index] != before[index],
+                    moved[index],
+                    "{edit:?}: {id}"
+                );
             }
         }
     }
