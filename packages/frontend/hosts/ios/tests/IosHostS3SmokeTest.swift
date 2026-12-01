@@ -1,3 +1,4 @@
+import CoreFoundation
 import CoreGraphics
 import Foundation
 import PDFKit
@@ -86,7 +87,18 @@ func assertColor(_ px: (UInt8, UInt8, UInt8, UInt8), r: Bool, g: Bool, b: Bool, 
 @main
 struct IosHostS3SmokeTest {
   @MainActor
-  static func main() async {
+  static func main() {
+    DispatchQueue.main.async {
+      Task { @MainActor in
+        await runSmokeTests()
+      }
+    }
+    CFRunLoopRun()
+    requireS3(false, "The main run loop stopped before the smoke tests ended")
+  }
+
+  @MainActor
+  private static func runSmokeTests() async {
     do {
       try testPdfKitFourPageGeometryAndGuards()
       testTouchOwnershipPartitionAndReadonlyDocPositions()
@@ -1662,17 +1674,11 @@ struct IosHostS3SmokeTest {
     let probeHostWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
     probeHostWindow.rootViewController = UIViewController()
     probeHostWindow.makeKeyAndVisible()
-    // Under `simctl spawn` (`@main async` -> `dispatchMain()`), keep `CFRunLoopGetMain()` pumped
-    // so cold `WKWebView` / `WebContent` XPC callbacks never starve on loaded CI runners.
-    let runLoopPump = DispatchSource.makeTimerSource(queue: .main)
-    runLoopPump.schedule(deadline: .now(), repeating: .milliseconds(5))
-    runLoopPump.setEventHandler {
-      _ = CFRunLoopRunInMode(.defaultMode, 0.004, false)
-    }
-    runLoopPump.resume()
-    defer {
-      runLoopPump.cancel()
-      probeHostWindow.isHidden = true
+    defer { probeHostWindow.isHidden = true }
+
+    func reportWebViewStep(_ step: String) {
+      print("iOS smoke [7/7]: \(step)")
+      fflush(stdout)
     }
 
     // 1b) Deterministic fail-closed probe timeout test (0ms wall-clock via injected timeoutScheduler):
@@ -1710,6 +1716,7 @@ struct IosHostS3SmokeTest {
       )
     }
 
+    reportWebViewStep("write the legacy localStorage fixture")
     let probe = LegacyLocalStorageProbe(hostWindowProvider: { probeHostWindow })
     let seeded = try await probe.writeBackLegacyLocalStorage(
       set: [
@@ -1727,6 +1734,7 @@ struct IosHostS3SmokeTest {
 
     // 2) New host captures real WKWebView sentinel, mounts `<Documents>/workspaces/workspace/local/ws-0275-drill.db` in place, edits existing doc & checkpoints WAL.
     let coordinator = HostBootstrapCoordinator(documentsDirectory: tmpDocs, probe: probe)
+    reportWebViewStep("read the legacy fixture and open the SQLite workspace")
     let disp = try await coordinator.bootstrapFromLegacyStorage()
     requireS3(
       coordinator.imported && !coordinator.canCreateDefaultWorkspace,
@@ -1766,11 +1774,13 @@ struct IosHostS3SmokeTest {
       (plan.set["affine-local-workspace"] ?? "").contains("ws-0275-added"),
       "rollback writeback plan must include ws-0275-added"
     )
+    reportWebViewStep("write back the rollback plan")
     let writtenBack = try await probe.writeBackLegacyLocalStorage(set: plan.set, remove: plan.remove)
     requireS3(writtenBack.idbAccessCount == 0, "rollback writeback must keep idbAccessCount == 0")
     coordinator.closeAll()
 
     // 4) Simulated old 0.27.5 shell reads back from real WKWebView + re-opens in-place SQLite DB.
+    reportWebViewStep("read back the old shell localStorage")
     let oldShellReadback = try await probe.capture()
     requireS3(
       (oldShellReadback.entries["affine-local-workspace"] ?? "").contains("ws-0275-drill")

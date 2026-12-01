@@ -17,6 +17,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
   writeSync,
@@ -86,24 +87,21 @@ async function runGrandchild() {
  * `signal-on-health` ignores `SIGTERM` and never answers the health check. It
  * sends `SIGTERM` to the runner when the health request arrives.
  *
- * @param {string[]} args Health port, info file path, and mode.
+ * @param {string[]} args Info file path and mode.
  */
-async function runFakeServer([healthPort, infoPath, mode]) {
+async function runFakeServer([infoPath, mode]) {
   const grandchild = spawn(process.execPath, [SELF, 'grandchild'], {
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   const [grandchildPort] = await once(grandchild.stdout, 'data');
-  writeFileSync(
-    infoPath,
-    JSON.stringify({
-      pgid: process.pid,
-      livenessPorts: [await listenLiveness(), Number(String(grandchildPort))],
-    })
-  );
+  const livenessPorts = [
+    await listenLiveness(),
+    Number(String(grandchildPort)),
+  ];
   if (mode !== 'plain') {
     process.on('SIGTERM', () => {});
   }
-  createHttpServer((req, res) => {
+  const server = createHttpServer((req, res) => {
     if (req.url === '/exit') {
       res.end(() => process.exit(0));
     } else if (mode === 'signal-on-health') {
@@ -111,7 +109,18 @@ async function runFakeServer([healthPort, infoPath, mode]) {
     } else {
       res.end('ok');
     }
-  }).listen(Number(healthPort), '127.0.0.1');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = /** @type {import('node:net').AddressInfo} */ (
+    server.address()
+  );
+  const info = {
+    pgid: process.pid,
+    livenessPorts,
+    baseUrl: `http://127.0.0.1:${port}`,
+  };
+  writeFileSync(infoPath + '.tmp', JSON.stringify(info));
+  renameSync(infoPath + '.tmp', infoPath);
 }
 
 /**
@@ -170,23 +179,26 @@ function patchGroupSignals(mode) {
 }
 
 /**
- * @param {string[]} args Scenario, info file path, and health port.
+ * @param {string[]} args Scenario and info file path.
  */
-async function runRunner([scenario, infoPath, healthPort]) {
+async function runRunner([scenario, infoPath]) {
   const { server = 'plain', signals, limits } = RUNNER_SCENARIOS[scenario];
   const harness = createChromiumHarness({
     tmpPrefix: 'affine-harness-test-',
     limits,
   });
-  const baseUrl = `http://127.0.0.1:${healthPort}`;
+  const getBaseUrl = () =>
+    existsSync(infoPath)
+      ? JSON.parse(readFileSync(infoPath, 'utf8')).baseUrl
+      : undefined;
   /**
    * @param {string} mode
-   * @param {string} [healthUrl]
+   * @param {string | (() => string | undefined)} [healthUrl]
    */
-  const startServer = (mode, healthUrl = baseUrl) =>
+  const startServer = (mode, healthUrl = getBaseUrl) =>
     harness.startServer({
       bin: process.execPath,
-      args: [SELF, 'server', healthPort, infoPath, mode],
+      args: [SELF, 'server', infoPath, mode],
       baseUrl: healthUrl,
     });
   /** @param {object} fields */
@@ -249,7 +261,7 @@ async function runRunner([scenario, infoPath, healthPort]) {
     await once(process.stdin, 'data');
     process.stdin.pause();
     // The escalation to `SIGKILL` can stop the server before this request.
-    await fetch(`${baseUrl}/exit`).catch(() => {});
+    await fetch(`${getBaseUrl()}/exit`).catch(() => {});
     return;
   }
 
@@ -269,18 +281,6 @@ async function runRunner([scenario, infoPath, healthPort]) {
   }
   // The scenario is void if the harness did not get each `EPERM` answer.
   assert.equal(pendingDenials(), 0);
-}
-
-async function allocateFreePort() {
-  const server = createTcpServer();
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const { port } = /** @type {import('node:net').AddressInfo} */ (
-    server.address()
-  );
-  server.close();
-  await once(server, 'close');
-  return port;
 }
 
 /**
@@ -312,11 +312,10 @@ async function startScenario(t, scenario, env = {}) {
   /** @returns {{ pgid: number, livenessPorts: number[] } | null} */
   const readInfo = () =>
     existsSync(infoPath) ? JSON.parse(readFileSync(infoPath, 'utf8')) : null;
-  const runner = spawn(
-    process.execPath,
-    [SELF, 'runner', scenario, infoPath, String(await allocateFreePort())],
-    { stdio: 'pipe', env: { ...process.env, ...env } }
-  );
+  const runner = spawn(process.execPath, [SELF, 'runner', scenario, infoPath], {
+    stdio: 'pipe',
+    env: { ...process.env, ...env },
+  });
   /** @type {string | null} */
   let workTmp = null;
   let dead = false;
@@ -491,6 +490,11 @@ function registerTests() {
         ],
         ['handshake timeout', 'exec tail -f /dev/null', /DevTools timeout/],
         [
+          'handshake timeout ignoring SIGTERM',
+          'trap "" TERM\necho ignoring-term >&2\nexec tail -f /dev/null',
+          /DevTools timeout \(running\): ignoring-term \[\d+ms\]/,
+        ],
+        [
           'profile in use',
           'echo "DevTools listening on ws://127.0.0.1:9001/test" >&2\nexec tail -f /dev/null',
           null,
@@ -507,7 +511,7 @@ function registerTests() {
           });
           try {
             const launch = harness.launchChromium({
-              timeoutMs: name === 'handshake timeout' ? 200 : 3000,
+              timeoutMs: name.startsWith('handshake timeout') ? 200 : 3000,
             });
             if (error) {
               await assert.rejects(launch, error);

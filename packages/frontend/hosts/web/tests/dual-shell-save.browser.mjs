@@ -48,7 +48,7 @@ await test('synthetic legacy saves use real IndexedDB and Yjs', async t => {
       server.once('error', fail);
       server.listen(0, '127.0.0.1', ok);
     });
-    const port = await harness.launchChromium();
+    const port = await harness.launchChromium({ args: ['--disable-gpu'] });
     const target = await openPageTarget(port);
     tab = await connectCdpTarget(target.webSocketDebuggerUrl);
     await tab.send('Page.navigate', {

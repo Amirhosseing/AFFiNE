@@ -430,7 +430,9 @@ export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
   /**
    * Starts a server and waits until `<baseUrl>/healthz` answers.
    *
-   * @param {{ bin: string, args: string[], baseUrl: string }} options
+   * A server that binds to an assigned port can publish its URL after start.
+   *
+   * @param {{ bin: string, args: string[], baseUrl: string | (() => string | undefined) }} options
    */
   const startServer = async ({ bin, args, baseUrl }) => {
     const server = spawnOwned('server', bin, args, {
@@ -444,6 +446,7 @@ export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
     }
     const deadline = Date.now() + limits.serverHealthTimeoutMs;
     let healthy = false;
+    let url = typeof baseUrl === 'string' ? baseUrl : undefined;
     while (
       !healthy &&
       !teardown.signal.aborted &&
@@ -451,9 +454,14 @@ export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
       server.signalCode === null &&
       Date.now() < deadline
     ) {
+      if (typeof baseUrl === 'function') url ??= baseUrl();
+      if (!url) {
+        await delay(SERVER_HEALTH_INTERVAL_MS);
+        continue;
+      }
       try {
         // The time limit and the teardown each stop a request in flight.
-        const res = await fetch(`${baseUrl}/healthz`, {
+        const res = await fetch(`${url}/healthz`, {
           signal: AbortSignal.any([
             teardown.signal,
             AbortSignal.timeout(Math.max(1, deadline - Date.now())),
@@ -468,10 +476,11 @@ export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
       }
     }
     // A signal can start the teardown while the health request is in flight.
-    refuseDuringTeardown(`use of the server at ${baseUrl}`);
+    const address = url ?? 'an unpublished URL';
+    refuseDuringTeardown(`use of the server at ${address}`);
     if (!healthy) {
       throw new Error(
-        `Server at ${baseUrl} did not become healthy\nServer logs:\n${logs}`
+        `Server at ${address} did not become healthy\nServer logs:\n${logs}`
       );
     }
   };
@@ -497,6 +506,7 @@ export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
     if (groups.some(group => group.label === 'Chromium' && !group.gone)) {
       throw new Error('The Chromium profile is already in use');
     }
+    const startedAt = Date.now();
     const chrome = spawnOwned(
       'Chromium',
       findChromiumBinary(),
@@ -532,9 +542,16 @@ export function createChromiumHarness({ tmpPrefix, limits: limitOverrides }) {
         clearTimeout(timer);
         // Drain buffered stderr. A descendant can keep the pipe open after exit.
         setImmediate(() => {
+          const status = chrome.signalCode ?? chrome.exitCode ?? 'running';
+          const elapsedMs = Date.now() - startedAt;
+          const stderrTail = stderrBuf.slice(-2000).replace(/\n+$/, '');
           void close().then(() => {
-            const status = chrome.signalCode ?? chrome.exitCode ?? 'running';
-            rejectWs(new Error(`Chromium ${reason} (${status}): ${stderrBuf}`));
+            const detail = stderrTail ? `${stderrTail} ` : '';
+            rejectWs(
+              new Error(
+                `Chromium ${reason} (${status}): ${detail}[${elapsedMs}ms]`
+              )
+            );
           }, rejectWs);
         });
       };

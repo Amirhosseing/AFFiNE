@@ -61,16 +61,33 @@ jobs:
           key: np-mobile-gates
           shared-key: np-mobile-gates
 
-      - name: Format, clippy, invariants, and host/preview/mobile tests
+      - name: Format check
         working-directory: packages/frontend
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets --features harness -- -D warnings
-          cargo test --locked -p affine-android-host -p affine-ios-host -p blocksuite-preview --all-features
-          cargo test --locked -p affine-mobile --all-targets
-          cargo run --locked -p affine-mobile --features harness --bin mobile-harness -- audit-matrix
-          cargo run --locked -p affine-mobile --features harness --bin mobile-harness -- fps-replay
-          ./scripts/check-invariants.sh
+        run: cargo fmt --all -- --check
+
+      - name: Clippy check
+        working-directory: packages/frontend
+        run: cargo clippy --locked --workspace --all-targets --features harness -- -D warnings
+
+      - name: Host and preview tests
+        working-directory: packages/frontend
+        run: cargo test --locked -p affine-android-host -p affine-ios-host -p blocksuite-preview --all-features
+
+      - name: Mobile tests
+        working-directory: packages/frontend
+        run: cargo test --locked -p affine-mobile --all-targets
+
+      - name: Mobile harness audit matrix
+        working-directory: packages/frontend
+        run: cargo run --locked -p affine-mobile --features harness --bin mobile-harness -- audit-matrix
+
+      - name: Mobile harness frame replay
+        working-directory: packages/frontend
+        run: cargo run --locked -p affine-mobile --features harness --bin mobile-harness -- fps-replay
+
+      - name: Static invariants and link-flag check
+        working-directory: packages/frontend
+        run: ./scripts/check-invariants.sh
 
   s1-probes-bench:
     name: S1 Release Probes (SQLite, Mermaid, RaTeX, Hayro PDF)
@@ -429,7 +446,6 @@ jobs:
           test -s /tmp/IosHostS3SmokeTest
           SIM_UDID=$(cat /tmp/sim_udid)
           echo "Running iOS smoke tests on Simulator UDID: $SIM_UDID"
-          xcrun simctl boot "$SIM_UDID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b
           xcrun simctl spawn "$SIM_UDID" /tmp/IosHostS3SmokeTest
 

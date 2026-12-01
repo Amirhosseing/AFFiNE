@@ -306,49 +306,6 @@ debug = 0
 incremental = false
 codegen-units = 16
 
-[profile.test.package.merman]
-opt-level = 0
-[profile.test.package.merman-analysis]
-opt-level = 0
-[profile.test.package.merman-ascii]
-opt-level = 0
-[profile.test.package.merman-core]
-opt-level = 0
-[profile.test.package.merman-editor-core]
-opt-level = 0
-[profile.test.package.merman-elk-layered]
-opt-level = 0
-[profile.test.package.merman-layout-elk]
-opt-level = 0
-[profile.test.package.merman-markup]
-opt-level = 0
-[profile.test.package.merman-model]
-opt-level = 0
-[profile.test.package.merman-render]
-opt-level = 0
-[profile.test.package.merman-theme-contract]
-opt-level = 0
-[profile.test.package.typst]
-opt-level = 0
-[profile.test.package.typst-eval]
-opt-level = 0
-[profile.test.package.typst-html]
-opt-level = 0
-[profile.test.package.typst-layout]
-opt-level = 0
-[profile.test.package.typst-library]
-opt-level = 0
-[profile.test.package.typst-realize]
-opt-level = 0
-[profile.test.package.typst-svg]
-opt-level = 0
-[profile.test.package.typst-syntax]
-opt-level = 0
-[profile.test.package.typst-utils]
-opt-level = 0
-[profile.test.package.comemo]
-opt-level = 0
-
 [profile.release]
 debug = "limited"
 lto = "thin"
