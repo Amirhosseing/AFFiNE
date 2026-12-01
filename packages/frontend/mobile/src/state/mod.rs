@@ -308,6 +308,8 @@ impl MobileAppState {
         self.pending_delete_target = None;
         self.explorer_scroll_y = 0.0;
         self.explorer_scroll_by_seq.clear();
+        self.home_scroll_y = 0.0;
+        self.search_scroll_y = 0.0;
         self.sync_route_from_history();
         self.close_sheet(now_ms);
     }

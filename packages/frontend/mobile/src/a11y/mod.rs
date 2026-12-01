@@ -206,30 +206,30 @@ pub fn build_accessibility_tree_with_layout(
         );
         main_children.push(settings_id);
 
-        for (idx, doc) in state
-            .active_workspace()
-            .docs()
-            .iter()
-            .filter(|d| !d.trashed && d.is_favorite)
-            .take(2)
-            .enumerate()
-        {
-            let fav_id = format!("mobile.home.fav.{}", doc.id);
+        let model = crate::home_model::home_model(state);
+        let effective_h = (viewport_height - safe_top - safe_bottom).max(160.0);
+        let g = crate::home_model::HomeGeometry::new(
+            effective_h,
+            !model.favorites.is_empty(),
+            model.recent.len(),
+        );
+        for (idx, (doc_id, title)) in model.favorites.iter().enumerate() {
+            let fav_id = format!("mobile.home.fav.{doc_id}");
             let card_w = ((content_w - 42.0) * 0.5).max(80.0);
             nodes.insert(
                 fav_id.clone(),
                 AccessibilityNode {
                     id: fav_id.clone(),
                     role: AccessibilityRole::Button,
-                    name: doc.display_title(locale),
+                    name: title.clone(),
                     value: None,
                     state: AccessibilityState::default(),
                     focused: false,
                     bounds: AccessibilityBounds {
                         x: content_left + 16.0 + (idx as f32) * (card_w + 10.0),
-                        y: safe_top + 92.0,
+                        y: safe_top + 56.0 + g.pad + 25.0,
                         width: card_w,
-                        height: 80.0,
+                        height: g.fav_card_h,
                     },
                     children: Vec::new(),
                 },
@@ -237,28 +237,36 @@ pub fn build_accessibility_tree_with_layout(
             main_children.push(fav_id);
         }
 
-        for (idx, doc) in state
-            .active_workspace()
-            .docs()
-            .iter()
-            .filter(|d| !d.trashed)
-            .enumerate()
-        {
+        let scroll_y = crate::home_model::clamp_scroll(state.home_scroll_y, g.max_scroll);
+        let window = crate::explorer_model::row_window_overscan(
+            g.shown_docs,
+            g.row_h,
+            g.list_top,
+            scroll_y,
+            g.avail_h,
+            g.overscan_px,
+        );
+        for idx in window.visible_range {
+            let doc = &model.recent[idx];
+            let top = g.list_top + (idx as f32) * g.row_h;
+            if !crate::explorer_model::fully_visible(top, g.row_h, scroll_y, g.avail_h) {
+                continue;
+            }
             let doc_node_id = format!("mobile.home.doc.{}", doc.id);
             nodes.insert(
                 doc_node_id.clone(),
                 AccessibilityNode {
                     id: doc_node_id.clone(),
                     role: AccessibilityRole::Button,
-                    name: doc.display_title(locale),
+                    name: doc.title.clone(),
                     value: None,
                     state: AccessibilityState::default(),
                     focused: false,
                     bounds: AccessibilityBounds {
                         x: content_left + 16.0,
-                        y: safe_top + 206.0 + (idx as f32) * 72.0,
+                        y: safe_top + 56.0 + top - scroll_y,
                         width: (content_w - 32.0).max(44.0),
-                        height: 72.0,
+                        height: g.row_h,
                     },
                     children: Vec::new(),
                 },

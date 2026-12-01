@@ -33,6 +33,12 @@ impl MobileAppState {
         &self.active_workspace().scope.workspace_id
     }
 
+    /// Adjust `home_scroll_y` by `delta_y` and clamp to `0.0..=max_scroll`.
+    pub fn scroll_home_by(&mut self, delta_y: f32, max_scroll: f32) {
+        let current = crate::home_model::clamp_scroll(self.home_scroll_y, max_scroll);
+        self.home_scroll_y = crate::home_model::clamp_scroll(current + delta_y, max_scroll);
+    }
+
     /// Adjust `explorer_scroll_y` by `delta_y`, clamp to `0.0..=max_scroll`, and persist it
     /// against the current history entry `seq` for back-navigation restoration.
     pub fn scroll_explorer_by(&mut self, delta_y: f32, max_scroll: f32) {

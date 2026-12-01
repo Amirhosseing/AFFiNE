@@ -11,6 +11,7 @@ pub mod a11y;
 #[cfg(not(target_family = "wasm"))]
 mod connected_workspace;
 mod explorer_model;
+mod home_model;
 mod shell_actions;
 pub mod showcase;
 pub mod state;

@@ -408,6 +408,19 @@ pub(crate) fn row_window(
     scroll_y: f32,
     avail_h: f32,
 ) -> VirtualWindow {
+    row_window_overscan(count, row_h, list_top, scroll_y, avail_h, OVERSCAN_PX)
+}
+
+/// Rows of a `count`-row list starting at content offset `list_top` that intersect the scroll
+/// viewport `[scroll_y, scroll_y + avail_h)`, with `overscan_px` on each side.
+pub(crate) fn row_window_overscan(
+    count: usize,
+    row_h: f32,
+    list_top: f32,
+    scroll_y: f32,
+    avail_h: f32,
+    overscan_px: f32,
+) -> VirtualWindow {
     let list = VirtualList::fixed(count, row_h);
     let total = list.total_height();
     let top = (scroll_y - list_top).max(0.0);
@@ -421,7 +434,7 @@ pub(crate) fn row_window(
             total_height: total,
         };
     }
-    list.window(bottom - top, top, OVERSCAN_PX)
+    list.window(bottom - top, top, overscan_px)
 }
 
 /// Whether a row at content offset `top` with height `h` lies completely inside the viewport.

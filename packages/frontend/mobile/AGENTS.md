@@ -20,7 +20,7 @@
 - Keep `Backlinks` outside the `Navigation("Breadcrumb")` landmark and synchronize `AccessibilityTree` on frame 1 in production builds (without `harness` feature gates in shipping views).
 - Change documents only through `WorkspaceData::docs_mut`, `doc_mut`, `set_doc_crdt_update`, and `remove_doc_crdt_update`.
   Their process-wide revision stamps key the cached search hits, drawer sections, Explorer rows, editor directory snapshot, and bridge sync, so a direct write would leave them stale.
-- Explorer lists mount only the rows that `explorer_model::row_window` puts inside the viewport plus overscan, and the accessibility tree publishes rows from the same model and window.
+- Explorer and Home document lists mount only the rows that `row_window` / `row_window_overscan` puts inside the viewport plus overscan, and the accessibility tree publishes rows from the same cached models and windows.
 - Keep every `.rs` file at or below 800 non-test lines, zero `super::super::`, and zero `is_headless` branches.
 
 ## Verification

@@ -9,6 +9,8 @@ use ui::{
 use ui_kit::{LogicalStyled, MicroIconKind, evaluate_micro_icon};
 
 use crate::{
+    explorer_model::{fully_visible, row_window_overscan},
+    home_model::{HomeGeometry, clamp_scroll, home_model},
     state::{MobileAppState, MobileSheet, MobileTab},
     strings::MobileStrings,
 };
@@ -29,8 +31,10 @@ pub(super) fn render_home(
     cx: &mut Context<MobileShellView>,
 ) -> impl IntoElement {
     let ws_name = state.active_workspace().summary.name.clone();
-    let locale = state.locale();
-    let compact = viewport_h < 460.0;
+    let model = home_model(state);
+    let g = HomeGeometry::new(viewport_h, !model.favorites.is_empty(), model.recent.len());
+    let scroll_y = clamp_scroll(state.home_scroll_y, g.max_scroll);
+    state.home_scroll_y = scroll_y;
 
     let header = row_dir(dir)
         .id("mobile.home.header")
@@ -164,20 +168,12 @@ pub(super) fn render_home(
                 ),
         );
 
-    let fav_docs: Vec<(String, String)> = state
-        .active_workspace()
-        .docs()
-        .iter()
-        .filter(|d| !d.trashed && d.is_favorite)
-        .take(2)
-        .map(|d| (d.id.clone(), d.display_title(locale)))
-        .collect();
     let mut fav_row = row_dir(dir)
         .w_full()
         .flex_shrink(0.0)
         .items_stretch()
         .gap(px(10.0));
-    for (doc_id, title) in &fav_docs {
+    for (doc_id, title) in &model.favorites {
         let click_id = doc_id.clone();
         let node_id = format!("mobile.home.fav.{doc_id}");
         fav_row = fav_row.child(
@@ -187,7 +183,7 @@ pub(super) fn render_home(
                 .relative()
                 .flex_1()
                 .min_w(px(0.0))
-                .min_h(px(if compact { 64.0 } else { 80.0 }))
+                .h(px(g.fav_card_h))
                 .p(px(12.0))
                 .rounded(px(12.0))
                 .bg(palette.bg_surface)
@@ -208,42 +204,37 @@ pub(super) fn render_home(
                         .data(STAR_ICON_SVG)
                         .w(px(14.0))
                         .h(px(14.0))
+                        .flex_shrink(0.0)
                         .text_color(palette.accent),
                 )
                 .child(
                     div()
                         .w_full()
+                        .flex_1()
+                        .min_h(px(0.0))
                         .text_size(px(13.0))
                         .text_color(palette.text_primary)
                         .align_start_for(dir)
-                        .overflow_hidden()
+                        .line_clamp(if g.compact { 1 } else { 2 })
+                        .text_ellipsis()
                         .child(title.clone()),
                 ),
         );
     }
 
-    let tight_portrait = !compact && viewport_h < 620.0;
-    let active_docs: Vec<(String, String, String)> = state
+    let window = row_window_overscan(
+        g.shown_docs,
+        g.row_h,
+        g.list_top,
+        scroll_y,
+        g.avail_h,
+        g.overscan_px,
+    );
+    state
         .active_workspace()
-        .docs()
-        .iter()
-        .filter(|d| !d.trashed)
-        .map(|d| {
-            (
-                d.id.clone(),
-                d.display_title(locale),
-                d.body_preview.clone(),
-            )
-        })
-        .collect();
-    let row_h = if compact {
-        46.0
-    } else if tight_portrait {
-        64.0
-    } else {
-        72.0
-    };
-    let max_recent = if compact { 2 } else { active_docs.len() };
+        .derived
+        .record_home_mounted_rows(window.visible_range.len());
+
     let mut recent_list = div()
         .w_full()
         .flex_shrink(0.0)
@@ -255,18 +246,32 @@ pub(super) fn render_home(
         .flex_col()
         .overflow_hidden();
 
-    for (idx, (doc_id, title, preview)) in active_docs.iter().take(max_recent).enumerate() {
-        let click_id = doc_id.clone();
-        let node_id = format!("mobile.home.doc.{doc_id}");
+    if window.leading_spacer > 0.0 {
+        recent_list =
+            recent_list.child(div().w_full().h(px(window.leading_spacer)).flex_shrink(0.0));
+    }
+    for idx in window.visible_range.clone() {
+        let doc = &model.recent[idx];
+        let click_id = doc.id.clone();
+        let node_id = format!("mobile.home.doc.{}", doc.id);
+        let publish = fully_visible(
+            g.list_top + (idx as f32) * g.row_h,
+            g.row_h,
+            scroll_y,
+            g.avail_h,
+        );
         let mut row = div()
             .id(node_id.clone())
-            .snapshot(node_id.clone(), Some("mobile.shell.root"))
             .relative()
             .w_full()
-            .min_h(px(row_h))
+            .h(px(g.row_h))
             .flex_shrink(0.0)
             .px(px(14.0))
-            .py(px(if compact || tight_portrait { 6.0 } else { 9.0 }))
+            .py(px(if g.compact || g.tight_portrait {
+                6.0
+            } else {
+                9.0
+            }))
             .flex()
             .flex_col()
             .justify_center()
@@ -276,32 +281,49 @@ pub(super) fn render_home(
                 this.state
                     .open_doc(&click_id, Origin::Direct(DirectKind::Home));
                 cx.notify();
-            }))
-            .child(a11y_bounds_probe(node_id, a11y_bounds.clone()));
+            }));
+        if publish {
+            row = row
+                .snapshot(node_id.clone(), Some("mobile.shell.root"))
+                .child(a11y_bounds_probe(node_id, a11y_bounds.clone()));
+        }
         if idx > 0 {
             row = row.border_t(px(1.0)).border_color(palette.border);
         }
         row = row.child(
             div()
                 .w_full()
+                .flex_shrink(0.0)
                 .text_size(px(14.0))
                 .text_color(palette.text_primary)
                 .align_start_for(dir)
-                .overflow_hidden()
-                .child(title.clone()),
+                .line_clamp(1)
+                .text_ellipsis()
+                .child(doc.title.clone()),
         );
-        if !compact {
+        if !g.compact {
             row = row.child(
                 div()
                     .w_full()
+                    .flex_1()
+                    .min_h(px(0.0))
                     .text_size(px(12.0))
                     .text_color(palette.text_secondary)
                     .align_start_for(dir)
-                    .overflow_hidden()
-                    .child(preview.clone()),
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(doc.body_preview.clone()),
             );
         }
         recent_list = recent_list.child(row);
+    }
+    if window.trailing_spacer > 0.0 {
+        recent_list = recent_list.child(
+            div()
+                .w_full()
+                .h(px(window.trailing_spacer))
+                .flex_shrink(0.0),
+        );
     }
 
     let fav_section = div()
@@ -334,32 +356,11 @@ pub(super) fn render_home(
         )
         .child(recent_list);
 
-    let avail_h = (viewport_h - 56.0 - 64.0).max(44.0);
-    let pad = if compact || tight_portrait {
-        10.0
-    } else {
-        16.0
-    };
-    let gap = if tight_portrait { 8.0 } else { 14.0 };
-    let fav_h: f32 = if fav_docs.is_empty() {
-        0.0
-    } else {
-        22.0 + if compact { 64.0 } else { 80.0 }
-    };
-    let recent_h: f32 = 22.0 + (active_docs.len().min(max_recent) as f32) * row_h + 4.0;
-    let content_h = if compact {
-        pad * 2.0 + fav_h.max(recent_h)
-    } else {
-        pad * 2.0 + fav_h + gap + recent_h
-    };
-    let max_scroll = (content_h - avail_h).max(0.0);
-    state.home_scroll_y = state.home_scroll_y.clamp(0.0, max_scroll);
-    let scroll_y = state.home_scroll_y;
-
-    let inner: ui::AnyElement = if compact {
+    let max_scroll = g.max_scroll;
+    let inner: ui::AnyElement = if g.compact {
         row_dir(dir)
             .w_full()
-            .p(px(pad))
+            .p(px(g.pad))
             .gap(px(10.0))
             .items_start()
             .child(div().flex_1().min_w(px(0.0)).child(fav_section))
@@ -368,10 +369,10 @@ pub(super) fn render_home(
     } else {
         div()
             .w_full()
-            .p(px(pad))
+            .p(px(g.pad))
             .flex()
             .flex_col()
-            .gap(px(gap))
+            .gap(px(g.gap))
             .child(fav_section)
             .child(recent_section)
             .into_any_element()
@@ -387,7 +388,7 @@ pub(super) fn render_home(
         .on_scroll(cx.listener(move |this, event: &ui::ScrollEvent, _, cx| {
             let dy: f32 = event.delta.pixel_delta(px(24.0)).y.into();
             if dy.abs() > 0.01 {
-                this.state.home_scroll_y = (this.state.home_scroll_y - dy).clamp(0.0, max_scroll);
+                this.state.scroll_home_by(-dy, max_scroll);
                 cx.notify();
             }
         }))

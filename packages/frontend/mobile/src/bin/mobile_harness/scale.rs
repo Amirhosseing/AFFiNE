@@ -81,6 +81,8 @@ fn measure(work: impl FnOnce()) -> (f64, u64) {
 const SIZES: [usize; 3] = [10, 100, 1_000];
 const FRAMES: usize = 24;
 const SCALE_FOLDER: &str = "f-scale";
+/// Maximum Home document rows mounted at `390×844` (`ceil(724 / 72) + 1 + 2 * 2` overscan).
+const MAX_HOME_MOUNTED_ROWS: u64 = 16;
 
 fn summary(samples: &[(f64, u64)]) -> Value {
     let mut ms: Vec<f64> = samples.iter().map(|s| s.0).collect();
@@ -142,11 +144,13 @@ fn frames(session: &MobileSession, mut step: impl FnMut(&mut MobileAppState)) ->
     let stats = session.update_state(|s| s.work_stats())?;
     let mut out = summary(&samples);
     out["explorer_builds"] = json!(stats.explorer_builds - stats_before.explorer_builds);
+    out["home_builds"] = json!(stats.home_builds - stats_before.home_builds);
     out["search_builds"] = json!(stats.search_builds - stats_before.search_builds);
     out["drawer_builds"] = json!(stats.drawer_builds - stats_before.drawer_builds);
     out["index_builds"] = json!(stats.index_builds - stats_before.index_builds);
     out["breadcrumb_builds"] = json!(stats.breadcrumb_builds - stats_before.breadcrumb_builds);
     out["explorer_mounted_rows"] = json!(stats.explorer_mounted_rows);
+    out["home_mounted_rows"] = json!(stats.home_mounted_rows);
     Ok(out)
 }
 
@@ -154,6 +158,18 @@ fn route_cases(n: usize) -> Result<Value> {
     let session = start_session(390, 844, 1.0, scale_state(n))?;
     session.draw();
     let mut out = json!({});
+
+    session.update_state(|s| s.switch_tab(MobileTab::Home, 0.0))?;
+    session.draw();
+    let home_report = frames(&session, |s| s.scroll_home_by(144.0, f32::MAX))?;
+    let home_mounted = home_report["home_mounted_rows"]
+        .as_u64()
+        .unwrap_or(u64::MAX);
+    anyhow::ensure!(
+        home_mounted <= MAX_HOME_MOUNTED_ROWS,
+        "home mounted rows {home_mounted} exceeded bound {MAX_HOME_MOUNTED_ROWS} at n={n}"
+    );
+    out["home"] = home_report;
 
     session.update_state(|s| s.switch_tab(MobileTab::Explorer, 0.0))?;
     session.draw();

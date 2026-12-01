@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use affine_client::{SearchDocument, SearchHit, WorkspaceBreadcrumbSnapshot};
 
 use super::MobileAppState;
-use crate::{explorer_model::ExplorerModel, strings::MobileLocale};
+use crate::{explorer_model::ExplorerModel, home_model::HomeModel, strings::MobileLocale};
 
 /// Most search hits the shell shows.
 pub(crate) const SEARCH_HIT_LIMIT: usize = 20;
@@ -35,10 +35,14 @@ pub struct WorkStats {
     pub drawer_builds: u64,
     /// Explorer list builds.
     pub explorer_builds: u64,
+    /// Home list builds.
+    pub home_builds: u64,
     /// Breadcrumb snapshot and backlink clock table builds.
     pub breadcrumb_builds: u64,
     /// List rows that the last Explorer frame built.
     pub explorer_mounted_rows: u64,
+    /// Document rows that the last Home frame built.
+    pub home_mounted_rows: u64,
 }
 
 /// `(favorites, recent, all docs)` drawer rows of `(doc_id, display title)`, capped at the
@@ -89,6 +93,7 @@ pub(crate) struct DerivedCache {
     search: Slot<SearchKey, Vec<SearchHit>>,
     drawer: Slot<DrawerKey, DrawerSections>,
     pub(crate) explorer: Slot<crate::explorer_model::ExplorerKey, ExplorerModel>,
+    pub(crate) home: Slot<crate::home_model::HomeKey, HomeModel>,
     breadcrumb: Slot<BreadcrumbKey, WorkspaceBreadcrumbSnapshot>,
     live_clocks: Slot<u64, BTreeMap<String, u64>>,
     index_builds: AtomicU64,
@@ -96,7 +101,9 @@ pub(crate) struct DerivedCache {
     search_builds: AtomicU64,
     drawer_builds: AtomicU64,
     explorer_builds: AtomicU64,
+    home_builds: AtomicU64,
     explorer_mounted_rows: AtomicU64,
+    home_mounted_rows: AtomicU64,
 }
 
 /// A cloned slice starts with empty caches and zero counters.
@@ -142,8 +149,10 @@ impl DerivedCache {
             search_builds: self.search_builds.load(Ordering::Relaxed),
             drawer_builds: self.drawer_builds.load(Ordering::Relaxed),
             explorer_builds: self.explorer_builds.load(Ordering::Relaxed),
+            home_builds: self.home_builds.load(Ordering::Relaxed),
             breadcrumb_builds: self.breadcrumb_builds.load(Ordering::Relaxed),
             explorer_mounted_rows: self.explorer_mounted_rows.load(Ordering::Relaxed),
+            home_mounted_rows: self.home_mounted_rows.load(Ordering::Relaxed),
         }
     }
 
@@ -155,9 +164,17 @@ impl DerivedCache {
         &self.explorer_builds
     }
 
+    pub(crate) fn home_builds(&self) -> &AtomicU64 {
+        &self.home_builds
+    }
+
     pub(crate) fn record_explorer_mounted_rows(&self, rows: usize) {
         self.explorer_mounted_rows
             .store(rows as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_home_mounted_rows(&self, rows: usize) {
+        self.home_mounted_rows.store(rows as u64, Ordering::Relaxed);
     }
 }
 
