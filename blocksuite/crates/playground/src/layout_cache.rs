@@ -125,6 +125,11 @@ impl PlaygroundView {
             .filter(|snapshot| snapshot.root.is_some())
             .map(Rc::new);
         self.doc_rev += 1;
+        // Invalidate cached paint-only database hover so stale row_id/rects after Undo or remote
+        // edits can never be painted or clicked while the pointer is stationary.
+        self.database_hover.block_id = None;
+        self.database_hover.target = None;
+        self.database_hover.cursor = None;
         if let Some(pages) = pages
             && self.custom_doc_directory.is_none()
         {

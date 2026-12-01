@@ -666,12 +666,8 @@ fn desktop_playground_mouse_drag_key_ime_and_undo_e2e_database_authoring() {
     let cal_add_pt = app.update(|cx| {
         window_handle
             .update(cx, |v, w, _| {
-                screen_pt_for_auth_hit(v, w, &db_id, |k| {
-                    matches!(
-                        k,
-                        DatabaseAuthoringHitKind::CalendarAddRowOnDay { day_index: 20525 }
-                    )
-                })
+                v.calendar_day_new_row_screen_center(&db_id, 20525, w)
+                    .expect("day 20525")
             })
             .unwrap()
     });

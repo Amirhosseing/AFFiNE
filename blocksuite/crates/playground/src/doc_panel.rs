@@ -177,6 +177,31 @@ impl PlaygroundView {
         self.doc_panel_tab
     }
 
+    /// Screen-space bounding rect of the open TOC / DocInfo side panel, if visible.
+    pub(crate) fn doc_panel_screen_rect(
+        &self,
+        window: &ui::Window,
+    ) -> Option<blocksuite_editor::block_flow::FlowRect> {
+        let _ = self.doc_panel_tab?;
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width).floor();
+        let viewport_height = (f32::from(viewport.height) - TOPBAR_HEIGHT)
+            .max(0.0)
+            .floor();
+        let panel_w = (viewport_width - 24.0).clamp(200.0, 268.0);
+        let left = if window.layout_direction().is_rtl() {
+            12.0
+        } else {
+            (viewport_width - panel_w - 12.0).max(12.0)
+        };
+        Some(blocksuite_editor::block_flow::FlowRect::new(
+            left,
+            TOPBAR_HEIGHT + 12.0,
+            panel_w,
+            (viewport_height - 24.0).max(120.0),
+        ))
+    }
+
     /// Scroll smoothly to a block id in Page mode (used by TOC outline navigation).
     pub fn scroll_to_block(&mut self, block_id: &str, cx: &mut ui::Context<Self>) -> bool {
         let Some(y) = self
@@ -572,7 +597,7 @@ impl PlaygroundView {
         self.database_readonly_toast_shown = false;
         self.database_record_sheet = None;
         self.database_settle = None;
-        self.database_hover_table = None;
+        self.database_hover = Default::default();
         self.pending_media_pick = None;
         self.image_resize_drag = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);

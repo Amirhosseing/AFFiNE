@@ -116,13 +116,7 @@ pub(super) fn render_kanban_view(
             .kanban_drag
             .as_ref()
             .is_some_and(|d| d.target_bucket_key == bucket.key);
-        let is_hovered_lane = ctx
-            .ui_state
-            .kanban_hovered_lane
-            .as_deref()
-            .is_some_and(|k| k == bucket.key);
-        let show_lane_ops =
-            ctx.form_factor.is_touch_form_factor() || is_hovered_lane || is_drag_target;
+        let show_lane_ops = ctx.form_factor.is_touch_form_factor() || is_drag_target;
 
         // Reserve optional drag-target highlight slot (`kanban/pc/group.ts`: borderless transparent lane).
         let lane_highlight_idx = is_drag_target.then(|| {
@@ -313,6 +307,24 @@ pub(super) fn render_kanban_view(
             && let Some(DatabasePrim::Quad { rect, .. }) = prims.get_mut(idx)
         {
             rect.h = lane_h;
+        }
+        if !ctx.mobile_readonly
+            && ctx
+                .ui_state
+                .authoring
+                .lane_menu
+                .as_ref()
+                .is_some_and(|m| m.column_id == group_by.column_id && m.bucket_key == bucket.key)
+        {
+            popover_anchor = Some(DatabasePopoverAnchor {
+                rect: FlowRect::new(
+                    (lane_x + LANE_WIDTH - 24.0 - 8.0).max(lane_x + 2.0),
+                    top_y + 8.0,
+                    24.0,
+                    24.0,
+                ),
+                scrolls_x: true,
+            });
         }
         if !ctx.mobile_readonly {
             authoring_hits.push(DatabaseAuthoringHit {

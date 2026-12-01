@@ -269,9 +269,13 @@ fn view_state_change_of_one_block_lays_out_only_that_block_among_10k_paragraphs(
         "leave the table",
     );
 
-    // 2. A view switch, then the pointer hover on Calendar days and on Kanban lanes.
+    // 2. A view switch, then paint-only pointer hover across Table, Calendar, and Kanban
+    //    (must cause ZERO block relayouts).
     type IsTarget = fn(&DatabaseAuthoringHitKind) -> bool;
-    let hover_views: [(&str, IsTarget); 2] = [
+    let hover_views: [(&str, IsTarget); 3] = [
+        ("v-table", |kind| {
+            matches!(kind, DatabaseAuthoringHitKind::EditCell { .. })
+        }),
         ("v-cal", |kind| {
             matches!(kind, DatabaseAuthoringHitKind::CalendarDayDropTarget { .. })
         }),
@@ -280,23 +284,25 @@ fn view_state_change_of_one_block_lays_out_only_that_block_among_10k_paragraphs(
         }),
     ];
     for (view_id, is_target) in hover_views {
-        Pass::OneBlock.check(
-            pass_of(&|| update(&|v, _, cx| v.set_database_active_view(&db_id, view_id, cx))),
-            &format!("{view_id}: show the view"),
-        );
+        if view_id != "v-table" {
+            Pass::OneBlock.check(
+                pass_of(&|| update(&|v, _, cx| v.set_database_active_view(&db_id, view_id, cx))),
+                &format!("{view_id}: show the view"),
+            );
+        }
         let targets = hit_centers(&is_target);
         assert!(targets.len() >= 2, "{view_id}: {} targets", targets.len());
         let (first, second) = (targets[0], targets[1]);
         let off_block = (2.0, first.1);
         let moves = [
-            ("enter the first target", first, Pass::OneBlock),
+            ("enter the first target", first, Pass::None),
             (
                 "stay in the first target",
                 (first.0 + 3.0, first.1 + 3.0),
                 Pass::None,
             ),
-            ("go to the second target", second, Pass::OneBlock),
-            ("leave the database", off_block, Pass::OneBlock),
+            ("go to the second target", second, Pass::None),
+            ("leave the database", off_block, Pass::None),
             (
                 "stay off the database",
                 (off_block.0, off_block.1 + 9.0),

@@ -144,7 +144,7 @@ impl InlineBoxLayout {
 /// Paint an inline text input's text, selection highlight band, IME preedit underline, and
 /// 500 ms blinking caret inside `screen_rect` (absolute window coords).
 #[allow(clippy::too_many_arguments)]
-fn paint_inline_box_elements(
+pub(super) fn paint_inline_box_elements(
     buf: &Utf16ImeBuffer,
     scroll_cell: &std::cell::Cell<f32>,
     laid_cache: &super::inline::InlineLayoutCache,
@@ -498,7 +498,7 @@ impl PlaygroundView {
         &self,
         layout: &FlowLayout,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let Some((_, overlay)) = self.database_popover_overlay(layout, window) else {
             return Vec::new();
@@ -508,7 +508,8 @@ impl PlaygroundView {
         let palette = self.theme.palette();
         let mut out = Vec::new();
 
-        // Snapshot anchor + screen-space canvas painting all popover primitives.
+        // Snapshot anchor + pointer shield so clicks inside the popover never fall through to
+        // underlying block horizontal scrollbars or page controls.
         out.push(
             div()
                 .absolute()
@@ -516,15 +517,40 @@ impl PlaygroundView {
                 .top(px(bounds.y))
                 .w(px(bounds.w))
                 .h(px(bounds.h))
+                .on_mouse_down(
+                    ui::MouseButton::Left,
+                    cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
+                        if this.try_click_database_popover(
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        ) {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .snapshot("overlay.database_popover", None)
                 .into_any_element(),
         );
+        let hovered_item_rect = match &self.database_hover.target {
+            Some(super::hover::DatabaseHoverTargetKind::PopoverItem { rect, .. }) => Some(*rect),
+            _ => None,
+        };
+        let hover_fill_color = palette.hover;
         out.push(
             canvas(
                 move |_, _, _| {},
                 move |_, _, window, cx| {
                     let origin = point(px(0.0), px(0.0));
-                    for prim in &prims {
+                    for (prim_idx, prim) in prims.iter().enumerate() {
+                        if prim_idx == 1
+                            && let Some(hr) = hovered_item_rect
+                        {
+                            window.paint_quad(
+                                fill(hr.bounds(origin), hover_fill_color).corner_radii(px(4.0)),
+                            );
+                        }
                         match prim {
                             DatabasePrim::Quad {
                                 rect,
@@ -683,10 +709,26 @@ impl PlaygroundView {
             self.editor_focus.focus(window, cx);
             return true;
         }
+        if let database::DatabaseAuthoringHitKind::OpenRowPeek { row_id } = &hit.kind {
+            self.flow
+                .database_state
+                .authoring_mut(&block_id)
+                .dismiss_popovers();
+            self.open_database_record_sheet(&block_id, row_id, cx);
+            self.clear_database_hover(cx);
+            return true;
+        }
 
         let Some(db_data) = self.database_snapshot_data(&block_id) else {
             return true;
         };
+        let keep_capturing = matches!(
+            hit.kind,
+            database::DatabaseAuthoringHitKind::KanbanLaneMenuAddCard { .. }
+                | database::DatabaseAuthoringHitKind::RowMenuInsertAbove { .. }
+                | database::DatabaseAuthoringHitKind::RowMenuInsertBelow { .. }
+        );
+        let before_sel = keep_capturing.then(|| self.selection_snapshot()).flatten();
         let now_ms = self.now_ms(cx) as u64;
         let offset_at = self.utc_offset_resolver();
         let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
@@ -709,7 +751,15 @@ impl PlaygroundView {
                 &offset_at,
                 now_ms,
             );
-            let _ = page.stop_capturing();
+            if keep_capturing {
+                if let (Ok(r), Some(before)) = (&res, before_sel)
+                    && r.doc_mutated
+                {
+                    let _ = page.set_undo_selection_snapshot(before);
+                }
+            } else {
+                let _ = page.stop_capturing();
+            }
             res
         };
         if let Ok(res) = outcome

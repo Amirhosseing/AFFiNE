@@ -485,6 +485,7 @@ impl PlaygroundView {
     }
 
     fn open_pdf_viewer(&mut self, block_id: &str, cx: &mut Context<Self>) {
+        self.dismiss_all_database_authoring(None, cx);
         let Some((title, size_bytes, source_id)) = self.snapshot.as_ref().and_then(|snap| {
             snap.block(block_id).and_then(|n| match &n.content {
                 BlockContent::Attachment {

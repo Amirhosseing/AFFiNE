@@ -717,6 +717,24 @@ pub(super) fn render_kanban_card(
         py += this_prop_h + PROP_GAP;
     }
 
+    if !ctx.mobile_readonly
+        && ctx
+            .ui_state
+            .authoring
+            .row_menu
+            .as_ref()
+            .is_some_and(|m| m.is_kanban && m.row_id == row.row_id)
+    {
+        *popover_anchor = Some(DatabasePopoverAnchor {
+            rect: FlowRect::new(
+                (card_rect.right() - 28.0).max(card_rect.x),
+                card_rect.y + 4.0,
+                24.0,
+                24.0,
+            ),
+            scrolls_x: true,
+        });
+    }
     if ctx.mobile_readonly {
         hits.push(DatabaseHitTarget {
             rect: card_rect,

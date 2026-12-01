@@ -51,6 +51,7 @@ impl PlaygroundView {
             .w_full()
             .min_h_0()
             .overflow_hidden()
+            .when_some(self.database_hover_cursor(), |el, c| el.cursor(c))
             .track_focus(&self.editor_focus)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::page_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::page_right_mouse_down))
@@ -59,6 +60,7 @@ impl PlaygroundView {
                 let now_ms = this.now_ms(cx);
                 this.overlays.close_context_menu(now_ms);
                 this.on_scroll(event, window, cx);
+                this.refresh_database_hover(window, cx);
             }))
             .snapshot(PAGE_SURFACE_ID, Some("root.canvas"));
 
@@ -531,13 +533,14 @@ impl ui::Render for PlaygroundView {
         };
         #[cfg(target_arch = "wasm32")]
         self.reconcile_wasm_html_embeds(viewport_width, viewport_height);
-        let mut popovers = self.overlay_popovers(&palette, window, cx);
+        let mut popovers = Vec::new();
         if self.mode == PlaygroundMode::Page
             && let Some(layout) = self.flow_layout()
         {
             popovers.extend(self.database_popover_elements(&layout, window, cx));
             popovers.extend(self.database_dnd_overlay_elements(window, cx));
         }
+        popovers.extend(self.overlay_popovers(&palette, window, cx));
         popovers.extend(self.render_touch_selection_menu(&palette, window, cx));
         popovers.extend(self.render_database_record_sheet(&palette, window, cx));
         popovers.extend(self.render_doc_panel(

@@ -1,6 +1,6 @@
 //! Sort and GroupBy screen-space popover panel renderers for `affine:database`.
 
-use blocksuite_playground_doc::read::DatabaseView;
+use blocksuite_playground_doc::read::{DatabaseColumn, DatabaseView, DatabaseViewMode};
 
 use crate::{
     block_flow::{FlowRect, InlineAlign, InlineStyle},
@@ -8,8 +8,68 @@ use crate::{
 };
 
 use super::{
-    DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabasePrim, DbRenderCtx, parse_sort_rules,
+    ActiveToolbarPanel, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabasePrim, DbRenderCtx,
+    parse_sort_rules,
 };
+
+pub(super) fn column_name_for<'a>(view_cols: &'a [DatabaseColumn], col_id: &'a str) -> &'a str {
+    if col_id == "title" {
+        return view_cols
+            .iter()
+            .find(|c| c.id == "title" || c.column_type == "title")
+            .map_or("Title", |c| c.name.as_str());
+    }
+    view_cols
+        .iter()
+        .find(|c| c.id == col_id)
+        .map_or(col_id, |c| c.name.as_str())
+}
+
+pub(super) fn toolbar_buttons<'a>(
+    ctx: &DbRenderCtx<'a>,
+    view: &DatabaseView,
+    filter_count: usize,
+    sort_count: usize,
+) -> Vec<(ActiveToolbarPanel, String, bool, DatabaseAuthoringHitKind)> {
+    let filter_label = if filter_count == 0 {
+        "Filter".to_string()
+    } else {
+        format!("Filter ({filter_count})")
+    };
+    let sort_label = if sort_count == 0 {
+        "Sort".to_string()
+    } else {
+        format!("Sort ({sort_count})")
+    };
+    let group_label = match &view.group_by {
+        Some(gb) => format!(
+            "Group: {}",
+            column_name_for(&ctx.data.columns, &gb.column_id)
+        ),
+        None => "Group by".to_string(),
+    };
+    let mut out = vec![(
+        ActiveToolbarPanel::Filter,
+        filter_label,
+        filter_count > 0,
+        DatabaseAuthoringHitKind::ToolbarToggleFilter,
+    )];
+    if view.mode != DatabaseViewMode::Calendar {
+        out.push((
+            ActiveToolbarPanel::Sort,
+            sort_label,
+            sort_count > 0,
+            DatabaseAuthoringHitKind::ToolbarToggleSort,
+        ));
+    }
+    out.push((
+        ActiveToolbarPanel::GroupBy,
+        group_label,
+        view.group_by.is_some(),
+        DatabaseAuthoringHitKind::ToolbarToggleGroupBy,
+    ));
+    out
+}
 
 pub(super) fn render_sort_panel_at(
     ctx: &DbRenderCtx<'_>,

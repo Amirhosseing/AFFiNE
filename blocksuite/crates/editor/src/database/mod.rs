@@ -8,6 +8,7 @@ mod calendar;
 mod calendar_edit;
 mod cell_editor;
 mod column_ops;
+mod cursor;
 mod filter_sort_bar;
 mod format;
 mod group;
@@ -19,6 +20,7 @@ mod render_kanban;
 mod render_kanban_card;
 mod render_table;
 mod render_types;
+mod row_ops;
 mod select_popover;
 mod sort_key;
 
@@ -51,6 +53,7 @@ pub use column_ops::{
     COLUMN_TYPES, TAG_COLOR_PALETTE, column_type_label, insert_column_relative,
     make_new_column_spec,
 };
+pub use cursor::{database_authoring_hit_cursor, database_hit_cursor};
 pub use filter_sort_bar::{
     FilterRuleItem, SortRuleItem, append_filter_rule_json, build_group_by_for_column,
     default_operator_for_column_type, filter_op_label, filter_op_takes_no_arg,
@@ -69,6 +72,7 @@ pub use query::{eval_database_filter_with_titles, sort_database_rows_with_titles
 pub use render::{DatabaseLayoutOutput, DatabasePrim, layout_database_block};
 pub use render_calendar::resolve_calendar_display_month;
 pub use render_types::DatabaseActiveCellLayout;
+pub use row_ops::{LaneMenuState, RowMenuState, resize_calendar_event_day};
 pub use select_popover::{SELECT_POPOVER_MAX_HEIGHT, select_popover_max_scroll};
 
 /// Unified logical-to-physical horizontal coordinate mapper shared by `affine:table`
@@ -145,10 +149,6 @@ pub struct DatabaseUiState {
     pub calendar_month: Option<(i32, u32)>,
     /// Selected local day index in Phone Calendar agenda or Desktop month view.
     pub calendar_selected_day: Option<i64>,
-    /// Hovered local day index in Desktop Calendar month view (reveals day `+` button).
-    pub calendar_hovered_day: Option<i64>,
-    /// Hovered bucket key in Desktop Kanban view (reveals lane footer `+ Add` button).
-    pub kanban_hovered_lane: Option<String>,
     /// Horizontal scroll offset (subpixel logical px) for the touch database view tab strip.
     pub view_tabs_scroll_px: f32,
     /// One-shot hint set when switching `active_view_id` so the next layout pass brings the newly
@@ -206,54 +206,6 @@ impl DatabaseFlowState {
     /// layout pass and adds them to the changed blocks of a pass that reuses unchanged blocks.
     pub fn take_dirty_blocks(&mut self) -> BTreeSet<String> {
         std::mem::take(&mut self.dirty_blocks)
-    }
-
-    /// Put the desktop pointer hover on one Calendar day or one Kanban lane and clear it on
-    /// every other block. Returns `true` only when a hover value changed. A block without view
-    /// state gets an entry only while the pointer is on it.
-    pub fn update_pointer_hover(
-        &mut self,
-        calendar: Option<(&str, i64)>,
-        kanban: Option<(&str, &str)>,
-    ) -> bool {
-        let hover_of = |id: &str| {
-            (
-                calendar.and_then(|(hit, day)| (hit == id).then_some(day)),
-                kanban.and_then(|(hit, key)| (hit == id).then_some(key)),
-            )
-        };
-        let mut changed = false;
-        for (id, state) in &mut self.ui_states {
-            let (day, lane) = hover_of(id);
-            if state.calendar_hovered_day != day || state.kanban_hovered_lane.as_deref() != lane {
-                state.calendar_hovered_day = day;
-                state.kanban_hovered_lane = lane.map(str::to_string);
-                self.dirty_blocks.insert(id.clone());
-                changed = true;
-            }
-        }
-        for id in [calendar.map(|hit| hit.0), kanban.map(|hit| hit.0)]
-            .into_iter()
-            .flatten()
-        {
-            if !self.ui_states.contains_key(id) {
-                let (day, lane) = hover_of(id);
-                self.ui_states.insert(
-                    id.to_string(),
-                    DatabaseUiState {
-                        calendar_hovered_day: day,
-                        kanban_hovered_lane: lane.map(str::to_string),
-                        ..DatabaseUiState::default()
-                    },
-                );
-                self.dirty_blocks.insert(id.to_string());
-                changed = true;
-            }
-        }
-        if changed {
-            self.revision = self.revision.wrapping_add(1);
-        }
-        changed
     }
 
     pub fn set_active_view(&mut self, block_id: &str, view_id: impl Into<String>) {
@@ -676,48 +628,6 @@ mod tests {
                 .and_then(|s| s.strip_suffix('\u{2069}'))
                 .expect("delimiters");
             assert!(!inner.is_empty());
-        }
-    }
-
-    #[test]
-    fn pointer_hover_marks_only_blocks_whose_hover_changed_and_adds_no_empty_state() {
-        let mut state = DatabaseFlowState::default();
-        state.set_active_view("db-b", "v-kanban");
-        state.take_dirty_blocks();
-        // (calendar hover, kanban hover, blocks marked dirty, blocks with view state)
-        type Step<'a> = (
-            Option<(&'a str, i64)>,
-            Option<(&'a str, &'a str)>,
-            &'a [&'a str],
-            usize,
-        );
-        let steps: [Step<'_>; 7] = [
-            (None, None, &[], 1),
-            (Some(("db-a", 7)), None, &["db-a"], 2),
-            (Some(("db-a", 7)), None, &[], 2),
-            (Some(("db-a", 8)), None, &["db-a"], 2),
-            (None, Some(("db-b", "todo")), &["db-a", "db-b"], 2),
-            (None, Some(("db-b", "todo")), &[], 2),
-            (None, None, &["db-b"], 2),
-        ];
-        for (step, (calendar, kanban, dirty, entries)) in steps.into_iter().enumerate() {
-            let revision = state.revision();
-            let changed = state.update_pointer_hover(calendar, kanban);
-            assert_eq!(changed, !dirty.is_empty(), "step {step}");
-            assert_eq!(state.revision() != revision, changed, "step {step}");
-            let expected: BTreeSet<String> = dirty.iter().map(|id| id.to_string()).collect();
-            assert_eq!(state.take_dirty_blocks(), expected, "step {step}");
-            assert_eq!(state.ui_states.len(), entries, "step {step}");
-            assert_eq!(
-                state.state_for("db-a").calendar_hovered_day,
-                calendar.map(|hit| hit.1),
-                "step {step}"
-            );
-            assert_eq!(
-                state.state_for("db-b").kanban_hovered_lane.as_deref(),
-                kanban.map(|hit| hit.1),
-                "step {step}"
-            );
         }
     }
 

@@ -1,4 +1,4 @@
-//! iOS 27 compliant read-only `"Record"` bottom detail sheet.
+//! iOS 27 compliant `"Record"` bottom detail sheet, shown as a centered record peek on desktop.
 //!
 //! Geometry follows `mbui-ui-craft` iOS 27 sheet standards:
 //! - Outer top corners `38pt` (`pane_corner = 38pt`) with top grabber pill (`y = 6..11pt`).
@@ -6,7 +6,9 @@
 //!   (`44x44pt` / `r = 22pt` on Phone, `36x36pt` / `r = 18pt` on Tablet/Desktop).
 //! - Full multi-line wrapped record title inside a top concentric card (`r = 22pt`),
 //!   followed by current view's visible columns, collapsible `"Hidden fields (N)"`,
-//!   and `http(s)://` validated clickable URL values (zero CRDT writeback, zero keyboard).
+//!   and `http(s)://` validated clickable URL values.
+//! - On a writable page, clicking the title edits it in place and clicking a checkbox flips it,
+//!   each written as one undo step.
 
 use std::rc::Rc;
 
@@ -17,7 +19,7 @@ use ui::{AnyElement, Context, Window, prelude::*, px};
 
 use crate::{
     PlaygroundView,
-    block_flow::{InlineAlign, InlineBaseline, InlineLayout, InlineStyle, layout_inline},
+    block_flow::{FlowRect, InlineAlign, InlineBaseline, InlineLayout, InlineStyle, layout_inline},
     database::{
         format_database_created_time, format_database_date, format_database_number,
         format_database_progress, resolve_rich_text_plain, resolve_tag_color,
@@ -25,19 +27,25 @@ use crate::{
     theme::{FONT_SANS, Palette, TYPOGRAPHY},
 };
 
-/// Active read-only database record detail sheet state (view-layer only, zero CRDT writeback).
+/// Active database record detail sheet state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatabaseRecordSheetState {
     pub block_id: String,
     pub row_id: String,
+    /// Whether the title is edited in the sheet, keystroke by keystroke in its live `Y.Text`.
+    pub title_editing: bool,
     pub hidden_expanded: bool,
     pub scroll_y: f32,
     pub grabber_drag_start_y: Option<f32>,
     pub touch_body_drag: bool,
     pub scroll_fling: Option<ui::InertialDecay>,
+    /// The peek opened from a click on a Calendar event, and nothing in the peek was pressed or
+    /// scrolled since: the next press of that double click edits the event title in place.
+    pub opened_from_calendar_first_click: bool,
 }
 
 struct FieldEntry {
+    col_id: String,
     label: String,
     value: String,
     pills: Vec<(String, ui::Hsla, ui::Hsla)>,
@@ -163,6 +171,7 @@ fn format_field_entry(
         (_, None) => "-".to_string(),
     };
     FieldEntry {
+        col_id: col.id.clone(),
         label: if col.name.is_empty() {
             col.column_type.clone()
         } else {
@@ -231,6 +240,7 @@ enum PreparedFieldValue {
 }
 
 struct PreparedFieldRow {
+    col_id: String,
     label_layout: Rc<InlineLayout>,
     label_h: f32,
     value: PreparedFieldValue,
@@ -238,7 +248,11 @@ struct PreparedFieldRow {
 }
 
 struct PreparedRecordSheet {
+    block_id: String,
+    row_id: String,
+    readonly: bool,
     is_phone: bool,
+    is_desktop_peek: bool,
     close_sz: f32,
     sheet_left: f32,
     sheet_top: f32,
@@ -273,7 +287,7 @@ fn inline_canvas(layout: Rc<InlineLayout>, w: f32, h: f32) -> AnyElement {
 }
 
 impl PlaygroundView {
-    /// Open the read-only `"Record"` bottom detail sheet for a database row (zero CRDT writeback).
+    /// Open the `"Record"` detail sheet for a database row.
     pub fn open_database_record_sheet(
         &mut self,
         block_id: impl Into<String>,
@@ -283,17 +297,20 @@ impl PlaygroundView {
         self.database_record_sheet = Some(DatabaseRecordSheetState {
             block_id: block_id.into(),
             row_id: row_id.into(),
+            title_editing: false,
             hidden_expanded: false,
             scroll_y: 0.0,
             grabber_drag_start_y: None,
             touch_body_drag: false,
             scroll_fling: None,
+            opened_from_calendar_first_click: false,
         });
         cx.notify();
     }
 
-    /// Close the read-only `"Record"` bottom detail sheet if open.
+    /// Close the `"Record"` detail sheet if open, writing a title edit in progress first.
     pub fn close_database_record_sheet(&mut self, cx: &mut Context<Self>) -> bool {
+        self.commit_record_title_edit(None, cx);
         if self.database_record_sheet.take().is_some() {
             cx.notify();
             true
@@ -363,18 +380,35 @@ impl PlaygroundView {
 
         let (win_w, win_h) = self.window_size;
         let is_phone = self.form_factor == crate::FormFactor::Phone || win_w < 600.0;
-        let close_sz = if is_phone { 44.0_f32 } else { 36.0_f32 };
+        let is_desktop_peek = !self.form_factor.is_touch_form_factor() && !is_phone;
+        let close_sz = if is_phone {
+            44.0_f32
+        } else if is_desktop_peek {
+            28.0_f32
+        } else {
+            36.0_f32
+        };
         let sheet_w = if is_phone {
             win_w.max(280.0)
+        } else if is_desktop_peek {
+            (win_w - 64.0).clamp(440.0, 580.0)
         } else {
             win_w.min(480.0)
         };
         let sheet_left = ((win_w - sheet_w) * 0.5).max(0.0).round();
-        let max_sheet_h = ((win_h - crate::TOPBAR_HEIGHT - 24.0) * 0.78).clamp(240.0, 560.0);
-        let safe_bottom = f32::from(window.insets().safe_area.bottom).max(0.0);
+        let max_sheet_h = if is_desktop_peek {
+            ((win_h - crate::TOPBAR_HEIGHT - 64.0) * 0.80).clamp(280.0, 620.0)
+        } else {
+            ((win_h - crate::TOPBAR_HEIGHT - 24.0) * 0.78).clamp(240.0, 560.0)
+        };
+        let safe_bottom = if is_desktop_peek {
+            0.0
+        } else {
+            f32::from(window.insets().safe_area.bottom).max(0.0)
+        };
 
         let border_top_h = 1.0_f32;
-        let grabber_h = 15.0_f32;
+        let grabber_h = if is_desktop_peek { 0.0_f32 } else { 15.0_f32 };
         let header_h = close_sz + 8.0;
         let resolved_title = resolve_rich_text_plain(&row.title, &self.page_titles);
         let title_raw = if !resolved_title.trim().is_empty() {
@@ -439,7 +473,7 @@ impl PlaygroundView {
             ));
             let label_h = label_layout.height().max(18.0).ceil();
             let (value, value_h) = if let Some(checked) = field.checkbox {
-                (PreparedFieldValue::Checkbox { checked }, 20.0)
+                (PreparedFieldValue::Checkbox { checked }, 24.0)
             } else if let Some((ratio, label)) = &field.progress {
                 (
                     PreparedFieldValue::Progress {
@@ -511,6 +545,7 @@ impl PlaygroundView {
             };
             let row_h = label_h.max(value_h) + 17.0;
             PreparedFieldRow {
+                col_id: field.col_id.clone(),
                 label_layout,
                 label_h,
                 value,
@@ -538,10 +573,20 @@ impl PlaygroundView {
         let sheet_h = total_h.min(max_sheet_h).round();
         let body_viewport_h = (sheet_h - chrome_h).max(0.0);
         let max_scroll = (body_total_h - body_viewport_h).max(0.0).ceil();
-        let sheet_top = (win_h - sheet_h).max(0.0).round();
+        let sheet_top = if is_desktop_peek {
+            (crate::TOPBAR_HEIGHT + (win_h - crate::TOPBAR_HEIGHT - sheet_h) * 0.5)
+                .max(crate::TOPBAR_HEIGHT + 16.0)
+                .round()
+        } else {
+            (win_h - sheet_h).max(0.0).round()
+        };
 
         Some(PreparedRecordSheet {
+            block_id: sheet.block_id.clone(),
+            row_id: sheet.row_id.clone(),
+            readonly: self.is_database_write_readonly(),
             is_phone,
+            is_desktop_peek,
             close_sz,
             sheet_left,
             sheet_top,
@@ -564,6 +609,18 @@ impl PlaygroundView {
                 window.scale_factor(),
             ),
         })
+    }
+
+    /// Screen rectangle of the title card of the open record sheet.
+    pub(crate) fn record_sheet_title_card_rect(&self, window: &Window) -> Option<FlowRect> {
+        let p = self.prepare_record_sheet(&self.theme.palette(), window)?;
+        let border = if p.is_desktop_peek { 1.0 } else { 0.0 };
+        Some(FlowRect::new(
+            p.sheet_left + border + 16.0,
+            p.sheet_top + (p.sheet_h - p.body_viewport_h) - p.scroll_y,
+            p.sheet_w - 2.0 * border - 32.0,
+            p.title_card_h,
+        ))
     }
 
     /// Exact `(sheet_left, sheet_top, sheet_w, sheet_h, max_scroll)` of the open record sheet,

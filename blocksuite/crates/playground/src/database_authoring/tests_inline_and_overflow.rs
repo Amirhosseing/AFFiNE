@@ -486,8 +486,33 @@ fn multi_week_calendar_event_inline_edit_aligns_chip_segment_and_preserves_other
         .unwrap();
     });
 
-    // Click Week 1 segment -> inline box overlays Week 1 AND Week 2 keeps its label primitive!
+    // Click Week 1 segment -> opens desktop CenterPeek; then open inline editor on Week 1
+    // segment and verify it overlays Week 1 while Week 2 keeps its label primitive.
     headless.simulate_click(segments[0].2);
+    tick();
+    assert!(
+        app.update(|cx| win.read(cx).unwrap().database_record_sheet().is_some()),
+        "clicking a desktop Calendar event segment must open CenterPeek"
+    );
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            v.close_database_record_sheet(cx);
+            let auth = v.flow.database_state.authoring_mut(&db_id);
+            auth.dismiss_popovers();
+            auth.active_cell = Some(blocksuite_editor::database::ActiveCellEditor {
+                row_id: "r1".to_string(),
+                column_id: "title".to_string(),
+                col_type: "title".to_string(),
+                draft: "Multi-week".to_string(),
+                error: None,
+                select_filter: String::new(),
+                calendar_day_index: Some(segments[0].0),
+            });
+            v.sync_database_authoring_input(Some(w), cx);
+            cx.notify();
+        })
+        .unwrap();
+    });
     tick();
     app.update(|cx| {
         win.update(cx, |v, w, _| {
@@ -514,8 +539,25 @@ fn multi_week_calendar_event_inline_edit_aligns_chip_segment_and_preserves_other
         .unwrap();
     });
 
-    // Click Week 2 segment -> inline box overlays Week 2 AND Week 1 keeps its label primitive!
-    headless.simulate_click(segments[1].2);
+    // Switch inline editor to Week 2 segment -> overlays Week 2 while Week 1 keeps its label!
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            let auth = v.flow.database_state.authoring_mut(&db_id);
+            auth.dismiss_popovers();
+            auth.active_cell = Some(blocksuite_editor::database::ActiveCellEditor {
+                row_id: "r1".to_string(),
+                column_id: "title".to_string(),
+                col_type: "title".to_string(),
+                draft: "Multi-week".to_string(),
+                error: None,
+                select_filter: String::new(),
+                calendar_day_index: Some(segments[1].0),
+            });
+            v.sync_database_authoring_input(Some(w), cx);
+            cx.notify();
+        })
+        .unwrap();
+    });
     tick();
     app.update(|cx| {
         win.update(cx, |v, w, _| {

@@ -143,6 +143,9 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         match &event {
+            OverlayEvent::OpenImageLightbox(_) => {
+                self.dismiss_all_database_authoring(None, cx);
+            }
             OverlayEvent::SetSelection(selection) => {
                 self.editor.dragging = false;
                 self.pending_media_pick = None;
@@ -528,6 +531,8 @@ impl PlaygroundView {
                     self.place_database_inline_caret_at_point(event.position, window, cx);
                 }
                 self.show_database_readonly_toast_once(cx);
+                // A cell that starts editing hides the hover buttons of its row this frame.
+                self.refresh_database_hover(window, cx);
                 if self.database_input.is_none() {
                     self.clear_body_selection(window, cx);
                     self.editor_focus.focus(window, cx);
@@ -680,7 +685,12 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.database_record_sheet.is_some() && event.keystroke.key.as_str() == "escape" {
+        // `Escape` in the record title ends the edit (see `database_authoring_key_down`), then
+        // closes the record sheet.
+        if self.database_record_sheet.is_some()
+            && event.keystroke.key.as_str() == "escape"
+            && !self.record_title_editing()
+        {
             self.close_database_record_sheet(cx);
             return true;
         }

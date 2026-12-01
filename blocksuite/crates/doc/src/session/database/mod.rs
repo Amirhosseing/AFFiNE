@@ -5,6 +5,7 @@ mod cell_text;
 mod coerce;
 mod columns;
 mod group_props;
+mod row_mutations;
 mod select_options;
 mod views;
 
@@ -12,13 +13,9 @@ pub(crate) use cell_text::parse_legacy_delta_any;
 
 use y_octo::{AHashMap, Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
 
-use crate::{
-    DocError, DocResult,
-    read::BlockContent,
-    schema::{BlockSpec, DatabaseCellSpec, ParagraphType},
-};
+use crate::{DocError, DocResult, schema::DatabaseCellSpec};
 
-use super::{PageCommit, PageDocSession};
+pub(super) use super::{PageCommit, PageDocSession, children_target, descendants};
 
 pub(super) fn any_to_session_value(any: Any) -> SessionValue {
     if let Some(ops) = parse_legacy_delta_any(&any) {
@@ -89,7 +86,7 @@ pub(super) fn read_raw_database_cell_value(
     }
 }
 
-fn new_cell_map(column_id: &str, value: SessionValue) -> SessionValue {
+pub(super) fn new_cell_map(column_id: &str, value: SessionValue) -> SessionValue {
     SessionValue::Map(vec![
         (
             "columnId".to_string(),
@@ -490,97 +487,19 @@ impl PageDocSession {
         block_id: &str,
         row_id: &str,
         title: &str,
-        mut initial_cells: Vec<(String, DatabaseCellSpec)>,
+        initial_cells: Vec<(String, DatabaseCellSpec)>,
         now_ms: u64,
         close_capture_after: bool,
     ) -> DocResult<PageCommit> {
-        ensure_database_block_exists(self, block_id)?;
-        let db_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
-        let existing_cells = self.inner().get_map_value(&db_target, "prop:cells")?;
-        if !matches!(
-            existing_cells,
-            None | Some(SessionReadValue::Map(_)) | Some(SessionReadValue::Any(Any::Object(_)))
-        ) {
-            return Err(DocError::InvalidState(
-                "database prop:cells has unsupported scalar representation".into(),
-            ));
-        }
-        if let Ok(snap) = self.read_page_snapshot()
-            && let Some(BlockContent::Database(db)) = snap.block(block_id).map(|b| &b.content)
-        {
-            for col in &db.columns {
-                if col.column_type == "multi-select"
-                    && !initial_cells.iter().any(|(cid, _)| cid == &col.id)
-                {
-                    initial_cells.push((col.id.clone(), DatabaseCellSpec::MultiSelect(Vec::new())));
-                }
-            }
-        }
-        let block_id = block_id.to_string();
-        let row_id = row_id.to_string();
-        let title = title.to_string();
-        let apply = move |page: &mut Self| -> DocResult<()> {
-            let db_path = TypePath::root("blocks").key(&block_id);
-            let db_map_target = TypeTarget::Path(db_path.clone());
-            let cells_target = TypeTarget::Path(db_path.clone().key("prop:cells"));
-            let row_entries: Vec<(String, SessionValue)> = initial_cells
-                .into_iter()
-                .map(|(col_id, spec)| {
-                    let cell_val = new_cell_map(&col_id, spec.into_session_value());
-                    (col_id, cell_val)
-                })
-                .collect();
-            let current_cells = page.inner().get_map_value(&db_map_target, "prop:cells")?;
-            match current_cells {
-                Some(SessionReadValue::Map(_)) => {
-                    page.inner_mut().map_set(
-                        &cells_target,
-                        row_id.clone(),
-                        SessionValue::Map(row_entries),
-                    )?;
-                }
-                Some(SessionReadValue::Any(Any::Object(cells_obj))) => {
-                    let mut upgraded: Vec<(String, SessionValue)> = cells_obj
-                        .into_iter()
-                        .filter(|(r_id, _)| r_id != &row_id)
-                        .map(|(r_id, r_val)| (r_id, any_to_session_value(r_val)))
-                        .collect();
-                    upgraded.push((row_id.clone(), SessionValue::Map(row_entries)));
-                    page.inner_mut().map_set(
-                        &db_map_target,
-                        "prop:cells".to_string(),
-                        SessionValue::Map(upgraded),
-                    )?;
-                }
-                None => {
-                    page.inner_mut().map_set(
-                        &db_map_target,
-                        "prop:cells".to_string(),
-                        SessionValue::Map(vec![(row_id.clone(), SessionValue::Map(row_entries))]),
-                    )?;
-                }
-                Some(_) => {
-                    return Err(DocError::InvalidState(
-                        "database prop:cells has unsupported scalar representation".into(),
-                    ));
-                }
-            }
-            let entries = BlockSpec::Paragraph {
-                paragraph_type: ParagraphType::Text,
-                text: title,
-            }
-            .into_yblock_entries(&row_id);
-            let blocks_target = TypeTarget::Path(TypePath::root("blocks"));
-            page.inner_mut()
-                .map_set(&blocks_target, row_id.clone(), SessionValue::Map(entries))?;
-            let children_target = TypeTarget::Path(db_path.key("sys:children"));
-            page.inner_mut().array_push(
-                &children_target,
-                vec![SessionValue::Any(Any::String(row_id.clone()))],
-            )?;
-            Ok(())
-        };
-        self.structural_edit_with_capture(now_ms, close_capture_after, apply)
+        self.insert_database_row_at_with_cells(
+            block_id,
+            row_id,
+            None,
+            title,
+            initial_cells,
+            close_capture_after,
+            now_ms,
+        )
     }
 }
 

@@ -7,8 +7,8 @@ use crate::{
 };
 
 use super::{
-    CalendarEntry, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitKind,
-    DatabaseHitTarget, InlineAxis, create_calendar_month_layout, isolate_ltr, local_day_index,
+    CalendarEntry, DatabaseAuthoringHit, DatabaseHitKind, DatabaseHitTarget, InlineAxis,
+    create_calendar_month_layout, isolate_ltr, local_day_index,
     render::{DatabasePrim, DbRenderCtx},
     resolve_tag_accent,
 };
@@ -23,95 +23,8 @@ const MIN_WEEK_HEIGHT: f32 = 80.0;
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 pub(crate) use super::calendar_edit::format_calendar_month_title;
+use super::calendar_edit::push_calendar_event_chip;
 pub use super::calendar_edit::resolve_calendar_display_month;
-
-#[allow(clippy::too_many_arguments)]
-fn push_calendar_event_chip(
-    ctx: &DbRenderCtx<'_>,
-    rect: FlowRect,
-    entry: &CalendarEntry,
-    chip_tint_alpha: f32,
-    radius: f32,
-    draw_stripe: bool,
-    text_pad_x: f32,
-    drag_start_day: Option<i64>,
-    hide_active_chip: &mut Option<(&str, Option<i64>)>,
-    prims: &mut Vec<DatabasePrim>,
-    hits: &mut Vec<DatabaseHitTarget>,
-    authoring_hits: &mut Vec<DatabaseAuthoringHit>,
-) {
-    let accent = entry
-        .color
-        .as_deref()
-        .map_or(ctx.palette.brand, |c| resolve_tag_accent(c, ctx.theme));
-    prims.push(DatabasePrim::Quad {
-        rect,
-        fill: Some(accent.opacity(chip_tint_alpha)),
-        border: None,
-        radius,
-        dashed: false,
-    });
-    if draw_stripe {
-        let bar_x = if ctx.direction.is_rtl() {
-            rect.right() - 3.0
-        } else {
-            rect.x
-        };
-        prims.push(DatabasePrim::Quad {
-            rect: FlowRect::new(bar_x, rect.y + 2.0, 3.0, EVENT_CHIP_HEIGHT - 4.0),
-            fill: Some(accent),
-            border: None,
-            radius: 1.5,
-            dashed: false,
-        });
-    }
-    let align = if ctx.direction.is_rtl() {
-        InlineAlign::Right
-    } else {
-        InlineAlign::Left
-    };
-    let should_hide_title = hide_active_chip.is_some_and(|(active_row, active_day)| {
-        active_row == entry.row_id
-            && drag_start_day.is_some()
-            && active_day.is_none_or(|d| Some(d) == drag_start_day)
-    });
-    if should_hide_title {
-        *hide_active_chip = None;
-    } else {
-        prims.push(ctx.single_line_clipped(
-            &entry.title,
-            InlineStyle::new(
-                FONT_SANS,
-                TYPOGRAPHY.font_xs_px,
-                500.0,
-                ctx.palette.text_primary,
-            ),
-            rect.x + text_pad_x,
-            rect.y,
-            (rect.w - text_pad_x - 4.0).max(1.0),
-            EVENT_CHIP_HEIGHT,
-            align,
-        ));
-    }
-    if ctx.mobile_readonly {
-        hits.push(DatabaseHitTarget {
-            rect,
-            kind: DatabaseHitKind::OpenRecord {
-                row_id: entry.row_id.clone(),
-            },
-            scrolls_x: false,
-        });
-    } else if let Some(day_index) = drag_start_day {
-        authoring_hits.push(DatabaseAuthoringHit {
-            rect,
-            kind: DatabaseAuthoringHitKind::CalendarDragEventStart {
-                row_id: entry.row_id.clone(),
-                day_index,
-            },
-            scrolls_x: false,
-        });
-    }
-}
 
 pub(super) fn render_calendar_view(
     ctx: &DbRenderCtx<'_>,
@@ -178,24 +91,27 @@ pub(super) fn render_calendar_view(
     let actual_grid_w = col_w * 7.0;
     let axis = InlineAxis::new(ctx.direction, actual_grid_w);
 
-    // 1. Month navigation bar: `"March 2026"` + `< | Today | >` (`calendar/pc/styles.ts`).
+    // 1. Month navigation bar: `"March 2026"` + `Today  <  >` (hiding `Today` in current month).
+    let (today_y, today_m, _) = crate::block_flow::civil_from_days(today_day);
+    let in_today_month = year == today_y as i32 && month == today_m;
     let mut y = top_y;
     let nav_h = if is_phone { 44.0 } else { NAV_HEIGHT };
     let btn_h = if is_phone { 44.0 } else { 28.0 };
     let (step_w, today_w) = if is_phone { (44.0, 62.0) } else { (28.0, 56.0) };
-    let nav_buttons = if ctx.direction.is_rtl() {
-        [
-            (">", step_w, DatabaseHitKind::CalendarNextMonth),
-            ("Today", today_w, DatabaseHitKind::CalendarToday),
-            ("<", step_w, DatabaseHitKind::CalendarPrevMonth),
-        ]
+    let mut nav_buttons: Vec<(&str, f32, DatabaseHitKind)> = Vec::with_capacity(3);
+    if ctx.direction.is_rtl() {
+        nav_buttons.push((">", step_w, DatabaseHitKind::CalendarNextMonth));
+        nav_buttons.push(("<", step_w, DatabaseHitKind::CalendarPrevMonth));
+        if !in_today_month {
+            nav_buttons.push(("Today", today_w, DatabaseHitKind::CalendarToday));
+        }
     } else {
-        [
-            ("<", step_w, DatabaseHitKind::CalendarPrevMonth),
-            ("Today", today_w, DatabaseHitKind::CalendarToday),
-            (">", step_w, DatabaseHitKind::CalendarNextMonth),
-        ]
-    };
+        if !in_today_month {
+            nav_buttons.push(("Today", today_w, DatabaseHitKind::CalendarToday));
+        }
+        nav_buttons.push(("<", step_w, DatabaseHitKind::CalendarPrevMonth));
+        nav_buttons.push((">", step_w, DatabaseHitKind::CalendarNextMonth));
+    }
     let month_label = isolate_ltr(&format_calendar_month_title(year, month));
     let month_w = (actual_grid_w - 140.0).clamp(140.0, 220.0);
     let (month_x, month_align) = if ctx.direction.is_rtl() {
@@ -636,10 +552,8 @@ pub(super) fn render_calendar_view(
                 grid_border,
             ));
             let show_plus = day_plus_allowed
-                && (is_today
-                    || (ctx.form_factor.is_touch_form_factor()
-                        && ctx.ui_state.calendar_selected_day == Some(day.day_index))
-                    || ctx.ui_state.calendar_hovered_day == Some(day.day_index));
+                && ctx.form_factor.is_touch_form_factor()
+                && ctx.ui_state.calendar_selected_day == Some(day.day_index);
             super::calendar_edit::render_calendar_day_controls(
                 ctx,
                 cell_rect,

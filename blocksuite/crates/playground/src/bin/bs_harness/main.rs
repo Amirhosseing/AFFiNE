@@ -492,6 +492,10 @@ fn main() -> Result<()> {
                     .context("render-embed-preview-evidence requires an output directory")?,
             ))
         }
+        "render-db-hover-evidence" => db_visual_evidence::render_db_hover_evidence(&PathBuf::from(
+            args.next()
+                .context("render-db-hover-evidence requires an output directory")?,
+        )),
         "render-db-authoring-evidence" => {
             database_authoring_evidence::render_db_authoring_evidence(&PathBuf::from(
                 args.next()

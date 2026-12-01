@@ -636,4 +636,27 @@ impl PageDocSession {
             Ok(())
         })
     }
+
+    /// Append a new view to an `affine:database` block's `prop:views` array in one tracked undo
+    /// step.
+    pub fn add_database_view(
+        &mut self,
+        block_id: &str,
+        view_json: JsonValue,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        ensure_database_block_exists(self, block_id)?;
+        let block_id = block_id.to_string();
+        self.structural_edit(now_ms, move |page| {
+            let views_target =
+                TypeTarget::Path(TypePath::root("blocks").key(&block_id).key("prop:views"));
+            let len = page.inner().read_array(&views_target)?.len() as u64;
+            page.inner_mut().array_insert(
+                &views_target,
+                len,
+                vec![json_to_session_value(&view_json)],
+            )?;
+            Ok(())
+        })
+    }
 }

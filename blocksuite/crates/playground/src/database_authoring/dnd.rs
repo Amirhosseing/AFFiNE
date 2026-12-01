@@ -671,36 +671,12 @@ impl PlaygroundView {
             .authoring_mut(&block_id)
             .calendar_drag = None;
         if !promoted {
-            if let Some(db_data) = self.database_snapshot_data(&block_id)
-                && let Some(row) = db_data.rows.iter().find(|r| r.row_id == row_id)
-            {
-                let title_col_id = db_data
-                    .columns
-                    .iter()
-                    .find(|c| c.column_type == "title")
-                    .map_or_else(|| "title".to_string(), |c| c.id.clone());
-                let auth = self.flow.database_state.authoring_mut(&block_id);
-                auth.dismiss_popovers();
-                auth.active_cell = Some(database::ActiveCellEditor {
-                    row_id,
-                    column_id: title_col_id,
-                    col_type: "title".to_string(),
-                    draft: row.title.plain.clone(),
-                    error: None,
-                    select_filter: String::new(),
-                    calendar_day_index: Some(origin_day),
-                });
-                self.editor_focus.focus(window, cx);
-                cx.notify();
-                self.sync_database_authoring_input(Some(window), cx);
-                self.place_database_inline_caret_at_point(
-                    ui::point(ui::px(pointer_screen.0), ui::px(pointer_screen.1)),
-                    window,
-                    cx,
-                );
-                return true;
+            self.open_database_record_sheet(&block_id, &row_id, cx);
+            if let Some(sheet) = self.database_record_sheet.as_mut() {
+                sheet.opened_from_calendar_first_click = true;
             }
-            return false;
+            self.clear_database_hover(cx);
+            return true;
         }
         let from_rect = FlowRect::new(
             pointer_screen.0 - grab_offset_x,

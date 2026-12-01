@@ -62,9 +62,10 @@ impl PlaygroundView {
                             palette.icon
                         };
                         let mut el = div()
+                            .id(SharedString::from(format!("db-record-checkbox-{idx}")))
                             .w(px(value_w))
                             .min_w(px(0.0))
-                            .h(px(20.0))
+                            .h(px(24.0))
                             .flex()
                             .items_center()
                             .child(
@@ -78,6 +79,35 @@ impl PlaygroundView {
                                 .h(px(18.0))
                                 .flex_none(),
                             );
+                        if !p.readonly {
+                            let bid = p.block_id.clone();
+                            let rid = p.row_id.clone();
+                            let cid = row.col_id.clone();
+                            let next_val = !*checked;
+                            el = el
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.commit_record_title_edit(Some(window), cx);
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    let now_ms = this.now_ms(cx) as u64;
+                                    let commit = this
+                                        .page_mut()
+                                        .ok()
+                                        .and_then(|page| {
+                                            page.set_database_cell_bool(
+                                                &bid, &rid, &cid, next_val, now_ms,
+                                            )
+                                            .ok()
+                                        })
+                                        .flatten();
+                                    this.apply_database_commit(commit, Some(window), cx);
+                                }));
+                        }
                         if visible_in_snap {
                             el = el.snapshot(
                                 SharedString::from(format!(
@@ -238,18 +268,32 @@ impl PlaygroundView {
             };
 
         let mut cursor_y = 0.0_f32;
+        let title_editing = self.record_title_editing();
         let mut title_card = div()
             .w_full()
             .h(px(p.title_card_h))
             .p(px(14.0))
             .rounded(px(22.0))
             .bg(palette.background_secondary)
-            .overflow_hidden()
-            .child(inline_canvas(
+            .overflow_hidden();
+        if title_editing {
+            title_card = title_card.border_1().border_color(palette.brand);
+        } else {
+            title_card = title_card.child(inline_canvas(
                 p.title_layout.clone(),
                 p.title_inner_w,
                 p.title_h,
             ));
+        }
+        if !p.readonly {
+            title_card = title_card.cursor(ui::CursorStyle::IBeam).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.press_record_title(event.position, window, cx);
+                }),
+            );
+        }
         if in_body_viewport(cursor_y, p.title_card_h) {
             title_card = title_card
                 .snapshot(
@@ -312,7 +356,13 @@ impl PlaygroundView {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.commit_record_title_edit(Some(window), cx);
+                    }),
+                )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     if let Some(s) = this.database_record_sheet.as_mut() {
                         s.hidden_expanded = !s.hidden_expanded;
@@ -432,11 +482,9 @@ impl PlaygroundView {
             .id("database-record-sheet")
             .absolute()
             .left(px(p.sheet_left))
-            .bottom(px(0.0))
             .w(px(p.sheet_w))
             .h(px(p.sheet_h))
             .bg(palette.panel)
-            .border_t(px(1.0))
             .border_color(palette.border)
             .shadow(
                 palette
@@ -447,7 +495,26 @@ impl PlaygroundView {
             .flex()
             .flex_col()
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // The second press of a double click on the Calendar event that opened the peek
+            // edits the event title in place, wherever the peek now covers the event. Any other
+            // press in the peek ends that double click.
+            .capture_any_mouse_down(cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left
+                    && event.click_count >= 2
+                    && this.edit_calendar_event_title_at(event.position, window, cx)
+                {
+                    cx.stop_propagation();
+                } else if let Some(sheet) = this.database_record_sheet.as_mut() {
+                    sheet.opened_from_calendar_first_click = false;
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.commit_record_title_edit(Some(window), cx);
+                }),
+            )
             .on_mouse_move(cx.listener(|this, event: &ui::MouseMoveEvent, _, cx| {
                 let start_y = this
                     .database_record_sheet
@@ -479,15 +546,30 @@ impl PlaygroundView {
             .on_scroll(
                 cx.listener(move |this, event: &ui::ScrollEvent, window, cx| {
                     cx.stop_propagation();
+                    if let Some(sheet) = this.database_record_sheet.as_mut() {
+                        sheet.opened_from_calendar_first_click = false;
+                    }
                     this.on_scroll(event, window, cx);
                 }),
             )
-            .snapshot("overlay.database_record_sheet", Some("root.canvas"))
-            .child(grabber)
-            .child(header)
-            .child(body);
-        sheet_el.style().corner_radii.top_left = Some(px(38.0).into());
-        sheet_el.style().corner_radii.top_right = Some(px(38.0).into());
+            .snapshot("overlay.database_record_sheet", Some("root.canvas"));
+        if p.is_desktop_peek {
+            sheet_el = sheet_el
+                .top(px(p.sheet_top))
+                .border_1()
+                .rounded(px(12.0))
+                .child(header)
+                .child(body);
+        } else {
+            sheet_el = sheet_el
+                .bottom(px(0.0))
+                .border_t(px(1.0))
+                .child(grabber)
+                .child(header)
+                .child(body);
+            sheet_el.style().corner_radii.top_left = Some(px(38.0).into());
+            sheet_el.style().corner_radii.top_right = Some(px(38.0).into());
+        }
 
         let scrim = div()
             .id("database-record-sheet-scrim")
@@ -497,12 +579,21 @@ impl PlaygroundView {
             .w(px(win_w))
             .h(px(win_h))
             .bg(ui::black().opacity(0.32))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        this.edit_calendar_event_title_at(event.position, window, cx);
+                    }
+                }),
+            )
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.close_database_record_sheet(cx);
             }))
-            .child(sheet_el);
+            .child(sheet_el)
+            .children(self.record_title_edit_elements(palette, window, cx));
 
         Some(scrim.into_any_element())
     }

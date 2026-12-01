@@ -5,10 +5,14 @@ mod dnd;
 mod dnd_grouped;
 mod dnd_table;
 mod geometry;
+mod hover;
+mod hover_ops;
 mod inline;
 mod keys;
 mod paint;
 mod paint_dnd;
+mod paint_hover;
+mod record_title;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -22,18 +26,27 @@ mod tests_dnd_lane_order;
 #[cfg(test)]
 mod tests_dnd_motion;
 #[cfg(test)]
+mod tests_hover_and_cursors;
+#[cfg(test)]
+mod tests_hover_and_cursors_ops;
+#[cfg(test)]
 mod tests_inline_and_overflow;
 #[cfg(test)]
 mod tests_inline_and_popovers;
 #[cfg(test)]
 mod tests_kanban_and_richtext;
 #[cfg(test)]
+mod tests_record_peek_edit;
+#[cfg(test)]
+mod tests_row_edit_and_popover_hover;
+#[cfg(test)]
 mod tests_scalar_edgeless_calendar;
 #[cfg(test)]
 mod tests_view_state_layout_reuse;
 
 pub(crate) use dnd::DatabaseDropSettle;
-pub(crate) use dnd_table::TableHoverState;
+pub(crate) use dnd_grouped::DatabaseDragState;
+pub(crate) use hover::DatabaseHoverState;
 pub(crate) use inline::DatabaseInlineSession;
 
 use blocksuite_editor::{
@@ -47,89 +60,6 @@ use blocksuite_playground_doc::read::{BlockContent, DatabaseData};
 use ui::{Context, MouseButton, MouseMoveEvent, Window};
 
 use crate::PlaygroundView;
-
-/// Active pointer drag inside a writable desktop `affine:database` block.
-#[derive(Clone, Debug)]
-pub(crate) enum DatabaseDragState {
-    ColumnResize {
-        block_id: String,
-        column_id: String,
-        start_x: f32,
-        start_width: f32,
-    },
-    ProgressScrub {
-        block_id: String,
-        row_id: String,
-        column_id: String,
-        bar_x: f32,
-        bar_w: f32,
-        scrolls_x: bool,
-    },
-    CalendarReschedule {
-        block_id: String,
-        row_id: String,
-        origin_day: i64,
-        target_day: i64,
-        span_days: i64,
-        source_chip_rect: FlowRect,
-        grab_offset_x: f32,
-        grab_offset_y: f32,
-        pointer_screen: (f32, f32),
-        start_screen: (f32, f32),
-        event_title: String,
-        promoted: bool,
-    },
-    KanbanMoveCard {
-        block_id: String,
-        row_id: String,
-        column_id: String,
-        origin_bucket_key: String,
-        target_bucket_key: String,
-        target_seed: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
-        target_before_row_id: Option<String>,
-        drop_line_local: Option<(f32, f32, f32)>,
-        source_card_rect: FlowRect,
-        grab_offset_x: f32,
-        grab_offset_y: f32,
-        pointer_screen: (f32, f32),
-        card_title: String,
-        card_tags: Vec<String>,
-        start_x: f32,
-        start_y: f32,
-        promoted: bool,
-        pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
-    },
-    TableRowReorder {
-        block_id: String,
-        row_id: String,
-        origin_bucket_key: Option<String>,
-        target_bucket_key: Option<String>,
-        target_before_row_id: Option<String>,
-        drop_line_local: Option<(f32, f32, f32)>,
-        source_row_rect: FlowRect,
-        grab_offset_x: f32,
-        grab_offset_y: f32,
-        pointer_screen: (f32, f32),
-        row_title: String,
-        start_y: f32,
-        promoted: bool,
-    },
-    TableColumnReorder {
-        block_id: String,
-        column_id: String,
-        origin_col_index: usize,
-        target_col_index: usize,
-        drop_line_local: Option<(f32, f32, f32)>,
-        source_header_rect: FlowRect,
-        grab_offset_x: f32,
-        grab_offset_y: f32,
-        pointer_screen: (f32, f32),
-        col_name: String,
-        start_x: f32,
-        promoted: bool,
-        pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
-    },
-}
 
 impl PlaygroundView {
     /// Unified read-only gate for all `affine:database` write and authoring controls:
@@ -160,6 +90,8 @@ impl PlaygroundView {
             let a = &st.authoring;
             if st.more_views_open
                 || a.column_menu.is_some()
+                || a.row_menu.is_some()
+                || a.lane_menu.is_some()
                 || a.active_cell.is_some()
                 || a.toolbar_panel.is_some()
                 || a.calendar_drag.is_some()
@@ -180,7 +112,12 @@ impl PlaygroundView {
         if keep_block.is_none() {
             changed |= self.database_drag.take().is_some();
             changed |= self.database_settle.take().is_some();
-            changed |= self.database_hover_table.take().is_some();
+            if self.database_hover.target.is_some() || self.database_hover.cursor.is_some() {
+                self.database_hover.block_id = None;
+                self.database_hover.target = None;
+                self.database_hover.cursor = None;
+                changed = true;
+            }
         }
         if let Some(session) = self
             .database_input
@@ -245,11 +182,12 @@ impl PlaygroundView {
         block_id: &str,
         local_x: f32,
         local_y: f32,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_database_write_readonly() {
-            return false;
+        if self.try_click_database_hover_ops(block_id, local_x, local_y, window.as_deref_mut(), cx)
+        {
+            return true;
         }
         let hits = self.flow.database_authoring_hits(block_id);
         if hits.is_empty() {
@@ -259,6 +197,33 @@ impl PlaygroundView {
             .flow_layout()
             .and_then(|l| l.block(block_id).and_then(|b| b.body.code_scroll));
         let scroll_x = code_scroll.map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs));
+        if self.is_database_write_readonly() {
+            // Read-only mode still permits safe `OpenLinkUrl` clicks (matching `PointingHand`).
+            if let Some(DatabaseAuthoringHitKind::OpenLinkUrl { url }) = hits
+                .iter()
+                .rev()
+                .find(|h| {
+                    matches!(h.kind, DatabaseAuthoringHitKind::OpenLinkUrl { .. })
+                        && (!h.scrolls_x
+                            || code_scroll.is_none_or(|cs| cs.area.contains(local_x, local_y)))
+                        && h.rect.contains(
+                            if h.scrolls_x {
+                                local_x + scroll_x
+                            } else {
+                                local_x
+                            },
+                            local_y,
+                        )
+                })
+                .map(|h| h.kind.clone())
+            {
+                self.last_opened_link_url = Some(url.clone());
+                cx.open_url(&url);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
         let hit = hits
             .iter()
             .rev()
@@ -324,6 +289,8 @@ impl PlaygroundView {
                 .as_ref()
                 .is_some_and(|ed| ed.calendar_day_index.is_some());
             if st.authoring.column_menu.is_some()
+                || st.authoring.row_menu.is_some()
+                || st.authoring.lane_menu.is_some()
                 || st.authoring.active_cell.is_some()
                 || st.authoring.toolbar_panel.is_some()
             {
@@ -488,6 +455,12 @@ impl PlaygroundView {
                     return true;
                 }
             }
+            DatabaseAuthoringHitKind::OpenLinkUrl { url } => {
+                self.last_opened_link_url = Some(url.clone());
+                cx.open_url(url);
+                cx.notify();
+                return true;
+            }
             _ => {}
         }
 
@@ -508,6 +481,8 @@ impl PlaygroundView {
         let keep_capturing = matches!(
             hit.kind,
             DatabaseAuthoringHitKind::KanbanAddRowInGroup { .. }
+                | DatabaseAuthoringHitKind::KanbanAddRowAtStart { .. }
+                | DatabaseAuthoringHitKind::KanbanLaneMenuAddCard { .. }
                 | DatabaseAuthoringHitKind::CalendarAddRowOnDay { .. }
         );
         let before_sel = keep_capturing.then(|| self.selection_snapshot()).flatten();
@@ -570,15 +545,15 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_database_write_readonly() {
-            self.database_drag = None;
-            return false;
-        }
         let pos_x = f32::from(event.position.x);
         let pos_y = f32::from(event.position.y);
+        if self.is_database_write_readonly() {
+            self.database_drag = None;
+            self.update_database_hover(Some((pos_x, pos_y)), window, cx);
+            return false;
+        }
         let Some(drag) = self.database_drag.clone() else {
-            self.update_calendar_hover(pos_x, pos_y, window, cx);
-            self.update_table_hover(pos_x, pos_y, window, cx);
+            self.update_database_hover(Some((pos_x, pos_y)), window, cx);
             return false;
         };
         if event.pressed_button != Some(MouseButton::Left) {
@@ -737,6 +712,9 @@ impl PlaygroundView {
             drag @ DatabaseDragState::TableRowReorder { .. } => {
                 self.update_table_row_drag(drag, pos_x, pos_y, window, cx)
             }
+            drag @ DatabaseDragState::CalendarResize { .. } => {
+                self.update_calendar_resize_drag(drag, pos_x, pos_y, window, cx)
+            }
             drag @ DatabaseDragState::TableColumnReorder { .. } => {
                 self.update_table_column_drag(drag, pos_x, pos_y, window, cx)
             }
@@ -774,6 +752,9 @@ impl PlaygroundView {
             }
             drag @ DatabaseDragState::TableRowReorder { .. } => {
                 self.commit_table_row_drag(drag, now_ms, cx)
+            }
+            drag @ DatabaseDragState::CalendarResize { .. } => {
+                self.commit_calendar_resize_drag(drag, now_ms, cx)
             }
             drag @ DatabaseDragState::TableColumnReorder { .. } => {
                 self.commit_table_column_drag(drag, now_ms, window, cx)

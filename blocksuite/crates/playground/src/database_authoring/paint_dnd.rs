@@ -15,11 +15,7 @@ use ui::{
 
 use crate::PlaygroundView;
 
-use super::{
-    DatabaseDragState,
-    dnd::DatabaseSettleKind,
-    dnd_table::{TABLE_ROW_HANDLE_WIDTH_PX, collect_table_column_rects, collect_table_row_rects},
-};
+use super::{DatabaseDragState, dnd::DatabaseSettleKind};
 
 fn rotation_matrix_around(cx: f32, cy: f32, angle_deg: f32) -> TransformationMatrix {
     if angle_deg.abs() <= 1e-4 {
@@ -251,67 +247,8 @@ impl PlaygroundView {
         let palette = self.theme.palette();
         let now_ms = self.now_ms(cx);
 
-        // 1. Table row hover 6-dot drag grip & column resize hover guide line. The grip sits in
-        //    the fixed left gutter of the grid, so it ignores the horizontal table scroll.
-        if self.database_drag.is_none()
-            && !self.is_database_write_readonly()
-            && let Some(hover) = self.database_hover_table.clone()
-        {
-            let hits = self.flow.database_authoring_hits(&hover.block_id);
-            if let Some(ref rid) = hover.row_id
-                && let Some((_, row_rect)) = collect_table_row_rects(&hits)
-                    .into_iter()
-                    .find(|(id, _)| id == rid)
-                && let Some(sr) =
-                    self.database_local_rect_to_screen(&hover.block_id, row_rect, false, window)
-            {
-                let dots_color = palette.icon.opacity(0.8);
-                let pill_bg = palette.hover;
-                let hx = sr.x - TABLE_ROW_HANDLE_WIDTH_PX - 2.0;
-                let hy = sr.y + ((sr.h - 20.0) * 0.5).max(2.0);
-                out.push(
-                    div()
-                        .absolute()
-                        .left(px(hx))
-                        .top(px(hy))
-                        .w(px(TABLE_ROW_HANDLE_WIDTH_PX - 2.0))
-                        .h(px(20.0))
-                        .rounded(px(3.0))
-                        .bg(pill_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .snapshot("overlay.table_row_drag_handle", None)
-                        .child(
-                            canvas(
-                                |_, _, _| (),
-                                move |bounds, _, window, _| {
-                                    for r in 0..3 {
-                                        for c in 0..2 {
-                                            let dot = Bounds::new(
-                                                point(
-                                                    bounds.origin.x + px(c as f32 * 4.0),
-                                                    bounds.origin.y + px(r as f32 * 4.0),
-                                                ),
-                                                size(px(2.5), px(2.5)),
-                                            );
-                                            window.paint_quad(
-                                                fill(dot, dots_color).corner_radii(px(1.25)),
-                                            );
-                                        }
-                                    }
-                                },
-                            )
-                            .w(px(6.5))
-                            .h(px(10.5)),
-                        )
-                        .into_any_element(),
-                );
-            }
-            if let Some(ref cid) = hover.resize_column_id {
-                self.push_table_resize_guide(&hover.block_id, cid, &palette, window, &mut out);
-            }
-        }
+        // 1. Paint-only hover overlay for Table / Kanban / Calendar (zero relayout).
+        out.extend(self.database_hover_overlay_elements(&palette, window));
 
         // 2. Active drag visuals.
         if let Some(drag) = self.database_drag.clone() {
@@ -321,7 +258,9 @@ impl PlaygroundView {
                     column_id,
                     ..
                 } => {
-                    self.push_table_resize_guide(&block_id, &column_id, &palette, window, &mut out);
+                    self.push_group_scoped_table_resize_guide(
+                        &block_id, &column_id, &palette, window, &mut out,
+                    );
                 }
                 DatabaseDragState::KanbanMoveCard {
                     block_id,
@@ -711,50 +650,5 @@ impl PlaygroundView {
         }
 
         out
-    }
-
-    fn push_table_resize_guide(
-        &self,
-        block_id: &str,
-        column_id: &str,
-        palette: &Palette,
-        window: &Window,
-        out: &mut Vec<AnyElement>,
-    ) {
-        let hits = self.flow.database_authoring_hits(block_id);
-        let Some(handle) = hits.iter().find(|h| {
-            matches!(
-                &h.kind,
-                DatabaseAuthoringHitKind::ResizeColumnHandle { column_id: cid, .. } if cid == column_id
-            )
-        }) else {
-            return;
-        };
-        let cols = collect_table_column_rects(&hits);
-        let rows = collect_table_row_rects(&hits);
-        let top = cols.first().map_or(handle.rect.y, |(_, r)| r.y);
-        let bottom = rows
-            .last()
-            .map_or(handle.rect.bottom(), |(_, r)| r.bottom());
-        let guide_x = handle.rect.x + handle.rect.w * 0.5 - 1.0;
-        let guide_h = (bottom - top).max(handle.rect.h);
-        if let Some(sr) = self.database_local_rect_to_screen(
-            block_id,
-            FlowRect::new(guide_x, top, 2.0, guide_h),
-            true,
-            window,
-        ) {
-            out.push(
-                div()
-                    .absolute()
-                    .left(px(sr.x))
-                    .top(px(sr.y))
-                    .w(px(2.0))
-                    .h(px(sr.h))
-                    .bg(palette.brand)
-                    .snapshot("overlay.table_resize_guide", None)
-                    .into_any_element(),
-            );
-        }
     }
 }

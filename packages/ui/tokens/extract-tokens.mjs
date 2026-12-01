@@ -73,7 +73,8 @@ const CORE_ICONS = [
   ['ZOOM_OUT', 'ZoomDownIcon'],
   ['PLUS', 'PlusIcon'],
   ['MINUS', 'MinusIcon'],
-  // Database column menu
+  // Database column menu & record peek
+  ['CENTER_PEEK', 'CenterPeekIcon'],
   ['MOVE_LEFT', 'MoveLeftIcon'],
   ['MOVE_RIGHT', 'MoveRightIcon'],
   ['INVISIBLE', 'InvisibleIcon'],

@@ -25,7 +25,11 @@ use super::{
 
 /// Generate a collision-free identifier scoped to `page.client_id()` and verified against all
 /// existing column, option, view, and row identifiers in `data` (plus page blocks for `"row"`).
-fn fresh_database_id(page: &PageDocSession, data: &DatabaseData, prefix: &str) -> String {
+pub(super) fn fresh_database_id(
+    page: &PageDocSession,
+    data: &DatabaseData,
+    prefix: &str,
+) -> String {
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     for col in &data.columns {
         used.insert(col.id.clone());
@@ -717,8 +721,40 @@ pub fn handle_authoring_hit(
                 doc_mutated: false,
             })
         }
+        DatabaseAuthoringHitKind::KanbanAddRowAtStart {
+            column_id,
+            seed_value,
+        } => super::row_ops::handle_kanban_add_at_start(
+            page,
+            flow_state,
+            block_id,
+            data,
+            column_id,
+            seed_value.as_ref(),
+            now_ms,
+        ),
+        DatabaseAuthoringHitKind::AddView => {
+            super::row_ops::handle_add_view(page, flow_state, block_id, data, now_ms)
+        }
+        DatabaseAuthoringHitKind::OpenRowMenu { .. }
+        | DatabaseAuthoringHitKind::RowMenuInsertAbove { .. }
+        | DatabaseAuthoringHitKind::RowMenuInsertBelow { .. }
+        | DatabaseAuthoringHitKind::RowMenuDuplicate { .. }
+        | DatabaseAuthoringHitKind::RowMenuDelete { .. } => super::row_ops::handle_row_menu_action(
+            page, flow_state, block_id, data, &hit.kind, now_ms,
+        ),
+        DatabaseAuthoringHitKind::KanbanLaneMenu { .. }
+        | DatabaseAuthoringHitKind::KanbanLaneMenuAddCard { .. }
+        | DatabaseAuthoringHitKind::KanbanLaneMenuDeleteGroup { .. } => {
+            super::row_ops::handle_lane_menu_action(
+                page, flow_state, block_id, data, &hit.kind, now_ms,
+            )
+        }
         DatabaseAuthoringHitKind::ColumnMenuRenameInput
-        | DatabaseAuthoringHitKind::ResizeColumnHandle { .. } => Ok(AuthoringActionResult {
+        | DatabaseAuthoringHitKind::ResizeColumnHandle { .. }
+        | DatabaseAuthoringHitKind::OpenRowPeek { .. }
+        | DatabaseAuthoringHitKind::OpenLinkUrl { .. }
+        | DatabaseAuthoringHitKind::CalendarResizeEvent { .. } => Ok(AuthoringActionResult {
             handled: true,
             doc_mutated: false,
         }),

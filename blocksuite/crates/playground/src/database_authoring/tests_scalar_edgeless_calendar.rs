@@ -163,10 +163,13 @@ fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calend
                 modifiers: Modifiers::default(),
             };
             v.root_mouse_move(&mv, w, cx);
-            assert_eq!(
-                v.flow.database_state.state_for(&db_id).calendar_hovered_day,
-                Some(target_day),
-                "hovering desktop Calendar day cell must set calendar_hovered_day"
+            assert!(
+                matches!(
+                    v.database_hover.target,
+                    Some(super::hover::DatabaseHoverTargetKind::CalendarDay { day_index, .. })
+                        if day_index == target_day
+                ),
+                "hovering desktop Calendar day cell must set paint-only CalendarDay hover target"
             );
         })
         .unwrap();
@@ -367,7 +370,7 @@ fn database_three_view_visual_layout_toolbar_kanban_hover_pills_and_table_header
 
             // 2. Desktop Kanban: lane footer "+ Add" hidden when unhovered, shown on hover,
             //    with invariant total block height; multi-select tags wrap horizontally on 1 row.
-            let mut kanban_idle = DatabaseUiState {
+            let kanban_idle = DatabaseUiState {
                 active_view_id: Some("v-kanban".into()),
                 ..Default::default()
             };
@@ -384,17 +387,6 @@ fn database_three_view_visual_layout_toolbar_kanban_hover_pills_and_table_header
                 &titles,
                 window,
             );
-            let first_bucket = idle_out
-                .authoring_hits
-                .iter()
-                .find_map(|h| match &h.kind {
-                    DatabaseAuthoringHitKind::KanbanLaneDropTarget { bucket_key, .. } => {
-                        Some(bucket_key.clone())
-                    }
-                    _ => None,
-                })
-                .expect("Kanban lane drop target");
-            kanban_idle.kanban_hovered_lane = Some(first_bucket);
             let hovered_out = layout_database_block(
                 &db_data,
                 &kanban_idle,
@@ -412,9 +404,10 @@ fn database_three_view_visual_layout_toolbar_kanban_hover_pills_and_table_header
                 idle_out.height, hovered_out.height,
                 "hovering a Kanban lane must keep block height invariant"
             );
-            assert!(
-                hovered_out.prims.len() > idle_out.prims.len(),
-                "hovering a Kanban lane must paint the lane header ops and footer Add button"
+            assert_eq!(
+                hovered_out.prims.len(),
+                idle_out.prims.len(),
+                "Kanban lane hover is paint-only and must not mutate base layout prims"
             );
 
             // 3. Narrow 390px Desktop container (`342px` block width): keeps active `v-kanban`
@@ -600,11 +593,30 @@ fn title_first_click_places_mid_caret_and_calendar_add_event_opens_empty_draft()
     tick();
     let plus_pt = app.update(|cx| {
         win.update(cx, |v, w, _| {
-            v.database_authoring_hit_screen_center(&cal_db_id, w, |k| {
-                matches!(k, DatabaseAuthoringHitKind::CalendarAddRowOnDay { .. })
-            })
-            .map(|(x, y)| point(px(x), px(y)))
-            .expect("Calendar day + button")
+            let day_rect = v
+                .flow
+                .database_authoring_hits(&cal_db_id)
+                .iter()
+                .find_map(|h| match h.kind {
+                    DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index }
+                        if matches!(
+                            v.database_hover.target,
+                            Some(super::hover::DatabaseHoverTargetKind::CalendarDay {
+                                day_index: hovered,
+                                ..
+                            }) if hovered == day_index
+                        ) =>
+                    {
+                        Some(h.rect)
+                    }
+                    _ => None,
+                })
+                .expect("hovered Calendar day cell");
+            let nr = super::hover::calendar_day_new_row_rect(day_rect);
+            let sr = v
+                .database_local_rect_to_screen(&cal_db_id, nr, false, w)
+                .expect("screen rect");
+            point(px(sr.x + sr.w * 0.5), px(sr.y + sr.h * 0.5))
         })
         .unwrap()
     });

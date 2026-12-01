@@ -90,7 +90,7 @@ pub(super) fn render_table_view(
             prims.push(DatabasePrim::Quad {
                 rect: cell_rect,
                 fill: Some(ctx.palette.hover),
-                border: Some(ctx.palette.brand),
+                border: None,
                 radius: 0.0,
                 dashed: false,
             });
@@ -496,6 +496,13 @@ fn render_table_row(
 
         match col.col_type.as_str() {
             "title" => {
+                super::row_ops::maybe_set_row_menu_anchor(
+                    ctx,
+                    &row.row_id,
+                    false,
+                    cell_rect,
+                    popover_anchor,
+                );
                 if let Some(laid) = rich_layouts.get(slot_idx).and_then(Option::as_ref) {
                     prims.push(rich_cell_prim(
                         laid.clone(),
@@ -601,87 +608,83 @@ fn render_table_row(
                     });
                 }
             }
-            "number" => {
-                if let Some(val) = cell_val.and_then(DatabaseCellValue::as_f64) {
-                    let fmt = col
-                        .schema
-                        .and_then(|c| c.data.get("format"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("number");
-                    let dec = col
-                        .schema
-                        .and_then(|c| c.data.get("decimal"))
-                        .and_then(serde_json::Value::as_u64)
-                        .map(|d| d as usize);
-                    let formatted = format_database_number(val, fmt, dec);
+            "number" | "date" | "created-time" | "link" => {
+                let mut push_text = |text: &str, size: f32, color, a: InlineAlign| {
+                    let style = InlineStyle::new(FONT_SANS, size, 400.0, color);
                     prims.push(ctx.single_line_clipped(
-                        &formatted,
-                        InlineStyle::new(
-                            FONT_SANS,
-                            TYPOGRAPHY.font_sm_px,
-                            400.0,
-                            ctx.palette.text_primary,
-                        ),
+                        text,
+                        style,
                         inner_x,
                         cell_rect.y,
                         inner_w,
                         ROW_HEIGHT,
-                        InlineAlign::Right,
+                        a,
                     ));
-                }
-            }
-            "date" => {
-                if let Some(ts) = cell_val.and_then(DatabaseCellValue::as_i64) {
-                    let formatted = format_database_date(ts, (ctx.offset_at_ms)(ts));
-                    prims.push(ctx.single_line_clipped(
-                        &formatted,
-                        InlineStyle::new(
-                            FONT_SANS,
-                            TYPOGRAPHY.font_sm_px,
-                            400.0,
-                            ctx.palette.text_primary,
-                        ),
-                        inner_x,
-                        cell_rect.y,
-                        inner_w,
-                        ROW_HEIGHT,
-                        align,
-                    ));
-                }
-            }
-            "created-time" => {
-                if let Some(ts) = row.created_at {
-                    let formatted = format_database_created_time(ts, (ctx.offset_at_ms)(ts));
-                    prims.push(ctx.single_line_clipped(
-                        &formatted,
-                        InlineStyle::new(
-                            FONT_SANS,
-                            TYPOGRAPHY.font_xs_px + 1.0,
-                            400.0,
-                            ctx.palette.text_secondary,
-                        ),
-                        inner_x,
-                        cell_rect.y,
-                        inner_w,
-                        ROW_HEIGHT,
-                        align,
-                    ));
-                }
-            }
-            "link" => {
-                if let Some(url) = cell_val.and_then(DatabaseCellValue::as_str)
-                    && !url.is_empty()
-                {
-                    let formatted = isolate_ltr(url);
-                    prims.push(ctx.single_line_clipped(
-                        &formatted,
-                        InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_sm_px, 400.0, ctx.palette.link),
-                        inner_x,
-                        cell_rect.y,
-                        inner_w,
-                        ROW_HEIGHT,
-                        align,
-                    ));
+                };
+                match col.col_type.as_str() {
+                    "number" => {
+                        if let Some(val) = cell_val.and_then(DatabaseCellValue::as_f64) {
+                            let fmt = col
+                                .schema
+                                .and_then(|c| c.data.get("format"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("number");
+                            let dec = col
+                                .schema
+                                .and_then(|c| c.data.get("decimal"))
+                                .and_then(serde_json::Value::as_u64)
+                                .map(|d| d as usize);
+                            let formatted = format_database_number(val, fmt, dec);
+                            push_text(
+                                &formatted,
+                                TYPOGRAPHY.font_sm_px,
+                                ctx.palette.text_primary,
+                                InlineAlign::Right,
+                            );
+                        }
+                    }
+                    "date" => {
+                        if let Some(ts) = cell_val.and_then(DatabaseCellValue::as_i64) {
+                            let formatted = format_database_date(ts, (ctx.offset_at_ms)(ts));
+                            push_text(
+                                &formatted,
+                                TYPOGRAPHY.font_sm_px,
+                                ctx.palette.text_primary,
+                                align,
+                            );
+                        }
+                    }
+                    "created-time" => {
+                        if let Some(ts) = row.created_at {
+                            let formatted =
+                                format_database_created_time(ts, (ctx.offset_at_ms)(ts));
+                            push_text(
+                                &formatted,
+                                TYPOGRAPHY.font_xs_px + 1.0,
+                                ctx.palette.text_secondary,
+                                align,
+                            );
+                        }
+                    }
+                    "link" => {
+                        if let Some(url) = cell_val.and_then(DatabaseCellValue::as_str)
+                            && !url.is_empty()
+                        {
+                            let formatted = isolate_ltr(url);
+                            push_text(&formatted, TYPOGRAPHY.font_sm_px, ctx.palette.link, align);
+                            let trimmed = url.trim();
+                            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                                authoring_hits.push(DatabaseAuthoringHit {
+                                    rect: cell_rect,
+                                    kind: DatabaseAuthoringHitKind::OpenLinkUrl {
+                                        url: trimmed.to_string(),
+                                    },
+                                    scrolls_x: true,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {
@@ -705,14 +708,15 @@ fn render_table_row(
                         _ => String::new(),
                     };
                     if !text.is_empty() {
+                        let style = InlineStyle::new(
+                            FONT_SANS,
+                            TYPOGRAPHY.font_sm_px,
+                            400.0,
+                            ctx.palette.text_primary,
+                        );
                         prims.push(ctx.single_line_clipped(
                             &text,
-                            InlineStyle::new(
-                                FONT_SANS,
-                                TYPOGRAPHY.font_sm_px,
-                                400.0,
-                                ctx.palette.text_primary,
-                            ),
+                            style,
                             inner_x,
                             cell_rect.y,
                             inner_w,

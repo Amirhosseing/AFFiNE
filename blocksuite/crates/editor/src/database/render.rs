@@ -140,12 +140,7 @@ pub fn layout_database_block(
         } else {
             palette.text_secondary
         };
-        let tab_style = InlineStyle::new(
-            FONT_SANS,
-            TYPOGRAPHY.font_xs_px + 1.0,
-            if is_active { 500.0 } else { 400.0 },
-            tab_ink,
-        );
+        let tab_style = InlineStyle::new(FONT_SANS, TYPOGRAPHY.font_xs_px + 1.0, 500.0, tab_ink);
         let measured = layout_inline(
             label,
             &tab_style,
@@ -460,6 +455,19 @@ pub fn layout_database_block(
                 kind: DatabaseHitKind::ToggleMoreViews,
                 scrolls_x: false,
             });
+            cursor = more_x + more_w + tab_gap;
+        }
+        if !mobile_readonly {
+            super::row_ops::push_add_view_button(
+                axis,
+                cursor,
+                y,
+                tab_h,
+                tabs_right,
+                palette.icon,
+                &mut prims,
+                &mut authoring_hits,
+            );
         }
     }
     y += tab_h + 8.0;

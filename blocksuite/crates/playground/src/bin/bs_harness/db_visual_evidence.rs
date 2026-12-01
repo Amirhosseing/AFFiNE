@@ -546,3 +546,158 @@ pub(super) fn render_r19_visual_evidence(out_dir: &Path, prefix: &str) -> Result
 
     Ok(())
 }
+
+/// Render desktop hover, row/card ops, title editing, CenterPeek, and Calendar hover evidence
+/// PNGs at `1280×860`.
+pub fn render_db_hover_evidence(out_dir: &Path) -> Result<()> {
+    use super::dnd_motion_evidence::db_hit_screen_center;
+    use anyhow::Context as _;
+    use blocksuite_editor::database::DatabaseAuthoringHitKind;
+
+    std::fs::create_dir_all(out_dir)?;
+
+    // 1. Table hover with 4x12 grip + title cell OPEN / ... ops.
+    {
+        let (state, db_id) = build_db_visual_doc_ext(false)?;
+        let session = start_headless_session(
+            1280,
+            860,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| {
+            v.set_document(state, cx);
+            v.set_database_active_view(&db_id, "v-table", cx);
+        })?;
+        session.settle(60);
+        session.frame()?;
+        let row1 = db_hit_screen_center(&session, &db_id, |k| {
+            matches!(
+                k,
+                DatabaseAuthoringHitKind::EditCell { row_id, col_type, .. }
+                    if row_id == "row-1" && col_type == "title"
+            )
+        })
+        .context("row-1 title cell")?;
+        session.pointer_move(row1.0, row1.1, false);
+        session.settle(30);
+        save_session_png(
+            &session,
+            &out_dir.join("after-table-hover-row-ops.png"),
+            "after-table-hover-row-ops",
+        )?;
+
+        // 1b. Pressing the hovered title in place edits it and hides the row's OPEN / … ops.
+        session.pointer_down(row1.0, row1.1);
+        session.settle(16);
+        session.pointer_up(row1.0, row1.1);
+        session.settle(30);
+        save_session_png(
+            &session,
+            &out_dir.join("after-table-title-edit-hides-row-ops.png"),
+            "after-table-title-edit-hides-row-ops",
+        )?;
+        session.key("escape", false, false);
+        session.settle(30);
+
+        // 2. Desktop centered Record Peek detail panel, then its title in edit.
+        session.view(|v, cx| {
+            v.open_database_record_sheet(&db_id, "row-1", cx);
+        })?;
+        session.settle(30);
+        save_session_png(
+            &session,
+            &out_dir.join("after-desktop-record-peek.png"),
+            "after-desktop-record-peek",
+        )?;
+        let title =
+            super::element_center(&session.frame()?, "overlay.database_record_sheet.title")?;
+        session.pointer_down(title.0, title.1);
+        session.settle(16);
+        session.pointer_up(title.0, title.1);
+        session.settle(30);
+        session.type_text(" (edited)")?;
+        session.settle(30);
+        save_session_png(
+            &session,
+            &out_dir.join("after-desktop-record-peek-title-edit.png"),
+            "after-desktop-record-peek-title-edit",
+        )?;
+    }
+
+    // 3. Kanban card & lane header hover ops.
+    {
+        let (state, db_id) = build_db_visual_doc_ext(false)?;
+        let session = start_headless_session(
+            1280,
+            860,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| {
+            v.set_document(state, cx);
+            v.set_database_active_view(&db_id, "v-kanban", cx);
+        })?;
+        session.settle(60);
+        session.frame()?;
+        let card2 = db_hit_screen_center(&session, &db_id, |k| {
+            matches!(k, DatabaseAuthoringHitKind::KanbanCardDragRegion { row_id, .. } if row_id == "row-2")
+        })
+        .context("kanban row-2 card")?;
+        session.pointer_move(card2.0, card2.1, false);
+        session.settle(30);
+        save_session_png(
+            &session,
+            &out_dir.join("after-kanban-hover-card-ops.png"),
+            "after-kanban-hover-card-ops",
+        )?;
+    }
+
+    // 4. Calendar hover (day + New row) + Calendar idle (no permanent Today +).
+    {
+        let (state, db_id) = build_db_visual_doc_ext(false)?;
+        let session = start_headless_session(
+            1280,
+            860,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        )?;
+        session.view(|v, cx| {
+            v.set_document(state, cx);
+            v.set_database_active_view(&db_id, "v-cal", cx);
+        })?;
+        session.settle(60);
+        session.frame()?;
+        // 4a. Calendar day hover (+ New row) and 4b. Dual-date-col event resize handles.
+        let day_pt = db_hit_screen_center(&session, &db_id, |k| {
+            matches!(k, DatabaseAuthoringHitKind::CalendarDayDropTarget { .. })
+        })
+        .context("calendar day cell")?;
+        session.pointer_move(day_pt.0, day_pt.1, false);
+        session.settle(30);
+        save_session_png(
+            &session,
+            &out_dir.join("after-calendar-hover.png"),
+            "after-calendar-hover",
+        )?;
+        if let Some(ev_pt) = db_hit_screen_center(&session, &db_id, |k| {
+            matches!(k, DatabaseAuthoringHitKind::CalendarDragEventStart { .. })
+        }) {
+            session.pointer_move(ev_pt.0, ev_pt.1, false);
+            session.settle(30);
+            save_session_png(
+                &session,
+                &out_dir.join("after-calendar-event-resize-hover.png"),
+                "after-calendar-event-resize-hover",
+            )?;
+        }
+    }
+
+    Ok(())
+}

@@ -168,31 +168,7 @@ impl Overlays {
                     }
                 } else {
                     // A pointer on an open popover does not reach the blocks under it.
-                    let shielded = [
-                        self.slash_menu().and_then(|menu| menu.rect),
-                        self.slash_menu().and_then(|menu| menu.submenu_rect),
-                        self.slash_menu().and_then(|menu| menu.preview_rect),
-                        self.linked_doc_menu().and_then(|menu| menu.rect),
-                        self.link_popup().and_then(|popup| popup.rect),
-                        self.open_toolbar().and_then(|toolbar| toolbar.rect),
-                        self.open_toolbar().and_then(|toolbar| toolbar.submenu_rect),
-                        self.code_toolbar_rect,
-                        self.image_toolbar_rect,
-                        self.attachment_toolbar_rect,
-                        self.bookmark_toolbar_rect,
-                        self.callout_toolbar_rect,
-                        self.callout_icon_picker_rect,
-                        self.code_lang_picker().and_then(|p| p.rect),
-                        self.code_more_menu().and_then(|m| m.rect),
-                        self.equation_editor().and_then(|editor| editor.rect),
-                        self.bookmark_prompt().and_then(|prompt| prompt.rect),
-                        self.context_menu().and_then(|menu| menu.rect),
-                        self.block_menu().and_then(|menu| menu.rect),
-                        self.block_menu().and_then(|menu| menu.submenu_rect),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|rect| rect.contains(x, y));
+                    let shielded = self.shields_point(x, y);
                     let hovered = if shielded {
                         self.hovered.clone()
                     } else {

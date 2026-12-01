@@ -1,10 +1,7 @@
 //! Narrow Calendar capsule inline editing: the caret follows a title wider than the capsule,
 //! and no day shows its `+` button while an event is edited or dragged.
 
-use blocksuite_editor::{
-    block_flow::FlowRect,
-    database::{DatabaseAuthoringHitKind, DatabasePrim},
-};
+use blocksuite_editor::database::DatabaseAuthoringHitKind;
 use ui::{
     EntityInputHandler, Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource,
     TouchPhase, point, px,
@@ -14,7 +11,7 @@ use crate::{PlaygroundOptions, PlaygroundTheme};
 
 use super::{
     tests_dnd_motion::{mouse_down, mouse_move, mouse_up},
-    tests_inline_and_overflow::{build_roadmap_doc, rendered_view_prims},
+    tests_inline_and_overflow::build_roadmap_doc,
     tests_inline_and_popovers::open_authoring_window,
 };
 
@@ -107,50 +104,59 @@ fn narrow_calendar_capsule_inline_edit_follows_caret_and_hides_day_plus_while_ed
         mouse_move(&headless, f32::from(pt.x), f32::from(pt.y), false);
         tick();
     };
-    // Count of day `+` buttons painted this frame, and whether some day is hovered.
+    // Whether the paint-only day `+ New row` button is shown this frame, and whether a day is hovered.
     let plus_state = || {
-        app.update(|cx| {
-            win.update(cx, |v, w, _| {
-                let plus_rects: Vec<FlowRect> = v
-                    .flow
-                    .database_authoring_hits(&db_id)
-                    .iter()
-                    .filter(|h| {
-                        matches!(h.kind, DatabaseAuthoringHitKind::CalendarAddRowOnDay { .. })
-                    })
-                    .map(|h| h.rect)
-                    .collect();
-                let painted = rendered_view_prims(v, w, &db_id)
-                    .iter()
-                    .filter(|p| {
-                        matches!(p, DatabasePrim::Quad { rect, .. } if plus_rects.contains(rect))
-                    })
-                    .count();
-                assert_eq!(
-                    plus_rects.len(),
-                    painted,
-                    "hidden day `+` must never leave an invisible clickable hit region"
-                );
-                let hovered = v
-                    .flow
-                    .database_state
-                    .state_for(&db_id)
-                    .calendar_hovered_day
-                    .is_some();
-                (painted, hovered)
-            })
-            .unwrap()
-        })
+        let snap = app.update(|cx| {
+            win.update(cx, |_, w, _| w.frame_snapshot().clone())
+                .unwrap()
+        });
+        let painted = usize::from(snap.elements.contains_key("overlay.calendar_day_new_row"));
+        let hovered = app.update(|cx| {
+            win.read(cx)
+                .unwrap()
+                .database_hover
+                .target
+                .as_ref()
+                .is_some_and(|t| {
+                    matches!(t, super::hover::DatabaseHoverTargetKind::CalendarDay { .. })
+                })
+        });
+        (painted, hovered)
     };
     hover(day_pts[0]);
     let (idle_plus, idle_hovered) = plus_state();
     assert!(
-        idle_hovered && idle_plus >= 1,
-        "idle hovered day must show `+`"
+        idle_hovered && idle_plus == 1,
+        "idle hovered day must show paint-only `+ New row`"
     );
 
-    // 1. Edit the capsule title with text far wider than the capsule.
+    // 1. Single-clicking the event capsule opens desktop CenterPeek; close it and open inline
+    //    title editing on the narrow capsule to verify caret-follow scrolling.
     headless.simulate_click(capsule_pt);
+    tick();
+    assert!(
+        app.update(|cx| win.read(cx).unwrap().database_record_sheet().is_some()),
+        "single-clicking a desktop Calendar event capsule must open CenterPeek"
+    );
+    app.update(|cx| {
+        win.update(cx, |v, w, cx| {
+            v.close_database_record_sheet(cx);
+            let auth = v.flow.database_state.authoring_mut(&db_id);
+            auth.dismiss_popovers();
+            auth.active_cell = Some(blocksuite_editor::database::ActiveCellEditor {
+                row_id: "r1".to_string(),
+                column_id: "title".to_string(),
+                col_type: "title".to_string(),
+                draft: "Sprint Kickoff".to_string(),
+                error: None,
+                select_filter: String::new(),
+                calendar_day_index: Some(capsule_day),
+            });
+            v.sync_database_authoring_input(Some(w), cx);
+            cx.notify();
+        })
+        .unwrap();
+    });
     tick();
     let typed = "Calendar Long Event Title 2026";
     app.update(|cx| {
@@ -314,7 +320,7 @@ fn narrow_calendar_capsule_inline_edit_follows_caret_and_hides_day_plus_while_ed
 
     // 2. No day shows `+` while the event is being edited (nor leaves a hidden clickable `+` hit).
     hover(day_pts[1]);
-    assert_eq!(plus_state(), (0, true), "`+` must hide while editing");
+    assert_eq!(plus_state().0, 0, "`+` must hide while editing");
     let rows_before_plus_click = app.update(|cx| {
         win.read(cx)
             .unwrap()
@@ -356,7 +362,7 @@ fn narrow_calendar_capsule_inline_edit_follows_caret_and_hides_day_plus_while_ed
             v.flow
                 .database_state
                 .set_calendar_selected_day(&db_id, Some(capsule_day));
-            v.flow.database_state.update_pointer_hover(None, None);
+            v.clear_database_hover(cx);
             cx.notify();
         })
         .unwrap();

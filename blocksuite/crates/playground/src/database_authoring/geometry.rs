@@ -291,6 +291,9 @@ impl PlaygroundView {
     /// scroll.
     pub(crate) fn database_inline_screen_box(&self, w: &Window) -> Option<(FlowRect, (f32, f32))> {
         let session = self.database_input.as_ref()?;
+        if matches!(session.target, DatabaseInlineTarget::RecordTitle { .. }) {
+            return self.record_title_screen_box(w);
+        }
         let layout = self.flow_layout()?;
         if session.target.is_popover_field() {
             let (_, overlay) = self.database_popover_overlay(&layout, w)?;
@@ -583,63 +586,5 @@ impl PlaygroundView {
             self.editor_focus.focus(w, cx);
         }
         self.sync_database_authoring_input(window, cx);
-    }
-
-    pub(super) fn update_calendar_hover(
-        &mut self,
-        pos_x: f32,
-        pos_y: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut hit_target: Option<(String, i64)> = None;
-        let mut kanban_target: Option<(String, String)> = None;
-        if pos_y >= TOPBAR_HEIGHT
-            && let Some(layout) = self.flow_layout()
-        {
-            let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-            let world_x = pos_x - geom.column_x;
-            let world_y = pos_y - TOPBAR_HEIGHT + self.scroll_y;
-            for block in &layout.blocks {
-                if block.body.kind == crate::block_flow::FlowKind::Database
-                    && block.rect().contains(world_x, world_y)
-                {
-                    let lx = world_x - block.x;
-                    let ly = world_y - block.y;
-                    let sx = block.body.code_scroll.map_or(0.0, |cs| {
-                        self.overlays.code_scroll_x_for(&block.block_id, cs)
-                    });
-                    for h in self.flow.database_authoring_hits(&block.block_id) {
-                        let hx = if h.scrolls_x { lx + sx } else { lx };
-                        if !h.rect.contains(hx, ly) {
-                            continue;
-                        }
-                        match &h.kind {
-                            database::DatabaseAuthoringHitKind::CalendarDayDropTarget {
-                                day_index,
-                            } => {
-                                hit_target = Some((block.block_id.clone(), *day_index));
-                            }
-                            database::DatabaseAuthoringHitKind::KanbanLaneDropTarget {
-                                bucket_key,
-                                ..
-                            } => {
-                                kanban_target = Some((block.block_id.clone(), bucket_key.clone()));
-                            }
-                            _ => {}
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        if self.flow.database_state.update_pointer_hover(
-            hit_target.as_ref().map(|(id, day)| (id.as_str(), *day)),
-            kanban_target
-                .as_ref()
-                .map(|(id, key)| (id.as_str(), key.as_str())),
-        ) {
-            cx.notify();
-        }
     }
 }

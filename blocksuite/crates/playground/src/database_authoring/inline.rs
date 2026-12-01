@@ -52,6 +52,12 @@ pub(crate) enum DatabaseInlineTarget {
     FilterValue {
         block_id: String,
     },
+    /// Title of the row shown in the open record peek, edited in its live `Y.Text` like a
+    /// `LiveRichCell` title.
+    RecordTitle {
+        block_id: String,
+        row_id: String,
+    },
 }
 
 impl DatabaseInlineTarget {
@@ -61,18 +67,33 @@ impl DatabaseInlineTarget {
             | Self::ScalarCell { block_id, .. }
             | Self::ColumnRename { block_id, .. }
             | Self::SelectFilter { block_id, .. }
-            | Self::FilterValue { block_id } => block_id,
+            | Self::FilterValue { block_id }
+            | Self::RecordTitle { block_id, .. } => block_id,
         }
     }
 
-    pub(crate) fn is_live_rich_cell(&self) -> bool {
-        matches!(self, Self::LiveRichCell { .. })
+    /// The live `Y.Text` that each keystroke splices into, as `(block_id, row_id, column_id,
+    /// is_title)`.
+    pub(crate) fn live_text(&self) -> Option<(&str, &str, &str, bool)> {
+        match self {
+            Self::LiveRichCell {
+                block_id,
+                row_id,
+                column_id,
+                is_title,
+            } => Some((block_id, row_id, column_id, *is_title)),
+            Self::RecordTitle { block_id, row_id } => Some((block_id, row_id, "", true)),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_popover_field(&self) -> bool {
         matches!(
             self,
-            Self::ColumnRename { .. } | Self::SelectFilter { .. } | Self::FilterValue { .. }
+            Self::ColumnRename { .. }
+                | Self::SelectFilter { .. }
+                | Self::FilterValue { .. }
+                | Self::RecordTitle { .. }
         )
     }
 
@@ -133,6 +154,16 @@ impl DatabaseInlineTarget {
                 },
             ) => b1 == b2 && r1 == r2 && c1 == c2,
             (Self::FilterValue { block_id: b1 }, Self::FilterValue { block_id: b2 }) => b1 == b2,
+            (
+                Self::RecordTitle {
+                    block_id: b1,
+                    row_id: r1,
+                },
+                Self::RecordTitle {
+                    block_id: b2,
+                    row_id: r2,
+                },
+            ) => b1 == b2 && r1 == r2,
             _ => false,
         }
     }
@@ -231,7 +262,12 @@ impl PlaygroundView {
         }
         for (block_id, st) in self.flow.database_state.states() {
             let a = &st.authoring;
-            if a.column_menu.is_some() || a.active_cell.is_some() || a.toolbar_panel.is_some() {
+            if a.column_menu.is_some()
+                || a.row_menu.is_some()
+                || a.lane_menu.is_some()
+                || a.active_cell.is_some()
+                || a.toolbar_panel.is_some()
+            {
                 return Some(block_id.clone());
             }
         }
@@ -243,6 +279,25 @@ impl PlaygroundView {
     ) -> Option<(DatabaseInlineTarget, String, bool)> {
         if self.is_database_write_readonly() {
             return None;
+        }
+        if let Some(sheet) = &self.database_record_sheet
+            && sheet.title_editing
+        {
+            let title = self
+                .database_snapshot_data(&sheet.block_id)
+                .and_then(|db| {
+                    let row = db.rows.iter().find(|r| r.row_id == sheet.row_id)?;
+                    Some(row.title.plain.clone())
+                })
+                .unwrap_or_default();
+            return Some((
+                DatabaseInlineTarget::RecordTitle {
+                    block_id: sheet.block_id.clone(),
+                    row_id: sheet.row_id.clone(),
+                },
+                title,
+                false,
+            ));
         }
         for (block_id, st) in self.flow.database_state.states() {
             let a = &st.authoring;
@@ -336,7 +391,7 @@ impl PlaygroundView {
         let desired = self.desired_database_inline_target();
         let changed = match (&self.database_input, desired) {
             (Some(cur), Some((target, text, _))) if cur.target.same_slot(&target) => {
-                if !target.is_live_rich_cell()
+                if target.live_text().is_none()
                     && !cur.anchored.input.composing()
                     && cur.anchored.input.text != text
                     && let Some(cur_mut) = self.database_input.as_mut()
@@ -360,12 +415,7 @@ impl PlaygroundView {
                     }
                 }
                 let mut anchored = AnchoredInlineInput::new(text, multiline);
-                if let DatabaseInlineTarget::LiveRichCell {
-                    ref block_id,
-                    ref row_id,
-                    ref column_id,
-                    is_title,
-                } = target
+                if let Some((block_id, row_id, column_id, is_title)) = target.live_text()
                     && let Some(page) = self.page()
                 {
                     anchored.update_anchors(|off| {
@@ -428,63 +478,39 @@ impl PlaygroundView {
             session.dirty = true;
         }
 
+        if let Some((block_id, row_id, column_id, is_title)) = target.live_text() {
+            let mut pending_sync: Option<Option<Vec<u8>>> = None;
+            if let Some((start, del, insert)) = splice {
+                let now_ms = self.now_ms(cx) as u64;
+                let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
+                if self.splice_database_live_text(
+                    (block_id, row_id, column_id, is_title),
+                    (start, del, &insert),
+                    now_ms,
+                ) {
+                    pending_sync = Some(before_sv);
+                }
+            }
+            if let Some(session) = self.database_input.as_mut()
+                && let Some(page) = self
+                    .page_id
+                    .as_deref()
+                    .and_then(|id| self.state.workspace.page(id))
+            {
+                session.anchored.update_anchors(|off| {
+                    page.encode_database_cell_relative_position(
+                        block_id, row_id, column_id, is_title, off as u64,
+                    )
+                    .ok()
+                    .flatten()
+                });
+            }
+            if let Some(before_sv) = pending_sync {
+                self.sync_after_database_mutation(before_sv, cx);
+            }
+        }
         match &target {
-            DatabaseInlineTarget::LiveRichCell {
-                block_id,
-                row_id,
-                column_id,
-                is_title,
-            } => {
-                let mut pending_sync: Option<Option<Vec<u8>>> = None;
-                if let Some((start, del, insert)) = splice {
-                    let now_ms = self.now_ms(cx) as u64;
-                    let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-                    let mutated = if let Ok(page) = self.page_mut() {
-                        let res = if *is_title {
-                            page.splice_database_row_title(
-                                block_id,
-                                row_id,
-                                start as u64,
-                                del as u64,
-                                &insert,
-                                now_ms,
-                            )
-                        } else {
-                            page.splice_database_cell_text(
-                                block_id,
-                                row_id,
-                                column_id,
-                                start as u64,
-                                del as u64,
-                                &insert,
-                                now_ms,
-                            )
-                        };
-                        res.ok().flatten().is_some()
-                    } else {
-                        false
-                    };
-                    if mutated {
-                        pending_sync = Some(before_sv);
-                    }
-                }
-                if let Some(session) = self.database_input.as_mut()
-                    && let Some(page) = self
-                        .page_id
-                        .as_deref()
-                        .and_then(|id| self.state.workspace.page(id))
-                {
-                    session.anchored.update_anchors(|off| {
-                        page.encode_database_cell_relative_position(
-                            block_id, row_id, column_id, *is_title, off as u64,
-                        )
-                        .ok()
-                        .flatten()
-                    });
-                }
-                if let Some(before_sv) = pending_sync {
-                    self.sync_after_database_mutation(before_sv, cx);
-                }
+            DatabaseInlineTarget::LiveRichCell { block_id, .. } => {
                 let auth = self.flow.database_state.authoring_mut(block_id);
                 if let Some(ed) = auth.active_cell.as_mut() {
                     ed.draft = display;
@@ -527,6 +553,7 @@ impl PlaygroundView {
                 let auth = self.flow.database_state.authoring_mut(block_id);
                 auth.filter_draft.value = display;
             }
+            DatabaseInlineTarget::RecordTitle { .. } => {}
         }
 
         self.reset_caret_blink(cx);
@@ -573,39 +600,14 @@ impl PlaygroundView {
                 .max(1);
             let offset_at = self.utc_offset_resolver();
             match &session.target {
-                DatabaseInlineTarget::LiveRichCell {
-                    block_id,
-                    row_id,
-                    column_id,
-                    is_title,
-                } => {
-                    if let Some((start, del, insert)) = unmark_splice {
+                DatabaseInlineTarget::LiveRichCell { .. }
+                | DatabaseInlineTarget::RecordTitle { .. } => {
+                    if let Some(live) = session.target.live_text()
+                        && let Some((start, del, insert)) = unmark_splice
+                    {
                         let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
-                        let mutated = if let Ok(page) = self.page_mut() {
-                            let res = if *is_title {
-                                page.splice_database_row_title(
-                                    block_id,
-                                    row_id,
-                                    start as u64,
-                                    del as u64,
-                                    &insert,
-                                    now_ms,
-                                )
-                            } else {
-                                page.splice_database_cell_text(
-                                    block_id,
-                                    row_id,
-                                    column_id,
-                                    start as u64,
-                                    del as u64,
-                                    &insert,
-                                    now_ms,
-                                )
-                            };
-                            res.ok().flatten().is_some()
-                        } else {
-                            false
-                        };
+                        let mutated =
+                            self.splice_database_live_text(live, (start, del, &insert), now_ms);
                         if mutated && let Some(cx_ref) = cx {
                             self.sync_after_database_mutation(before_sv, cx_ref);
                         } else if mutated {
@@ -668,10 +670,46 @@ impl PlaygroundView {
                 | DatabaseInlineTarget::FilterValue { .. } => {}
             }
         }
+        if let Some(sheet) = self.database_record_sheet.as_mut() {
+            sheet.title_editing = false;
+        }
         self.flow
             .database_state
             .authoring_mut(&block_id)
             .dismiss_popovers();
         true
+    }
+
+    /// Splice `(start, delete_len, insert)` UTF-16 units into the live `Y.Text` of
+    /// [`DatabaseInlineTarget::live_text`]. Returns whether the document changed.
+    fn splice_database_live_text(
+        &mut self,
+        (block_id, row_id, column_id, is_title): (&str, &str, &str, bool),
+        (start, del, insert): (usize, usize, &str),
+        now_ms: u64,
+    ) -> bool {
+        self.page_mut().is_ok_and(|page| {
+            let res = if is_title {
+                page.splice_database_row_title(
+                    block_id,
+                    row_id,
+                    start as u64,
+                    del as u64,
+                    insert,
+                    now_ms,
+                )
+            } else {
+                page.splice_database_cell_text(
+                    block_id,
+                    row_id,
+                    column_id,
+                    start as u64,
+                    del as u64,
+                    insert,
+                    now_ms,
+                )
+            };
+            res.ok().flatten().is_some()
+        })
     }
 }

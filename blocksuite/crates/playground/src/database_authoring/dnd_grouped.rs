@@ -1,7 +1,7 @@
 //! Grouped-view (`Kanban` & grouped `Table`) `manuallyCardSort` card/row commit and scalar drag
 //! commit helpers (`ColumnResize`, `ProgressScrub`) for [`PlaygroundView`].
 
-use blocksuite_editor::database;
+use blocksuite_editor::{block_flow::FlowRect, database};
 use blocksuite_playground_doc::{
     read::{DatabaseData, DatabaseGroupBy},
     schema::DatabaseCellSpec,
@@ -10,6 +10,96 @@ use blocksuite_playground_doc::{
 use ui::Context;
 
 use crate::PlaygroundView;
+
+/// Active pointer drag inside a writable desktop `affine:database` block.
+#[derive(Clone, Debug)]
+pub(crate) enum DatabaseDragState {
+    ColumnResize {
+        block_id: String,
+        column_id: String,
+        start_x: f32,
+        start_width: f32,
+    },
+    ProgressScrub {
+        block_id: String,
+        row_id: String,
+        column_id: String,
+        bar_x: f32,
+        bar_w: f32,
+        scrolls_x: bool,
+    },
+    CalendarReschedule {
+        block_id: String,
+        row_id: String,
+        origin_day: i64,
+        target_day: i64,
+        span_days: i64,
+        source_chip_rect: FlowRect,
+        grab_offset_x: f32,
+        grab_offset_y: f32,
+        pointer_screen: (f32, f32),
+        start_screen: (f32, f32),
+        event_title: String,
+        promoted: bool,
+    },
+    CalendarResize {
+        block_id: String,
+        row_id: String,
+        origin_day: i64,
+        target_day: i64,
+        is_end: bool,
+    },
+    KanbanMoveCard {
+        block_id: String,
+        row_id: String,
+        column_id: String,
+        origin_bucket_key: String,
+        target_bucket_key: String,
+        target_seed: Option<DatabaseCellSpec>,
+        target_before_row_id: Option<String>,
+        drop_line_local: Option<(f32, f32, f32)>,
+        source_card_rect: FlowRect,
+        grab_offset_x: f32,
+        grab_offset_y: f32,
+        pointer_screen: (f32, f32),
+        card_title: String,
+        card_tags: Vec<String>,
+        start_x: f32,
+        start_y: f32,
+        promoted: bool,
+        pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
+    },
+    TableRowReorder {
+        block_id: String,
+        row_id: String,
+        origin_bucket_key: Option<String>,
+        target_bucket_key: Option<String>,
+        target_before_row_id: Option<String>,
+        drop_line_local: Option<(f32, f32, f32)>,
+        source_row_rect: FlowRect,
+        grab_offset_x: f32,
+        grab_offset_y: f32,
+        pointer_screen: (f32, f32),
+        row_title: String,
+        start_y: f32,
+        promoted: bool,
+    },
+    TableColumnReorder {
+        block_id: String,
+        column_id: String,
+        origin_col_index: usize,
+        target_col_index: usize,
+        drop_line_local: Option<(f32, f32, f32)>,
+        source_header_rect: FlowRect,
+        grab_offset_x: f32,
+        grab_offset_y: f32,
+        pointer_screen: (f32, f32),
+        col_name: String,
+        start_x: f32,
+        promoted: bool,
+        pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
+    },
+}
 
 impl PlaygroundView {
     pub(super) fn commit_grouped_database_row_move(
@@ -250,6 +340,116 @@ impl PlaygroundView {
                 cx.notify();
             }
         }
+        true
+    }
+
+    pub(super) fn update_calendar_resize_drag(
+        &mut self,
+        drag: super::DatabaseDragState,
+        pos_x: f32,
+        pos_y: f32,
+        window: &ui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let super::DatabaseDragState::CalendarResize {
+            block_id,
+            row_id,
+            origin_day,
+            target_day,
+            is_end,
+        } = drag
+        else {
+            return false;
+        };
+        let next_day = self
+            .database_block_local_coords(&block_id, pos_x, pos_y, window)
+            .and_then(|(lx, ly)| {
+                self.flow
+                    .database_authoring_hits(&block_id)
+                    .iter()
+                    .find_map(|h| match h.kind {
+                        blocksuite_editor::database::DatabaseAuthoringHitKind::CalendarDayDropTarget {
+                            day_index,
+                        } if h.rect.contains(lx, ly) => Some(day_index),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(target_day);
+        self.database_drag = Some(super::DatabaseDragState::CalendarResize {
+            block_id: block_id.clone(),
+            row_id: row_id.clone(),
+            origin_day,
+            target_day: next_day,
+            is_end,
+        });
+        if next_day != target_day {
+            self.flow
+                .database_state
+                .authoring_mut(&block_id)
+                .calendar_drag = Some(blocksuite_editor::database::CalendarDragState {
+                row_id,
+                origin_day,
+                target_day: next_day,
+            });
+            cx.notify();
+        }
+        true
+    }
+
+    pub(super) fn commit_calendar_resize_drag(
+        &mut self,
+        drag: super::DatabaseDragState,
+        now_ms: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let super::DatabaseDragState::CalendarResize {
+            block_id,
+            row_id,
+            origin_day,
+            target_day,
+            is_end,
+        } = drag
+        else {
+            return false;
+        };
+        self.flow
+            .database_state
+            .authoring_mut(&block_id)
+            .calendar_drag = None;
+        if target_day == origin_day {
+            cx.notify();
+            return true;
+        }
+        let Some(db_data) = self.database_snapshot_data(&block_id) else {
+            return false;
+        };
+        let ui_state = self.flow.database_state.state_for(&block_id);
+        let Some(view) = ui_state
+            .active_view_id
+            .as_deref()
+            .and_then(|id| db_data.views.iter().find(|v| v.id == id))
+            .or_else(|| db_data.views.first())
+            .cloned()
+        else {
+            return false;
+        };
+        let offset_at = self.utc_offset_resolver();
+        let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
+        let mutated = self.page_mut().ok().is_some_and(|page| {
+            let _ = page.stop_capturing();
+            let ok = blocksuite_editor::database::resize_calendar_event_day(
+                page, &block_id, &view, &db_data, &row_id, target_day, is_end, &offset_at, now_ms,
+            )
+            .ok()
+            .unwrap_or(false);
+            let _ = page.stop_capturing();
+            ok
+        });
+        if mutated {
+            self.sync_after_database_mutation(before_sv, cx);
+            return true;
+        }
+        cx.notify();
         true
     }
 }

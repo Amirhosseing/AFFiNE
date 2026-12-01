@@ -4,7 +4,7 @@
 mod json_ops;
 mod panels;
 
-use blocksuite_playground_doc::read::{DatabaseColumn, DatabaseView};
+use blocksuite_playground_doc::read::DatabaseView;
 
 use crate::{
     block_flow::{FlowRect, InlineAlign, InlineStyle},
@@ -28,64 +28,7 @@ pub use json_ops::{
     remove_filter_condition_json, remove_sort_rule_json, rule_to_condition_json,
     toggle_sort_rule_dir_json, upsert_sort_rule_json,
 };
-
-fn column_name_for<'a>(view_cols: &'a [DatabaseColumn], col_id: &'a str) -> &'a str {
-    if col_id == "title" {
-        return view_cols
-            .iter()
-            .find(|c| c.id == "title" || c.column_type == "title")
-            .map_or("Title", |c| c.name.as_str());
-    }
-    view_cols
-        .iter()
-        .find(|c| c.id == col_id)
-        .map_or(col_id, |c| c.name.as_str())
-}
-
-fn toolbar_buttons<'a>(
-    ctx: &DbRenderCtx<'a>,
-    view: &DatabaseView,
-    filter_count: usize,
-    sort_count: usize,
-) -> [(ActiveToolbarPanel, String, bool, DatabaseAuthoringHitKind); 3] {
-    let filter_label = if filter_count == 0 {
-        "Filter".to_string()
-    } else {
-        format!("Filter ({filter_count})")
-    };
-    let sort_label = if sort_count == 0 {
-        "Sort".to_string()
-    } else {
-        format!("Sort ({sort_count})")
-    };
-    let group_label = match &view.group_by {
-        Some(gb) => format!(
-            "Group: {}",
-            column_name_for(&ctx.data.columns, &gb.column_id)
-        ),
-        None => "Group by".to_string(),
-    };
-    [
-        (
-            ActiveToolbarPanel::Filter,
-            filter_label,
-            filter_count > 0,
-            DatabaseAuthoringHitKind::ToolbarToggleFilter,
-        ),
-        (
-            ActiveToolbarPanel::Sort,
-            sort_label,
-            sort_count > 0,
-            DatabaseAuthoringHitKind::ToolbarToggleSort,
-        ),
-        (
-            ActiveToolbarPanel::GroupBy,
-            group_label,
-            view.group_by.is_some(),
-            DatabaseAuthoringHitKind::ToolbarToggleGroupBy,
-        ),
-    ]
-}
+use panels::{column_name_for, toolbar_buttons};
 
 /// Render right-aligned borderless `Filter` / `Sort` / `Group by` triggers on the same horizontal
 /// toolbar row as the desktop view-switcher tabs (`databaseToolbarRowStyles`).

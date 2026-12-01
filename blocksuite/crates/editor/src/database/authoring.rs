@@ -107,6 +107,8 @@ pub struct KanbanDragState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DatabaseAuthoringState {
     pub column_menu: Option<ColumnMenuState>,
+    pub row_menu: Option<super::RowMenuState>,
+    pub lane_menu: Option<super::LaneMenuState>,
     pub column_resize: Option<ColumnResizePreview>,
     pub progress_preview: Option<ProgressScrubPreview>,
     pub active_cell: Option<ActiveCellEditor>,
@@ -120,6 +122,8 @@ pub struct DatabaseAuthoringState {
 impl DatabaseAuthoringState {
     pub fn dismiss_popovers(&mut self) {
         self.column_menu = None;
+        self.row_menu = None;
+        self.lane_menu = None;
         self.active_cell = None;
         self.select_scroll_y = 0.0;
         self.toolbar_panel = None;
@@ -235,6 +239,50 @@ pub enum DatabaseAuthoringHitKind {
     },
     SwitchView {
         view_id: String,
+    },
+    AddView,
+    OpenRowPeek {
+        row_id: String,
+    },
+    OpenRowMenu {
+        row_id: String,
+        is_kanban: bool,
+    },
+    RowMenuInsertAbove {
+        row_id: String,
+    },
+    RowMenuInsertBelow {
+        row_id: String,
+    },
+    RowMenuDuplicate {
+        row_id: String,
+    },
+    RowMenuDelete {
+        row_id: String,
+    },
+    OpenLinkUrl {
+        url: String,
+    },
+    KanbanAddRowAtStart {
+        column_id: String,
+        seed_value: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
+    },
+    KanbanLaneMenu {
+        column_id: String,
+        bucket_key: String,
+    },
+    KanbanLaneMenuAddCard {
+        column_id: String,
+        bucket_key: String,
+    },
+    KanbanLaneMenuDeleteGroup {
+        column_id: String,
+        option_id: String,
+    },
+    CalendarResizeEvent {
+        row_id: String,
+        day_index: i64,
+        is_end: bool,
     },
 }
 
@@ -634,11 +682,20 @@ pub fn handle_authoring_key(
         }
     }
 
-    if key == DatabaseAuthoringKey::Escape && flow_state.close_more_views(block_id) {
-        return Ok(AuthoringActionResult {
-            handled: true,
-            doc_mutated: false,
-        });
+    if key == DatabaseAuthoringKey::Escape {
+        let st = flow_state.state_for(block_id);
+        if st.authoring.toolbar_panel.is_some()
+            || st.authoring.row_menu.is_some()
+            || st.authoring.lane_menu.is_some()
+            || st.more_views_open
+        {
+            let _ = flow_state.close_more_views(block_id);
+            flow_state.authoring_mut(block_id).dismiss_popovers();
+            return Ok(AuthoringActionResult {
+                handled: true,
+                doc_mutated: false,
+            });
+        }
     }
 
     Ok(AuthoringActionResult {

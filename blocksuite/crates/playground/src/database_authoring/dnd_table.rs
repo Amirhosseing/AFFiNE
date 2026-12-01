@@ -8,20 +8,9 @@ use blocksuite_editor::{
 use blocksuite_playground_doc::session::DatabaseRowGroupUpdate;
 use ui::{Context, Window};
 
-use crate::{PlaygroundView, TOPBAR_HEIGHT};
+use crate::PlaygroundView;
 
 use super::DatabaseDragState;
-
-/// Width of the left-gutter Table row drag handle pill (px), placed inside `LEFT_TOOL_BAR_WIDTH`
-/// (`[row.x - 20.0, row.x - 2.0]`) so it never overlaps the Title cell or its text.
-pub(crate) const TABLE_ROW_HANDLE_WIDTH_PX: f32 = 16.0;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TableHoverState {
-    pub block_id: String,
-    pub row_id: Option<String>,
-    pub resize_column_id: Option<String>,
-}
 
 /// Collect ordered Table row bounding boxes `(row_id, rect)` from `EditCell` authoring hits.
 /// Keeps distinct rendered row bands separate (e.g. a `multi-select` row shown in two groups).
@@ -615,67 +604,5 @@ impl PlaygroundView {
         }
         cx.notify();
         true
-    }
-
-    pub(super) fn update_table_hover(
-        &mut self,
-        pos_x: f32,
-        pos_y: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut next_hover: Option<TableHoverState> = None;
-        if pos_y >= TOPBAR_HEIGHT
-            && let Some(layout) = self.flow_layout()
-        {
-            let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-            let world_x = pos_x - geom.column_x;
-            let world_y = pos_y - TOPBAR_HEIGHT + self.scroll_y;
-            for block in &layout.blocks {
-                let br = block.rect();
-                if block.body.kind == crate::block_flow::FlowKind::Database
-                    && world_y >= br.y
-                    && world_y <= br.bottom()
-                    && world_x >= br.x - 20.0
-                    && world_x <= br.right()
-                {
-                    let lx = world_x - block.x;
-                    let ly = world_y - block.y;
-                    let scroll_x = block.body.code_scroll.map_or(0.0, |cs| {
-                        self.overlays.code_scroll_x_for(&block.block_id, cs)
-                    });
-                    let sx = lx + scroll_x;
-                    let hits = self.flow.database_authoring_hits(&block.block_id);
-                    let resize_col = hits.iter().find_map(|h| match &h.kind {
-                        DatabaseAuthoringHitKind::ResizeColumnHandle { column_id, .. }
-                            if h.rect.contains(sx, ly) =>
-                        {
-                            Some(column_id.clone())
-                        }
-                        _ => None,
-                    });
-                    let row_id = collect_table_row_rects(&hits)
-                        .into_iter()
-                        .find(|(_, r)| {
-                            // The grip gutter left of the row is fixed (unscrolled `lx`); the
-                            // row itself scrolls (`sx`).
-                            ly >= r.y && ly <= r.bottom() && lx >= r.x - 22.0 && sx <= r.right()
-                        })
-                        .map(|(id, _)| id);
-                    if resize_col.is_some() || row_id.is_some() {
-                        next_hover = Some(TableHoverState {
-                            block_id: block.block_id.clone(),
-                            row_id,
-                            resize_column_id: resize_col,
-                        });
-                    }
-                    break;
-                }
-            }
-        }
-        if self.database_hover_table != next_hover {
-            self.database_hover_table = next_hover;
-            cx.notify();
-        }
     }
 }

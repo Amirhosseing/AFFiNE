@@ -18,6 +18,15 @@ impl PlaygroundView {
             if self.database_authoring_mouse_move(event, window, cx) {
                 return;
             }
+            if event.pressed_button.is_none()
+                && self.database_layer_shields_point(event.position, window)
+            {
+                if self.overlays.hovered_block().is_some() {
+                    self.overlays.hide_hover();
+                    cx.notify();
+                }
+                return;
+            }
             if event.pressed_button != Some(MouseButton::Left) {
                 if self.scrollbar_drag.take().is_some() {
                     cx.notify();
@@ -79,6 +88,19 @@ impl PlaygroundView {
                 cx.notify();
             }
         }
+    }
+
+    /// Whether an open database popover or record peek covers `pos`, so the blocks under it
+    /// show no hover handle.
+    fn database_layer_shields_point(&self, pos: ui::Point<ui::Pixels>, window: &Window) -> bool {
+        if self.database_record_sheet.is_some() {
+            return true;
+        }
+        let (x, y) = (f32::from(pos.x), f32::from(pos.y));
+        self.flow_layout().is_some_and(|layout| {
+            self.database_popover_overlay(&layout, window)
+                .is_some_and(|(_, overlay)| overlay.bounds.contains(x, y))
+        })
     }
 
     pub(crate) fn root_mouse_up(

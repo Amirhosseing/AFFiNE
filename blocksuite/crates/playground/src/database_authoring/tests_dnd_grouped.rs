@@ -405,23 +405,17 @@ fn grouped_table_row_drag_left_gutter_title_click_column_menu_zero_flash_and_cal
     mouse_down(&cal_hw, ev_pt.0, ev_pt.1);
     mouse_up(&cal_hw, ev_pt.0, ev_pt.1);
     cal_hw.request_frame();
-    let (cal_ed_row, has_rect) = cal_app.update(|cx| {
-        let v = cal_win.read(cx).unwrap();
-        let row = v
-            .flow
-            .database_state
-            .state_for(&cal_id)
-            .authoring
-            .active_cell
-            .as_ref()
-            .map(|c| c.row_id.clone());
-        let has_rect = v.flow.database_active_cell_rect(&cal_id).is_some();
-        (row, has_rect)
+    let peek_row = cal_app.update(|cx| {
+        cal_win
+            .read(cx)
+            .unwrap()
+            .database_record_sheet()
+            .map(|s| s.row_id.clone())
     });
-    assert_eq!(cal_ed_row.as_deref(), Some("r1"));
-    assert!(
-        has_rect,
-        "Calendar active cell must expose chip anchor rect"
+    assert_eq!(
+        peek_row.as_deref(),
+        Some("r1"),
+        "clicking desktop Calendar event chip must open CenterPeek for that row"
     );
 }
 

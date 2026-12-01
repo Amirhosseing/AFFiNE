@@ -94,15 +94,16 @@ impl PlaygroundView {
             cx.notify();
             return true;
         }
-        if self
-            .database_input
-            .as_ref()
-            .is_some_and(|d| d.target.is_live_rich_cell())
-            && matches!(
-                auth_key,
-                DatabaseAuthoringKey::Enter | DatabaseAuthoringKey::Escape
+        if self.database_input.as_ref().is_some_and(|d| {
+            matches!(
+                d.target,
+                DatabaseInlineTarget::LiveRichCell { .. }
+                    | DatabaseInlineTarget::RecordTitle { .. }
             )
-        {
+        }) && matches!(
+            auth_key,
+            DatabaseAuthoringKey::Enter | DatabaseAuthoringKey::Escape
+        ) {
             let end = if auth_key == DatabaseAuthoringKey::Enter {
                 crate::overlays::InlineTargetEnd::CommitPreedit
             } else {
@@ -221,21 +222,15 @@ impl PlaygroundView {
                 .mark_dirty(session.target.block_id());
             return;
         }
-        if let DatabaseInlineTarget::LiveRichCell {
-            ref block_id,
-            ref row_id,
-            ref column_id,
-            is_title,
-        } = session.target
-        {
+        if let Some((block_id, row_id, column_id, is_title)) = session.target.live_text() {
             let latest = self
                 .database_snapshot_data(block_id)
                 .and_then(|db| {
-                    let row = db.rows.iter().find(|r| &r.row_id == row_id)?;
+                    let row = db.rows.iter().find(|r| r.row_id == row_id)?;
                     if is_title {
                         Some(row.title.plain.clone())
                     } else {
-                        match db.cells.get(&(row_id.clone(), column_id.clone())) {
+                        match db.cells.get(&(row_id.to_string(), column_id.to_string())) {
                             Some(DatabaseCellValue::RichText(rt)) => Some(rt.plain.clone()),
                             Some(DatabaseCellValue::Text(s)) => Some(s.clone()),
                             _ => Some(String::new()),
@@ -263,12 +258,13 @@ impl PlaygroundView {
                     .flatten()
                 });
             }
-            if let Some(ed) = self
-                .flow
-                .database_state
-                .authoring_mut(block_id)
-                .active_cell
-                .as_mut()
+            if matches!(session.target, DatabaseInlineTarget::LiveRichCell { .. })
+                && let Some(ed) = self
+                    .flow
+                    .database_state
+                    .authoring_mut(block_id)
+                    .active_cell
+                    .as_mut()
             {
                 ed.draft = latest;
             }

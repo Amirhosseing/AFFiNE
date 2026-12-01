@@ -65,7 +65,11 @@ pub fn layout_database_popover_overlay(
             .as_ref()
             .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select"));
     let has_writable_popover = !mobile_readonly
-        && (auth.column_menu.is_some() || has_select || auth.toolbar_panel.is_some());
+        && (auth.column_menu.is_some()
+            || auth.row_menu.is_some()
+            || auth.lane_menu.is_some()
+            || has_select
+            || auth.toolbar_panel.is_some());
     let has_more_views = !form_factor.is_touch_form_factor() && ui_state.more_views_open;
     if !has_writable_popover && !has_more_views {
         return None;
@@ -154,6 +158,30 @@ pub fn layout_database_popover_overlay(
             &mut hits,
         );
         (placed.rect, Some(input_rect))
+    } else if !mobile_readonly && let Some(menu) = &auth.row_menu {
+        let size = super::row_ops::measure_row_menu_size();
+        let placed = place_popover(
+            anchor_screen,
+            size,
+            viewport,
+            Placement::BelowStart,
+            4.0,
+            8.0,
+        );
+        super::row_ops::render_row_menu_at(&ctx, menu, placed.rect, &mut prims, &mut hits);
+        (placed.rect, None)
+    } else if !mobile_readonly && let Some(menu) = &auth.lane_menu {
+        let size = super::row_ops::measure_lane_menu_size(&ctx, menu);
+        let placed = place_popover(
+            anchor_screen,
+            size,
+            viewport,
+            Placement::BelowStart,
+            4.0,
+            8.0,
+        );
+        super::row_ops::render_lane_menu_at(&ctx, menu, placed.rect, &mut prims, &mut hits);
+        (placed.rect, None)
     } else if !mobile_readonly
         && let Some(ed) = auth
             .active_cell
