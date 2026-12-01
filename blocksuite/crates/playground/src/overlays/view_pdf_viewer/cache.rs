@@ -325,6 +325,10 @@ impl PlaygroundView {
             .copied()
             .chain(viewer_source)
             .collect();
+        self.pdf_viewer
+            .doc_sessions
+            .failed
+            .retain(|src, _| shown.contains(src.as_str()));
         let abandoned = self
             .pdf_viewer
             .doc_sessions
@@ -764,5 +768,128 @@ impl PlaygroundView {
         for stale in retired {
             self.retire_pdf_image_if_unreferenced(stale);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use blocksuite_playground_doc::schema::BlockSpec;
+
+    use crate::{
+        DocState, HOME_PAGE_ID, PlaygroundOptions,
+        block_flow::{PdfPageCount, PdfPageProvider, PdfPreviewPage, register_pdf_page_provider},
+        overlays::tests_pdf_viewer::{ResetPdfProvider, open},
+    };
+
+    struct FailingPdfProvider {
+        opens: Arc<AtomicUsize>,
+    }
+
+    impl PdfPageProvider for FailingPdfProvider {
+        fn page_count(&self, _cache_key: &str, _bytes: &[u8]) -> PdfPageCount {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            PdfPageCount::Invalid
+        }
+
+        fn render_pdf_page(
+            &self,
+            _cache_key: &str,
+            _bytes: &[u8],
+            _page_index: usize,
+            _scale: f32,
+        ) -> Option<PdfPreviewPage> {
+            None
+        }
+    }
+
+    fn doc_with_pdf_card(source_id: &str, bytes: Arc<Vec<u8>>) -> DocState {
+        let mut state = DocState::new("pdf-failed-tombstone-test", 44).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "PDF Tombstone", 1)
+            .unwrap();
+        state.blobs.insert(source_id.to_string(), bytes);
+        let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        page.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "PDF Tombstone".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block(
+            "note",
+            BlockSpec::Note { xywh: None },
+            Some("root"),
+            None,
+            2,
+        )
+        .unwrap();
+        page.add_block(
+            "b-bad",
+            BlockSpec::Attachment {
+                name: "broken.pdf".into(),
+                size: 16,
+                mime_type: "application/pdf".into(),
+                source_id: source_id.to_string(),
+                caption: String::new(),
+                embed: true,
+            },
+            Some("note"),
+            None,
+            3,
+        )
+        .unwrap();
+        state
+    }
+
+    #[test]
+    fn failed_tombstone_stays_while_shown_without_retry_and_clears_when_removed() {
+        let _lock = crate::GLOBAL_PREVIEW_PROVIDER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetPdfProvider;
+        let opens = Arc::new(AtomicUsize::new(0));
+        register_pdf_page_provider(Some(Arc::new(FailingPdfProvider {
+            opens: Arc::clone(&opens),
+        })));
+
+        let broken = Arc::new(b"%PDF-broken-payload".to_vec());
+        let session = open(1280, 800, PlaygroundOptions::default());
+        session.view(|v, cx| {
+            v.set_document(doc_with_pdf_card("blob-bad", Arc::clone(&broken)), cx);
+        });
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        assert!(session.view(|v, _| v.pdf_viewer.doc_sessions.failed.contains_key("blob-bad")));
+
+        // While the broken source remains shown, repeated refreshes and lookups do not retry.
+        session.view(|v, _| {
+            let attachments = v.active_pdf_attachments();
+            v.refresh_pdf_previews(&attachments);
+            let _ = v.resolve_shared_pdf_doc("blob-bad");
+            assert!(v.pdf_viewer.doc_sessions.failed.contains_key("blob-bad"));
+        });
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+
+        // Once removed from `shown`, the tombstone and its byte reference are released at once.
+        session.view(|v, _| {
+            v.refresh_pdf_previews(&[]);
+            assert!(!v.pdf_viewer.doc_sessions.failed.contains_key("blob-bad"));
+            assert!(!v.pdf_viewer.doc_sessions.cards.contains_key("b-bad"));
+            v.state.blobs.remove("blob-bad");
+        });
+        assert_eq!(
+            Arc::strong_count(&broken),
+            1,
+            "the cleared tombstone holds no byte reference"
+        );
     }
 }

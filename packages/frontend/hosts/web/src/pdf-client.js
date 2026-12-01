@@ -72,6 +72,7 @@ export function buildPdfPageCacheKey(docKey, pageIndex, scale) {
  * @property {number | undefined} pageCount
  * @property {Promise<number> | null} opened Answer to the last `pdf_open`, with the page count.
  * @property {number} inFlight Worker requests not answered yet.
+ * @property {number} waiters Callers waiting for room in the open budget.
  */
 
 const MAX_OPEN_DOCS = 8;
@@ -272,6 +273,7 @@ export function createPdfPreviewClient(options) {
     return sendRpc(payload).finally(() => {
       entry.inFlight -= 1;
       if (entry.inFlight === 0) {
+        pruneKnownDocs();
         wakeOpenWaiters();
       }
     });
@@ -293,14 +295,44 @@ export function createPdfPreviewClient(options) {
     }
   }
 
-  /** @param {PdfDocEntry} entry */
-  function closeDoc(entry) {
+  /**
+   * Trims idle known document entries down to `MAX_KNOWN_DOCS`, keeping
+   * open, in-flight, waiting, and `keepEntry` entries intact.
+   *
+   * @param {PdfDocEntry} [keepEntry]
+   */
+  function pruneKnownDocs(keepEntry) {
+    if (docs.size <= MAX_KNOWN_DOCS) {
+      return;
+    }
+    for (const [key, known] of docs) {
+      if (docs.size <= MAX_KNOWN_DOCS) {
+        break;
+      }
+      if (
+        known !== keepEntry &&
+        known.docId === null &&
+        known.inFlight === 0 &&
+        known.waiters === 0
+      ) {
+        docs.delete(key);
+        dropCachedPages(key);
+      }
+    }
+  }
+
+  /**
+   * @param {PdfDocEntry} entry
+   * @param {PdfDocEntry} [keepEntry]
+   */
+  function closeDoc(entry, keepEntry) {
     if (entry.docId === null) {
       return;
     }
     const docId = entry.docId;
     entry.docId = null;
     sendRpc({ op: 'pdf_close', docId }).catch(() => {});
+    pruneKnownDocs(keepEntry);
     wakeOpenWaiters();
   }
 
@@ -341,7 +373,7 @@ export function createPdfPreviewClient(options) {
       return false;
     }
     for (const victim of victims) {
-      closeDoc(victim);
+      closeDoc(victim, entry);
     }
     return true;
   }
@@ -358,9 +390,13 @@ export function createPdfPreviewClient(options) {
   function resolveDoc(docKey, pdfBytes) {
     let entry = docs.get(docKey);
     if (entry && !holdsSameBytes(entry, pdfBytes)) {
-      closeDoc(entry);
-      dropCachedPages(docKey);
+      const hadWaiters = entry.waiters > 0;
       docs.delete(docKey);
+      dropCachedPages(docKey);
+      closeDoc(entry);
+      if (hadWaiters) {
+        wakeOpenWaiters();
+      }
       entry = undefined;
     }
     if (entry) {
@@ -373,20 +409,11 @@ export function createPdfPreviewClient(options) {
         pageCount: undefined,
         opened: null,
         inFlight: 0,
+        waiters: 0,
       };
     }
     docs.set(docKey, entry);
-    if (docs.size > MAX_KNOWN_DOCS) {
-      for (const [key, known] of docs) {
-        if (docs.size <= MAX_KNOWN_DOCS) {
-          break;
-        }
-        if (known.docId === null && known.inFlight === 0) {
-          docs.delete(key);
-          dropCachedPages(key);
-        }
-      }
-    }
+    pruneKnownDocs(entry);
     return entry;
   }
 
@@ -427,6 +454,7 @@ export function createPdfPreviewClient(options) {
         // The worker holds no document for a failed open.
         if (entry.docId === docId) {
           entry.docId = null;
+          pruneKnownDocs();
           wakeOpenWaiters();
         }
         throw err;
@@ -454,7 +482,9 @@ export function createPdfPreviewClient(options) {
     if (docId !== null) {
       return send(docId);
     }
+    entry.waiters += 1;
     return new Promise(resolve => openWaiters.push(resolve)).then(() => {
+      entry.waiters -= 1;
       if (disposed) {
         throw new Error('PDF preview client is disposed');
       }

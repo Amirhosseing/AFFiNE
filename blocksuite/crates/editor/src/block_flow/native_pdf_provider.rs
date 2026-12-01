@@ -102,12 +102,20 @@ impl ParsedPdf {
     }
 }
 
+struct OpeningEntry {
+    open_id: u64,
+    key: PdfDocKey,
+    bytes: Arc<Vec<u8>>,
+    waiting: Vec<u64>,
+}
+
 #[derive(Default)]
 struct DocTable {
     /// Parsed documents that some view or job still holds. Never keeps a document alive.
     live: HashMap<PdfDocKey, Weak<ParsedPdf>>,
-    /// The bytes in a background parse and the scopes that wait for it.
-    opening: HashMap<PdfDocKey, (Arc<Vec<u8>>, Vec<u64>)>,
+    /// Active background parses and the scopes waiting on each distinct payload.
+    opening: Vec<OpeningEntry>,
+    next_open_id: u64,
     /// Finished parses not yet collected by their scope (taken on read), with the parsed bytes.
     /// `None` is a document that did not parse.
     opened: HashMap<(u64, PdfDocKey), (Arc<Vec<u8>>, Option<Arc<ParsedPdf>>)>,
@@ -117,40 +125,68 @@ struct DocTable {
 enum Joined {
     Ready(Arc<ParsedPdf>),
     Invalid,
-    /// The scope waits for a background parse. `first` is set when this call created the
+    /// The scope waits for a background parse. `open_id` is set when this call created the
     /// parse, so the caller must queue it.
     Waiting {
-        first: bool,
+        open_id: Option<u64>,
     },
 }
 
 impl DocTable {
-    /// Collects a finished parse for `scope_id`, reuses a document another view holds, or adds
-    /// `scope_id` to the waiters of the parse of `bytes`. Bytes that differ from the running
-    /// parse under the same key wait for it to finish, then open on their own.
-    fn join(&mut self, scope_id: u64, key: &PdfDocKey, bytes: &Arc<Vec<u8>>) -> Joined {
+    /// Collects a finished parse for `scope_id`, reuses a document another view holds, or joins
+    /// the background parse of `bytes`. Returns any superseded `open_id`s that lost their last
+    /// waiter when `scope_id` switched away from another payload of the same `source_id`.
+    fn join(&mut self, scope_id: u64, key: &PdfDocKey, bytes: &Arc<Vec<u8>>) -> (Joined, Vec<u64>) {
+        // Each `(scope_id, source_id)` targets at most one payload at a time. Drop obsolete
+        // uncollected results and waits of this scope for the same source before cache lookups.
+        self.opened.retain(|(id, k), (b, _)| {
+            *id != scope_id || k.0 != key.0 || (*k == *key && same_bytes(b, bytes))
+        });
+        let mut cancelled = Vec::new();
+        self.opening.retain_mut(|entry| {
+            if entry.key.0 != key.0 || (entry.key == *key && same_bytes(&entry.bytes, bytes)) {
+                return true;
+            }
+            entry.waiting.retain(|&id| id != scope_id);
+            if entry.waiting.is_empty() {
+                cancelled.push(entry.open_id);
+                false
+            } else {
+                true
+            }
+        });
         if let Some((parsed_bytes, doc)) = self.opened.remove(&(scope_id, key.clone()))
             && same_bytes(&parsed_bytes, bytes)
         {
-            return doc.map_or(Joined::Invalid, Joined::Ready);
+            return (doc.map_or(Joined::Invalid, Joined::Ready), cancelled);
         }
         if let Some(doc) = self.live_doc(key, bytes) {
-            return Joined::Ready(doc);
+            return (Joined::Ready(doc), cancelled);
         }
-        match self.opening.get_mut(key) {
-            Some((parsing, waiting)) if same_bytes(parsing, bytes) => {
-                if !waiting.contains(&scope_id) {
-                    waiting.push(scope_id);
-                }
-                Joined::Waiting { first: false }
+        if let Some(entry) = self
+            .opening
+            .iter_mut()
+            .find(|entry| entry.key == *key && same_bytes(&entry.bytes, bytes))
+        {
+            if !entry.waiting.contains(&scope_id) {
+                entry.waiting.push(scope_id);
             }
-            Some(_) => Joined::Waiting { first: false },
-            None => {
-                self.opening
-                    .insert(key.clone(), (Arc::clone(bytes), vec![scope_id]));
-                Joined::Waiting { first: true }
-            }
+            return (Joined::Waiting { open_id: None }, cancelled);
         }
+        self.next_open_id += 1;
+        let open_id = self.next_open_id;
+        self.opening.push(OpeningEntry {
+            open_id,
+            key: key.clone(),
+            bytes: Arc::clone(bytes),
+            waiting: vec![scope_id],
+        });
+        (
+            Joined::Waiting {
+                open_id: Some(open_id),
+            },
+            cancelled,
+        )
     }
 
     fn live_doc(&self, key: &PdfDocKey, bytes: &Arc<Vec<u8>>) -> Option<Arc<ParsedPdf>> {
@@ -161,20 +197,30 @@ impl DocTable {
     }
 
     /// Forgets the opens of the keys `of_source` selects that `scope_id` waits for or has not
-    /// collected.
-    fn forget(&mut self, scope_id: u64, mut of_source: impl FnMut(&PdfDocKey) -> bool) {
-        for (key, (_, waiting)) in &mut self.opening {
-            if of_source(key) {
-                waiting.retain(|&id| id != scope_id);
+    /// collected. Removes entries with no remaining waiters and returns their `open_id`s.
+    fn forget(&mut self, scope_id: u64, mut of_source: impl FnMut(&PdfDocKey) -> bool) -> Vec<u64> {
+        let mut cancelled = Vec::new();
+        self.opening.retain_mut(|entry| {
+            if !of_source(&entry.key) {
+                return true;
             }
-        }
+            entry.waiting.retain(|&id| id != scope_id);
+            if entry.waiting.is_empty() {
+                cancelled.push(entry.open_id);
+                false
+            } else {
+                true
+            }
+        });
         self.opened
             .retain(|(id, key), _| *id != scope_id || !of_source(key));
+        cancelled
     }
 }
 
 enum PdfJob {
     Open {
+        open_id: u64,
         key: PdfDocKey,
         bytes: Arc<Vec<u8>>,
     },
@@ -250,6 +296,15 @@ impl PdfWorkerQueue {
             .retain(|job| job.render_key().is_none_or(|(key, thumb)| keep(key, thumb)));
         self.in_flight.retain(|key, thumb| keep(key, *thumb));
     }
+
+    fn cancel_opens(&mut self, open_ids: &[u64]) {
+        if open_ids.is_empty() {
+            return;
+        }
+        self.jobs.retain(
+            |job| !matches!(job, PdfJob::Open { open_id, .. } if open_ids.contains(open_id)),
+        );
+    }
 }
 
 struct NativePdfRuntime {
@@ -265,15 +320,7 @@ struct NativePdfRuntime {
 fn pdf_runtime() -> &'static Arc<NativePdfRuntime> {
     static RT: OnceLock<Arc<NativePdfRuntime>> = OnceLock::new();
     RT.get_or_init(|| {
-        let rt = Arc::new(NativePdfRuntime {
-            docs: Mutex::new(DocTable::default()),
-            mailbox: Mutex::new(PdfStagingMailbox::with_cap(MAX_SINGLE_PDF_PAGE_RGBA_BYTES)),
-            queue: Mutex::new(PdfWorkerQueue::default()),
-            cv_work: Condvar::new(),
-            cv_idle: Condvar::new(),
-            next_scope_id: AtomicU64::new(1),
-            completed_renders: AtomicU64::new(0),
-        });
+        let rt = Arc::new(NativePdfRuntime::new());
         for idx in 0..PDF_WORKER_THREADS {
             let worker_rt = Arc::clone(&rt);
             let _ = std::thread::Builder::new()
@@ -285,6 +332,18 @@ fn pdf_runtime() -> &'static Arc<NativePdfRuntime> {
 }
 
 impl NativePdfRuntime {
+    fn new() -> Self {
+        Self {
+            docs: Mutex::new(DocTable::default()),
+            mailbox: Mutex::new(PdfStagingMailbox::with_cap(MAX_SINGLE_PDF_PAGE_RGBA_BYTES)),
+            queue: Mutex::new(PdfWorkerQueue::default()),
+            cv_work: Condvar::new(),
+            cv_idle: Condvar::new(),
+            next_scope_id: AtomicU64::new(1),
+            completed_renders: AtomicU64::new(0),
+        }
+    }
+
     fn docs(&self) -> std::sync::MutexGuard<'_, DocTable> {
         self.docs.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -352,7 +411,103 @@ impl NativePdfRuntime {
         PdfAsyncPageResult::Pending
     }
 
-    fn open(&self, key: PdfDocKey, bytes: Arc<Vec<u8>>) {
+    fn notify_if_idle(&self, q: &PdfWorkerQueue) {
+        if q.jobs.is_empty() && q.active_workers == 0 {
+            self.cv_idle.notify_all();
+        }
+    }
+
+    fn flush(&self) {
+        self.flush_with(|| {});
+    }
+
+    fn flush_with(&self, mut on_wait: impl FnMut()) {
+        let mut q = self.queue();
+        while !q.jobs.is_empty() || q.active_workers > 0 {
+            on_wait();
+            q = self.cv_idle.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn open_document(&self, scope_id: u64, cache_key: &str, bytes: &Arc<Vec<u8>>) -> PdfOpenResult {
+        let key = doc_key_for(cache_key, bytes);
+        let mut docs = self.docs();
+        let (joined, cancelled) = docs.join(scope_id, &key, bytes);
+        let open_id = match joined {
+            Joined::Waiting { open_id } => open_id,
+            done => {
+                if !cancelled.is_empty() {
+                    let mut q = self.queue();
+                    q.cancel_opens(&cancelled);
+                    self.notify_if_idle(&q);
+                }
+                return match done {
+                    Joined::Ready(doc) => doc.opened(),
+                    Joined::Invalid => PdfOpenResult::Invalid,
+                    Joined::Waiting { .. } => unreachable!(),
+                };
+            }
+        };
+        let mut q = self.queue();
+        q.live_scopes.insert(scope_id);
+        q.cancel_opens(&cancelled);
+        let pushed = if let Some(open_id) = open_id {
+            q.push(PdfJob::Open {
+                open_id,
+                key,
+                bytes: Arc::clone(bytes),
+            });
+            true
+        } else {
+            self.notify_if_idle(&q);
+            false
+        };
+        drop(q);
+        drop(docs);
+        if pushed {
+            self.cv_work.notify_one();
+        }
+        PdfOpenResult::Pending
+    }
+
+    fn prune_to_exact_keys(
+        &self,
+        scope_id: u64,
+        source_id: &str,
+        keep_keys: &HashSet<(usize, u32)>,
+    ) {
+        let mut docs = self.docs();
+        let cancelled = docs.forget(scope_id, |key| key.0 == source_id);
+        let mut q = self.queue();
+        q.cancel_opens(&cancelled);
+        q.retain_renders(|key, _| {
+            key.0 != scope_id || key.1.0 != source_id || keep_keys.contains(&(key.2, key.3))
+        });
+        self.notify_if_idle(&q);
+    }
+
+    fn clear_scope(&self, scope_id: u64) -> Vec<Arc<ui::RenderImage>> {
+        let mut docs = self.docs();
+        let cancelled = docs.forget(scope_id, |_| true);
+        let drained = {
+            let mut q = self.queue();
+            if scope_id != 0 {
+                q.live_scopes.remove(&scope_id);
+            }
+            q.cancel_opens(&cancelled);
+            q.retain_renders(|key, _| key.0 != scope_id);
+            self.notify_if_idle(&q);
+            self.mailbox()
+                .drain_matching(|(sc_id, _, _, _)| *sc_id == scope_id)
+        };
+        docs.live.retain(|_, weak| weak.strong_count() > 0);
+        drained
+    }
+
+    fn open(&self, open_id: u64, key: PdfDocKey, bytes: Arc<Vec<u8>>) {
+        if !self.docs().opening.iter().any(|e| e.open_id == open_id) {
+            return;
+        }
         let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let doc = ParsedPdf::parse(&key, Arc::clone(&bytes))?;
             let (w_pt, h_pt) = doc.page_sizes[0];
@@ -367,14 +522,13 @@ impl NativePdfRuntime {
             None => (None, None),
         };
         let mut docs = self.docs();
-        let waiting = match docs.opening.get(&key) {
-            Some((parsing, _)) if same_bytes(parsing, &bytes) => docs
-                .opening
-                .remove(&key)
-                .map(|(_, waiting)| waiting)
-                .unwrap_or_default(),
-            _ => Vec::new(),
+        let Some(pos) = docs.opening.iter().position(|e| e.open_id == open_id) else {
+            return;
         };
+        let waiting = docs.opening.swap_remove(pos).waiting;
+        if waiting.is_empty() {
+            return;
+        }
         if let Some(doc) = &parsed {
             docs.live.retain(|_, weak| weak.strong_count() > 0);
             docs.live.insert(key.clone(), Arc::downgrade(doc));
@@ -395,9 +549,7 @@ impl NativePdfRuntime {
             docs.opened.insert((scope_id, key.clone()), result);
         }
         drop(docs);
-        if !waiting.is_empty() {
-            notify_preview_wakeup();
-        }
+        notify_preview_wakeup();
     }
 
     fn render(&self, key: PdfJobKey, doc: Arc<ParsedPdf>, scale: f32) {
@@ -451,16 +603,18 @@ fn pdf_worker_loop(rt: Arc<NativePdfRuntime>) {
             job
         };
         match job {
-            PdfJob::Open { key, bytes } => rt.open(key, bytes),
+            PdfJob::Open {
+                open_id,
+                key,
+                bytes,
+            } => rt.open(open_id, key, bytes),
             PdfJob::Render {
                 key, doc, scale, ..
             } => rt.render(key, doc, scale),
         }
         let mut q = rt.queue();
         q.active_workers = q.active_workers.saturating_sub(1);
-        if q.jobs.is_empty() && q.active_workers == 0 {
-            rt.cv_idle.notify_all();
-        }
+        rt.notify_if_idle(&q);
     }
 }
 
@@ -493,24 +647,7 @@ impl PdfPageProvider for NativePdfPageProvider {
     }
 
     fn open_document(&self, scope_id: u64, cache_key: &str, bytes: &Arc<Vec<u8>>) -> PdfOpenResult {
-        let key = doc_key_for(cache_key, bytes);
-        let rt = pdf_runtime();
-        let first_waiter = match rt.docs().join(scope_id, &key, bytes) {
-            Joined::Ready(doc) => return doc.opened(),
-            Joined::Invalid => return PdfOpenResult::Invalid,
-            Joined::Waiting { first } => first,
-        };
-        let mut q = rt.queue();
-        q.live_scopes.insert(scope_id);
-        if first_waiter {
-            q.push(PdfJob::Open {
-                key,
-                bytes: Arc::clone(bytes),
-            });
-            drop(q);
-            rt.cv_work.notify_one();
-        }
-        PdfOpenResult::Pending
+        pdf_runtime().open_document(scope_id, cache_key, bytes)
     }
 
     fn request_page(
@@ -547,13 +684,16 @@ pub fn prune_unstarted_native_pdf_jobs_for_source(
     keep_exact_keys: &HashSet<(usize, u32)>,
     keep_thumbs: bool,
 ) {
-    pdf_runtime().queue().retain_renders(|key, is_thumb| {
+    let rt = pdf_runtime();
+    let mut q = rt.queue();
+    q.retain_renders(|key, is_thumb| {
         key.0 != scope_id
             || key.1.0 != source_id
             || (keep_thumbs && is_thumb)
             || keep_exact_keys.contains(&(key.2, key.3))
             || keep_pages.contains(&key.2)
     });
+    rt.notify_if_idle(&q);
 }
 
 /// Prunes queued and in-flight jobs for `(scope_id, source_id)` to the exact `(page_index, scale_bits)`
@@ -566,40 +706,20 @@ pub fn prune_native_pdf_jobs_to_exact_keys(
     source_id: &str,
     keep_keys: &HashSet<(usize, u32)>,
 ) {
-    let rt = pdf_runtime();
-    rt.docs().forget(scope_id, |key| key.0 == source_id);
-    rt.queue().retain_renders(|key, _| {
-        key.0 != scope_id || key.1.0 != source_id || keep_keys.contains(&(key.2, key.3))
-    });
+    pdf_runtime().prune_to_exact_keys(scope_id, source_id, keep_keys);
 }
 
 /// Retires `scope_id`, cancels all queued/in-flight background jobs, forgets the parses it has
 /// not collected, and drains all staged previews belonging to `scope_id` when a view or its
 /// document state is cleared or dropped.
 pub fn clear_native_pdf_scope(scope_id: u64) -> Vec<Arc<ui::RenderImage>> {
-    let rt = pdf_runtime();
-    rt.docs().forget(scope_id, |_| true);
-    let drained = {
-        let mut q = rt.queue();
-        if scope_id != 0 {
-            q.live_scopes.remove(&scope_id);
-        }
-        q.retain_renders(|key, _| key.0 != scope_id);
-        rt.mailbox()
-            .drain_matching(|(sc_id, _, _, _)| *sc_id == scope_id)
-    };
-    rt.docs().live.retain(|_, weak| weak.strong_count() > 0);
-    drained
+    pdf_runtime().clear_scope(scope_id)
 }
 
 /// Deterministically blocks until all enqueued native background PDF preview jobs complete.
 /// Intended for headless offscreen screenshot harnesses and `TestSession::settle` (zero `sleep`).
 pub fn flush_native_pdf_previews() {
-    let rt = pdf_runtime();
-    let mut q = rt.queue();
-    while !q.jobs.is_empty() || q.active_workers > 0 {
-        q = rt.cv_idle.wait(q).unwrap_or_else(|p| p.into_inner());
-    }
+    pdf_runtime().flush();
 }
 
 /// Drains unconsumed staged background PDF renders belonging strictly to `(scope_id, source_id)`
@@ -660,7 +780,18 @@ mod tests {
 
     /// A valid PDF whose page text carries `marker`, so every test owns distinct content.
     fn marked_pdf(marker: &str, pages: usize) -> Vec<u8> {
+        marked_pdf_with_pad(marker, pages, 0)
+    }
+
+    /// A valid PDF with `pad` comment bytes after the header so bytes outside the sampled hash
+    /// windows can differ while keeping `xref` offsets valid.
+    fn marked_pdf_with_pad(marker: &str, pages: usize, pad: usize) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
+        if pad > 0 {
+            out.push(b'%');
+            out.extend(std::iter::repeat_n(b'p', pad));
+            out.push(b'\n');
+        }
         let mut offsets = Vec::new();
         let mut push = |out: &mut Vec<u8>, body: String| {
             offsets.push(out.len());
@@ -735,27 +866,33 @@ mod tests {
         let other = Arc::new(other);
         let key = doc_key_for("src", &bytes);
         let mut table = DocTable::default();
-        let joins: [(u64, &Arc<Vec<u8>>, bool); 5] = [
-            (1, &bytes, true),
-            (1, &bytes, false),
-            (2, &copy, false),
-            (1, &bytes, false),
-            (3, &other, false),
+        let joins: [(u64, &Arc<Vec<u8>>, Option<u64>, &[u64]); 5] = [
+            (1, &bytes, Some(1), &[]),
+            (1, &bytes, None, &[]),
+            (2, &copy, None, &[]),
+            (1, &bytes, None, &[]),
+            (3, &other, Some(2), &[]),
         ];
-        for (step, (scope, payload, first)) in joins.into_iter().enumerate() {
+        for (step, (scope, payload, expect_id, expect_cancelled)) in joins.into_iter().enumerate() {
             assert!(
-                matches!(table.join(scope, &key, payload), Joined::Waiting { first: f } if f == first),
-                "join {step} of scope {scope} queues a parse: {first}"
+                matches!(
+                    table.join(scope, &key, payload),
+                    (Joined::Waiting { open_id }, cancelled)
+                        if open_id == expect_id && cancelled.as_slice() == expect_cancelled
+                ),
+                "join {step} of scope {scope}: expected ({expect_id:?}, {expect_cancelled:?})"
             );
         }
         assert_eq!(
-            table.opening[&key].1,
-            vec![1, 2],
-            "other bytes under the same key wait without joining"
+            table.opening.len(),
+            2,
+            "another scope requesting other bytes under the same key keeps the first parse alive"
         );
+        assert_eq!(table.opening[0].waiting, vec![1, 2]);
+        assert_eq!(table.opening[1].waiting, vec![3]);
 
         let doc = ParsedPdf::parse(&key, Arc::clone(&bytes)).unwrap();
-        table.opening.remove(&key);
+        table.opening.clear();
         table.live.insert(key.clone(), Arc::downgrade(&doc));
         table.opened.insert(
             (1, key.clone()),
@@ -779,7 +916,7 @@ mod tests {
             (3, &other, "waiting, the live document has other bytes"),
         ];
         for (scope, payload, expect) in cases {
-            let got = match table.join(scope, &key, payload) {
+            let got = match table.join(scope, &key, payload).0 {
                 Joined::Ready(d) if Arc::ptr_eq(&d, &doc) => "ready",
                 Joined::Ready(_) => "ready with another document",
                 Joined::Invalid => "invalid",
@@ -795,14 +932,263 @@ mod tests {
         table
             .opened
             .insert((5, key.clone()), (Arc::clone(&bytes), None));
-        table.forget(5, |k| k.0 == "src");
-        table.forget(3, |k| k.0 == "src");
-        assert!(table.opened.is_empty() && table.opening[&key].1.is_empty());
+        assert!(table.forget(5, |k| k.0 == "src").is_empty());
+        assert_eq!(table.forget(3, |k| k.0 == "src"), vec![3]);
+        assert!(table.opened.is_empty() && table.opening.is_empty());
         drop(doc);
         assert!(
             table.live_doc(&key, &bytes).is_none(),
             "the table never keeps a document alive"
         );
+    }
+
+    #[test]
+    fn pdf_unstarted_open_cancels_single_scope_switch_and_preserves_two_live_colliding_scopes() {
+        let rt = NativePdfRuntime::new();
+        let padded_v1 = marked_pdf_with_pad("preempt", 1, 200_000);
+        let mut padded_v2 = padded_v1.clone();
+        padded_v2[30_000] = b'q';
+        assert_eq!(
+            fast_pdf_content_hash(&padded_v1),
+            fast_pdf_content_hash(&padded_v2),
+            "both payloads collide on the sampled hash"
+        );
+        let v1 = Arc::new(padded_v1);
+        let v2 = Arc::new(padded_v2);
+        let key = doc_key_for("src-cancel", &v1);
+        assert_eq!(key, doc_key_for("src-cancel", &v2));
+
+        // 1. Two scopes wait on one queued open; removing both cancels the unstarted job cleanly.
+        assert!(matches!(
+            rt.open_document(10, "src-cancel", &v1),
+            PdfOpenResult::Pending
+        ));
+        assert!(matches!(
+            rt.open_document(11, "src-cancel", &v1),
+            PdfOpenResult::Pending
+        ));
+        assert_eq!(rt.queue().jobs.len(), 1);
+        rt.prune_to_exact_keys(10, "src-cancel", &HashSet::new());
+        assert_eq!(
+            rt.queue().jobs.len(),
+            1,
+            "open job stays queued while scope 11 still waits"
+        );
+        let _ = rt.clear_scope(11);
+        assert!(
+            rt.queue().jobs.is_empty(),
+            "last waiter leaving removes the unstarted open job"
+        );
+        assert!(!rt.docs().opening.iter().any(|e| e.key == key));
+        assert_eq!(rt.completed_renders.load(Ordering::Relaxed), 0);
+
+        // 2. One scope switching from v1 -> v2 under a colliding key cancels unstarted v1,
+        //    discards any stale completion of old_id, and delivers v2.
+        let switch_key = doc_key_for("src-switch", &v1);
+        assert_eq!(switch_key, doc_key_for("src-switch", &v2));
+        assert!(matches!(
+            rt.open_document(20, "src-switch", &v1),
+            PdfOpenResult::Pending
+        ));
+        let old_id = rt.docs().opening[0].open_id;
+        assert!(matches!(
+            rt.open_document(20, "src-switch", &v2),
+            PdfOpenResult::Pending
+        ));
+        let new_id = rt.docs().opening[0].open_id;
+        assert_ne!(old_id, new_id);
+        let queued_ids: Vec<u64> = rt
+            .queue()
+            .jobs
+            .iter()
+            .filter_map(|job| match job {
+                PdfJob::Open { open_id, .. } => Some(*open_id),
+                PdfJob::Render { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            queued_ids,
+            vec![new_id],
+            "unstarted superseded open is removed from the queue"
+        );
+
+        // Stale already-popped open for old_id completes late and is discarded.
+        rt.open(old_id, switch_key.clone(), Arc::clone(&v1));
+        assert_eq!(rt.completed_renders.load(Ordering::Relaxed), 0);
+        assert!(rt.docs().opened.is_empty());
+        assert_eq!(rt.docs().opening[0].open_id, new_id);
+
+        // The replacement open_id finishes and delivers v2 to scope 20.
+        rt.open(new_id, switch_key, Arc::clone(&v2));
+        assert_eq!(rt.completed_renders.load(Ordering::Relaxed), 1);
+        let lease = ready_lease(rt.open_document(20, "src-switch", &v2));
+        assert!(same_bytes(&lease.bytes, &v2));
+        let _ = rt.clear_scope(20);
+        rt.queue().jobs.clear();
+
+        // 3. Two live scopes holding colliding v1 and v2 under the same key never evict each
+        //    other across repeated polls and both receive their own document in 2 parses.
+        let shared_key = doc_key_for("src-two-live", &v1);
+        assert_eq!(shared_key, doc_key_for("src-two-live", &v2));
+        assert!(matches!(
+            rt.open_document(30, "src-two-live", &v1),
+            PdfOpenResult::Pending
+        ));
+        assert!(matches!(
+            rt.open_document(31, "src-two-live", &v2),
+            PdfOpenResult::Pending
+        ));
+        // Repeated alternating polls while both opens are pending keep both queued without churn.
+        for _ in 0..4 {
+            assert!(matches!(
+                rt.open_document(30, "src-two-live", &v1),
+                PdfOpenResult::Pending
+            ));
+            assert!(matches!(
+                rt.open_document(31, "src-two-live", &v2),
+                PdfOpenResult::Pending
+            ));
+        }
+        assert_eq!(rt.docs().opening.len(), 2);
+        let jobs: Vec<_> = std::mem::take(&mut rt.queue().jobs).into_iter().collect();
+        assert_eq!(jobs.len(), 2, "exactly two open jobs exist for v1 and v2");
+        let before_renders = rt.completed_renders.load(Ordering::Relaxed);
+        for job in jobs {
+            let PdfJob::Open {
+                open_id,
+                key,
+                bytes,
+            } = job
+            else {
+                panic!("expected PdfJob::Open");
+            };
+            rt.open(open_id, key, bytes);
+        }
+        assert_eq!(
+            rt.completed_renders.load(Ordering::Relaxed) - before_renders,
+            2,
+            "both colliding payloads parse once each with zero livelock"
+        );
+        let lease_30 = ready_lease(rt.open_document(30, "src-two-live", &v1));
+        let lease_31 = ready_lease(rt.open_document(31, "src-two-live", &v2));
+        assert!(same_bytes(&lease_30.bytes, &v1));
+        assert!(same_bytes(&lease_31.bytes, &v2));
+    }
+
+    #[test]
+    fn pdf_switching_to_live_lease_cancels_queued_old_bytes_and_preserves_other_waiters() {
+        let rt = NativePdfRuntime::new();
+        let a_raw = marked_pdf_with_pad("live-switch", 1, 200_000);
+        let mut b_raw = a_raw.clone();
+        b_raw[30_000] = b'q';
+        let a = Arc::new(a_raw);
+        let b = Arc::new(b_raw);
+        let diff_len = Arc::new(marked_pdf("different-length", 1));
+        assert_eq!(doc_key_for("src", &a), doc_key_for("src", &b));
+        assert_ne!(doc_key_for("src", &a), doc_key_for("src", &diff_len));
+
+        // Scope 2 opens and holds a live lease on B.
+        assert!(matches!(
+            rt.open_document(2, "src", &b),
+            PdfOpenResult::Pending
+        ));
+        let PdfJob::Open {
+            open_id,
+            key,
+            bytes,
+        } = rt.queue().jobs.pop_front().unwrap()
+        else {
+            panic!("expected PdfJob::Open");
+        };
+        rt.open(open_id, key, bytes);
+        let held_b = ready_lease(rt.open_document(2, "src", &b));
+
+        // Case 1 & 2: Scope 1 queues colliding A (then different-length C) and switches to live B;
+        // both obsolete queued opens cancel immediately on the Ready hit without leaking bytes.
+        for obsolete in [Arc::clone(&a), Arc::clone(&diff_len)] {
+            assert!(matches!(
+                rt.open_document(1, "src", &obsolete),
+                PdfOpenResult::Pending
+            ));
+            assert_eq!(rt.queue().jobs.len(), 1);
+            assert_eq!(rt.docs().opening.len(), 1);
+            let reused = ready_lease(rt.open_document(1, "src", &b));
+            assert!(Arc::ptr_eq(&reused, &held_b));
+            assert!(
+                rt.queue().jobs.is_empty(),
+                "obsolete queued open is cancelled on live Ready hit"
+            );
+            assert!(rt.docs().opening.is_empty());
+        }
+
+        // Case 3: Scope 1 and Scope 3 both wait on A; Scope 1 switches to live B.
+        // A stays queued for Scope 3, delivers to Scope 3, and leaves nothing in Scope 1's opened.
+        assert!(matches!(
+            rt.open_document(1, "src", &a),
+            PdfOpenResult::Pending
+        ));
+        assert!(matches!(
+            rt.open_document(3, "src", &a),
+            PdfOpenResult::Pending
+        ));
+        let reused = ready_lease(rt.open_document(1, "src", &b));
+        assert!(Arc::ptr_eq(&reused, &held_b));
+        assert_eq!(rt.queue().jobs.len(), 1);
+        assert_eq!(rt.docs().opening[0].waiting, vec![3]);
+
+        let PdfJob::Open {
+            open_id,
+            key,
+            bytes,
+        } = rt.queue().jobs.pop_front().unwrap()
+        else {
+            panic!("expected PdfJob::Open");
+        };
+        rt.open(open_id, key, bytes);
+        assert!(
+            rt.docs().opened.keys().all(|(sc, _)| *sc != 1),
+            "scope 1 must not receive stale A in opened"
+        );
+        let lease_3 = ready_lease(rt.open_document(3, "src", &a));
+        assert!(same_bytes(&lease_3.bytes, &a));
+    }
+
+    #[test]
+    fn pdf_cancelling_last_queued_open_wakes_flush_without_hanging() {
+        let bytes = Arc::new(marked_pdf("flush-wake", 1));
+        for use_clear_scope in [false, true] {
+            let rt = Arc::new(NativePdfRuntime::new());
+            assert!(matches!(
+                rt.open_document(1, "src-flush", &bytes),
+                PdfOpenResult::Pending
+            ));
+            let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let waiter_rt = Arc::clone(&rt);
+            let handle = std::thread::spawn(move || {
+                let mut sent = false;
+                waiter_rt.flush_with(|| {
+                    if !sent {
+                        sent = true;
+                        let _ = enter_tx.send(());
+                    }
+                });
+                let _ = done_tx.send(());
+            });
+            enter_rx.recv().unwrap();
+            if use_clear_scope {
+                let _ = rt.clear_scope(1);
+            } else {
+                rt.prune_to_exact_keys(1, "src-flush", &HashSet::new());
+            }
+            assert!(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .is_ok(),
+                "flush must wake immediately after cancelling the last queued open (clear_scope={use_clear_scope})"
+            );
+            handle.join().unwrap();
+        }
     }
 
     #[test]
@@ -873,7 +1259,7 @@ mod tests {
             !docs.live.contains_key(&key),
             "the weak entry goes with the last lease"
         );
-        assert!(!docs.opening.contains_key(&key));
+        assert!(!docs.opening.iter().any(|e| e.key == key));
         assert!(
             docs.opened
                 .keys()
@@ -906,8 +1292,8 @@ mod tests {
         assert!(!docs.opened.contains_key(&(scope, key.clone())));
         assert!(
             docs.opening
-                .get(&key)
-                .is_none_or(|(_, w)| !w.contains(&scope))
+                .iter()
+                .all(|entry| entry.key != key || !entry.waiting.contains(&scope))
         );
         assert!(
             docs.live

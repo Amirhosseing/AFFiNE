@@ -112,8 +112,6 @@ impl WasmPdfState {
     /// Returns the page count of `pdf_key`, or opens a session for it.
     pub(crate) fn query_or_open(&mut self, pdf_key: &str, source_bytes: usize) -> CountStep {
         if !Self::fits_worker(source_bytes) {
-            self.counts
-                .insert(pdf_key.to_string(), PdfPageCount::Invalid);
             return CountStep::Known(PdfPageCount::Invalid);
         }
         if let Some(&status) = self.counts.get(pdf_key) {
@@ -204,11 +202,12 @@ impl WasmPdfState {
     pub(crate) fn cancel_open(&mut self, doc_id: u32) {
         if let Some(pdf_key) = self.session_keys.remove(&doc_id) {
             self.sessions.remove(&pdf_key);
+            self.in_flight.retain(|(_, k, _, _)| k != &pdf_key);
         }
     }
 
     /// Stores the page count of an opened session. Returns whether a view should refresh.
-    /// Also returns the session to close when no page request claimed it in time.
+    /// Closes zero-page sessions immediately when idle, or when no page request claimed them.
     pub(crate) fn deliver_open(&mut self, doc_id: u32, page_count: usize) -> (bool, Option<u32>) {
         self.admission_waiting = false;
         let Some(pdf_key) = self.answer(doc_id) else {
@@ -220,22 +219,43 @@ impl WasmPdfState {
             PdfPageCount::Invalid
         };
         self.counts.insert(pdf_key.clone(), status);
-        (true, self.close_unclaimed(&pdf_key))
+        let closed = if page_count == 0
+            && self
+                .sessions
+                .get(&pdf_key)
+                .is_some_and(|s| s.unanswered == 0)
+        {
+            self.close(&pdf_key)
+        } else {
+            self.close_unclaimed(&pdf_key)
+        };
+        (true, closed)
     }
 
     /// Marks a document `Invalid` after the worker failed to open it. A document that opened
     /// before keeps its page count: then the failure comes from a worker that stopped, not from
     /// the document. Later unknown `doc_id` errors for its pages stay single-page failures.
-    /// Also returns the session to close when no page request claimed it in time.
+    /// Closes first-open failures immediately when idle, or unclaimed sessions on reopen errors.
     pub(crate) fn deliver_open_error(&mut self, doc_id: u32) -> (bool, Option<u32>) {
         self.admission_waiting = false;
         let Some(pdf_key) = self.answer(doc_id) else {
             return (true, None);
         };
-        self.counts
-            .entry(pdf_key.clone())
-            .or_insert(PdfPageCount::Invalid);
-        (true, self.close_unclaimed(&pdf_key))
+        let had_ready = matches!(self.counts.get(&pdf_key), Some(PdfPageCount::Ready(_)));
+        if !had_ready {
+            self.counts.insert(pdf_key.clone(), PdfPageCount::Invalid);
+        }
+        let closed = if !had_ready
+            && self
+                .sessions
+                .get(&pdf_key)
+                .is_some_and(|s| s.unanswered == 0)
+        {
+            self.close(&pdf_key)
+        } else {
+            self.close_unclaimed(&pdf_key)
+        };
+        (true, closed)
     }
 
     /// Delivers a single-page render failure strictly to scopes still waiting on
@@ -386,6 +406,7 @@ impl WasmPdfState {
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
         self.clock += 1;
+        plan.close.extend(self.close(pdf_key));
         self.sessions.insert(
             pdf_key.to_string(),
             PdfSession {
@@ -428,6 +449,7 @@ impl WasmPdfState {
     fn close(&mut self, pdf_key: &str) -> Option<u32> {
         let session = self.sessions.remove(pdf_key)?;
         self.session_keys.remove(&session.doc_id);
+        self.in_flight.retain(|(_, k, _, _)| k != pdf_key);
         Some(session.doc_id)
     }
 
@@ -447,9 +469,11 @@ impl WasmPdfState {
     /// closed.
     fn answer(&mut self, doc_id: u32) -> Option<String> {
         let pdf_key = self.session_keys.get(&doc_id)?.clone();
-        if let Some(session) = self.sessions.get_mut(&pdf_key) {
-            session.unanswered = session.unanswered.saturating_sub(1);
+        let session = self.sessions.get_mut(&pdf_key)?;
+        if session.doc_id != doc_id {
+            return None;
         }
+        session.unanswered = session.unanswered.saturating_sub(1);
         Some(pdf_key)
     }
 
@@ -717,5 +741,67 @@ mod tests {
             state.query_or_open("claimed", 1024),
             CountStep::Known(PdfPageCount::Ready(4))
         );
+    }
+
+    #[test]
+    fn close_clears_in_flight_invalid_opens_free_slots_and_bad_sizes_skip_counts() {
+        let mut state = WasmPdfState::new(32 * 1024 * 1024);
+
+        // 1. Out-of-range sizes return Invalid without accumulating entries in `counts`.
+        for (key, bytes) in [("empty", 0), ("huge", MAX_OPEN_PDF_BYTES + 1)] {
+            assert_eq!(
+                state.query_or_open(key, bytes),
+                CountStep::Known(PdfPageCount::Invalid)
+            );
+            assert!(!state.counts.contains_key(key));
+        }
+
+        // 2. Zero-page opens and first-open errors immediately close and free the 8-slot budget.
+        let (zero_doc, _) = open_doc(&mut state, "zero");
+        assert_eq!(state.deliver_open(zero_doc, 0), (true, Some(zero_doc)));
+        assert!(!state.sessions.contains_key("zero"));
+        assert_eq!(
+            state.query_or_open("zero", 1024),
+            CountStep::Known(PdfPageCount::Invalid)
+        );
+
+        let (err_doc, _) = open_doc(&mut state, "broken");
+        assert_eq!(state.deliver_open_error(err_doc), (true, Some(err_doc)));
+        assert!(!state.sessions.contains_key("broken"));
+        assert_eq!(
+            state.query_or_open("broken", 1024),
+            CountStep::Known(PdfPageCount::Invalid)
+        );
+
+        // Reopen failure on a previously Ready document keeps Ready(3) and stays open when claimed.
+        let (good_doc, _) = open_doc(&mut state, "good");
+        assert_eq!(state.deliver_open(good_doc, 3), (true, None));
+        assert_eq!(render_doc(&mut state, 1, "good", 0), good_doc);
+        assert!(state.deliver_page_ready(good_doc, 0, 3, 1.0, 4, 4, &RGBA_4X4));
+        state.note_reopen(good_doc);
+        assert_eq!(state.deliver_open_error(good_doc), (true, None));
+        assert_eq!(
+            state.query_or_open("good", 1024),
+            CountStep::Known(PdfPageCount::Ready(3))
+        );
+        assert!(state.sessions.contains_key("good"));
+
+        // 3. Closing or cancelling a session clears its `in_flight` keys so re-requesting sends Render.
+        let doc = render_doc(&mut state, 7, "evicted", 0);
+        assert!(state.in_flight.iter().any(|(_, k, _, _)| k == "evicted"));
+        assert_eq!(state.close("evicted"), Some(doc));
+        assert!(!state.in_flight.iter().any(|(_, k, _, _)| k == "evicted"));
+        assert!(matches!(
+            state.take_staged_or_begin_page(7, "evicted", 1024, 0, 1.0),
+            PageStep::Render { .. }
+        ));
+
+        let cancelled = render_doc(&mut state, 8, "cancelled", 0);
+        state.cancel_open(cancelled);
+        assert!(!state.in_flight.iter().any(|(_, k, _, _)| k == "cancelled"));
+        assert!(matches!(
+            state.take_staged_or_begin_page(8, "cancelled", 1024, 0, 1.0),
+            PageStep::Render { .. }
+        ));
     }
 }

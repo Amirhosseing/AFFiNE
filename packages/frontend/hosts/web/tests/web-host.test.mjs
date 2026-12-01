@@ -61,6 +61,7 @@ import {
   buildWorkerBootstrapSource,
   createWorkerLoader,
 } from '../src/worker-loader.js';
+import { startPreviewWorker } from '../src/workers/preview-worker-core.js';
 import { writeWasmFixture } from './dual-shell-wasm-fixture.mjs';
 
 const WEB_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -5139,5 +5140,234 @@ void test('default-app-entry distinguishes canvas clear from openDoc failure and
     globalThis.window = prevWin;
     globalThis.__AFFINE_WEB_HOST__ = prevHost;
     globalThis.document = prevDoc;
+  }
+});
+
+void test('pdf client resolves 100 concurrent documents within maxOpen 8 and trims idle known entries on settle', async () => {
+  /** @type {Set<(ev: { data: any }) => void>} */
+  const listeners = new Set();
+  const openIds = new Set();
+  let maxOpen = 0;
+  let openCalls = 0;
+  const emit = data => {
+    for (const fn of listeners) fn({ data });
+  };
+  const client = createPdfPreviewClient({
+    workerLoader: {
+      loadWorker: () => ({
+        postMessage(msg) {
+          if (msg.op === 'pdf_open') {
+            openCalls += 1;
+            openIds.add(msg.docId);
+            if (openIds.size > maxOpen) {
+              maxOpen = openIds.size;
+            }
+            const pageCount = msg.pdfBytes[0] + msg.pdfBytes[1] * 256;
+            setImmediate(() => {
+              emit({ id: msg.id, ok: true, result: { pageCount } });
+            });
+          } else if (msg.op === 'pdf_close') {
+            openIds.delete(msg.docId);
+            setImmediate(() => {
+              emit({ id: msg.id, ok: true, result: {} });
+            });
+          }
+        },
+        addEventListener(type, fn) {
+          if (type === 'message') listeners.add(fn);
+        },
+        removeEventListener(type, fn) {
+          if (type === 'message') listeners.delete(fn);
+        },
+        terminate() {},
+      }),
+    },
+  });
+
+  try {
+    const payloads = Array.from({ length: 100 }, (_, i) => {
+      const expected = i + 1;
+      return Uint8Array.of(expected & 0xff, expected >> 8);
+    });
+    const requests = payloads.map((pdfBytes, i) =>
+      client.getPageCount({ docKey: `doc-${i}`, pdfBytes })
+    );
+    const counts = await Promise.all(requests);
+    assert.equal(counts.length, 100);
+    assert.deepEqual(
+      counts,
+      Array.from({ length: 100 }, (_, i) => i + 1)
+    );
+    assert.ok(
+      maxOpen <= 8,
+      `expected at most 8 concurrent open docs, saw ${maxOpen}`
+    );
+    assert.equal(client.getStats().openDocs, 8);
+    assert.equal(openCalls, 100);
+
+    // Idle known entries above 64 were already pruned on settle: oldest doc-0 reopens,
+    // while recent doc-99 hits cache with zero extra opens.
+    assert.equal(
+      await client.getPageCount({ docKey: 'doc-99', pdfBytes: payloads[99] }),
+      100
+    );
+    assert.equal(openCalls, 100);
+    assert.equal(
+      await client.getPageCount({ docKey: 'doc-0', pdfBytes: payloads[0] }),
+      1
+    );
+    assert.equal(openCalls, 101);
+  } finally {
+    client.dispose();
+  }
+});
+
+void test('pdf client rejects waiting opens immediately on byte change and dispose', async () => {
+  const client = createPdfPreviewClient({
+    workerLoader: {
+      loadWorker: () => ({
+        postMessage() {},
+        addEventListener() {},
+        removeEventListener() {},
+        terminate() {},
+      }),
+    },
+  });
+
+  const active = Array.from({ length: 8 }, (_, i) =>
+    client.getPageCount({ docKey: `busy-${i}`, pdfBytes: Uint8Array.of(i + 1) })
+  );
+  const waitingV1 = client.getPageCount({
+    docKey: 'wait-change',
+    pdfBytes: Uint8Array.of(10, 1),
+  });
+  const waitingOther = client.getPageCount({
+    docKey: 'wait-dispose',
+    pdfBytes: Uint8Array.of(11, 1),
+  });
+
+  // Replacing bytes while all 8 slots stay busy rejects the old waiter right away.
+  const waitingV2 = client.getPageCount({
+    docKey: 'wait-change',
+    pdfBytes: Uint8Array.of(10, 2),
+  });
+  await assert.rejects(
+    waitingV1,
+    /PDF bytes changed before the document opened/
+  );
+
+  // Disposing while slots stay busy rejects all remaining waiters right away.
+  client.dispose();
+  await assert.rejects(waitingV2, /PDF preview client is disposed/);
+  await assert.rejects(waitingOther, /PDF preview client is disposed/);
+  await Promise.allSettled(active);
+});
+
+void test('pdf client recovers after transient 503 worker wasm fetch failure for the same docKey and bytes', async () => {
+  const encodeSection = (id, body) => [id, body.length, ...body];
+  const encodeExport = (name, kind, idx) => {
+    const nb = [...Buffer.from(name, 'utf8')];
+    return [nb.length, ...nb, kind, idx];
+  };
+  const pdfWorkerWasm = new Uint8Array([
+    0x00,
+    0x61,
+    0x73,
+    0x6d,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    ...encodeSection(1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f]),
+    ...encodeSection(3, [3, 0, 1, 1]),
+    ...encodeSection(5, [1, 0x00, 1]),
+    ...encodeSection(7, [
+      4,
+      ...encodeExport('memory', 0x02, 0),
+      ...encodeExport('prepare', 0x00, 0),
+      ...encodeExport('invoke', 0x00, 1),
+      ...encodeExport('output_ptr', 0x00, 2),
+    ]),
+    ...encodeSection(
+      10,
+      [
+        3, 4, 0, 0x41, 0x10, 0x0b, 4, 0, 0x41, 0x05, 0x0b, 5, 0, 0x41, 0x80,
+        0x08, 0x0b,
+      ]
+    ),
+    ...encodeSection(11, [1, 0x00, 0x41, 0x80, 0x08, 0x0b, 5, 1, 5, 0, 0, 0]),
+  ]);
+
+  const origAdd = globalThis.addEventListener;
+  const origPost = globalThis.postMessage;
+  const origFetch = globalThis.fetch;
+  const origWasmUrl = globalThis.AFFINE_WORKER_WASM_URL;
+
+  /** @type {Set<(ev: { data: any }) => void>} */
+  const workerHandlers = new Set();
+  /** @type {Set<(ev: { data: any }) => void>} */
+  const clientListeners = new Set();
+  let fetchCalls = 0;
+
+  globalThis.AFFINE_WORKER_WASM_URL = 'https://app.affine.test/pdf-worker.wasm';
+  globalThis.addEventListener = (type, fn) => {
+    if (type === 'message') workerHandlers.add(fn);
+  };
+  globalThis.postMessage = data => {
+    for (const fn of clientListeners) fn({ data });
+  };
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    if (fetchCalls === 1) {
+      return /** @type {any} */ ({ ok: false, status: 503 });
+    }
+    return /** @type {any} */ ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => pdfWorkerWasm.slice().buffer,
+    });
+  };
+
+  let client;
+  try {
+    startPreviewWorker('pdf');
+    const inProcessWorker = {
+      postMessage(msg) {
+        for (const fn of workerHandlers) {
+          void fn({ data: msg });
+        }
+      },
+      addEventListener(type, fn) {
+        if (type === 'message') clientListeners.add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === 'message') clientListeners.delete(fn);
+      },
+      terminate() {},
+    };
+    client = createPdfPreviewClient({
+      workerLoader: {
+        loadWorker: () => inProcessWorker,
+      },
+    });
+
+    const pdfBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]);
+    await assert.rejects(client.getPageCount({ docKey: 'A', pdfBytes }), /503/);
+    assert.equal(fetchCalls, 1);
+
+    // After the network recovers to 200, retrying the exact same docKey and bytes succeeds.
+    const pageCount = await client.getPageCount({ docKey: 'A', pdfBytes });
+    assert.equal(pageCount, 5);
+    assert.equal(fetchCalls, 2);
+  } finally {
+    client?.dispose();
+    globalThis.addEventListener = origAdd;
+    globalThis.postMessage = origPost;
+    globalThis.fetch = origFetch;
+    if (origWasmUrl === undefined) {
+      delete globalThis.AFFINE_WORKER_WASM_URL;
+    } else {
+      globalThis.AFFINE_WORKER_WASM_URL = origWasmUrl;
+    }
   }
 });
