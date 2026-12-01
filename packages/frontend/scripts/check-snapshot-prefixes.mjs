@@ -25,6 +25,7 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'edgeless.text.',
   'edgeless.block.',
   'page.presence.',
+  'page.block.',
   'overlay.slash_menu.item.',
   'overlay.slash_menu.group.',
   'overlay.linked_doc_menu.item.',

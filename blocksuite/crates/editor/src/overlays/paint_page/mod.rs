@@ -132,7 +132,7 @@ impl Overlays {
                         .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
                     if viewport.fully_visible(&target) {
                         element = element.snapshot(
-                            format_args!("{}.collapse", block.snapshot_id),
+                            format_args!("{}.collapse", block.snapshot_id()),
                             Some(PAGE_SURFACE_ID),
                         );
                     }
@@ -192,7 +192,7 @@ impl Overlays {
                         .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
                     if viewport.fully_visible(&target) {
                         element = element.snapshot(
-                            format_args!("{}.{suffix}", block.snapshot_id),
+                            format_args!("{}.{suffix}", block.snapshot_id()),
                             Some(PAGE_SURFACE_ID),
                         );
                     }
@@ -368,7 +368,9 @@ impl Overlays {
                                 .snapshot(
                                     format_args!(
                                         "{}.cell.{}.{}",
-                                        block.snapshot_id, cell.row_id, cell.column_id
+                                        block.snapshot_id(),
+                                        cell.row_id,
+                                        cell.column_id
                                     ),
                                     Some(PAGE_SURFACE_ID),
                                 )
@@ -438,7 +440,7 @@ impl Overlays {
                         if viewport.fully_visible(&rect) {
                             card = card
                                 .snapshot(
-                                    format_args!("{}.attachment_card", block.snapshot_id),
+                                    format_args!("{}.attachment_card", block.snapshot_id()),
                                     Some(PAGE_SURFACE_ID),
                                 )
                                 .snapshot_focused(selected);
@@ -509,7 +511,7 @@ impl Overlays {
                             if viewport.fully_visible(&target) {
                                 element = element
                                     .snapshot(
-                                        format_args!("{}.{suffix}", block.snapshot_id),
+                                        format_args!("{}.{suffix}", block.snapshot_id()),
                                         Some(PAGE_SURFACE_ID),
                                     )
                                     .snapshot_text(label);
@@ -562,7 +564,7 @@ impl Overlays {
                         if viewport.fully_visible(&rect) {
                             element = element
                                 .snapshot(
-                                    format_args!("{}.embed_card", block.snapshot_id),
+                                    format_args!("{}.embed_card", block.snapshot_id()),
                                     Some(PAGE_SURFACE_ID),
                                 )
                                 .snapshot_focused(selected);
@@ -647,7 +649,7 @@ impl Overlays {
                         );
                     if viewport.fully_visible(&cap_rect) {
                         cap = cap.snapshot(
-                            format_args!("{}.caption", block.snapshot_id),
+                            format_args!("{}.caption", block.snapshot_id()),
                             Some(PAGE_SURFACE_ID),
                         );
                     }

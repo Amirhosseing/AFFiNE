@@ -8,7 +8,7 @@ use blocksuite_playground_doc::{
     read::PageSnapshot,
     schema::{ListType, ParagraphType},
 };
-use ui::{App, Bounds, Corners, Hsla, Pixels, Point, SharedString, Window, point, px};
+use ui::{App, Bounds, Corners, Hsla, Pixels, Point, Window, point, px};
 
 use crate::{
     rich_text::{CaretPosition, LaidOutRichParagraph, WrapAffinity},
@@ -524,11 +524,27 @@ fn prim_top_y(prim: &Prim) -> f32 {
     }
 }
 
+/// The snapshot ID of a laid-out block.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockSnapshotId<'a> {
+    block_id: &'a str,
+    is_title: bool,
+}
+
+impl core::fmt::Display for BlockSnapshotId<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.is_title {
+            f.write_str("page.title_block")
+        } else {
+            write!(f, "page.block.{}", self.block_id)
+        }
+    }
+}
+
 /// A block placed in world space.
 pub struct FlowBlock {
     pub block_id: String,
-    /// Id of the block's element snapshot (`page.title_block` or `page.block.<id>`).
-    pub snapshot_id: SharedString,
+    pub is_title_block: bool,
     pub x: f32,
     pub y: f32,
     /// Whether this block renders a hover/collapsed chevron in the inline-start gutter.
@@ -537,6 +553,13 @@ pub struct FlowBlock {
 }
 
 impl FlowBlock {
+    pub fn snapshot_id(&self) -> BlockSnapshotId<'_> {
+        BlockSnapshotId {
+            block_id: &self.block_id,
+            is_title: self.is_title_block,
+        }
+    }
+
     pub fn editable(&self) -> bool {
         matches!(
             self.body.kind,

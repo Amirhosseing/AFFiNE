@@ -55,7 +55,7 @@ impl Overlays {
         gap: f32,
         scroll_x: f32,
         palette: &Palette,
-        items: Vec<(f32, Box<dyn FnOnce(bool) -> AnyElement>)>,
+        items: Vec<(f32, Box<dyn FnOnce(bool) -> AnyElement + '_>)>,
     ) -> AnyElement {
         let mut content_w = 0.0_f32;
         for (i, (w, _)) in items.iter().enumerate() {

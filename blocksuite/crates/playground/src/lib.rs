@@ -1086,23 +1086,22 @@ pub(crate) mod tests {
                 let column = page_geometry(width as f32);
                 for block in &layout.blocks {
                     // Every block is on the pixel grid, inside the column, and recorded.
+                    let snap_id = block.snapshot_id().to_string();
                     let element = snapshot
                         .elements
-                        .get(block.snapshot_id.as_ref())
-                        .unwrap_or_else(|| panic!("{context}: {} not recorded", block.snapshot_id));
+                        .get(&snap_id)
+                        .unwrap_or_else(|| panic!("{context}: {snap_id} not recorded"));
                     assert!(
                         element.bounds.x >= column.column_x
                             && element.bounds.right() <= column.column_x + column.column_width,
-                        "{context}: {} overflows the column: {:?}",
-                        block.snapshot_id,
+                        "{context}: {snap_id} overflows the column: {:?}",
                         element.bounds
                     );
                     // Wrapped text never extends past its block.
                     if let Some(text) = &block.body.text {
                         assert!(
                             text.x + text.layout.content_width() <= block.body.width + 0.5,
-                            "{context}: text of {} is {} wide in a {} wide block",
-                            block.snapshot_id,
+                            "{context}: text of {snap_id} is {} wide in a {} wide block",
                             text.x + text.layout.content_width(),
                             block.body.width
                         );

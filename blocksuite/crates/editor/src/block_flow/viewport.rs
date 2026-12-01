@@ -235,7 +235,10 @@ pub fn page_elements(
             .h(px(rect.h));
         if viewport.fully_visible(&rect) {
             element = element
-                .snapshot(block.snapshot_id.clone(), Some(PAGE_SURFACE_ID))
+                .snapshot(
+                    format_args!("{}", block.snapshot_id()),
+                    Some(PAGE_SURFACE_ID),
+                )
                 .snapshot_text(block.body.plain.as_str());
         }
         elements.push(

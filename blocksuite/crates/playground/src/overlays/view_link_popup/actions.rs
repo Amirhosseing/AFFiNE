@@ -4,7 +4,7 @@
 
 use blocksuite_playground_doc::schema::BlockSpec;
 use ui::{ClipboardItem, Context, Window};
-use y_octo::{Any, SessionValue, TextAttributes};
+use y_octo::{Any, SessionValue, TextAttributes, TextDeltaOp};
 
 use crate::{
     PlaygroundView,
@@ -43,6 +43,63 @@ impl PlaygroundView {
             return true;
         };
         let now_ms = self.now_ms(cx);
+        let read_only_action = matches!(action, LinkPopupAction::Open | LinkPopupAction::Copy);
+        let live_text = self
+            .page()
+            .and_then(|page| page.read_editable_text(target.block_id()).ok());
+        let Some((doc_text, live_spans)) = live_text.and_then(|(doc_text, _)| {
+            let spans = match &target {
+                LinkPopupTarget::Link {
+                    start_utf16,
+                    end_utf16,
+                    url,
+                    ..
+                } => {
+                    let spans = matching_link_subranges(&doc_text, *start_utf16, *end_utf16, url);
+                    if spans.is_empty()
+                        && !(read_only_action
+                            && !matching_link_subranges(&doc_text, 0, usize::MAX, url).is_empty())
+                    {
+                        return None;
+                    }
+                    spans
+                }
+                LinkPopupTarget::Reference {
+                    utf16_offset,
+                    page_id,
+                    ..
+                } => {
+                    let at_offset = reference_at(&doc_text, *utf16_offset)
+                        .is_some_and(|(offset, id)| offset == *utf16_offset && id == *page_id);
+                    // IME preedit can shift the layout offset without changing the destination.
+                    let still_in_block = || {
+                        doc_text.delta.iter().any(|op| {
+                            let TextDeltaOp::Insert {
+                                format: Some(attrs), ..
+                            } = op
+                            else {
+                                return false;
+                            };
+                            matches!(
+                                attrs.get("reference"),
+                                Some(Any::Object(reference))
+                                    if matches!(reference.get("type"), Some(Any::String(kind)) if kind == "LinkedPage")
+                                        && matches!(reference.get("pageId"), Some(Any::String(id)) if id == page_id)
+                            )
+                        })
+                    };
+                    if !at_offset && !(read_only_action && still_in_block()) {
+                        return None;
+                    }
+                    Vec::new()
+                }
+            };
+            Some((doc_text, spans))
+        }) else {
+            self.overlays.close_link_popup(now_ms);
+            cx.notify();
+            return true;
+        };
         match (action, target) {
             (LinkPopupAction::Open, LinkPopupTarget::Link { url, .. }) => {
                 self.overlays.close_link_popup(now_ms);
@@ -55,44 +112,25 @@ impl PlaygroundView {
                 self.overlays.close_link_popup(now_ms);
                 self.open_linked_doc(&page_id, Some(window), cx);
             }
-            (
-                LinkPopupAction::Edit,
-                LinkPopupTarget::Link {
-                    block_id,
-                    start_utf16,
-                    end_utf16,
-                    url,
-                },
-            ) => {
+            (LinkPopupAction::Edit, LinkPopupTarget::Link { block_id, url, .. }) => {
                 self.overlays.close_link_popup(now_ms);
                 if self.page_readonly {
                     return true;
                 }
-                let live_spans = self
-                    .page()
-                    .and_then(|p| p.read_editable_text(&block_id).ok())
-                    .map(|(doc_text, _)| {
-                        matching_link_subranges(&doc_text, start_utf16, end_utf16, &url)
-                    })
-                    .unwrap_or_default();
                 let caret_off = self
                     .editor
                     .selection
                     .as_ref()
                     .filter(|s| s.focus.block_id == block_id)
                     .map(|s| s.focus.offset() as usize);
-                let Some((live_start, live_end)) = caret_off
+                let (live_start, live_end) = caret_off
                     .and_then(|off| {
                         live_spans
                             .iter()
                             .copied()
                             .find(|(s, e)| off >= *s && off <= *e)
                     })
-                    .or_else(|| live_spans.first().copied())
-                else {
-                    cx.notify();
-                    return true;
-                };
+                    .unwrap_or(live_spans[0]);
                 self.select_document_range(
                     DocumentSelection {
                         anchor: DocPoint::new(&block_id, live_start as u64),
@@ -159,12 +197,7 @@ impl PlaygroundView {
             }
             (
                 LinkPopupAction::ConvertToCard | LinkPopupAction::ConvertToEmbed,
-                LinkPopupTarget::Link {
-                    block_id,
-                    start_utf16,
-                    end_utf16,
-                    url,
-                },
+                LinkPopupTarget::Link { block_id, url, .. },
             ) => {
                 self.overlays.close_link_popup(now_ms);
                 if self.page_readonly {
@@ -185,17 +218,6 @@ impl PlaygroundView {
                     return true;
                 };
                 let has_children = !parent.children[slot].children.is_empty();
-                let Some((doc_text, _)) = self
-                    .page()
-                    .and_then(|p| p.read_editable_text(&block_id).ok())
-                else {
-                    return true;
-                };
-                let live_spans = matching_link_subranges(&doc_text, start_utf16, end_utf16, &url);
-                if live_spans.is_empty() {
-                    cx.notify();
-                    return true;
-                }
                 let total_utf16 = doc_text.plain.encode_utf16().count();
                 let spans_entire_block =
                     !has_children && live_spans.len() == 1 && live_spans[0] == (0, total_utf16);
@@ -293,13 +315,6 @@ impl PlaygroundView {
                 if self.page_readonly {
                     return true;
                 }
-                let Some((doc_text, _)) = self
-                    .page()
-                    .and_then(|p| p.read_editable_text(&block_id).ok())
-                else {
-                    cx.notify();
-                    return true;
-                };
                 let Some(ref_obj) = reference_object_at(&doc_text, utf16_offset, &page_id) else {
                     cx.notify();
                     return true;
@@ -412,28 +427,9 @@ impl PlaygroundView {
                     }
                 }
             }
-            (
-                LinkPopupAction::Unlink,
-                LinkPopupTarget::Link {
-                    block_id,
-                    start_utf16,
-                    end_utf16,
-                    url,
-                },
-            ) => {
+            (LinkPopupAction::Unlink, LinkPopupTarget::Link { block_id, .. }) => {
                 self.overlays.close_link_popup(now_ms);
                 if self.page_readonly {
-                    return true;
-                }
-                let live_spans = self
-                    .page()
-                    .and_then(|p| p.read_editable_text(&block_id).ok())
-                    .map(|(doc_text, _)| {
-                        matching_link_subranges(&doc_text, start_utf16, end_utf16, &url)
-                    })
-                    .unwrap_or_default();
-                if live_spans.is_empty() {
-                    cx.notify();
                     return true;
                 }
                 let prop_key = self.editable_prop_for_block(&block_id);
@@ -471,23 +467,11 @@ impl PlaygroundView {
                 LinkPopupTarget::Reference {
                     block_id,
                     utf16_offset,
-                    page_id,
                     ..
                 },
             ) => {
                 self.overlays.close_link_popup(now_ms);
                 if self.page_readonly {
-                    return true;
-                }
-                let still_matches = self
-                    .page()
-                    .and_then(|p| p.read_editable_text(&block_id).ok())
-                    .is_some_and(|(doc_text, _)| {
-                        reference_at(&doc_text, utf16_offset).as_ref()
-                            == Some(&(utf16_offset, page_id.clone()))
-                    });
-                if !still_matches {
-                    cx.notify();
                     return true;
                 }
                 let prop_key = self.editable_prop_for_block(&block_id);
@@ -516,5 +500,103 @@ impl PlaygroundView {
             | (LinkPopupAction::EditAlias, LinkPopupTarget::Link { .. }) => {}
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::session::PageDocSession;
+
+    use crate::{HOME_PAGE_ID, PlaygroundTheme, overlays::ActiveSelection, overlays::tests::open};
+
+    use super::{Any, ClipboardItem, LinkPopupAction, OverlayEvent, TextAttributes};
+
+    #[test]
+    fn link_popup_actions_close_after_remote_deletion_or_replacement() {
+        const BLOCK: &str = "showcase-intro";
+        const CLIPBOARD: &str = "Previous clipboard text";
+
+        let session = open(1280, 800, PlaygroundTheme::Light);
+        for delete in [true, false] {
+            for action in [
+                LinkPopupAction::Open,
+                LinkPopupAction::Copy,
+                LinkPopupAction::Edit,
+                LinkPopupAction::Unlink,
+            ] {
+                let (initial, start) = session.view(|view, cx| {
+                    view.set_document(crate::seed_showcase_doc().unwrap(), cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(CLIPBOARD.into()));
+                    let page = view.page().unwrap();
+                    let (text, _) = page.read_editable_text(BLOCK).unwrap();
+                    let byte = text.plain.find("links").unwrap();
+                    let start = text.plain[..byte].encode_utf16().count();
+                    (page.encode_update_v1().unwrap(), start)
+                });
+                session.frame();
+                session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+                    BLOCK,
+                    start + 1,
+                ))));
+                assert!(session.settle().elements.contains_key("overlay.link_popup"));
+
+                let mut peer = PageDocSession::new(HOME_PAGE_ID, 4242).unwrap();
+                peer.apply_remote_update_v1(&initial).unwrap();
+                let before = peer.encode_state_vector_v1().unwrap();
+                if delete {
+                    peer.delete_block_subtree("showcase-note", BLOCK, 1)
+                        .unwrap();
+                } else {
+                    peer.format_text(
+                        BLOCK,
+                        "prop:text",
+                        start as u64,
+                        5,
+                        TextAttributes::from([(
+                            "link".into(),
+                            Any::String("https://example.test/new".into()),
+                        )]),
+                        1,
+                    )
+                    .unwrap();
+                }
+                let update = peer.encode_diff_v1(&before).unwrap();
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |view, window, cx| {
+                            view.edit_document(cx, |state| {
+                                state
+                                    .workspace
+                                    .page_mut(HOME_PAGE_ID)
+                                    .unwrap()
+                                    .apply_remote_update_v1(&update)
+                                    .unwrap();
+                            });
+                            assert!(view.overlays.link_popup().is_some());
+                            let after_remote = view.page().unwrap().encode_update_v1().unwrap();
+
+                            view.dispatch_overlay(
+                                OverlayEvent::LinkPopupAction(action),
+                                window,
+                                cx,
+                            );
+                            assert!(view.overlays.link_popup().is_none());
+                            assert!(view.overlays.link_field().is_none());
+                            assert!(view.last_opened_link_url.is_none());
+                            assert_eq!(
+                                cx.read_from_clipboard()
+                                    .and_then(|item| item.text())
+                                    .as_deref(),
+                                Some(CLIPBOARD)
+                            );
+                            let page = view.page().unwrap();
+                            assert_eq!(page.encode_update_v1().unwrap(), after_remote);
+                            assert_eq!(page.read_editable_text(BLOCK).is_err(), delete);
+                        })
+                        .unwrap();
+                });
+            }
+        }
     }
 }

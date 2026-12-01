@@ -60,7 +60,7 @@ impl Overlays {
             if viewport.fully_visible(&card_rect) {
                 card = card
                     .snapshot(
-                        format_args!("{}.image_card", block.snapshot_id),
+                        format_args!("{}.image_card", block.snapshot_id()),
                         Some(PAGE_SURFACE_ID),
                     )
                     .snapshot_focused(selected);
@@ -141,7 +141,7 @@ impl Overlays {
                     .child(knob);
                 if viewport.fully_visible(&h_rect) {
                     handle = handle.snapshot(
-                        format_args!("{}.{suffix}", block.snapshot_id),
+                        format_args!("{}.{suffix}", block.snapshot_id()),
                         Some(PAGE_SURFACE_ID),
                     );
                 }
@@ -195,7 +195,7 @@ impl Overlays {
         if viewport.fully_visible(&rect) {
             card = card
                 .snapshot(
-                    format_args!("{}.bookmark_card", block.snapshot_id),
+                    format_args!("{}.bookmark_card", block.snapshot_id()),
                     Some(PAGE_SURFACE_ID),
                 )
                 .snapshot_focused(selected);
@@ -240,7 +240,7 @@ impl Overlays {
                 .on_click(emit(cx, move |_: &ClickEvent| icon_ev.clone()));
             if viewport.fully_visible(&icon_rect) {
                 btn = btn.snapshot(
-                    format_args!("{}.callout_icon", block.snapshot_id),
+                    format_args!("{}.callout_icon", block.snapshot_id()),
                     Some(PAGE_SURFACE_ID),
                 );
             }

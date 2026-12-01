@@ -57,7 +57,7 @@ impl Overlays {
             }));
         if viewport.fully_visible(&rect) {
             shield = shield.snapshot(
-                format_args!("{}.embed_shield", block.snapshot_id),
+                format_args!("{}.embed_shield", block.snapshot_id()),
                 Some(PAGE_SURFACE_ID),
             );
         }
@@ -87,7 +87,7 @@ impl Overlays {
                 .on_click(emit(cx, move |_: &ClickEvent| act_ev.clone()));
             if viewport.fully_visible(&pill_rect) {
                 act_btn = act_btn.snapshot(
-                    format_args!("{}.embed_activate", block.snapshot_id),
+                    format_args!("{}.embed_activate", block.snapshot_id()),
                     Some(PAGE_SURFACE_ID),
                 );
             }

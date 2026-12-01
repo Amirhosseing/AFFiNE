@@ -298,7 +298,7 @@ fn layout_cache_key_misses_new_rc_with_same_shape_and_duplicate_id_uses_first_ro
                     let p1_orig = base_layout.block("p1").expect("p1");
                     let make_p1 = |x: f32, y: f32| crate::block_flow::FlowBlock {
                         block_id: "p1".to_string(),
-                        snapshot_id: p1_orig.snapshot_id.clone(),
+                        is_title_block: p1_orig.is_title_block,
                         x,
                         y,
                         has_gutter_chevron: false,

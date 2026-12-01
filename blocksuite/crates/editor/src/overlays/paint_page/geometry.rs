@@ -565,7 +565,6 @@ mod tests {
 
     use blocksuite_playground_doc::read::{BlockContent, BlockNode, PageSnapshot, RichText};
     use blocksuite_playground_doc::schema::ParagraphType;
-    use ui::SharedString;
 
     use super::{block_selection_visual_rects, bounding_rect};
     use crate::block_flow::{BlockBody, FlowBlock, FlowLayout, FlowRect, FlowStats};
@@ -649,7 +648,7 @@ mod tests {
     fn make_block(id: &str, x: f32, y: f32, w: f32, h: f32) -> FlowBlock {
         FlowBlock {
             block_id: id.to_string(),
-            snapshot_id: SharedString::from(format!("page.block.{id}")),
+            is_title_block: false,
             x,
             y,
             has_gutter_chevron: false,

@@ -18,6 +18,8 @@ use super::{
     place_touch_docked_toolbar,
 };
 
+type TouchItem<'a> = (f32, Box<dyn FnOnce(bool) -> AnyElement + 'a>);
+
 impl Overlays {
     /// Vertical height reserved at the bottom of the viewport by the docked touch code
     /// toolbar and its outer margin, matching [`Self::render_touch_code_toolbar`].
@@ -83,7 +85,7 @@ impl Overlays {
         let hover_bg = palette.hover;
         let brand_bg = palette.brand.opacity(0.14);
         let danger = palette.error;
-        let snap_prefix = flow_block.snapshot_id.clone();
+        let snap_prefix = flow_block.snapshot_id();
 
         let make_icon_item = |suffix: &'static str,
                               active: bool,
@@ -91,9 +93,8 @@ impl Overlays {
                               ev: OverlayEvent,
                               glyph: AnyElement,
                               cx: &mut Context<V>|
-         -> (f32, Box<dyn FnOnce(bool) -> AnyElement>) {
+         -> TouchItem<'_> {
             let click_handler = emit(cx, move |_: &ClickEvent| ev.clone());
-            let snap_prefix = snap_prefix.clone();
             let dom_id = SharedString::from(format!("code-touch-{suffix}-{block_id}"));
             (
                 btn,
@@ -123,7 +124,7 @@ impl Overlays {
             )
         };
 
-        let mut items: Vec<(f32, Box<dyn FnOnce(bool) -> AnyElement>)> = Vec::new();
+        let mut items: Vec<TouchItem<'_>> = Vec::new();
 
         // 1. Language picker trigger (writable only)
         if !scene.page_readonly {
@@ -131,7 +132,6 @@ impl Overlays {
             let lang_w = 80.0_f32;
             let lang_ev = OverlayEvent::OpenCodeLangPicker(block_id.to_string());
             let click_handler = emit(cx, move |_: &ClickEvent| lang_ev.clone());
-            let snap_prefix = snap_prefix.clone();
             let dom_id = SharedString::from(format!("code-touch-lang-{block_id}"));
             let text_col = palette.text_primary;
             let chevron = icon("ArrowDownSmallIcon", 16.0, palette.icon);
@@ -174,7 +174,6 @@ impl Overlays {
             let preview_label = if in_preview { "Code" } else { "Preview" };
             let preview_ev = OverlayEvent::ToggleCodePreview(block_id.to_string());
             let click_handler = emit(cx, move |_: &ClickEvent| preview_ev.clone());
-            let snap_prefix = snap_prefix.clone();
             let dom_id = SharedString::from(format!("code-touch-preview-{block_id}"));
             let text_col = if in_preview {
                 palette.brand

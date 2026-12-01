@@ -1145,7 +1145,7 @@ mod tests {
                                 .iter()
                                 .map(|block| crate::block_flow::FlowBlock {
                                     block_id: block.block_id.clone(),
-                                    snapshot_id: block.snapshot_id.clone(),
+                                    is_title_block: block.is_title_block,
                                     x: block.x + 7.0,
                                     y: block.y,
                                     has_gutter_chevron: block.has_gutter_chevron,

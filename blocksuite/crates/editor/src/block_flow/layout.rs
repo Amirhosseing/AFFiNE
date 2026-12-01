@@ -6,7 +6,7 @@ use std::{
 };
 
 use blocksuite_playground_doc::read::{BlockContent, BlockNode, RichText, TextAlign as BlockAlign};
-use ui::{FontWeight, Hsla, SharedString, TextAlign, Window};
+use ui::{FontWeight, Hsla, TextAlign, Window};
 
 use crate::{
     rich_text::{RichParagraph, RichParagraphStyle},
@@ -203,7 +203,7 @@ impl BlockFlow {
             pass.y = TITLE_SPEC.margin_top;
             pass.blocks.push(FlowBlock {
                 block_id: root.id.clone(),
-                snapshot_id: SharedString::from("page.title_block"),
+                is_title_block: true,
                 x: 0.0,
                 y: pass.y,
                 has_gutter_chevron: false,
@@ -550,7 +550,7 @@ impl<'a> FlowPass<'a> {
             let next_sibling = nodes[idx + 1..].iter().find(|n| !n.is_edgeless_only());
             self.blocks.push(FlowBlock {
                 block_id: node.id.clone(),
-                snapshot_id: SharedString::from(format!("page.block.{}", node.id)),
+                is_title_block: false,
                 x: block_x,
                 y: self.y,
                 has_gutter_chevron: node_has_gutter_chevron(body.kind, node, next_sibling),

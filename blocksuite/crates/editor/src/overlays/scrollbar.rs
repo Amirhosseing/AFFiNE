@@ -7,7 +7,10 @@
 
 use ui::{AnyElement, Context, Direction, MouseButton, MouseDownEvent, div, prelude::*, px};
 
-use crate::{block_flow::PAGE_SURFACE_ID, theme::Palette};
+use crate::{
+    block_flow::{FlowBlock, PAGE_SURFACE_ID},
+    theme::Palette,
+};
 
 /// Interactive hit-target width of the scrollbar gutter in logical pixels (`>= 24px` hit target).
 pub const SCROLLBAR_HIT_WIDTH: f32 = 24.0;
@@ -243,8 +246,7 @@ pub(super) fn block_hscrollbar_world_rect(
 /// `affine:table`, `affine:database` (Table / Kanban), or unwrapped `affine:code` block.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_block_hscrollbar<V: super::OverlayHost>(
-    block_id: &str,
-    snapshot_id: &str,
+    block: &FlowBlock,
     local_rect: crate::block_flow::FlowRect,
     scroll_x: f32,
     max_x: f32,
@@ -265,10 +267,11 @@ pub(super) fn build_block_hscrollbar<V: super::OverlayHost>(
     let ratio = (scroll_x / max_x).clamp(0.0, 1.0);
     let thumb_pos = ratio * travel;
     let thumb_left = track_inset + crate::scroll::snap_device_pixel(thumb_pos, scale_factor);
+    let block_id = &block.block_id;
     let group_name: ui::SharedString = format!("hscroll-{block_id}").into();
     let thumb_idle = palette.text_secondary.opacity(0.35);
     let thumb_hover = palette.text_secondary.opacity(0.55);
-    let bid = block_id.to_string();
+    let bid = block_id.clone();
     let bar_left = local_rect.x;
     let initial_h = if dragging {
         HSCROLLBAR_HOVER_HEIGHT
@@ -315,7 +318,7 @@ pub(super) fn build_block_hscrollbar<V: super::OverlayHost>(
                 }),
             )
             .snapshot(
-                format_args!("{snapshot_id}.hscrollbar"),
+                format_args!("{}.hscrollbar", block.snapshot_id()),
                 Some(PAGE_SURFACE_ID),
             )
             .child(
@@ -354,7 +357,7 @@ impl super::Overlays {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_block_hscrollbar<V: super::OverlayHost>(
         &self,
-        block: &crate::block_flow::FlowBlock,
+        block: &FlowBlock,
         hovered: bool,
         scene: &super::OverlayScene<'_>,
         viewport: crate::block_flow::PageViewport,
@@ -378,8 +381,7 @@ impl super::Overlays {
         if let Some((bar_world, code)) = block_hscrollbar_world_rect(block)
             && viewport.intersects(&bar_world)
             && let Some(el) = build_block_hscrollbar(
-                &block.block_id,
-                &block.snapshot_id,
+                block,
                 viewport.to_local(&bar_world),
                 self.code_scroll_x_for(&block.block_id, code),
                 code.max_x,
