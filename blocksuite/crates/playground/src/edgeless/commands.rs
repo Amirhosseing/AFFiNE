@@ -206,6 +206,7 @@ impl PlaygroundView {
                 .and_then(|page| page.read_page_snapshot().ok())
                 .map(std::rc::Rc::new);
             self.doc_rev += 1;
+            self.sync_caption_editor_from_snapshot();
             cx.notify();
         }
     }

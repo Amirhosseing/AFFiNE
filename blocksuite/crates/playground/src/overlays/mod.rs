@@ -3,6 +3,7 @@
 mod view;
 mod view_callout_bar;
 mod view_caption;
+mod view_caption_paint;
 mod view_context_menu;
 mod view_edits;
 mod view_embed_controls;

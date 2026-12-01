@@ -354,6 +354,43 @@ impl BlockBody {
         self.paint_prims(origin, state, window, cx);
     }
 
+    /// Paint everything but the caption slot, so a canvas block can clip its content to its
+    /// frame and place the caption with [`Self::paint_caption`].
+    pub(crate) fn paint_content(
+        &self,
+        origin: Point<Pixels>,
+        state: BlockPaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let content = self.prims.len() - usize::from(self.caption_slot.is_some());
+        for prim in &self.prims[..content] {
+            self.paint_single_prim(prim, origin, state, window, cx);
+        }
+    }
+
+    /// Paint only the caption slot text (the last prim `push_caption` adds).
+    pub(crate) fn paint_caption(
+        &self,
+        origin: Point<Pixels>,
+        state: BlockPaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.caption_slot.is_some()
+            && let Some(prim) = self.prims.last()
+        {
+            self.paint_single_prim(prim, origin, state, window, cx);
+        }
+    }
+
+    /// Height of the block content above its caption slot.
+    pub fn content_height(&self) -> f32 {
+        self.caption_slot
+            .as_ref()
+            .map_or(self.height, |slot| slot.rect.y - CAPTION_GAP)
+    }
+
     fn paint_prims(
         &self,
         origin: Point<Pixels>,

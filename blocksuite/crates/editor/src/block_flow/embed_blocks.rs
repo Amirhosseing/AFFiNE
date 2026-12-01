@@ -431,7 +431,7 @@ impl FlowPass<'_> {
             ExternalEmbedKind::Html => ui::rgb(0xf97316).into(),
             ExternalEmbedKind::Iframe | ExternalEmbedKind::Web => self.palette.brand,
         };
-        let host = super::blocks::host_name(url);
+        let host = super::bookmark_block::host_name(url);
         let display_title = title
             .map(str::trim)
             .filter(|s| !s.is_empty())

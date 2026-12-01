@@ -1,0 +1,528 @@
+//! Regression tests for Edgeless `Display in Page` round-trip toggle, canvas media/embed
+//! open/info/reload/download/view-toggle/duplicate actions, multi-select z-order step reorder,
+//! and bounded `ReleaseFromGroup` with empty-group cleanup.
+
+use blocksuite_playground_doc::{
+    read::{BlockContent, NoteDisplayMode},
+    schema::{BlockSpec, ParagraphType, SurfaceElementSpec},
+    session::PageDocSession,
+};
+
+use super::{
+    EdgelessElementAction, edgeless_toolbar_tests::start_edgeless_toolbar_view,
+    find_surface_element,
+};
+
+#[test]
+fn note_display_in_page_round_trip_toggle_and_undo() {
+    let (_platform, app, win, hw) = start_edgeless_toolbar_view();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let commit = v
+                .page_mut()
+                .unwrap()
+                .structural_edit(200, |page| {
+                    page.add_block(
+                        "note-extra",
+                        BlockSpec::Note {
+                            xywh: Some("[60,380,260,120]".into()),
+                        },
+                        Some("root"),
+                        None,
+                        200,
+                    )?;
+                    page.add_block(
+                        "note-extra-p",
+                        BlockSpec::Paragraph {
+                            paragraph_type: ParagraphType::Text,
+                            text: "Secondary note".into(),
+                        },
+                        Some("note-extra"),
+                        None,
+                        200,
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            v.did_edgeless_doc_commit(commit, cx);
+            v.edgeless_set_selection(["note-extra".into()], cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+
+    // Starts as Both -> Display in Page is mounted.
+    let s1 = app
+        .update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+        .unwrap();
+    assert!(
+        s1.elements
+            .contains_key("chrome.edgeless_element_toolbar.note_display")
+    );
+
+    // Toggle Both -> EdgelessOnly: switch must remain mounted so user can toggle back.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.apply_edgeless_element_action(EdgelessElementAction::ToggleNoteDisplayMode, cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    let s2 = app
+        .update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+        .unwrap();
+    assert!(
+        s2.elements
+            .contains_key("chrome.edgeless_element_toolbar.note_display"),
+        "Display in Page must remain mounted after switching to edgeless"
+    );
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let snap = v.page_snapshot().unwrap();
+            assert!(matches!(
+                snap.block("note-extra").unwrap().content,
+                BlockContent::Note {
+                    display_mode: NoteDisplayMode::EdgelessOnly,
+                    ..
+                }
+            ));
+            // Toggle EdgelessOnly -> Both.
+            v.apply_edgeless_element_action(EdgelessElementAction::ToggleNoteDisplayMode, cx);
+            let snap2 = v.page_snapshot().unwrap();
+            assert!(matches!(
+                snap2.block("note-extra").unwrap().content,
+                BlockContent::Note {
+                    display_mode: NoteDisplayMode::Both,
+                    ..
+                }
+            ));
+            // Undo -> EdgelessOnly, Undo -> Both.
+            let c1 = v.page_mut().unwrap().undo().unwrap().unwrap();
+            v.did_edgeless_doc_commit(c1, cx);
+            assert!(matches!(
+                v.page_snapshot()
+                    .unwrap()
+                    .block("note-extra")
+                    .unwrap()
+                    .content,
+                BlockContent::Note {
+                    display_mode: NoteDisplayMode::EdgelessOnly,
+                    ..
+                }
+            ));
+            let c2 = v.page_mut().unwrap().undo().unwrap().unwrap();
+            v.did_edgeless_doc_commit(c2, cx);
+            assert!(matches!(
+                v.page_snapshot()
+                    .unwrap()
+                    .block("note-extra")
+                    .unwrap()
+                    .content,
+                BlockContent::Note {
+                    display_mode: NoteDisplayMode::Both,
+                    ..
+                }
+            ));
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn media_open_embed_doc_info_reload_download_toggle_and_canvas_block_duplicate() {
+    let (_platform, app, win, hw) = start_edgeless_toolbar_view();
+    let png_bytes: Vec<u8> = {
+        let mut buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0x22, 0x66, 0xCC, 0xFF]));
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+    let png_clone = png_bytes.clone();
+
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.state
+                .workspace
+                .create_page("linked-target", "Linked Target Page", 240)
+                .unwrap();
+            let target_page = v.state.workspace.ensure_page("linked-target").unwrap();
+            target_page
+                .add_block(
+                    "t-root",
+                    BlockSpec::Page {
+                        title: "Linked Target Page".into(),
+                    },
+                    None,
+                    None,
+                    240,
+                )
+                .unwrap();
+            v.state
+                .blobs
+                .insert("img-blob-1".into(), png_clone.clone().into());
+            let commit = v
+                .page_mut()
+                .unwrap()
+                .structural_edit(250, |page| {
+                    page.add_block(
+                        "embed-doc-1",
+                        BlockSpec::EmbedLinkedDoc {
+                            page_id: "linked-target".into(),
+                            style: "horizontal".into(),
+                            caption: "Spec".into(),
+                        },
+                        Some("surf"),
+                        None,
+                        250,
+                    )?;
+                    page.set_block_xywh("embed-doc-1", [120.0, 420.0, 320.0, 110.0], 250)?;
+                    page.set_block_index("embed-doc-1", "aM", 250)?;
+
+                    page.add_block(
+                        "img-canvas-1",
+                        BlockSpec::Image {
+                            source_id: "img-blob-1".into(),
+                            width: 120.0,
+                            height: 120.0,
+                            caption: "diagram.png".into(),
+                            xywh: None,
+                        },
+                        Some("surf"),
+                        None,
+                        250,
+                    )?;
+                    page.set_block_xywh("img-canvas-1", [480.0, 420.0, 120.0, 120.0], 250)?;
+                    page.set_block_index("img-canvas-1", "aN", 250)?;
+
+                    page.add_block(
+                        "bm-yt",
+                        BlockSpec::Bookmark {
+                            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                            title: Some("Demo Video".into()),
+                            description: None,
+                        },
+                        Some("surf"),
+                        None,
+                        250,
+                    )?;
+                    page.set_block_xywh("bm-yt", [640.0, 420.0, 320.0, 116.0], 250)?;
+                    page.set_block_index("bm-yt", "aO", 250)?;
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            v.did_edgeless_doc_commit(commit, cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+
+    // 1. EmbedLinkedDoc <-> EmbedSyncedDoc toggle in 1 undo step, 0 bogus prop:embed.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection(["embed-doc-1".into()], cx);
+            v.apply_edgeless_element_action(EdgelessElementAction::MediaToggleView, cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    let synced_id = app
+        .update(|cx| {
+            win.update(cx, |v, _, _| {
+                let id = v.edgeless.authoring.single_selected().unwrap().id.clone();
+                let snap = v.page_snapshot().unwrap();
+                let node = snap.block(&id).unwrap();
+                assert!(matches!(
+                    &node.content,
+                    BlockContent::EmbedSyncedDoc { page_id, .. } if page_id == "linked-target"
+                ));
+                assert!(!node.props.contains_key("prop:embed"));
+                id
+            })
+        })
+        .unwrap();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.apply_edgeless_element_action(EdgelessElementAction::MediaToggleView, cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let id = v.edgeless.authoring.single_selected().unwrap().id.clone();
+            assert_ne!(id, synced_id);
+            let snap = v.page_snapshot().unwrap();
+            assert!(matches!(
+                &snap.block(&id).unwrap().content,
+                BlockContent::EmbedLinkedDoc { page_id, .. } if page_id == "linked-target"
+            ));
+        })
+    })
+    .unwrap();
+
+    // 2. Embeddable YouTube bookmark converts to ExternalEmbed in 1 undo step.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection(["bm-yt".into()], cx);
+            v.apply_edgeless_element_action(EdgelessElementAction::MediaToggleView, cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let id = v.edgeless.authoring.single_selected().unwrap().id.clone();
+            let snap = v.page_snapshot().unwrap();
+            let node = snap.block(&id).unwrap();
+            assert!(matches!(node.content, BlockContent::ExternalEmbed { .. }));
+            assert!(!node.props.contains_key("prop:embed"));
+        })
+    })
+    .unwrap();
+
+    // 3. Info opens doc_panel Info, Reload clears stale Unavailable slot, Download emits bytes, Duplicate clones canvas block.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection(["img-canvas-1".into()], cx);
+            v.apply_edgeless_element_action(EdgelessElementAction::MediaInfo, cx);
+            assert_eq!(v.doc_panel_tab(), Some(crate::DocPanelTab::Info));
+
+            v.images.insert(
+                "img-blob-1".into(),
+                crate::block_flow::ImageSlot::Unavailable,
+            );
+            v.apply_edgeless_element_action(EdgelessElementAction::MediaReload, cx);
+            assert!(matches!(
+                v.images.get("img-blob-1"),
+                Some(crate::block_flow::ImageSlot::Ready(_))
+            ));
+
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            v.set_on_media_download(move |media| sink.borrow_mut().push(media.clone()));
+            v.apply_edgeless_element_action(EdgelessElementAction::MediaDownload, cx);
+            let downloads = seen.borrow();
+            assert_eq!(downloads.len(), 1);
+            assert_eq!(downloads[0].filename, "diagram.png");
+            assert_eq!(downloads[0].bytes, png_bytes);
+
+            v.apply_edgeless_element_action(EdgelessElementAction::Duplicate, cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let dup_id = v.edgeless.authoring.single_selected().unwrap().id.clone();
+            assert_ne!(dup_id, "img-canvas-1");
+            let snap = v.page_snapshot().unwrap();
+            let dup_node = snap.block(&dup_id).expect("duplicated canvas image block");
+            assert!(matches!(dup_node.content, BlockContent::Image { .. }));
+            let rect = super::parse_xywh(
+                dup_node
+                    .props
+                    .get("prop:xywh")
+                    .and_then(|v| v.as_str())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!((rect.x - 504.0).abs() <= 1.0 && (rect.y - 444.0).abs() <= 1.0);
+            let orig_idx = snap
+                .block("img-canvas-1")
+                .unwrap()
+                .props
+                .get("prop:index")
+                .and_then(|v| v.as_str())
+                .unwrap();
+            let dup_idx = dup_node
+                .props
+                .get("prop:index")
+                .and_then(|v| v.as_str())
+                .unwrap();
+            assert!(
+                dup_idx > orig_idx,
+                "cloned block must get monotonic prop:index"
+            );
+            // 1 undo removes cloned block.
+            let c = v.page_mut().unwrap().undo().unwrap().unwrap();
+            v.did_edgeless_doc_commit(c, cx);
+            assert!(v.page_snapshot().unwrap().block(&dup_id).is_none());
+        })
+    })
+    .unwrap();
+
+    // 4. Open on EmbedLinkedDoc navigates to linked-target.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let snap = v.page_snapshot().unwrap();
+            let linked_id = snap
+                .root
+                .as_ref()
+                .unwrap()
+                .walk()
+                .find(|n| matches!(n.content, BlockContent::EmbedLinkedDoc { .. }))
+                .unwrap()
+                .id
+                .clone();
+            v.edgeless_set_selection([linked_id], cx);
+            v.apply_edgeless_element_action(EdgelessElementAction::MediaOpenLink, cx);
+            assert_eq!(v.page_id.as_deref(), Some("linked-target"));
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn multi_select_step_reorder_and_bounded_release_from_group() {
+    let (_platform, app, win, hw) = start_edgeless_toolbar_view();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let commit = v
+                .page_mut()
+                .unwrap()
+                .structural_edit(300, |page| {
+                    for (id, idx, x) in [
+                        ("ord-a", "aP", 60.0),
+                        ("ord-b", "aQ", 160.0),
+                        ("ord-c", "aR", 260.0),
+                        ("grp-only", "aS", 400.0),
+                        ("after-grp", "aU", 520.0),
+                    ] {
+                        page.add_surface_element(
+                            "surf",
+                            id.to_string(),
+                            idx,
+                            SurfaceElementSpec::Shape {
+                                shape_type: "rect".into(),
+                                xywh: PageDocSession::format_xywh([x, 560.0, 80.0, 60.0]),
+                                seed: 41,
+                                filled: true,
+                                text: None,
+                            },
+                            300,
+                        )?;
+                    }
+                    page.add_surface_element(
+                        "surf",
+                        "grp-solo".to_string(),
+                        "aT",
+                        SurfaceElementSpec::Group {
+                            seed: 42,
+                            title: "Solo".into(),
+                            children: vec!["grp-only".into()],
+                        },
+                        300,
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            v.did_edgeless_doc_commit(commit, cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+
+    // 1. Multi-select adjacent [ord-a, ord-b] below ord-c -> BringForward moves both above ord-c keeping ord-c < ord-a < ord-b.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection(["ord-a".into(), "ord-b".into()], cx);
+            v.apply_edgeless_element_action(EdgelessElementAction::BringForward, cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let snap = v.page_snapshot().unwrap();
+            let idx = |id: &str| find_surface_element(&snap, id).unwrap().1.index.clone();
+            assert!(
+                idx("ord-c") < idx("ord-a") && idx("ord-a") < idx("ord-b"),
+                "expected ord-c < ord-a < ord-b"
+            );
+        })
+    })
+    .unwrap();
+
+    // 2. Selecting the top two siblings [after-grp, ...] at the top boundary -> BringForward is a no-op (no reversal).
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let top_two: Vec<String> = v
+                .edgeless
+                .authoring
+                .painted_items
+                .iter()
+                .filter(|i| i.parent_group_id.is_none())
+                .rev()
+                .take(2)
+                .map(|i| i.id.clone())
+                .collect();
+            let before_rev = v.doc_rev;
+            v.edgeless_set_selection(top_two, cx);
+            v.apply_edgeless_element_action(EdgelessElementAction::BringForward, cx);
+            assert_eq!(
+                v.doc_rev, before_rev,
+                "BringForward on top boundary run must be a no-op"
+            );
+        })
+    })
+    .unwrap();
+
+    // 3. SendBackward on [ord-a, ord-b] moves both below ord-c keeping ord-a < ord-b < ord-c.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection(["ord-a".into(), "ord-b".into()], cx);
+            v.apply_edgeless_element_action(EdgelessElementAction::SendBackward, cx);
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let snap = v.page_snapshot().unwrap();
+            let idx = |id: &str| find_surface_element(&snap, id).unwrap().1.index.clone();
+            assert!(
+                idx("ord-a") < idx("ord-b") && idx("ord-b") < idx("ord-c"),
+                "expected ord-a < ord-b < ord-c"
+            );
+        })
+    })
+    .unwrap();
+
+    // 4. ReleaseFromGroup bounds index before `after-grp` and deletes the now-empty `grp-solo`.
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection(["grp-only".into()], cx);
+            assert!(v.edgeless_release_from_group(cx));
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    app.update(|cx| {
+        win.update(cx, |v, _, _| {
+            let snap = v.page_snapshot().unwrap();
+            assert!(
+                find_surface_element(&snap, "grp-solo").is_none(),
+                "empty group must be deleted atomically"
+            );
+            let rel_idx = find_surface_element(&snap, "grp-only")
+                .unwrap()
+                .1
+                .index
+                .clone();
+            let after_idx = find_surface_element(&snap, "after-grp")
+                .unwrap()
+                .1
+                .index
+                .clone();
+            assert!(
+                rel_idx < after_idx,
+                "released item ({rel_idx}) must stay before following sibling ({after_idx})"
+            );
+        })
+    })
+    .unwrap();
+}

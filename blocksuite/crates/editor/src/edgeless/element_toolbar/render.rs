@@ -1,8 +1,8 @@
-use blocksuite_playground_doc::read::{ConnectorMode, PageSnapshot, StrokeStyle, TextAlign};
-use ui::{
-    AnyElement, BorderStyle, Bounds, Context, Corners, Edges, MouseButton, div, point, prelude::*,
-    px, size,
-};
+//! Floating 36 px Edgeless `Element Toolbar` anchored `top-start` above the selected rotated AABB
+//! (flipping below while clearing south quick-connect arrows, or centered `top` when locked).
+
+use blocksuite_playground_doc::read::PageSnapshot;
+use ui::{AnyElement, Context, div, point, prelude::*, px};
 
 use crate::{
     block_flow::FlowRect,
@@ -11,60 +11,21 @@ use crate::{
 
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessCamera, EdgelessElementAction,
-    EdgelessElementToolbarHost, ElementColorSlot, ElementSubMenu, ShapePreset,
+    EdgelessElementToolbarHost, ElementColorSlot, ElementSubMenu, SpatialItemKind,
+    bar_items::append_per_type_items,
     color_popover::build_color_picker_pill,
-    popovers::{build_sub_menu_pill, place_clearing_frame_pills},
+    media_toolbar::media_toolbar_item_widths,
+    popovers::{build_sub_menu_pill, place_toolbar_rect},
     summarize_element_toolbar,
     widgets::{
-        align_action_btn, icon_action_btn, stroke_style_btn, swatch_btn, text_action_btn,
-        text_color_btn,
+        BAR_GAP, BAR_HEIGHT, BAR_PAD_X, BAR_RADIUS, BTN_SIZE, SEP_W, custom_icon_btn,
+        icon_action_btn, isolate_floating_chrome, more_vertical_glyph, text_action_btn,
+        toolbar_chrome_tokens, toolbar_separator,
     },
 };
 
-fn next_stroke_style(current: StrokeStyle) -> StrokeStyle {
-    match current {
-        StrokeStyle::Solid => StrokeStyle::Dash,
-        StrokeStyle::Dash => StrokeStyle::None,
-        StrokeStyle::None => StrokeStyle::Solid,
-    }
-}
-
-fn next_connector_mode(current: ConnectorMode) -> ConnectorMode {
-    match current {
-        ConnectorMode::Curve => ConnectorMode::Orthogonal,
-        ConnectorMode::Orthogonal => ConnectorMode::Straight,
-        ConnectorMode::Straight => ConnectorMode::Curve,
-    }
-}
-
-fn next_text_align(current: TextAlign) -> TextAlign {
-    match current {
-        TextAlign::Left => TextAlign::Center,
-        TextAlign::Center => TextAlign::Right,
-        TextAlign::Right => TextAlign::Left,
-    }
-}
-
-fn shape_preset_icon(preset: ShapePreset) -> &'static str {
-    match preset {
-        ShapePreset::Rect => "SquareIcon",
-        ShapePreset::Ellipse => "ShapeIcon",
-        ShapePreset::Diamond => "DiamondIcon",
-        ShapePreset::Triangle => "TriangleIcon",
-        ShapePreset::RoundedRect => "RoundedRectangleIcon",
-    }
-}
-
-fn connector_mode_icon(mode: ConnectorMode) -> &'static str {
-    match mode {
-        ConnectorMode::Straight => "ConnectorLIcon",
-        ConnectorMode::Orthogonal => "ConnectorEIcon",
-        ConnectorMode::Curve => "ConnectorCIcon",
-    }
-}
-
-/// Build the floating Edgeless `Element Toolbar` anchored above the selected rotated AABB
-/// (flipping below when near the top edge of the viewport).
+/// Build the floating Edgeless `Element Toolbar` and return `(element, hitboxes)` so the canvas
+/// can isolate hover cursor and wheel/pointer events over the toolbar and any open sub-popover.
 #[allow(clippy::too_many_arguments)]
 pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     snapshot: &PageSnapshot,
@@ -76,7 +37,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     palette: &Palette,
     theme: PlaygroundTheme,
     cx: &mut Context<V>,
-) -> Option<AnyElement> {
+) -> Option<(AnyElement, Vec<FlowRect>)> {
     if authoring.inline_edit.is_some() || authoring.gesture.is_some() {
         return None;
     }
@@ -85,25 +46,22 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     let vp_origin = point(px(0.0), px(0.0));
     let tl = camera.world_to_screen(point(px(sel_box.x), px(sel_box.y)), vp_origin);
     let br = camera.world_to_screen(point(px(sel_box.right()), px(sel_box.bottom())), vp_origin);
-    let has_rotate = !summary.is_locked
-        && authoring
-            .single_selected()
-            .is_some_and(|s| s.kind.is_rotatable());
+
+    let single = authoring.single_selected();
     let has_quick_connect = !summary.is_locked
-        && authoring
-            .single_selected()
-            .is_some_and(|s| s.kind == super::SpatialItemKind::Shape && !s.in_mindmap);
-    let has_top_header_pill = summary.note_in_page || summary.has_frame_actions;
-    let top_pad = if has_quick_connect {
-        54.0
-    } else if has_top_header_pill {
-        38.0
-    } else if has_rotate {
+        && single.is_some_and(|s| s.kind == SpatialItemKind::Shape && !s.in_mindmap);
+    let top_pad = if summary.is_locked {
+        2.0
+    } else if has_quick_connect {
         28.0
+    } else if summary.has_frame_actions {
+        30.0
+    } else if summary.has_group_actions {
+        22.0
     } else {
-        0.0
+        2.0
     };
-    let bottom_pad = if has_quick_connect { 40.0 } else { 0.0 };
+    let bottom_pad = if has_quick_connect { 38.0 } else { 0.0 };
     let anchor = FlowRect::new(
         f32::from(tl.x),
         f32::from(tl.y) - top_pad,
@@ -111,166 +69,166 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         (f32::from(br.y) - f32::from(tl.y)).max(2.0) + top_pad + bottom_pad,
     );
 
-    const PAD: f32 = 4.0;
-    const BTN: f32 = 28.0;
-    const WIDE_BTN: f32 = 36.0;
-    const PILL_BTN: f32 = 52.0;
-    const GAP: f32 = 2.0;
-    const SEP_W: f32 = 9.0;
-    const RADIUS: f32 = 8.0;
-
-    let shadows = theme.shadows("--affine-toolbar-shadow");
-    let hover_bg = palette.hover;
-    let border_col = palette.border;
-    let danger_col = theme
-        .css_color("--affine-error-color")
-        .unwrap_or(palette.text_primary);
+    let (panel_bg, border_col, shadows) = toolbar_chrome_tokens(palette, theme);
     let open_sub = authoring.open_sub_menu;
+    let vp_rect = FlowRect::new(0.0, 0.0, viewport_width, viewport_height);
 
-    // Locked element: render a single `Unlock` pill matching BlockSuite's `Click to unlock`.
     if summary.is_locked {
-        let bar_w = 108.0_f32;
-        let bar_h = BTN + 2.0 * PAD + 2.0;
-        let vp_rect = FlowRect::new(0.0, 0.0, viewport_width, viewport_height);
-        let placed = place_clearing_frame_pills(
+        let bar_w = 132.0_f32;
+        let placed = place_toolbar_rect(
             authoring,
             camera,
             vp_origin,
             anchor,
-            (bar_w, bar_h),
+            (bar_w, BAR_HEIGHT),
             vp_rect,
+            true,
         );
-        let mut bar = div()
-            .absolute()
-            .left(px(placed.rect.x))
-            .top(px(placed.rect.y))
-            .p(px(PAD))
-            .rounded(px(RADIUS))
-            .bg(palette.panel)
-            .border_1()
-            .border_color(palette.border)
-            .flex()
-            .items_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .snapshot(
-                "chrome.edgeless_element_toolbar",
-                Some(EDGELESS_VIEWPORT_ID),
-            )
-            .child(text_action_btn(
-                "el-tb-unlock",
-                "chrome.edgeless_element_toolbar.unlock",
-                "Unlock".to_string(),
-                98.0,
-                true,
-                palette,
-                EdgelessElementAction::ToggleLock,
-                cx,
-            ));
+        let mut bar = isolate_floating_chrome(
+            div()
+                .absolute()
+                .left(px(placed.rect.x))
+                .top(px(placed.rect.y))
+                .h(px(BAR_HEIGHT))
+                .px(px(BAR_PAD_X))
+                .rounded(px(BAR_RADIUS))
+                .bg(panel_bg)
+                .border(px(0.5))
+                .border_color(border_col)
+                .flex()
+                .items_center(),
+        )
+        .snapshot(
+            "chrome.edgeless_element_toolbar",
+            Some(EDGELESS_VIEWPORT_ID),
+        )
+        .child(text_action_btn(
+            "el-tb-unlock",
+            "chrome.edgeless_element_toolbar.unlock",
+            "Click to unlock".to_string(),
+            118.0,
+            false,
+            false,
+            palette,
+            EdgelessElementAction::ToggleLock,
+            cx,
+        ));
         if !shadows.is_empty() {
             bar = bar.shadow(shadows.into());
         }
-        return Some(div().size_full().child(bar).into_any_element());
+        return Some((
+            div().size_full().child(bar).into_any_element(),
+            vec![placed.rect],
+        ));
     }
 
-    let mut item_widths: Vec<f32> = Vec::with_capacity(20);
-    {
-        let mut add_w = |w: f32| {
-            item_widths.push(w);
-        };
-        if summary.can_group {
-            add_w(PILL_BTN);
-        }
-        if summary.can_align {
-            add_w(PILL_BTN);
-        }
-        if summary.has_frame_actions {
-            add_w(PILL_BTN); // Rename
-            add_w(64.0); // To Page
-            add_w(PILL_BTN); // Ungroup
-        } else if summary.has_group_actions {
-            add_w(PILL_BTN); // Rename
-            add_w(PILL_BTN); // Ungroup
-        }
-        if let Some(mm) = &summary.mindmap {
-            add_w(PILL_BTN); // Style
-            add_w(PILL_BTN); // Layout
-            if mm.has_children {
-                add_w(PILL_BTN); // Fold/Unfold
-            }
-        }
-        if summary.has_shape_type {
-            add_w(BTN);
-        }
-        if summary.has_fill {
-            add_w(BTN);
-        }
-        if summary.has_stroke {
-            add_w(BTN);
-        }
-        if summary.has_text_color {
-            add_w(BTN);
-        }
-        if summary.has_stroke_style {
-            add_w(BTN);
-        }
-        if summary.has_stroke_width {
-            add_w(WIDE_BTN);
-        }
-        if summary.has_rough_style {
-            add_w(BTN);
-        }
-        if summary.has_connector_props {
-            add_w(BTN); // Mode
-            add_w(WIDE_BTN); // Caps
-            add_w(BTN); // Label
-        }
-        if summary.has_font_size {
-            add_w(WIDE_BTN);
-        }
-        if summary.has_text_align {
-            add_w(BTN);
-        }
-        if summary.has_note_shadow {
-            add_w(PILL_BTN);
-        }
-        if summary.has_note_display {
-            add_w(PILL_BTN);
-        }
+    let mut start_widths = Vec::new();
+    if summary.can_release_from_group {
+        start_widths.push(64.0_f32);
     }
-    // Common trailing actions: separator (only when leading items exist) + Lock + Z-order (2) + Copy + Duplicate + Delete.
-    let has_leading = !item_widths.is_empty();
-    if has_leading {
-        item_widths.push(SEP_W);
+    if summary.can_wrap_frame {
+        start_widths.push(52.0);
     }
-    item_widths.extend_from_slice(&[WIDE_BTN, BTN, BTN, BTN, BTN, BTN]);
-    let content_w = 2.0 * PAD
-        + 2.0
-        + item_widths.iter().sum::<f32>()
-        + GAP * (item_widths.len().saturating_sub(1) as f32);
+    if summary.can_group {
+        start_widths.push(52.0);
+    }
+    if summary.can_align {
+        start_widths.push(58.0);
+    }
 
-    let max_bar_w = (viewport_width - 16.0).max(80.0);
-    let wraps = content_w > max_bar_w;
-    let usable_row_max = (max_bar_w - 2.0 * PAD - 2.0).max(BTN);
-    let est_rows = if wraps {
-        (content_w / usable_row_max).ceil().max(2.0)
-    } else {
-        1.0
+    let mut type_widths = Vec::new();
+    if summary.has_frame_actions {
+        type_widths.extend_from_slice(&[54.0, 64.0, 58.0]);
+    } else if summary.has_group_actions {
+        type_widths.extend_from_slice(&[64.0, 54.0, 58.0]);
+    }
+    if let Some(mm) = &summary.mindmap {
+        type_widths.extend_from_slice(&[62.0, 62.0]);
+        if mm.has_children {
+            type_widths.push(54.0);
+        }
+    }
+    if let Some(sb) = &summary.surface_block {
+        type_widths.extend(media_toolbar_item_widths(sb));
+    }
+    if summary.has_shape_type {
+        type_widths.push(BTN_SIZE);
+    }
+    if summary.has_fill {
+        type_widths.push(BTN_SIZE);
+    }
+    if summary.has_stroke {
+        type_widths.push(BTN_SIZE);
+    }
+    if summary.has_stroke_style {
+        type_widths.push(BTN_SIZE);
+    }
+    if summary.has_stroke_width {
+        type_widths.push(44.0);
+    }
+    if summary.has_rough_style {
+        type_widths.push(BTN_SIZE);
+    }
+    if summary.has_connector_props {
+        type_widths.extend_from_slice(&[BTN_SIZE, 48.0]);
+    }
+    if summary.can_add_text {
+        type_widths.push(BTN_SIZE);
+    }
+    if summary.has_text_color {
+        type_widths.push(BTN_SIZE);
+    }
+    if summary.has_font_size {
+        type_widths.push(44.0);
+    }
+    if summary.has_text_align {
+        type_widths.push(BTN_SIZE);
+    }
+    if summary.has_note_shadow {
+        type_widths.extend_from_slice(&[56.0, 54.0]);
+    }
+    if summary.has_note_display {
+        type_widths.push(96.0);
+    }
+
+    let mut end_widths = Vec::new();
+    if summary.can_draw_connector {
+        end_widths.push(BTN_SIZE);
+    }
+    end_widths.push(42.0);
+
+    let mut item_widths: Vec<f32> = Vec::with_capacity(24);
+    let mut push_group = |widths: &[f32]| {
+        if widths.is_empty() {
+            return;
+        }
+        if !item_widths.is_empty() {
+            item_widths.push(SEP_W);
+        }
+        item_widths.extend_from_slice(widths);
     };
-    // Balance row widths when wrapping so narrow screens (e.g. 390px) split evenly
-    // into balanced rows instead of stranding 1-2 orphan buttons on the final row.
+    push_group(&start_widths);
+    push_group(&type_widths);
+    push_group(&end_widths);
+    push_group(&[BTN_SIZE]);
+
+    let content_w = 2.0 * BAR_PAD_X
+        + 1.0
+        + item_widths.iter().sum::<f32>()
+        + BAR_GAP * (item_widths.len().saturating_sub(1) as f32);
+    let max_bar_w = (viewport_width - 20.0).max(96.0);
+    let wraps = content_w > max_bar_w;
     let bar_w = if wraps {
-        let target_w = (content_w / est_rows) + WIDE_BTN + 2.0 * PAD + 2.0;
-        target_w.ceil().min(max_bar_w)
+        max_bar_w.ceil()
     } else {
         content_w.ceil()
     };
-    // Simulate exact greedy flex-wrap row breaks against `bar_w` so `bar_h` matches layout 1:1.
     let rows = if wraps {
-        let inner_max = (bar_w - 2.0 * PAD - 2.0).max(BTN);
+        let inner_max = (bar_w - 2.0 * BAR_PAD_X - 1.0).max(BTN_SIZE);
         let mut actual_rows = 1usize;
         let mut row_used = 0.0_f32;
         for &w in &item_widths {
-            let needed = if row_used == 0.0 { w } else { GAP + w };
+            let needed = if row_used == 0.0 { w } else { BAR_GAP + w };
             if row_used > 0.0 && row_used + needed > inner_max + 0.01 {
                 actual_rows += 1;
                 row_used = w;
@@ -282,479 +240,240 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     } else {
         1.0
     };
-    let bar_h = rows * BTN + (rows - 1.0) * GAP + 2.0 * PAD + 2.0;
-    let vp_rect = FlowRect::new(0.0, 0.0, viewport_width, viewport_height);
-    let placed = place_clearing_frame_pills(
+    let bar_h = if wraps {
+        rows * BTN_SIZE + (rows - 1.0) * 6.0 + 12.0
+    } else {
+        BAR_HEIGHT
+    };
+    let placed = place_toolbar_rect(
         authoring,
         camera,
         vp_origin,
         anchor,
         (bar_w, bar_h),
         vp_rect,
+        false,
     );
 
-    let mut bar = div()
-        .absolute()
-        .left(px(placed.rect.x))
-        .top(px(placed.rect.y))
-        .p(px(PAD))
-        .rounded(px(RADIUS))
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
-        .flex()
-        .items_center()
-        .gap(px(GAP));
+    let mut bar = isolate_floating_chrome(
+        div()
+            .absolute()
+            .left(px(placed.rect.x))
+            .top(px(placed.rect.y))
+            .px(px(BAR_PAD_X))
+            .rounded(px(BAR_RADIUS))
+            .bg(panel_bg)
+            .border(px(0.5))
+            .border_color(border_col)
+            .flex()
+            .items_center()
+            .gap(px(BAR_GAP)),
+    );
     if wraps {
-        bar = bar.w(px(bar_w)).flex_wrap();
+        bar = bar.w(px(bar_w)).py(px(6.0)).flex_wrap();
+    } else {
+        bar = bar.h(px(BAR_HEIGHT));
     }
-    let mut bar = bar
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .snapshot(
-            "chrome.edgeless_element_toolbar",
-            Some(EDGELESS_VIEWPORT_ID),
-        );
+    bar = bar.snapshot(
+        "chrome.edgeless_element_toolbar",
+        Some(EDGELESS_VIEWPORT_ID),
+    );
 
-    // Multi-select leading controls: Group & Align.
-    if summary.can_group {
-        bar = bar.child(text_action_btn(
-            "el-tb-group",
-            "chrome.edgeless_element_toolbar.group",
-            "Group".to_string(),
-            PILL_BTN,
-            false,
-            palette,
-            EdgelessElementAction::Group,
-            cx,
-        ));
-    }
-    if summary.can_align {
-        bar = bar.child(text_action_btn(
-            "el-tb-align",
-            "chrome.edgeless_element_toolbar.align",
-            "Align".to_string(),
-            PILL_BTN,
-            open_sub == Some(ElementSubMenu::Align),
-            palette,
-            EdgelessElementAction::ToggleSubMenu(ElementSubMenu::Align),
-            cx,
-        ));
-    }
+    let mut cursor_x = placed.rect.x + BAR_PAD_X;
+    let bar_top = placed.rect.y;
+    let mut sub_triggers: Vec<(ElementSubMenu, FlowRect)> = Vec::new();
+    let mut color_triggers: Vec<(ElementColorSlot, FlowRect)> = Vec::new();
+    let mut has_any_prior = false;
 
-    // Frame / Group specific actions.
-    if summary.has_frame_actions {
-        bar = bar
-            .child(text_action_btn(
-                "el-tb-rename",
-                "chrome.edgeless_element_toolbar.rename",
-                "Rename".to_string(),
-                PILL_BTN,
-                false,
-                palette,
-                EdgelessElementAction::Rename,
-                cx,
-            ))
-            .child(text_action_btn(
-                "el-tb-insert-page",
-                "chrome.edgeless_element_toolbar.insert_page",
-                "To Page".to_string(),
+    let maybe_sep = |b: ui::Div, cx_pos: &mut f32, had: &mut bool| -> ui::Div {
+        if *had {
+            *cx_pos += SEP_W + BAR_GAP;
+            b.child(toolbar_separator(border_col))
+        } else {
+            *had = true;
+            b
+        }
+    };
+
+    if !start_widths.is_empty() {
+        has_any_prior = true;
+        if summary.can_release_from_group {
+            bar = bar.child(text_action_btn(
+                "el-tb-release-group",
+                "chrome.edgeless_element_toolbar.release_from_group",
+                "Release".to_string(),
                 64.0,
                 false,
-                palette,
-                EdgelessElementAction::InsertFrameIntoPage,
-                cx,
-            ))
-            .child(text_action_btn(
-                "el-tb-ungroup",
-                "chrome.edgeless_element_toolbar.ungroup",
-                "Ungroup".to_string(),
-                PILL_BTN,
                 false,
                 palette,
-                EdgelessElementAction::Ungroup,
+                EdgelessElementAction::ReleaseFromGroup,
                 cx,
             ));
-    } else if summary.has_group_actions {
-        bar = bar
-            .child(text_action_btn(
-                "el-tb-rename",
-                "chrome.edgeless_element_toolbar.rename",
-                "Rename".to_string(),
-                PILL_BTN,
-                false,
-                palette,
-                EdgelessElementAction::Rename,
-                cx,
-            ))
-            .child(text_action_btn(
-                "el-tb-ungroup",
-                "chrome.edgeless_element_toolbar.ungroup",
-                "Ungroup".to_string(),
-                PILL_BTN,
-                false,
-                palette,
-                EdgelessElementAction::Ungroup,
-                cx,
-            ));
-    }
-
-    // Mindmap node actions.
-    if let Some(mm) = &summary.mindmap {
-        bar = bar
-            .child(text_action_btn(
-                "el-tb-mm-style",
-                "chrome.edgeless_element_toolbar.mindmap_style",
-                format!("Style {}", mm.style as u8),
-                PILL_BTN,
-                open_sub == Some(ElementSubMenu::MindmapStyle),
-                palette,
-                EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MindmapStyle),
-                cx,
-            ))
-            .child(text_action_btn(
-                "el-tb-mm-layout",
-                "chrome.edgeless_element_toolbar.mindmap_layout",
-                "Layout".to_string(),
-                PILL_BTN,
-                open_sub == Some(ElementSubMenu::MindmapLayout),
-                palette,
-                EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MindmapLayout),
-                cx,
-            ));
-        if mm.has_children {
+            cursor_x += 64.0 + BAR_GAP;
+        }
+        if summary.can_wrap_frame {
             bar = bar.child(text_action_btn(
-                "el-tb-mm-fold",
-                "chrome.edgeless_element_toolbar.mindmap_collapse",
-                if mm.collapsed { "Expand" } else { "Fold" }.to_string(),
-                PILL_BTN,
-                mm.collapsed,
+                "el-tb-wrap-frame",
+                "chrome.edgeless_element_toolbar.frame",
+                "Frame".to_string(),
+                52.0,
+                false,
+                false,
                 palette,
-                EdgelessElementAction::ToggleMindmapCollapse,
+                EdgelessElementAction::WrapInFrame,
                 cx,
             ));
+            cursor_x += 52.0 + BAR_GAP;
+        }
+        if summary.can_group {
+            bar = bar.child(text_action_btn(
+                "el-tb-group",
+                "chrome.edgeless_element_toolbar.group",
+                "Group".to_string(),
+                52.0,
+                false,
+                false,
+                palette,
+                EdgelessElementAction::Group,
+                cx,
+            ));
+            cursor_x += 52.0 + BAR_GAP;
+        }
+        if summary.can_align {
+            sub_triggers.push((
+                ElementSubMenu::Align,
+                FlowRect::new(cursor_x, bar_top, 58.0, bar_h),
+            ));
+            bar = bar.child(text_action_btn(
+                "el-tb-align",
+                "chrome.edgeless_element_toolbar.align",
+                "Align".to_string(),
+                58.0,
+                open_sub == Some(ElementSubMenu::Align),
+                true,
+                palette,
+                EdgelessElementAction::ToggleSubMenu(ElementSubMenu::Align),
+                cx,
+            ));
+            cursor_x += 58.0 + BAR_GAP;
         }
     }
 
-    if summary.has_shape_type {
-        let next_preset = summary.shape_preset.next();
-        bar = bar.child(icon_action_btn(
-            "el-tb-shape-type",
-            "chrome.edgeless_element_toolbar.shape_type",
-            summary.shape_preset.as_spec_str(),
-            shape_preset_icon(summary.shape_preset),
-            palette.icon,
-            hover_bg,
-            EdgelessElementAction::SetShapeType(next_preset),
-            cx,
-        ));
-    }
-
-    if summary.has_fill {
-        let active = open_color_picker == Some(ElementColorSlot::Fill);
-        let fill = summary.fill_color;
-        bar = bar.child(swatch_btn(
-            "el-tb-fill",
-            "chrome.edgeless_element_toolbar.fill",
-            "Fill",
-            active,
-            hover_bg,
-            palette.brand,
-            ElementColorSlot::Fill,
-            move |bounds, window| {
-                let inset = 5.0;
-                let side = (f32::from(bounds.size.width) - 2.0 * inset).max(10.0);
-                window.paint_quad(ui::quad(
-                    Bounds::new(
-                        point(bounds.origin.x + px(inset), bounds.origin.y + px(inset)),
-                        size(px(side), px(side)),
-                    ),
-                    Corners::all(px(side * 0.5)),
-                    fill,
-                    Edges::all(px(1.0)),
-                    border_col,
-                    BorderStyle::Solid,
-                ));
-            },
-            cx,
-        ));
-    }
-
-    if summary.has_stroke {
-        let active = open_color_picker == Some(ElementColorSlot::Stroke);
-        let stroke = summary.stroke_color;
-        let bg = palette.panel;
-        bar = bar.child(swatch_btn(
-            "el-tb-stroke",
-            "chrome.edgeless_element_toolbar.stroke",
-            "Stroke",
-            active,
-            hover_bg,
-            palette.brand,
-            ElementColorSlot::Stroke,
-            move |bounds, window| {
-                let inset = 5.0;
-                let side = (f32::from(bounds.size.width) - 2.0 * inset).max(10.0);
-                window.paint_quad(ui::quad(
-                    Bounds::new(
-                        point(bounds.origin.x + px(inset), bounds.origin.y + px(inset)),
-                        size(px(side), px(side)),
-                    ),
-                    Corners::all(px(side * 0.5)),
-                    bg,
-                    Edges::all(px(2.5)),
-                    stroke,
-                    BorderStyle::Solid,
-                ));
-            },
-            cx,
-        ));
-    }
-
-    if summary.has_text_color {
-        let active = open_color_picker == Some(ElementColorSlot::Text);
-        bar = bar.child(text_color_btn(active, summary.text_color, palette, cx));
-    }
-
-    if summary.has_stroke_style {
-        bar = bar.child(stroke_style_btn(
-            summary.stroke_style,
-            next_stroke_style(summary.stroke_style),
-            palette.icon,
-            hover_bg,
-            cx,
-        ));
-    }
-
-    if summary.has_stroke_width {
-        bar = bar.child(text_action_btn(
-            "el-tb-stroke-width",
-            "chrome.edgeless_element_toolbar.stroke_width",
-            format!("{}px", summary.stroke_width.round() as i32),
-            WIDE_BTN,
-            open_sub == Some(ElementSubMenu::LineWidth),
+    if !type_widths.is_empty() {
+        bar = maybe_sep(bar, &mut cursor_x, &mut has_any_prior);
+        bar = append_per_type_items(
+            bar,
+            &summary,
+            open_color_picker,
+            open_sub,
             palette,
-            EdgelessElementAction::ToggleSubMenu(ElementSubMenu::LineWidth),
+            panel_bg,
+            border_col,
+            &mut cursor_x,
+            bar_top,
+            bar_h,
+            &mut sub_triggers,
+            &mut color_triggers,
             cx,
-        ));
-    }
-
-    if summary.has_rough_style {
-        let scribbled = summary.scribbled;
-        bar = bar.child(
-            icon_action_btn(
-                "el-tb-rough",
-                "chrome.edgeless_element_toolbar.rough_style",
-                if scribbled { "Scribbled" } else { "General" },
-                if scribbled { "PenIcon" } else { "SquareIcon" },
-                if scribbled {
-                    palette.brand
-                } else {
-                    palette.icon
-                },
-                hover_bg,
-                EdgelessElementAction::ToggleRoughStyle,
-                cx,
-            )
-            .when(scribbled, |el| el.bg(palette.brand.opacity(0.14))),
         );
     }
 
-    if summary.has_connector_props {
-        let next_mode = next_connector_mode(summary.connector_mode);
-        let mode_label = match summary.connector_mode {
-            ConnectorMode::Straight => "Straight",
-            ConnectorMode::Orthogonal => "Elbowed",
-            ConnectorMode::Curve => "Curve",
-        };
-        bar = bar
-            .child(icon_action_btn(
-                "el-tb-conn-mode",
-                "chrome.edgeless_element_toolbar.connector_mode",
-                mode_label,
-                connector_mode_icon(summary.connector_mode),
-                palette.icon,
-                hover_bg,
-                EdgelessElementAction::SetConnectorMode(next_mode),
-                cx,
-            ))
-            .child(text_action_btn(
-                "el-tb-conn-caps",
-                "chrome.edgeless_element_toolbar.connector_caps",
-                "Caps".to_string(),
-                WIDE_BTN,
-                open_sub == Some(ElementSubMenu::ConnectorCaps),
-                palette,
-                EdgelessElementAction::ToggleSubMenu(ElementSubMenu::ConnectorCaps),
-                cx,
-            ))
-            .child(icon_action_btn(
-                "el-tb-conn-label",
-                "chrome.edgeless_element_toolbar.connector_label",
-                "Label",
-                "AddTextIcon",
-                palette.icon,
-                hover_bg,
-                EdgelessElementAction::AddConnectorLabel,
-                cx,
-            ));
-    }
-
-    if summary.has_font_size {
-        bar = bar.child(text_action_btn(
-            "el-tb-font-size",
-            "chrome.edgeless_element_toolbar.font_size",
-            format!("{}px", summary.font_size.round() as i32),
-            WIDE_BTN,
-            open_sub == Some(ElementSubMenu::FontSize),
-            palette,
-            EdgelessElementAction::ToggleSubMenu(ElementSubMenu::FontSize),
-            cx,
-        ));
-    }
-
-    if summary.has_text_align {
-        let next_a = next_text_align(summary.text_align);
-        bar = bar.child(align_action_btn(
-            summary.text_align,
-            next_a,
-            palette.icon,
-            hover_bg,
-            cx,
-        ));
-    }
-
-    if summary.has_note_shadow {
-        bar = bar.child(text_action_btn(
-            "el-tb-note-shadow",
-            "chrome.edgeless_element_toolbar.note_shadow",
-            "Shadow".to_string(),
-            PILL_BTN,
-            open_sub == Some(ElementSubMenu::NoteShadow),
-            palette,
-            EdgelessElementAction::ToggleSubMenu(ElementSubMenu::NoteShadow),
-            cx,
-        ));
-    }
-
-    if summary.has_note_display {
-        let label = if summary.note_in_page {
-            "Page"
-        } else {
-            "Board"
-        };
-        bar = bar.child(text_action_btn(
-            "el-tb-note-display",
-            "chrome.edgeless_element_toolbar.note_display",
-            label.to_string(),
-            PILL_BTN,
-            summary.note_in_page,
-            palette,
-            EdgelessElementAction::ToggleNoteDisplayMode,
-            cx,
-        ));
-    }
-
-    // Trailing separator (omitted when no leading controls precede it) + Lock / Z-order / Copy / Duplicate / Delete.
-    if has_leading {
-        bar = bar.child(div().w(px(1.0)).h(px(16.0)).mx(px(3.0)).bg(palette.border));
-    }
-    bar = bar
-        .child(text_action_btn(
-            "el-tb-lock",
-            "chrome.edgeless_element_toolbar.lock",
-            "Lock".to_string(),
-            WIDE_BTN,
+    bar = maybe_sep(bar, &mut cursor_x, &mut has_any_prior);
+    if summary.can_draw_connector {
+        bar = bar.child(icon_action_btn(
+            "el-tb-draw-connector",
+            "chrome.edgeless_element_toolbar.draw_connector",
+            "Draw connector",
+            "ConnectorCIcon",
             false,
             palette,
-            EdgelessElementAction::ToggleLock,
-            cx,
-        ))
-        .child(text_action_btn(
-            "el-tb-z-back",
-            "chrome.edgeless_element_toolbar.send_to_back",
-            "\u{2193}".to_string(),
-            BTN,
-            false,
-            palette,
-            EdgelessElementAction::SendToBack,
-            cx,
-        ))
-        .child(text_action_btn(
-            "el-tb-z-front",
-            "chrome.edgeless_element_toolbar.bring_to_front",
-            "\u{2191}".to_string(),
-            BTN,
-            false,
-            palette,
-            EdgelessElementAction::BringToFront,
-            cx,
-        ))
-        .child(icon_action_btn(
-            "el-tb-copy",
-            "chrome.edgeless_element_toolbar.copy",
-            "Copy",
-            "CopyIcon",
-            palette.icon,
-            hover_bg,
-            EdgelessElementAction::Copy,
-            cx,
-        ))
-        .child(icon_action_btn(
-            "el-tb-duplicate",
-            "chrome.edgeless_element_toolbar.duplicate",
-            "Duplicate",
-            "DuplicateIcon",
-            palette.icon,
-            hover_bg,
-            EdgelessElementAction::Duplicate,
-            cx,
-        ))
-        .child(icon_action_btn(
-            "el-tb-delete",
-            "chrome.edgeless_element_toolbar.delete",
-            "Delete",
-            "DeleteIcon",
-            danger_col,
-            hover_bg,
-            EdgelessElementAction::Delete,
+            EdgelessElementAction::DrawConnector,
             cx,
         ));
+        cursor_x += BTN_SIZE + BAR_GAP;
+    }
+    bar = bar.child(text_action_btn(
+        "el-tb-lock",
+        "chrome.edgeless_element_toolbar.lock",
+        "Lock".to_string(),
+        42.0,
+        false,
+        false,
+        palette,
+        EdgelessElementAction::ToggleLock,
+        cx,
+    ));
+    cursor_x += 42.0 + BAR_GAP;
+
+    bar = maybe_sep(bar, &mut cursor_x, &mut has_any_prior);
+    sub_triggers.push((
+        ElementSubMenu::More,
+        FlowRect::new(cursor_x, bar_top, BTN_SIZE, bar_h),
+    ));
+    let more_icon_col = if open_sub == Some(ElementSubMenu::More) {
+        palette.brand
+    } else {
+        palette.icon
+    };
+    bar = bar.child(custom_icon_btn(
+        "el-tb-more",
+        "chrome.edgeless_element_toolbar.more",
+        "More",
+        BTN_SIZE,
+        palette,
+        EdgelessElementAction::ToggleSubMenu(ElementSubMenu::More),
+        more_vertical_glyph(more_icon_col),
+        cx,
+    ));
 
     if !shadows.is_empty() {
-        bar = bar.shadow(shadows.clone().into());
+        bar = bar.shadow(shadows.into());
     }
 
+    let mut hitboxes = vec![placed.rect];
     let mut wrapper = div().size_full().child(bar);
     if let Some(slot) = open_color_picker
         && ((slot == ElementColorSlot::Fill && summary.has_fill)
             || (slot == ElementColorSlot::Stroke && summary.has_stroke)
             || (slot == ElementColorSlot::Text && summary.has_text_color))
     {
-        wrapper = wrapper.child(build_color_picker_pill(
+        let trigger = color_triggers
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, r)| *r)
+            .unwrap_or(placed.rect);
+        let (sub_el, sub_rect) = build_color_picker_pill(
             slot,
             &summary,
             authoring,
-            placed.rect,
+            trigger,
             viewport_width,
             viewport_height,
             palette,
             theme,
-            shadows,
             cx,
-        ));
-    } else if let Some(menu) = open_sub
-        && let Some(sub_el) = build_sub_menu_pill(
+        );
+        hitboxes.push(sub_rect);
+        wrapper = wrapper.child(sub_el);
+    } else if let Some(menu) = open_sub {
+        let trigger = sub_triggers
+            .iter()
+            .find(|(m, _)| *m == menu)
+            .map(|(_, r)| *r)
+            .unwrap_or(placed.rect);
+        if let Some((sub_el, sub_rect)) = build_sub_menu_pill(
             menu,
             &summary,
-            placed.rect,
+            trigger,
             viewport_width,
             viewport_height,
             palette,
-            shadows,
+            theme,
             cx,
-        )
-    {
-        wrapper = wrapper.child(sub_el);
+        ) {
+            hitboxes.push(sub_rect);
+            wrapper = wrapper.child(sub_el);
+        }
     }
-    Some(wrapper.into_any_element())
+    Some((wrapper.into_any_element(), hitboxes))
 }

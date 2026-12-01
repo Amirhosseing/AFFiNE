@@ -114,10 +114,24 @@ impl PlaygroundView {
                 &mut || self.fresh_block_id(),
             ));
         }
-        let prepared_notes: Vec<PastedBlockNode> = preallocated_notes
+        let mut prepared_notes: Vec<PastedBlockNode> = preallocated_notes
             .iter()
             .map(|n| paste::materialize_pasted_block_tree_with_offset(n, true, dx, dy, &id_map))
             .collect();
+        for note in &mut prepared_notes {
+            let Ok(next_idx) = next_index_after(prev_index.as_deref()) else {
+                return false;
+            };
+            prev_index = Some(next_idx.clone());
+            if let Some((_, val)) = note.entries.iter_mut().find(|(k, _)| k == "prop:index") {
+                *val = SessionValue::Any(y_octo::Any::String(next_idx));
+            } else {
+                note.entries.push((
+                    "prop:index".to_string(),
+                    SessionValue::Any(y_octo::Any::String(next_idx)),
+                ));
+            }
+        }
 
         let mut remapped_elems: Vec<(String, Vec<(String, SessionValue)>)> =
             Vec::with_capacity(surface_elems.len());
@@ -211,7 +225,21 @@ fn serialize_edgeless_ids(
         } else if let Some(node) = find_block(snapshot, id)
             && matches!(
                 node.flavour.as_str(),
-                "affine:note" | "affine:frame" | "affine:edgeless-text"
+                "affine:note"
+                    | "affine:frame"
+                    | "affine:edgeless-text"
+                    | "affine:image"
+                    | "affine:attachment"
+                    | "affine:bookmark"
+                    | "affine:embed-linked-doc"
+                    | "affine:embed-synced-doc"
+                    | "affine:embed-youtube"
+                    | "affine:embed-figma"
+                    | "affine:embed-github"
+                    | "affine:embed-loom"
+                    | "affine:embed-iframe"
+                    | "affine:embed-html"
+                    | "affine:embed-web"
             )
         {
             serialized_ids.insert(node.id.clone());

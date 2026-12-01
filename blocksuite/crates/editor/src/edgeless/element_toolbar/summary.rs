@@ -7,8 +7,9 @@ use crate::theme::{Palette, PlaygroundTheme};
 
 use super::{
     EdgelessAuthoringState, ElementToolbarSummary, MindmapToolbarSummary, ShapePreset,
-    SpatialItemInfo, SpatialItemKind, WorldRect, json_to_color_value, note_scale, note_shadow_type,
-    parse_xywh, prop_bool, prop_f32, resolve_edgeless_color,
+    SpatialItemInfo, SpatialItemKind, SurfaceBlockToolbarSummary, WorldRect, json_to_color_value,
+    note_border_radius, note_border_style, note_collapse, note_scale, note_shadow_type, parse_xywh,
+    prop_bool, prop_f32, resolve_edgeless_color,
 };
 
 fn resolve_endpoint_world_point(
@@ -267,13 +268,25 @@ pub fn summarize_element_toolbar(
         .iter()
         .filter(|i| i.kind != SpatialItemKind::Frame)
         .count();
+    let can_wrap_frame = selected_count >= 2;
     let can_group = non_frame_count >= 2;
     let can_align = selected_count >= 2;
     let can_distribute = selected_count >= 3;
     let single = (selected_count == 1).then_some(selected_items[0]);
+    let can_release_from_group = single.is_some_and(|i| i.parent_group_id.is_some());
+    let can_draw_connector = single.is_some_and(|i| {
+        !matches!(
+            i.kind,
+            SpatialItemKind::Connector
+                | SpatialItemKind::Brush
+                | SpatialItemKind::Highlighter
+                | SpatialItemKind::Group
+        )
+    });
     let has_frame_actions = single.is_some_and(|i| i.kind == SpatialItemKind::Frame);
     let has_group_actions = single.is_some_and(|i| i.kind == SpatialItemKind::Group);
     let mindmap = single.and_then(|i| find_mindmap_for_node(snapshot, &i.id));
+    let mut surface_block: Option<SurfaceBlockToolbarSummary> = None;
 
     let mut has_fill = false;
     let mut has_stroke = false;
@@ -285,8 +298,12 @@ pub fn summarize_element_toolbar(
     let mut has_font_size = false;
     let mut has_shape_type = false;
     let mut has_connector_props = false;
+    let mut shape_has_text = false;
+    let mut connector_has_label = false;
+    let mut can_add_text = false;
     let mut has_note_display = false;
     let mut has_note_shadow = false;
+    let mut note_is_page_root = false;
     let mut has_highlighter_width = false;
     let mut has_standard_width = false;
     let mut has_note_fill = false;
@@ -317,6 +334,25 @@ pub fn summarize_element_toolbar(
     let mut rear_endpoint = EndpointStyle::Arrow;
     let mut note_in_page = false;
     let mut note_shadow = "--affine-note-shadow-box".to_string();
+    let mut note_border_style_val = StrokeStyle::None;
+    let mut note_border_size_val = 4.0_f64;
+    let mut note_border_radius_val = 8.0_f64;
+    let mut note_auto_height = true;
+    let mut note_scale_val = 1.0_f32;
+
+    let primary_page_note_id: Option<&str> = snapshot.root.as_ref().and_then(|root| {
+        let mut page_notes = root
+            .children
+            .iter()
+            .filter(|c| c.is_page_visible_note())
+            .map(|c| c.id.as_str());
+        let first = page_notes.next()?;
+        if page_notes.next().is_none() {
+            Some(first)
+        } else {
+            None
+        }
+    });
 
     let mut got_fill = false;
     let mut got_stroke = false;
@@ -346,10 +382,7 @@ pub fn summarize_element_toolbar(
                     has_rough_style = true;
                     has_shape_type = true;
                 }
-                has_text_color = true;
                 is_shape_text = true;
-                has_text_align = true;
-                has_font_size = true;
             }
             SpatialItemKind::Connector => {
                 has_stroke = true;
@@ -357,7 +390,6 @@ pub fn summarize_element_toolbar(
                 has_stroke_width = true;
                 has_standard_width = true;
                 has_rough_style = true;
-                has_font_size = true;
                 has_connector_props = true;
             }
             SpatialItemKind::Brush => {
@@ -382,8 +414,12 @@ pub fn summarize_element_toolbar(
             SpatialItemKind::Note => {
                 has_fill = true;
                 has_note_fill = true;
-                has_note_display = true;
                 has_note_shadow = true;
+                if primary_page_note_id == Some(item.id.as_str()) {
+                    note_is_page_root = true;
+                } else {
+                    has_note_display = true;
+                }
             }
             SpatialItemKind::Frame => {
                 has_fill = true;
@@ -420,8 +456,23 @@ pub fn summarize_element_toolbar(
                     }
                     if !got_note_shadow {
                         note_shadow = note_shadow_type(node).to_string();
+                        if let Some((bs, bw)) = note_border_style(node) {
+                            note_border_style_val = match bs {
+                                ui::BorderStyle::Solid => StrokeStyle::Solid,
+                                ui::BorderStyle::Dashed => StrokeStyle::Dash,
+                            };
+                            note_border_size_val = bw as f64;
+                        } else {
+                            note_border_style_val = StrokeStyle::None;
+                        }
+                        note_border_radius_val = note_border_radius(node) as f64;
+                        note_auto_height = !note_collapse(node);
+                        note_scale_val = note_scale(node);
                         got_note_shadow = true;
                     }
+                }
+                if item.kind == SpatialItemKind::SurfaceBlock && single.is_some() {
+                    surface_block = super::media_toolbar::summarize_surface_block(node);
                 }
                 if item.kind == SpatialItemKind::EdgelessText {
                     if !got_stroke && let Some(col) = node.props.get("prop:color") {
@@ -459,6 +510,15 @@ pub fn summarize_element_toolbar(
             }
             match &el.kind {
                 SurfaceElementKind::Shape(s) => {
+                    let has_txt = !s.text.plain.is_empty();
+                    if has_txt {
+                        shape_has_text = true;
+                        has_text_color = true;
+                        has_text_align = true;
+                        has_font_size = true;
+                    } else if single.is_some() && mindmap.is_none() {
+                        can_add_text = true;
+                    }
                     if !got_fill {
                         if let Some(c) = theme.resolve_color_value(&s.fill_color) {
                             fill_color = c;
@@ -507,6 +567,14 @@ pub fn summarize_element_toolbar(
                     }
                 }
                 SurfaceElementKind::Connector(c) => {
+                    let has_lbl = !c.text.plain.is_empty();
+                    if has_lbl {
+                        connector_has_label = true;
+                        has_font_size = true;
+                        has_text_align = true;
+                    } else if single.is_some() {
+                        can_add_text = true;
+                    }
                     if !got_stroke {
                         if let Some(col) = theme.resolve_color_value(&c.stroke) {
                             stroke_color = col;
@@ -526,6 +594,10 @@ pub fn summarize_element_toolbar(
                     if !got_font {
                         font_size = c.label_style.font_size;
                         got_font = true;
+                    }
+                    if !got_text_align && has_lbl {
+                        text_align = c.label_style.text_align;
+                        got_text_align = true;
                     }
                     if !got_connector {
                         connector_mode = c.mode;
@@ -575,9 +647,12 @@ pub fn summarize_element_toolbar(
 
     Some(ElementToolbarSummary {
         is_locked,
+        can_release_from_group,
+        can_wrap_frame,
         can_group,
         can_align,
         can_distribute,
+        can_draw_connector,
         has_fill,
         has_stroke,
         has_text_color,
@@ -588,14 +663,19 @@ pub fn summarize_element_toolbar(
         has_font_size,
         has_shape_type,
         has_connector_props,
+        shape_has_text,
+        connector_has_label,
+        can_add_text,
         has_note_display,
         has_note_shadow,
+        note_is_page_root,
         has_frame_actions,
         has_group_actions,
         is_highlighter_width: has_highlighter_width && !has_standard_width,
         is_note_fill: has_note_fill && !has_non_note_fill,
         is_shape_text,
         mindmap,
+        surface_block,
         fill_color,
         stroke_color,
         text_color,
@@ -613,5 +693,10 @@ pub fn summarize_element_toolbar(
         rear_endpoint,
         note_in_page,
         note_shadow,
+        note_border_style: note_border_style_val,
+        note_border_size: note_border_size_val,
+        note_border_radius: note_border_radius_val,
+        note_auto_height,
+        note_scale: note_scale_val,
     })
 }

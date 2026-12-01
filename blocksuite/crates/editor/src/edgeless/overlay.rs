@@ -227,65 +227,55 @@ pub fn build_edgeless_authoring_overlay(
                 }
             }
 
-            // Top rotation handle for rotatable items (Shape / EdgelessText / SurfaceText / Image).
+            // Invisible 12px outer-corner rotation hit zones (replacing legacy top protruding knob).
             if single_rotatable.is_some() {
-                let stem_a = rotate_point_around(mx, y0, mx, my, rot_deg);
-                let stem_b = rotate_point_around(mx, y0 - 20.0, mx, my, rot_deg);
-                let knob_c = rotate_point_around(mx, y0 - 24.0, mx, my, rot_deg);
-                let rx = (knob_c.0 - 5.0).round();
-                let ry = (knob_c.1 - 5.0).round();
-                elements.push(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            let ox = f32::from(bounds.origin.x);
-                            let oy = f32::from(bounds.origin.y);
-                            let mut pb = PathBuilder::stroke(px(1.5));
-                            pb.move_to(point(px(ox + stem_a.0), px(oy + stem_a.1)));
-                            pb.line_to(point(px(ox + stem_b.0), px(oy + stem_b.1)));
-                            if let Ok(path) = pb.build() {
-                                window.paint_path(path, brand);
-                            }
-                        },
-                    )
-                    .absolute()
-                    .inset_0()
-                    .into_any_element(),
-                );
-                let mut r_el = div()
-                    .absolute()
-                    .left(px(rx))
-                    .top(px(ry))
-                    .w(px(10.0))
-                    .h(px(10.0))
-                    .rounded(px(5.0))
-                    .bg(handle_fill)
-                    .border_2()
-                    .border_color(brand);
-                if rx >= 0.0
-                    && ry >= 0.0
-                    && rx + 10.0 <= viewport_width
-                    && ry + 10.0 <= viewport_height
-                {
-                    r_el =
-                        r_el.snapshot(HandleKind::Rotate.snapshot_id(), Some(EDGELESS_VIEWPORT_ID));
+                let rotate_zones = [
+                    ("edgeless.handle.rotate_nw", x0 - 12.0, y0 - 12.0),
+                    (HandleKind::Rotate.snapshot_id(), x1 + 12.0, y0 - 12.0),
+                    ("edgeless.handle.rotate_se", x1 + 12.0, y1 + 12.0),
+                    ("edgeless.handle.rotate_sw", x0 - 12.0, y1 + 12.0),
+                ];
+                for (snap_id, zx, zy) in rotate_zones {
+                    let (rzx, rzy) = rotate_point_around(zx, zy, mx, my, rot_deg);
+                    let rx = (rzx - 6.0).round();
+                    let ry = (rzy - 6.0).round();
+                    if rx >= 0.0
+                        && ry >= 0.0
+                        && rx + 12.0 <= viewport_width
+                        && ry + 12.0 <= viewport_height
+                    {
+                        elements.push(
+                            div()
+                                .absolute()
+                                .left(px(rx))
+                                .top(px(ry))
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .snapshot(snap_id, Some(EDGELESS_VIEWPORT_ID))
+                                .into_any_element(),
+                        );
+                    }
                 }
-                elements.push(r_el.into_any_element());
             }
 
             // Four-way `auto-complete` quick-connect arrows around a single selected unlocked Shape
-            // (suppressed for MindMap member nodes, which use MindMap `+` / `Tab` / `Enter`).
+            // (and left/right `+` arrows on a single selected unlocked Note), plus 300ms ghost preview.
             if authoring.gesture.is_none()
                 && let Some(single) = authoring.single_selected()
-                && single.kind == SpatialItemKind::Shape
+                && matches!(single.kind, SpatialItemKind::Shape | SpatialItemKind::Note)
                 && !single.in_mindmap
             {
                 elements.extend(super::build_auto_complete_arrows(
                     single,
+                    &authoring.painted_items,
+                    authoring.quick_connect_hover.as_ref(),
+                    authoring.last_frame_now_ms,
                     camera,
                     viewport_width,
                     viewport_height,
                     brand,
+                    palette.icon,
+                    palette.border,
                     palette.panel,
                 ));
             }

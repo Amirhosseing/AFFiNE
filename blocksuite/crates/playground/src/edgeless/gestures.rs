@@ -2,14 +2,13 @@
 
 use std::collections::BTreeSet;
 
-use blocksuite_playground_doc::read::SurfaceElementKind;
 use ui::{Context, MouseDownEvent, MouseMoveEvent, Window, point, px};
 
 use crate::{PlaygroundView, TOPBAR_HEIGHT, editor_session::DocumentSelection};
 
 use super::{
-    DragItemInitial, EdgelessGesture, EdgelessTool, HandleKind, NOTE_CARD_PADDING, SpatialItemKind,
-    find_surface_element, normalized_rect, point_in_rotated_rect, rotate_point_around,
+    EdgelessGesture, EdgelessTool, HandleKind, NOTE_CARD_PADDING, SpatialItemKind, normalized_rect,
+    point_in_rotated_rect, rotate_point_around,
 };
 
 impl PlaygroundView {
@@ -24,6 +23,7 @@ impl PlaygroundView {
             cx.notify();
         }
         self.edgeless.authoring.hovered_note_slice = None;
+        self.edgeless.authoring.quick_connect_hover = None;
         if self.doc_panel_tab.is_some() {
             self.doc_panel_tab = None;
             cx.notify();
@@ -164,7 +164,7 @@ impl PlaygroundView {
 
         match self.edgeless.authoring.tool {
             EdgelessTool::Select => {
-                // 0. Check 4-way `auto-complete` quick-connect arrows on a single selected unlocked Shape.
+                // 0. Check quick-connect arrows on a single selected unlocked Shape or Note.
                 if self.edgeless.authoring.inline_edit.is_none()
                     && let Some(single) = self.edgeless.authoring.single_selected().cloned()
                     && let Some(dir) = super::hit_test_auto_complete_arrow(
@@ -173,23 +173,29 @@ impl PlaygroundView {
                         vp_origin,
                         self.edgeless.camera,
                     )
-                    && let Some(surface_id) = single.surface_id.clone()
                 {
-                    let src_world = dir.source_world_anchor(single.rect);
-                    self.edgeless.authoring.gesture = Some(EdgelessGesture::QuickConnect {
-                        source_id: single.id,
-                        source_surface_id: surface_id,
-                        direction: dir,
-                        source_world: src_world,
-                        start_screen: event.position,
-                        current_world: (wx, wy),
-                        target_id: None,
-                        target_port: None,
-                        target_world: None,
-                        dragged: false,
-                    });
-                    cx.notify();
-                    return;
+                    if single.kind == SpatialItemKind::Note {
+                        let _ = self.edgeless_quick_connect_note_click(&single.id, dir, cx);
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(surface_id) = single.surface_id.clone() {
+                        let src_world = dir.source_world_anchor(single.rect);
+                        self.edgeless.authoring.gesture = Some(EdgelessGesture::QuickConnect {
+                            source_id: single.id,
+                            source_surface_id: surface_id,
+                            direction: dir,
+                            source_world: src_world,
+                            start_screen: event.position,
+                            current_world: (wx, wy),
+                            target_id: None,
+                            target_port: None,
+                            target_world: None,
+                            dragged: false,
+                        });
+                        cx.notify();
+                        return;
+                    }
                 }
                 // 1. Check active selection handles first.
                 let vp_w = self.window_size.0.max(1.0);
@@ -683,7 +689,15 @@ impl PlaygroundView {
 
         let vp_w = self.window_size.0.max(1.0);
         let vp_h = (self.window_size.1 - TOPBAR_HEIGHT).max(1.0);
-        let next_slice_hover = if !self.is_edgeless_write_readonly()
+        let over_toolbar = self.edgeless.authoring.gesture.is_none()
+            && self
+                .edgeless
+                .authoring
+                .point_in_toolbar(event.position, vp_origin);
+        self.update_quick_connect_hover(over_toolbar, event.position, vp_origin, cx);
+
+        let next_slice_hover = if !over_toolbar
+            && !self.is_edgeless_write_readonly()
             && self.edgeless.authoring.gesture.is_none()
             && self.edgeless.authoring.inline_edit.is_none()
             && let Some(snap) = self.snapshot.as_deref()
@@ -722,58 +736,5 @@ impl PlaygroundView {
             self.edgeless.authoring.hover_cursor = next_cursor;
             cx.notify();
         }
-    }
-
-    pub(super) fn collect_drag_initials(&self) -> Vec<DragItemInitial> {
-        let Some(snapshot) = &self.snapshot else {
-            return Vec::new();
-        };
-        let ids = self.expand_selection_with_containers(&self.edgeless.authoring.selection);
-        let mut out = Vec::new();
-        for item in self.edgeless.authoring.painted_items.iter() {
-            if !ids.contains(&item.id) || item.locked {
-                continue;
-            }
-            let mut points = None;
-            let mut connector_source = None;
-            let mut connector_target = None;
-            let mut connector_label_xywh = None;
-            if let Some((_, el)) = find_surface_element(snapshot, &item.id) {
-                match &el.kind {
-                    SurfaceElementKind::Brush(s) | SurfaceElementKind::Highlighter(s) => {
-                        points = Some(
-                            s.points
-                                .iter()
-                                .map(|p| {
-                                    if s.simulated_pressure {
-                                        vec![p[0], p[1]]
-                                    } else {
-                                        vec![p[0], p[1], p[2]]
-                                    }
-                                })
-                                .collect(),
-                        );
-                    }
-                    SurfaceElementKind::Connector(c) => {
-                        connector_source = Some((c.source.id.clone(), c.source.position));
-                        connector_target = Some((c.target.id.clone(), c.target.position));
-                        connector_label_xywh = c.label_xywh;
-                    }
-                    _ => {}
-                }
-            }
-            out.push(DragItemInitial {
-                id: item.id.clone(),
-                kind: item.kind,
-                surface_id: item.surface_id.clone(),
-                rect: item.rect,
-                rotate_deg: item.rotate_deg,
-                points,
-                connector_source,
-                connector_target,
-                connector_label_xywh,
-            });
-        }
-        out
     }
 }

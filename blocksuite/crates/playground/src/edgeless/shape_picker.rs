@@ -153,7 +153,7 @@ impl PlaygroundView {
             )
         })
         .flatten();
-        let element_toolbar = (toolbar_visible
+        let element_toolbar_built = (toolbar_visible
             && !self.edgeless.authoring.selection.is_empty()
             && self.form_factor != crate::block_flow::FormFactor::Phone)
             .then(|| {
@@ -171,6 +171,13 @@ impl PlaygroundView {
                 )
             })
             .flatten();
+        let element_toolbar = if let Some((el, hitboxes)) = element_toolbar_built {
+            self.edgeless.authoring.toolbar_hitboxes = hitboxes;
+            Some(el)
+        } else {
+            self.edgeless.authoring.toolbar_hitboxes.clear();
+            None
+        };
         let toolbar = toolbar_visible.then(|| {
             let picker_state = self.edgeless_shape_picker_presence.and_then(|presence| {
                 let progress = presence.progress(now_ms);

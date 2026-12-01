@@ -176,6 +176,35 @@ impl PlaygroundView {
                     cur_y += it.rect.h + gap;
                 }
             }
+            AlignOp::AutoArrange => {
+                items.sort_by(|a, b| {
+                    a.rect
+                        .y
+                        .total_cmp(&b.rect.y)
+                        .then_with(|| a.rect.x.total_cmp(&b.rect.x))
+                });
+                let cols = (items.len() as f32).sqrt().ceil().max(1.0) as usize;
+                let gap = 24.0_f32;
+                let mut cur_y = min_y;
+                for row_items in items.chunks(cols) {
+                    let mut cur_x = min_x;
+                    let mut row_h = 0.0_f32;
+                    for it in row_items {
+                        updates.push((
+                            it.clone(),
+                            [
+                                cur_x as f64,
+                                cur_y as f64,
+                                it.rect.w as f64,
+                                it.rect.h as f64,
+                            ],
+                        ));
+                        cur_x += it.rect.w + gap;
+                        row_h = row_h.max(it.rect.h);
+                    }
+                    cur_y += row_h + gap;
+                }
+            }
         }
 
         let now_ms = self.now_ms(cx) as u64;

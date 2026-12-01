@@ -8,6 +8,7 @@ mod canvas_paint;
 mod element_toolbar;
 mod frame_membership;
 mod geometry;
+mod gesture_state;
 mod hit_test;
 mod label_editor;
 mod note_slicer;
@@ -15,6 +16,7 @@ mod order;
 mod overlay;
 mod overlay_label;
 mod quick_connect;
+mod quick_connect_preview;
 mod remote_presence;
 mod scene;
 mod scene_headers;
@@ -30,20 +32,21 @@ pub use camera::{
 };
 pub use canvas::{
     EDGELESS_VIEWPORT_ID, EdgelessCanvasState, EdgelessRenderInput, NOTE_CARD_PADDING,
-    NOTE_MIN_WIDTH, note_border_radius, note_border_style, note_collapse, note_scale,
-    note_shadow_type, prop_bool, prop_f32, resolve_edgeless_color, rotated_bounds, spatial_blocks,
-    world_bounds, world_rect,
+    NOTE_MIN_WIDTH, canvas_caption_shift, note_border_radius, note_border_style, note_collapse,
+    note_collapsed_height, note_scale, note_shadow_type, prop_bool, prop_f32,
+    resolve_edgeless_color, rotated_bounds, spatial_blocks, world_bounds, world_rect,
 };
 pub use canvas_paint::{build_edgeless_layer, build_edgeless_layer_prepared};
 pub use element_toolbar::{
     AlignOp, BRUSH_LINE_WIDTHS, DEFAULT_HIGHLIGHTER_LINE_WIDTH, DEFAULT_PALETTES,
     EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot, ElementSubMenu,
     ElementToolbarSummary, FONT_SIZE_LIST, HIGHLIGHTER_LINE_WIDTHS, MindmapToolbarSummary,
-    NOTE_BACKGROUND_PALETTES, NOTE_SHADOW_PRESETS, PaletteSwatch, SHAPE_TEXT_PALETTES,
-    adjust_color_alpha, build_edgeless_element_toolbar, color_value_matches_swatch,
-    is_neutral_shape_text_color, is_transparent_color, json_to_color_value,
-    measure_surface_text_xywh, palette_for_slot, parse_custom_hex_color, shape_text_color_for_fill,
-    summarize_element_toolbar, sync_selection_from_snapshot,
+    NOTE_BACKGROUND_PALETTES, NOTE_BORDER_SIZES, NOTE_CORNER_RADII, NOTE_SCALE_PRESETS,
+    NOTE_SHADOW_PRESETS, PaletteSwatch, SHAPE_TEXT_PALETTES, SurfaceBlockKind,
+    SurfaceBlockToolbarSummary, adjust_color_alpha, build_edgeless_element_toolbar,
+    color_value_matches_swatch, is_neutral_shape_text_color, is_transparent_color,
+    json_to_color_value, measure_surface_text_xywh, palette_for_slot, parse_custom_hex_color,
+    shape_text_color_for_fill, summarize_element_toolbar, sync_selection_from_snapshot,
 };
 pub use frame_membership::{
     compute_frame_membership_updates, find_frame_containing_point, hovered_frame_for_drag,
@@ -54,10 +57,8 @@ pub use geometry::{
     resized_rect, resized_rect_constrained, resized_rect_with_min, rotate_point_around,
     snap_connector_port_on_items,
 };
-pub use hit_test::{
-    DragItemInitial, EdgelessAuthoringState, EdgelessGesture, HandleKind, SpatialItemInfo,
-    SpatialItemKind,
-};
+pub use gesture_state::{DragItemInitial, EdgelessGesture, LiveGeomOverride};
+pub use hit_test::{EdgelessAuthoringState, HandleKind, SpatialItemInfo, SpatialItemKind};
 pub use label_editor::{
     EdgelessInlineEdit, EdgelessLabelEditor, LabelSplice, LabelTarget, ShapeTextStyle,
     label_editor_screen_box, utf16_len, utf16_to_byte,
@@ -72,7 +73,10 @@ pub use overlay_label::{label_editor_text_origin, layout_label_editor_paragraph}
 pub use quick_connect::{
     AUTO_COMPLETE_OFFSET_PX, AUTO_COMPLETE_SIZE_PX, QUICK_CONNECT_GAP_WORLD, QuickConnectDirection,
     auto_complete_arrow_center, build_auto_complete_arrows, cloned_shape_world_rect,
-    hit_test_auto_complete_arrow,
+    cloned_shape_world_rect_avoiding, hit_test_auto_complete_arrow,
+};
+pub use quick_connect_preview::{
+    QUICK_CONNECT_GHOST_DELAY_MS, QuickConnectHoverState, build_quick_connect_ghost_preview,
 };
 pub use remote_presence::{EdgelessRemotePeer, build_remote_presence_overlay};
 pub use scene::{PreparedEdgelessScene, collect_frame_children, prepare_edgeless_scene};

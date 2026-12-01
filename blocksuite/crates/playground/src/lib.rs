@@ -18,6 +18,7 @@ mod embed_preview_tests;
 mod image_cache;
 mod layout_cache;
 mod media_picker;
+mod options;
 pub mod overlays;
 mod page_scroll;
 pub mod room_client;
@@ -37,6 +38,7 @@ mod wasm_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub use block_flow::ensure_native_preview_providers_installed;
 pub use doc_panel::{DocPanelTab, DocStats, TocHeading, compute_doc_stats, extract_toc_headings};
+pub use options::{PlaygroundMode, PlaygroundOptions};
 pub use showcase::seed_showcase_doc;
 pub use touch_selection::{
     DocumentSelectionGeometry, SELECTION_ACTION_COPY, SELECTION_ACTION_CUT, SELECTION_ACTION_PASTE,
@@ -97,67 +99,6 @@ pub const SHOWCASE_PEER_NAME: &str = "Ada";
 /// `sourceId` of the showcase image blob.
 pub const SHOWCASE_IMAGE_ID: &str = "showcase-gradient";
 
-/// Active view mode for the playground frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PlaygroundMode {
-    #[default]
-    Page,
-    Edgeless,
-}
-
-impl PlaygroundMode {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "page" => Some(Self::Page),
-            "edgeless" => Some(Self::Edgeless),
-            _ => None,
-        }
-    }
-}
-
-/// Initial configuration of a [`PlaygroundView`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PlaygroundOptions {
-    pub theme: PlaygroundTheme,
-    pub mode: PlaygroundMode,
-    /// Live room to join. Without one the view shows the built-in showcase document.
-    pub room: Option<RoomConfig>,
-    /// Primary pointer modality reported by the host platform.
-    pub pointer_kind: PointerKind,
-    /// Physical device form factor reported by the host platform.
-    pub form_factor: FormFactor,
-    /// When `true`, Page-mode text/block mutations are suppressed.
-    pub page_readonly: bool,
-    /// Defaults to `false`. When set to `true` (e.g. on touch hosts or via `?mobile=1`,
-    /// `?edgeless_readonly=1`, or `--edgeless-readonly`), Edgeless mode hides the creation
-    /// toolbar, disables element authoring/mutation, and pans smoothly on single-finger drags.
-    pub edgeless_readonly: bool,
-    /// When `true`, Database-block mutations are suppressed.
-    pub database_readonly: bool,
-    /// When `true`, the native host provides system selection handles, magnifier, and edit menu,
-    /// so the GPU editor never opens its fallback `touch_selection_menu`.
-    pub native_selection_ui: bool,
-    /// When `true` (iOS `UITextInteraction`), UIKit renders the authoritative cursor and selection
-    /// highlight views, so GPU suppresses local caret and selection highlight painting.
-    pub native_suppresses_gpu_caret_and_selection: bool,
-}
-
-impl PlaygroundOptions {
-    /// Builds Stage-1 options for a native touch host (`Phone` or `Tablet`):
-    /// Page editing enabled, Edgeless and Database read-only.
-    pub fn for_form_factor(form_factor: FormFactor) -> Self {
-        let caps = EditorCapabilities::for_form_factor(form_factor);
-        Self {
-            pointer_kind: caps.pointer_kind,
-            form_factor: caps.form_factor,
-            page_readonly: caps.page_readonly,
-            edgeless_readonly: caps.edgeless_readonly,
-            database_readonly: caps.database_readonly,
-            ..Self::default()
-        }
-    }
-}
-
 pub(crate) const PILL_WIDTH: f32 = 186.0;
 pub(crate) const PILL_PAGE_X: f64 = 4.0;
 pub(crate) const PILL_EDGELESS_X: f64 = 94.0;
@@ -194,6 +135,8 @@ pub(crate) struct ImageResizeDrag {
 }
 
 pub(crate) use touch_interaction::{ModalTouchTarget, PopoverFlingTarget, TouchStrokeOwner};
+
+pub use edgeless::DownloadedMedia;
 
 /// Interactive GPUI root view for desktop, Web canvas, and headless verification sessions.
 pub struct PlaygroundView {
@@ -313,6 +256,7 @@ pub struct PlaygroundView {
     pub(crate) copied_timer: Option<Task<()>>,
     /// One-shot 800 ms timer that wakes the view to render the Slash hover/selection preview card.
     pub(crate) slash_preview_timer: Option<Task<()>>,
+    pub(crate) edgeless_runtime: edgeless::EdgelessHostRuntime,
     /// Active TOC Outline / DocInfo side panel tab, when open.
     pub(crate) doc_panel_tab: Option<DocPanelTab>,
     /// Vertical scroll offset for the TOC Outline heading list.
@@ -479,6 +423,7 @@ impl PlaygroundView {
             image_resize_drag: None,
             copied_timer: None,
             slash_preview_timer: None,
+            edgeless_runtime: Default::default(),
             _tasks: tasks,
         };
         view.flow.database_state.mobile_readonly = view.database_readonly;

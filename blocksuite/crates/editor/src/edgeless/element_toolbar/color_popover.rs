@@ -2,7 +2,7 @@
 //! custom `#RRGGBB` input for `chrome.edgeless_element_toolbar`.
 
 use ui::{
-    AnyElement, BorderStyle, Bounds, Context, Corners, Edges, FontWeight, MouseButton,
+    AnyElement, BorderStyle, Bounds, ClickEvent, Context, Corners, Edges, FontWeight, MouseButton,
     SharedString, canvas, div, point, prelude::*, px, size,
 };
 
@@ -16,6 +16,7 @@ use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessElementAction,
     EdgelessElementToolbarHost, ElementColorSlot, ElementToolbarSummary,
     color_value_matches_swatch, palette_for_slot, parse_custom_hex_color,
+    widgets::{isolate_floating_chrome, toolbar_chrome_tokens},
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -23,14 +24,14 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
     slot: ElementColorSlot,
     summary: &ElementToolbarSummary,
     authoring: &EdgelessAuthoringState,
-    bar_rect: FlowRect,
+    trigger_rect: FlowRect,
     viewport_width: f32,
     viewport_height: f32,
     palette: &Palette,
     theme: PlaygroundTheme,
-    shadows: Vec<ui::BoxShadow>,
     cx: &mut Context<V>,
-) -> AnyElement {
+) -> (AnyElement, FlowRect) {
+    let (panel_bg, border_col, shadows) = toolbar_chrome_tokens(palette, theme);
     let (swatches, cols) = palette_for_slot(slot, summary.is_note_fill, summary.is_shape_text);
     let current_val = match slot {
         ElementColorSlot::Fill => &summary.fill_color_value,
@@ -52,16 +53,15 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
 
     let vp_rect = FlowRect::new(0.0, 0.0, viewport_width, viewport_height);
     let placed_sub = place_popover(
-        bar_rect,
+        trigger_rect,
         (sub_w, sub_h),
         vp_rect,
         Placement::Above,
-        6.0,
         8.0,
+        10.0,
     );
 
     let hover_bg = palette.hover;
-    let border_col = palette.border;
     let brand_col = palette.brand;
     let slash_col = theme
         .css_color("--affine-error-color")
@@ -72,24 +72,25 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
         ElementColorSlot::Text => "text",
     };
 
-    let mut sub = div()
-        .absolute()
-        .left(px(placed_sub.rect.x))
-        .top(px(placed_sub.rect.y))
-        .w(px(sub_w))
-        .p(px(PAD))
-        .rounded(px(8.0))
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
-        .flex()
-        .flex_col()
-        .gap(px(CUSTOM_ROW_GAP))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .snapshot(
-            "chrome.edgeless_element_toolbar.color_picker",
-            Some(EDGELESS_VIEWPORT_ID),
-        );
+    let mut sub = isolate_floating_chrome(
+        div()
+            .absolute()
+            .left(px(placed_sub.rect.x))
+            .top(px(placed_sub.rect.y))
+            .w(px(sub_w))
+            .p(px(PAD))
+            .rounded(px(8.0))
+            .bg(panel_bg)
+            .border(px(0.5))
+            .border_color(border_col)
+            .flex()
+            .flex_col()
+            .gap(px(CUSTOM_ROW_GAP)),
+    )
+    .snapshot(
+        "chrome.edgeless_element_toolbar.color_picker",
+        Some(EDGELESS_VIEWPORT_ID),
+    );
 
     let mut grid = div().flex().flex_col().gap(px(GAP));
     for row_chunk in swatches.chunks(cols) {
@@ -127,20 +128,18 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
                     .justify_center()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.edgeless_element_action(
-                                EdgelessElementAction::SetColor {
-                                    slot,
-                                    color: wire_val.clone(),
-                                },
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.edgeless_element_action(
+                            EdgelessElementAction::SetColor {
+                                slot,
+                                color: wire_val.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
                     .snapshot(
                         snap_id,
                         Some("chrome.edgeless_element_toolbar.color_picker"),
@@ -331,5 +330,5 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
     if !shadows.is_empty() {
         sub = sub.shadow(shadows.into());
     }
-    sub.into_any_element()
+    (sub.into_any_element(), placed_sub.rect)
 }

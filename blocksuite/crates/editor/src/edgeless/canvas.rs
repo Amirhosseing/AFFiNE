@@ -10,7 +10,9 @@ use serde_json::Value as JsonValue;
 use ui::{BorderStyle, Bounds, Hsla, Pixels, Point, Size, point, px};
 
 use crate::{
-    block_flow::{BlockFlow, FlowLayout, ImageSlot, InlineLayout},
+    block_flow::{
+        BlockFlow, CAPTION_GAP, CaptionDraft, FlowBlock, FlowLayout, ImageSlot, InlineLayout,
+    },
     editor_session::{DocPoint, DocumentSelection},
     surface::{SurfaceLayout, WorldBounds},
     theme::{Palette, PlaygroundTheme},
@@ -118,6 +120,8 @@ pub struct EdgelessCanvasState {
     pub(super) note_flows: HashMap<String, CachedNoteFlow>,
     pub(super) text_flows: HashMap<String, CachedNoteFlow>,
     pub(super) surface_block_flows: HashMap<String, CachedNoteFlow>,
+    /// Caption being edited in place, laid out into the canvas block it belongs to.
+    pub caption_draft: Option<CaptionDraft>,
     /// Number of block bodies laid out during the most recent Edgeless frame.
     pub last_frame_relayouts: u64,
 }
@@ -126,6 +130,8 @@ pub(super) fn is_spatial_surface_block(node: &BlockNode) -> bool {
     matches!(
         &node.content,
         BlockContent::Image { .. }
+            | BlockContent::Attachment { .. }
+            | BlockContent::Bookmark { .. }
             | BlockContent::EmbedLinkedDoc { .. }
             | BlockContent::EmbedSyncedDoc { .. }
             | BlockContent::ExternalEmbed { .. }
@@ -197,6 +203,12 @@ pub fn note_collapse(node: &BlockNode) -> bool {
     edgeless_prop(node, "prop:edgeless.collapse", &["collapse"])
         .and_then(JsonValue::as_bool)
         .unwrap_or(false)
+}
+
+pub fn note_collapsed_height(node: &BlockNode) -> Option<f64> {
+    edgeless_prop(node, "prop:edgeless.collapsedHeight", &["collapsedHeight"])
+        .and_then(JsonValue::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 pub fn note_border_style(node: &BlockNode) -> Option<(BorderStyle, f32)> {
@@ -281,6 +293,13 @@ impl EdgelessCanvasState {
         } else {
             self.text_flows.get(block_id).map(|c| c.layout.clone())
         }
+    }
+
+    /// Cached flow of a canvas media block (`image`, bookmark, attachment, or embed card).
+    pub fn cached_surface_block_layout(&self, block_id: &str) -> Option<Rc<FlowLayout>> {
+        self.surface_block_flows
+            .get(block_id)
+            .map(|c| c.layout.clone())
     }
 
     pub fn set_zoom_centered(
@@ -464,6 +483,14 @@ pub(super) struct PaintSurfaceBlock {
     pub(super) layout: Rc<FlowLayout>,
 }
 
+/// Unscaled vertical shift that moves `block`'s caption slot from its flow position to
+/// [`CAPTION_GAP`] below a canvas frame `frame_h` world px tall at `scale`, where BlockSuite
+/// draws the caption of a canvas block.
+pub fn canvas_caption_shift(block: &FlowBlock, frame_h: f32, scale: f32) -> Option<f32> {
+    let slot = block.body.caption_slot.as_ref()?;
+    Some(frame_h / scale + CAPTION_GAP - block.y - slot.rect.y)
+}
+
 pub(super) fn prepare_surface_block(
     state: &mut EdgelessCanvasState,
     child: &BlockNode,
@@ -513,6 +540,10 @@ pub(super) fn prepare_surface_block(
                 utc_offset_minutes: input.utc_offset_minutes,
                 utc_offset_at: input.utc_offset_at,
             };
+            let draft = state
+                .caption_draft
+                .clone()
+                .filter(|d| d.block_id == child.id);
             let entry = state
                 .surface_block_flows
                 .entry(child.id.clone())
@@ -538,6 +569,7 @@ pub(super) fn prepare_surface_block(
                         stats: Default::default(),
                     }),
                 });
+            entry.flow.caption_draft = draft;
             let laid_out =
                 entry
                     .flow
@@ -549,6 +581,12 @@ pub(super) fn prepare_surface_block(
             rc
         }
     };
+    // Content taller than the frame grows it; the caption stays outside, below the frame.
+    if !matches!(child.content, BlockContent::Image { .. })
+        && let Some(block) = layout.blocks.first()
+    {
+        rect.h = rect.h.max(block.body.content_height() * scale);
+    }
     let index = child
         .props
         .get("prop:index")

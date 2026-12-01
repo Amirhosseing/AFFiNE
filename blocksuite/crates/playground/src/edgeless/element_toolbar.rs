@@ -2,13 +2,8 @@
 //! single-undo-step property updates and common actions across selected Shape / Note /
 //! Connector / Text / Frame items.
 
-use blocksuite_playground_doc::{
-    read::{
-        BlockContent, ColorValue, EndpointStyle, NoteDisplayMode, StrokeStyle, SurfaceElementKind,
-    },
-    session::PageDocSession,
-};
-use ui::{Context, Window, WindowTextSystem};
+use blocksuite_playground_doc::read::{ColorValue, EndpointStyle, NoteDisplayMode, StrokeStyle};
+use ui::{Context, Window};
 use y_octo::{AHashMap, Any, SessionValue};
 
 use crate::{PlaygroundView, theme::PlaygroundTheme};
@@ -16,7 +11,7 @@ use crate::{PlaygroundView, theme::PlaygroundTheme};
 use super::{
     DragItemInitial, EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot,
     ShapePreset, SpatialItemKind, element_toolbar_color::apply_color_to_element,
-    is_neutral_shape_text_color, measure_surface_text_xywh, parse_custom_hex_color,
+    parse_custom_hex_color,
 };
 
 fn endpoint_style_wire(ep: EndpointStyle) -> &'static str {
@@ -85,7 +80,9 @@ impl EdgelessElementToolbarHost for PlaygroundView {
     ) {
         if matches!(
             action,
-            EdgelessElementAction::Rename | EdgelessElementAction::AddConnectorLabel
+            EdgelessElementAction::Rename
+                | EdgelessElementAction::AddConnectorLabel
+                | EdgelessElementAction::AddText
         ) {
             if let Some(id) = self
                 .edgeless
@@ -96,6 +93,15 @@ impl EdgelessElementToolbarHost for PlaygroundView {
                 self.edgeless_element_color_picker = None;
                 self.edgeless.authoring.open_sub_menu = None;
                 self.edgeless_begin_inline_edit(&id, window, cx);
+            }
+            return;
+        }
+        if matches!(
+            action,
+            EdgelessElementAction::MediaCaption | EdgelessElementAction::MediaOpenLink
+        ) {
+            if !self.is_edgeless_write_readonly() {
+                self.apply_edgeless_media_action(&action, Some(window), cx);
             }
             return;
         }
@@ -176,9 +182,40 @@ impl PlaygroundView {
                 self.edgeless_reorder_selection(true, cx);
                 return;
             }
+            EdgelessElementAction::BringForward => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_step_reorder_selection(true, cx);
+                return;
+            }
+            EdgelessElementAction::SendBackward => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_step_reorder_selection(false, cx);
+                return;
+            }
             EdgelessElementAction::SendToBack => {
                 self.dismiss_edgeless_element_popovers();
                 self.edgeless_reorder_selection(false, cx);
+                return;
+            }
+            EdgelessElementAction::WrapInFrame => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_wrap_selection_in_frame(cx);
+                return;
+            }
+            EdgelessElementAction::ReleaseFromGroup => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_release_from_group(cx);
+                return;
+            }
+            EdgelessElementAction::InsertGroupIntoPage => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless_insert_group_into_page(cx);
+                return;
+            }
+            EdgelessElementAction::DrawConnector => {
+                self.dismiss_edgeless_element_popovers();
+                self.edgeless.authoring.tool = super::EdgelessTool::Connector;
+                cx.notify();
                 return;
             }
             EdgelessElementAction::Copy => {
@@ -236,7 +273,9 @@ impl PlaygroundView {
                 self.edgeless_add_mindmap_node(false, cx);
                 return;
             }
-            EdgelessElementAction::Rename | EdgelessElementAction::AddConnectorLabel => {
+            EdgelessElementAction::Rename
+            | EdgelessElementAction::AddConnectorLabel
+            | EdgelessElementAction::AddText => {
                 return;
             }
             EdgelessElementAction::Delete => {
@@ -269,7 +308,11 @@ impl PlaygroundView {
                 }
                 return;
             }
-            _ => {}
+            _ => {
+                if self.try_apply_extended_element_action(&action, cx) {
+                    return;
+                }
+            }
         }
 
         if matches!(
@@ -284,12 +327,14 @@ impl PlaygroundView {
         }
         if matches!(
             action,
-            EdgelessElementAction::SetNoteShadow(_)
-                | EdgelessElementAction::SetConnectorFrontEndpoint(_)
+            EdgelessElementAction::SetConnectorFrontEndpoint(_)
                 | EdgelessElementAction::SetConnectorRearEndpoint(_)
                 | EdgelessElementAction::FlipConnectorDirection
                 | EdgelessElementAction::SetStrokeWidth(_)
                 | EdgelessElementAction::SetFontSize(_)
+                | EdgelessElementAction::SetShapeType(_)
+                | EdgelessElementAction::SetConnectorMode(_)
+                | EdgelessElementAction::SetTextAlign(_)
         ) {
             self.edgeless.authoring.open_sub_menu = None;
         }
@@ -320,129 +365,11 @@ impl PlaygroundView {
             NoteDisplayMode::Both.as_str()
         };
 
-        // Pre-read connector label styles and recompute SurfaceText bounds for font-size updates.
-        let mut connector_label_styles: Vec<(String, Any)> = Vec::new();
-        let mut surface_text_xywhs: Vec<(String, String)> = Vec::new();
-        if let EdgelessElementAction::SetFontSize(fs) = &action
-            && let Some(root) = snapshot.root.as_ref()
-        {
-            let ts = WindowTextSystem::new(cx.text_system().clone());
-            for node in root.walk() {
-                if let BlockContent::Surface { elements, .. } = &node.content {
-                    for el in elements {
-                        if !self.edgeless.authoring.selection.contains(&el.id) {
-                            continue;
-                        }
-                        match &el.kind {
-                            SurfaceElementKind::Connector(conn) => {
-                                let mut map = AHashMap::default();
-                                let color_any = match &conn.label_style.color {
-                                    blocksuite_playground_doc::read::ColorValue::Single(s) => {
-                                        Any::String(s.clone())
-                                    }
-                                    blocksuite_playground_doc::read::ColorValue::Themed {
-                                        light,
-                                        dark,
-                                    } => {
-                                        let mut c = AHashMap::default();
-                                        c.insert("light".into(), Any::String(light.clone()));
-                                        c.insert("dark".into(), Any::String(dark.clone()));
-                                        Any::Object(Box::new(c))
-                                    }
-                                };
-                                map.insert("color".into(), color_any);
-                                map.insert("fontSize".into(), Any::Float64((*fs).into()));
-                                map.insert(
-                                    "fontFamily".into(),
-                                    Any::String(conn.label_style.font_family.clone()),
-                                );
-                                map.insert(
-                                    "fontWeight".into(),
-                                    Any::String(conn.label_style.font_weight.clone()),
-                                );
-                                map.insert(
-                                    "fontStyle".into(),
-                                    Any::String(conn.label_style.font_style.clone()),
-                                );
-                                map.insert(
-                                    "textAlign".into(),
-                                    Any::String(conn.label_style.text_align.as_str().into()),
-                                );
-                                connector_label_styles
-                                    .push((el.id.clone(), Any::Object(Box::new(map))));
-                            }
-                            SurfaceElementKind::Text(t) => {
-                                let xywh = measure_surface_text_xywh(t, *fs, self.theme, &ts);
-                                surface_text_xywhs
-                                    .push((el.id.clone(), PageDocSession::format_xywh(xywh)));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut flipped_connectors: Vec<(String, Any, Any)> = Vec::new();
-        if matches!(action, EdgelessElementAction::FlipConnectorDirection)
-            && let Some(root) = snapshot.root.as_ref()
-        {
-            for node in root.walk() {
-                if let BlockContent::Surface { elements, .. } = &node.content {
-                    for el in elements {
-                        if !self.edgeless.authoring.selection.contains(&el.id) {
-                            continue;
-                        }
-                        if let SurfaceElementKind::Connector(conn) = &el.kind {
-                            let ep_to_any =
-                                |ep: &blocksuite_playground_doc::read::ConnectorEndpoint| {
-                                    let mut m = AHashMap::default();
-                                    if let Some(id) = &ep.id {
-                                        m.insert("id".into(), Any::String(id.clone()));
-                                    }
-                                    if let Some([x, y]) = ep.position {
-                                        m.insert(
-                                            "position".into(),
-                                            Any::Array(vec![
-                                                Any::Float64(x.into()),
-                                                Any::Float64(y.into()),
-                                            ]),
-                                        );
-                                    }
-                                    Any::Object(Box::new(m))
-                                };
-                            flipped_connectors.push((
-                                el.id.clone(),
-                                ep_to_any(&conn.target),
-                                ep_to_any(&conn.source),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        let mut auto_shape_text_ids = std::collections::HashSet::new();
-        if matches!(
-            action,
-            EdgelessElementAction::SetColor {
-                slot: ElementColorSlot::Fill,
-                ..
-            } | EdgelessElementAction::SetFillColor(_)
-        ) && let Some(root) = snapshot.root.as_ref()
-        {
-            for node in root.walk() {
-                if let BlockContent::Surface { elements, .. } = &node.content {
-                    for el in elements {
-                        if self.edgeless.authoring.selection.contains(&el.id)
-                            && let SurfaceElementKind::Shape(s) = &el.kind
-                            && is_neutral_shape_text_color(&s.color)
-                        {
-                            auto_shape_text_ids.insert(el.id.clone());
-                        }
-                    }
-                }
-            }
-        }
+        // Pre-read connector label styles, flipped endpoints, and auto-contrast shape IDs.
+        let (connector_label_styles, surface_text_xywhs) =
+            self.precompute_font_size_updates(&snapshot, &action, cx);
+        let flipped_connectors = self.precompute_flipped_connectors(&snapshot, &action);
+        let auto_shape_text_ids = self.precompute_auto_shape_text_ids(&snapshot, &action);
         let mixed_highlighter_and_standard = selected
             .iter()
             .any(|(_, k, _)| *k == SpatialItemKind::Highlighter)
@@ -742,9 +669,9 @@ impl PlaygroundView {
                         }
                     }
                     (EdgelessElementAction::SetNoteShadow(shadow), SpatialItemKind::Note) => {
-                        page.set_block_prop(
+                        page.set_note_edgeless_prop(
                             id,
-                            "prop:edgeless.style.shadowType",
+                            &["style", "shadowType"],
                             SessionValue::Any(Any::String(shadow.clone())),
                             now_ms,
                         )?;

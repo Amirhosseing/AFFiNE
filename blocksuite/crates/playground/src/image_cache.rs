@@ -76,6 +76,14 @@ impl ImageStore {
         }
     }
 
+    /// Remove one image slot by `source_id`, queueing any decoded [`RenderImage`] for GPU reclamation.
+    pub(crate) fn remove(&mut self, source_id: &str) {
+        self.access_gen.remove(source_id);
+        if let Some(ImageSlot::Ready(old)) = self.slots.remove(source_id) {
+            self.queue_retired(old);
+        }
+    }
+
     /// Clear all slots on document switch and queue every decoded image for GPU reclamation.
     pub(crate) fn clear(&mut self) {
         let retired: Vec<Arc<RenderImage>> = self

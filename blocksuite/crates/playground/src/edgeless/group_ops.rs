@@ -209,34 +209,39 @@ impl PlaygroundView {
         let Some(snapshot) = self.snapshot.as_deref() else {
             return false;
         };
-        let direct_parent_group = super::lock_ops::collect_direct_parent_groups(snapshot);
-        let mut plans = Vec::new();
-        let mut next_selection: BTreeSet<String> = self.edgeless.authoring.selection.clone();
-        for id in &self.edgeless.authoring.selection {
-            if let Some((_, el)) = super::find_surface_element(snapshot, id)
-                && !el.locked_by_self
-                && matches!(
-                    el.kind,
-                    blocksuite_playground_doc::read::SurfaceElementKind::Group { .. }
-                )
-                && let Some(plan) =
-                    super::lock_ops::plan_ungroup_operation(snapshot, id, &direct_parent_group)
-            {
-                next_selection.remove(id);
-                for child in &plan.ordered_children {
-                    next_selection.insert(child.id.clone());
-                }
-                plans.push(plan);
-            }
-        }
+        let direct_parent_group = super::ungroup_ops::collect_direct_parent_groups(snapshot);
+        let group_ids: Vec<String> = self
+            .edgeless
+            .authoring
+            .selection
+            .iter()
+            .filter(|id| {
+                super::find_surface_element(snapshot, id).is_some_and(|(_, el)| {
+                    !el.locked_by_self && matches!(el.kind, SurfaceElementKind::Group { .. })
+                })
+            })
+            .cloned()
+            .collect();
+        let plans = super::ungroup_ops::plan_batch_ungroup_operations(
+            snapshot,
+            &group_ids,
+            &direct_parent_group,
+        );
         if plans.is_empty() {
             return false;
+        }
+        let mut next_selection: BTreeSet<String> = self.edgeless.authoring.selection.clone();
+        for plan in &plans {
+            next_selection.remove(&plan.group_id);
+            for child in &plan.ordered_children {
+                next_selection.insert(child.id.clone());
+            }
         }
         let now_ms = self.now_ms(cx) as u64;
         let commit = self.page_mut().ok().and_then(|page| {
             page.structural_edit(now_ms, move |page| {
                 for plan in &plans {
-                    super::lock_ops::apply_ungroup_plan(page, plan, now_ms)?;
+                    super::ungroup_ops::apply_ungroup_plan(page, plan, now_ms)?;
                 }
                 Ok(())
             })
@@ -394,6 +399,28 @@ impl PlaygroundView {
             .cloned()
             .collect();
         if selected.is_empty() {
+            return;
+        }
+        // The selection already ends its paint stream (blocks or canvas elements): no new
+        // indices and no undo step.
+        let painted = &self.edgeless.authoring.painted_items;
+        let at_end = [true, false].into_iter().all(|blocks| {
+            let stream: Vec<&SpatialItemInfo> = painted
+                .iter()
+                .filter(|i| i.kind.is_block() == blocks)
+                .collect();
+            let picked = selected
+                .iter()
+                .filter(|s| s.kind.is_block() == blocks)
+                .count();
+            let end = if bring_to_front {
+                &stream[stream.len().saturating_sub(picked)..]
+            } else {
+                &stream[..picked.min(stream.len())]
+            };
+            end.iter().all(|i| selected.iter().any(|s| s.id == i.id))
+        });
+        if at_end {
             return;
         }
         let now_ms = self.now_ms(cx) as u64;

@@ -545,13 +545,10 @@ pub fn build_edgeless_layer_prepared(
                                             bounds: clip_bounds,
                                         },
                                         |window| {
+                                            // The frame holds the content alone, top-aligned.
                                             for block in &sb.layout.blocks {
-                                                let origin = point(
-                                                    px(sb.rect.x + block.x),
-                                                    px(sb.rect.y + block.y),
-                                                );
-                                                block.body.paint(
-                                                    origin,
+                                                block.body.paint_content(
+                                                    point(px(sb.rect.x + block.x), px(sb.rect.y)),
                                                     BlockPaint::default(),
                                                     window,
                                                     cx,
@@ -559,6 +556,22 @@ pub fn build_edgeless_layer_prepared(
                                             }
                                         },
                                     );
+                                    for block in &sb.layout.blocks {
+                                        let Some(dy) =
+                                            super::canvas_caption_shift(block, sb.rect.h, sb.scale)
+                                        else {
+                                            continue;
+                                        };
+                                        block.body.paint_caption(
+                                            point(
+                                                px(sb.rect.x + block.x),
+                                                px(sb.rect.y + block.y + dy),
+                                            ),
+                                            BlockPaint::default(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 });
                             }
                         }

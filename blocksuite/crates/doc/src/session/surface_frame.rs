@@ -476,4 +476,155 @@ impl PageDocSession {
         }
         Ok(())
     }
+
+    /// Update `prop:xywh` on a spatial block (`affine:note`, `affine:frame`, `affine:edgeless-text`,
+    /// or canvas media/embed blocks).
+    pub fn set_block_xywh(
+        &mut self,
+        block_id: &str,
+        xywh: [f64; 4],
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        self.set_block_prop(
+            block_id,
+            "prop:xywh",
+            SessionValue::Any(Any::String(Self::format_xywh(xywh))),
+            now_ms,
+        )
+    }
+
+    /// Update `prop:index` on a spatial block.
+    pub fn set_block_index(
+        &mut self,
+        block_id: &str,
+        index: &str,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        self.set_block_prop(
+            block_id,
+            "prop:index",
+            SessionValue::Any(Any::String(index.to_string())),
+            now_ms,
+        )
+    }
+
+    /// Update `prop:rotate` on a spatial block (e.g. `affine:edgeless-text` or canvas image).
+    pub fn set_block_rotate(
+        &mut self,
+        block_id: &str,
+        rotate: f64,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        self.set_block_prop(
+            block_id,
+            "prop:rotate",
+            SessionValue::Any(Any::Float64(rotate.into())),
+            now_ms,
+        )
+    }
+
+    /// Write a nested property inside `affine:note`'s `prop:edgeless` `Y.Map` (or its child `style`
+    /// `Y.Map`), upgrading legacy `Any::Object` containers to `Y.Map` and removing any flat dotted
+    /// key (`prop:edgeless.<path>`) so BlockSuite JS `0.27.5` `notes[i].props.edgeless` reads it.
+    pub fn set_note_edgeless_prop(
+        &mut self,
+        block_id: &str,
+        path: &[&str],
+        value: SessionValue,
+        now_ms: u64,
+    ) -> DocResult<()> {
+        if path.is_empty() || path.len() > 2 {
+            return Ok(());
+        }
+        self.advance_time(now_ms);
+        let block_target = TypeTarget::Path(TypePath::root("blocks").key(block_id));
+        let edgeless_target = match self.session.get_map_value(&block_target, "prop:edgeless")? {
+            Some(SessionReadValue::Map(map_id)) => TypeTarget::Identity(map_id),
+            Some(SessionReadValue::Any(Any::Object(obj))) => {
+                let entries = any_object_to_nested_map_entries(*obj);
+                self.session.map_set(
+                    &block_target,
+                    "prop:edgeless".into(),
+                    SessionValue::Map(entries),
+                )?;
+                TypeTarget::Path(TypePath::root("blocks").key(block_id).key("prop:edgeless"))
+            }
+            _ => {
+                self.session.map_set(
+                    &block_target,
+                    "prop:edgeless".into(),
+                    SessionValue::Map(Vec::new()),
+                )?;
+                TypeTarget::Path(TypePath::root("blocks").key(block_id).key("prop:edgeless"))
+            }
+        };
+
+        if path.len() == 1 {
+            let key = path[0];
+            self.session.map_set(&edgeless_target, key.into(), value)?;
+            let flat_key = format!("prop:edgeless.{key}");
+            if self
+                .session
+                .get_map_value(&block_target, &flat_key)?
+                .is_some()
+            {
+                let _ = self.session.map_remove(&block_target, &flat_key);
+            }
+            return Ok(());
+        }
+
+        let sub = path[0];
+        let leaf = path[1];
+        let sub_target = match self.session.get_map_value(&edgeless_target, sub)? {
+            Some(SessionReadValue::Map(map_id)) => TypeTarget::Identity(map_id),
+            Some(SessionReadValue::Any(Any::Object(obj))) => {
+                let entries = any_object_to_nested_map_entries(*obj);
+                self.session
+                    .map_set(&edgeless_target, sub.into(), SessionValue::Map(entries))?;
+                TypeTarget::Path(
+                    TypePath::root("blocks")
+                        .key(block_id)
+                        .key("prop:edgeless")
+                        .key(sub),
+                )
+            }
+            _ => {
+                self.session.map_set(
+                    &edgeless_target,
+                    sub.into(),
+                    SessionValue::Map(Vec::new()),
+                )?;
+                TypeTarget::Path(
+                    TypePath::root("blocks")
+                        .key(block_id)
+                        .key("prop:edgeless")
+                        .key(sub),
+                )
+            }
+        };
+        self.session.map_set(&sub_target, leaf.into(), value)?;
+        let flat_key = format!("prop:edgeless.{sub}.{leaf}");
+        if self
+            .session
+            .get_map_value(&block_target, &flat_key)?
+            .is_some()
+        {
+            let _ = self.session.map_remove(&block_target, &flat_key);
+        }
+        Ok(())
+    }
+}
+
+fn any_object_to_nested_map_entries(
+    obj: y_octo::AHashMap<String, Any>,
+) -> Vec<(String, SessionValue)> {
+    obj.into_iter()
+        .map(|(k, v)| match v {
+            Any::Object(inner) => (
+                k,
+                SessionValue::Map(any_object_to_nested_map_entries(*inner)),
+            ),
+            other => (k, SessionValue::Any(other)),
+        })
+        .collect()
 }

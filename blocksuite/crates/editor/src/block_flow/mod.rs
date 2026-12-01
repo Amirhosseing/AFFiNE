@@ -14,6 +14,7 @@
 mod attachment_block;
 mod blocks;
 mod body;
+mod bookmark_block;
 mod code_preview;
 mod embed_blocks;
 mod inline;
@@ -114,6 +115,23 @@ pub const TEXT_BLOCK_MARGIN: f32 = 10.0;
 pub const CARD_BLOCK_MARGIN: f32 = 18.0;
 /// Height of a horizontal bookmark card.
 pub const BOOKMARK_HEIGHT: f32 = 116.0;
+
+/// Canvas size `(width, height)` of an embed card by its `prop:style`, as BlockSuite's
+/// `EMBED_CARD_WIDTH` / `EMBED_CARD_HEIGHT` define it.
+pub fn embed_card_size(style: &str) -> Option<(f32, f32)> {
+    Some(match style {
+        "horizontal" => (752.0, BOOKMARK_HEIGHT),
+        "list" => (752.0, 46.0),
+        "vertical" => (364.0, 390.0),
+        "cube" => (170.0, 114.0),
+        "cubeThick" => (170.0, 132.0),
+        "video" | "figma" | "html" => (752.0, 544.0),
+        "syncedDoc" => (800.0, 792.0),
+        _ => return None,
+    })
+}
+/// Gap between a captioned block's content and its caption slot.
+pub const CAPTION_GAP: f32 = 4.0;
 /// Height of the divider block container.
 pub const DIVIDER_HEIGHT: f32 = 36.0;
 /// Vertical and horizontal padding of the code block container.
@@ -479,7 +497,7 @@ pub(super) fn node_has_gutter_chevron(
 
 #[cfg(test)]
 mod tests {
-    use super::{blocks::host_name, inline::inline_segments, *};
+    use super::{bookmark_block::host_name, inline::inline_segments, *};
 
     #[test]
     fn number_prefix_cycles_numbers_letters_and_roman_numerals() {

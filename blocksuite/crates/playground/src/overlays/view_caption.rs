@@ -1,10 +1,10 @@
 //! In-place live `prop:caption` editing glue for all captioned blocks on [`PlaygroundView`].
 
-use std::{ops::Range, rc::Rc};
+use std::rc::Rc;
 
 use blocksuite_editor::{
-    block_flow::{CaptionDraft, FlowLayout, FlowRect, PAGE_SURFACE_ID, PageViewport},
-    edgeless::{NOTE_CARD_PADDING, SpatialItemKind},
+    block_flow::{CaptionDraft, FlowLayout},
+    edgeless::{NOTE_CARD_PADDING, SpatialItemKind, canvas_caption_shift},
     inline_input::{TextSplice, utf16_len, utf16_to_byte},
     overlays::{
         InlineCaptionEditor, OverlayScreenTransform, TableCellDragMode, block_caption_text,
@@ -13,15 +13,14 @@ use blocksuite_editor::{
 };
 use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
 use ui::{
-    AnyElement, Bounds, ClipboardItem, Context, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels,
-    Point, Window, div, point, prelude::*, px, size,
+    ClipboardItem, Context, KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, Window,
+    point, px,
 };
 
 use crate::{
     PlaygroundMode, PlaygroundView, TOPBAR_HEIGHT,
     editor_session::{DocPoint, DocumentSelection},
     overlays::InlineTargetEnd,
-    theme::Palette,
 };
 
 /// Normalize pasted text for single-line captions by replacing `\r\n`, `\r`, and `\n` with spaces.
@@ -47,7 +46,7 @@ impl PlaygroundView {
     /// Resolve the containing `FlowLayout` and screen-space affine transform for `block_id`'s
     /// caption slot in either Page mode or Edgeless mode (accounting for Note scale, rotation,
     /// and camera pan/zoom).
-    fn caption_slot_screen_transform(
+    pub(super) fn caption_slot_screen_transform(
         &self,
         block_id: &str,
         w: &Window,
@@ -70,15 +69,29 @@ impl PlaygroundView {
             PlaygroundMode::Edgeless => {
                 let topbar = point(px(0.0), px(TOPBAR_HEIGHT));
                 for item in self.edgeless.authoring.painted_items.iter().rev() {
-                    if !matches!(
-                        item.kind,
-                        SpatialItemKind::Note | SpatialItemKind::EdgelessText
-                    ) {
-                        continue;
-                    }
-                    let is_note = item.kind == SpatialItemKind::Note;
-                    let Some(layout) = self.edgeless.cached_block_layout(&item.id, is_note) else {
-                        continue;
+                    // `pad` insets a Note's flow; `dy` moves a canvas block's caption below its frame.
+                    let (layout, pad, dy) = match item.kind {
+                        SpatialItemKind::Note | SpatialItemKind::EdgelessText => {
+                            let is_note = item.kind == SpatialItemKind::Note;
+                            let Some(layout) = self.edgeless.cached_block_layout(&item.id, is_note)
+                            else {
+                                continue;
+                            };
+                            (layout, if is_note { NOTE_CARD_PADDING } else { 0.0 }, 0.0)
+                        }
+                        SpatialItemKind::SurfaceBlock if item.id == block_id => {
+                            let Some(layout) = self.edgeless.cached_surface_block_layout(block_id)
+                            else {
+                                return None;
+                            };
+                            let dy = canvas_caption_shift(
+                                layout.block(block_id)?,
+                                item.rect.h,
+                                item.scale,
+                            )?;
+                            (layout, 0.0, dy)
+                        }
+                        _ => continue,
                     };
                     if layout
                         .block(block_id)
@@ -87,11 +100,10 @@ impl PlaygroundView {
                     {
                         continue;
                     }
-                    let pad = if is_note { NOTE_CARD_PADDING } else { 0.0 };
                     let origin_screen = self.edgeless.camera.world_to_screen(
                         point(
                             px(item.rect.x + pad * item.scale),
-                            px(item.rect.y + pad * item.scale),
+                            px(item.rect.y + (pad + dy) * item.scale),
                         ),
                         topbar,
                     );
@@ -115,7 +127,7 @@ impl PlaygroundView {
         }
     }
 
-    fn hit_caption_screen_point(
+    pub(super) fn hit_caption_screen_point(
         &self,
         block_id: &str,
         sx: f32,
@@ -629,161 +641,5 @@ impl PlaygroundView {
             &ed.input.text,
             w,
         )
-    }
-
-    /// Screen-space bounds for a UTF-16 range inside the focused caption slot (IME / selection).
-    pub(crate) fn caption_selection_bounds(
-        &self,
-        r: Range<usize>,
-        w: &Window,
-    ) -> Vec<Bounds<Pixels>> {
-        let Some(ed) = self.caption_editor.as_ref() else {
-            return Vec::new();
-        };
-        let Some((layout, transform)) = self.caption_slot_screen_transform(&ed.block_id, w) else {
-            return Vec::new();
-        };
-        let Some(block) = layout.block(&ed.block_id) else {
-            return Vec::new();
-        };
-        let Some(slot) = block.body.caption_slot.as_ref() else {
-            return Vec::new();
-        };
-        let origin_x = block.x + slot.text_origin.0;
-        let origin_y = block.y + slot.text_origin.1;
-        let lh = slot.layout.line_height.max(22.0);
-        let to_bounds = |local: FlowRect| {
-            let s = transform.rect_to_screen(&local);
-            Bounds::new(point(px(s.x), px(s.y)), size(px(s.w), px(s.h)))
-        };
-        if slot.is_placeholder || r.start == r.end {
-            let (cx, line) = if slot.is_placeholder {
-                slot.layout.caret(0)
-            } else {
-                slot.layout.caret(r.start)
-            };
-            return vec![to_bounds(FlowRect::new(
-                origin_x + cx,
-                origin_y + line as f32 * lh,
-                1.5,
-                lh,
-            ))];
-        }
-        slot.layout
-            .selection_spans(r.start, r.end)
-            .into_iter()
-            .map(|(line, x0, x1)| {
-                to_bounds(FlowRect::new(
-                    origin_x + x0,
-                    origin_y + line as f32 * lh,
-                    (x1 - x0).max(1.0),
-                    lh,
-                ))
-            })
-            .collect()
-    }
-
-    /// Paint the focused caption slot's selection highlight, IME preedit underline, and blinking caret.
-    pub(crate) fn caption_selection_elements(
-        &self,
-        layout: &FlowLayout,
-        viewport: PageViewport,
-        palette: &Palette,
-        caret_alpha: f32,
-    ) -> Vec<AnyElement> {
-        let Some(ed) = self.caption_editor.as_ref() else {
-            return Vec::new();
-        };
-        let Some(block) = layout.block(&ed.block_id) else {
-            return Vec::new();
-        };
-        let Some(slot) = block.body.caption_slot.as_ref() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let slot_world = slot.rect.translated(block.x, block.y);
-        if !viewport.intersects(&slot_world) {
-            return out;
-        }
-        let placed = |r: &FlowRect| {
-            let loc = viewport.to_local(r);
-            div()
-                .absolute()
-                .left(px(loc.x))
-                .top(px(loc.y))
-                .w(px(loc.w))
-                .h(px(loc.h))
-        };
-        out.push(
-            placed(&slot_world)
-                .snapshot("page.caption_focus", Some(PAGE_SURFACE_ID))
-                .snapshot_focused(true)
-                .snapshot_text(ed.input.display_text())
-                .into_any_element(),
-        );
-
-        let (sel, _) = ed.input.shown_selection();
-        let lh = slot.layout.line_height.max(22.0);
-        let text_world_x = block.x + slot.text_origin.0;
-        let text_world_y = block.y + slot.text_origin.1;
-
-        if !slot.is_placeholder && sel.start < sel.end {
-            for (line, x0, x1) in slot.layout.selection_spans(sel.start, sel.end) {
-                let r = FlowRect::new(
-                    text_world_x + x0,
-                    text_world_y + line as f32 * lh,
-                    (x1 - x0).max(1.0),
-                    lh,
-                );
-                if viewport.intersects(&r) {
-                    out.push(
-                        placed(&r)
-                            .bg(palette.brand.opacity(0.22))
-                            .into_any_element(),
-                    );
-                }
-            }
-        }
-
-        if let Some(marked) = ed.input.marked_range()
-            && !slot.is_placeholder
-        {
-            for (line, x0, x1) in slot.layout.selection_spans(marked.start, marked.end) {
-                let r = FlowRect::new(
-                    text_world_x + x0,
-                    text_world_y + (line + 1) as f32 * lh - 2.0,
-                    (x1 - x0).max(1.0),
-                    1.5,
-                );
-                if viewport.intersects(&r) {
-                    out.push(placed(&r).bg(palette.brand).into_any_element());
-                }
-            }
-        }
-
-        if sel.start == sel.end && caret_alpha > 0.01 {
-            let (cx, line) = if slot.is_placeholder {
-                slot.layout.caret(0)
-            } else {
-                slot.layout.caret(sel.end)
-            };
-            let caret_h = 16.0_f32.min(lh);
-            let caret_world = FlowRect::new(
-                text_world_x + cx,
-                text_world_y + line as f32 * lh + (lh - caret_h) * 0.5,
-                1.5,
-                caret_h,
-            );
-            if viewport.intersects(&caret_world) {
-                out.push(
-                    placed(&caret_world)
-                        .bg(palette.brand.opacity(caret_alpha))
-                        .snapshot("page.caption_caret", Some(PAGE_SURFACE_ID))
-                        .into_any_element(),
-                );
-            }
-        }
-
-        out
     }
 }

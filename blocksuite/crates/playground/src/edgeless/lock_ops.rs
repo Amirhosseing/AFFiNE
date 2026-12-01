@@ -7,276 +7,16 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use blocksuite_playground_doc::{
-    DocResult,
-    fractional_index::generate_n_keys_between,
-    read::{BlockContent, NoteDisplayMode, PageSnapshot, SurfaceElementKind},
-    session::PageDocSession,
-};
+use blocksuite_playground_doc::read::{BlockContent, PageSnapshot, SurfaceElementKind};
 use ui::Context;
 use y_octo::{Any, SessionValue};
 
 use crate::PlaygroundView;
 
-use super::{SpatialItemInfo, SpatialItemKind, WorldRect, next_index_after, next_spatial_index};
-
-#[derive(Clone, Debug)]
-pub(super) struct UngroupChildUpdate {
-    pub id: String,
-    pub is_block: bool,
-    pub surface_id: Option<String>,
-    pub new_index: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct UngroupPlan {
-    pub group_surface_id: String,
-    pub group_id: String,
-    pub parent_group: Option<(String, String)>,
-    pub ordered_children: Vec<UngroupChildUpdate>,
-}
-
-#[derive(Clone)]
-struct SpatialIndexEntry {
-    id: String,
-    index: String,
-    is_block: bool,
-    surface_id: Option<String>,
-    seq: usize,
-}
-
-fn build_ungroup_indexes(
-    count: usize,
-    before_index: Option<&str>,
-    after_index: Option<&str>,
-    fallback_anchor: &str,
-) -> Vec<String> {
-    if count == 0 {
-        return Vec::new();
-    }
-    generate_n_keys_between(before_index, after_index, count)
-        .or_else(|_| generate_n_keys_between(before_index, None, count))
-        .or_else(|_| generate_n_keys_between(Some(fallback_anchor), None, count))
-        .or_else(|_| generate_n_keys_between(None, None, count))
-        .unwrap_or_default()
-}
-
-pub(super) fn collect_direct_parent_groups(
-    snapshot: &PageSnapshot,
-) -> HashMap<String, (String, String)> {
-    let mut map = HashMap::new();
-    let Some(root) = snapshot.root.as_ref() else {
-        return map;
-    };
-    for node in root.walk() {
-        let BlockContent::Surface { elements, .. } = &node.content else {
-            continue;
-        };
-        for el in elements {
-            if let SurfaceElementKind::Group { children, .. } = &el.kind {
-                for cid in children {
-                    map.insert(cid.clone(), (node.id.clone(), el.id.clone()));
-                }
-            }
-        }
-    }
-    map
-}
-
-pub(super) fn plan_ungroup_operation(
-    snapshot: &PageSnapshot,
-    group_id: &str,
-    direct_parent_group: &HashMap<String, (String, String)>,
-) -> Option<UngroupPlan> {
-    let root = snapshot.root.as_ref()?;
-    let (group_sid, group_el) = super::find_surface_element(snapshot, group_id)?;
-    let SurfaceElementKind::Group { children, .. } = &group_el.kind else {
-        return None;
-    };
-
-    let mut entries_by_id: HashMap<String, SpatialIndexEntry> = HashMap::new();
-    let mut all_entries: Vec<SpatialIndexEntry> = Vec::new();
-    let mut mindmap_members: HashSet<String> = HashSet::new();
-    let mut seq = 0usize;
-
-    let mut push_block = |node: &blocksuite_playground_doc::read::BlockNode| {
-        let idx = node
-            .props
-            .get("prop:index")
-            .and_then(|v| v.as_str())
-            .unwrap_or("a0")
-            .to_string();
-        let entry = SpatialIndexEntry {
-            id: node.id.clone(),
-            index: idx,
-            is_block: true,
-            surface_id: None,
-            seq,
-        };
-        seq += 1;
-        entries_by_id.insert(entry.id.clone(), entry.clone());
-        all_entries.push(entry);
-    };
-
-    for child in &root.children {
-        match &child.content {
-            BlockContent::Note { display_mode, .. }
-                if *display_mode != NoteDisplayMode::DocOnly =>
-            {
-                push_block(child);
-            }
-            BlockContent::Frame { .. } | BlockContent::EdgelessText { .. } => {
-                push_block(child);
-            }
-            BlockContent::Surface { .. } => {
-                for sc in &child.children {
-                    match &sc.content {
-                        BlockContent::Frame { .. }
-                        | BlockContent::EdgelessText { .. }
-                        | BlockContent::Image { .. }
-                        | BlockContent::Attachment { .. }
-                        | BlockContent::Bookmark { .. }
-                        | BlockContent::ExternalEmbed { .. }
-                        | BlockContent::SurfaceRef { .. }
-                        | BlockContent::Latex { .. } => push_block(sc),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for child in &root.children {
-        if let BlockContent::Surface { elements, .. } = &child.content {
-            for el in elements {
-                if matches!(el.kind, SurfaceElementKind::Unknown { .. }) {
-                    continue;
-                }
-                if let SurfaceElementKind::Mindmap(mm) = &el.kind {
-                    for nid in mm.nodes.keys() {
-                        mindmap_members.insert(nid.clone());
-                    }
-                }
-                let entry = SpatialIndexEntry {
-                    id: el.id.clone(),
-                    index: el.index.clone(),
-                    is_block: false,
-                    surface_id: Some(child.id.clone()),
-                    seq,
-                };
-                seq += 1;
-                entries_by_id.insert(entry.id.clone(), entry.clone());
-                all_entries.push(entry);
-            }
-        }
-    }
-
-    let mut ordered_entries: Vec<SpatialIndexEntry> = children
-        .iter()
-        .filter_map(|cid| entries_by_id.get(cid).cloned())
-        .collect();
-    ordered_entries.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.seq.cmp(&b.seq)));
-
-    let parent_group = direct_parent_group.get(group_id).cloned();
-    let mut siblings: Vec<SpatialIndexEntry> = if let Some((_, ref pgid)) = parent_group {
-        super::find_surface_element(snapshot, pgid)
-            .and_then(|(_, pel)| match &pel.kind {
-                SurfaceElementKind::Group { children: pc, .. } => Some(
-                    pc.iter()
-                        .filter_map(|cid| entries_by_id.get(cid).cloned())
-                        .collect::<Vec<_>>(),
-                ),
-                _ => None,
-            })
-            .unwrap_or_default()
-    } else {
-        all_entries
-            .into_iter()
-            .filter(|e| {
-                !direct_parent_group.contains_key(&e.id) && !mindmap_members.contains(&e.id)
-            })
-            .collect()
-    };
-    siblings.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.seq.cmp(&b.seq)));
-
-    let group_pos = siblings.iter().position(|s| s.id == group_id);
-    let before_sibling_index = group_pos
-        .and_then(|p| p.checked_sub(1))
-        .and_then(|i| siblings.get(i))
-        .map(|s| s.index.as_str());
-    let after_sibling_index = group_pos
-        .and_then(|p| siblings.get(p + 1))
-        .map(|s| s.index.as_str());
-    let next_indexes = build_ungroup_indexes(
-        ordered_entries.len(),
-        before_sibling_index,
-        after_sibling_index,
-        &group_el.index,
-    );
-
-    let ordered_children = ordered_entries
-        .into_iter()
-        .enumerate()
-        .map(|(idx, e)| {
-            let new_index = next_indexes
-                .get(idx)
-                .filter(|ni| ni.as_str() != e.index.as_str())
-                .cloned();
-            UngroupChildUpdate {
-                id: e.id,
-                is_block: e.is_block,
-                surface_id: e.surface_id,
-                new_index,
-            }
-        })
-        .collect();
-
-    Some(UngroupPlan {
-        group_surface_id: group_sid.to_string(),
-        group_id: group_id.to_string(),
-        parent_group,
-        ordered_children,
-    })
-}
-
-pub(super) fn apply_ungroup_plan(
-    page: &mut PageDocSession,
-    plan: &UngroupPlan,
-    now_ms: u64,
-) -> DocResult<()> {
-    let child_ids: Vec<String> = plan.ordered_children.iter().map(|c| c.id.clone()).collect();
-    if let Some((psid, pgid)) = &plan.parent_group {
-        page.update_group_children_delta(
-            psid,
-            pgid,
-            &child_ids,
-            std::slice::from_ref(&plan.group_id),
-            now_ms,
-        )?;
-    }
-    for child in &plan.ordered_children {
-        if let Some(new_idx) = &child.new_index {
-            if child.is_block {
-                page.set_block_prop(
-                    &child.id,
-                    "prop:index",
-                    SessionValue::Any(Any::String(new_idx.clone())),
-                    now_ms,
-                )?;
-            } else if let Some(csid) = &child.surface_id {
-                page.set_surface_element_field(
-                    csid,
-                    &child.id,
-                    "index",
-                    SessionValue::Any(Any::String(new_idx.clone())),
-                    now_ms,
-                )?;
-            }
-        }
-    }
-    page.remove_surface_element(&plan.group_surface_id, &plan.group_id, now_ms)?;
-    Ok(())
-}
+use super::{
+    SpatialItemInfo, SpatialItemKind, WorldRect, next_index_after, next_spatial_index,
+    ungroup_ops::{apply_ungroup_plan, plan_batch_ungroup_operations},
+};
 
 fn find_locked_ancestor_group(
     snapshot: &PageSnapshot,
@@ -426,7 +166,7 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         let mut next_selection: BTreeSet<String> = self.edgeless.authoring.selection.clone();
-        let mut ungroup_plans: Vec<UngroupPlan> = Vec::new();
+        let mut ungroup_group_ids: Vec<String> = Vec::new();
         let mut ungrouped_ids: BTreeSet<String> = BTreeSet::new();
         let mut unlock_blocks: Vec<String> = Vec::new();
         let mut unlock_surface: Vec<(String, String)> = Vec::new();
@@ -437,28 +177,17 @@ impl PlaygroundView {
                 && let Some((_, el)) = super::find_surface_element(snapshot, id)
                 && matches!(el.kind, SurfaceElementKind::Group { .. })
             {
-                if ungrouped_ids.insert(id.clone())
-                    && let Some(plan) = plan_ungroup_operation(snapshot, id, direct_parent_group)
-                {
+                if ungrouped_ids.insert(id.clone()) {
                     next_selection.remove(id);
-                    for child in &plan.ordered_children {
-                        next_selection.insert(child.id.clone());
-                    }
-                    ungroup_plans.push(plan);
+                    ungroup_group_ids.push(id.clone());
                 }
             } else if let Some(locked_gid) =
                 find_locked_ancestor_group(snapshot, id, direct_parent_group)
             {
                 next_selection.remove(id);
                 next_selection.remove(&locked_gid);
-                if ungrouped_ids.insert(locked_gid.clone())
-                    && let Some(plan) =
-                        plan_ungroup_operation(snapshot, &locked_gid, direct_parent_group)
-                {
-                    for child in &plan.ordered_children {
-                        next_selection.insert(child.id.clone());
-                    }
-                    ungroup_plans.push(plan);
+                if ungrouped_ids.insert(locked_gid.clone()) {
+                    ungroup_group_ids.push(locked_gid);
                 }
                 if *is_block {
                     if snapshot
@@ -482,6 +211,14 @@ impl PlaygroundView {
                     unlocked_mindmap_nodes.extend(mm.nodes.keys().cloned());
                 }
                 unlock_surface.push((sid.clone(), id.clone()));
+            }
+        }
+        let ungroup_plans =
+            plan_batch_ungroup_operations(snapshot, &ungroup_group_ids, direct_parent_group);
+        for plan in &ungroup_plans {
+            next_selection.remove(&plan.group_id);
+            for child in &plan.ordered_children {
+                next_selection.insert(child.id.clone());
             }
         }
 

@@ -3,7 +3,7 @@
 //! drag connects to an existing hovered item or creates a cloned Shape at the drop point.
 
 use blocksuite_playground_doc::{
-    read::{ColorValue, ShapeStyle, ShapeType, StrokeStyle, SurfaceElementKind},
+    read::{ColorValue, ConnectorMode, ShapeStyle, ShapeType, StrokeStyle, SurfaceElementKind},
     schema::{ConnectorEndpointSpec, SurfaceElementSpec},
     session::PageDocSession,
 };
@@ -13,7 +13,7 @@ use y_octo::{AHashMap, Any, SessionValue};
 use crate::PlaygroundView;
 
 use super::{
-    QuickConnectDirection, WorldRect, cloned_shape_world_rect, find_surface_element,
+    QuickConnectDirection, WorldRect, cloned_shape_world_rect_avoiding, find_surface_element,
     next_index_after, next_spatial_index,
 };
 
@@ -47,6 +47,209 @@ fn stroke_style_wire(st: StrokeStyle) -> &'static str {
 }
 
 impl PlaygroundView {
+    /// Update quick-connect arrow hover state and schedule the deterministic `300ms` ghost preview wakeup.
+    pub(super) fn update_quick_connect_hover(
+        &mut self,
+        over_toolbar: bool,
+        position: ui::Point<ui::Pixels>,
+        vp_origin: ui::Point<ui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let next_qc_hover = if !over_toolbar
+            && !self.is_edgeless_write_readonly()
+            && self.edgeless.authoring.gesture.is_none()
+            && self.edgeless.authoring.inline_edit.is_none()
+            && self.edgeless.authoring.tool == super::EdgelessTool::Select
+            && let Some(single) = self.edgeless.authoring.single_selected()
+        {
+            super::hit_test_auto_complete_arrow(single, position, vp_origin, self.edgeless.camera)
+                .map(|dir| (single.id.clone(), dir))
+        } else {
+            None
+        };
+        let qc_changed = match (&self.edgeless.authoring.quick_connect_hover, next_qc_hover) {
+            (Some(cur), Some((ref id, dir))) if cur.source_id == *id && cur.direction == dir => {
+                false
+            }
+            (_, Some((source_id, direction))) => {
+                let now_ms = self.now_ms(cx);
+                self.edgeless.authoring.last_frame_now_ms = now_ms;
+                self.edgeless.authoring.quick_connect_hover = Some(super::QuickConnectHoverState {
+                    source_id: source_id.clone(),
+                    direction,
+                    hovered_since_ms: now_ms,
+                });
+                self.edgeless_runtime.quick_connect_hover_gen = self
+                    .edgeless_runtime
+                    .quick_connect_hover_gen
+                    .wrapping_add(1);
+                let hover_gen = self.edgeless_runtime.quick_connect_hover_gen;
+                let delay =
+                    std::time::Duration::from_millis(super::QUICK_CONNECT_GHOST_DELAY_MS as u64);
+                self.edgeless_runtime.quick_connect_hover_timer =
+                    Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.edgeless_runtime.quick_connect_hover_gen == hover_gen
+                                && view
+                                    .edgeless
+                                    .authoring
+                                    .quick_connect_hover
+                                    .as_ref()
+                                    .is_some_and(|h| {
+                                        h.source_id == source_id && h.direction == direction
+                                    })
+                            {
+                                view.edgeless.authoring.last_frame_now_ms = view.now_ms(cx);
+                                cx.notify();
+                            }
+                        });
+                    }));
+                true
+            }
+            (Some(_), None) => {
+                self.edgeless_runtime.quick_connect_hover_gen = self
+                    .edgeless_runtime
+                    .quick_connect_hover_gen
+                    .wrapping_add(1);
+                self.edgeless_runtime.quick_connect_hover_timer = None;
+                self.edgeless.authoring.quick_connect_hover = None;
+                true
+            }
+            (None, None) => false,
+        };
+        if qc_changed {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn collect_drag_initials(&self) -> Vec<super::DragItemInitial> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let ids = self.expand_selection_with_containers(&self.edgeless.authoring.selection);
+        let mut out = Vec::new();
+        for item in self.edgeless.authoring.painted_items.iter() {
+            if !ids.contains(&item.id) || item.locked {
+                continue;
+            }
+            let mut points = None;
+            let mut connector_source = None;
+            let mut connector_target = None;
+            let mut connector_label_xywh = None;
+            if let Some((_, el)) = find_surface_element(snapshot, &item.id) {
+                match &el.kind {
+                    SurfaceElementKind::Brush(s) | SurfaceElementKind::Highlighter(s) => {
+                        points = Some(
+                            s.points
+                                .iter()
+                                .map(|p| {
+                                    if s.simulated_pressure {
+                                        vec![p[0], p[1]]
+                                    } else {
+                                        vec![p[0], p[1], p[2]]
+                                    }
+                                })
+                                .collect(),
+                        );
+                    }
+                    SurfaceElementKind::Connector(c) => {
+                        connector_source = Some((c.source.id.clone(), c.source.position));
+                        connector_target = Some((c.target.id.clone(), c.target.position));
+                        connector_label_xywh = c.label_xywh;
+                    }
+                    _ => {}
+                }
+            }
+            out.push(super::DragItemInitial {
+                id: item.id.clone(),
+                kind: item.kind,
+                surface_id: item.surface_id.clone(),
+                rect: item.rect,
+                rotate_deg: item.rotate_deg,
+                points,
+                connector_source,
+                connector_target,
+                connector_label_xywh,
+            });
+        }
+        out
+    }
+
+    /// Click a left/right `+` arrow on a selected Note: creates an adjacent Note at `MAIN_GAP`
+    /// in one atomic undo step and selects it.
+    pub fn edgeless_quick_connect_note_click(
+        &mut self,
+        source_id: &str,
+        direction: QuickConnectDirection,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if self.is_edgeless_write_readonly() {
+            return None;
+        }
+        let source_item = self
+            .edgeless
+            .authoring
+            .painted_items
+            .iter()
+            .find(|i| i.id == source_id && i.kind == super::SpatialItemKind::Note)?
+            .clone();
+        if source_item.locked {
+            return None;
+        }
+        let target_rect = cloned_shape_world_rect_avoiding(
+            source_item.rect,
+            direction,
+            source_id,
+            &self.edgeless.authoring.painted_items,
+        );
+        let snapshot = self.snapshot.clone()?;
+        let root_id = snapshot.root.as_ref()?.id.clone();
+        let next_idx = next_spatial_index(&snapshot).ok()?;
+        let cid = self.page()?.client_id();
+        let note_id = self.edgeless.authoring.next_id("note", cid);
+        let para_id = self.edgeless.authoring.next_id("para", cid);
+        let xywh = [
+            target_rect.x as f64,
+            target_rect.y as f64,
+            target_rect.w as f64,
+            target_rect.h as f64,
+        ];
+        let note_id_clone = note_id.clone();
+        let now_ms = self.now_ms(cx) as u64;
+        let commit = self.page_mut().ok().and_then(|page| {
+            page.structural_edit(now_ms, move |page| {
+                page.add_block(
+                    &note_id_clone,
+                    blocksuite_playground_doc::schema::BlockSpec::Note {
+                        xywh: Some(PageDocSession::format_xywh(xywh)),
+                    },
+                    Some(&root_id),
+                    None,
+                    now_ms,
+                )?;
+                page.set_block_index(&note_id_clone, &next_idx, now_ms)?;
+                page.add_block(
+                    &para_id,
+                    blocksuite_playground_doc::schema::BlockSpec::Paragraph {
+                        text: String::new(),
+                        paragraph_type: blocksuite_playground_doc::schema::ParagraphType::Text,
+                    },
+                    Some(&note_id_clone),
+                    None,
+                    now_ms,
+                )?;
+                Ok(())
+            })
+            .ok()
+            .flatten()
+        })?;
+        self.did_edgeless_doc_commit(commit, cx);
+        self.edgeless.authoring.selection.clear();
+        self.edgeless.authoring.selection.insert(note_id.clone());
+        Some(note_id)
+    }
+
     /// Click an `auto-complete` arrow on `source_id` in `direction`:
     /// clones the shape in that direction and attaches a Connector in one atomic undo step.
     pub fn edgeless_quick_connect_click(
@@ -68,7 +271,12 @@ impl PlaygroundView {
         if source_item.locked || source_item.in_mindmap {
             return None;
         }
-        let target_rect = cloned_shape_world_rect(source_item.rect, direction);
+        let target_rect = cloned_shape_world_rect_avoiding(
+            source_item.rect,
+            direction,
+            source_id,
+            &self.edgeless.authoring.painted_items,
+        );
         self.edgeless_quick_connect_clone_at(
             source_id,
             source_item.surface_id.as_deref()?,
@@ -129,11 +337,9 @@ impl PlaygroundView {
             let seed = ((cid as i32).wrapping_mul(29)
                 ^ (self.edgeless.authoring.next_id_seq as i32 + 29).wrapping_mul(41))
                 | 1;
-            let mode = self.edgeless.authoring.connector_mode as i32;
+            let mode = ConnectorMode::Orthogonal as i32;
             let sid = source_surface_id.to_string();
             let src_id = source_id.to_string();
-            let src_port = direction.source_port();
-            let dst_port = target_port.unwrap_or(direction.target_port());
             let conn_id_clone = conn_id.clone();
             let now_ms = self.now_ms(cx) as u64;
             let commit = self.page_mut().ok().and_then(|page| {
@@ -145,8 +351,8 @@ impl PlaygroundView {
                         SurfaceElementSpec::Connector {
                             mode,
                             seed,
-                            source: ConnectorEndpointSpec::element(src_id.clone(), Some(src_port)),
-                            target: ConnectorEndpointSpec::element(tid.clone(), Some(dst_port)),
+                            source: ConnectorEndpointSpec::element(src_id.clone(), None),
+                            target: ConnectorEndpointSpec::element(tid.clone(), target_port),
                             text: None,
                             label_xywh: None,
                         },
@@ -212,7 +418,8 @@ impl PlaygroundView {
             ^ (self.edgeless.authoring.next_id_seq as i32 + 19).wrapping_mul(31))
             | 1;
         let conn_seed = shape_seed.wrapping_add(7) | 1;
-        let mode = self.edgeless.authoring.connector_mode as i32;
+        let mode = ConnectorMode::Orthogonal as i32;
+        let _ = direction;
         let sid = surface_id.to_string();
         let src_id = source_id.to_string();
         let new_shape_clone = new_shape_id.clone();
@@ -288,14 +495,8 @@ impl PlaygroundView {
                     SurfaceElementSpec::Connector {
                         mode,
                         seed: conn_seed,
-                        source: ConnectorEndpointSpec::element(
-                            src_id.clone(),
-                            Some(direction.source_port()),
-                        ),
-                        target: ConnectorEndpointSpec::element(
-                            new_shape_clone.clone(),
-                            Some(direction.target_port()),
-                        ),
+                        source: ConnectorEndpointSpec::element(src_id.clone(), None),
+                        target: ConnectorEndpointSpec::element(new_shape_clone.clone(), None),
                         text: None,
                         label_xywh: None,
                     },

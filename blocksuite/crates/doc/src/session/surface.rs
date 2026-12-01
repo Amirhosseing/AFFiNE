@@ -105,7 +105,7 @@ impl PageDocSession {
                         && matches!(
                             v,
                             SessionValue::Any(Any::String(f))
-                                if f == "affine:frame" || f == "affine:edgeless-text"
+                                if is_surface_parented_flavour(f)
                         )
                 })
             });
@@ -154,7 +154,7 @@ impl PageDocSession {
                         && matches!(
                             v,
                             SessionValue::Any(Any::String(f))
-                                if f == "affine:frame" || f == "affine:edgeless-text"
+                                if is_surface_parented_flavour(f)
                         )
                 });
                 let note_id = write_pasted_block_subtree(page, &blocks_target, note)?;
@@ -737,49 +737,24 @@ impl PageDocSession {
             Ok(())
         })
     }
+}
 
-    /// Update `prop:xywh` on a spatial block (`affine:note`, `affine:frame`, `affine:edgeless-text`).
-    pub fn set_block_xywh(
-        &mut self,
-        block_id: &str,
-        xywh: [f64; 4],
-        now_ms: u64,
-    ) -> DocResult<PageCommit> {
-        self.set_block_prop(
-            block_id,
-            "prop:xywh",
-            SessionValue::Any(Any::String(Self::format_xywh(xywh))),
-            now_ms,
-        )
-    }
-
-    /// Update `prop:index` on a spatial block.
-    pub fn set_block_index(
-        &mut self,
-        block_id: &str,
-        index: &str,
-        now_ms: u64,
-    ) -> DocResult<PageCommit> {
-        self.set_block_prop(
-            block_id,
-            "prop:index",
-            SessionValue::Any(Any::String(index.to_string())),
-            now_ms,
-        )
-    }
-
-    /// Update `prop:rotate` on a spatial block (e.g. `affine:edgeless-text`).
-    pub fn set_block_rotate(
-        &mut self,
-        block_id: &str,
-        rotate: f64,
-        now_ms: u64,
-    ) -> DocResult<PageCommit> {
-        self.set_block_prop(
-            block_id,
-            "prop:rotate",
-            SessionValue::Any(Any::Float64(rotate.into())),
-            now_ms,
-        )
-    }
+fn is_surface_parented_flavour(flavour: &str) -> bool {
+    matches!(
+        flavour,
+        "affine:frame"
+            | "affine:edgeless-text"
+            | "affine:image"
+            | "affine:attachment"
+            | "affine:bookmark"
+            | "affine:embed-linked-doc"
+            | "affine:embed-synced-doc"
+            | "affine:embed-youtube"
+            | "affine:embed-figma"
+            | "affine:embed-github"
+            | "affine:embed-loom"
+            | "affine:embed-iframe"
+            | "affine:embed-html"
+            | "affine:embed-web"
+    )
 }

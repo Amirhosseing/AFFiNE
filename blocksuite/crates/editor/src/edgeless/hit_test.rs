@@ -9,10 +9,10 @@ use blocksuite_playground_doc::read::ConnectorMode;
 use ui::{CursorStyle, Pixels, Point, point, px};
 
 use super::{
-    EdgelessCamera, EdgelessInlineEdit, EdgelessLabelEditor, EdgelessTool, ResizeMode, ShapePreset,
-    WorldRect, constrain_shift_drag, distance_to_polyline, edgeless_handle_cursor,
-    point_in_rotated_rect, resized_rect_constrained, rotate_point_around,
-    snap_connector_port_on_items,
+    EdgelessCamera, EdgelessGesture, EdgelessInlineEdit, EdgelessLabelEditor, EdgelessTool,
+    LiveGeomOverride, ResizeMode, ShapePreset, WorldRect, constrain_shift_drag,
+    distance_to_polyline, edgeless_handle_cursor, point_in_rotated_rect, resized_rect_constrained,
+    rotate_point_around, snap_connector_port_on_items,
 };
 
 /// Interactive handle on the current Edgeless selection box.
@@ -98,125 +98,6 @@ pub struct SpatialItemInfo {
     pub in_mindmap: bool,
 }
 
-/// Target of an inline UTF-16 + IME label editor on the Edgeless canvas.
-
-#[derive(Clone, Debug)]
-pub struct DragItemInitial {
-    pub id: String,
-    pub kind: SpatialItemKind,
-    pub surface_id: Option<String>,
-    pub rect: WorldRect,
-    pub rotate_deg: f32,
-    pub points: Option<Vec<Vec<f64>>>,
-    pub connector_source: Option<(Option<String>, Option<[f64; 2]>)>,
-    pub connector_target: Option<(Option<String>, Option<[f64; 2]>)>,
-    pub connector_label_xywh: Option<[f64; 4]>,
-}
-
-/// Active pointer gesture on the Edgeless canvas.
-#[derive(Clone, Debug)]
-pub enum EdgelessGesture {
-    Pan {
-        start_screen: Point<Pixels>,
-        last_screen: Point<Pixels>,
-        moved: bool,
-    },
-    Marquee {
-        start_world: (f32, f32),
-        current_world: (f32, f32),
-    },
-    DragSelection {
-        start_world: (f32, f32),
-        current_world: (f32, f32),
-        initial: Vec<DragItemInitial>,
-        shift: bool,
-        alt_clone: bool,
-        pending_dblclick: Option<(String, (f32, f32))>,
-    },
-    ResizeSelection {
-        handle: HandleKind,
-        start_world: (f32, f32),
-        current_world: (f32, f32),
-        initial_box: WorldRect,
-        initial: Vec<DragItemInitial>,
-        shift: bool,
-        rotate_deg: f32,
-    },
-    RotateSelection {
-        id: String,
-        surface_id: Option<String>,
-        is_block: bool,
-        center_world: (f32, f32),
-        start_angle: f64,
-        initial_rotate: f64,
-        current_rotate: f64,
-    },
-    CreateShape {
-        shape_type: ShapePreset,
-        start_world: (f32, f32),
-        current_world: (f32, f32),
-        shift: bool,
-    },
-    CreateFrame {
-        start_world: (f32, f32),
-        current_world: (f32, f32),
-    },
-    CreateNote {
-        start_world: (f32, f32),
-        current_world: (f32, f32),
-    },
-    CreateConnector {
-        mode: ConnectorMode,
-        source_id: Option<String>,
-        source_port: Option<[f64; 2]>,
-        source_world: (f32, f32),
-        current_world: (f32, f32),
-        target_id: Option<String>,
-        target_port: Option<[f64; 2]>,
-        target_world: Option<(f32, f32)>,
-    },
-    DragConnectorEndpoint {
-        id: String,
-        surface_id: String,
-        is_start: bool,
-        mode: ConnectorMode,
-        fixed_id: Option<String>,
-        fixed_port: Option<[f64; 2]>,
-        fixed_world: (f32, f32),
-        current_world: (f32, f32),
-        snap_id: Option<String>,
-        snap_port: Option<[f64; 2]>,
-        snap_world: Option<(f32, f32)>,
-    },
-    DrawStroke {
-        highlighter: bool,
-        points_world: Vec<(f64, f64)>,
-    },
-    QuickConnect {
-        source_id: String,
-        source_surface_id: String,
-        direction: super::QuickConnectDirection,
-        source_world: (f32, f32),
-        start_screen: Point<Pixels>,
-        current_world: (f32, f32),
-        target_id: Option<String>,
-        target_port: Option<[f64; 2]>,
-        target_world: Option<(f32, f32)>,
-        dragged: bool,
-    },
-    SelectLabelText {
-        anchor_utf16: usize,
-    },
-}
-
-/// Live geometry override applied during an active drag/resize/rotate gesture before commit.
-#[derive(Clone, Copy, Debug)]
-pub struct LiveGeomOverride {
-    pub rect: WorldRect,
-    pub rotate_deg: Option<f32>,
-    pub delta: (f32, f32),
-}
-
 /// Interactive authoring state owned by `EdgelessCanvasState`.
 pub struct EdgelessAuthoringState {
     pub tool: EdgelessTool,
@@ -231,6 +112,9 @@ pub struct EdgelessAuthoringState {
     pub custom_color_hex: String,
     pub custom_color_editing: bool,
     pub hovered_note_slice: Option<(String, usize)>,
+    pub quick_connect_hover: Option<super::QuickConnectHoverState>,
+    pub toolbar_hitboxes: Vec<crate::block_flow::FlowRect>,
+    pub last_frame_now_ms: f64,
     pub selection: BTreeSet<String>,
     pub gesture: Option<EdgelessGesture>,
     pub inline_edit: Option<EdgelessInlineEdit>,
@@ -256,6 +140,9 @@ impl Default for EdgelessAuthoringState {
             custom_color_hex: String::new(),
             custom_color_editing: false,
             hovered_note_slice: None,
+            quick_connect_hover: None,
+            toolbar_hitboxes: Vec::new(),
+            last_frame_now_ms: 0.0,
             selection: BTreeSet::new(),
             gesture: None,
             inline_edit: None,
@@ -526,6 +413,16 @@ impl EdgelessAuthoringState {
         mode.unwrap_or(ResizeMode::None)
     }
 
+    /// True when `screen_pt` (window coordinates) lies inside the floating element toolbar or
+    /// any open sub-popover/color-picker hitbox.
+    pub fn point_in_toolbar(&self, screen_pt: Point<Pixels>, vp_origin: Point<Pixels>) -> bool {
+        let vx = f32::from(screen_pt.x) - f32::from(vp_origin.x);
+        let vy = f32::from(screen_pt.y) - f32::from(vp_origin.y);
+        self.toolbar_hitboxes
+            .iter()
+            .any(|r| vx >= r.x && vx <= r.right() && vy >= r.y && vy <= r.bottom())
+    }
+
     /// Resolve the active hover or gesture cursor for the Edgeless canvas at `screen_pt`.
     pub fn cursor_for_pointer(
         &self,
@@ -536,6 +433,9 @@ impl EdgelessAuthoringState {
         camera: EdgelessCamera,
         readonly: bool,
     ) -> Option<CursorStyle> {
+        if self.gesture.is_none() && self.point_in_toolbar(screen_pt, vp_origin) {
+            return Some(CursorStyle::Arrow);
+        }
         if let Some(gesture) = &self.gesture {
             return match gesture {
                 EdgelessGesture::ResizeSelection {
@@ -558,6 +458,12 @@ impl EdgelessAuthoringState {
             return Some(CursorStyle::OpenHand);
         }
         if self.tool == EdgelessTool::Select && self.inline_edit.is_none() {
+            if let Some(single) = self.single_selected()
+                && super::hit_test_auto_complete_arrow(single, screen_pt, vp_origin, camera)
+                    .is_some()
+            {
+                return Some(CursorStyle::PointingHand);
+            }
             if let Some(handle) = self.hit_test_handles(
                 screen_pt,
                 vp_origin,
@@ -609,17 +515,6 @@ impl EdgelessAuthoringState {
         } else {
             (px_s, py_s)
         };
-
-        // Rotation handle (24px above top-center for single rotatable item).
-        if let Some(single) = single
-            && single.kind.is_rotatable()
-        {
-            let rx = mx;
-            let ry = y0 - 24.0;
-            if (rx_pt - rx).hypot(ry_pt - ry) <= 10.0 {
-                return Some(HandleKind::Rotate);
-            }
-        }
 
         // Edgeless gfx 2x3 drag handle left of single selected block (matches overlay.rs clamp).
         if let Some(single) = single

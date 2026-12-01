@@ -283,9 +283,13 @@ impl PlaygroundView {
             self.edgeless.ensure_camera_initialized(&snapshot, vp_size);
         }
         let now_ms = self.now_ms(cx);
+        self.edgeless.authoring.last_frame_now_ms = now_ms;
         self.step_edgeless_fling(now_ms, window);
         self.step_edgeless_camera_transition(now_ms, vp_size, window);
 
+        self.edgeless
+            .caption_draft
+            .clone_from(&self.flow.caption_draft);
         let render_snapshot = self
             .preedit_snapshot()
             .map(Rc::new)
@@ -374,6 +378,7 @@ impl PlaygroundView {
             editing_selection,
             local_collapsed: Some(&self.flow.local_collapsed),
         };
+        self.edgeless.authoring.last_frame_now_ms = self.now_ms(cx);
         let layer = edgeless::build_edgeless_layer_prepared(
             &mut self.edgeless,
             prepared,
@@ -398,6 +403,8 @@ impl PlaygroundView {
             .absolute()
             .size_full()
         });
+        let caption_elements =
+            self.edgeless_caption_elements(window, palette, self.caret_blink_alpha(now_ms));
 
         div()
             .relative()
@@ -419,6 +426,9 @@ impl PlaygroundView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
+                    if this.edgeless_caption_mouse_down(event, window, cx) {
+                        return;
+                    }
                     if this.try_click_edgeless_note_latex(
                         f32::from(event.position.x),
                         f32::from(event.position.y),
@@ -440,6 +450,7 @@ impl PlaygroundView {
                 cx.listener(Self::on_edgeless_pan_start),
             )
             .child(layer)
+            .children(caption_elements)
             .children(input_overlay)
             .into_any_element()
     }

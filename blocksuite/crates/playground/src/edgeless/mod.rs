@@ -6,19 +6,27 @@ mod commit;
 mod connector_edit;
 mod copy_cut;
 #[cfg(test)]
+mod edgeless_canvas_media_tests;
+#[cfg(test)]
 mod edgeless_element_toolbar_tests;
 #[cfg(test)]
 mod edgeless_guards_tests;
 #[cfg(test)]
 mod edgeless_text_fontsize_tests;
 #[cfg(test)]
+mod edgeless_toolbar_actions_tests;
+#[cfg(test)]
 mod edgeless_toolbar_bounds_tests;
 #[cfg(test)]
 mod edgeless_toolbar_interop_tests;
 #[cfg(test)]
+mod edgeless_toolbar_polish_tests;
+#[cfg(test)]
 mod edgeless_toolbar_tests;
 mod element_toolbar;
+mod element_toolbar_actions;
 mod element_toolbar_color;
+mod element_toolbar_media_actions;
 mod gestures;
 mod group_ops;
 mod inline_edit;
@@ -31,8 +39,11 @@ pub(crate) mod paste_convert;
 mod quick_connect;
 mod remote_presence;
 mod shape_picker;
+mod ungroup_ops;
 
 pub use blocksuite_editor::edgeless::*;
+pub use element_toolbar_media_actions::DownloadedMedia;
+pub(crate) use element_toolbar_media_actions::EdgelessHostRuntime;
 
 pub(crate) use commands::find_surface_element;
 use commands::{

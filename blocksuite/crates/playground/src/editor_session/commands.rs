@@ -586,23 +586,6 @@ impl PlaygroundView {
         Ok(())
     }
 
-    pub(crate) fn hit_test_flow_layout(layout: &FlowLayout, x: f32, y: f32) -> Option<DocPoint> {
-        // Vertical distance from `y` to a block, `0.0` inside its rows.
-        let gap = |b: &FlowBlock| {
-            let r = b.rect();
-            (r.y - y).max(y - r.bottom()).max(0.0)
-        };
-        let block = layout
-            .blocks
-            .iter()
-            .filter(|b| b.editable())
-            .min_by(|a, b| gap(a).total_cmp(&gap(b)))?;
-        Some(DocPoint {
-            block_id: block.block_id.clone(),
-            caret: block.hit_text(x, y)?,
-        })
-    }
-
     pub(crate) fn editor_key_down(
         &mut self,
         e: &KeyDownEvent,
@@ -619,6 +602,14 @@ impl PlaygroundView {
             cx.notify();
         }
         if self.mode == crate::PlaygroundMode::Edgeless {
+            // A caption edited on the canvas owns every key; unhandled ones arrive as text.
+            if self.caption_editor.is_some() {
+                if self.caption_editor_key_down(e, w, cx) {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                }
+                return;
+            }
             if self.edgeless_key_down(e, w, cx) {
                 w.prevent_default();
                 cx.stop_propagation();
@@ -777,11 +768,5 @@ impl PlaygroundView {
         }
         w.prevent_default();
         cx.stop_propagation();
-    }
-    pub(crate) fn open_link_bar_from_toolbar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
-            return;
-        }
-        self.open_link_bar_shortcut(w, cx);
     }
 }
