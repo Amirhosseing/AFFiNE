@@ -514,7 +514,12 @@ impl Overlays {
                 }
             }
             OverlayEvent::ToggleBlockSubmenu(sub) => {
-                self.block_submenu = (self.block_submenu.as_ref() != Some(&sub)).then_some(sub);
+                if self.block_submenu.as_ref() == Some(&sub) {
+                    self.block_submenu = None;
+                } else {
+                    self.close_callout_icon_picker();
+                    self.block_submenu = Some(sub);
+                }
                 self.hovered_tooltip = None;
                 effects.redraw = true;
             }

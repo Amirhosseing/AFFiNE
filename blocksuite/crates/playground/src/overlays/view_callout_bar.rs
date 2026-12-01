@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    BlockMenuAction, BookmarkToolbarAction, CalloutAction, EquationTarget, OverlayEvent,
-    embed_view_kind_for_url, find_parent,
+    BlockMenuAction, BlockToolbarSubmenu, BookmarkToolbarAction, CalloutAction, EquationTarget,
+    OverlayEvent, embed_view_kind_for_url, find_parent,
 };
 
 impl PlaygroundView {
@@ -91,6 +91,46 @@ impl PlaygroundView {
                     cx.notify();
                 }
                 true
+            }
+            OverlayEvent::CalloutAction {
+                block_id,
+                action: CalloutAction::ToggleIconPicker,
+            } => {
+                let readonly = match self.mode {
+                    PlaygroundMode::Page => self.page_readonly,
+                    PlaygroundMode::Edgeless => self.edgeless_readonly,
+                };
+                if readonly
+                    || !self
+                        .active_overlay_target()
+                        .is_some_and(|(snapshot, layout, _)| {
+                            layout.block(block_id).is_some()
+                                && matches!(
+                                    snapshot.block(block_id).map(|block| &block.content),
+                                    Some(BlockContent::Callout { .. })
+                                )
+                        })
+                {
+                    return true;
+                }
+
+                if self.overlays.callout_icon_picker_is_open_for(block_id) {
+                    self.editor_focus.focus(window, cx);
+                } else if self.editor.selection.is_some() {
+                    self.clear_body_selection(window, cx);
+                }
+                self.overlays.toggle_callout_icon_picker(block_id.clone());
+                cx.notify();
+                true
+            }
+            OverlayEvent::ToggleBlockSubmenu(
+                BlockToolbarSubmenu::CalloutColor(block_id)
+                | BlockToolbarSubmenu::CalloutMore(block_id),
+            ) if self.overlays.callout_icon_picker_is_open_for(block_id) => {
+                if self.editor.block_selection.as_slice() != [block_id.as_str()] {
+                    self.set_block_selection(vec![block_id.clone()], false, window, cx);
+                }
+                false
             }
             OverlayEvent::CalloutAction {
                 block_id,
@@ -442,6 +482,361 @@ impl PlaygroundView {
                     cx,
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::{
+        read::BlockContent,
+        schema::{BlockSpec, ParagraphType},
+        session::PageDocSession,
+    };
+    use ui::{
+        Modifiers, Pixels, PlatformInput, PlatformWindow, Point, ScrollDelta, ScrollEvent,
+        ScrollSource, TouchEvent, TouchId, TouchPhase, point, px,
+    };
+
+    use crate::{
+        HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme,
+        block_flow::FormFactor,
+        overlays::{
+            ActiveSelection, OverlayEvent,
+            tests::{Session, element, open_with_options},
+        },
+        room_client::DocState,
+    };
+
+    const TRIGGER: &str = "page.block.callout.callout_icon";
+    const PICKER: &str = "overlay.callout_icon_picker";
+    const SEARCH: &str = "overlay.callout_icon_picker.search";
+
+    fn callout_page(width: u32, height: u32, options: PlaygroundOptions) -> Session {
+        let session = open_with_options(width, height, options);
+        let mut state = DocState::new("callout", 94).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Field notes", 1)
+            .unwrap();
+        let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+        for (id, parent, spec) in [
+            (
+                "root",
+                None,
+                BlockSpec::Page {
+                    title: "Field notes".into(),
+                },
+            ),
+            (
+                "note",
+                Some("root"),
+                BlockSpec::Note {
+                    xywh: Some("[0,0,800,600]".into()),
+                },
+            ),
+            (
+                "callout",
+                Some("note"),
+                BlockSpec::Callout {
+                    icon: "💡".into(),
+                    background_color: None,
+                },
+            ),
+            (
+                "body",
+                Some("callout"),
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "Review the launch checklist before sharing the update.".into(),
+                },
+            ),
+        ] {
+            page.add_block(id, spec, parent, None, 2).unwrap();
+        }
+        session.view(|view, cx| view.set_document(state, cx));
+        session
+    }
+
+    fn icon(session: &Session) -> String {
+        session.view(|view, _| {
+            let snapshot = view.page_snapshot().unwrap();
+            let BlockContent::Callout { icon, .. } = &snapshot.block("callout").unwrap().content
+            else {
+                unreachable!("expected a Callout");
+            };
+            icon.clone()
+        })
+    }
+
+    #[test]
+    fn clicking_callout_icon_clears_body_selection_and_hides_format_toolbar() {
+        let session = callout_page(900, 620, PlaygroundOptions::default());
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection {
+            block_id: "body".into(),
+            start_utf16: 0,
+            end_utf16: 6,
+        })));
+        let selected = session.settle();
+        assert!(selected.elements.contains_key("overlay.format_toolbar"));
+        let before = session.written();
+
+        session.click(&selected, TRIGGER);
+        let opened = session.frame();
+        assert!(opened.elements.contains_key(PICKER));
+        assert!(!opened.elements.contains_key("overlay.format_toolbar"));
+        assert!(!opened.elements.contains_key("page.selection"));
+        assert!(!opened.elements.contains_key("page.local_caret"));
+        assert!(element(&opened, SEARCH).focused);
+        assert!(session.view(|view, _| view.document_selection().is_none()));
+        assert_eq!(session.written(), before);
+
+        session.key("escape");
+        let closed = session.frame();
+        assert!(!closed.elements.contains_key(PICKER));
+        assert!(!closed.elements.contains_key("overlay.format_toolbar"));
+        assert!(!closed.elements.contains_key("page.local_caret"));
+    }
+
+    #[test]
+    fn callout_picker_search_scroll_and_icon_changes_use_one_undo_step_each() {
+        let session = callout_page(900, 620, PlaygroundOptions::default());
+        let before = session.written();
+        session.click(&session.settle(), TRIGGER);
+        let opened = session.frame();
+        let bounds = element(&opened, PICKER).bounds;
+        let first = "overlay.callout_icon_picker.item.0";
+        let rocket = "overlay.callout_icon_picker.item.8";
+        let last = "overlay.callout_icon_picker.item.73";
+        assert!(opened.elements.contains_key(first));
+        assert!(!opened.elements.contains_key(last));
+
+        session
+            .headless
+            .dispatch_input(PlatformInput::Scroll(ScrollEvent {
+                position: point(px(bounds.x + 25.0), px(bounds.y + 90.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-700.0))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            }));
+        assert!(session.frame().elements.contains_key(last));
+
+        session.type_text("ROCKETx");
+        let empty = session.frame();
+        assert!(
+            empty
+                .elements
+                .contains_key("overlay.callout_icon_picker.empty")
+        );
+        session.key("enter");
+        assert!(session.frame().elements.contains_key(PICKER));
+        session.key("backspace");
+        let filtered = session.frame();
+        assert!(filtered.elements.contains_key(rocket));
+        assert!(!filtered.elements.contains_key(first));
+        assert_eq!(session.written(), before);
+
+        session.key("enter");
+        assert_eq!(icon(&session), "🚀");
+        assert!(!session.frame().elements.contains_key(PICKER));
+        session.undo();
+        assert_eq!(icon(&session), "💡");
+
+        session.click(&session.frame(), TRIGGER);
+        session.click(&session.frame(), "overlay.callout_icon_picker.remove");
+        assert_eq!(icon(&session), "");
+        session.undo();
+        assert_eq!(icon(&session), "💡");
+
+        session.click(&session.frame(), TRIGGER);
+        session.type_text("warn");
+        session.click(&session.frame(), "overlay.callout_icon_picker.item.2");
+        assert_eq!(icon(&session), "⚠️");
+        session.click(&session.frame(), TRIGGER);
+        session.click(&session.frame(), "overlay.callout_icon_picker.reset");
+        assert_eq!(icon(&session), "💡");
+        session.undo();
+        assert_eq!(icon(&session), "⚠️");
+        session.undo();
+        assert_eq!(icon(&session), "💡");
+
+        session.click(&session.frame(), TRIGGER);
+        session.type_text("bug");
+        session.key("escape");
+        session.click(&session.frame(), TRIGGER);
+        let reopened = session.frame();
+        assert!(reopened.elements.contains_key(SEARCH));
+        assert!(reopened.elements.contains_key(first));
+        session.click(&reopened, TRIGGER);
+        assert!(!session.frame().elements.contains_key(PICKER));
+    }
+    fn tap(session: &Session, position: Point<Pixels>) {
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            session
+                .headless
+                .dispatch_input(PlatformInput::Touch(TouchEvent {
+                    id: TouchId(1),
+                    phase,
+                    position,
+                    ..TouchEvent::default()
+                }));
+            session.platform.run_until_parked();
+        }
+    }
+
+    #[test]
+    fn callout_search_pointer_places_text_caret_and_keeps_body_caret_hidden() {
+        for form_factor in [FormFactor::Desktop, FormFactor::Phone] {
+            let session = callout_page(
+                900,
+                620,
+                PlaygroundOptions {
+                    form_factor,
+                    ..PlaygroundOptions::default()
+                },
+            );
+            session.click(&session.settle(), TRIGGER);
+            session.type_text("rxocket");
+            let frame = session.frame();
+            let search = element(&frame, SEARCH).bounds;
+            let after_x = point(px(search.x + 39.0), px(search.y + search.height * 0.5));
+
+            let mut headless = session.headless.clone();
+            let mut input = headless.take_input_handler().expect("focused search input");
+            assert_eq!(input.character_index_for_point(after_x), Some(2));
+            headless.set_input_handler(input);
+
+            if form_factor == FormFactor::Phone {
+                tap(&session, after_x);
+            } else {
+                session.headless.simulate_click(after_x);
+            }
+            session.key("backspace");
+            let filtered = session.frame();
+            assert_eq!(element(&filtered, SEARCH).text.as_deref(), Some("rocket"));
+            assert!(!filtered.elements.contains_key("page.local_caret"));
+
+            session.key("end");
+            session.type_text("🚀");
+            let frame = session.frame();
+            let search = element(&frame, SEARCH).bounds;
+            let after_text = point(
+                px(search.x + search.width - 10.0),
+                px(search.y + search.height * 0.5),
+            );
+            let mut input = headless.take_input_handler().expect("focused search input");
+            assert_eq!(input.character_index_for_point(after_text), Some(8));
+            headless.set_input_handler(input);
+        }
+    }
+
+    #[test]
+    fn callout_picker_and_toolbar_submenus_replace_each_other() {
+        let session = callout_page(900, 620, PlaygroundOptions::default());
+        session.click(&session.settle(), TRIGGER);
+        for (button, submenu) in [
+            (
+                "overlay.callout_toolbar.color",
+                "overlay.callout_toolbar.color_menu",
+            ),
+            (
+                "overlay.callout_toolbar.more",
+                "overlay.callout_toolbar.more_menu",
+            ),
+        ] {
+            let picker = session.settle();
+            assert!(picker.elements.contains_key(PICKER));
+            session.click(&picker, button);
+
+            let menu = session.settle();
+            assert!(!menu.elements.contains_key(PICKER));
+            assert!(menu.elements.contains_key(submenu));
+            session.click(&menu, "overlay.callout_toolbar.icon");
+
+            let picker = session.settle();
+            assert!(picker.elements.contains_key(PICKER));
+            assert!(!picker.elements.contains_key(submenu));
+            assert!(element(&picker, SEARCH).focused);
+        }
+    }
+
+    #[test]
+    fn landscape_keyboard_leaves_rocket_tappable_and_persists_one_undo_step() {
+        for (width, height, keyboard) in [(844, 390, 190.0), (568, 320, 150.0)] {
+            let session = callout_page(
+                width,
+                height,
+                PlaygroundOptions {
+                    form_factor: FormFactor::Phone,
+                    ..PlaygroundOptions::default()
+                },
+            );
+            session.click(&session.settle(), TRIGGER);
+            session.view(|view, cx| {
+                view.set_host_ime_bottom(keyboard);
+                cx.notify();
+            });
+            session.type_text("rocket");
+
+            let filtered = session.settle();
+            let panel = element(&filtered, PICKER).bounds;
+            let item = element(&filtered, "overlay.callout_icon_picker.item.8");
+            let tile = item.bounds;
+            assert_eq!(item.text.as_deref(), Some("🚀"));
+            assert!(panel.bottom() <= height as f32 - keyboard - 8.0);
+            assert!(tile.width >= 44.0 && tile.height >= 44.0);
+            for clip in [panel, item.content_mask] {
+                assert!(clip.contains_point(tile.x, tile.y));
+                assert!(clip.contains_point(tile.right(), tile.bottom()));
+            }
+            tap(&session, point(px(tile.x + 22.0), px(tile.y + 22.0)));
+
+            assert_eq!(icon(&session), "🚀");
+            assert!(!session.frame().elements.contains_key(PICKER));
+            let update = session.view(|view, _| {
+                view.document()
+                    .workspace
+                    .page(HOME_PAGE_ID)
+                    .unwrap()
+                    .encode_update_v1()
+                    .unwrap()
+            });
+            let mut reopened = PageDocSession::new(HOME_PAGE_ID, 95).unwrap();
+            reopened.apply_remote_update_v1(&update).unwrap();
+            let snapshot = reopened.read_page_snapshot().unwrap();
+            assert!(matches!(
+                &snapshot.block("callout").unwrap().content,
+                BlockContent::Callout { icon, .. } if icon == "🚀"
+            ));
+            session.undo();
+            assert_eq!(icon(&session), "💡");
+        }
+    }
+
+    #[test]
+    fn callout_picker_fits_narrow_touch_viewports() {
+        for width in [320, 390] {
+            let session = callout_page(
+                width,
+                620,
+                PlaygroundOptions {
+                    theme: PlaygroundTheme::Dark,
+                    form_factor: FormFactor::Phone,
+                    ..PlaygroundOptions::default()
+                },
+            );
+            session.click(&session.settle(), TRIGGER);
+            let frame = session.frame();
+            let picker = element(&frame, PICKER).bounds;
+            let search = element(&frame, SEARCH).bounds;
+            let tile = element(&frame, "overlay.callout_icon_picker.item.0").bounds;
+            assert!(picker.x >= 8.0 && picker.x + picker.width <= width as f32 - 8.0);
+            assert!(search.height >= 44.0);
+            assert!(tile.width >= 44.0 && tile.height >= 44.0);
+            session.type_text("bug");
+            session.click(&session.frame(), "overlay.callout_icon_picker.item.36");
+            assert_eq!(icon(&session), "🐛");
         }
     }
 }

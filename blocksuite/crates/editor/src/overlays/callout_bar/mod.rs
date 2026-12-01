@@ -1,10 +1,15 @@
 //! Floating / bottom-docked Callout toolbar (`overlay.callout_toolbar`) and Emoji/Icon
 //! picker (`overlay.callout_icon_picker`) aligned with BlockSuite `0.27.5` `callout/configs/toolbar.ts`.
 
+mod data;
+mod picker;
+
+pub use data::CALLOUT_ICON_PRESETS;
+
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, ScrollEvent,
-    SharedString, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, ScrollEvent, SharedString, div,
+    prelude::*, px,
 };
 
 use crate::{
@@ -12,16 +17,17 @@ use crate::{
     theme::{Palette, TYPOGRAPHY},
 };
 
+use super::input_field::single_line_scroll_x;
 use super::{
-    BlockToolbarSubmenu, ChromeIcon, DocEdit, MenuActionVariant, OverlayEffects, OverlayEvent,
-    OverlayHost, OverlayScene, Overlays, POPOVER_BORDER, POPOVER_EDGE_MARGIN, Placement,
-    TOOLBAR_BUTTON, TOOLBAR_CHROME_BORDER, TOOLBAR_CHROME_BTN, TOOLBAR_CHROME_BTN_RADIUS,
-    TOOLBAR_CHROME_GAP, TOOLBAR_CHROME_HEIGHT, TOOLBAR_CHROME_ICON, TOOLBAR_CHROME_OFFSET,
-    TOOLBAR_CHROME_PX, TOOLBAR_MENU_ICON, TOOLBAR_MENU_MIN_W, TOOLBAR_MENU_PADDING,
-    TOOLBAR_MENU_ROW_H, TOOLBAR_PADDING, TOOLBAR_RADIUS, TOOLBAR_SEP_SLOT, append_toolbar_groups,
-    chrome_border_color, chrome_icon, dismiss_submenu_outside, duotone_text_badge, emit, icon,
-    place, place_popover, toolbar_chrome_container, toolbar_dropdown_panel, toolbar_icon_button,
-    toolbar_menu_row,
+    BlockToolbarSubmenu, ChromeIcon, DocEdit, LinkBar, MenuActionVariant, OverlayEffects,
+    OverlayEvent, OverlayHost, OverlayScene, Overlays, POPOVER_BORDER, POPOVER_EDGE_MARGIN,
+    Placement, SingleLineInputSpec, TOOLBAR_BUTTON, TOOLBAR_CHROME_BORDER, TOOLBAR_CHROME_BTN,
+    TOOLBAR_CHROME_BTN_RADIUS, TOOLBAR_CHROME_GAP, TOOLBAR_CHROME_HEIGHT, TOOLBAR_CHROME_ICON,
+    TOOLBAR_CHROME_OFFSET, TOOLBAR_CHROME_PX, TOOLBAR_MENU_ICON, TOOLBAR_MENU_MIN_W,
+    TOOLBAR_MENU_PADDING, TOOLBAR_MENU_ROW_H, TOOLBAR_PADDING, TOOLBAR_RADIUS, TOOLBAR_SEP_SLOT,
+    append_toolbar_groups, chrome_border_color, chrome_icon, dismiss_submenu_outside,
+    duotone_text_badge, emit, icon, paint_single_line_input_inner_sized, place, place_popover,
+    toolbar_chrome_container, toolbar_dropdown_panel, toolbar_icon_button, toolbar_menu_row,
 };
 
 /// 9 semantic Callout background color options matching JS `0.27.5` `callout/configs/toolbar.ts:26-36`.
@@ -37,22 +43,6 @@ pub const CALLOUT_BG_COLORS: [(&str, &str); 9] = [
     ("grey", "--affine-v2-block-callout-background-grey"),
 ];
 
-/// Curated Callout icon/emoji presets offered in the icon picker (`6 × 2` grid + `Remove`).
-pub const CALLOUT_ICON_PRESETS: [&str; 12] = [
-    "\u{1F4A1}",        // 💡
-    "\u{2139}\u{FE0F}", // ℹ️
-    "\u{26A0}\u{FE0F}", // ⚠️
-    "\u{1F525}",        // 🔥
-    "\u{2705}",         // ✅
-    "\u{274C}",         // ❌
-    "\u{1F4CC}",        // 📌
-    "\u{1F4DD}",        // 📝
-    "\u{1F680}",        // 🚀
-    "\u{2B50}",         // ⭐
-    "\u{1F3AF}",        // 🎯
-    "\u{1F512}",        // 🔒
-];
-
 /// Actions offered by the Callout toolbar and icon picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CalloutAction {
@@ -65,14 +55,18 @@ pub enum CalloutAction {
 impl Overlays {
     /// Open or toggle the Callout emoji/icon picker for `block_id`.
     pub fn toggle_callout_icon_picker(&mut self, block_id: String) -> bool {
-        if self.callout_icon_picker_block.as_deref() == Some(block_id.as_str()) {
+        if self.callout_icon_picker_is_open_for(&block_id) {
             self.callout_icon_picker_block = None;
         } else {
+            self.close_block_submenu();
             self.toolbar = None;
-            self.hovered_tooltip = None;
             self.callout_icon_picker_block = Some(block_id);
         }
         true
+    }
+
+    pub fn callout_icon_picker_is_open_for(&self, block_id: &str) -> bool {
+        self.callout_icon_picker_block.as_deref() == Some(block_id)
     }
 
     /// Close the Callout emoji/icon picker if open.
@@ -126,12 +120,21 @@ impl Overlays {
         self.callout_toolbar_rect = None;
         self.callout_icon_picker_rect = None;
         self.callout_submenu_rect = None;
-        if scene.page_readonly {
+        if scene.page_readonly
+            || self.callout_icon_picker_block.as_deref().is_some_and(|id| {
+                !matches!(
+                    scene.snapshot.block(id).map(|node| &node.content),
+                    Some(BlockContent::Callout { .. })
+                )
+            })
+        {
+            self.close_callout_icon_picker();
             return Vec::new();
         }
-        let Some(block_id) = scene
-            .selected_callout_block
-            .or(self.callout_icon_picker_block.as_deref())
+        let Some(block_id) = self
+            .callout_icon_picker_block
+            .as_deref()
+            .or(scene.selected_callout_block)
         else {
             return Vec::new();
         };
@@ -178,8 +181,7 @@ impl Overlays {
             .theme
             .css_var("--affine-error-color")
             .unwrap_or(palette.icon);
-        let picker_open =
-            self.callout_icon_picker_block.as_deref() == Some(block_id_owned.as_str());
+        let picker_open = self.callout_icon_picker_is_open_for(&block_id_owned);
 
         let icon_btn_ev = OverlayEvent::CalloutAction {
             block_id: block_id_owned.clone(),
@@ -328,7 +330,6 @@ impl Overlays {
                 .id("callout-toolbar")
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(|_: &MouseDownEvent, _, _| {})
                 .on_scroll(emit(cx, move |event: &ScrollEvent| {
                     let (dx, dy) = crate::scroll::wheel_delta(event, rect.h);
                     OverlayEvent::TouchContextBarScroll(crate::scroll::dominant_axis_delta(dx, dy))
@@ -658,110 +659,17 @@ impl Overlays {
         };
 
         if picker_open {
-            let tile = if touch { 44.0_f32 } else { 30.0_f32 };
-            let remove_h = if touch { 44.0_f32 } else { 24.0_f32 };
-            let picker_w = 2.0 * (8.0 + POPOVER_BORDER) + 6.0 * tile + 5.0 * 4.0;
-            let picker_h = 2.0 * (8.0 + POPOVER_BORDER) + 2.0 * tile + 4.0 + 4.0 + remove_h;
-            let pref = if touch {
-                Placement::Above
-            } else {
-                Placement::BelowStart
-            };
-            let placed = place_popover(
+            let panel = picker::PickerPanel::new(
                 rect,
-                (picker_w, picker_h),
-                vp,
-                pref,
-                4.0,
-                POPOVER_EDGE_MARGIN,
+                block_world,
+                block_id_owned,
+                current_icon,
+                scene,
+                *palette,
+                cx,
             );
-            self.callout_icon_picker_rect = Some(placed.rect);
-            let mut grid = div().flex().flex_wrap().gap(px(4.0));
-            for (idx, emoji) in CALLOUT_ICON_PRESETS.iter().enumerate() {
-                let is_cur_emoji = current_icon == *emoji;
-                let brand_tint = palette.brand.opacity(0.14);
-                let brand_border = palette.brand;
-                let ev = OverlayEvent::CalloutAction {
-                    block_id: block_id_owned.clone(),
-                    action: CalloutAction::SetIcon((*emoji).to_string()),
-                };
-                grid = grid.child(
-                    div()
-                        .id(SharedString::from(format!("callout-emoji-{idx}")))
-                        .flex_none()
-                        .w(px(tile))
-                        .h(px(tile))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .when(is_cur_emoji, |el| {
-                            el.bg(brand_tint).border_1().border_color(brand_border)
-                        })
-                        .hover(move |s| s.bg(hover_bg))
-                        .text_size(px(TYPOGRAPHY.font_base_px))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(emit(cx, move |_: &ClickEvent| ev.clone()))
-                        .snapshot(
-                            format_args!("overlay.callout_icon_picker.item.{idx}"),
-                            Some("overlay.callout_icon_picker"),
-                        )
-                        .snapshot_text(*emoji)
-                        .child(*emoji),
-                );
-            }
-            let remove_ev = OverlayEvent::CalloutAction {
-                block_id: block_id_owned,
-                action: CalloutAction::SetIcon(String::new()),
-            };
-            let remove_btn = div()
-                .id("callout-emoji-remove")
-                .flex_none()
-                .w_full()
-                .h(px(remove_h))
-                .rounded(px(4.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .text_size(px(TYPOGRAPHY.font_xs_px))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_secondary)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(emit(cx, move |_: &ClickEvent| remove_ev.clone()))
-                .snapshot(
-                    "overlay.callout_icon_picker.remove",
-                    Some("overlay.callout_icon_picker"),
-                )
-                .snapshot_text("Remove")
-                .child("Remove");
-            let picker = place(placed.rect)
-                .id("callout-icon-picker")
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(emit(cx, |_: &MouseDownEvent| {
-                    OverlayEvent::CloseCalloutIconPicker
-                }))
-                .p(px(8.0))
-                .rounded(px(TOOLBAR_RADIUS))
-                .bg(palette.panel)
-                .border_1()
-                .border_color(palette.border)
-                .shadow(
-                    palette
-                        .theme
-                        .shadows("--affine-overlay-panel-shadow")
-                        .into(),
-                )
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .snapshot("overlay.callout_icon_picker", Some("root.canvas"))
-                .child(grid)
-                .child(remove_btn);
-            out.push(picker.into_any_element());
+            self.callout_icon_picker_rect = Some(panel.rect);
+            out.push(panel.into_any_element());
         }
         out
     }
