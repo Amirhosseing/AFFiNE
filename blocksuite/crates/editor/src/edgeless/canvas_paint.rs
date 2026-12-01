@@ -9,9 +9,37 @@ use crate::block_flow::{BlockPaint, FlowRect};
 
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessCanvasState, EdgelessInlineEdit, EdgelessRenderInput,
-    FRAME_RADIUS, NOTE_CARD_PADDING, PaintItem, PreparedEdgelessScene, WorldRect, bg_grid_gap,
-    build_edgeless_authoring_overlay, prepare_edgeless_scene, world_rect,
+    EdgelessTool, FRAME_RADIUS, NOTE_CARD_PADDING, PaintItem, PreparedEdgelessScene, WorldRect,
+    bg_grid_gap, build_edgeless_authoring_overlay, prepare_edgeless_scene, world_rect,
 };
+
+/// Resolve the default canvas hover cursor for active authoring creation tools.
+///
+/// Returns `Some(CursorStyle::Crosshair)` for creation tools (`Note`, `Shape`, `Connector`,
+/// `Brush`, `Highlighter`, `Text`, `Frame`) when authoring is interactive and no override cursor
+/// (`hover_cursor`, `space_pan`, inline editing, or active gesture) applies.
+pub fn canvas_tool_cursor(
+    tool: EdgelessTool,
+    space_pan: bool,
+    readonly: bool,
+    inline_editing: bool,
+    has_gesture: bool,
+    hover_cursor: Option<ui::CursorStyle>,
+) -> Option<ui::CursorStyle> {
+    if readonly || space_pan || inline_editing || has_gesture || hover_cursor.is_some() {
+        return None;
+    }
+    match tool {
+        EdgelessTool::Note
+        | EdgelessTool::Shape(_)
+        | EdgelessTool::Connector
+        | EdgelessTool::Brush
+        | EdgelessTool::Highlighter
+        | EdgelessTool::Text
+        | EdgelessTool::Frame => Some(ui::CursorStyle::Crosshair),
+        EdgelessTool::Select | EdgelessTool::Hand => None,
+    }
+}
 
 /// Prepare cached Note & EdgelessText layouts (zero relayout when camera moves), fit camera
 /// on first render, and return the spatial canvas element plus screen-space snapshot markers.
@@ -581,6 +609,18 @@ pub fn build_edgeless_layer_prepared(
         },
     )
     .size_full();
+    let canvas_cursor = canvas_tool_cursor(
+        state.authoring.tool,
+        state.authoring.space_pan,
+        toolbar.is_none(),
+        state.authoring.inline_edit.is_some(),
+        state.authoring.gesture.is_some(),
+        state.authoring.hover_cursor,
+    );
+    let paint_canvas = div()
+        .size_full()
+        .when_some(canvas_cursor, |el, c| el.cursor(c))
+        .child(paint_canvas);
 
     div()
         .relative()
@@ -596,4 +636,64 @@ pub fn build_edgeless_layer_prepared(
         .children(toolbar)
         .child(zoom_controls)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ShapePreset;
+    use super::*;
+
+    #[test]
+    fn creation_tools_use_crosshair_cursor_when_canvas_interactive() {
+        for tool in [
+            EdgelessTool::Note,
+            EdgelessTool::Shape(ShapePreset::Rect),
+            EdgelessTool::Connector,
+            EdgelessTool::Brush,
+            EdgelessTool::Highlighter,
+            EdgelessTool::Text,
+            EdgelessTool::Frame,
+        ] {
+            assert_eq!(
+                canvas_tool_cursor(tool, false, false, false, false, None),
+                Some(ui::CursorStyle::Crosshair),
+                "expected Crosshair for {tool:?}"
+            );
+            assert_eq!(
+                canvas_tool_cursor(tool, true, false, false, false, None),
+                None
+            );
+            assert_eq!(
+                canvas_tool_cursor(tool, false, true, false, false, None),
+                None
+            );
+            assert_eq!(
+                canvas_tool_cursor(tool, false, false, true, false, None),
+                None
+            );
+            assert_eq!(
+                canvas_tool_cursor(tool, false, false, false, true, None),
+                None
+            );
+            assert_eq!(
+                canvas_tool_cursor(
+                    tool,
+                    false,
+                    false,
+                    false,
+                    false,
+                    Some(ui::CursorStyle::Arrow)
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            canvas_tool_cursor(EdgelessTool::Select, false, false, false, false, None),
+            None
+        );
+        assert_eq!(
+            canvas_tool_cursor(EdgelessTool::Hand, false, false, false, false, None),
+            None
+        );
+    }
 }

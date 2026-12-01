@@ -1,15 +1,31 @@
 //! Screen-space Edgeless authoring toolbar, shape picker popover, and zoom controls.
 
+mod motion;
+mod presets;
+mod zoom_bar;
+
 use ui::{
-    AnyElement, Context, MouseButton, PathBuilder, Window, canvas, div, point, prelude::*, px, size,
+    AnyElement, Context, MouseButton, PathBuilder, Window, canvas, div, point, prelude::*, px,
 };
 
-use crate::theme::{IconPaint, Palette, PlaygroundTheme};
-
-use super::{
-    EDGELESS_VIEWPORT_ID, ZOOM_BAR_MARGIN, ZOOM_BAR_PAD, ZOOM_BAR_RADIUS, ZOOM_BTN_HEIGHT,
-    ZOOM_BTN_RADIUS,
+pub(super) use super::BRUSH_LINE_WIDTHS;
+pub(super) use super::brush_panel::BrushPanelMotion;
+pub(super) use super::{
+    EDGELESS_VIEWPORT_ID, HIGHLIGHTER_LINE_WIDTHS, ZOOM_BAR_MARGIN, ZOOM_BAR_PAD, ZOOM_BAR_RADIUS,
+    ZOOM_BTN_HEIGHT, ZOOM_BTN_RADIUS, brush_panel,
 };
+pub(super) use crate::block_flow::FlowRect;
+pub(super) use crate::overlays::{
+    EaseOut, HoverController, OVERLAY_MOTION_MS, Placement, Presence, TOOLTIP_OFFSET, place_popover,
+};
+pub(super) use crate::theme::{FONT_SANS, IconPaint, Palette, PlaygroundTheme};
+
+pub(crate) use motion::{EdgelessChromeMotionState, bind_chrome_button};
+use motion::{chrome_motion_for_view, chrome_tooltip_element, chrome_viewport_probe};
+use presets::TooltipOwner;
+pub(crate) use presets::{BRUSH_TOOL_SWATCH_SPECS, ChromeHoverTarget};
+pub use zoom_bar::build_zoom_controls;
+use zoom_bar::{zoom_bar_height, zoom_bar_stacks_above_toolbar};
 
 /// Shape variant selectable in the Edgeless Shape tool subpanel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -110,33 +126,15 @@ pub struct ShapePickerVisualState {
     pub interactive: bool,
 }
 
-const TOOLBAR_TOTAL_W: f32 = 9.0 * 28.0 + 8.0 * 2.0 + 2.0 * 4.0;
-const TOOLBAR_TOTAL_H: f32 = 28.0 + 2.0 * 4.0;
+pub(super) const TOOLBAR_TOTAL_W: f32 = 9.0 * 28.0 + 8.0 * 2.0 + 2.0 * 4.0;
+pub(super) const TOOLBAR_TOTAL_H: f32 = 28.0 + 2.0 * 4.0;
 
-fn zoom_bar_width(touch_mode: bool) -> f32 {
-    let (w_step, w_reset, w_fit) = if touch_mode {
-        (44.0, 56.0, 44.0)
+fn active_pill_opacity(theme: PlaygroundTheme) -> f32 {
+    if theme == PlaygroundTheme::Dark {
+        0.22
     } else {
-        (28.0, 48.0, 28.0)
-    };
-    w_fit + w_step + w_reset + w_step + 3.0 * 4.0 + 2.0 * ZOOM_BAR_PAD
-}
-
-fn zoom_bar_height(touch_mode: bool) -> f32 {
-    (if touch_mode { 44.0 } else { ZOOM_BTN_HEIGHT }) + 2.0 * ZOOM_BAR_PAD
-}
-
-fn zoom_bar_stacks_above_toolbar(
-    viewport_width: f32,
-    touch_mode: bool,
-    toolbar_visible: bool,
-) -> bool {
-    if !toolbar_visible {
-        return false;
+        0.14
     }
-    let toolbar_left = ((viewport_width - TOOLBAR_TOTAL_W) * 0.5).max(8.0).round();
-    let zoom_right = ZOOM_BAR_MARGIN + zoom_bar_width(touch_mode) + 8.0;
-    zoom_right > toolbar_left
 }
 
 /// Bottom screen-space creation toolbar (`chrome.edgeless_toolbar`).
@@ -158,6 +156,12 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
     const BTN_SIZE: f32 = 28.0;
     const BTN_RADIUS: f32 = 4.0;
     const BTN_GAP: f32 = 2.0;
+
+    let motion = chrome_motion_for_view(cx);
+    let shape_picker_open = shape_picker_state.as_ref().is_some_and(|s| s.interactive);
+    motion.update(cx, |s, cx| {
+        s.sync_toolbar_state(tool, shape_picker_open, cx);
+    });
 
     let shadows = theme.shadows("--affine-toolbar-shadow");
     let tools: [(&'static str, &'static str, &'static str, EdgelessTool); 9] = [
@@ -229,17 +233,20 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
         .bg(palette.panel)
         .border_1()
         .border_color(palette.border)
+        .cursor_default()
         .flex()
         .items_center()
         .gap(px(BTN_GAP))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .snapshot("chrome.edgeless_toolbar", Some(EDGELESS_VIEWPORT_ID));
 
-    for (el_id, snap_id, icon_name, target_tool) in tools {
+    for (idx, (el_id, snap_id, icon_name, target_tool)) in tools.into_iter().enumerate() {
         let active = match (tool, target_tool) {
             (EdgelessTool::Shape(_), EdgelessTool::Shape(_)) => true,
             (a, b) => a == b,
         };
+        let target = ChromeHoverTarget::Tool(idx);
+        let m_down = motion.clone();
         let icon_color = if active { palette.brand } else { palette.icon };
         let mut btn = div()
             .id(el_id)
@@ -250,12 +257,12 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(|s| s.bg(palette.hover))
             .snapshot(snap_id, Some("chrome.edgeless_toolbar"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
+                    m_down.update(cx, |s, cx| s.on_mouse_down(target, cx));
                     let chosen = match target_tool {
                         EdgelessTool::Shape(_) => {
                             if this.edgeless_active_tool().is_shape() {
@@ -280,8 +287,9 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
                 .h(px(18.0)),
             );
         if active {
-            btn = btn.bg(palette.brand.opacity(0.14));
+            btn = btn.bg(palette.brand.opacity(active_pill_opacity(theme)));
         }
+        btn = bind_chrome_button(btn, target, &motion, cx, active, palette, theme);
         bar = bar.child(btn);
     }
 
@@ -289,51 +297,51 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
         bar = bar.shadow(shadows.clone().into());
     }
 
-    // When Brush or Highlighter is active, mount the color & line-width secondary panel above the bar.
-    if matches!(tool, EdgelessTool::Brush | EdgelessTool::Highlighter) {
-        let highlighter = tool == EdgelessTool::Highlighter;
-        let zoom_stacked = zoom_bar_stacks_above_toolbar(viewport_width, touch_mode, true);
-        let base_bottom = BAR_MARGIN + TOOLBAR_TOTAL_H + 8.0;
-        let target_bottom = if zoom_stacked {
-            base_bottom + zoom_bar_height(touch_mode) + 8.0
-        } else {
-            base_bottom
-        };
+    let zoom_stacked = zoom_bar_stacks_above_toolbar(viewport_width, touch_mode, true);
+    let base_bottom = BAR_MARGIN + TOOLBAR_TOTAL_H + 8.0;
+    let target_bottom = if zoom_stacked {
+        base_bottom + zoom_bar_height(touch_mode) + 8.0
+    } else {
+        base_bottom
+    };
+
+    let (brush_motion, brush_is_hl) = {
+        let now_instant = cx.background_executor().now();
+        let reduce_motion = cx.reduce_motion();
+        let st = motion.read(cx);
+        let now_ms = st.peek_now_ms(now_instant);
+        let hl = tool == EdgelessTool::Highlighter
+            || (!matches!(tool, EdgelessTool::Brush | EdgelessTool::Highlighter)
+                && st
+                    .brush_panel_motion(now_ms, reduce_motion)
+                    .is_some_and(|m| m.highlighter_blend >= 0.5));
+        (st.brush_panel_motion(now_ms, reduce_motion), hl)
+    };
+
+    let brush_sub = brush_motion.map(|bm| {
         let (active_color, active_width) = brush_style;
-        let brush_sub = super::brush_panel::build_brush_panel(
-            highlighter,
+        brush_panel::build_brush_panel(
+            brush_is_hl,
             active_color,
             active_width,
             viewport_width,
             target_bottom,
+            bm,
+            &motion,
             palette,
             theme,
-            shadows,
+            shadows.clone(),
             cx,
-        );
-        return div()
-            .absolute()
-            .inset_0()
-            .child(brush_sub)
-            .child(bar)
-            .into_any_element();
-    }
+        )
+    });
 
-    // When the Shape subpanel is open or animating in/out, mount the 5-shape sub-pill above the bar.
-    if let Some(picker) = shape_picker_state {
+    let shape_sub = shape_picker_state.map(|picker| {
         const SLIDE_OFFSET_PX: f32 = 12.0;
         let clamped = picker.progress.clamp(0.0, 1.0);
         let opacity = if picker.interactive {
             clamped.max(0.01)
         } else {
             clamped
-        };
-        let zoom_stacked = zoom_bar_stacks_above_toolbar(viewport_width, touch_mode, true);
-        let base_bottom = BAR_MARGIN + TOOLBAR_TOTAL_H + 8.0;
-        let target_bottom = if zoom_stacked {
-            base_bottom + zoom_bar_height(touch_mode) + 8.0
-        } else {
-            base_bottom
         };
         let bottom = (target_bottom - (1.0 - clamped) * SLIDE_OFFSET_PX).round();
 
@@ -387,6 +395,7 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
             .bg(palette.panel)
             .border_1()
             .border_color(palette.border)
+            .cursor_default()
             .flex()
             .items_center()
             .gap(px(BTN_GAP))
@@ -401,7 +410,7 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
         if !shadows.is_empty() {
             sub = sub.shadow(shadows.into());
         }
-        for (el_id, snap_id, icon_name, shape_kind) in variants {
+        for (idx, (el_id, snap_id, icon_name, shape_kind)) in variants.into_iter().enumerate() {
             let active = picker.active_shape == shape_kind;
             let icon_color = if active { palette.brand } else { palette.icon };
             let mut btn = div()
@@ -427,32 +436,52 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
                     .w(px(16.0))
                     .h(px(16.0)),
                 );
+            if active {
+                btn = btn.bg(palette.brand.opacity(active_pill_opacity(theme)));
+            }
             if picker.interactive {
-                btn = btn
+                let target = ChromeHoverTarget::Shape(idx);
+                let m_down = motion.clone();
+                btn = bind_chrome_button(btn, target, &motion, cx, active, palette, theme)
                     .cursor_pointer()
-                    .hover(|s| s.bg(palette.hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
+                            m_down.update(cx, |s, cx| s.on_mouse_down(target, cx));
                             this.edgeless_select_tool(EdgelessTool::Shape(shape_kind), window, cx);
                         }),
                     );
             }
-            if active {
-                btn = btn.bg(palette.brand.opacity(0.14));
-            }
             sub = sub.child(btn);
         }
-        return div()
-            .absolute()
-            .inset_0()
-            .child(sub)
-            .child(bar)
-            .into_any_element();
-    }
+        sub
+    });
 
-    bar.into_any_element()
+    let fallback_anchor = FlowRect::new(
+        bar_left + BAR_PAD,
+        (720.0 - BAR_MARGIN - TOOLBAR_TOTAL_H).max(8.0),
+        BTN_SIZE,
+        BTN_SIZE,
+    );
+    let toolbar_tooltip = chrome_tooltip_element(
+        motion.clone(),
+        TooltipOwner::Toolbar,
+        *palette,
+        theme,
+        viewport_width,
+        fallback_anchor,
+    );
+
+    div()
+        .absolute()
+        .inset_0()
+        .child(chrome_viewport_probe(&motion))
+        .children(brush_sub)
+        .children(shape_sub)
+        .child(bar)
+        .child(toolbar_tooltip)
+        .into_any_element()
 }
 
 fn paint_ellipse_icon(bounds: ui::Bounds<ui::Pixels>, color: ui::Hsla, window: &mut Window) {
@@ -489,163 +518,208 @@ fn paint_ellipse_icon(bounds: ui::Bounds<ui::Pixels>, color: ui::Hsla, window: &
     }
 }
 
-/// Build the logical bottom-left screen-space zoom control bar (`chrome.edgeless_zoom`):
-/// LTR bottom-left, RTL automatically mirrored to bottom-right, ordered `[FitIcon] [−] [100%] [+]`.
-/// On narrow viewports (`viewport_width < 660.0`) when `toolbar_visible` is `true`, stacks cleanly
-/// above `chrome.edgeless_toolbar` so the two screen-space bars never overlap or clip.
-#[allow(clippy::too_many_arguments)]
-pub fn build_zoom_controls<V: 'static>(
-    zoom: f32,
-    viewport_width: f32,
-    toolbar_visible: bool,
-    touch_mode: bool,
-    direction: ui::Direction,
-    safe_start: f32,
-    safe_bottom: f32,
-    palette: &Palette,
-    theme: PlaygroundTheme,
-    on_out: impl Fn(&mut V, &ui::ClickEvent, &mut Window, &mut ui::Context<V>) + 'static,
-    on_reset: impl Fn(&mut V, &ui::ClickEvent, &mut Window, &mut ui::Context<V>) + 'static,
-    on_in: impl Fn(&mut V, &ui::ClickEvent, &mut Window, &mut ui::Context<V>) + 'static,
-    on_fit: impl Fn(&mut V, &ui::ClickEvent, &mut Window, &mut ui::Context<V>) + 'static,
-    cx: &mut ui::Context<V>,
-) -> AnyElement {
-    let pct_label = format!("{}%", (zoom * 100.0).round() as i32);
-    let shadows = theme.shadows("--affine-toolbar-shadow");
-    let btn_h = if touch_mode { 44.0 } else { ZOOM_BTN_HEIGHT };
-    let (w_step, w_reset, w_fit) = if touch_mode {
-        (44.0, 56.0, 44.0)
-    } else {
-        (28.0, 48.0, 28.0)
-    };
-    let icon_color = palette.icon;
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
 
-    let button = |id: &'static str, snap_id: &'static str, label: String, width: f32| {
-        div()
-            .id(id)
-            .w(px(width))
-            .h(px(btn_h))
-            .rounded(px(ZOOM_BTN_RADIUS))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(if touch_mode { 14.0 } else { 12.0 }))
-            .font_weight(ui::FontWeight::MEDIUM)
-            .text_color(palette.text_primary)
-            .cursor_pointer()
-            .hover(|s| s.bg(palette.hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .snapshot(snap_id, Some("chrome.edgeless_zoom"))
-            .snapshot_text(label.clone())
-            .child(label)
+    use ui::{
+        Application, HeadlessPlatform, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+        Render,
     };
 
-    let fit_btn = div()
-        .id("edgeless-zoom-fit")
-        .w(px(w_fit))
-        .h(px(btn_h))
-        .rounded(px(ZOOM_BTN_RADIUS))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.bg(palette.hover))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(on_fit))
-        .snapshot("chrome.edgeless_zoom.fit", Some("chrome.edgeless_zoom"))
-        .snapshot_text("Fit to screen")
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| paint_fit_icon(bounds, icon_color, window),
-            )
-            .w(px(16.0))
-            .h(px(16.0)),
-        );
+    use super::*;
 
-    let zoom_bottom = if zoom_bar_stacks_above_toolbar(viewport_width, touch_mode, toolbar_visible)
-    {
-        ZOOM_BAR_MARGIN + safe_bottom + TOOLBAR_TOTAL_H + 8.0
-    } else {
-        ZOOM_BAR_MARGIN + safe_bottom
-    };
-    let zoom_start = ZOOM_BAR_MARGIN + safe_start;
-    let mut bar = div().absolute().bottom(px(zoom_bottom));
-    bar = match direction {
-        ui::Direction::Ltr => bar.left(px(zoom_start)),
-        ui::Direction::Rtl => bar.right(px(zoom_start)),
-    };
-    bar = bar
-        .p(px(ZOOM_BAR_PAD))
-        .rounded(px(ZOOM_BAR_RADIUS))
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .snapshot("chrome.edgeless_zoom", Some(EDGELESS_VIEWPORT_ID))
-        .child(fit_btn)
-        .child(
-            button(
-                "edgeless-zoom-out",
-                "chrome.edgeless_zoom.out",
-                "\u{2212}".into(),
-                w_step,
-            )
-            .on_click(cx.listener(on_out)),
-        )
-        .child(
-            button(
-                "edgeless-zoom-reset",
-                "chrome.edgeless_zoom.reset",
-                pct_label,
-                w_reset,
-            )
-            .on_click(cx.listener(on_reset)),
-        )
-        .child(
-            button(
-                "edgeless-zoom-in",
-                "chrome.edgeless_zoom.in",
-                "+".into(),
-                w_step,
-            )
-            .on_click(cx.listener(on_in)),
-        );
-
-    if !shadows.is_empty() {
-        bar = bar.shadow(shadows.into());
+    struct ToolbarView {
+        theme: PlaygroundTheme,
+        tool: EdgelessTool,
     }
 
-    bar.into_any_element()
-}
+    impl EdgelessToolbarHost for ToolbarView {
+        fn edgeless_active_tool(&self) -> EdgelessTool {
+            self.tool
+        }
 
-fn paint_fit_icon(bounds: ui::Bounds<ui::Pixels>, color: ui::Hsla, window: &mut Window) {
-    let x0 = f32::from(bounds.origin.x) + 2.5;
-    let y0 = f32::from(bounds.origin.y) + 2.5;
-    let x1 = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - 2.5;
-    let y1 = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 2.5;
-    let arm = 3.5;
-    let sw = 1.4;
-    for (qx, qy, qw, qh) in [
-        // Top-left bracket
-        (x0, y0, arm, sw),
-        (x0, y0, sw, arm),
-        // Top-right bracket
-        (x1 - arm, y0, arm, sw),
-        (x1 - sw, y0, sw, arm),
-        // Bottom-right bracket
-        (x1 - arm, y1 - sw, arm, sw),
-        (x1 - sw, y1 - arm, sw, arm),
-        // Bottom-left bracket
-        (x0, y1 - sw, arm, sw),
-        (x0, y1 - arm, sw, arm),
-    ] {
-        window.paint_quad(ui::fill(
-            ui::Bounds::new(point(px(qx), px(qy)), size(px(qw), px(qh))),
-            color,
-        ));
+        fn edgeless_active_shape_type(&self) -> ShapePreset {
+            ShapePreset::Rect
+        }
+
+        fn edgeless_toggle_shape_picker(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+        fn edgeless_select_tool(&mut self, _: EdgelessTool, _: &mut Window, _: &mut Context<Self>) {
+        }
+
+        fn edgeless_set_brush_color(
+            &mut self,
+            _: bool,
+            _: String,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) {
+        }
+
+        fn edgeless_set_brush_width(
+            &mut self,
+            _: bool,
+            _: f64,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) {
+        }
+    }
+
+    impl Render for ToolbarView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = self.theme.palette();
+            div()
+                .size_full()
+                .bg(palette.panel)
+                .child(build_edgeless_toolbar(
+                    self.tool,
+                    self.tool.is_shape().then_some(ShapePickerVisualState {
+                        active_shape: ShapePreset::Rect,
+                        progress: 1.0,
+                        interactive: true,
+                    }),
+                    (brush_panel::DEFAULT_BRUSH_COLOR, BRUSH_LINE_WIDTHS[0]),
+                    800.0,
+                    false,
+                    &palette,
+                    self.theme,
+                    cx,
+                ))
+                .child(build_zoom_controls(
+                    1.0,
+                    800.0,
+                    true,
+                    false,
+                    ui::Direction::Ltr,
+                    0.0,
+                    0.0,
+                    &palette,
+                    self.theme,
+                    |_, _, _, _| {},
+                    |_, _, _, _| {},
+                    |_, _, _, _| {},
+                    |_, _, _, _| {},
+                    cx,
+                ))
+        }
+    }
+
+    #[test]
+    fn hovered_edgeless_buttons_show_pressed_pixels_until_release() {
+        let cases: &[(EdgelessTool, &[&str])] = &[
+            (
+                EdgelessTool::Select,
+                &[
+                    "chrome.edgeless_zoom.in",
+                    "chrome.edgeless_zoom.out",
+                    "chrome.edgeless_zoom.reset",
+                    "chrome.edgeless_zoom.fit",
+                    "chrome.edgeless_toolbar.select",
+                    "chrome.edgeless_toolbar.hand",
+                ],
+            ),
+            (
+                EdgelessTool::Shape(ShapePreset::Rect),
+                &["chrome.edgeless_toolbar.shape.rect"],
+            ),
+            (
+                EdgelessTool::Brush,
+                &[
+                    "chrome.edgeless_toolbar.brush_color.black",
+                    "chrome.edgeless_toolbar.brush_width.2",
+                ],
+            ),
+        ];
+        for theme in [PlaygroundTheme::Light, PlaygroundTheme::Dark] {
+            let platform = HeadlessPlatform::new(800, 240, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|cx| {
+                crate::register_bundled_fonts(cx).unwrap();
+            });
+            let win = app
+                .update(|cx| {
+                    cx.open_window(ui::WindowOptions::default(), |_, cx| {
+                        cx.new(|_| ToolbarView {
+                            theme,
+                            tool: EdgelessTool::Select,
+                        })
+                    })
+                })
+                .unwrap();
+            let hw = platform.windows().into_iter().next().unwrap();
+
+            for &(tool, ids) in cases {
+                app.update(|cx| {
+                    win.update(cx, |view, _, cx| {
+                        view.tool = tool;
+                        cx.notify();
+                    })
+                    .unwrap();
+                });
+                hw.request_frame();
+                platform.advance_clock(Duration::from_millis(300));
+                platform.run_until_parked();
+                hw.request_frame();
+                let snapshot = app
+                    .update(|cx| win.update(cx, |_, window, _| window.frame_snapshot().clone()))
+                    .unwrap();
+
+                for &id in ids {
+                    let b = snapshot.elements[id].bounds;
+                    let position = point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0));
+                    let move_pointer = |position| {
+                        hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                            position,
+                            pressed_button: None,
+                            modifiers: Default::default(),
+                        }));
+                    };
+                    let sample = || {
+                        hw.request_frame();
+                        platform.run_until_parked();
+                        let image = app
+                            .update(|cx| win.update(cx, |_, window, _| window.render_to_image()))
+                            .unwrap()
+                            .unwrap();
+                        image::imageops::crop_imm(
+                            &image,
+                            b.x as u32,
+                            b.y as u32,
+                            b.width as u32,
+                            b.height as u32,
+                        )
+                        .to_image()
+                    };
+
+                    move_pointer(point(px(1.0), px(1.0)));
+                    let idle = sample();
+                    move_pointer(position);
+                    let hovered = sample();
+                    hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }));
+                    let pressed = sample();
+                    hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                    }));
+                    let released = sample();
+
+                    assert!(idle != hovered, "{theme:?} {id} must show hover feedback");
+                    assert!(
+                        hovered != pressed,
+                        "{theme:?} {id} must show pressed feedback during hover"
+                    );
+                    assert!(released == hovered, "{theme:?} {id} must restore hover");
+                }
+            }
+        }
     }
 }

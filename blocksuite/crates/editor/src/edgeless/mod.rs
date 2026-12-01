@@ -36,7 +36,7 @@ pub use canvas::{
     note_collapsed_height, note_scale, note_shadow_type, prop_bool, prop_f32,
     resolve_edgeless_color, rotated_bounds, spatial_blocks, world_bounds, world_rect,
 };
-pub use canvas_paint::{build_edgeless_layer, build_edgeless_layer_prepared};
+pub use canvas_paint::{build_edgeless_layer, build_edgeless_layer_prepared, canvas_tool_cursor};
 pub use element_toolbar::{
     AlignOp, BRUSH_LINE_WIDTHS, DEFAULT_HIGHLIGHTER_LINE_WIDTH, DEFAULT_PALETTES,
     EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot, ElementSubMenu,
