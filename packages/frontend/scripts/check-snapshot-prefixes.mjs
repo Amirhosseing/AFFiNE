@@ -1,0 +1,580 @@
+#!/usr/bin/env node
+// @ts-check
+
+/**
+ * Verifies that production `playground_bg.wasm` contains zero harness snapshot
+ * ID prefixes in WebAssembly Section 11 (Data).
+ *
+ * Modes:
+ *   node scripts/check-snapshot-prefixes.mjs --source-only
+ *   node scripts/check-snapshot-prefixes.mjs <path/to/playground_bg.wasm>
+ */
+
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const SCRIPT_DIR = fileURLToPath(new URL('.', import.meta.url));
+export const DEFAULT_REPO_ROOT = resolve(SCRIPT_DIR, '../../..');
+
+export const ZERO_IN_PRODUCTION = Object.freeze([
+  'edgeless.surface.',
+  'edgeless.note.',
+  'edgeless.frame.',
+  'edgeless.text.',
+  'edgeless.block.',
+  'page.presence.',
+  'overlay.slash_menu.item.',
+  'overlay.slash_menu.group.',
+  'overlay.linked_doc_menu.item.',
+  'overlay.linked_doc_menu.group.',
+  'overlay.linked_doc_menu.journal.',
+]);
+
+const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);
+const WASM_VERSION_1 = new Uint8Array([0x01, 0x00, 0x00, 0x00]);
+const DATA_SECTION_ID = 11;
+
+/**
+ * Collects all `.rs` files under `blocksuite/crates/<crate>/src/**`.
+ *
+ * @param {string} cratesRoot
+ * @returns {string[]}
+ */
+function collectRustSourceFiles(cratesRoot) {
+  /** @type {string[]} */
+  const files = [];
+  let crateEntries;
+  try {
+    crateEntries = readdirSync(cratesRoot, { withFileTypes: true });
+  } catch (err) {
+    throw new Error(
+      `Cannot read crates directory ${cratesRoot}: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  /** @param {string} dir */
+  function walkRs(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkRs(full);
+      } else if (entry.isFile() && entry.name.endsWith('.rs')) {
+        files.push(full);
+      }
+    }
+  }
+
+  for (const entry of crateEntries) {
+    if (!entry.isDirectory()) continue;
+    const srcDir = join(cratesRoot, entry.name, 'src');
+    try {
+      if (statSync(srcDir).isDirectory()) {
+        walkRs(srcDir);
+      }
+    } catch {
+      // Crate directory without a src directory.
+    }
+  }
+  return files;
+}
+
+const TEST_CFG_LINE = /^\s*#\[cfg\((?:test|all\(\s*test\b.*)\)\]\s*$/;
+const MOD_DECL_LINE =
+  /^(\s*)(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])\s*$/;
+
+/**
+ * Lists the module declarations of one Rust file. A declaration is test-only
+ * when a `#[cfg(test)]` or `#[cfg(all(test, ...))]` attribute precedes it.
+ * Inline test-only modules also report the line of the `}` that closes them,
+ * which rustfmt places at the indentation of the `mod` line.
+ *
+ * @param {string} file
+ * @param {string[]} lines
+ * @returns {Array<{ name: string, test: boolean, start: number, end: number }>}
+ */
+function moduleDeclarations(file, lines) {
+  const decls = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = MOD_DECL_LINE.exec(lines[i]);
+    if (!match) continue;
+    let start = i;
+    let test = false;
+    while (start > 0 && lines[start - 1].trim().startsWith('#[')) {
+      start -= 1;
+      test ||= TEST_CFG_LINE.test(lines[start]);
+    }
+    let end = i;
+    if (test && match[3] === '{') {
+      const close = match[1] + '}';
+      end = lines.indexOf(close, i + 1);
+      if (end === -1) {
+        throw new Error(
+          `${file}:${i + 1}: inline module ${match[2]} has no closing "${close}" line`
+        );
+      }
+    }
+    decls.push({ name: match[2], test, start, end });
+  }
+  return decls;
+}
+
+/**
+ * Returns the directory that holds the child module files of `file`.
+ *
+ * @param {string} file
+ */
+function childModuleDir(file) {
+  const name = basename(file);
+  return ['lib.rs', 'main.rs', 'mod.rs'].includes(name)
+    ? dirname(file)
+    : join(dirname(file), name.slice(0, -'.rs'.length));
+}
+
+/**
+ * Reads the production text of every Rust source file. Files of test-only
+ * modules are left out: a module declared under `#[cfg(test)]` and every
+ * module below it. Inline `#[cfg(test)]` modules are cut out of the text that
+ * remains, so assertions in unit tests never keep a prefix alive.
+ *
+ * @param {string[]} files
+ * @returns {Map<string, string>}
+ */
+function readProductionSources(files) {
+  /** @type {Map<string, string[]>} */
+  const lines = new Map(
+    files.map(file => [file, readFileSync(file, 'utf8').split('\n')])
+  );
+  const decls = new Map(
+    files.map(file => [
+      file,
+      moduleDeclarations(file, /** @type {string[]} */ (lines.get(file))),
+    ])
+  );
+
+  /** @type {string[]} */
+  const testRoots = [];
+  const isTestOnly = (/** @type {string} */ file) =>
+    testRoots.some(root => file === root + '.rs' || file.startsWith(root + '/'));
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const file of files) {
+      const testFile = isTestOnly(file);
+      for (const decl of decls.get(file) ?? []) {
+        if (!decl.test && !testFile) continue;
+        const root = join(childModuleDir(file), decl.name);
+        if (!testRoots.includes(root)) {
+          testRoots.push(root);
+          grew = true;
+        }
+      }
+    }
+  }
+
+  /** @type {Map<string, string>} */
+  const sources = new Map();
+  for (const file of files) {
+    if (isTestOnly(file)) continue;
+    const kept = [...(lines.get(file) ?? [])];
+    let cutEnd = -1;
+    const cuts = [];
+    for (const decl of decls.get(file) ?? []) {
+      if (decl.test && decl.start > cutEnd) {
+        cuts.push(decl);
+        cutEnd = decl.end;
+      }
+    }
+    for (const cut of cuts.reverse()) {
+      kept.splice(cut.start, cut.end - cut.start + 1);
+    }
+    sources.set(file, kept.join('\n'));
+  }
+  return sources;
+}
+
+/**
+ * Checks that every prefix in `prefixes` appears at least once in Rust sources
+ * under `<repoRoot>/blocksuite/crates/<crate>/src/**`.
+ *
+ * @param {{ repoRoot?: string, prefixes?: readonly string[] }} [options]
+ * @returns {{ ok: boolean, missing: string[], counts: Record<string, number>, scannedFiles: number }}
+ */
+export function verifySourcePrefixes(options = {}) {
+  const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
+  const prefixes = options.prefixes ?? ZERO_IN_PRODUCTION;
+  const cratesRoot = join(repoRoot, 'blocksuite', 'crates');
+  const sources = readProductionSources(collectRustSourceFiles(cratesRoot));
+
+  /** @type {Record<string, number>} */
+  const counts = Object.fromEntries(prefixes.map(prefix => [prefix, 0]));
+  for (const content of sources.values()) {
+    for (const prefix of prefixes) {
+      let from = 0;
+      while (true) {
+        const idx = content.indexOf(prefix, from);
+        if (idx === -1) break;
+        counts[prefix] += 1;
+        from = idx + 1;
+      }
+    }
+  }
+
+  const missing = prefixes.filter(prefix => counts[prefix] === 0);
+  return {
+    ok: missing.length === 0,
+    missing,
+    counts,
+    scannedFiles: sources.size,
+  };
+}
+
+/**
+ * Reads an unsigned LEB128 u32 from `bytes` within `[offset, end)`.
+ *
+ * @param {Uint8Array} bytes
+ * @param {number} offset
+ * @param {number} end
+ * @returns {{ value: number, next: number }}
+ */
+function readU32Leb(bytes, offset, end) {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  for (let count = 0; count < 5; count += 1) {
+    if (pos >= end) {
+      throw new Error(`Truncated unsigned LEB128 at byte offset ${offset}`);
+    }
+    const byte = bytes[pos++];
+    if (count === 4 && (byte & 0xf0) !== 0) {
+      throw new Error(`Unsigned LEB128 u32 overflow at byte offset ${offset}`);
+    }
+    result += (byte & 0x7f) * 2 ** shift;
+    if ((byte & 0x80) === 0) {
+      return { value: result, next: pos };
+    }
+    shift += 7;
+  }
+  throw new Error(`Overlong unsigned LEB128 at byte offset ${offset}`);
+}
+
+/**
+ * Skips a signed LEB128 integer of at most `maxBytes` within `[offset, end)`.
+ *
+ * @param {Uint8Array} bytes
+ * @param {number} offset
+ * @param {number} end
+ * @param {number} maxBytes
+ * @returns {number}
+ */
+function skipSignedLeb(bytes, offset, end, maxBytes) {
+  let pos = offset;
+  for (let count = 0; count < maxBytes; count += 1) {
+    if (pos >= end) {
+      throw new Error(`Truncated signed LEB128 at byte offset ${offset}`);
+    }
+    const byte = bytes[pos++];
+    if ((byte & 0x80) === 0) {
+      return pos;
+    }
+  }
+  throw new Error(`Overlong signed LEB128 at byte offset ${offset}`);
+}
+
+/**
+ * Skips a WebAssembly constant expression through its terminating `0x0b` opcode.
+ *
+ * @param {Uint8Array} bytes
+ * @param {number} offset
+ * @param {number} end
+ * @returns {number}
+ */
+function skipConstExpr(bytes, offset, end) {
+  let pos = offset;
+  while (pos < end) {
+    const opcode = bytes[pos++];
+    if (opcode === 0x0b) {
+      return pos;
+    }
+    if (opcode === 0x41) {
+      // i32.const
+      pos = skipSignedLeb(bytes, pos, end, 5);
+    } else if (opcode === 0x42) {
+      // i64.const
+      pos = skipSignedLeb(bytes, pos, end, 10);
+    } else if (opcode === 0x43) {
+      // f32.const
+      if (pos + 4 > end) {
+        throw new Error(`Truncated f32.const at byte offset ${pos - 1}`);
+      }
+      pos += 4;
+    } else if (opcode === 0x44) {
+      // f64.const
+      if (pos + 8 > end) {
+        throw new Error(`Truncated f64.const at byte offset ${pos - 1}`);
+      }
+      pos += 8;
+    } else if (opcode === 0x23 || opcode === 0xd2) {
+      // global.get / ref.func
+      pos = readU32Leb(bytes, pos, end).next;
+    } else if (opcode === 0xd0) {
+      // ref.null heaptype
+      pos = skipSignedLeb(bytes, pos, end, 5);
+    } else if (
+      opcode === 0x6a ||
+      opcode === 0x6b ||
+      opcode === 0x6c ||
+      opcode === 0x7c ||
+      opcode === 0x7d ||
+      opcode === 0x7e
+    ) {
+      // Extended constant expression arithmetic (i32/i64 add/sub/mul)
+    } else if (opcode === 0xfd) {
+      // SIMD v128.const
+      const sub = readU32Leb(bytes, pos, end);
+      if (sub.value !== 0x0c) {
+        throw new Error(
+          `Unsupported SIMD opcode 0xfd 0x${sub.value.toString(16)} in constant expression`
+        );
+      }
+      if (sub.next + 16 > end) {
+        throw new Error(`Truncated v128.const at byte offset ${pos - 1}`);
+      }
+      pos = sub.next + 16;
+    } else {
+      throw new Error(
+        `Unsupported opcode 0x${opcode.toString(16)} in Data segment constant expression at byte offset ${pos - 1}`
+      );
+    }
+  }
+  throw new Error(
+    `Unterminated Data segment constant expression starting at byte offset ${offset}`
+  );
+}
+
+/**
+ * Parses Section 11 (Data) from a WebAssembly binary and returns each data
+ * segment's independent payload slice.
+ *
+ * @param {Uint8Array} bytes
+ * @returns {{ segments: Array<{ index: number, mode: number, payload: Uint8Array }>, totalDataBytes: number }}
+ */
+export function extractWasmDataSegments(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 8) {
+    throw new Error('Wasm binary is shorter than the 8-byte header');
+  }
+  for (let i = 0; i < 4; i += 1) {
+    if (bytes[i] !== WASM_MAGIC[i]) {
+      throw new Error('Invalid Wasm magic header (expected \\0asm)');
+    }
+  }
+  for (let i = 0; i < 4; i += 1) {
+    if (bytes[4 + i] !== WASM_VERSION_1[i]) {
+      throw new Error('Unsupported Wasm binary version (expected version 1)');
+    }
+  }
+
+  let pos = 8;
+  /** @type {{ start: number, end: number } | null} */
+  let dataSection = null;
+
+  while (pos < bytes.length) {
+    const sectionId = bytes[pos++];
+    const sizeInfo = readU32Leb(bytes, pos, bytes.length);
+    const payloadStart = sizeInfo.next;
+    const payloadEnd = payloadStart + sizeInfo.value;
+    if (payloadEnd > bytes.length) {
+      throw new Error(
+        `Section ${sectionId} length ${sizeInfo.value} exceeds binary size ${bytes.length} at byte offset ${payloadStart}`
+      );
+    }
+    if (sectionId === DATA_SECTION_ID) {
+      if (dataSection !== null) {
+        throw new Error('Duplicate Wasm Section 11 (Data)');
+      }
+      dataSection = { start: payloadStart, end: payloadEnd };
+    }
+    pos = payloadEnd;
+  }
+
+  if (dataSection === null) {
+    throw new Error('Missing Wasm Section 11 (Data)');
+  }
+  if (dataSection.start === dataSection.end) {
+    throw new Error('Wasm Section 11 (Data) is empty');
+  }
+
+  const countInfo = readU32Leb(bytes, dataSection.start, dataSection.end);
+  const segmentCount = countInfo.value;
+  if (segmentCount === 0) {
+    throw new Error('Wasm Section 11 (Data) declares 0 data segments');
+  }
+
+  let segPos = countInfo.next;
+  /** @type {Array<{ index: number, mode: number, payload: Uint8Array }>} */
+  const segments = [];
+  let totalDataBytes = 0;
+
+  for (let index = 0; index < segmentCount; index += 1) {
+    const modeInfo = readU32Leb(bytes, segPos, dataSection.end);
+    const mode = modeInfo.value;
+    segPos = modeInfo.next;
+
+    if (mode === 0) {
+      // Active segment targeting memory 0.
+      segPos = skipConstExpr(bytes, segPos, dataSection.end);
+    } else if (mode === 1) {
+      // Passive segment: no memory index or offset expression.
+    } else if (mode === 2) {
+      // Active segment with explicit memory index.
+      const memIdxInfo = readU32Leb(bytes, segPos, dataSection.end);
+      segPos = skipConstExpr(bytes, memIdxInfo.next, dataSection.end);
+    } else {
+      throw new Error(
+        `Unsupported Wasm Data segment mode ${mode} at segment ${index}`
+      );
+    }
+
+    const lenInfo = readU32Leb(bytes, segPos, dataSection.end);
+    const dataStart = lenInfo.next;
+    const dataEnd = dataStart + lenInfo.value;
+    if (dataEnd > dataSection.end) {
+      throw new Error(
+        `Data segment ${index} length ${lenInfo.value} exceeds Section 11 bounds`
+      );
+    }
+    segments.push({
+      index,
+      mode,
+      payload: bytes.subarray(dataStart, dataEnd),
+    });
+    totalDataBytes += lenInfo.value;
+    segPos = dataEnd;
+  }
+
+  if (segPos !== dataSection.end) {
+    throw new Error(
+      `Trailing bytes in Wasm Section 11 (Data): parsed to ${segPos}, section ends at ${dataSection.end}`
+    );
+  }
+  if (totalDataBytes === 0) {
+    throw new Error('Wasm Section 11 (Data) contains 0 payload bytes');
+  }
+
+  return { segments, totalDataBytes };
+}
+
+/**
+ * Searches each Wasm Data segment payload independently for forbidden ASCII
+ * snapshot prefixes.
+ *
+ * @param {Uint8Array} bytes
+ * @param {readonly string[]} [prefixes]
+ */
+export function scanWasmDataPrefixes(bytes, prefixes = ZERO_IN_PRODUCTION) {
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const { segments, totalDataBytes } = extractWasmDataSegments(bytes);
+
+  /** @type {Array<{ prefix: string, count: number, firstSegment: number, firstOffset: number }>} */
+  const hits = [];
+
+  for (const prefix of prefixes) {
+    const needle = Buffer.from(prefix, 'ascii');
+    let count = 0;
+    let firstSegment = -1;
+    let firstOffset = -1;
+
+    for (const seg of segments) {
+      const hay = Buffer.from(
+        seg.payload.buffer,
+        seg.payload.byteOffset,
+        seg.payload.byteLength
+      );
+      let from = 0;
+      while (from <= hay.length - needle.length) {
+        const idx = hay.indexOf(needle, from);
+        if (idx === -1) break;
+        if (firstSegment === -1) {
+          firstSegment = seg.index;
+          firstOffset = idx;
+        }
+        count += 1;
+        from = idx + 1;
+      }
+    }
+
+    if (count > 0) {
+      hits.push({ prefix, count, firstSegment, firstOffset });
+    }
+  }
+
+  return {
+    ok: hits.length === 0,
+    sha256,
+    segmentCount: segments.length,
+    totalDataBytes,
+    hits,
+  };
+}
+
+/**
+ * CLI entrypoint.
+ *
+ * @param {string[]} argv
+ */
+function main(argv) {
+  if (argv.length !== 1) {
+    throw new Error(
+      'Usage: node scripts/check-snapshot-prefixes.mjs --source-only | <path/to/playground_bg.wasm>'
+    );
+  }
+
+  const arg = argv[0];
+  const sourceResult = verifySourcePrefixes();
+  if (!sourceResult.ok) {
+    throw new Error(
+      `Snapshot prefix liveness check failed across ${sourceResult.scannedFiles} Rust files. Missing prefixes: ${sourceResult.missing.join(', ')}`
+    );
+  }
+
+  if (arg === '--source-only') {
+    console.log(
+      `Snapshot prefix source liveness check passed (${ZERO_IN_PRODUCTION.length}/${ZERO_IN_PRODUCTION.length} prefixes found across ${sourceResult.scannedFiles} Rust files).`
+    );
+    return;
+  }
+
+  const wasmPath = resolve(arg);
+  const wasmBytes = readFileSync(wasmPath);
+  const scan = scanWasmDataPrefixes(wasmBytes);
+
+  if (!scan.ok) {
+    const lines = [
+      `Forbidden snapshot prefixes found in Wasm Section 11 (Data): ${wasmPath}`,
+      `SHA-256: ${scan.sha256}`,
+      ...scan.hits.map(
+        hit =>
+          `  - ${hit.prefix}: count=${hit.count}, first_segment=${hit.firstSegment}, first_offset=${hit.firstOffset}`
+      ),
+    ];
+    throw new Error(lines.join('\n'));
+  }
+
+  console.log(
+    `Wasm Section 11 snapshot prefix gate passed (${ZERO_IN_PRODUCTION.length}/${ZERO_IN_PRODUCTION.length} prefixes at 0, ${scan.segmentCount} segments, ${scan.totalDataBytes} data bytes, sha256=${scan.sha256}).`
+  );
+}
+
+const isMain =
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  try {
+    main(process.argv.slice(2));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+}

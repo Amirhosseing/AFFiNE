@@ -35,6 +35,10 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createChromiumHarness, openPageTarget } from './chromium-harness.mjs';
+import {
+  listLegacyWorkspaceDatabases,
+  verifyLegacyWorkspaceReadiness,
+} from './legacy-workspace-readiness.mjs';
 import { stageCanaryDualShell } from './stage-canary-dual-shell.mjs';
 import { verifyZeroThirdPartyJs } from './verify-zero-third-party-js.mjs';
 
@@ -342,173 +346,6 @@ export function assertSaveClocks(saved, expectedCounts) {
   }
 }
 
-// Run in the page after navigation. Recheck the control after the browser paints.
-async function waitForLegacyControl(timeoutMs) {
-  const selectors =
-    'button, a[href], input:not([type="hidden"]), textarea, select, ' +
-    '[role="button"], [contenteditable="true"], [role="textbox"]';
-  function control() {
-    if (document.readyState !== 'complete') return;
-    return Array.from(
-      document.querySelectorAll('#app :is(' + selectors + ')')
-    ).find(el => {
-      if (
-        el.matches(':disabled') ||
-        el.closest(
-          '[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [aria-busy="true"]'
-        )
-      )
-        return false;
-      return (
-        Array.from(el.getClientRects()).some(
-          r => r.width > 0 && r.height > 0
-        ) &&
-        el.checkVisibility({
-          visibilityProperty: true,
-          opacityProperty: true,
-        }) &&
-        getComputedStyle(el).pointerEvents !== 'none'
-      );
-    });
-  }
-  return new Promise((resolve, reject) => {
-    let consecutive = 0;
-    let frame = requestAnimationFrame(check);
-    const timeout = setTimeout(() => {
-      cancelAnimationFrame(frame);
-      reject(
-        new Error(
-          'Legacy shell did not render a visible interactive control in #app'
-        )
-      );
-    }, timeoutMs);
-    function check() {
-      const el = control();
-      consecutive = el ? consecutive + 1 : 0;
-      if (consecutive >= 2) {
-        clearTimeout(timeout);
-        resolve(el.tagName);
-        return;
-      }
-      frame = requestAnimationFrame(check);
-    }
-  });
-}
-
-async function verifyLegacyMount(tab, baseUrl) {
-  const timeoutMs = Number(
-    process.env.AFFINE_LEGACY_CONTROL_TIMEOUT_MS ?? 15000
-  );
-  assert.ok(
-    Number.isSafeInteger(timeoutMs) && timeoutMs > 0,
-    'AFFINE_LEGACY_CONTROL_TIMEOUT_MS must be a positive integer'
-  );
-  const failure = Promise.withResolvers();
-  const critical = new Map();
-  const workers = new Set();
-  let idle = Promise.withResolvers();
-  const deadline = setTimeout(() => {
-    failure.reject(
-      new Error(
-        'Legacy shell startup timed out: ' +
-          Array.from(critical.values()).join(', ')
-      )
-    );
-  }, 25000);
-  function finishRequest(id) {
-    if (critical.delete(id) && !critical.size) {
-      idle.resolve();
-      idle = Promise.withResolvers();
-    }
-  }
-  const onMessage = event => {
-    const { method, params } = JSON.parse(event.data);
-    if (method === 'Runtime.exceptionThrown') {
-      const details = params.exceptionDetails;
-      failure.reject(new Error(details.exception?.description || details.text));
-    } else if (method === 'Network.requestWillBeSent') {
-      const url = params.request.url;
-      if (
-        ['Document', 'Script', 'Stylesheet'].includes(params.type) ||
-        /\.(?:wasm|m?js|css|html?)(?:[?#]|$)/i.test(url)
-      ) {
-        critical.set(params.requestId, url);
-        if (!params.loaderId) workers.add(params.requestId);
-      }
-    } else if (method === 'Network.responseReceived') {
-      const res = params.response;
-      if (res.mimeType === 'application/wasm')
-        critical.set(params.requestId, res.url);
-      if (critical.has(params.requestId) && res.status >= 400) {
-        failure.reject(
-          new Error(`Legacy shell HTTP ${res.status}: ${res.url}`)
-        );
-      }
-    } else if (
-      method === 'Network.loadingFailed' &&
-      critical.has(params.requestId)
-    ) {
-      failure.reject(
-        new Error(`${params.errorText}: ${critical.get(params.requestId)}`)
-      );
-    } else if (
-      method === 'Network.responseReceivedExtraInfo' &&
-      workers.delete(params.requestId)
-    ) {
-      // Worker requests have no loader ID. Chromium reports their HTTP status
-      // on the page target and reports completion on the worker target.
-      if (params.statusCode >= 400) {
-        failure.reject(
-          new Error(
-            `Legacy worker HTTP ${params.statusCode}: ${critical.get(params.requestId)}`
-          )
-        );
-      }
-      finishRequest(params.requestId);
-    } else if (method === 'Network.loadingFinished') {
-      finishRequest(params.requestId);
-    } else if (method === 'Log.entryAdded') {
-      const entry = params.entry;
-      if (
-        entry.level === 'error' &&
-        (entry.source !== 'network' || critical.has(entry.networkRequestId))
-      ) {
-        failure.reject(new Error(`${entry.text} ${entry.url || ''}`));
-      }
-    }
-  };
-  tab.ws.addEventListener('message', onMessage);
-  try {
-    return await Promise.race([
-      failure.promise,
-      (async () => {
-        const nav = await tab.send('Page.navigate', {
-          url: baseUrl + '/?shell=legacy',
-        });
-        if (nav.errorText) throw new Error(nav.errorText);
-        let control;
-        do {
-          if (critical.size) await idle.promise;
-          control = await tab.evalJs(`(${waitForLegacyControl})(${timeoutMs})`);
-        } while (critical.size);
-        assert.ok(
-          await tab.evalJs(
-            "document.cookie.split('; ').includes('affine_shell=legacy')"
-          )
-        );
-        assert.equal(
-          await tab.evalJs('Boolean(window.__AFFINE_LEGACY_SHELL__)'),
-          false
-        );
-        return control;
-      })(),
-    ]);
-  } finally {
-    clearTimeout(deadline);
-    tab.ws.removeEventListener('message', onMessage);
-  }
-}
-
 export function stageVerificationBundle(cli, outDir) {
   const legacyDir = cli['legacy-dir'];
   return stageCanaryDualShell({
@@ -582,17 +419,54 @@ async function verify(cli, outDir, harness, openTabs) {
 
   if (cli['legacy-dir']) {
     const tab = await openNewTab();
-    const control = await verifyLegacyMount(tab, baseUrl);
+    const yjsModuleUrl =
+      typeof cli['yjs-bundle'] === 'string'
+        ? pathToFileURL(resolve(cli['yjs-bundle'])).href
+        : undefined;
+    const mounted = await verifyLegacyWorkspaceReadiness(tab, baseUrl, {
+      yjsModuleUrl,
+    });
+    const initialDbs = await listLegacyWorkspaceDatabases(tab);
+    assert.ok(
+      initialDbs.length > 0,
+      'Legacy shell mounted without any local:workspace:* database'
+    );
+
+    // Reopen the document deep link in a new tab of the same profile. The
+    // welcome template stays blocked, so the shell must load the workspace
+    // from the IndexedDB that the first launch wrote.
+    const reopenTab = await openNewTab();
+    await reopenTab.send('Network.setBlockedURLs', {
+      urls: ['*onboarding*.zip*', '*welcome-template*'],
+    });
+    const reopened = await verifyLegacyWorkspaceReadiness(reopenTab, baseUrl, {
+      mode: 'reopen',
+      expectedWsId: mounted.wsId,
+      expectedDocId: mounted.docId,
+      expectedWorkspaceDbCount: initialDbs.length,
+      yjsModuleUrl,
+    });
     if (outDir) {
-      const shot = await tab.send('Page.captureScreenshot', { format: 'png' });
+      const shot = await reopenTab.send('Page.captureScreenshot', {
+        format: 'png',
+      });
       writeFileSync(
         join(outDir, 'legacy-shell.png'),
         Buffer.from(shot.data, 'base64')
       );
     }
     console.log(
-      'The supplied mobile bundle mounted on the legacy route. Control:',
-      control
+      'The supplied mobile bundle mounted on the legacy route:',
+      JSON.stringify({
+        wsId: mounted.wsId,
+        docId: mounted.docId,
+        pathname: mounted.pathname,
+        navigatedFromHome: mounted.navigatedFromHome,
+        reopened: {
+          pathname: reopened.pathname,
+          workspaceDbNames: reopened.workspaceDbNames,
+        },
+      })
     );
     return;
   }

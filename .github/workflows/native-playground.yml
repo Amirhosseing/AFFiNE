@@ -416,6 +416,7 @@ jobs:
             ../../blocksuite/crates/playground/web/pkg/playground_bg.wasm \
             -o ../../blocksuite/crates/playground/web/pkg/playground_bg.opt.wasm
           mv ../../blocksuite/crates/playground/web/pkg/playground_bg.opt.wasm ../../blocksuite/crates/playground/web/pkg/playground_bg.wasm
+          node scripts/check-snapshot-prefixes.mjs ../../blocksuite/crates/playground/web/pkg/playground_bg.wasm
           WASM_RAW=$(wc -c < ../../blocksuite/crates/playground/web/pkg/playground_bg.wasm | tr -d ' ')
           WASM_GZIP=$(gzip -9 -c ../../blocksuite/crates/playground/web/pkg/playground_bg.wasm | wc -c | tr -d ' ')
           echo "WASM_RAW=$WASM_RAW" >> "$GITHUB_ENV"
@@ -624,7 +625,7 @@ jobs:
         run: yarn install --immutable
 
       - name: Test Web host behavior in Chromium
-        run: node --test packages/frontend/hosts/web/tests/*.browser.mjs
+        run: node --test --test-concurrency=2 packages/frontend/hosts/web/tests/*.browser.mjs
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.98.1

@@ -16,6 +16,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
+import * as Y from 'yjs';
+
 import {
   closeBrowserResources,
   createChromiumHarness,
@@ -120,66 +122,145 @@ await test('sign-in consumes the provider configuration before checking the butt
   }
 });
 
-await test('the legacy CLI requires an interactive shell and reaps Chromium', async t => {
+await test('the legacy CLI requires a mounted workspace document and reaps Chromium', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'legacy-fixtures-'));
   const wasm = join(dir, 'wasm');
   const legacy = join(dir, 'legacy');
   const cli = fileURLToPath(
     new URL('../scripts/verify-canary-dual-shell-e2e.mjs', import.meta.url)
   );
+
+  const rootDoc = new Y.Doc();
+  const pages = new Y.Array();
+  const pageEntry = new Y.Map();
+  pageEntry.set('id', 'doc-cli');
+  pages.push([pageEntry]);
+  rootDoc.getMap('meta').set('pages', pages);
+  const rootBin = Array.from(Y.encodeStateAsUpdate(rootDoc));
+
+  const pageDoc = new Y.Doc();
+  const pageBlock = new Y.Map();
+  pageBlock.set('sys:id', 'block-root');
+  pageBlock.set('sys:flavour', 'affine:page');
+  pageDoc.getMap('blocks').set('block-root', pageBlock);
+  const pageBin = Array.from(Y.encodeStateAsUpdate(pageDoc));
+
+  const editorPage = script => `<!doctype html><div id="app">
+    <div data-affine-editor-container="true" data-testid="editor-doc-cli" style="width:320px;height:480px;display:block;">
+      <editor-host style="display:block;width:320px;height:480px;">Mounted</editor-host>
+    </div>
+  </div>
+  <script>
+    const writeWorkspace = async () => {
+      const db = await new Promise((ok, fail) => {
+        const req = indexedDB.open('local:workspace:ws-cli', 3);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          d.createObjectStore('snapshots', { keyPath: 'docId' });
+          const u = d.createObjectStore('updates', { keyPath: ['docId', 'createdAt'] });
+          u.createIndex('docId', 'docId', { unique: false });
+        };
+        req.onsuccess = () => ok(req.result);
+        req.onerror = () => fail(req.error);
+      });
+      const tx = db.transaction(['snapshots', 'updates'], 'readwrite');
+      tx.objectStore('snapshots').put({ docId: 'ws-cli', bin: Uint8Array.from(${JSON.stringify(rootBin)}), createdAt: new Date(1000), updatedAt: new Date(1000) });
+      tx.objectStore('updates').put({ docId: 'doc-cli', bin: Uint8Array.from(${JSON.stringify(pageBin)}), createdAt: new Date(2000) });
+      db.close();
+    };
+    ${script}
+  </script>`;
+  // The shell moves to the document route with the History API, so only a
+  // direct GET of the route shows whether the server can serve a deep link.
+  const spaRoute =
+    "history.replaceState(null, '', '/workspace/ws-cli/doc-cli');";
+
   const cases = [
-    ['interactive', '<button>Open workspace</button>', null],
     [
-      'CSS entrance',
-      `<style>
-        @keyframes enter { from { opacity: 0 } to { opacity: 1 } }
-        button { animation: enter 100ms ease 400ms both }
-      </style><button>Open workspace</button>`,
+      'valid workspace document',
+      {
+        redirectTo: '/workspace/ws-cli/doc-cli',
+        html: editorPage('writeWorkspace();'),
+      },
       null,
     ],
     [
+      'deep-link-404',
+      { html: editorPage(spaRoute + 'writeWorkspace();') },
+      /Legacy shell HTTP 404: http:\/\/127\.0\.0\.1:\d+\/workspace\/ws-cli\/doc-cli/,
+    ],
+    [
+      'route-lost',
+      {
+        // The first read-only IndexedDB probe of the verifier (an open without
+        // a version) moves the shell back to the Retry route before the
+        // workspace is written.
+        html: editorPage(`${spaRoute}
+          const open = indexedDB.open.bind(indexedDB);
+          indexedDB.open = (...args) => {
+            const req = open(...args);
+            if (args.length === 1) {
+              indexedDB.open = open;
+              history.replaceState(null, '', '/');
+              document.querySelector('#app').innerHTML = '<button>Retry</button>';
+              writeWorkspace();
+            }
+            return req;
+          };`),
+      },
+      /Legacy shell lost the mounted document \/workspace\/ws-cli\/doc-cli: Legacy shell route "\/" is not a valid/,
+    ],
+    [
+      'retry button on root',
+      {
+        html: '<!doctype html><div id="app"><button>Retry</button></div>',
+      },
+      /not a valid \/workspace\/<wsId>\/<docId> path/,
+    ],
+    [
       'exception after progress',
-      '<script>document.querySelector("#app").append(document.createElement("progress"));throw Error("editor startup failed")</script>',
+      {
+        html: '<!doctype html><div id="app"><script>document.querySelector("#app").append(document.createElement("progress"));throw Error("editor startup failed")</script></div>',
+      },
       /editor startup failed/,
     ],
     [
       'missing entry',
-      '<script type="module" src="/missing.js"></script>',
+      {
+        html: '<!doctype html><div id="app"><script type="module" src="/missing.js"></script></div>',
+      },
       /404.*missing\.js/,
     ],
-    ['invalid module', '<script type="module">const =</script>', /SyntaxError/],
-    ['progress only', '<progress></progress>', /visible interactive control/],
     [
-      'CSS-hidden control',
-      '<progress></progress><div style="visibility:hidden"><button>Open workspace</button></div>',
-      /visible interactive control/,
+      'invalid module',
+      {
+        html: '<!doctype html><div id="app"><script type="module">const =</script></div>',
+      },
+      /SyntaxError/,
     ],
     [
-      'zero-area control',
-      '<progress></progress><button style="border:0;padding:0;width:0;height:0"></button>',
-      /visible interactive control/,
+      'editor DOM without IndexedDB',
+      {
+        redirectTo: '/workspace/ws-no-db/doc-cli',
+        html: '<!doctype html><div id="app"><div data-affine-editor-container="true" data-testid="editor-doc-cli" style="width:320px;height:480px;display:block;"><editor-host>Mounted</editor-host></div></div>',
+      },
+      /IndexedDB database does not exist: local:workspace:ws-no-db/,
     ],
   ];
   try {
     mkdirSync(wasm);
     mkdirSync(legacy);
     writeWasmFixture(wasm);
-    for (const [name, body, error] of cases) {
+    for (const [name, fixture, error] of cases) {
       await t.test(name, async () => {
         let server;
         let pid;
         const temp = mkdtempSync('/tmp/v-');
         const index = join(legacy, 'index.html');
         try {
-          writeFileSync(
-            index,
-            '<!doctype html><div id="app">' + body + '</div>'
-          );
+          writeFileSync(index, fixture.html);
           server = createServer((req, res) => {
-            if (new URL(req.url, 'http://localhost').pathname !== '/') {
-              res.writeHead(404).end();
-              return;
-            }
+            const pathname = new URL(req.url, 'http://localhost').pathname;
             const work = readdirSync(temp).find(value =>
               value.startsWith('affine-canary-')
             );
@@ -188,6 +269,18 @@ await test('the legacy CLI requires an interactive shell and reaps Chromium', as
                 join(temp, work, 'chrome-profile', 'SingletonLock')
               );
               pid = Number(lock.slice(lock.lastIndexOf('-') + 1));
+            }
+            if (pathname === '/' && fixture.redirectTo) {
+              res.writeHead(302, {
+                Location: fixture.redirectTo,
+                'Set-Cookie': 'affine_shell=legacy; Path=/',
+              });
+              res.end();
+              return;
+            }
+            if (pathname !== '/' && pathname !== fixture.redirectTo) {
+              res.writeHead(404).end();
+              return;
             }
             res.writeHead(200, {
               'Content-Type': 'text/html',
@@ -222,7 +315,12 @@ await test('the legacy CLI requires an interactive shell and reaps Chromium', as
               return true;
             });
           } else {
-            assert.match((await run).stdout, /mounted on the legacy route/);
+            const { stdout } = await run;
+            assert.match(stdout, /mounted on the legacy route/);
+            assert.match(
+              stdout,
+              /"reopened":\{"pathname":"\/workspace\/ws-cli\/doc-cli","workspaceDbNames":\["local:workspace:ws-cli"\]\}/
+            );
           }
           assert.ok(pid > 0);
           assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' });

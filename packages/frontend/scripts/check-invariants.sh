@@ -535,4 +535,7 @@ if grep -qE '(-all_load|-undefined[ ,]+dynamic_lookup|-z[ ,]+nodelete)' <<<"$LIN
   fail "Detected leaked root NAPI linker flags in rustc invocation"
 fi
 
+echo "==> Checking snapshot prefix liveness"
+node "$SCRIPT_DIR/check-snapshot-prefixes.mjs" --source-only
+
 echo "All static invariants passed."
