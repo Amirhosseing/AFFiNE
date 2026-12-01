@@ -1,14 +1,14 @@
-//! Table cell preedit snapshot patching, hit-testing, IME bounds, and focus/caret/selection painting.
-
-use std::ops::Range;
+//! Table cell preedit snapshot patching, focus/caret/selection painting, axis previews, and the
+//! Active Note table controls.
 
 use blocksuite_playground_doc::{
     read::{BlockContent, TableCell},
     session::split_delta,
 };
-use ui::{Bounds, Pixels, Point, Window, div, prelude::*, px};
+use ui::{div, prelude::*, px};
 use y_octo::{TextDeltaOp, TextInsert};
 
+use super::TablePaintFrame;
 use crate::{
     PlaygroundView,
     block_flow::{FlowLayout, FlowRect, PAGE_SURFACE_ID, PageViewport},
@@ -78,6 +78,25 @@ impl PlaygroundView {
         width: f32,
         palette: &Palette,
     ) -> Option<ui::AnyElement> {
+        let height = viewport.height;
+        self.table_axis_preview_in(
+            block,
+            TablePaintFrame::Page(viewport),
+            width,
+            height,
+            palette,
+        )
+    }
+
+    /// Axis highlight and add/trim preview of `block`, clipped to the `width` × `height` layer.
+    pub(super) fn table_axis_preview_in(
+        &self,
+        block: &crate::block_flow::FlowBlock,
+        frame: TablePaintFrame,
+        width: f32,
+        height: f32,
+        palette: &Palette,
+    ) -> Option<ui::AnyElement> {
         use blocksuite_editor::overlays::TableAxisMenu;
 
         let drag = self
@@ -96,8 +115,7 @@ impl PlaygroundView {
         }
         let cells = &block.body.table_cells;
         let first = cells.first()?;
-        let ox = viewport.column_x + block.x - self.overlays.code_scroll_x(&block.block_id);
-        let oy = block.y - viewport.scroll_y;
+        let scroll_x = self.overlays.code_scroll_x(&block.block_id);
         let mut rects = Vec::new();
         let mut dashed = false;
         let mut id = "overlay.table_toolbar.axis_selection";
@@ -144,7 +162,7 @@ impl PlaygroundView {
             } else {
                 id = "overlay.table_hover.grow_preview";
                 dashed = true;
-                let rtl = self.flow_layout()?.direction == ui::Direction::Rtl;
+                let rtl = self.active_overlay_target()?.1.direction == ui::Direction::Rtl;
                 let added_width = cols as f32 * 120.0;
                 let offset = if rtl { added_width } else { 0.0 };
                 let start = if rtl { first.rect.x } else { last.rect.right() };
@@ -169,21 +187,18 @@ impl PlaygroundView {
                 }
             }
         }
-        let left = (viewport.column_x + block.x).max(0.0);
+        let body = frame.map(FlowRect::new(block.x, block.y, block.body.width, 0.0));
+        let left = body.x.max(0.0);
         let right = if dashed {
             width
         } else {
-            width.min(viewport.column_x + block.x + block.body.width)
+            width.min(body.right())
         };
         rects.retain_mut(|r| {
-            let x = (ox + r.x).max(left);
-            let y = (oy + r.y).max(0.0);
-            *r = FlowRect::new(
-                x,
-                y,
-                (ox + r.right()).min(right) - x,
-                (oy + r.bottom()).min(viewport.height) - y,
-            );
+            let m = frame.map(r.translated(block.x - scroll_x, block.y));
+            let x = m.x.max(left);
+            let y = m.y.max(0.0);
+            *r = FlowRect::new(x, y, m.right().min(right) - x, m.bottom().min(height) - y);
             r.w > 0.0 && r.h > 0.0
         });
         let first = rects.first()?;
@@ -235,7 +250,10 @@ impl PlaygroundView {
         cx: &mut ui::Context<Self>,
     ) -> Vec<ui::AnyElement> {
         let mut out = Vec::new();
-        if self.table_is_readonly() || self.database_record_sheet.is_some() {
+        if self.table_is_readonly()
+            || self.database_record_sheet.is_some()
+            || self.active_note_touch_table_bar(self.window_size.0)
+        {
             return out;
         }
         let Some(cell) = self.table_cell.as_ref() else {
@@ -251,15 +269,304 @@ impl PlaygroundView {
             return out;
         };
         let screen = t.rect_to_screen(&FlowRect::new(block.x, block.y, block.body.width, 40.0));
+        let (dx, dy) = self.view_window_offset();
         out.push(self.build_table_axis_menu(
             axis_menu,
-            screen.x,
-            (screen.y + 8.0).max(self.topbar_height() + 8.0),
+            screen.x - dx,
+            (screen.y - dy + 8.0).max(self.topbar_height() + 8.0),
             self.window_size.1,
             self.window_size.0,
             palette,
             cx,
         ));
+        out
+    }
+
+    /// Whether the edited Note shows the touch table bar of the Page in place of the desktop
+    /// table controls and the canvas toolbar: a writable table cell is focused on a touch host
+    /// or in a viewport narrower than 600 px.
+    pub(crate) fn active_note_touch_table_bar(&self, viewport_width: f32) -> bool {
+        (self.is_touch_host() || viewport_width < 600.0)
+            && self.table_cell.is_some()
+            && !self.table_is_readonly()
+            && self.database_record_sheet.is_none()
+            && self.active_note_table_target().is_some()
+    }
+
+    /// Focus ring, selection, caret, axis preview, add bars with corner, column resize
+    /// dividers, and axis pills of the table being edited inside an Edgeless Active Note, all
+    /// mapped through `frame` (controls keep their screen size at every zoom).
+    pub(crate) fn active_note_table_elements(
+        &self,
+        layout: &FlowLayout,
+        frame: TablePaintFrame,
+        palette: &Palette,
+        caret_alpha: f32,
+        cx: &mut ui::Context<Self>,
+    ) -> Vec<ui::AnyElement> {
+        use blocksuite_editor::overlays::{
+            TableAddDrag, TableAddDragKind, TableAxisMenu, TableColResizeDrag,
+        };
+        use ui::{CursorStyle, MouseButton, MouseDownEvent, SharedString};
+
+        let mut out = self.table_cell_paint(layout, frame, palette, caret_alpha);
+        let Some((width, height)) = frame.extent() else {
+            return out;
+        };
+        let cell = self.table_cell.as_ref();
+        let Some(block_id) = self
+            .overlays
+            .table_hover
+            .add_drag
+            .as_ref()
+            .map(|d| d.block_id.as_str())
+            .or_else(|| cell.map(|c| c.block_id.as_str()))
+        else {
+            return out;
+        };
+        let Some(block) = layout.block(block_id) else {
+            return out;
+        };
+        out.extend(self.table_axis_preview_in(block, frame, width, height, palette));
+        if self.table_is_readonly() || block.body.table_cells.is_empty() {
+            return out;
+        }
+        if self.active_note_touch_table_bar(width) {
+            let v = PageViewport {
+                column_x: 0.0,
+                height,
+                scroll_y: 0.0,
+            };
+            out.push(self.build_touch_table_toolbar(v, width, palette, cx));
+            return out;
+        }
+        let scroll_x = self.overlays.code_scroll_x(block_id);
+        let cells = &block.body.table_cells;
+        let (l, t, r, b) = cells.iter().fold(
+            (f32::INFINITY, f32::INFINITY, f32::MIN, f32::MIN),
+            |(l, t, r, b), c| {
+                (
+                    l.min(c.rect.x),
+                    t.min(c.rect.y),
+                    r.max(c.rect.right()),
+                    b.max(c.rect.bottom()),
+                )
+            },
+        );
+        let at = |x: f32, y: f32, w: f32, h: f32| {
+            div()
+                .absolute()
+                .left(px(x.round()))
+                .top(px(y.round()))
+                .w(px(w))
+                .h(px(h))
+        };
+        let table = frame.map(FlowRect::new(
+            block.x + l - scroll_x,
+            block.y + t,
+            r - l,
+            b - t,
+        ));
+        let scale = match frame {
+            TablePaintFrame::Note { transform, .. } => transform.scale,
+            TablePaintFrame::Page(_) => 1.0,
+        };
+        let blue = palette
+            .theme
+            .css_var("--affine-v2-table-indicator-activated")
+            .unwrap_or(palette.brand);
+
+        // Column resize dividers on the first row's right borders.
+        let first_row = cells[0].row_id.clone();
+        for hit in cells.iter().filter(|c| c.row_id == first_row) {
+            let drag = cell
+                .and_then(|c| c.col_resize_drag.as_ref())
+                .filter(|d| d.column_id == hit.column_id);
+            let shift = drag.map_or(0.0, |d| (d.preview_width - d.start_width) * scale);
+            let edge = frame
+                .map(FlowRect::new(
+                    block.x + hit.rect.right() - scroll_x,
+                    block.y,
+                    0.0,
+                    0.0,
+                ))
+                .x
+                + shift;
+            let (bid, rid, col_id, col_w) = (
+                block_id.to_string(),
+                first_row.clone(),
+                hit.column_id.clone(),
+                hit.rect.w,
+            );
+            out.push(
+                at(edge - 2.5, table.y, 5.0, table.h)
+                    .id(SharedString::from(format!("an-tbl-col-resize-{col_id}")))
+                    .flex()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, win, cx| {
+                            cx.stop_propagation();
+                            if this.table_cell.as_ref().is_none_or(|c| c.block_id != bid) {
+                                let (b, r, c) = (bid.clone(), rid.clone(), col_id.clone());
+                                this.focus_table_cell(b, r, c, None, win, cx);
+                            }
+                            if let Some(cell) = this.table_cell.as_mut() {
+                                cell.col_resize_drag = Some(TableColResizeDrag {
+                                    column_id: col_id.clone(),
+                                    start_screen_x: f32::from(ev.position.x),
+                                    start_width: col_w,
+                                    preview_width: col_w,
+                                });
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(2.0))
+                            .h(px(table.h))
+                            .when(drag.is_some(), |d| d.bg(blue))
+                            .snapshot(
+                                SharedString::from(format!(
+                                    "overlay.table_col_resize.{}",
+                                    hit.column_id
+                                )),
+                                Some("root.canvas"),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        // Add bars: right (columns), bottom (rows), and the corner (both).
+        let bar_bg = palette
+            .theme
+            .css_var("--affine-v2-table-indicator-hover")
+            .unwrap_or(palette.hover);
+        for (kind, rect, snap, cursor) in [
+            (
+                TableAddDragKind::Column,
+                FlowRect::new(table.right() + 2.0, table.y, 16.0, table.h),
+                "overlay.table_hover.add_col",
+                CursorStyle::ResizeLeftRight,
+            ),
+            (
+                TableAddDragKind::Row,
+                FlowRect::new(table.x, table.bottom() + 2.0, table.w, 16.0),
+                "overlay.table_hover.add_row",
+                CursorStyle::ResizeUpDown,
+            ),
+            (
+                TableAddDragKind::Both,
+                FlowRect::new(table.right() + 2.0, table.bottom() + 2.0, 16.0, 16.0),
+                "overlay.table_hover.add_corner",
+                CursorStyle::ResizeUpLeftDownRight,
+            ),
+        ] {
+            if rect.right() > width || rect.bottom() > height {
+                continue;
+            }
+            let bid = block_id.to_string();
+            let (rows, cols) = match kind {
+                TableAddDragKind::Row => (1, 0),
+                TableAddDragKind::Column => (0, 1),
+                TableAddDragKind::Both => (1, 1),
+            };
+            out.push(
+                at(rect.x, rect.y, rect.w, rect.h)
+                    .id(snap)
+                    .rounded(px(4.0))
+                    .bg(bar_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(cursor)
+                    .text_size(px(12.0))
+                    .text_color(palette.text_secondary)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.overlays.table_hover.add_drag = Some(TableAddDrag {
+                                block_id: bid.clone(),
+                                kind,
+                                start_screen: (f32::from(ev.position.x), f32::from(ev.position.y)),
+                                preview_rows: rows,
+                                preview_cols: cols,
+                                moved: false,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .snapshot(snap, Some("root.canvas"))
+                    .snapshot_text("+")
+                    .child("+")
+                    .into_any_element(),
+            );
+        }
+
+        // Three-dot axis pills beside the focused cell's column and row.
+        let Some(cell) = cell.filter(|c| c.block_id == block_id) else {
+            return out;
+        };
+        let Some(hit) = cells
+            .iter()
+            .find(|c| c.row_id == cell.row_id && c.column_id == cell.column_id)
+        else {
+            return out;
+        };
+        let focus = frame.map(hit.rect.translated(block.x - scroll_x, block.y));
+        for (axis, rect, snap) in [
+            (
+                TableAxisMenu::Column,
+                FlowRect::new(focus.x + focus.w * 0.5 - 14.0, table.y - 18.0, 28.0, 16.0),
+                "overlay.table_hover.col_pill",
+            ),
+            (
+                TableAxisMenu::Row,
+                FlowRect::new(table.x - 18.0, focus.y + focus.h * 0.5 - 14.0, 16.0, 28.0),
+                "overlay.table_hover.row_pill",
+            ),
+        ] {
+            let (bid, rid, cid) = (
+                block_id.to_string(),
+                cell.row_id.clone(),
+                cell.column_id.clone(),
+            );
+            let dot = || {
+                div()
+                    .w(px(3.0))
+                    .h(px(3.0))
+                    .rounded(px(1.5))
+                    .bg(palette.icon)
+            };
+            out.push(
+                at(rect.x, rect.y, rect.w, rect.h)
+                    .id(snap)
+                    .rounded(px(8.0))
+                    .bg(palette.panel)
+                    .border_1()
+                    .border_color(palette.border)
+                    .flex()
+                    .when(axis == TableAxisMenu::Row, |d| d.flex_col())
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.5))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        let (b, r, c) = (bid.clone(), rid.clone(), cid.clone());
+                        this.open_table_axis_menu_for(b, r, c, axis, win, cx);
+                    }))
+                    .snapshot(snap, Some("root.canvas"))
+                    .child(dot())
+                    .child(dot())
+                    .child(dot())
+                    .into_any_element(),
+            );
+        }
         out
     }
 
@@ -287,7 +594,7 @@ impl PlaygroundView {
             block_id: &str,
             row_id: &str,
             column_id: &str,
-            rep: &Range<usize>,
+            rep: &std::ops::Range<usize>,
             pre_text: &str,
             display: &str,
         ) -> bool {
@@ -346,62 +653,6 @@ impl PlaygroundView {
         )
     }
 
-    /// Map a screen-space pointer location to a UTF-16 offset inside the focused table cell,
-    /// accounting for any horizontal scroll offset of a wide table.
-    pub(crate) fn table_cell_character_index_for_point(
-        &self,
-        p: Point<Pixels>,
-        w: &Window,
-    ) -> Option<usize> {
-        let cell = self.table_cell.as_ref()?;
-        let layout = self.flow_layout()?;
-        let (bx, by, hit) =
-            Self::find_table_cell_hit(&layout, &cell.block_id, &cell.row_id, &cell.column_id)?;
-        let scroll_x = self.overlays.code_scroll_x(&cell.block_id);
-        let (origin, canvas_size) = self.canvas_rect(w);
-        let geom = self.current_page_geometry(f32::from(canvas_size.width));
-        let local_x = f32::from(p.x) - f32::from(origin.x) - geom.column_x - bx + scroll_x;
-        let local_y = f32::from(p.y) - f32::from(origin.y) + self.scroll_y - by;
-        hit.rect.contains(local_x, local_y).then(|| {
-            hit.hit_text(local_x, local_y, &cell.input.display_text())
-                .utf16_offset as usize
-        })
-    }
-
-    /// Screen-space IME candidate bounds for the focused table cell, accounting for horizontal
-    /// table scroll.
-    pub(crate) fn table_cell_selection_bounds(
-        &self,
-        r: Range<usize>,
-        layout: &FlowLayout,
-        w: &Window,
-    ) -> Vec<Bounds<Pixels>> {
-        let Some((scroll_x, bx, by, hit)) = self.table_cell.as_ref().and_then(|cell| {
-            let scroll_x = self.overlays.code_scroll_x(&cell.block_id);
-            let (bx, by, hit) =
-                Self::find_table_cell_hit(layout, &cell.block_id, &cell.row_id, &cell.column_id)?;
-            Some((scroll_x, bx, by, hit))
-        }) else {
-            return Vec::new();
-        };
-        let (lh, ox, oy) = (
-            hit.text.line_height(),
-            bx + hit.text_origin.0 - scroll_x,
-            by + hit.text_origin.1,
-        );
-        let mut rects: Vec<FlowRect> = hit
-            .text
-            .selection_spans(r.start, r.end)
-            .into_iter()
-            .map(|(line, a, b)| FlowRect::new(ox + a, oy + line as f32 * lh, (b - a).max(1.0), lh))
-            .collect();
-        if rects.is_empty() {
-            let (cx, line) = hit.text.caret(r.start);
-            rects.push(FlowRect::new(ox + cx, oy + line as f32 * lh, 1.5, lh));
-        }
-        rects.into_iter().map(|r| self.screen_rect(r, w)).collect()
-    }
-
     /// In-place visual elements for a focused table cell: 1.5px brand focus border,
     /// selection highlight band, IME preedit underline, and live caret (shifted by any
     /// horizontal table scroll and clipped to the table viewport width).
@@ -409,6 +660,16 @@ impl PlaygroundView {
         &self,
         layout: &FlowLayout,
         v: PageViewport,
+        palette: &Palette,
+        caret_alpha: f32,
+    ) -> Vec<ui::AnyElement> {
+        self.table_cell_paint(layout, TablePaintFrame::Page(v), palette, caret_alpha)
+    }
+
+    fn table_cell_paint(
+        &self,
+        layout: &FlowLayout,
+        frame: TablePaintFrame,
         palette: &Palette,
         caret_alpha: f32,
     ) -> Vec<ui::AnyElement> {
@@ -432,21 +693,32 @@ impl PlaygroundView {
             let right = r.right().min(vis_right);
             (right > left).then(|| FlowRect::new(left, r.y, right - left, r.h))
         };
+        let place = |r: FlowRect| {
+            let m = frame.map(r);
+            div()
+                .absolute()
+                .left(px(m.x))
+                .top(px(m.y))
+                .w(px(m.w))
+                .h(px(m.h))
+        };
+        let line = |r: FlowRect, h: f32| {
+            let m = frame.map(r);
+            div()
+                .absolute()
+                .left(px(m.x))
+                .top(px(m.bottom() - h))
+                .w(px(m.w))
+                .h(px(h))
+        };
 
         let cell_world = hit.rect.translated(bx - scroll_x, by);
-        if cell_world.bottom() < v.scroll_y || cell_world.y > v.scroll_y + v.height {
+        if !frame.intersects(&cell_world) {
             return out;
         }
         if let Some(clipped) = clip_x(cell_world) {
-            let mut ring = div()
-                .absolute()
-                .left(px(v.column_x + clipped.x))
-                .top(px(clipped.y - v.scroll_y))
-                .w(px(clipped.w))
-                .h(px(clipped.h))
-                .border(px(1.5))
-                .border_color(palette.brand);
-            if v.fully_visible(&clipped) {
+            let mut ring = place(clipped).border(px(1.5)).border_color(palette.brand);
+            if frame.fully_visible(&clipped) {
                 ring = ring
                     .snapshot("page.table_cell_focus", Some(PAGE_SURFACE_ID))
                     .snapshot_focused(true)
@@ -462,67 +734,39 @@ impl PlaygroundView {
         let marked = cell.input.marked_range();
 
         if let Some(marked) = &marked {
-            for (line, a, b) in hit.text.selection_spans(marked.start, marked.end) {
-                let y = oy + line as f32 * lh + lh - 1.0;
-                if let Some(clipped) = clip_x(FlowRect::new(ox + a, y, (b - a).max(1.0), 1.0)) {
+            for (line_idx, a, b) in hit.text.selection_spans(marked.start, marked.end) {
+                let span = FlowRect::new(ox + a, oy + line_idx as f32 * lh, (b - a).max(1.0), lh);
+                if let Some(clipped) = clip_x(span) {
                     out.push(
-                        div()
-                            .absolute()
-                            .left(px(v.column_x + clipped.x))
-                            .top(px(clipped.y - v.scroll_y))
-                            .w(px(clipped.w))
-                            .h(px(1.0))
+                        line(clipped, 1.0)
                             .bg(palette.text_secondary)
                             .into_any_element(),
                     );
                 }
             }
             if !sel.is_empty() {
-                for (line, a, b) in hit.text.selection_spans(sel.start, sel.end) {
-                    let span = FlowRect::new(ox + a, oy + line as f32 * lh, (b - a).max(1.0), lh);
+                for (line_idx, a, b) in hit.text.selection_spans(sel.start, sel.end) {
+                    let span =
+                        FlowRect::new(ox + a, oy + line_idx as f32 * lh, (b - a).max(1.0), lh);
                     if let Some(c) = clip_x(span) {
-                        out.push(
-                            div()
-                                .absolute()
-                                .left(px(v.column_x + c.x))
-                                .top(px(c.y - v.scroll_y))
-                                .w(px(c.w))
-                                .h(px(c.h))
-                                .bg(palette.brand.opacity(0.18))
-                                .into_any_element(),
-                        );
-                        out.push(
-                            div()
-                                .absolute()
-                                .left(px(v.column_x + c.x))
-                                .top(px(c.y + c.h - 2.0 - v.scroll_y))
-                                .w(px(c.w))
-                                .h(px(2.0))
-                                .bg(palette.brand)
-                                .into_any_element(),
-                        );
+                        out.push(place(c).bg(palette.brand.opacity(0.18)).into_any_element());
+                        out.push(line(c, 2.0).bg(palette.brand).into_any_element());
                     }
                 }
             }
         } else if !sel.is_empty() {
             let mut first = true;
-            for (line, a, b) in hit.text.selection_spans(sel.start, sel.end) {
+            for (line_idx, a, b) in hit.text.selection_spans(sel.start, sel.end) {
                 let Some(r) = clip_x(FlowRect::new(
                     ox + a,
-                    oy + line as f32 * lh,
+                    oy + line_idx as f32 * lh,
                     (b - a).max(1.0),
                     lh,
                 )) else {
                     continue;
                 };
-                let mut d = div()
-                    .absolute()
-                    .left(px(v.column_x + r.x))
-                    .top(px(r.y - v.scroll_y))
-                    .w(px(r.w))
-                    .h(px(r.h))
-                    .bg(palette.brand.opacity(0.22));
-                if v.fully_visible(&r) && std::mem::take(&mut first) {
+                let mut d = place(r).bg(palette.brand.opacity(0.22));
+                if frame.fully_visible(&r) && std::mem::take(&mut first) {
                     d = d.snapshot("page.selection", Some(PAGE_SURFACE_ID));
                 }
                 out.push(d.into_any_element());
@@ -530,21 +774,16 @@ impl PlaygroundView {
         }
 
         let caret_u16 = if reversed { sel.start } else { sel.end };
-        let (cx_local, line) = hit.text.caret(caret_u16);
-        let caret_rect = FlowRect::new(ox + cx_local, oy + line as f32 * lh, 1.5, lh);
-        if caret_rect.bottom() >= v.scroll_y
-            && caret_rect.y <= v.scroll_y + v.height
+        let (cx_local, line_idx) = hit.text.caret(caret_u16);
+        let caret_rect = FlowRect::new(ox + cx_local, oy + line_idx as f32 * lh, 1.5, lh);
+        if frame.intersects(&caret_rect)
             && caret_rect.right() > vis_left
             && caret_rect.x < vis_right
         {
-            let mut caret_el = div()
-                .absolute()
-                .left(px(v.column_x + caret_rect.x))
-                .top(px(caret_rect.y - v.scroll_y))
+            let mut caret_el = place(caret_rect)
                 .w(px(1.5))
-                .h(px(caret_rect.h))
                 .bg(palette.brand.opacity(caret_alpha));
-            if v.fully_visible(&caret_rect) {
+            if frame.fully_visible(&caret_rect) {
                 caret_el = caret_el.snapshot("page.table_cell_caret", Some(PAGE_SURFACE_ID));
             }
             out.push(caret_el.into_any_element());

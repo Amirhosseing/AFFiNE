@@ -8,7 +8,7 @@ use crate::{PlaygroundView, editor_session::DocumentSelection};
 
 use super::{
     EdgelessGesture, EdgelessTool, HandleKind, NOTE_CARD_PADDING, SpatialItemKind, normalized_rect,
-    point_in_rotated_rect, rotate_point_around,
+    rotate_point_around,
 };
 
 impl PlaygroundView {
@@ -56,52 +56,10 @@ impl PlaygroundView {
             return;
         }
 
-        // If currently inline-editing a Note/EdgelessText and clicking inside it, route to EditorSession.
-        if let Some((editing_id, is_note)) = self.edgeless.authoring.editing_spatial_block() {
-            let editing_id = editing_id.to_string();
-            if let Some(info) = self
-                .edgeless
-                .authoring
-                .painted_items
-                .iter()
-                .find(|i| i.id == editing_id)
-                .cloned()
-                && point_in_rotated_rect(wx, wy, info.rect, info.rotate_deg)
-            {
-                let (cx_w, cy_w) = info.rect.center();
-                let (lx, ly) = rotate_point_around(wx, wy, cx_w, cy_w, -info.rotate_deg);
-                let pad = if is_note { NOTE_CARD_PADDING } else { 0.0 };
-                let flow_x = (lx - info.rect.x) / info.scale - pad;
-                let flow_y = (ly - info.rect.y) / info.scale - pad;
-                if let Some(layout) = self.edgeless.cached_block_layout(&editing_id, is_note)
-                    && let Some(pt) = Self::hit_test_flow_layout(&layout, flow_x, flow_y)
-                {
-                    self.overlays.pointer_pressed(now_ms);
-                    self.editor.slash_trigger = None;
-                    let mut sel = DocumentSelection::caret(pt.clone());
-                    if event.click_count >= 2 {
-                        let s = self.block_text(&pt.block_id).unwrap_or("");
-                        let range = if event.click_count == 2 {
-                            crate::editor_session::word_range(s, pt.offset())
-                        } else {
-                            0..s.encode_utf16().count() as u64
-                        };
-                        sel.anchor =
-                            crate::editor_session::DocPoint::new(&pt.block_id, range.start);
-                        sel.focus = crate::editor_session::DocPoint::new(&pt.block_id, range.end);
-                        self.editor.dragging = false;
-                    } else if event.modifiers.shift
-                        && let Some(old) = &self.editor.selection
-                    {
-                        sel.anchor = old.anchor.clone();
-                        self.editor.dragging = true;
-                    } else {
-                        self.editor.dragging = true;
-                    }
-                    self.change_selection(sel, window, cx);
-                    return;
-                }
-            }
+        // If currently inline-editing a Note/EdgelessText (or clicking an open Active Note
+        // Database popover), dispatch through the Active Note interaction router.
+        if self.handle_active_note_left_down(event, wx, wy, window, cx) {
+            return;
         }
 
         // If currently inline-editing a label (Shape/Connector/SurfaceText/Frame) and clicking

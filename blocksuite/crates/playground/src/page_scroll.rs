@@ -62,7 +62,7 @@ impl PlaygroundView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(layout) = self.flow_layout() else {
+        let Some((_, layout, _)) = self.active_overlay_target() else {
             return false;
         };
         let Some((_block_id, overlay)) = self.database_popover_overlay(&layout, window) else {

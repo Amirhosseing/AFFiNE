@@ -465,6 +465,7 @@ impl PlaygroundView {
         let bounds = overlay.bounds;
         let prims = overlay.prims;
         let palette = self.theme.palette();
+        let (dx, dy) = self.view_window_offset();
         let mut out = Vec::new();
 
         // Over a record peek, a press outside the popover closes only the popover, never the peek.
@@ -505,10 +506,17 @@ impl PlaygroundView {
         {
             let mut shield = div()
                 .absolute()
-                .left(px(rect.x))
-                .top(px(rect.y))
+                .left(px(rect.x - dx))
+                .top(px(rect.y - dy))
                 .w(px(rect.w))
                 .h(px(rect.h))
+                .occlude()
+                .when_some(self.database_hover.cursor, |el, cursor| el.cursor(cursor))
+                .on_mouse_move(cx.listener(|this, event: &ui::MouseMoveEvent, window, cx| {
+                    let x = f32::from(event.position.x);
+                    let y = f32::from(event.position.y);
+                    this.update_database_hover(Some((x, y)), window, cx);
+                }))
                 .on_mouse_down(
                     ui::MouseButton::Left,
                     cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
@@ -521,15 +529,12 @@ impl PlaygroundView {
                             cx.stop_propagation();
                         }
                     }),
-                );
-            if self.database_record_sheet.is_some() {
-                shield = shield.occlude().on_scroll(cx.listener(
-                    |this, event: &ui::ScrollEvent, w, cx| {
-                        this.try_scroll_database_popover(event, w, cx);
-                        cx.stop_propagation();
-                    },
-                ));
-            }
+                )
+                .on_scroll(cx.listener(|this, event: &ui::ScrollEvent, w, cx| {
+                    this.try_scroll_database_popover(event, w, cx);
+                    this.refresh_database_hover(w, cx);
+                    cx.stop_propagation();
+                }));
             if idx == 0 {
                 shield = shield.snapshot("overlay.database_popover", None);
             }
@@ -645,7 +650,7 @@ impl PlaygroundView {
                 &session.anchored.input,
                 &session.scroll_x,
                 &session.laid_cache,
-                input_rect,
+                input_rect.translated(-dx, -dy),
                 POPOVER_FIELD_FONT.0,
                 POPOVER_FIELD_FONT.1,
                 &palette,
@@ -667,7 +672,7 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(layout) = self.flow_layout() else {
+        let Some((_, layout, _)) = self.active_overlay_target() else {
             return false;
         };
         let Some((block_id, overlay)) = self.database_popover_overlay(&layout, window) else {

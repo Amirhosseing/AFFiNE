@@ -16,10 +16,7 @@ use ui::{Context, CursorStyle, Window};
 
 use crate::{PlaygroundMode, PlaygroundView};
 
-use super::{
-    DatabaseDragState,
-    dnd_table::{collect_table_column_rects, collect_table_row_rects},
-};
+use super::dnd_table::{collect_table_column_rects, collect_table_row_rects};
 
 /// Hovered sub-control on a Table row.
 #[derive(Clone, Debug, PartialEq)]
@@ -192,18 +189,6 @@ pub(crate) fn link_cell_edit_rect(cell_rect: FlowRect) -> FlowRect {
     )
 }
 
-fn active_drag_cursor(drag: &DatabaseDragState) -> CursorStyle {
-    match drag {
-        DatabaseDragState::ColumnResize { .. }
-        | DatabaseDragState::ProgressScrub { .. }
-        | DatabaseDragState::CalendarResize { .. } => CursorStyle::ResizeLeftRight,
-        DatabaseDragState::CalendarReschedule { .. }
-        | DatabaseDragState::KanbanMoveCard { .. }
-        | DatabaseDragState::TableRowReorder { .. }
-        | DatabaseDragState::TableColumnReorder { .. } => CursorStyle::ClosedHand,
-    }
-}
-
 impl PlaygroundView {
     /// Active mouse cursor requested by the database hover or drag state (Page mode).
     pub(crate) fn database_hover_cursor(&self) -> Option<CursorStyle> {
@@ -211,7 +196,7 @@ impl PlaygroundView {
             return None;
         }
         if let Some(drag) = &self.database_drag {
-            return Some(active_drag_cursor(drag));
+            return Some(drag.cursor());
         }
         self.database_hover.cursor
     }
@@ -258,10 +243,12 @@ impl PlaygroundView {
             return;
         };
         let (origin, canvas_size) = self.canvas_rect(window);
-        if self.mode != PlaygroundMode::Page
-            || self.database_hover_suppressed_by_modal_or_menu()
+        if self.database_hover_suppressed_by_modal_or_menu()
             || pos_y < f32::from(origin.y)
-            || self.overlays.shields_point(pos_x, pos_y)
+            || {
+                let (x, y) = self.point_in_view(ui::point(ui::px(pos_x), ui::px(pos_y)));
+                self.overlays.shields_point(x, y)
+            }
             || self
                 .doc_panel_screen_rect(window)
                 .is_some_and(|r| r.contains(pos_x, pos_y))
@@ -270,7 +257,7 @@ impl PlaygroundView {
             return;
         }
         if let Some(drag) = &self.database_drag {
-            let next_cursor = Some(active_drag_cursor(drag));
+            let next_cursor = Some(drag.cursor());
             if self.database_hover.target.is_some() || self.database_hover.cursor != next_cursor {
                 self.database_hover.target = None;
                 self.database_hover.cursor = next_cursor;
@@ -279,7 +266,7 @@ impl PlaygroundView {
             return;
         }
 
-        let Some(layout) = self.flow_layout() else {
+        let Some((_, layout, _)) = self.active_overlay_target() else {
             self.clear_database_hover(cx);
             return;
         };
@@ -315,6 +302,10 @@ impl PlaygroundView {
             return;
         }
 
+        if self.mode != PlaygroundMode::Page {
+            self.clear_database_hover(cx);
+            return;
+        }
         // 2. Locate the database block under `(world_x, world_y)`.
         let geom = self.current_page_geometry(f32::from(canvas_size.width));
         let world_x = pos_x - f32::from(origin.x) - geom.column_x;

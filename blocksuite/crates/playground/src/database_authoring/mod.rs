@@ -110,11 +110,13 @@ pub(crate) enum RecordSlot<'a> {
 
 impl PlaygroundView {
     /// Unified read-only gate for all `affine:database` write and authoring controls:
-    /// true when either database-level readonly (mobile Stage-1) or Page-level readonly is active.
+    /// true when database-level readonly (mobile Stage-1), Page-level readonly, or Edgeless
+    /// readonly is active.
     pub(crate) fn is_database_write_readonly(&self) -> bool {
         self.database_readonly
             || self.flow.database_state.mobile_readonly
             || (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
+            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
     }
 
     /// Dismiss open database popovers and drag previews on every database block except `keep_block`.
@@ -198,14 +200,10 @@ impl PlaygroundView {
         pos_y: f32,
         window: &Window,
     ) -> Option<(f32, f32)> {
-        let layout = self.flow_layout()?;
-        let (_, canvas_size) = self.canvas_rect(window);
-        let geometry = self.current_page_geometry(f32::from(canvas_size.width));
-        let (world_x, world_y) =
-            self.window_to_page_world(ui::point(ui::px(pos_x), ui::px(pos_y)), geometry.column_x);
-        let block = layout.block(block_id)?;
-        let r = block.rect();
-        Some((world_x - r.x, world_y - r.y))
+        let (layout, transform) = self.database_flow_transform(window)?;
+        let (fx, fy) = transform.screen_to_local(pos_x, pos_y);
+        let r = layout.block(block_id)?.rect();
+        Some((fx - r.x, fy - r.y))
     }
 
     pub(super) fn sync_after_database_mutation(

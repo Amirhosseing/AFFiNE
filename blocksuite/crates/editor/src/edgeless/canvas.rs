@@ -122,6 +122,10 @@ pub struct EdgelessCanvasState {
     pub(super) surface_block_flows: HashMap<String, CachedNoteFlow>,
     /// Caption being edited in place, laid out into the canvas block it belongs to.
     pub caption_draft: Option<CaptionDraft>,
+    /// Live `(block_id, width, height)` of an image being resized inside an edited Note.
+    pub image_resize_preview: Option<(String, f32, f32)>,
+    /// Note id and host database view revision last given by [`Self::sync_note_database_state`].
+    note_database_rev: Option<(String, u64)>,
     /// Number of block bodies laid out during the most recent Edgeless frame.
     pub last_frame_relayouts: u64,
 }
@@ -293,6 +297,30 @@ impl EdgelessCanvasState {
         } else {
             self.text_flows.get(block_id).map(|c| c.layout.clone())
         }
+    }
+
+    /// Give the cached flow of Note `note_id` the host's database view state (active view,
+    /// search, collapsed groups, authoring previews), so the canvas paints the view that the
+    /// host's database hit targets describe. The Note lays out again only when that state
+    /// changed.
+    pub fn sync_note_database_state(
+        &mut self,
+        note_id: &str,
+        state: &crate::database::DatabaseFlowState,
+    ) {
+        let rev = (note_id.to_string(), state.revision());
+        if self.note_database_rev.as_ref() == Some(&rev) {
+            return;
+        }
+        let Some(entry) = self.note_flows.get_mut(note_id) else {
+            return;
+        };
+        entry.flow.database_state = state.clone();
+        // No document has this revision, so the next frame lays the Note out again, and the
+        // hit and selection geometry follows the new height.
+        entry.key.0 = u64::MAX;
+        self.surfaces = None;
+        self.note_database_rev = Some(rev);
     }
 
     /// Cached flow of a canvas media block (`image`, bookmark, attachment, or embed card).

@@ -1,4 +1,8 @@
+mod active_note;
+mod active_note_controls;
 mod topbar;
+
+pub(crate) use active_note::ActiveNoteFlowCache;
 
 use ui::{AnyElement, FontWeight, MouseButton, Window, canvas, div, point, prelude::*, px, size};
 
@@ -288,9 +292,19 @@ impl PlaygroundView {
         self.step_edgeless_fling(now_ms, window);
         self.step_edgeless_camera_transition(now_ms, vp_size, window);
 
+        self.flow.database_state.mobile_readonly = self.database_readonly;
+        self.flow.database_state.clock_ms = self.local_calendar_now(cx).0;
         self.edgeless
             .caption_draft
             .clone_from(&self.flow.caption_draft);
+        self.edgeless
+            .image_resize_preview
+            .clone_from(&self.flow.image_resize_preview);
+        if let Some((note_id, true)) = self.edgeless.authoring.editing_spatial_block() {
+            let note_id = note_id.to_string();
+            self.edgeless
+                .sync_note_database_state(&note_id, &self.flow.database_state);
+        }
         let render_snapshot = self
             .preedit_snapshot()
             .map(Rc::new)
@@ -346,7 +360,7 @@ impl PlaygroundView {
             };
             edgeless::prepare_edgeless_scene(&mut self.edgeless, &prep_input, window)
         };
-        let (zoom_controls, toolbar) = self.step_edgeless_controls_and_toolbar(
+        let (zoom_controls, mut toolbar) = self.step_edgeless_controls_and_toolbar(
             vp_origin,
             vp_size,
             viewport_width,
@@ -354,6 +368,9 @@ impl PlaygroundView {
             window,
             cx,
         );
+        if self.active_note_touch_table_bar(viewport_width) {
+            toolbar = None;
+        }
         let doc_dir: &dyn crate::directory::WorkspaceDocDirectory = self
             .custom_doc_directory
             .as_deref()
@@ -404,6 +421,8 @@ impl PlaygroundView {
             .absolute()
             .size_full()
         });
+        let active_note_controls =
+            self.render_active_note_controls(palette, viewport_width, viewport_height, window, cx);
         let caption_elements =
             self.edgeless_caption_elements(window, palette, self.caret_blink_alpha(now_ms));
 
@@ -451,8 +470,9 @@ impl PlaygroundView {
                 cx.listener(Self::on_edgeless_pan_start),
             )
             .child(layer)
-            .children(caption_elements)
             .children(input_overlay)
+            .children(active_note_controls)
+            .children(caption_elements)
             .into_any_element()
     }
 }
@@ -551,9 +571,7 @@ impl ui::Render for PlaygroundView {
         #[cfg(target_arch = "wasm32")]
         self.reconcile_wasm_html_embeds(viewport_width, viewport_height);
         let mut popovers = Vec::new();
-        if self.mode == PlaygroundMode::Page
-            && let Some(layout) = self.flow_layout()
-        {
+        if let Some((_, layout, _)) = self.active_overlay_target() {
             popovers.extend(self.database_popover_elements(&layout, window, cx));
             popovers.extend(self.database_dnd_overlay_elements(window, cx));
         }

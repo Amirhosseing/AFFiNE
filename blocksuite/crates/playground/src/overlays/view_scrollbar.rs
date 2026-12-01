@@ -1,7 +1,10 @@
 //! PlaygroundView glue for desktop Page-mode thin scrollbar thumb dragging, track clicks,
 //! and window-root pointer move/up dispatch.
 
-use ui::{AnyElement, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window};
+use ui::{
+    AnyElement, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Window, prelude::*,
+};
 
 use crate::{PlaygroundMode, PlaygroundView, theme::Palette};
 
@@ -14,7 +17,24 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mode == PlaygroundMode::Page {
+        if let Some(drag) = self.mouse_image_resize() {
+            let scale = self
+                .active_overlay_target()
+                .and_then(|(_, _, transform)| transform)
+                .map_or(1.0, |t| t.scale.max(0.1));
+            let x = drag.start_x + (f32::from(event.position.x) - drag.start_x) / scale;
+            if self.update_image_resize_drag(x, event.pressed_button == Some(MouseButton::Left), cx)
+            {
+                return;
+            }
+        }
+        let active_note = self.mode == PlaygroundMode::Edgeless
+            && self
+                .edgeless
+                .authoring
+                .editing_spatial_block()
+                .is_some_and(|(_, n)| n);
+        if self.mode == PlaygroundMode::Page || active_note {
             if self.database_authoring_mouse_move(event, window, cx) {
                 return;
             }
@@ -25,6 +45,8 @@ impl PlaygroundView {
                 }
                 return;
             }
+        }
+        if self.mode == PlaygroundMode::Page {
             if event.pressed_button != Some(MouseButton::Left) {
                 if self.scrollbar_drag.take().is_some() {
                     cx.notify();
@@ -57,16 +79,21 @@ impl PlaygroundView {
             return;
         }
         if self.mode == PlaygroundMode::Edgeless {
+            // An Active Note block drag moves through `PointerMoved` above, which resolves the
+            // drop slot through the Note's camera transform; the canvas must not see it.
+            if self.overlays.dragged_block().is_some() {
+                return;
+            }
+            if self.overlays.table_hover.add_drag.is_some()
+                || self
+                    .table_cell
+                    .as_ref()
+                    .is_some_and(|c| c.dragging || c.col_resize_drag.is_some())
+            {
+                self.table_cell_mouse_move(event, window, cx);
+                return;
+            }
             self.on_edgeless_pointer_move(event, window, cx);
-            return;
-        }
-        if self.mode == PlaygroundMode::Page
-            && self
-                .image_resize_drag
-                .as_ref()
-                .is_some_and(|d| !d.via_touch)
-            && self.update_image_resize_drag(mx, pressed, cx)
-        {
             return;
         }
         if self.mode == PlaygroundMode::Page
@@ -96,8 +123,8 @@ impl PlaygroundView {
         if self.database_record_sheet.is_some() {
             return true;
         }
-        self.flow_layout()
-            .is_some_and(|layout| self.database_popover_overlay(&layout, window).is_some())
+        self.active_overlay_target()
+            .is_some_and(|(_, layout, _)| self.database_popover_overlay(&layout, window).is_some())
     }
 
     pub(crate) fn root_mouse_up(
@@ -110,11 +137,7 @@ impl PlaygroundView {
             cx.notify();
         }
         let _ = self.database_authoring_mouse_up(window, cx);
-        if self
-            .image_resize_drag
-            .as_ref()
-            .is_some_and(|d| !d.via_touch)
-        {
+        if self.mouse_image_resize().is_some() {
             self.finish_image_resize_drag(window, cx);
         }
         self.finish_table_add_drag(window, cx);
@@ -125,7 +148,7 @@ impl PlaygroundView {
         if let Some(ed) = self.caption_editor.as_mut() {
             ed.dragging = false;
         }
-        if self.mode == PlaygroundMode::Edgeless {
+        if self.mode == PlaygroundMode::Edgeless && self.overlays.dragged_block().is_none() {
             self.on_edgeless_left_up(event, window, cx);
         }
         self.editor.drag_moved = false;
@@ -239,6 +262,13 @@ impl PlaygroundView {
                     self.editor.slash_trigger = None;
                 }
                 let mut els = self.overlays.popovers(&scene, palette, now_ms, window, cx);
+                els.extend(self.overlays.render_lightbox(
+                    &scene,
+                    &self.images,
+                    palette,
+                    now_ms,
+                    cx,
+                ));
                 els.extend(self.render_edgeless_table_toolbar(&layout, transform, palette, cx));
                 els
             } else {
@@ -260,6 +290,29 @@ impl PlaygroundView {
                 ));
                 out
             }
+        } else if self.mode == PlaygroundMode::Edgeless
+            && self.overlays.image_lightbox().is_some()
+            && let Some(snapshot) = self.snapshot.clone()
+        {
+            let empty_layout = crate::block_flow::FlowLayout {
+                blocks: Vec::new(),
+                width: 0.0,
+                height: 0.0,
+                direction: window.layout_direction(),
+                stats: Default::default(),
+            };
+            let scene = self.overlay_scene_with_transform(
+                &snapshot,
+                &empty_layout,
+                window.layout_direction(),
+                None,
+                None,
+                &local_collapsed,
+            );
+            self.overlays
+                .render_lightbox(&scene, &self.images, palette, now_ms, cx)
+                .into_iter()
+                .collect()
         } else {
             Vec::new()
         };
@@ -270,6 +323,46 @@ impl PlaygroundView {
             window,
             cx,
         ));
+        elements.push(Self::image_resize_pointer_capture(cx));
         elements
+    }
+
+    fn mouse_image_resize(&self) -> Option<&crate::ImageResizeDrag> {
+        self.image_resize_drag
+            .as_ref()
+            .filter(|drag| !drag.via_touch)
+    }
+
+    fn image_resize_pointer_capture(cx: &Context<Self>) -> AnyElement {
+        let on_move = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            if this.mouse_image_resize().is_some() {
+                this.root_mouse_move(event, window, cx);
+                cx.stop_propagation();
+            }
+        });
+        let on_up = cx.listener(|this, event: &MouseUpEvent, window, cx| {
+            if this.mouse_image_resize().is_some() {
+                this.root_mouse_up(event, window, cx);
+                cx.stop_propagation();
+            }
+        });
+        // Listen before the resize starts so the current frame can route the next event.
+        ui::canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        on_move(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        on_up(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .into_any_element()
     }
 }

@@ -264,15 +264,28 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) -> bool {
         let (sx, sy) = (f32::from(event.position.x), f32::from(event.position.y));
-        let hit = self
-            .edgeless
-            .authoring
-            .painted_items
-            .iter()
-            .rev()
-            .filter(|item| item.kind == SpatialItemKind::SurfaceBlock && !item.locked)
-            .find(|item| self.caption_slot_contains(&item.id, sx, sy, window))
-            .map(|item| item.id.clone());
+        let active_note_hit =
+            self.edgeless
+                .authoring
+                .editing_spatial_block()
+                .and_then(|(editing_id, is_note)| {
+                    let layout = self.edgeless.cached_block_layout(editing_id, is_note)?;
+                    layout.blocks.iter().find_map(|block| {
+                        (block.body.caption_slot.is_some()
+                            && self.caption_slot_contains(&block.block_id, sx, sy, window))
+                        .then(|| block.block_id.clone())
+                    })
+                });
+        let hit = active_note_hit.or_else(|| {
+            self.edgeless
+                .authoring
+                .painted_items
+                .iter()
+                .rev()
+                .filter(|item| item.kind == SpatialItemKind::SurfaceBlock && !item.locked)
+                .find(|item| self.caption_slot_contains(&item.id, sx, sy, window))
+                .map(|item| item.id.clone())
+        });
         match hit {
             Some(block_id) if !self.edgeless_readonly => {
                 self.focus_caption(

@@ -583,6 +583,7 @@ impl PlaygroundView {
             .custom_doc_directory
             .as_deref()
             .unwrap_or(&self.default_doc_directory);
+        self.active_note_flow.invalidate();
         let layout = Rc::new(self.flow.layout_changed(
             &FlowInput {
                 snapshot: &snapshot,

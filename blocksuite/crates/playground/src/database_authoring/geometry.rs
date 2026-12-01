@@ -1,11 +1,12 @@
 //! Screen-space geometry, IME preedit snapshot patching, pointer hit-testing, and first-cell
 //! focus helpers for [`super::DatabaseInlineSession`].
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use blocksuite_editor::{
-    block_flow::FlowRect,
+    block_flow::{FlowBlock, FlowLayout, FlowRect},
     database::{self, initial_cell_draft},
+    overlays::OverlayScreenTransform,
     theme::TYPOGRAPHY,
 };
 use blocksuite_playground_doc::{
@@ -54,23 +55,13 @@ impl PlaygroundView {
     where
         F: Fn(&database::DatabaseAuthoringHitKind) -> bool,
     {
-        let layout = self.flow_layout()?;
-        let block = layout.block(block_id)?;
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let scroll_x = block
-            .body
-            .code_scroll
-            .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs));
         let hit = self
             .flow
             .database_authoring_hits(block_id)
             .iter()
             .find(|h| pred(&h.kind))?;
-        let origin = self.canvas_origin();
-        let sx = f32::from(origin.x) + geom.column_x + block.x + (hit.rect.x + hit.rect.w * 0.5)
-            - if hit.scrolls_x { scroll_x } else { 0.0 };
-        let sy = f32::from(origin.y) + block.y + (hit.rect.y + hit.rect.h * 0.5) - self.scroll_y;
-        Some((sx, sy))
+        let r = self.database_local_rect_to_screen(block_id, hit.rect, hit.scrolls_x, window)?;
+        Some((r.x + r.w * 0.5, r.y + r.h * 0.5))
     }
 
     /// Splice any active database `LiveRichCell` IME preedit into a cloned snapshot via
@@ -177,6 +168,36 @@ impl PlaygroundView {
         )
     }
 
+    /// Flow layout holding the database blocks and its screen mapping: the Page column, or the
+    /// edited Edgeless Note through the camera.
+    pub(crate) fn database_flow_transform(
+        &self,
+        window: &Window,
+    ) -> Option<(Rc<FlowLayout>, OverlayScreenTransform)> {
+        let (_, layout, transform) = self.active_overlay_target()?;
+        let transform = transform.unwrap_or_else(|| {
+            let (origin, canvas_size) = self.canvas_rect(window);
+            let geom = self.current_page_geometry(f32::from(canvas_size.width));
+            OverlayScreenTransform {
+                origin: (
+                    f32::from(origin.x) + geom.column_x,
+                    f32::from(origin.y) - self.scroll_y,
+                ),
+                pivot: (0.0, 0.0),
+                scale: 1.0,
+                rotate_deg: 0.0,
+            }
+        });
+        Some((layout, transform))
+    }
+
+    fn database_scroll_x(&self, block: &FlowBlock, scrolls_x: bool) -> f32 {
+        match block.body.code_scroll {
+            Some(cs) if scrolls_x => self.overlays.code_scroll_x_for(&block.block_id, cs),
+            _ => 0.0,
+        }
+    }
+
     pub(crate) fn database_local_rect_to_screen(
         &self,
         block_id: &str,
@@ -184,24 +205,10 @@ impl PlaygroundView {
         scrolls_x: bool,
         window: &Window,
     ) -> Option<FlowRect> {
-        let layout = self.flow_layout()?;
+        let (layout, t) = self.database_flow_transform(window)?;
         let block = layout.block(block_id)?;
-        let scroll_x = if scrolls_x {
-            block
-                .body
-                .code_scroll
-                .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs))
-        } else {
-            0.0
-        };
-        let (origin, canvas_size) = self.canvas_rect(window);
-        let geom = self.current_page_geometry(f32::from(canvas_size.width));
-        Some(FlowRect::new(
-            f32::from(origin.x) + geom.column_x + block.x + local_rect.x - scroll_x,
-            f32::from(origin.y) + block.y + local_rect.y - self.scroll_y,
-            local_rect.w,
-            local_rect.h,
-        ))
+        let scroll_x = self.database_scroll_x(block, scrolls_x);
+        Some(t.rect_to_screen(&local_rect.translated(block.x - scroll_x, block.y)))
     }
 
     pub(super) fn table_rect_scrolls(&self, block_id: &str, rect: FlowRect) -> bool {
@@ -222,22 +229,20 @@ impl PlaygroundView {
         window: &Window,
     ) -> Option<FlowRect> {
         let raw = self.database_local_rect_to_screen(block_id, local_rect, scrolls_x, window)?;
-        let layout = self.flow_layout()?;
+        let (layout, t) = self.database_flow_transform(window)?;
         let block = layout.block(block_id)?;
-        let geom = self.current_page_geometry(f32::from(window.viewport_size().width));
-        let (vis_left, vis_right) = if let Some(cs) = block.body.code_scroll {
-            (
-                geom.column_x + block.x + if scrolls_x { cs.area.x } else { 8.0 },
-                geom.column_x + block.x + cs.area.right(),
-            )
-        } else {
-            (
-                geom.column_x + block.x + 8.0,
-                geom.column_x + block.x + (block.body.width - 8.0).max(9.0),
-            )
+        let (vis_left, vis_right) = match block.body.code_scroll {
+            Some(cs) => (if scrolls_x { cs.area.x } else { 8.0 }, cs.area.right()),
+            None => (8.0, (block.body.width - 8.0).max(9.0)),
         };
-        let left = raw.x.max(vis_left);
-        let right = raw.right().min(vis_right);
+        let vis = t.rect_to_screen(&FlowRect::new(
+            block.x + vis_left,
+            block.y,
+            vis_right - vis_left,
+            0.0,
+        ));
+        let left = raw.x.max(vis.x);
+        let right = raw.right().min(vis.right());
         (right > left).then(|| FlowRect::new(left, raw.y, right - left, raw.h))
     }
 
@@ -322,7 +327,7 @@ impl PlaygroundView {
                 _ => {}
             }
         }
-        let layout = self.flow_layout()?;
+        let (_, layout, _) = self.active_overlay_target()?;
         if session.target.is_popover_field() {
             let (_, overlay) = self.database_popover_overlay(&layout, w)?;
             return Some((overlay.text_input_rect?, POPOVER_FIELD_FONT));
@@ -354,26 +359,16 @@ impl PlaygroundView {
                 _ => None,
             };
             if let Some((target_row, target_col)) = target_ids
-                && let Some(layout) = self.flow_layout()
+                && let Some((layout, t)) = self.database_flow_transform(w)
                 && let Some(block) = layout.block(block_id)
                 && let Some((_, scrolls_x)) = self.flow.database_active_cell_rect(block_id)
                 && let Some(hit) = self.flow.database_active_cell_rich(block_id)
                 && hit.row_id == target_row
                 && hit.column_id == target_col
             {
-                let scroll_x = if scrolls_x {
-                    block
-                        .body
-                        .code_scroll
-                        .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs))
-                } else {
-                    0.0
-                };
-                let (origin, canvas_size) = self.canvas_rect(w);
-                let geom = self.current_page_geometry(f32::from(canvas_size.width));
-                let local_x =
-                    f32::from(p.x) - f32::from(origin.x) - geom.column_x - block.x + scroll_x;
-                let local_y = f32::from(p.y) - f32::from(origin.y) + self.scroll_y - block.y;
+                let (fx, fy) = t.screen_to_local(f32::from(p.x), f32::from(p.y));
+                let local_x = fx - block.x + self.database_scroll_x(block, scrolls_x);
+                let local_y = fy - block.y;
                 return hit.rect.contains(local_x, local_y).then(|| {
                     hit.hit_text(local_x, local_y, &session.anchored.input.display_text())
                         .utf16_offset as usize
@@ -429,28 +424,20 @@ impl PlaygroundView {
         let session = self.database_input.as_ref()?;
         if self.database_record_sheet.is_none() && !session.target.is_popover_field() {
             let block_id = session.target.block_id();
-            if let Some(layout) = self.flow_layout()
+            if let Some((layout, t)) = self.database_flow_transform(w)
                 && let Some(block) = layout.block(block_id)
                 && let Some((_, scrolls_x)) = self.flow.database_active_cell_rect(block_id)
                 && let Some(hit) = self.flow.database_active_cell_rich(block_id)
             {
-                let scroll_x = if scrolls_x {
-                    block
-                        .body
-                        .code_scroll
-                        .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs))
-                } else {
-                    0.0
-                };
-                let (origin, canvas_size) = self.canvas_rect(w);
-                let geom = self.current_page_geometry(f32::from(canvas_size.width));
                 let lh = hit.text.line_height();
                 let (cx_off, line) = hit.text.caret(r.start);
-                let wx = block.x + hit.text_origin.0 - scroll_x + cx_off;
-                let wy = block.y + hit.text_origin.1 + line as f32 * lh;
-                let sx = f32::from(origin.x) + geom.column_x + wx;
-                let sy = f32::from(origin.y) + wy - self.scroll_y;
-                return Some(FlowRect::new(sx, sy, 2.0, lh).bounds(point(px(0.0), px(0.0))));
+                let caret = FlowRect::new(
+                    block.x + hit.text_origin.0 - self.database_scroll_x(block, scrolls_x) + cx_off,
+                    block.y + hit.text_origin.1 + line as f32 * lh,
+                    2.0,
+                    lh,
+                );
+                return Some(t.rect_to_screen(&caret).bounds(point(px(0.0), px(0.0))));
             }
         }
         let (rect, (font_size, weight)) = self.database_inline_screen_box(w)?;

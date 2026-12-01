@@ -318,13 +318,7 @@ impl PlaygroundView {
                 self.did_edgeless_doc_commit(commit, cx);
             }
         }
-        self.editor.selection = None;
-        self.editor.slash_trigger = None;
-        self.editor.linked_doc_trigger = None;
-        let now_ms = self.now_ms(cx);
-        self.overlays.close_slash(now_ms);
-        self.overlays.close_linked_doc(now_ms);
-        self.overlays.close_link_field();
+        self.clear_active_note_overlays(window.as_deref_mut(), cx);
         self.announce_selection(cx);
         if let Some(w) = window {
             w.notify_text_input_changed(&self.editor_focus);
@@ -681,19 +675,19 @@ impl PlaygroundView {
                     .iter()
                     .find(|i| i.id == editing_id)?;
                 let pad = if is_note { NOTE_CARD_PADDING } else { 0.0 };
-                let topbar = point(px(0.0), px(self.topbar_height()));
+                let (vp_origin, _) = self.canvas_rect_cached();
                 let origin_screen = self.edgeless.camera.world_to_screen(
                     point(
                         px(info.rect.x + pad * info.scale),
                         px(info.rect.y + pad * info.scale),
                     ),
-                    topbar,
+                    vp_origin,
                 );
                 let (cx, cy) = info.rect.center();
                 let pivot_screen = self
                     .edgeless
                     .camera
-                    .world_to_screen(point(px(cx), px(cy)), topbar);
+                    .world_to_screen(point(px(cx), px(cy)), vp_origin);
                 Some((
                     snapshot,
                     layout,

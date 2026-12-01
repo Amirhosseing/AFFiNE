@@ -65,7 +65,7 @@ pub(crate) use view_caption::normalize_caption_paste;
 pub(crate) use view_context_menu::{ContextTargetKind, ContextTargetSnapshot};
 pub(crate) use view_link_popup::LinkHoverPending;
 pub use view_share_ingest::{SharedNoteBlockItem, SharedNoteBlockKind};
-pub(crate) use view_table_cell::InlineTargetEnd;
+pub(crate) use view_table_cell::{InlineTargetEnd, TablePaintFrame};
 
 impl OverlayHost for crate::PlaygroundView {
     fn block_url(&self, doc_id: &str, block_id: &str) -> String {

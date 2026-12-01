@@ -1,5 +1,12 @@
 //! PlaygroundView glue for `blocksuite_editor::edgeless`.
 
+#[cfg(test)]
+mod active_note_database_tests;
+mod active_note_gestures;
+#[cfg(test)]
+mod active_note_interaction_tests;
+#[cfg(test)]
+mod active_note_media_tests;
 mod align_ops;
 #[cfg(test)]
 mod canvas_interaction_tests;

@@ -7,6 +7,8 @@ mod structure;
 mod toolbar;
 mod touch_bar;
 
+pub(crate) use pointer::TablePaintFrame;
+
 use std::rc::Rc;
 
 use blocksuite_editor::inline_input::{TextSplice, utf16_len};
@@ -176,20 +178,27 @@ impl PlaygroundView {
                 let _ = page.stop_capturing();
             }
             if let Some((sx, sy)) = screen_pos {
-                let (origin, canvas_size) = self.canvas_rect(window);
-                let geom = self.current_page_geometry(f32::from(canvas_size.width));
-                if let Some(layout) = self.ensure_layout(geom.column_width, window)
+                let target = match self.active_note_table_target() {
+                    Some((layout, t)) => Some((layout, Some(t))),
+                    None => {
+                        let (_, canvas_size) = self.canvas_rect(window);
+                        let geom = self.current_page_geometry(f32::from(canvas_size.width));
+                        self.ensure_layout(geom.column_width, window)
+                            .map(|layout| (layout, None))
+                    }
+                };
+                if let Some((layout, transform)) = target
                     && let Some((bx, by, hit)) =
                         Self::find_table_cell_hit(&layout, &block_id, &row_id, &column_id)
-                    && let Some(cell) = self.table_cell.as_mut()
                 {
-                    let local_x = sx - f32::from(origin.x) - geom.column_x - bx
-                        + self.overlays.code_scroll_x(&block_id);
-                    let local_y = sy - f32::from(origin.y) + self.scroll_y - by;
-                    let off = hit
-                        .hit_text(local_x, local_y, &cell.input.text)
-                        .utf16_offset as usize;
-                    apply_pointer_sel(cell, off, true);
+                    let (local_x, local_y) =
+                        self.table_cell_local_point(transform, &block_id, (bx, by), sx, sy, window);
+                    if let Some(cell) = self.table_cell.as_mut() {
+                        let off = hit
+                            .hit_text(local_x, local_y, &cell.input.text)
+                            .utf16_offset as usize;
+                        apply_pointer_sel(cell, off, true);
+                    }
                 }
             } else if let Some(cell) = self.table_cell.as_mut() {
                 cell.dragging = false;
@@ -225,8 +234,12 @@ impl PlaygroundView {
                 .unwrap_or_default();
 
             let mut cell = InlineTableCell::new(block_id, row_id, column_id, initial.clone());
+            let target = match self.active_note_table_target() {
+                Some((layout, t)) => Some((layout, Some(t))),
+                None => self.flow_layout().map(|layout| (layout, None)),
+            };
             if let Some((sx, sy)) = screen_pos
-                && let Some(layout) = self.flow_layout()
+                && let Some((layout, transform)) = target
                 && let Some((bx, by, hit)) = Self::find_table_cell_hit(
                     &layout,
                     &cell.block_id,
@@ -234,11 +247,14 @@ impl PlaygroundView {
                     &cell.column_id,
                 )
             {
-                let (origin, canvas_size) = self.canvas_rect(window);
-                let geom = self.current_page_geometry(f32::from(canvas_size.width));
-                let local_x = sx - f32::from(origin.x) - geom.column_x - bx
-                    + self.overlays.code_scroll_x(&cell.block_id);
-                let local_y = sy - f32::from(origin.y) + self.scroll_y - by;
+                let (local_x, local_y) = self.table_cell_local_point(
+                    transform,
+                    &cell.block_id,
+                    (bx, by),
+                    sx,
+                    sy,
+                    window,
+                );
                 let off = hit.hit_text(local_x, local_y, &initial).utf16_offset as usize;
                 apply_pointer_sel(&mut cell, off, false);
             }

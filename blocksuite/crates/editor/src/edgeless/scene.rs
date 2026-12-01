@@ -146,6 +146,10 @@ pub fn prepare_edgeless_scene(
                                 });
                             entry.flow.local_collapsed =
                                 input.local_collapsed.cloned().unwrap_or_default();
+                            entry
+                                .flow
+                                .image_resize_preview
+                                .clone_from(&state.image_resize_preview);
                             let laid_out =
                                 entry
                                     .flow

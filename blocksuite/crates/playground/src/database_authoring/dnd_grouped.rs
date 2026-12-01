@@ -7,7 +7,7 @@ use blocksuite_playground_doc::{
     schema::DatabaseCellSpec,
     session::DatabaseRowGroupUpdate,
 };
-use ui::Context;
+use ui::{Context, CursorStyle};
 
 use crate::PlaygroundView;
 
@@ -96,6 +96,20 @@ pub(crate) enum DatabaseDragState {
         promoted: bool,
         pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
     },
+}
+
+impl DatabaseDragState {
+    pub(super) fn cursor(&self) -> CursorStyle {
+        match self {
+            Self::ColumnResize { .. }
+            | Self::ProgressScrub { .. }
+            | Self::CalendarResize { .. } => CursorStyle::ResizeLeftRight,
+            Self::CalendarReschedule { .. }
+            | Self::KanbanMoveCard { .. }
+            | Self::TableRowReorder { .. }
+            | Self::TableColumnReorder { .. } => CursorStyle::ClosedHand,
+        }
+    }
 }
 
 impl PlaygroundView {

@@ -184,6 +184,7 @@ impl PlaygroundView {
         if !drag.moved
             || unchanged
             || (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
+            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
         {
             cx.notify();
             return;
@@ -223,7 +224,9 @@ impl PlaygroundView {
     ) -> blocksuite_playground_doc::DocResult {
         use blocksuite_playground_doc::{DocError, schema::BlockSpec};
 
-        if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
+        if (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
+            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
+        {
             return Ok(());
         }
         let snapshot = self
@@ -535,7 +538,9 @@ impl PlaygroundView {
                 side,
                 start_x,
             } => {
-                if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
+                if (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
+                    || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
+                {
                     return true;
                 }
                 let Some(layout) = self.flow_layout() else {

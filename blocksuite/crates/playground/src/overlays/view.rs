@@ -57,6 +57,12 @@ impl PlaygroundView {
         let avail_win_h =
             (self.window_size.1 - self.ime_insets.last_bottom).max(self.topbar_height());
         let bottom_toolbar_inset = self.overlays.keyboard_toolbar_reserved_height(avail_win_h);
+        let (dx, dy) = self.view_window_offset();
+        let screen_transform = screen_transform.map(|t| OverlayScreenTransform {
+            origin: (t.origin.0 - dx, t.origin.1 - dy),
+            pivot: (t.pivot.0 - dx, t.pivot.1 - dy),
+            ..t
+        });
         OverlayScene {
             snapshot,
             layout,
@@ -153,6 +159,8 @@ impl PlaygroundView {
         match &event {
             OverlayEvent::OpenImageLightbox(_) => {
                 self.dismiss_all_database_authoring(None, cx);
+                // The modal lightbox ends any caption or cell edit under it.
+                self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
             }
             OverlayEvent::SetSelection(selection) => {
                 self.editor.dragging = false;
