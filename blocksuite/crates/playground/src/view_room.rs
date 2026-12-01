@@ -558,7 +558,7 @@ pub fn wasm_main() -> Result<(), wasm_bindgen::JsError> {
         let options = web_options();
         if let Err(err) = cx.open_window(ui::WindowOptions::default(), |_, cx| {
             let view = cx.new(|cx| PlaygroundView::with_options(options, cx));
-            crate::wasm_preview::install_wasm_preview_providers(view.downgrade(), cx);
+            crate::wasm_preview::set_standalone_pdf_target(view.downgrade(), cx);
             view
         }) {
             panic!("failed to open playground web window: {err:#}");

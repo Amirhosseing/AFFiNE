@@ -318,8 +318,7 @@ impl PlaygroundView {
             ),
         };
 
-        #[cfg(not(target_arch = "wasm32"))]
-        doc_panel::install_native_preview_wakeup(&mut tasks, cx);
+        doc_panel::install_preview_wakeup(&mut tasks, cx);
 
         let default_doc_directory = directory::InMemoryDocDirectory::with_namespace(format!(
             "doc:{:x}",

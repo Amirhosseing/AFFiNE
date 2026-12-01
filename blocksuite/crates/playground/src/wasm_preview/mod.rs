@@ -12,24 +12,22 @@ pub use media_picker::{
 };
 
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     hash::Hash,
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
-use ui::{Hsla, WeakEntity};
+use ui::Hsla;
 use wasm_bindgen::prelude::*;
 
 use crate::{
-    PlaygroundView,
     block_flow::{
         CodePreviewKind, CodePreviewProvider, CodePreviewResult, CodePreviewSlot,
         MAX_SINGLE_PDF_PAGE_RGBA_BYTES, MathPreviewProvider, MathRenderResult, MathRenderSlot,
         PdfAsyncPageResult, PdfPageCount, PdfPageProvider, PdfPreviewPage,
         bump_latex_formula_revision, bump_preview_revision, fast_pdf_content_hash, hsla_to_css_hex,
-        register_code_preview_provider, register_math_preview_provider, register_pdf_page_provider,
-        rgba_pixels_to_render_image,
+        notify_preview_wakeup, register_code_preview_provider, register_math_preview_provider,
+        register_pdf_page_provider, rgba_pixels_to_render_image,
     },
     theme::PlaygroundTheme,
     wasm_pdf_state::{CountStep, PageStep, WasmPdfState, WorkerPlan},
@@ -174,33 +172,6 @@ impl CodePreviewProvider for WasmCodePreviewProvider {
     }
 }
 
-std::thread_local! {
-    pub(super) static ACTIVE_VIEW: RefCell<Option<(WeakEntity<PlaygroundView>, ui::AsyncApp)>> =
-        const { RefCell::new(None) };
-    pub(super) static PENDING_MEDIA_TARGETS: RefCell<
-        HashMap<u64, (WeakEntity<PlaygroundView>, ui::AsyncApp)>,
-    > = RefCell::new(HashMap::new());
-}
-
-fn notify_active_view(refresh_pdf: bool) {
-    ACTIVE_VIEW.with(|slot| {
-        if let Some((weak, app)) = slot.borrow().as_ref() {
-            let weak = weak.clone();
-            let app = app.clone();
-            let _ = app.update(|cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    if refresh_pdf {
-                        let attachments = view.active_pdf_attachments();
-                        view.refresh_pdf_previews(&attachments);
-                        view.refresh_pdf_viewer_pages();
-                    }
-                    cx.notify();
-                });
-            });
-        }
-    });
-}
-
 struct WasmMathPreviewProvider;
 
 impl MathPreviewProvider for WasmMathPreviewProvider {
@@ -338,14 +309,20 @@ impl PdfPageProvider for WasmPdfPageProvider {
     }
 }
 
-/// Registers the Web Worker preview providers and binds `view` for automatic repaint wakeups.
-pub(crate) fn install_wasm_preview_providers(view: WeakEntity<PlaygroundView>, cx: &ui::App) {
-    ACTIVE_VIEW.with(|slot| {
-        *slot.borrow_mut() = Some((view, cx.to_async()));
+/// Installs the providers once for a Web host that exposes the worker bridge.
+pub(crate) fn install_worker_previews() -> bool {
+    if !js_sys::Reflect::get(&js_sys::global(), &"__playgroundPreview".into())
+        .is_ok_and(|bridge| bridge.is_object())
+    {
+        return false;
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        register_math_preview_provider(Some(Arc::new(WasmMathPreviewProvider)));
+        register_pdf_page_provider(Some(Arc::new(WasmPdfPageProvider)));
+        register_code_preview_provider(Some(Arc::new(WasmCodePreviewProvider)));
     });
-    register_math_preview_provider(Some(Arc::new(WasmMathPreviewProvider)));
-    register_pdf_page_provider(Some(Arc::new(WasmPdfPageProvider)));
-    register_code_preview_provider(Some(Arc::new(WasmCodePreviewProvider)));
+    true
 }
 
 #[wasm_bindgen]
@@ -391,7 +368,7 @@ pub fn deliver_code_preview(
         fifo_insert(map, order, MAX_CODE_PREVIEW_CACHE_ENTRIES, key, result);
     }
     crate::block_flow::bump_code_preview_revision(kind_enum, &source_for_rev);
-    notify_active_view(false);
+    notify_preview_wakeup();
 }
 
 #[wasm_bindgen]
@@ -430,7 +407,7 @@ pub fn deliver_code_preview_error(
         );
     }
     crate::block_flow::bump_code_preview_revision(kind_enum, &source_for_rev);
-    notify_active_view(false);
+    notify_preview_wakeup();
 }
 
 /// Callback invoked by `preview-workers.js` when a RaTeX math formula finishes rasterizing.
@@ -474,7 +451,7 @@ pub fn deliver_math_preview(
         fifo_insert(map, order, MAX_MATH_CACHE_ENTRIES, key, result);
     }
     bump_latex_formula_revision(&latex_for_rev);
-    notify_active_view(false);
+    notify_preview_wakeup();
 }
 
 /// Callback invoked by `preview-workers.js` when RaTeX reports a definitive syntax/parse error
@@ -509,13 +486,13 @@ pub fn deliver_math_error(
         );
     }
     bump_latex_formula_revision(&latex_for_rev);
-    notify_active_view(false);
+    notify_preview_wakeup();
 }
 
 fn wake_after_pdf_delivery(wake: bool) {
     if wake {
         bump_preview_revision();
-        notify_active_view(true);
+        notify_preview_wakeup();
     }
 }
 

@@ -1,11 +1,23 @@
 //! WebAssembly host media-picker callbacks and DOM `#embed-layer` iframe bridge.
 
+use std::{cell::RefCell, collections::HashMap};
+
 use ui::WeakEntity;
 use wasm_bindgen::prelude::*;
 
 use crate::PlaygroundView;
 
-use super::{ACTIVE_VIEW, PENDING_MEDIA_TARGETS};
+type MediaTarget = (WeakEntity<PlaygroundView>, ui::AsyncApp);
+
+std::thread_local! {
+    static STANDALONE_PDF_TARGET: RefCell<Option<MediaTarget>> = const { RefCell::new(None) };
+    static PENDING_MEDIA_TARGETS: RefCell<HashMap<u64, MediaTarget>> = RefCell::new(HashMap::new());
+}
+
+/// Sets the standalone page that accepts PDF imports without a picker request.
+pub(crate) fn set_standalone_pdf_target(view: WeakEntity<PlaygroundView>, cx: &ui::App) {
+    STANDALONE_PDF_TARGET.with(|slot| *slot.borrow_mut() = Some((view, cx.to_async())));
+}
 
 #[wasm_bindgen]
 extern "C" {
@@ -88,7 +100,7 @@ fn with_media_target(
     let target = if let Some(req_id) = request_id {
         PENDING_MEDIA_TARGETS.with(|slot| slot.borrow().get(&req_id).cloned())
     } else {
-        ACTIVE_VIEW.with(|slot| slot.borrow().clone())
+        STANDALONE_PDF_TARGET.with(|slot| slot.borrow().clone())
     };
     let Some((weak, app)) = target else {
         return;

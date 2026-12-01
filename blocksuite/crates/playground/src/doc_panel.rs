@@ -697,12 +697,16 @@ impl PlaygroundView {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn install_native_preview_wakeup(
+pub(crate) fn install_preview_wakeup(
     tasks: &mut Vec<ui::Task<()>>,
     cx: &mut ui::Context<PlaygroundView>,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
     crate::block_flow::ensure_native_preview_providers_installed();
+    #[cfg(target_arch = "wasm32")]
+    if !crate::wasm_preview::install_worker_previews() {
+        return;
+    }
     let (wakeup_tx, wakeup_rx) = async_channel::bounded::<()>(1);
     let wakeup_sub = crate::block_flow::subscribe_preview_wakeup(std::sync::Arc::new(move || {
         let _ = wakeup_tx.try_send(());

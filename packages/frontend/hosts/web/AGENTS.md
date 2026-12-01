@@ -1,6 +1,6 @@
 # Working in `packages/frontend/hosts/web/` (for agents)
 
-This directory holds the zero-build Web Mobile thin host for AFFiNE.
+This directory holds the zero-build Web Mobile host and the `desktop/` Workbench entry for AFFiNE.
 It uses plain HTML and standard ES modules with JSDoc types.
 
 ## Hard boundaries
