@@ -9,8 +9,8 @@ use blocksuite_playground_doc::{
 };
 
 use super::{
-    EdgelessElementAction, ElementSubMenu, edgeless_toolbar_tests::start_edgeless_toolbar_view,
-    find_surface_element,
+    EdgelessElementAction, ElementSubMenu, edgeless_canvas_media_tests::click,
+    edgeless_toolbar_tests::start_edgeless_toolbar_view, find_surface_element,
 };
 
 #[test]
@@ -654,6 +654,286 @@ fn edgeless_element_toolbar_actions_commit_and_close_active_caption_edit() {
                         "duplicated block must inherit the committed caption"
                     );
                 })
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod font_and_more {
+    use super::{
+        BlockContent, BlockSpec, EdgelessElementAction, PageDocSession, click,
+        find_surface_element, start_edgeless_toolbar_view,
+    };
+
+    #[test]
+    fn font_actions_round_trip_v1_and_undo_once_per_choice() {
+        let (_platform, app, win, hw) = start_edgeless_toolbar_view();
+        app.update(|cx| {
+            win.update(cx, |v, _, cx| {
+                let now = 500;
+                let commit = v
+                    .page_mut()
+                    .unwrap()
+                    .structural_edit(now, |page| {
+                        page.add_block(
+                            "canvas-text",
+                            BlockSpec::EdgelessText {
+                                xywh: Some("[100,400,220,60]".into()),
+                            },
+                            Some("surf"),
+                            None,
+                            now,
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap()
+                    .unwrap();
+                v.did_edgeless_doc_commit(commit, cx);
+                v.edgeless_set_selection(
+                    ["shape-a", "conn-1", "canvas-text"].map(str::to_string),
+                    cx,
+                );
+            })
+        })
+        .unwrap();
+        hw.request_frame();
+
+        let read_props = |snapshot: &blocksuite_playground_doc::read::PageSnapshot, field: &str| {
+            let shape = find_surface_element(snapshot, "shape-a").unwrap().1;
+            let connector = find_surface_element(snapshot, "conn-1").unwrap().1;
+            let text = snapshot.block("canvas-text").unwrap();
+            [
+                shape.props.get(field).cloned(),
+                connector.props["labelStyle"].get(field).cloned(),
+                text.props.get(&format!("prop:{field}")).cloned(),
+            ]
+        };
+        for (action, field, expected) in [
+            (
+                EdgelessElementAction::SetFontFamily("blocksuite:surface:Poppins"),
+                "fontFamily",
+                "blocksuite:surface:Poppins",
+            ),
+            (
+                EdgelessElementAction::SetFontWeight("600"),
+                "fontWeight",
+                "600",
+            ),
+            (
+                EdgelessElementAction::SetItalic(true),
+                "fontStyle",
+                "italic",
+            ),
+        ] {
+            app.update(|cx| {
+                win.update(cx, |v, _, cx| {
+                    let before = read_props(v.page_snapshot().unwrap(), field);
+                    v.apply_edgeless_element_action(action, cx);
+                    let v1 = v.page().unwrap().encode_update_v1().unwrap();
+                    let mut peer = PageDocSession::new(crate::HOME_PAGE_ID, 811).unwrap();
+                    peer.apply_remote_update_v1(&v1).unwrap();
+                    let snapshot = peer.read_page_snapshot().unwrap();
+                    assert_eq!(
+                        read_props(&snapshot, field),
+                        std::array::from_fn(|_| Some(serde_json::json!(expected)))
+                    );
+                    let undo = v.page_mut().unwrap().undo().unwrap().unwrap();
+                    v.did_edgeless_doc_commit(undo, cx);
+                    assert_eq!(read_props(v.page_snapshot().unwrap(), field), before);
+                })
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn more_menu_copies_links_for_block_and_surface_selections() {
+        use crate::{BlockLink, block_link::ParsedBlockLink};
+
+        let (platform, app, win, hw) = start_edgeless_toolbar_view();
+        for (origin, ids, expected_query, blocks, elements) in [
+            (
+                None,
+                &["shape-a"][..],
+                "elementIds=shape-a",
+                &[][..],
+                &["shape-a"][..],
+            ),
+            (
+                Some("https://docs.example.test"),
+                &["shape-b", "shape-a"][..],
+                "elementIds=shape-a%2Cshape-b",
+                &[][..],
+                &["shape-a", "shape-b"][..],
+            ),
+            (
+                Some("http://127.0.0.1:8080"),
+                &["note-main"][..],
+                "blockIds=note-main",
+                &["note-main"][..],
+                &[][..],
+            ),
+            (
+                Some("https://docs.example.test"),
+                &["frame-outer"][..],
+                "blockIds=frame-outer",
+                &["frame-outer"][..],
+                &[][..],
+            ),
+            (
+                Some("https://docs.example.test"),
+                &["note-main", "shape-a"][..],
+                "blockIds=note-main&elementIds=shape-a",
+                &["note-main"][..],
+                &["shape-a"][..],
+            ),
+        ] {
+            app.update(|cx| {
+                win.update(cx, |view, _, cx| {
+                    view.set_block_link_origin(origin);
+                    view.edgeless_set_selection(ids.iter().map(|id| (*id).to_owned()), cx);
+                })
+            })
+            .unwrap();
+            let origin = origin.unwrap_or("https://app.affine.pro");
+            let url = copy_selection_link(&app, win, &hw, &platform);
+            assert_eq!(
+                url,
+                format!("{origin}/workspace/w/doc%3Ahome?mode=edgeless&{expected_query}")
+            );
+            assert_eq!(
+                BlockLink::parse(&url),
+                Some(ParsedBlockLink::Edgeless {
+                    origin: origin.into(),
+                    workspace_id: "w".into(),
+                    doc_id: crate::HOME_PAGE_ID.into(),
+                    block_ids: blocks.iter().map(|id| (*id).to_owned()).collect(),
+                    element_ids: elements.iter().map(|id| (*id).to_owned()).collect(),
+                }),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn more_menu_preserves_self_hosted_port_at_desktop_and_tablet_widths() {
+        use ui::AppContext as _;
+
+        for (width, height) in [(1280, 800), (390, 844)] {
+            let platform = ui::HeadlessPlatform::new(width, height, 1.0);
+            let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
+                crate::register_bundled_fonts(cx).unwrap();
+            });
+            let win = app
+                .update(|cx| {
+                    cx.open_window(ui::WindowOptions::default(), |_, cx| {
+                        cx.new(|cx| {
+                            crate::PlaygroundView::with_options(
+                                crate::PlaygroundOptions {
+                                    mode: crate::PlaygroundMode::Edgeless,
+                                    form_factor: crate::block_flow::FormFactor::Tablet,
+                                    ..Default::default()
+                                },
+                                cx,
+                            )
+                        })
+                    })
+                })
+                .unwrap();
+            let hw = platform.windows().into_iter().next().unwrap();
+            app.update(|cx| {
+                win.update(cx, |view, _, cx| {
+                    view.set_edgeless_camera(700.0, 300.0, 1.0, cx);
+                    view.set_block_link_origin(Some("https://notes.example.org:8443"));
+                    view.edgeless_set_selection(["collect".into()], cx);
+                })
+            })
+            .unwrap();
+            assert_eq!(
+                copy_selection_link(&app, win, &hw, &platform),
+                "https://notes.example.org:8443/workspace/showcase/doc%3Ahome?mode=edgeless&elementIds=collect",
+                "{width}x{height}"
+            );
+        }
+    }
+
+    fn copy_selection_link(
+        app: &ui::ApplicationHandle,
+        win: ui::WindowHandle<crate::PlaygroundView>,
+        hw: &ui::HeadlessWindow,
+        platform: &ui::HeadlessPlatform,
+    ) -> String {
+        app.update(|cx| cx.write_to_clipboard(ui::ClipboardItem::new_string(String::new())));
+        for id in [
+            "chrome.edgeless_element_toolbar.more",
+            "chrome.edgeless_element_toolbar.more.copy_element_link",
+        ] {
+            click(app, win, hw, platform, id);
+        }
+        app.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap()
+    }
+
+    #[test]
+    fn more_actions_copy_and_wrap_single_shape() {
+        let (_platform, app, win, hw) = start_edgeless_toolbar_view();
+        let select = |id: &str| {
+            app.update(|cx| win.update(cx, |v, _, cx| v.edgeless_set_selection([id.into()], cx)))
+                .unwrap();
+            hw.request_frame();
+        };
+        select("shape-a");
+        app.update(|cx| {
+            win.update(cx, |v, _, cx| {
+                v.apply_edgeless_element_action(EdgelessElementAction::CopyAsMarkdown, cx);
+                assert_eq!(
+                    cx.read_from_clipboard().unwrap().text().as_deref(),
+                    Some("Collect")
+                );
+            })
+        })
+        .unwrap();
+        select("note-main");
+        app.update(|cx| {
+            win.update(cx, |v, _, cx| {
+                v.apply_edgeless_element_action(EdgelessElementAction::CopyAsMarkdown, cx);
+                let item = cx.read_from_clipboard().unwrap();
+                let text = item.text().unwrap();
+                assert!(text.starts_with("### Sprint Plan\n"), "{text}");
+                assert!(text.contains("Second section splits into a new note."));
+            })
+        })
+        .unwrap();
+        for action in [
+            EdgelessElementAction::GroupSection,
+            EdgelessElementAction::WrapInFrame,
+        ] {
+            select("shape-a");
+            app.update(|cx| {
+                win.update(cx, |v, _, cx| {
+                let before = v.page_snapshot().unwrap().clone();
+                v.apply_edgeless_element_action(action, cx);
+                let created = v.edgeless.authoring.selection.first().unwrap();
+                assert_ne!(created, "shape-a");
+                let snapshot = v.page_snapshot().unwrap();
+                if let Some((_, element)) = find_surface_element(snapshot, created) {
+                    assert!(matches!(
+                        &element.kind,
+                        blocksuite_playground_doc::read::SurfaceElementKind::Group { children, .. }
+                            if children == &["shape-a"]
+                    ));
+                } else {
+                    assert!(matches!(
+                        snapshot.block(created).unwrap().content,
+                        BlockContent::Frame { .. }
+                    ));
+                }
+                let undo = v.page_mut().unwrap().undo().unwrap().unwrap();
+                v.did_edgeless_doc_commit(undo, cx);
+                assert_eq!(v.page_snapshot().unwrap(), &before);
+            })
             })
             .unwrap();
         }

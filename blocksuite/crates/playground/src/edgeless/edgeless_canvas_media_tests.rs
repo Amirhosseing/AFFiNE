@@ -27,7 +27,7 @@ pub(super) fn frame(
         .unwrap()
 }
 
-fn click(
+pub(super) fn click(
     app: &ui::ApplicationHandle,
     win: Win,
     hw: &ui::HeadlessWindow,

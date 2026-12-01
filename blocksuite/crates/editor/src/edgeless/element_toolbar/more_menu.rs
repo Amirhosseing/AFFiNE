@@ -19,7 +19,7 @@ use super::{
     widgets::{isolate_floating_chrome, toolbar_chrome_tokens},
 };
 
-const MENU_MIN_W: f32 = 200.0;
+const MENU_MIN_W: f32 = 220.0;
 const ROW_H: f32 = 30.0;
 const MENU_PAD: f32 = 6.0;
 const ROW_GAP: f32 = 2.0;
@@ -52,6 +52,7 @@ struct MoreMenuItem {
 fn menu_separator(border_col: Hsla) -> ui::Div {
     div()
         .w_full()
+        .flex_none()
         .h(px(SEP_H))
         .flex()
         .items_center()
@@ -78,6 +79,31 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
         .unwrap_or(danger_fg.opacity(0.12));
 
     let mut sections: Vec<Vec<MoreMenuItem>> = Vec::new();
+
+    let mut selection_section = Vec::new();
+    if summary.can_frame_section {
+        selection_section.push(MoreMenuItem {
+            id: "frame_section",
+            label: "Frame section",
+            icon: "FrameIcon",
+            shortcut: None,
+            action: EdgelessElementAction::WrapInFrame,
+            destructive: false,
+        });
+    }
+    if summary.can_group_section {
+        selection_section.push(MoreMenuItem {
+            id: "group_section",
+            label: "Create group",
+            icon: "SelectIcon",
+            shortcut: None,
+            action: EdgelessElementAction::GroupSection,
+            destructive: false,
+        });
+    }
+    if !selection_section.is_empty() {
+        sections.push(selection_section);
+    }
 
     if summary.has_frame_actions {
         sections.push(vec![MoreMenuItem {
@@ -152,6 +178,24 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
             destructive: false,
         },
     ];
+    clip_section.push(MoreMenuItem {
+        id: "copy_element_link",
+        label: "Copy link to element",
+        icon: "LinkIcon",
+        shortcut: None,
+        action: EdgelessElementAction::CopyElementLink,
+        destructive: false,
+    });
+    if summary.can_copy_markdown {
+        clip_section.push(MoreMenuItem {
+            id: "copy_as_markdown",
+            label: "Copy as Markdown",
+            icon: "TextIcon",
+            shortcut: None,
+            action: EdgelessElementAction::CopyAsMarkdown,
+            destructive: false,
+        });
+    }
     if let Some(sb) = &summary.surface_block {
         if matches!(
             sb.kind,
@@ -192,11 +236,14 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
     let total_rows: usize = sections.iter().map(Vec::len).sum();
     let sep_count = sections.len().saturating_sub(1);
     let menu_h = total_rows as f32 * ROW_H
-        + total_rows.saturating_sub(1) as f32 * ROW_GAP
+        + (total_rows + sep_count).saturating_sub(1) as f32 * ROW_GAP
         + sep_count as f32 * SEP_H
         + 2.0 * MENU_PAD
-        + 2.0;
+        + 1.0;
 
+    let max_height = (viewport_height - 16.0).max(ROW_H);
+    let scroll = menu_h > max_height;
+    let menu_h = menu_h.min(max_height);
     let vp_rect = FlowRect::new(0.0, 0.0, viewport_width, viewport_height);
     let placed = place_popover(
         trigger_rect,
@@ -213,6 +260,7 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
             .left(px(placed.rect.x))
             .top(px(placed.rect.y))
             .w(px(MENU_MIN_W))
+            .h(px(menu_h))
             .p(px(MENU_PAD))
             .rounded(px(8.0))
             .bg(panel_bg)
@@ -222,6 +270,11 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
             .flex_col()
             .gap(px(ROW_GAP)),
     )
+    .id("el-tb-more-menu")
+    .when(scroll, |mut menu| {
+        menu.style().overflow.y = Some(ui::Overflow::Scroll);
+        menu
+    })
     .snapshot(
         "chrome.edgeless_element_toolbar.more_menu",
         Some(EDGELESS_VIEWPORT_ID),
@@ -240,6 +293,7 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
             let mut row = div()
                 .id(SharedString::from(format!("el-tb-more-{}", item.id)))
                 .w_full()
+                .flex_none()
                 .h(px(ROW_H))
                 .px(px(8.0))
                 .rounded(px(4.0))

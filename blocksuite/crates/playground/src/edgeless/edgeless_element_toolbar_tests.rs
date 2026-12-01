@@ -562,18 +562,12 @@ fn narrow_390px_wrapped_element_toolbar_more_menu_anchors_to_more_button() {
                 more_btn.y > tb.y + 30.0,
                 "{label}: expected More button to wrap onto row 2 at 390px (tb={tb:?}, more_btn={more_btn:?})"
             );
-            assert!(
-                (more_menu.x - more_btn.x).abs() <= 1.5,
-                "{label}: More menu must anchor to wrapped More button x (more_btn.x={}, more_menu.x={})",
-                more_btn.x,
-                more_menu.x
-            );
-        } else {
-            assert!(
-                more_menu.x >= 8.0 && more_menu.x + more_menu.width <= 382.5,
-                "{label}: More menu must stay within narrow viewport (more_menu={more_menu:?})"
-            );
         }
+        let expected_x = more_btn.x.clamp(10.0, 380.0 - more_menu.width);
+        assert!(
+            (more_menu.x - expected_x).abs() <= 1.5,
+            "{label}: More menu must anchor to its button within the viewport (expected x={expected_x}, menu={more_menu:?})"
+        );
         assert!(
             more_menu.y >= tb.y + tb.height - 0.5 || more_menu.y + more_menu.height <= tb.y + 0.5,
             "{label}: More menu must not overlap wrapped toolbar rows (tb={tb:?}, more_menu={more_menu:?})"
@@ -666,4 +660,77 @@ fn element_toolbar_tracks_visible_selection_and_closes_panels_when_the_context_c
             .unwrap();
         }
     }
+}
+
+#[test]
+fn shape_toolbar_grip_moves_the_selection_in_one_undo_step() {
+    use ui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
+        px,
+    };
+
+    let (platform, app, win, hw) = start_edgeless_toolbar_view();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            v.edgeless_set_selection(["shape-a".into()], cx)
+        })
+    })
+    .unwrap();
+    hw.request_frame();
+    let read_bounds = |v: &crate::PlaygroundView| {
+        let (_, element) =
+            super::find_surface_element(v.page_snapshot().unwrap(), "shape-a").unwrap();
+        let blocksuite_playground_doc::read::SurfaceElementKind::Shape(shape) = &element.kind
+        else {
+            panic!("selected element must be a shape");
+        };
+        shape.xywh
+    };
+    let (start, before) = app
+        .update(|cx| {
+            win.update(cx, |v, w, _| {
+                let bounds =
+                    w.frame_snapshot().elements["chrome.edgeless_element_toolbar.shape_grip"]
+                        .bounds;
+                (
+                    point(
+                        px(bounds.x + bounds.width / 2.0),
+                        px(bounds.y + bounds.height / 2.0),
+                    ),
+                    read_bounds(v),
+                )
+            })
+        })
+        .unwrap();
+    hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Left,
+        position: start,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    }));
+    let end = point(start.x + px(57.0), start.y + px(36.0));
+    hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+        position: end,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    }));
+    hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+        button: MouseButton::Left,
+        position: end,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    }));
+    platform.run_until_parked();
+    app.update(|cx| {
+        win.update(cx, |v, _, cx| {
+            let after = read_bounds(v);
+            assert!(after[0] > before[0] && after[1] > before[1]);
+            assert_eq!(after[2..], before[2..]);
+            let undo = v.page_mut().unwrap().undo().unwrap().unwrap();
+            v.did_edgeless_doc_commit(undo, cx);
+            assert_eq!(read_bounds(v), before);
+        })
+    })
+    .unwrap();
 }

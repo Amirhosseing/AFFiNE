@@ -9,7 +9,7 @@ use super::{
     EdgelessAuthoringState, ElementToolbarSummary, MindmapToolbarSummary, ShapePreset,
     SpatialItemInfo, SpatialItemKind, SurfaceBlockToolbarSummary, WorldRect, json_to_color_value,
     note_border_radius, note_border_style, note_collapse, note_scale, note_shadow_type, parse_xywh,
-    prop_bool, prop_f32, resolve_edgeless_color,
+    prop_bool, prop_f32, resolve_edgeless_color, typography::ElementTypography,
 };
 
 fn resolve_endpoint_world_point(
@@ -269,6 +269,11 @@ pub fn summarize_element_toolbar(
         .iter()
         .filter(|i| i.kind != SpatialItemKind::Frame)
         .count();
+    let can_frame_section = non_frame_count > 0;
+    let can_group_section = non_frame_count == selected_count
+        && selected_items.iter().all(|item| {
+            !item.in_mindmap && item.parent_group_id == selected_items[0].parent_group_id
+        });
     let can_wrap_frame = selected_count >= 2;
     let can_group = non_frame_count >= 2;
     let can_align = selected_count >= 2;
@@ -284,9 +289,12 @@ pub fn summarize_element_toolbar(
                 | SpatialItemKind::Group
         )
     });
+    let has_shape_grip = single.is_some_and(|i| i.kind == SpatialItemKind::Shape);
     let has_frame_actions = single.is_some_and(|i| i.kind == SpatialItemKind::Frame);
     let has_group_actions = single.is_some_and(|i| i.kind == SpatialItemKind::Group);
     let mindmap = single.and_then(|i| find_mindmap_for_node(snapshot, &i.id));
+    let mut typography = None;
+    let mut can_copy_markdown = false;
     let mut surface_block: Option<SurfaceBlockToolbarSummary> = None;
 
     let mut has_fill = false;
@@ -449,6 +457,12 @@ pub fn summarize_element_toolbar(
                     }
                     got_fill = true;
                 }
+                if matches!(
+                    item.kind,
+                    SpatialItemKind::Note | SpatialItemKind::EdgelessText
+                ) {
+                    can_copy_markdown |= !node.children.is_empty();
+                }
                 if item.kind == SpatialItemKind::Note {
                     if !got_note_mode && let BlockContent::Note { display_mode, .. } = &node.content
                     {
@@ -477,6 +491,19 @@ pub fn summarize_element_toolbar(
                         super::media_toolbar::summarize_surface_block(node, &can_download_blob);
                 }
                 if item.kind == SpatialItemKind::EdgelessText {
+                    let prop = |key| {
+                        node.props
+                            .get(key)
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("")
+                    };
+                    typography.get_or_insert_with(|| {
+                        ElementTypography::new(
+                            prop("prop:fontFamily"),
+                            prop("prop:fontWeight"),
+                            prop("prop:fontStyle"),
+                        )
+                    });
                     if !got_stroke && let Some(col) = node.props.get("prop:color") {
                         if let Some(c) = resolve_edgeless_color(col, theme) {
                             stroke_color = c;
@@ -514,6 +541,10 @@ pub fn summarize_element_toolbar(
                 SurfaceElementKind::Shape(s) => {
                     let has_txt = !s.text.plain.is_empty();
                     if has_txt {
+                        can_copy_markdown = true;
+                        typography.get_or_insert_with(|| {
+                            ElementTypography::new(&s.font_family, &s.font_weight, &s.font_style)
+                        });
                         shape_has_text = true;
                         has_text_color = true;
                         has_text_align = true;
@@ -571,6 +602,13 @@ pub fn summarize_element_toolbar(
                 SurfaceElementKind::Connector(c) => {
                     let has_lbl = !c.text.plain.is_empty();
                     if has_lbl {
+                        typography.get_or_insert_with(|| {
+                            ElementTypography::new(
+                                &c.label_style.font_family,
+                                &c.label_style.font_weight,
+                                &c.label_style.font_style,
+                            )
+                        });
                         connector_has_label = true;
                         has_font_size = true;
                         has_text_align = true;
@@ -626,6 +664,10 @@ pub fn summarize_element_toolbar(
                     }
                 }
                 SurfaceElementKind::Text(t) => {
+                    can_copy_markdown |= !t.text.is_empty();
+                    typography.get_or_insert_with(|| {
+                        ElementTypography::new(&t.font_family, &t.font_weight, &t.font_style)
+                    });
                     if !got_stroke {
                         if let Some(col) = theme.resolve_color_value(&t.color) {
                             stroke_color = col;
@@ -652,6 +694,10 @@ pub fn summarize_element_toolbar(
         can_release_from_group,
         can_wrap_frame,
         can_group,
+        can_frame_section,
+        can_group_section: can_group_section && mindmap.is_none(),
+        can_copy_markdown,
+        has_shape_grip,
         can_align,
         can_distribute,
         can_draw_connector,
@@ -689,6 +735,7 @@ pub fn summarize_element_toolbar(
         stroke_width,
         scribbled,
         font_size,
+        typography,
         shape_preset,
         connector_mode,
         front_endpoint,

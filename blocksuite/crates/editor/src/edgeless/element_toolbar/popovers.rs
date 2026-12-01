@@ -204,6 +204,19 @@ pub(super) fn build_sub_menu_pill<V: EdgelessElementToolbarHost>(
     cx: &mut Context<V>,
 ) -> Option<(AnyElement, FlowRect)> {
     match menu {
+        ElementSubMenu::FontFamily | ElementSubMenu::FontWeight => {
+            summary.typography.as_ref().map(|style| {
+                super::typography::build_font_menu(
+                    menu,
+                    style,
+                    trigger_rect,
+                    FlowRect::new(0.0, 0.0, viewport_width, viewport_height),
+                    palette,
+                    theme,
+                    cx,
+                )
+            })
+        }
         ElementSubMenu::More => Some(build_more_menu(
             summary,
             trigger_rect,

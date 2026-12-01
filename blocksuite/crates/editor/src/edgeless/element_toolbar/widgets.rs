@@ -106,6 +106,57 @@ pub(super) fn toolbar_separator(border_col: Hsla, wrapped: bool) -> ui::Div {
         .child(div().w(px(0.5)).h(px(h)).bg(border_col))
 }
 
+pub(super) fn shape_drag_handle<V: EdgelessElementToolbarHost>(
+    palette: &Palette,
+    cx: &mut Context<V>,
+) -> ui::Stateful<ui::Div> {
+    let dots = palette.icon;
+    let hover = palette.hover;
+    div()
+        .id("el-tb-shape-grip")
+        .flex_none()
+        .w(px(BTN_SIZE))
+        .h(px(BTN_SIZE))
+        .rounded(px(BTN_RADIUS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_grab()
+        .hover(move |style| style.bg(hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.begin_element_toolbar_drag(event, window, cx);
+            }),
+        )
+        .snapshot(
+            "chrome.edgeless_element_toolbar.shape_grip",
+            Some("chrome.edgeless_element_toolbar"),
+        )
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    for row in 0..3 {
+                        for col in 0..2 {
+                            let dot = Bounds::new(
+                                point(
+                                    bounds.origin.x + px(col as f32 * 5.0),
+                                    bounds.origin.y + px(row as f32 * 5.0),
+                                ),
+                                size(px(3.0), px(3.0)),
+                            );
+                            window.paint_quad(ui::fill(dot, dots).corner_radii(px(1.5)));
+                        }
+                    }
+                },
+            )
+            .w(px(8.0))
+            .h(px(13.0)),
+        )
+}
+
 /// Small downward chevron drawn inside dropdown trigger buttons (`EditorChevronDown`).
 pub(super) fn chevron_down_glyph(color: Hsla) -> ui::Canvas<()> {
     canvas(

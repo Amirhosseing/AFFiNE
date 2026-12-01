@@ -10,6 +10,7 @@ use super::{
     ElementToolbarSummary, ShapePreset,
     media_toolbar::append_media_toolbar_items,
     render::ToolbarFlowCursor,
+    typography::font_trigger_widths,
     widgets::{
         BTN_SIZE, align_action_btn, icon_action_btn, stroke_style_btn, swatch_btn, text_action_btn,
         text_color_btn,
@@ -48,6 +49,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
     summary: &ElementToolbarSummary,
     open_color_picker: Option<ElementColorSlot>,
     open_sub: Option<ElementSubMenu>,
+    compact: bool,
     palette: &Palette,
     panel_bg: Hsla,
     border_col: Hsla,
@@ -376,6 +378,72 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             summary.text_color,
             show_tooltips,
             palette,
+            cx,
+        ));
+    }
+
+    if let Some(style) = &summary.typography {
+        let [family_width, weight_width] = font_trigger_widths(compact);
+        for (menu, id, snapshot_id, label, tooltip, icon, width) in [
+            (
+                ElementSubMenu::FontFamily,
+                "el-tb-font-family",
+                "chrome.edgeless_element_toolbar.font_family",
+                style.family,
+                "Font family",
+                "TextIcon",
+                family_width,
+            ),
+            (
+                ElementSubMenu::FontWeight,
+                "el-tb-font-weight",
+                "chrome.edgeless_element_toolbar.font_weight",
+                style.weight,
+                "Font weight",
+                "BoldIcon",
+                weight_width,
+            ),
+        ] {
+            let action = EdgelessElementAction::ToggleSubMenu(menu);
+            let active = open_sub == Some(menu);
+            sub_triggers.push((menu, cursor.place(width)));
+            bar = bar.child(if compact {
+                icon_action_btn(
+                    id,
+                    snapshot_id,
+                    tooltip,
+                    icon,
+                    active,
+                    show_tooltips,
+                    palette,
+                    action,
+                    cx,
+                )
+            } else {
+                text_action_btn(
+                    id,
+                    snapshot_id,
+                    label.to_string(),
+                    width,
+                    active,
+                    true,
+                    show_tooltips,
+                    palette,
+                    action,
+                    cx,
+                )
+            });
+        }
+        cursor.place(BTN_SIZE);
+        bar = bar.child(icon_action_btn(
+            "el-tb-italic",
+            "chrome.edgeless_element_toolbar.italic",
+            "Italic",
+            "ItalicIcon",
+            style.italic,
+            show_tooltips,
+            palette,
+            EdgelessElementAction::SetItalic(!style.italic),
             cx,
         ));
     }

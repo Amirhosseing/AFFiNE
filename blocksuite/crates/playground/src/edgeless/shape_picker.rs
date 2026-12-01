@@ -1,6 +1,6 @@
 //! Edgeless smooth `170ms` camera zoom/fit transition and `230ms` Shape subpanel motion glue.
 
-use ui::{AnyElement, Context, Pixels, Size, Window};
+use ui::{AnyElement, Context, Pixels, Size, Window, prelude::*};
 
 use crate::{PlaygroundView, theme::Palette};
 
@@ -168,6 +168,16 @@ impl PlaygroundView {
             self.edgeless.authoring.toolbar_hitboxes.clear();
             None
         };
+        let canvas_controls = if let Some(element_toolbar) = element_toolbar {
+            ui::div()
+                .absolute()
+                .inset_0()
+                .child(zoom_controls)
+                .child(element_toolbar)
+                .into_any_element()
+        } else {
+            zoom_controls
+        };
         let toolbar = toolbar_visible.then(|| {
             let picker_state = self.edgeless_shape_picker_presence.and_then(|presence| {
                 let progress = presence.progress(now_ms);
@@ -195,20 +205,18 @@ impl PlaygroundView {
                 self.theme,
                 cx,
             );
-            if element_toolbar.is_some() || note_slicer.is_some() {
-                use ui::prelude::*;
+            if let Some(note_slicer) = note_slicer {
                 ui::div()
                     .absolute()
                     .inset_0()
-                    .children(note_slicer)
-                    .children(element_toolbar)
+                    .child(note_slicer)
                     .child(creation)
                     .into_any_element()
             } else {
                 creation
             }
         });
-        (zoom_controls, toolbar)
+        (canvas_controls, toolbar)
     }
 
     /// Start or smoothly retarget a `170ms` ease-out camera transition on the scheduler clock.

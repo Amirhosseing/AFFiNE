@@ -17,10 +17,11 @@ use super::{
     media_toolbar::media_toolbar_item_widths,
     popovers::{build_sub_menu_pill, place_toolbar_rect},
     summarize_element_toolbar,
+    typography::font_trigger_widths,
     widgets::{
         BAR_GAP, BAR_HEIGHT, BAR_PAD_X, BAR_RADIUS, BTN_SIZE, SEP_W, custom_icon_btn,
-        icon_action_btn, isolate_floating_chrome, more_vertical_glyph, text_action_btn,
-        toolbar_chrome_tokens, toolbar_separator,
+        icon_action_btn, isolate_floating_chrome, more_vertical_glyph, shape_drag_handle,
+        text_action_btn, toolbar_chrome_tokens, toolbar_separator,
     },
 };
 
@@ -73,6 +74,17 @@ impl ToolbarFlowCursor {
             self.row_x + BAR_GAP + w
         };
         FlowRect::new(x, self.bar_top, w, self.bar_h)
+    }
+
+    fn place_separator(&mut self, next_width: f32) -> bool {
+        if self.wraps
+            && (self.row_x == 0.0
+                || self.row_x + 2.0 * BAR_GAP + SEP_W + next_width > self.inner_max + 0.01)
+        {
+            return false;
+        }
+        self.place(SEP_W);
+        true
     }
 
     fn row_count(&self) -> usize {
@@ -189,6 +201,9 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     }
 
     let mut start_widths = Vec::new();
+    if summary.has_shape_grip {
+        start_widths.push(BTN_SIZE);
+    }
     if summary.can_release_from_group {
         start_widths.push(64.0_f32);
     }
@@ -202,6 +217,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         start_widths.push(58.0);
     }
 
+    let compact = viewport_width < 460.0;
     let mut type_widths = Vec::new();
     if summary.has_frame_actions {
         type_widths.extend_from_slice(&[54.0, 64.0, 58.0]);
@@ -242,6 +258,10 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         type_widths.push(BTN_SIZE);
     }
     if summary.has_text_color {
+        type_widths.push(BTN_SIZE);
+    }
+    if summary.typography.is_some() {
+        type_widths.extend(font_trigger_widths(compact));
         type_widths.push(BTN_SIZE);
     }
     if summary.has_font_size {
@@ -292,8 +312,12 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     let inner_max = (bar_w - 2.0 * BAR_PAD_X - 1.0).max(BTN_SIZE);
     let rows = if wraps {
         let mut probe = ToolbarFlowCursor::new(0.0, 0.0, BAR_HEIGHT, inner_max, true);
-        for &w in &item_widths {
-            probe.place(w);
+        for (index, &w) in item_widths.iter().enumerate() {
+            if w == SEP_W {
+                probe.place_separator(item_widths.get(index + 1).copied().unwrap_or(0.0));
+            } else {
+                probe.place(w);
+            }
         }
         probe.row_count() as f32
     } else {
@@ -349,18 +373,24 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     let mut color_triggers: Vec<(ElementColorSlot, FlowRect)> = Vec::new();
     let mut has_any_prior = false;
 
-    let maybe_sep = |b: ui::Div, cur: &mut ToolbarFlowCursor, had: &mut bool| -> ui::Div {
-        if *had {
-            cur.place(SEP_W);
-            b.child(toolbar_separator(border_col, wraps))
-        } else {
-            *had = true;
-            b
-        }
-    };
+    let maybe_sep =
+        |b: ui::Div, cur: &mut ToolbarFlowCursor, had: &mut bool, next_width| -> ui::Div {
+            if *had {
+                b.when(cur.place_separator(next_width), |bar| {
+                    bar.child(toolbar_separator(border_col, wraps))
+                })
+            } else {
+                *had = true;
+                b
+            }
+        };
 
     if !start_widths.is_empty() {
         has_any_prior = true;
+        if summary.has_shape_grip {
+            cursor.place(BTN_SIZE);
+            bar = bar.child(shape_drag_handle(palette, cx));
+        }
         if summary.can_release_from_group {
             cursor.place(64.0);
             bar = bar.child(text_action_btn(
@@ -424,12 +454,13 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     }
 
     if !type_widths.is_empty() {
-        bar = maybe_sep(bar, &mut cursor, &mut has_any_prior);
+        bar = maybe_sep(bar, &mut cursor, &mut has_any_prior, type_widths[0]);
         bar = append_per_type_items(
             bar,
             &summary,
             open_color_picker,
             open_sub,
+            compact,
             palette,
             panel_bg,
             border_col,
@@ -440,7 +471,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         );
     }
 
-    bar = maybe_sep(bar, &mut cursor, &mut has_any_prior);
+    bar = maybe_sep(bar, &mut cursor, &mut has_any_prior, end_widths[0]);
     if summary.can_draw_connector {
         cursor.place(BTN_SIZE);
         bar = bar.child(icon_action_btn(
@@ -468,7 +499,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         cx,
     ));
 
-    bar = maybe_sep(bar, &mut cursor, &mut has_any_prior);
+    bar = maybe_sep(bar, &mut cursor, &mut has_any_prior, BTN_SIZE);
     sub_triggers.push((ElementSubMenu::More, cursor.place(BTN_SIZE)));
     let more_icon_col = if open_sub == Some(ElementSubMenu::More) {
         palette.brand

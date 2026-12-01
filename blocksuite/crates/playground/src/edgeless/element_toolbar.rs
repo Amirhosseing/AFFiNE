@@ -3,14 +3,14 @@
 //! Connector / Text / Frame items.
 
 use blocksuite_playground_doc::read::{ColorValue, EndpointStyle, NoteDisplayMode, StrokeStyle};
-use ui::{Context, Window};
+use ui::{Context, MouseDownEvent, Window};
 use y_octo::{AHashMap, Any, SessionValue};
 
 use crate::{PlaygroundView, theme::PlaygroundTheme};
 
 use super::{
-    DragItemInitial, EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot,
-    ShapePreset, SpatialItemKind, element_toolbar_color::apply_color_to_element,
+    DragItemInitial, EdgelessElementAction, EdgelessElementToolbarHost, EdgelessGesture,
+    ElementColorSlot, ShapePreset, SpatialItemKind, element_toolbar_color::apply_color_to_element,
     parse_custom_hex_color,
 };
 
@@ -113,6 +113,39 @@ impl EdgelessElementToolbarHost for PlaygroundView {
             return;
         }
         self.apply_edgeless_element_action(action, cx);
+    }
+    fn begin_element_toolbar_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_edgeless_write_readonly()
+            || !self
+                .edgeless
+                .authoring
+                .single_selected()
+                .is_some_and(|item| item.kind == SpatialItemKind::Shape && !item.locked)
+        {
+            return;
+        }
+        self.editor_focus.focus(window, cx);
+        self.dismiss_edgeless_element_popovers();
+        let (origin, _) = self.canvas_rect(window);
+        let world = self.edgeless.camera.screen_to_world(event.position, origin);
+        let start = (f32::from(world.x), f32::from(world.y));
+        let initial = self.collect_move_initials();
+        if !initial.is_empty() {
+            self.edgeless.authoring.gesture = Some(EdgelessGesture::DragSelection {
+                start_world: start,
+                current_world: start,
+                initial,
+                shift: event.modifiers.shift,
+                alt_clone: event.modifiers.alt,
+                pending_dblclick: None,
+            });
+            cx.notify();
+        }
     }
 }
 
@@ -384,7 +417,6 @@ impl PlaygroundView {
                 | EdgelessElementAction::SetConnectorRearEndpoint(_)
                 | EdgelessElementAction::FlipConnectorDirection
                 | EdgelessElementAction::SetStrokeWidth(_)
-                | EdgelessElementAction::SetFontSize(_)
                 | EdgelessElementAction::SetShapeType(_)
                 | EdgelessElementAction::SetConnectorMode(_)
                 | EdgelessElementAction::SetTextAlign(_)
@@ -419,9 +451,7 @@ impl PlaygroundView {
             NoteDisplayMode::Both.as_str()
         };
 
-        // Pre-read connector label styles, flipped endpoints, and auto-contrast shape IDs.
-        let (connector_label_styles, surface_text_xywhs) =
-            self.precompute_font_size_updates(&snapshot, &action, cx);
+        // Read flipped endpoints and auto-contrast shape IDs before the edit.
         let flipped_connectors = self.precompute_flipped_connectors(&snapshot, &action);
         let auto_shape_text_ids = self.precompute_auto_shape_text_ids(&snapshot, &action);
         let mixed_highlighter_and_standard = selected
@@ -592,53 +622,6 @@ impl PlaygroundView {
                             SessionValue::Any(Any::String(next_note_mode.into())),
                             now_ms,
                         )?;
-                    }
-                    (EdgelessElementAction::SetFontSize(fs), SpatialItemKind::Shape) => {
-                        if let Some(sid) = surface_id {
-                            page.set_surface_element_field(
-                                sid,
-                                id,
-                                "fontSize",
-                                SessionValue::Any(Any::Float64((*fs).into())),
-                                now_ms,
-                            )?;
-                        }
-                    }
-                    (EdgelessElementAction::SetFontSize(fs), SpatialItemKind::SurfaceText) => {
-                        if let Some(sid) = surface_id {
-                            page.set_surface_element_field(
-                                sid,
-                                id,
-                                "fontSize",
-                                SessionValue::Any(Any::Float64((*fs).into())),
-                                now_ms,
-                            )?;
-                            if let Some((_, xywh)) =
-                                surface_text_xywhs.iter().find(|(tid, _)| tid == id)
-                            {
-                                page.set_surface_element_field(
-                                    sid,
-                                    id,
-                                    "xywh",
-                                    SessionValue::Any(Any::String(xywh.clone())),
-                                    now_ms,
-                                )?;
-                            }
-                        }
-                    }
-                    (EdgelessElementAction::SetFontSize(_), SpatialItemKind::Connector) => {
-                        if let Some(sid) = surface_id
-                            && let Some((_, style_any)) =
-                                connector_label_styles.iter().find(|(cid, _)| cid == id)
-                        {
-                            page.set_surface_element_field(
-                                sid,
-                                id,
-                                "labelStyle",
-                                SessionValue::Any(style_any.clone()),
-                                now_ms,
-                            )?;
-                        }
                     }
                     (
                         EdgelessElementAction::SetTextAlign(align),

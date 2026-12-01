@@ -15,7 +15,9 @@ use crate::{
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessElementAction,
     EdgelessElementToolbarHost, ElementColorSlot, ElementToolbarSummary,
-    color_value_matches_swatch, palette_for_slot, parse_custom_hex_color,
+    color_value_matches_swatch, palette_for_slot,
+    palettes::SHAPE_COLOR_ROWS,
+    parse_custom_hex_color,
     widgets::{isolate_floating_chrome, toolbar_chrome_tokens},
 };
 
@@ -33,21 +35,33 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
 ) -> (AnyElement, FlowRect) {
     let (panel_bg, border_col, shadows) = toolbar_chrome_tokens(palette, theme);
     let (swatches, cols) = palette_for_slot(slot, summary.is_note_fill, summary.is_shape_text);
+    let show_shape_strip = summary.has_shape_type
+        && !summary.is_note_fill
+        && matches!(slot, ElementColorSlot::Fill | ElementColorSlot::Stroke);
     let current_val = match slot {
         ElementColorSlot::Fill => &summary.fill_color_value,
         ElementColorSlot::Stroke => &summary.stroke_color_value,
         ElementColorSlot::Text => &summary.text_color_value,
     };
 
-    const CELL: f32 = 26.0;
-    const GAP: f32 = 4.0;
+    let (cell, gap) = if show_shape_strip {
+        (24.0, 2.0)
+    } else {
+        (26.0, 4.0)
+    };
     const PAD: f32 = 8.0;
     const CUSTOM_ROW_H: f32 = 26.0;
     const CUSTOM_ROW_GAP: f32 = 8.0;
 
-    let rows = swatches.len().div_ceil(cols);
-    let grid_w = cols as f32 * CELL + cols.saturating_sub(1) as f32 * GAP;
-    let grid_h = rows as f32 * CELL + rows.saturating_sub(1) as f32 * GAP;
+    let color_rows: Vec<&[super::PaletteSwatch]> = if show_shape_strip {
+        SHAPE_COLOR_ROWS.to_vec()
+    } else {
+        swatches.chunks(cols).collect()
+    };
+    let rows = color_rows.len();
+    let cols = color_rows.iter().map(|row| row.len()).max().unwrap_or(0);
+    let grid_w = cols as f32 * cell + cols.saturating_sub(1) as f32 * gap;
+    let grid_h = rows as f32 * cell + rows.saturating_sub(1) as f32 * gap;
     let sub_w = (grid_w + 2.0 * PAD + 2.0).max(176.0);
     let sub_h = grid_h + CUSTOM_ROW_GAP + CUSTOM_ROW_H + 2.0 * PAD + 2.0;
 
@@ -92,9 +106,9 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
         Some(EDGELESS_VIEWPORT_ID),
     );
 
-    let mut grid = div().flex().flex_col().gap(px(GAP));
-    for row_chunk in swatches.chunks(cols) {
-        let mut row = div().flex().items_center().gap(px(GAP));
+    let mut grid = div().flex().flex_col().gap(px(gap));
+    for row_chunk in color_rows {
+        let mut row = div().flex().items_center().gap(px(gap));
         for &swatch in row_chunk {
             let color = swatch.resolve_hsla(theme);
             let is_transparent = swatch.is_transparent();
@@ -120,8 +134,8 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
             row = row.child(
                 div()
                     .id(el_id)
-                    .w(px(CELL))
-                    .h(px(CELL))
+                    .w(px(cell))
+                    .h(px(cell))
                     .rounded(px(4.0))
                     .flex()
                     .items_center()
@@ -153,7 +167,7 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
                                 let cx_b = f32::from(bounds.origin.x) + w * 0.5;
                                 let cy_b = f32::from(bounds.origin.y) + h * 0.5;
                                 if selected {
-                                    let ring = 23.0_f32;
+                                    let ring = (cell - 3.0).min(23.0);
                                     window.paint_quad(ui::quad(
                                         Bounds::new(
                                             point(px(cx_b - ring * 0.5), px(cy_b - ring * 0.5)),
@@ -193,8 +207,8 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
                                 }
                             },
                         )
-                        .w(px(CELL))
-                        .h(px(CELL)),
+                        .w(px(cell))
+                        .h(px(cell)),
                     ),
             );
         }

@@ -12,6 +12,7 @@ mod palettes;
 mod popovers;
 mod render;
 mod summary;
+mod typography;
 mod widgets;
 
 pub use palettes::{
@@ -80,6 +81,8 @@ pub enum ElementSubMenu {
     TextAlign,
     LineWidth,
     FontSize,
+    FontFamily,
+    FontWeight,
     NoteStyle,
     NoteShadow,
     NoteScale,
@@ -151,6 +154,9 @@ pub enum EdgelessElementAction {
     SetStrokeWidth(f64),
     ToggleRoughStyle,
     SetFontSize(f64),
+    SetFontFamily(&'static str),
+    SetFontWeight(&'static str),
+    SetItalic(bool),
     SetShapeType(ShapePreset),
     SetConnectorMode(ConnectorMode),
     SetConnectorFrontEndpoint(EndpointStyle),
@@ -186,6 +192,9 @@ pub enum EdgelessElementAction {
     SendBackward,
     SendToBack,
     Copy,
+    CopyElementLink,
+    CopyAsMarkdown,
+    GroupSection,
     Duplicate,
     Delete,
     MediaCaption,
@@ -205,6 +214,13 @@ pub trait EdgelessElementToolbarHost: 'static + Sized {
     fn edgeless_element_action(
         &mut self,
         action: EdgelessElementAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
+
+    fn begin_element_toolbar_drag(
+        &mut self,
+        event: &ui::MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     );
@@ -229,6 +245,10 @@ pub struct ElementToolbarSummary {
     pub can_release_from_group: bool,
     pub can_wrap_frame: bool,
     pub can_group: bool,
+    pub can_frame_section: bool,
+    pub can_group_section: bool,
+    pub can_copy_markdown: bool,
+    pub has_shape_grip: bool,
     pub can_align: bool,
     pub can_distribute: bool,
     pub can_draw_connector: bool,
@@ -266,6 +286,7 @@ pub struct ElementToolbarSummary {
     pub stroke_width: f64,
     pub scribbled: bool,
     pub font_size: f64,
+    typography: Option<typography::ElementTypography>,
     pub shape_preset: ShapePreset,
     pub connector_mode: ConnectorMode,
     pub front_endpoint: EndpointStyle,

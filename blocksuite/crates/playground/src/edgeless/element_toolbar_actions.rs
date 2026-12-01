@@ -6,27 +6,77 @@ use std::collections::{BTreeMap, HashSet};
 
 use blocksuite_playground_doc::{
     fractional_index::{generate_key_between, generate_n_keys_between},
-    read::{BlockContent, PageSnapshot, StrokeStyle, SurfaceElementKind},
-    session::PageDocSession,
+    read::{BlockContent, BlockNode, PageSnapshot, RichText, SurfaceElementKind},
+    session::{PageDocSession, any_to_normalized_json},
 };
-use ui::{Context, WindowTextSystem};
-use y_octo::{AHashMap, Any, SessionValue};
+use serde_json::{Value, json};
+use ui::{ClipboardItem, Context, WindowTextSystem};
+use y_octo::{AHashMap, Any, SessionValue, TextDeltaOp, TextInsert};
 
-use crate::PlaygroundView;
+use crate::{
+    BlockLink, PlaygroundView,
+    clipboard::{Slice, SliceBlock},
+};
 
 use super::{
-    EdgelessElementAction, ElementColorSlot, SpatialItemInfo, SpatialItemKind,
-    is_neutral_shape_text_color, measure_surface_text_xywh, next_index_after, note_collapse,
-    note_collapsed_height, note_scale, prev_index_before,
+    EdgelessElementAction, SpatialItemInfo, SpatialItemKind,
+    group_ops::{add_surface_group, next_group_title},
+    measure_surface_text_xywh, next_index_after, next_spatial_index,
+    paste_convert::json_to_any,
+    prev_index_before,
     ungroup_ops::collect_direct_parent_groups,
 };
 
-fn note_border_style_wire(style: StrokeStyle) -> &'static str {
-    match style {
-        StrokeStyle::Solid => "solid",
-        StrokeStyle::Dash => "dash",
-        StrokeStyle::None => "none",
+fn markdown_block(page: &PageDocSession, node: &BlockNode) -> SliceBlock {
+    let props = page.export_slice_props(&node.id).unwrap_or_default();
+    let delta = page
+        .read_editable_text(&node.id)
+        .map(|(text, _)| text.delta)
+        .unwrap_or_default();
+    let mut block = SliceBlock::from_node(node, props, &delta);
+    block.children = node
+        .children
+        .iter()
+        .map(|child| markdown_block(page, child))
+        .collect();
+    block
+}
+
+fn markdown_label(text: &RichText, index: usize) -> SliceBlock {
+    let mut block = SliceBlock::plain_block(&text.plain, index);
+    let delta: Vec<_> = text
+        .delta
+        .iter()
+        .filter_map(|op| {
+            let TextDeltaOp::Insert { insert, format } = op else {
+                return None;
+            };
+            let insert = match insert {
+                TextInsert::Text(text) => json!(text),
+                TextInsert::Embed(items) if items.len() == 1 => any_to_normalized_json(&items[0]),
+                TextInsert::Embed(items) => {
+                    Value::Array(items.iter().map(any_to_normalized_json).collect())
+                }
+            };
+            let mut op = json!({"insert": insert});
+            if let Some(format) = format {
+                op["attributes"] = Value::Object(
+                    format
+                        .iter()
+                        .map(|(key, value)| (key.clone(), any_to_normalized_json(value)))
+                        .collect(),
+                );
+            }
+            Some(op)
+        })
+        .collect();
+    if !delta.is_empty() {
+        block.props.insert(
+            "text".into(),
+            json!({"$blocksuite:internal:text$": true, "delta": delta}),
+        );
     }
+    block
 }
 
 fn generate_run_keys(
@@ -353,6 +403,246 @@ impl PlaygroundView {
         false
     }
 
+    fn copy_element_link(&self, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_doc_id() else {
+            return;
+        };
+        let authoring = &self.edgeless.authoring;
+        let mut block_ids = Vec::new();
+        let mut element_ids = Vec::new();
+        for item in authoring
+            .painted_items
+            .iter()
+            .filter(|item| authoring.selection.contains(&item.id))
+        {
+            if item.surface_id.is_some() {
+                element_ids.push(item.id.as_str());
+            } else {
+                block_ids.push(item.id.as_str());
+            }
+        }
+        if block_ids.is_empty() && element_ids.is_empty() {
+            return;
+        }
+        block_ids.sort_unstable();
+        element_ids.sort_unstable();
+        let url = BlockLink::edgeless_selection_url(
+            self.block_link_origin.as_deref(),
+            self.document().workspace.room(),
+            doc,
+            &block_ids,
+            &element_ids,
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+    }
+
+    fn copy_element_markdown(&self, cx: &mut Context<Self>) {
+        let (Some(snapshot), Some(page)) = (self.snapshot.as_deref(), self.page()) else {
+            return;
+        };
+        let mut blocks = Vec::new();
+        for item in self
+            .edgeless
+            .authoring
+            .painted_items
+            .iter()
+            .filter(|item| self.edgeless.authoring.selection.contains(&item.id))
+        {
+            if matches!(
+                item.kind,
+                SpatialItemKind::Note | SpatialItemKind::EdgelessText
+            ) {
+                if let Some(node) = snapshot.block(&item.id) {
+                    blocks.extend(
+                        node.children
+                            .iter()
+                            .map(|child| markdown_block(page, child)),
+                    );
+                }
+            } else if let Some((_, el)) = super::find_surface_element(snapshot, &item.id) {
+                let text = match &el.kind {
+                    SurfaceElementKind::Shape(shape) => &shape.text,
+                    SurfaceElementKind::Text(text) => &text.text,
+                    _ => continue,
+                };
+                if !text.is_empty() {
+                    blocks.push(markdown_label(text, blocks.len()));
+                }
+            }
+        }
+        if !blocks.is_empty() {
+            let markdown = Slice::new("", "", blocks).to_markdown();
+            cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+        }
+    }
+
+    fn group_element_section(&mut self, cx: &mut Context<Self>) {
+        let mut selected = self
+            .edgeless
+            .authoring
+            .painted_items
+            .iter()
+            .filter(|item| self.edgeless.authoring.selection.contains(&item.id));
+        let Some(first) = selected.next() else {
+            return;
+        };
+        let parent_id = first.parent_group_id.clone();
+        let items = std::iter::once(first).chain(selected);
+        let Some(members) = items
+            .map(|item| {
+                (!item.locked
+                    && item.kind != SpatialItemKind::Frame
+                    && !item.in_mindmap
+                    && item.parent_group_id == parent_id)
+                    .then(|| item.id.clone())
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        if parent_id.is_none() && members.len() >= 2 {
+            self.edgeless_group_selection(cx);
+            return;
+        }
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return;
+        };
+        let parent = parent_id.as_deref().and_then(|id| {
+            super::find_surface_element(snapshot, id)
+                .map(|(surface, el)| (surface, el.index.as_str()))
+        });
+        let index = match parent {
+            Some((_, index)) => next_index_after(Some(index)),
+            None => next_spatial_index(snapshot),
+        };
+        let (Ok(index), Some(client)) = (index, self.page().map(PageDocSession::client_id)) else {
+            return;
+        };
+        let parent = parent.map(|(surface, _)| surface.to_string());
+        let title = next_group_title(Some(snapshot));
+        let id = self.edgeless.authoring.next_id("group", client);
+        let seed = (self.edgeless.authoring.next_id_seq as i32 + 71) * 53;
+        let now_ms = self.now_ms(cx) as u64;
+        let Ok(page) = self.page_mut() else {
+            return;
+        };
+        if let Ok(Some(commit)) = page.structural_edit(now_ms, |page| {
+            add_surface_group(
+                page,
+                id.clone(),
+                &index,
+                seed,
+                title,
+                members.clone(),
+                false,
+                now_ms,
+            )?;
+            if let (Some(parent), Some(parent_id)) = (&parent, &parent_id) {
+                page.update_group_children_delta(
+                    parent,
+                    parent_id,
+                    std::slice::from_ref(&id),
+                    &members,
+                    now_ms,
+                )?;
+            }
+            Ok(())
+        }) {
+            self.did_edgeless_doc_commit(commit, cx);
+            self.edgeless_set_selection([id], cx);
+        }
+    }
+
+    fn apply_element_font(&mut self, field: &str, value: Value, cx: &mut Context<Self>) {
+        let Some(snap) = self.snapshot.as_deref() else {
+            return;
+        };
+        let ts = WindowTextSystem::new(cx.text_system().clone());
+        let updates: Vec<_> = self
+            .edgeless
+            .authoring
+            .painted_items
+            .iter()
+            .filter(|item| !item.locked && self.edgeless.authoring.selection.contains(&item.id))
+            .filter_map(|item| {
+                if item.kind == SpatialItemKind::EdgelessText {
+                    if field == "fontSize" {
+                        return None;
+                    }
+                    let key = format!("prop:{field}");
+                    let node = snap.block(&item.id)?;
+                    if node.props.get(&key) == Some(&value) {
+                        return None;
+                    }
+                    return Some((item.id.clone(), None, vec![(key, value.clone())]));
+                }
+
+                let (surface_id, el) = super::find_surface_element(snap, &item.id)?;
+                let fields = match &el.kind {
+                    SurfaceElementKind::Connector(conn) if !conn.text.is_empty() => {
+                        let mut style = el
+                            .props
+                            .get("labelStyle")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        if style.get(field) == Some(&value) {
+                            return None;
+                        }
+                        style.insert(field.into(), value.clone());
+                        vec![("labelStyle".into(), Value::Object(style))]
+                    }
+                    SurfaceElementKind::Shape(_) => {
+                        if el.props.get(field) == Some(&value) {
+                            return None;
+                        }
+                        vec![(field.into(), value.clone())]
+                    }
+                    SurfaceElementKind::Text(t) => {
+                        if el.props.get(field) == Some(&value) {
+                            return None;
+                        }
+                        let mut text = t.clone();
+                        match field {
+                            "fontFamily" => text.font_family = value.as_str()?.into(),
+                            "fontWeight" => text.font_weight = value.as_str()?.into(),
+                            "fontStyle" => text.font_style = value.as_str()?.into(),
+                            "fontSize" => text.font_size = value.as_f64()?,
+                            _ => return None,
+                        }
+                        let xywh =
+                            measure_surface_text_xywh(&text, text.font_size, self.theme, &ts);
+                        vec![
+                            (field.into(), value.clone()),
+                            ("xywh".into(), json!(PageDocSession::format_xywh(xywh))),
+                        ]
+                    }
+                    _ => return None,
+                };
+                Some((item.id.clone(), Some(surface_id.to_string()), fields))
+            })
+            .collect();
+        let now_ms = self.now_ms(cx) as u64;
+        let Ok(page) = self.page_mut() else {
+            return;
+        };
+        if let Ok(Some(commit)) = page.structural_edit(now_ms, |page| {
+            for (id, surface_id, fields) in updates {
+                for (key, value) in fields {
+                    let value = SessionValue::Any(json_to_any(&value));
+                    if let Some(surface_id) = &surface_id {
+                        page.set_surface_element_field(surface_id, &id, key, value, now_ms)?;
+                    } else {
+                        page.set_block_prop(&id, key, value, now_ms)?;
+                    }
+                }
+            }
+            Ok(())
+        }) {
+            self.did_edgeless_doc_commit(commit, cx);
+        }
+    }
+
     /// Apply Note style panel or canvas media/embed block actions; returns `true` if handled.
     pub(super) fn try_apply_extended_element_action(
         &mut self,
@@ -360,200 +650,48 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) -> bool {
         match action {
-            EdgelessElementAction::SetNoteBorderStyle(style) => {
-                let ids = self.selected_unlocked_note_ids();
-                if ids.is_empty() {
-                    return true;
+            EdgelessElementAction::CopyElementLink | EdgelessElementAction::CopyAsMarkdown => {
+                self.dismiss_edgeless_element_popovers();
+                if *action == EdgelessElementAction::CopyElementLink {
+                    self.copy_element_link(cx);
+                } else {
+                    self.copy_element_markdown(cx);
                 }
-                let wire = note_border_style_wire(*style).to_string();
-                let now_ms = self.now_ms(cx) as u64;
-                let commit = self.page_mut().ok().and_then(|page| {
-                    page.structural_edit(now_ms, move |page| {
-                        for id in &ids {
-                            page.set_note_edgeless_prop(
-                                id,
-                                &["style", "borderStyle"],
-                                SessionValue::Any(Any::String(wire.clone())),
-                                now_ms,
-                            )?;
-                        }
-                        Ok(())
-                    })
-                    .ok()
-                    .flatten()
-                });
-                if let Some(c) = commit {
-                    self.did_edgeless_doc_commit(c, cx);
-                }
+                cx.notify();
                 true
             }
-            EdgelessElementAction::SetNoteBorderSize(size) => {
-                let ids = self.selected_unlocked_note_ids();
-                if ids.is_empty() {
-                    return true;
-                }
-                let size = *size;
-                let now_ms = self.now_ms(cx) as u64;
-                let commit = self.page_mut().ok().and_then(|page| {
-                    page.structural_edit(now_ms, move |page| {
-                        for id in &ids {
-                            page.set_note_edgeless_prop(
-                                id,
-                                &["style", "borderSize"],
-                                SessionValue::Any(Any::Float64(size.into())),
-                                now_ms,
-                            )?;
-                        }
-                        Ok(())
-                    })
-                    .ok()
-                    .flatten()
-                });
-                if let Some(c) = commit {
-                    self.did_edgeless_doc_commit(c, cx);
-                }
+            EdgelessElementAction::GroupSection => {
+                self.dismiss_edgeless_element_popovers();
+                self.group_element_section(cx);
+                cx.notify();
                 true
             }
-            EdgelessElementAction::SetNoteBorderRadius(rad) => {
-                let ids = self.selected_unlocked_note_ids();
-                if ids.is_empty() {
-                    return true;
-                }
-                let rad = *rad;
-                let now_ms = self.now_ms(cx) as u64;
-                let commit = self.page_mut().ok().and_then(|page| {
-                    page.structural_edit(now_ms, move |page| {
-                        for id in &ids {
-                            page.set_note_edgeless_prop(
-                                id,
-                                &["style", "borderRadius"],
-                                SessionValue::Any(Any::Float64(rad.into())),
-                                now_ms,
-                            )?;
-                        }
-                        Ok(())
-                    })
-                    .ok()
-                    .flatten()
-                });
-                if let Some(c) = commit {
-                    self.did_edgeless_doc_commit(c, cx);
-                }
-                true
-            }
-            EdgelessElementAction::ToggleNoteAutoHeight => {
-                let Some(snapshot) = self.snapshot.clone() else {
-                    return true;
+            EdgelessElementAction::SetFontSize(_)
+            | EdgelessElementAction::SetFontFamily(_)
+            | EdgelessElementAction::SetFontWeight(_)
+            | EdgelessElementAction::SetItalic(_) => {
+                let (field, value) = match action {
+                    EdgelessElementAction::SetFontSize(size) => ("fontSize", json!(size)),
+                    EdgelessElementAction::SetFontFamily(family) => ("fontFamily", json!(family)),
+                    EdgelessElementAction::SetFontWeight(weight) => ("fontWeight", json!(weight)),
+                    EdgelessElementAction::SetItalic(italic) => (
+                        "fontStyle",
+                        json!(if *italic { "italic" } else { "normal" }),
+                    ),
+                    _ => unreachable!(),
                 };
-                let updates: Vec<(String, bool, Option<[f64; 4]>)> = self
-                    .edgeless
-                    .authoring
-                    .painted_items
-                    .iter()
-                    .filter(|i| {
-                        self.edgeless.authoring.selection.contains(&i.id)
-                            && !i.locked
-                            && i.kind == SpatialItemKind::Note
-                    })
-                    .filter_map(|item| {
-                        let node = snapshot.block(&item.id)?;
-                        if note_collapse(node) {
-                            Some((item.id.clone(), false, None))
-                        } else {
-                            let ch = note_collapsed_height(node)?;
-                            let sc = note_scale(node) as f64;
-                            let new_h = (ch * sc).max(40.0);
-                            Some((
-                                item.id.clone(),
-                                true,
-                                Some([
-                                    item.rect.x as f64,
-                                    item.rect.y as f64,
-                                    item.rect.w as f64,
-                                    new_h,
-                                ]),
-                            ))
-                        }
-                    })
-                    .collect();
-                if updates.is_empty() {
-                    return true;
-                }
-                let now_ms = self.now_ms(cx) as u64;
-                let commit = self.page_mut().ok().and_then(|page| {
-                    page.structural_edit(now_ms, move |page| {
-                        for (id, collapse, xywh) in &updates {
-                            page.set_note_edgeless_prop(
-                                id,
-                                &["collapse"],
-                                SessionValue::Any(if *collapse { Any::True } else { Any::False }),
-                                now_ms,
-                            )?;
-                            if let Some(rect) = xywh {
-                                page.set_block_xywh(id, *rect, now_ms)?;
-                            }
-                        }
-                        Ok(())
-                    })
-                    .ok()
-                    .flatten()
-                });
-                if let Some(c) = commit {
-                    self.did_edgeless_doc_commit(c, cx);
-                }
+                self.dismiss_edgeless_element_popovers();
+                self.apply_element_font(field, value, cx);
+                cx.notify();
                 true
             }
-            EdgelessElementAction::SetNoteScale(scale) => {
-                self.edgeless.authoring.open_sub_menu = None;
-                let Some(snapshot) = self.snapshot.clone() else {
-                    return true;
-                };
-                let target_scale = *scale;
-                let updates: Vec<(String, [f64; 4])> = self
-                    .edgeless
-                    .authoring
-                    .painted_items
-                    .iter()
-                    .filter(|i| {
-                        self.edgeless.authoring.selection.contains(&i.id)
-                            && !i.locked
-                            && i.kind == SpatialItemKind::Note
-                    })
-                    .filter_map(|item| {
-                        let node = snapshot.block(&item.id)?;
-                        let old_scale = (note_scale(node) as f64).max(0.1);
-                        let ratio = (target_scale / old_scale).clamp(0.1, 10.0);
-                        let new_w = (item.rect.w as f64 * ratio).max(40.0);
-                        let new_h = (item.rect.h as f64 * ratio).max(40.0);
-                        Some((
-                            item.id.clone(),
-                            [item.rect.x as f64, item.rect.y as f64, new_w, new_h],
-                        ))
-                    })
-                    .collect();
-                if updates.is_empty() {
-                    return true;
-                }
-                let now_ms = self.now_ms(cx) as u64;
-                let commit = self.page_mut().ok().and_then(|page| {
-                    page.structural_edit(now_ms, move |page| {
-                        for (id, xywh) in &updates {
-                            page.set_note_edgeless_prop(
-                                id,
-                                &["scale"],
-                                SessionValue::Any(Any::Float64(target_scale.into())),
-                                now_ms,
-                            )?;
-                            page.set_block_xywh(id, *xywh, now_ms)?;
-                        }
-                        Ok(())
-                    })
-                    .ok()
-                    .flatten()
-                });
-                if let Some(c) = commit {
-                    self.did_edgeless_doc_commit(c, cx);
-                }
+
+            EdgelessElementAction::SetNoteBorderStyle(_)
+            | EdgelessElementAction::SetNoteBorderSize(_)
+            | EdgelessElementAction::SetNoteBorderRadius(_)
+            | EdgelessElementAction::ToggleNoteAutoHeight
+            | EdgelessElementAction::SetNoteScale(_) => {
+                self.apply_note_appearance(action, cx);
                 true
             }
             EdgelessElementAction::MediaToggleView
@@ -570,90 +708,6 @@ impl PlaygroundView {
             }
             _ => false,
         }
-    }
-
-    fn selected_unlocked_note_ids(&self) -> Vec<String> {
-        self.edgeless
-            .authoring
-            .painted_items
-            .iter()
-            .filter(|i| {
-                self.edgeless.authoring.selection.contains(&i.id)
-                    && !i.locked
-                    && i.kind == SpatialItemKind::Note
-            })
-            .map(|i| i.id.clone())
-            .collect()
-    }
-
-    pub(super) fn precompute_font_size_updates(
-        &self,
-        snapshot: &PageSnapshot,
-        action: &EdgelessElementAction,
-        cx: &Context<Self>,
-    ) -> (Vec<(String, Any)>, Vec<(String, String)>) {
-        let mut connector_label_styles = Vec::new();
-        let mut surface_text_xywhs = Vec::new();
-        if let EdgelessElementAction::SetFontSize(fs) = action
-            && let Some(root) = snapshot.root.as_ref()
-        {
-            let ts = WindowTextSystem::new(cx.text_system().clone());
-            for node in root.walk() {
-                if let BlockContent::Surface { elements, .. } = &node.content {
-                    for el in elements {
-                        if !self.edgeless.authoring.selection.contains(&el.id) {
-                            continue;
-                        }
-                        match &el.kind {
-                            SurfaceElementKind::Connector(conn) => {
-                                let mut map = AHashMap::default();
-                                let color_any = match &conn.label_style.color {
-                                    blocksuite_playground_doc::read::ColorValue::Single(s) => {
-                                        Any::String(s.clone())
-                                    }
-                                    blocksuite_playground_doc::read::ColorValue::Themed {
-                                        light,
-                                        dark,
-                                    } => {
-                                        let mut c = AHashMap::default();
-                                        c.insert("light".into(), Any::String(light.clone()));
-                                        c.insert("dark".into(), Any::String(dark.clone()));
-                                        Any::Object(Box::new(c))
-                                    }
-                                };
-                                map.insert("color".into(), color_any);
-                                map.insert("fontSize".into(), Any::Float64((*fs).into()));
-                                map.insert(
-                                    "fontFamily".into(),
-                                    Any::String(conn.label_style.font_family.clone()),
-                                );
-                                map.insert(
-                                    "fontWeight".into(),
-                                    Any::String(conn.label_style.font_weight.clone()),
-                                );
-                                map.insert(
-                                    "fontStyle".into(),
-                                    Any::String(conn.label_style.font_style.clone()),
-                                );
-                                map.insert(
-                                    "textAlign".into(),
-                                    Any::String(conn.label_style.text_align.as_str().into()),
-                                );
-                                connector_label_styles
-                                    .push((el.id.clone(), Any::Object(Box::new(map))));
-                            }
-                            SurfaceElementKind::Text(t) => {
-                                let xywh = measure_surface_text_xywh(t, *fs, self.theme, &ts);
-                                surface_text_xywhs
-                                    .push((el.id.clone(), PageDocSession::format_xywh(xywh)));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        (connector_label_styles, surface_text_xywhs)
     }
 
     pub(super) fn precompute_flipped_connectors(
@@ -700,35 +754,5 @@ impl PlaygroundView {
             }
         }
         flipped
-    }
-
-    pub(super) fn precompute_auto_shape_text_ids(
-        &self,
-        snapshot: &PageSnapshot,
-        action: &EdgelessElementAction,
-    ) -> HashSet<String> {
-        let mut out = HashSet::new();
-        if matches!(
-            action,
-            EdgelessElementAction::SetColor {
-                slot: ElementColorSlot::Fill,
-                ..
-            } | EdgelessElementAction::SetFillColor(_)
-        ) && let Some(root) = snapshot.root.as_ref()
-        {
-            for node in root.walk() {
-                if let BlockContent::Surface { elements, .. } = &node.content {
-                    for el in elements {
-                        if self.edgeless.authoring.selection.contains(&el.id)
-                            && let SurfaceElementKind::Shape(s) = &el.kind
-                            && is_neutral_shape_text_color(&s.color)
-                        {
-                            out.insert(el.id.clone());
-                        }
-                    }
-                }
-            }
-        }
-        out
     }
 }
