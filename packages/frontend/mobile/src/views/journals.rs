@@ -11,17 +11,8 @@ use crate::{state::MobileAppState, strings::MobileStrings};
 
 use super::{
     A11yBoundsMap, CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, MobileFlexExt, MobilePalette,
-    MobileShellView, a11y_bounds_probe, a11y_bounds_probe_border,
+    MobileShellView, a11y_bounds_probe, a11y_bounds_probe_border, row_dir,
 };
-
-fn row_dir(dir: Direction) -> ui::Div {
-    let d = div().flex().flex_row().items_center();
-    if dir.is_rtl() {
-        d.dir_rtl()
-    } else {
-        d.dir_ltr()
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_journals(
@@ -171,7 +162,7 @@ pub(super) fn render_journals(
             let is_today = iso_date == state.today_date;
             let has_doc = state
                 .active_workspace()
-                .docs
+                .docs()
                 .iter()
                 .any(|d| !d.trashed && d.journal_date.as_deref() == Some(iso_date.as_str()));
             let day_id = format!("mobile.journals.day.{iso_date}");
@@ -219,7 +210,7 @@ pub(super) fn render_journals(
                     div()
                         .text_size(px(13.0))
                         .text_color(if is_selected {
-                            ui::hsla(0.0, 0.0, 1.0, 1.0)
+                            ui::white()
                         } else {
                             palette.text_primary
                         })
@@ -266,7 +257,7 @@ pub(super) fn render_journals(
 
     let selected_doc = state
         .active_workspace()
-        .docs
+        .docs()
         .iter()
         .find(|d| !d.trashed && d.journal_date.as_deref() == Some(selected_date.as_str()));
     let has_entry = selected_doc.is_some();
@@ -340,7 +331,7 @@ pub(super) fn render_journals(
         .px(px(14.0))
         .rounded(px(12.0))
         .bg(palette.accent)
-        .text_color(ui::hsla(0.0, 0.0, 1.0, 1.0))
+        .text_color(ui::white())
         .text_size(px(14.0))
         .flex()
         .items_center()

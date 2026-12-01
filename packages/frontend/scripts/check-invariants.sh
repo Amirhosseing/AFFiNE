@@ -353,9 +353,10 @@ if [ -n "$WALL_CLOCK_HITS" ]; then
   fail "Instant::now() / SystemTime::now() / Zoned::now() / Timestamp::now() is forbidden outside packages/ui/ui/src/platform/"
 fi
 
-echo "==> Checking zero tester branches inside shipping editor, playground, and desktop view modules"
+echo "==> Checking zero tester branches inside shipping editor, playground, desktop, and mobile view modules"
 DESKTOP_DIR="$REPO_ROOT/packages/frontend/desktop"
-for view_dir in "$EDITOR_DIR" "$PLAYGROUND_DIR" "$DESKTOP_DIR"; do
+MOBILE_DIR="$REPO_ROOT/packages/frontend/mobile"
+for view_dir in "$EDITOR_DIR" "$PLAYGROUND_DIR" "$DESKTOP_DIR" "$MOBILE_DIR"; do
   if [ ! -d "$view_dir/src" ]; then
     continue
   fi
@@ -585,11 +586,12 @@ for p in sys.argv[1:]:
 fi
 
 echo "==> Checking CARGO_ENCODED_RUSTFLAGS isolation (no leaked root NAPI linker flags)"
-if ! LINK_LOG=$(CARGO_ENCODED_RUSTFLAGS="" cargo rustc -p playground --bin bs-harness --features harness -- -C metadata="linkcheck-$$" --print link-args 2>&1); then
+# The dependency-free `ui-tokens` test executable links quickly from a cold cache.
+if ! LINK_LOG=$(CARGO_ENCODED_RUSTFLAGS="" cargo rustc -p ui-tokens --lib --profile test -- -C metadata="linkcheck-$$" --print link-args 2>&1); then
   echo "$LINK_LOG" >&2
   fail "cargo rustc link-args check failed"
 fi
-if ! grep -qE '(cc|clang|gcc|ld|lld|"[^"]*bs_harness|bs_harness)' <<<"$LINK_LOG"; then
+if ! grep -qE '(cc|clang|gcc|ld|lld|"[^"]*ui_tokens|ui_tokens)' <<<"$LINK_LOG"; then
   echo "$LINK_LOG" >&2
   fail "cargo rustc did not emit a linker invocation (cache bypass failed)"
 fi

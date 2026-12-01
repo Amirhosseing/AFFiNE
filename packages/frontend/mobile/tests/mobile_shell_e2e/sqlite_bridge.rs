@@ -528,7 +528,7 @@ async fn mobile_shell_home_new_document_button_persists_to_sqlite_and_reopens() 
                 let rec = v
                     .state
                     .active_workspace()
-                    .docs
+                    .docs()
                     .iter()
                     .find(|d| d.id == new_doc_id)
                     .expect("reopened Home doc list must contain doc created via New document");

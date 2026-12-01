@@ -1244,7 +1244,7 @@ fn dotted_workspace_and_doc_ids_do_not_collide_in_scoped_actions() {
     state.workspace_store[0].scope.workspace_id = "team.eu".into();
     state
         .active_workspace_mut()
-        .docs
+        .docs_mut()
         .push(affine_mobile::MobileDocRecord {
             id: "notes".into(),
             title: "EU Team Notes".into(),
@@ -1262,7 +1262,7 @@ fn dotted_workspace_and_doc_ids_do_not_collide_in_scoped_actions() {
     state.workspace_store[1].summary.id = "team".into();
     state.workspace_store[1].scope.workspace_id = "team".into();
     state.workspace_store[1]
-        .docs
+        .docs_mut()
         .push(affine_mobile::MobileDocRecord {
             id: "eu.notes".into(),
             title: "Team EU Subnotes".into(),
@@ -1370,7 +1370,7 @@ fn screen_reader_scroll_actions_reach_34th_doc_and_30th_collection_and_tag() {
         let mut init = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-25");
         for i in 1..=34 {
             init.active_workspace_mut()
-                .docs
+                .docs_mut()
                 .push(affine_mobile::MobileDocRecord {
                     id: format!("doc-a11y-{i}"),
                     title: format!("A11y Document {i}"),
@@ -1681,13 +1681,7 @@ fn empty_title_uses_localized_untitled_in_main_landmark_and_backlinks_sheet() {
                     target_doc_id: "doc-arch".into(),
                     kind: blocksuite_playground_doc::refs::OutboundRefKind::InlineMention,
                 };
-                if let Some(d) = v
-                    .state
-                    .active_workspace_mut()
-                    .docs
-                    .iter_mut()
-                    .find(|d| d.id == src_id)
-                {
+                if let Some(d) = v.state.active_workspace_mut().doc_mut(&src_id) {
                     d.outgoing_edges.push(edge.clone());
                 }
                 v.state

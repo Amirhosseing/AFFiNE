@@ -15,7 +15,6 @@ mod sheet;
 mod sheet_actions;
 mod tabs;
 
-pub(crate) use drawer::drawer_doc_sections;
 pub(crate) use journals::{shift_iso_date, week_days_for_date};
 pub(super) use palette::{MobilePalette, palette_for};
 
@@ -96,6 +95,16 @@ pub(super) trait MobileFlexExt: Styled {
 }
 
 impl<T: Styled> MobileFlexExt for T {}
+
+/// Horizontal flex row with centered items whose children follow the reading direction `dir`.
+pub(super) fn row_dir(dir: Direction) -> ui::Div {
+    let d = div().flex().flex_row().items_center();
+    if dir.is_rtl() {
+        d.dir_rtl()
+    } else {
+        d.dir_ltr()
+    }
+}
 
 /// Root GPU UI view for the L4 mobile product shell.
 pub struct MobileShellView {

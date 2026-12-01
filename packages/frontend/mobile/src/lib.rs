@@ -10,6 +10,7 @@
 pub mod a11y;
 #[cfg(not(target_family = "wasm"))]
 mod connected_workspace;
+mod explorer_model;
 mod shell_actions;
 pub mod showcase;
 pub mod state;
@@ -31,7 +32,7 @@ pub use showcase::seed_showcase_state;
 pub use state::{
     BackOutcome, MobileAppState, MobileBackCoordinator, MobileCollection, MobileDocBlock,
     MobileDocRecord, MobileRoute, MobileSheet, MobileTab, SettingRowInteraction, SettingsGroupId,
-    SettingsState, ThemePreference, WorkspaceData, WorkspaceSummary,
+    SettingsState, ThemePreference, WorkStats, WorkspaceData, WorkspaceSummary,
 };
 pub use state_ops::{decode_scoped_doc_target, encode_scoped_doc_target};
 pub use strings::{MobileLocale, MobileStrings};

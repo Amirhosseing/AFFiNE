@@ -61,26 +61,36 @@ impl MobileShellView {
                     }) else {
                         break;
                     };
-                    let result = match prepared {
+                    let (ticked, result) = match prepared {
                         Ok(bridge) => {
-                            host.run_tick(bridge, move |bridge, runtime, store, transport, url| {
-                                runtime.block_on(bridge.on_sync_tick(store, transport, url, time))
-                            })
-                            .await
+                            let result = host
+                                .run_tick(
+                                    Arc::clone(&bridge),
+                                    move |bridge, runtime, store, transport, url| {
+                                        runtime.block_on(
+                                            bridge.on_sync_tick(store, transport, url, time),
+                                        )
+                                    },
+                                )
+                                .await;
+                            (Some(bridge), result)
                         }
-                        Err(error) => Err(error),
+                        Err(error) => (None, Err(error)),
                     };
                     if view
                         .update(cx, |shell, cx| {
+                            // Project only into the binding that ran this tick, and repaint only
+                            // when the projection changed something the shell shows.
                             if shell.state.active_workspace_id() == workspace_id
                                 && let Some(bridge) = &shell.workspace_bridge
-                            {
-                                bridge
+                                && ticked.as_ref().is_some_and(|t| Arc::ptr_eq(t, bridge))
+                                && bridge
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .sync_into_state(&mut shell.state, time);
+                                    .sync_into_state(&mut shell.state, time)
+                            {
+                                cx.notify();
                             }
-                            cx.notify();
                         })
                         .is_err()
                     {

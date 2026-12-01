@@ -17,17 +17,8 @@ use crate::{
 
 use super::{
     A11yBoundsMap, CHEVRON_LEFT_SVG, MobileFlexExt, MobilePalette, MobileShellView,
-    a11y_bounds_probe,
+    a11y_bounds_probe, row_dir,
 };
-
-fn row_dir(dir: Direction) -> ui::Div {
-    let d = div().flex().flex_row().items_center();
-    if dir.is_rtl() {
-        d.dir_rtl()
-    } else {
-        d.dir_ltr()
-    }
-}
 
 pub(super) fn render_settings(
     state: &mut MobileAppState,
@@ -170,7 +161,7 @@ pub(super) fn render_settings(
                 })
                 .text_size(px(12.0))
                 .text_color(if toggle_enabled {
-                    ui::hsla(0.0, 0.0, 1.0, 1.0)
+                    ui::white()
                 } else {
                     palette.text_secondary
                 })

@@ -16,17 +16,8 @@ use crate::{
 use super::{
     A11yBoundsMap, CHEVRON_DOWN_SVG, EXPLORER_ICON_SVG, HOME_ICON_SVG, JOURNALS_ICON_SVG,
     MobileFlexExt, MobilePalette, MobileShellView, PLUS_ICON_SVG, SEARCH_ICON_SVG,
-    SETTINGS_ICON_SVG, STAR_ICON_SVG, a11y_bounds_probe,
+    SETTINGS_ICON_SVG, STAR_ICON_SVG, a11y_bounds_probe, row_dir,
 };
-
-fn row_dir(dir: Direction) -> ui::Div {
-    let d = div().flex().flex_row().items_center();
-    if dir.is_rtl() {
-        d.dir_rtl()
-    } else {
-        d.dir_ltr()
-    }
-}
 
 pub(super) fn render_home(
     state: &mut MobileAppState,
@@ -84,7 +75,7 @@ pub(super) fn render_home(
                         .flex_shrink(0.0)
                         .rounded(px(8.0))
                         .bg(palette.accent)
-                        .text_color(ui::hsla(0.0, 0.0, 1.0, 1.0))
+                        .text_color(ui::white())
                         .text_size(px(13.0))
                         .flex()
                         .items_center()
@@ -175,7 +166,7 @@ pub(super) fn render_home(
 
     let fav_docs: Vec<(String, String)> = state
         .active_workspace()
-        .docs
+        .docs()
         .iter()
         .filter(|d| !d.trashed && d.is_favorite)
         .take(2)
@@ -234,7 +225,7 @@ pub(super) fn render_home(
     let tight_portrait = !compact && viewport_h < 620.0;
     let active_docs: Vec<(String, String, String)> = state
         .active_workspace()
-        .docs
+        .docs()
         .iter()
         .filter(|d| !d.trashed)
         .map(|d| {

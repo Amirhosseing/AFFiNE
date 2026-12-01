@@ -192,7 +192,7 @@ pub(super) fn insert_sheet_a11y_nodes(
         }
         MobileSheet::WorkspaceDrawer => {
             let is_tablet = viewport_width >= 720.0 && !compact;
-            let (favorites, recent, all_docs) = crate::views::drawer_doc_sections(state);
+            let sections = state.drawer_sections();
             let mut items = vec![
                 (
                     "mobile.drawer.close_btn".to_string(),
@@ -214,20 +214,40 @@ pub(super) fn insert_sheet_a11y_nodes(
                 ),
             ];
             if compact {
-                for (id, title) in all_docs.into_iter().take(2) {
-                    items.push((format!("mobile.drawer.doc.{id}"), title, false, 44.0));
+                for (id, title) in sections.all_docs.iter().take(2) {
+                    items.push((
+                        format!("mobile.drawer.doc.{id}"),
+                        title.clone(),
+                        false,
+                        44.0,
+                    ));
                 }
             } else {
-                for (id, title) in favorites.into_iter().take(2) {
-                    items.push((format!("mobile.drawer.fav.{id}"), title, false, 44.0));
+                for (id, title) in sections.favorites.iter().take(2) {
+                    items.push((
+                        format!("mobile.drawer.fav.{id}"),
+                        title.clone(),
+                        false,
+                        44.0,
+                    ));
                 }
                 if viewport_height >= 720.0 {
-                    for (id, title) in recent.into_iter().take(2) {
-                        items.push((format!("mobile.drawer.recent.{id}"), title, false, 44.0));
+                    for (id, title) in sections.recent.iter().take(2) {
+                        items.push((
+                            format!("mobile.drawer.recent.{id}"),
+                            title.clone(),
+                            false,
+                            44.0,
+                        ));
                     }
                 }
-                for (id, title) in all_docs.into_iter().take(if is_tablet { 6 } else { 3 }) {
-                    items.push((format!("mobile.drawer.doc.{id}"), title, false, 44.0));
+                for (id, title) in sections.all_docs.iter().take(if is_tablet { 6 } else { 3 }) {
+                    items.push((
+                        format!("mobile.drawer.doc.{id}"),
+                        title.clone(),
+                        false,
+                        44.0,
+                    ));
                 }
             }
             cols.push(items);

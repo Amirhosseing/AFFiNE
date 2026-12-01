@@ -147,35 +147,66 @@ impl WorkspaceDocDirectory for MobileShellDocDirectory {
     }
 }
 
-/// Refresh the shared directory snapshot from the active workspace's non-trashed docs.
-pub(super) fn sync_directory_snapshot(
-    state: &MobileAppState,
-    shared: &Rc<RefCell<MobileDirShared>>,
-) {
-    let locale = state.locale();
-    let mut directory = shared.borrow_mut();
-    directory.docs.clear();
-    directory.previews.clear();
-    for doc in &state.active_workspace().docs {
-        if doc.trashed {
-            continue;
-        }
-        let title = doc.display_title(locale);
-        directory.docs.push(EditorDocSummary {
+fn directory_entry(
+    doc: &MobileDocRecord,
+    locale: crate::strings::MobileLocale,
+) -> (EditorDocSummary, EditorDocPreview) {
+    let title = doc.display_title(locale);
+    (
+        EditorDocSummary {
             id: EditorDocId::new(doc.id.clone()),
             title: title.clone(),
             mode: EditorDocMode::Page,
             updated_at_ms: doc.updated_at_ms,
+        },
+        EditorDocPreview {
+            title,
+            snippet: doc.body_preview.clone(),
+            updated_at_ms: doc.updated_at_ms,
+            revision: doc.clock,
+        },
+    )
+}
+
+/// Refresh the shared directory snapshot from the active workspace's non-trashed docs. With
+/// `since` as `(docs revision, bulk revision)` of the same workspace, only the documents changed
+/// after it are refreshed in place, unless one of them joined or left the directory; otherwise
+/// the snapshot is rebuilt.
+pub(super) fn sync_directory_snapshot(
+    state: &MobileAppState,
+    shared: &Rc<RefCell<MobileDirShared>>,
+    since: Option<(u64, u64)>,
+) {
+    let locale = state.locale();
+    let ws = state.active_workspace();
+    let mut directory = shared.borrow_mut();
+    if let Some(changed) = since.and_then(|(docs, bulk)| ws.doc_changes_since(docs, bulk)) {
+        let changed: Vec<&str> = changed.collect();
+        let in_place = changed.iter().all(|id| {
+            let listed = directory.previews.contains_key(*id);
+            ws.doc(id).is_some_and(|d| !d.trashed) == listed
         });
-        directory.previews.insert(
-            doc.id.clone(),
-            EditorDocPreview {
-                title,
-                snippet: doc.body_preview.clone(),
-                updated_at_ms: doc.updated_at_ms,
-                revision: doc.clock,
-            },
-        );
+        if in_place {
+            let active = changed
+                .into_iter()
+                .filter_map(|id| ws.doc(id))
+                .filter(|d| !d.trashed);
+            for doc in active {
+                let (summary, preview) = directory_entry(doc, locale);
+                if let Some(slot) = directory.docs.iter_mut().find(|d| d.id == summary.id) {
+                    *slot = summary;
+                }
+                directory.previews.insert(doc.id.clone(), preview);
+            }
+            return;
+        }
+    }
+    directory.docs.clear();
+    directory.previews.clear();
+    for doc in ws.docs().iter().filter(|d| !d.trashed) {
+        let (summary, preview) = directory_entry(doc, locale);
+        directory.docs.push(summary);
+        directory.previews.insert(doc.id.clone(), preview);
     }
 }
 
@@ -193,8 +224,8 @@ pub(super) fn drain_editor_events(
         match ev {
             EditorShellEvent::CreateDoc { id, title } => {
                 let ws = state.active_workspace_mut();
-                if !ws.docs.iter().any(|d| d.id == id) {
-                    ws.docs.push(MobileDocRecord {
+                if ws.doc(&id).is_none() {
+                    ws.docs_mut().push(MobileDocRecord {
                         id: id.clone(),
                         title,
                         body_preview: String::new(),
@@ -207,7 +238,7 @@ pub(super) fn drain_editor_events(
                         outgoing_edges: Vec::new(),
                         blocks: Vec::new(),
                     });
-                    ws.summary.doc_count = ws.docs.iter().filter(|d| !d.trashed).count();
+                    ws.summary.doc_count = ws.active_doc_count();
                 }
             }
             EditorShellEvent::OpenDoc(target_id) => {
@@ -228,5 +259,44 @@ pub(super) fn drain_editor_events(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use ui_tokens::ThemeMode;
+
+    use super::{MobileDirShared, sync_directory_snapshot};
+    use crate::{MobileLocale, seed_showcase_state};
+
+    #[test]
+    fn directory_sync_rebuilds_when_since_comes_from_another_workspace() {
+        let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-12-01");
+        state.workspace_store[1]
+            .doc_mut("doc-personal-2")
+            .expect("doc")
+            .title += " v2";
+        let shared = Rc::new(RefCell::new(MobileDirShared::default()));
+        state.select_workspace(1, 1.0);
+        let personal = state.active_workspace();
+        let since = (personal.docs_revision(), personal.doc_bulk_revision());
+        assert!(since.0 > state.workspace_store[0].docs_revision());
+        sync_directory_snapshot(&state, &shared, None);
+        state.select_workspace(0, 2.0);
+        sync_directory_snapshot(&state, &shared, Some(since));
+        let directory = shared.borrow();
+        assert!(!directory.previews.contains_key("doc-personal-1"));
+        assert!(directory.previews.contains_key("doc-arch"));
+        let listed = directory.docs.iter().map(|d| d.id.as_str());
+        assert!(
+            listed.eq(state
+                .active_workspace()
+                .docs()
+                .iter()
+                .filter(|d| !d.trashed)
+                .map(|d| d.id.as_str()))
+        );
     }
 }

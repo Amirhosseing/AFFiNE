@@ -312,7 +312,7 @@ fn workspace_drawer_doc_switch_media_undo_and_production_a11y_tree() {
                 let has_linked = v
                     .state
                     .active_workspace()
-                    .docs
+                    .docs()
                     .iter()
                     .any(|d| d.title == "Linked From Mention");
                 let ro = v

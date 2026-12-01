@@ -17,17 +17,8 @@ use crate::{
 use super::{
     A11yBoundsMap, CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, CLOSE_ICON_SVG, MobileFlexExt,
     MobilePalette, MobileShellView, PLUS_ICON_SVG, SEARCH_ICON_SVG, STAR_ICON_SVG,
-    a11y_bounds_probe,
+    a11y_bounds_probe, row_dir,
 };
-
-fn row_dir(dir: Direction) -> ui::Div {
-    let d = div().flex().flex_row().items_center();
-    if dir.is_rtl() {
-        d.dir_rtl()
-    } else {
-        d.dir_ltr()
-    }
-}
 
 /// Format the localized sync status badge label and indicator color.
 pub(super) fn sync_status_badge(
@@ -79,56 +70,6 @@ pub(super) fn sync_status_badge(
     }
 }
 
-/// Return the filtered, ordered `(favorites, recent, all_docs)` document IDs & display titles
-/// shown in the workspace drawer for `state`.
-pub(crate) fn drawer_doc_sections(
-    state: &MobileAppState,
-) -> (
-    Vec<(String, String)>,
-    Vec<(String, String)>,
-    Vec<(String, String)>,
-) {
-    let locale = state.locale();
-    let needle = state.drawer_filter.trim().to_ascii_lowercase();
-    let active: Vec<_> = state
-        .active_workspace()
-        .docs
-        .iter()
-        .filter(|d| !d.trashed)
-        .filter(|d| {
-            if needle.is_empty() {
-                return true;
-            }
-            d.title.to_ascii_lowercase().contains(&needle)
-                || d.body_preview.to_ascii_lowercase().contains(&needle)
-                || d.tags
-                    .iter()
-                    .any(|t| t.to_ascii_lowercase().contains(&needle))
-        })
-        .collect();
-
-    let favorites = active
-        .iter()
-        .filter(|d| d.is_favorite)
-        .map(|d| (d.id.clone(), d.display_title(locale)))
-        .collect();
-
-    let mut recent_sorted = active.clone();
-    recent_sorted.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
-    let recent = recent_sorted
-        .iter()
-        .take(3)
-        .map(|d| (d.id.clone(), d.display_title(locale)))
-        .collect();
-
-    let all_docs = active
-        .iter()
-        .map(|d| (d.id.clone(), d.display_title(locale)))
-        .collect();
-
-    (favorites, recent, all_docs)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_workspace_drawer(
     state: &MobileAppState,
@@ -147,7 +88,8 @@ pub(super) fn render_workspace_drawer(
     let is_tablet = viewport_w >= 720.0 && !compact;
     let ws = state.active_workspace();
     let (sync_label, sync_fg, sync_bg) = sync_status_badge(ws.sync_status, strings, palette);
-    let (favorites, recent, all_docs) = drawer_doc_sections(state);
+    let sections = state.drawer_sections();
+    let (favorites, recent, all_docs) = (&sections.favorites, &sections.recent, &sections.all_docs);
 
     // Liquid-glass concentric circular close button (`44×44pt`, `r=22pt`, iOS 27 standard).
     let glass_bg = Hsla {
@@ -348,13 +290,13 @@ pub(super) fn render_workspace_drawer(
                 .data(PLUS_ICON_SVG)
                 .w(px(16.0))
                 .h(px(16.0))
-                .text_color(ui::hsla(0.0, 0.0, 1.0, 1.0)),
+                .text_color(ui::white()),
         );
     if viewport_w >= 360.0 {
         new_doc_btn = new_doc_btn.child(
             div()
                 .text_size(px(13.0))
-                .text_color(ui::hsla(0.0, 0.0, 1.0, 1.0))
+                .text_color(ui::white())
                 .child(strings.new_doc_label),
         );
     }
@@ -467,7 +409,7 @@ pub(super) fn render_workspace_drawer(
             body = body.child(build_doc_group(
                 strings.all_docs_heading,
                 "doc",
-                &all_docs,
+                all_docs,
                 false,
                 2,
             ));
@@ -477,7 +419,7 @@ pub(super) fn render_workspace_drawer(
             body = body.child(build_doc_group(
                 strings.favorites,
                 "fav",
-                &favorites,
+                favorites,
                 true,
                 2,
             ));
@@ -486,7 +428,7 @@ pub(super) fn render_workspace_drawer(
             body = body.child(build_doc_group(
                 strings.recent_docs,
                 "recent",
-                &recent,
+                recent,
                 false,
                 2,
             ));
@@ -495,7 +437,7 @@ pub(super) fn render_workspace_drawer(
             body = body.child(build_doc_group(
                 strings.all_docs_heading,
                 "doc",
-                &all_docs,
+                all_docs,
                 false,
                 if is_tablet { 6 } else { 3 },
             ));

@@ -245,6 +245,8 @@ fn build_primary_workspace(locale: MobileLocale, today_date: &str) -> WorkspaceD
         sync_status: WorkspaceSyncStatus::Synced,
         collapsed_folders: BTreeSet::new(),
         doc_crdt_updates: std::collections::BTreeMap::new(),
+        revisions: Default::default(),
+        derived: Default::default(),
     }
 }
 
@@ -355,6 +357,8 @@ fn build_personal_workspace(locale: MobileLocale) -> WorkspaceData {
         sync_status: WorkspaceSyncStatus::Offline,
         collapsed_folders: BTreeSet::new(),
         doc_crdt_updates: std::collections::BTreeMap::new(),
+        revisions: Default::default(),
+        derived: Default::default(),
     }
 }
 

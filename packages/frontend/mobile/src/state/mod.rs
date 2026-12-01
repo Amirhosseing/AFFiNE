@@ -1,22 +1,25 @@
 //! Deterministic mobile shell application state, isolated multi-workspace data slices,
 //! 10-group settings, and `MobileBackCoordinator`.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+mod derived;
+mod workspace;
+
+use std::ops::Range;
 
 use affine_client::{
-    BacklinksResult, BlobUploadState, BreadcrumbAction, BreadcrumbDerivation, DirectKind,
-    DocMetaSnapshot, FolderForestCache, FolderForestState, LinkGraph, LocationChoice, NavHistory,
-    NavTarget, Origin, Scope, SearchDocument, SearchHit, WeightedSearchEngine,
+    BacklinksResult, BreadcrumbAction, BreadcrumbDerivation, DirectKind, DocMetaSnapshot,
+    FolderForestState, LocationChoice, NavHistory, NavTarget, Origin, WeightedSearchEngine,
     WorkspaceBreadcrumbSnapshot, WorkspaceSyncStatus, nav::breadcrumb,
 };
-use affine_store::workspace_db::FolderRow;
-use blocksuite_playground_doc::refs::DocRefEdge;
 use serde::{Deserialize, Serialize};
 use ui_kit::{MicroIconKind, Sheet};
 use ui_tokens::ThemeMode;
+
+pub use derived::WorkStats;
+pub(crate) use derived::cached;
+pub use workspace::{
+    MobileCollection, MobileDocBlock, MobileDocRecord, WorkspaceData, WorkspaceSummary,
+};
 
 use crate::strings::MobileLocale;
 
@@ -194,114 +197,6 @@ impl Default for SettingsState {
                 ("enable_pdf_embed_preview", true),
             ],
             app_version: "0.27.5",
-        }
-    }
-}
-
-/// Workspace item shown in `WorkspaceSelector`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WorkspaceSummary {
-    pub id: String,
-    pub name: String,
-    pub doc_count: usize,
-    pub is_cloud: bool,
-}
-
-/// Named collection with explicit member document IDs.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MobileCollection {
-    pub id: String,
-    pub name: String,
-    pub doc_ids: Vec<String>,
-}
-
-/// Isolated per-workspace data slice swapped on `select_workspace`.
-#[derive(Clone, Debug)]
-pub struct WorkspaceData {
-    pub summary: WorkspaceSummary,
-    pub scope: Scope,
-    pub folders_resolved: bool,
-    pub folder_rows: Vec<FolderRow>,
-    pub folder_revision: u64,
-    pub folder_cache: FolderForestCache,
-    pub docs: Vec<MobileDocRecord>,
-    pub collections: Vec<MobileCollection>,
-    pub tags: Vec<(String, String)>,
-    pub link_graph: LinkGraph,
-    pub workspace_index_seeded: bool,
-    pub history: NavHistory,
-    pub next_doc_seq: u64,
-    pub sync_status: WorkspaceSyncStatus,
-    pub collapsed_folders: BTreeSet<String>,
-    /// Authoritative Yjs V1 CRDT state bytes per document id (single persistence/reload source of truth).
-    pub doc_crdt_updates: std::collections::BTreeMap<String, Vec<u8>>,
-}
-
-impl WorkspaceData {
-    /// Count of non-trashed documents in this workspace.
-    pub fn active_doc_count(&self) -> usize {
-        self.docs.iter().filter(|d| !d.trashed).count()
-    }
-}
-
-/// Typed document block rendered inside the mobile Page canvas and exported to accessibility.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum MobileDocBlock {
-    Paragraph {
-        id: String,
-        text: String,
-    },
-    Image {
-        id: String,
-        blob_key: String,
-        caption: String,
-        width: u32,
-        height: u32,
-        byte_size: usize,
-        mime_type: String,
-        upload_state: BlobUploadState,
-    },
-    Attachment {
-        id: String,
-        blob_key: String,
-        name: String,
-        mime_type: String,
-        byte_size: usize,
-        upload_state: BlobUploadState,
-    },
-}
-
-impl MobileDocBlock {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Paragraph { id, .. } | Self::Image { id, .. } | Self::Attachment { id, .. } => id,
-        }
-    }
-}
-
-/// Document record stored in the mobile shell view model.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MobileDocRecord {
-    pub id: String,
-    pub title: String,
-    pub body_preview: String,
-    pub tags: Vec<String>,
-    pub updated_at_ms: i64,
-    pub is_favorite: bool,
-    pub trashed: bool,
-    pub journal_date: Option<String>,
-    pub clock: u64,
-    pub outgoing_edges: Vec<DocRefEdge>,
-    pub blocks: Vec<MobileDocBlock>,
-}
-
-impl MobileDocRecord {
-    /// Localized display title, falling back to the locale's untitled placeholder when empty.
-    pub fn display_title(&self, locale: MobileLocale) -> String {
-        if self.title.trim().is_empty() {
-            locale.strings().untitled_doc.to_string()
-        } else {
-            self.title.clone()
         }
     }
 }
@@ -670,7 +565,7 @@ impl MobileAppState {
             ws.folder_cache
                 .resolve(ws.folders_resolved, ws.folder_revision, &ws.folder_rows);
         let docs = ws
-            .docs
+            .docs()
             .iter()
             .map(|d| {
                 (
@@ -698,41 +593,29 @@ impl MobileAppState {
     }
 
     pub fn derive_breadcrumb(&mut self) -> BreadcrumbDerivation {
-        let snapshot = self.breadcrumb_snapshot();
+        let snapshot = self.cached_breadcrumb_snapshot();
         breadcrumb::derive(&self.active_workspace().history, &snapshot)
     }
 
     pub fn backlinks_for(&self, doc_id: &str) -> BacklinksResult {
+        let live_clocks = self.live_doc_clocks();
         let ws = self.active_workspace();
-        let live_clocks: BTreeMap<String, u64> = ws
-            .docs
-            .iter()
-            .filter(|d| !d.trashed)
-            .map(|d| (d.id.clone(), d.clock))
-            .collect();
         ws.link_graph
             .backlinks(doc_id, &live_clocks, ws.workspace_index_seeded, None)
     }
 
-    pub fn search_hits(&self) -> Vec<SearchHit> {
-        let docs: Vec<SearchDocument> = self
-            .active_workspace()
-            .docs
-            .iter()
-            .filter(|d| !d.trashed)
-            .map(|d| SearchDocument {
-                id: d.id.clone(),
-                title: d.title.clone(),
-                tags: d.tags.clone(),
-                body_preview: d.body_preview.clone(),
-                updated_at_ms: d.updated_at_ms,
-            })
-            .collect();
-        self.search_engine.search(&docs, &self.search_query, 20)
+    pub fn doc_by_id(&self, id: &str) -> Option<&MobileDocRecord> {
+        self.active_workspace().doc(id)
     }
 
-    pub fn doc_by_id(&self, id: &str) -> Option<&MobileDocRecord> {
-        self.active_workspace().docs.iter().find(|d| d.id == id)
+    /// Whether the current history entry shows a trashed document (or Trash itself), matching
+    /// `BreadcrumbDerivation::in_trash` without deriving the breadcrumb.
+    pub fn current_entry_in_trash(&self) -> bool {
+        match self.active_workspace().history.current().map(|e| &e.target) {
+            Some(NavTarget::Doc(id)) => self.doc_by_id(id).is_some_and(|d| d.trashed),
+            Some(NavTarget::Trash) => true,
+            _ => false,
+        }
     }
 
     pub fn forest_state(&mut self) -> FolderForestState {

@@ -20,17 +20,8 @@ use crate::{
 use super::{
     A11yBoundsMap, CHEVRON_DOWN_SVG, CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, MENU_ICON_SVG,
     MORE_ICON_SVG, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
-    a11y_bounds_probe_border, drawer::sync_status_badge,
+    a11y_bounds_probe_border, drawer::sync_status_badge, row_dir,
 };
-
-fn row_dir(dir: Direction) -> ui::Div {
-    let d = div().flex().flex_row().items_center();
-    if dir.is_rtl() {
-        d.dir_rtl()
-    } else {
-        d.dir_ltr()
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_page(
@@ -440,7 +431,7 @@ pub(super) fn render_page(
                     .px(px(16.0))
                     .rounded(px(10.0))
                     .bg(palette.accent)
-                    .text_color(ui::hsla(0.0, 0.0, 1.0, 1.0))
+                    .text_color(ui::white())
                     .text_size(px(14.0 * font_scale))
                     .flex()
                     .items_center()
@@ -510,7 +501,7 @@ pub(super) fn render_page(
             .items_center()
             .justify_center()
             .text_size(px(12.0 * font_scale))
-            .text_color(ui::hsla(0.0, 0.0, 1.0, 1.0))
+            .text_color(ui::white())
             .on_click(cx.listener(move |this, _, _, cx| {
                 let t = this.now_ms(cx);
                 this.state.request_delete_doc_scoped(

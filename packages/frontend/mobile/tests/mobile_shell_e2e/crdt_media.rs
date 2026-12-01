@@ -139,7 +139,7 @@ fn nested_blocks_rich_text_survive_doc_switch_and_reopen_via_crdt_source_of_trut
                 .update(cx, |v, _, _| {
                     v.state
                         .active_workspace()
-                        .doc_crdt_updates
+                        .doc_crdt_updates()
                         .get("doc-arch")
                         .cloned()
                 })

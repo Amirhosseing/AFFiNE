@@ -13,16 +13,9 @@ use crate::{
     strings::MobileStrings,
 };
 
-use super::{A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe};
-
-fn row_dir(dir: Direction) -> ui::Div {
-    let d = div().flex().flex_row().items_center();
-    if dir.is_rtl() {
-        d.dir_rtl()
-    } else {
-        d.dir_ltr()
-    }
-}
+use super::{
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe, row_dir,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_active_sheet(
@@ -345,7 +338,7 @@ pub(super) fn render_active_sheet(
                     .items_center()
                     .justify_center()
                     .text_size(px(13.0))
-                    .text_color(ui::hsla(0.0, 0.0, 1.0, 1.0))
+                    .text_color(ui::white())
                     .child(a11y_bounds_probe(
                         "mobile.sheet.use_trail_btn",
                         a11y_bounds.clone(),

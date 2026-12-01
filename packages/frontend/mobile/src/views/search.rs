@@ -12,17 +12,8 @@ use crate::{state::MobileAppState, strings::MobileStrings};
 
 use super::{
     A11yBoundsMap, CLOSE_ICON_SVG, MobileFlexExt, MobilePalette, MobileShellView, SEARCH_ICON_SVG,
-    a11y_bounds_probe,
+    a11y_bounds_probe, row_dir,
 };
-
-fn row_dir(dir: Direction) -> ui::Div {
-    let d = div().flex().flex_row().items_center();
-    if dir.is_rtl() {
-        d.dir_rtl()
-    } else {
-        d.dir_ltr()
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_search(

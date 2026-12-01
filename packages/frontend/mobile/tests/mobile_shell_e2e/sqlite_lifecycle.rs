@@ -109,7 +109,7 @@ async fn mobile_shell_rename_existing_doc_persists_across_page_switch_and_sqlite
                 let doc_a_rec = v
                     .state
                     .active_workspace()
-                    .docs
+                    .docs()
                     .iter()
                     .find(|d| d.id == doc_a_id)
                     .expect("doc_a in workspace");
@@ -179,7 +179,7 @@ async fn mobile_shell_rename_existing_doc_persists_across_page_switch_and_sqlite
     assert_eq!(
         state2
             .active_workspace()
-            .docs
+            .docs()
             .iter()
             .find(|d| d.id == doc_a_id)
             .expect("doc_a after reopen")
@@ -189,7 +189,7 @@ async fn mobile_shell_rename_existing_doc_persists_across_page_switch_and_sqlite
     assert_eq!(
         state2
             .active_workspace()
-            .docs
+            .docs()
             .iter()
             .find(|d| d.id == doc_b_id)
             .expect("doc_b after reopen")
@@ -254,7 +254,7 @@ fn mobile_shell_500_doc_incremental_sync_and_showcase_eviction() {
     let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-28");
     let showcase_ids: Vec<String> = state
         .active_workspace()
-        .docs
+        .docs()
         .iter()
         .map(|d| d.id.clone())
         .collect();
@@ -267,7 +267,7 @@ fn mobile_shell_500_doc_incremental_sync_and_showcase_eviction() {
     bridge.sync_into_state(&mut state, 1_700_000_000_000);
 
     // (1) Non-session demo docs must be evicted cleanly on real session sync.
-    assert_eq!(state.active_workspace().docs.len(), total_docs);
+    assert_eq!(state.active_workspace().docs().len(), total_docs);
     for demo_id in &showcase_ids {
         assert!(
             state.doc_by_id(demo_id).is_none(),
@@ -297,13 +297,13 @@ fn mobile_shell_500_doc_incremental_sync_and_showcase_eviction() {
     assert!(
         state
             .active_workspace()
-            .doc_crdt_updates
+            .doc_crdt_updates()
             .contains_key(&target_doc_id)
     );
     assert!(
-        state.active_workspace().doc_crdt_updates.len() <= 2,
+        state.active_workspace().doc_crdt_updates().len() <= 2,
         "open_document must not eagerly dump all 520 docs into doc_crdt_updates, got {}",
-        state.active_workspace().doc_crdt_updates.len()
+        state.active_workspace().doc_crdt_updates().len()
     );
     eprintln!(
         "520-doc incremental timings (ms): sync_into_state_repeat={sync_repeat_ms:.3}, sync_from_state={from_repeat_ms:.3}, open_document={open_ms:.3}"

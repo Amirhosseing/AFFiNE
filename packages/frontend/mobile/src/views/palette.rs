@@ -37,19 +37,11 @@ pub(crate) fn palette_for(mode: ThemeMode) -> MobilePalette {
         ThemeMode::Light => &LIGHT_THEME,
         ThemeMode::Dark => &DARK_THEME,
     };
-    let color =
-        |name: &str, fallback: Hsla| tokens.color(name).map(rgba_to_hsla).unwrap_or(fallback);
-    let primary_bg = color(
-        "--affine-background-primary-color",
-        hsla(0.0, 0.0, 1.0, 1.0),
-    );
-    let secondary_bg = color(
-        "--affine-background-secondary-color",
-        hsla(0.0, 0.0, 0.96, 1.0),
-    );
-    let primary_text = color("--affine-text-primary-color", hsla(0.0, 0.0, 0.1, 1.0));
-    let secondary_text = color("--affine-text-secondary-color", hsla(0.0, 0.0, 0.45, 1.0));
-    let border = color("--affine-border-color", hsla(0.0, 0.0, 0.88, 1.0));
+    let primary_bg = rgba_to_hsla(tokens.background_primary);
+    let secondary_bg = rgba_to_hsla(tokens.background_secondary);
+    let primary_text = rgba_to_hsla(tokens.text_primary);
+    let secondary_text = rgba_to_hsla(tokens.text_secondary);
+    let border = rgba_to_hsla(tokens.border);
     let accent = hsla(0.58, 0.85, 0.52, 1.0);
     let (bg_canvas, bg_surface, bg_elevated, bg_pill, accent_soft, danger, danger_soft, scrim) =
         match mode {
@@ -93,5 +85,56 @@ pub(crate) fn palette_for(mode: ThemeMode) -> MobilePalette {
         danger,
         danger_soft,
         scrim,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bits(c: Hsla) -> [u32; 4] {
+        [c.h, c.s, c.l, c.a].map(f32::to_bits)
+    }
+
+    #[test]
+    fn typed_theme_fields_match_css_variable_lookups_in_both_themes() {
+        for (mode, tokens) in [
+            (ThemeMode::Light, &LIGHT_THEME),
+            (ThemeMode::Dark, &DARK_THEME),
+        ] {
+            for (var, field) in [
+                (
+                    "--affine-background-primary-color",
+                    tokens.background_primary,
+                ),
+                (
+                    "--affine-background-secondary-color",
+                    tokens.background_secondary,
+                ),
+                ("--affine-text-primary-color", tokens.text_primary),
+                ("--affine-text-secondary-color", tokens.text_secondary),
+                ("--affine-border-color", tokens.border),
+            ] {
+                let css = tokens
+                    .color(var)
+                    .unwrap_or_else(|| panic!("{mode:?} theme lacks {var}"));
+                assert_eq!(
+                    bits(rgba_to_hsla(css)),
+                    bits(rgba_to_hsla(field)),
+                    "{mode:?} {var}"
+                );
+            }
+            let palette = palette_for(mode);
+            assert_eq!(
+                bits(palette.text_primary),
+                bits(rgba_to_hsla(tokens.text_primary))
+            );
+            assert_eq!(bits(palette.border), bits(rgba_to_hsla(tokens.border)));
+        }
+        assert_eq!(
+            bits(palette_for(ThemeMode::Light).bg_surface),
+            bits(rgba_to_hsla(LIGHT_THEME.background_primary))
+        );
+        assert_eq!(bits(ui::white()), bits(hsla(0.0, 0.0, 1.0, 1.0)));
     }
 }

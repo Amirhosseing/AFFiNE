@@ -154,13 +154,7 @@ impl MobileShellView {
                 }
             };
         }
-        if let Some(doc) = self
-            .state
-            .active_workspace_mut()
-            .docs
-            .iter_mut()
-            .find(|d| d.id == doc_id)
-        {
+        if let Some(doc) = self.state.active_workspace_mut().doc_mut(doc_id) {
             doc.title = new_title.to_string();
             return true;
         }

@@ -13,17 +13,8 @@ use crate::{
 
 use super::{
     A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
-    a11y_bounds_probe_border,
+    a11y_bounds_probe_border, row_dir,
 };
-
-fn row_dir(dir: Direction) -> ui::Div {
-    let d = div().flex().flex_row().items_center();
-    if dir.is_rtl() {
-        d.dir_rtl()
-    } else {
-        d.dir_ltr()
-    }
-}
 
 pub(super) fn render_doc_actions_content(
     state: &MobileAppState,
@@ -221,7 +212,7 @@ pub(super) fn render_confirm_delete_content(
         .items_center()
         .justify_center()
         .text_size(px(14.0))
-        .text_color(ui::hsla(0.0, 0.0, 1.0, 1.0))
+        .text_color(ui::white())
         .child(a11y_bounds_probe(confirm_id, a11y_bounds.clone()))
         .child(strings.delete_permanently_label);
     if accepts_input {

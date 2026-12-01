@@ -240,26 +240,24 @@ pub(super) fn create_mobile_playground(
 /// Reflect edits made inside `PlaygroundView` back into `MobileAppState`:
 /// persists the authoritative Yjs V1 CRDT update bytes in `WorkspaceData::doc_crdt_updates`,
 /// and updates `MobileDocRecord` title/preview/blocks purely as derived read-only projections.
+/// Returns the CRDT cache revision that now matches the editor.
 pub(super) fn sync_playground_edits_back(
     state: &mut MobileAppState,
     doc_id: &str,
     pv: &PlaygroundView,
-) {
-    if let Some(update_v1) = pv
+) -> Option<u64> {
+    let crdt_rev = pv
         .document()
         .workspace
         .page(doc_id)
         .and_then(|page| page.encode_update_v1().ok())
-        && !update_v1.is_empty()
-    {
-        state
-            .active_workspace_mut()
-            .doc_crdt_updates
-            .insert(doc_id.to_string(), update_v1);
-    }
-    let Some(snap) = pv.page_snapshot() else {
-        return;
-    };
+        .filter(|update_v1| !update_v1.is_empty())
+        .map(|update_v1| {
+            state
+                .active_workspace_mut()
+                .set_doc_crdt_update(doc_id, update_v1)
+        });
+    let snap = pv.page_snapshot()?;
     let title = snap
         .root
         .as_ref()
@@ -276,69 +274,17 @@ pub(super) fn sync_playground_edits_back(
             _ => None,
         })
         .unwrap_or_default();
-    if let Some(doc) = state
-        .active_workspace_mut()
-        .docs
-        .iter_mut()
-        .find(|d| d.id == doc_id)
+    let ws = state.active_workspace_mut();
+    if ws
+        .doc(doc_id)
+        .is_some_and(|d| d.title != title || d.body_preview != body_preview || d.blocks != blocks)
+        && let Some(doc) = ws.doc_mut(doc_id)
     {
         doc.title = title;
         doc.body_preview = body_preview;
         doc.blocks = blocks;
     }
-}
-
-fn doc_content_fingerprint(doc: &MobileDocRecord, crdt_update: Option<&[u8]>) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    if let Some(bytes) = crdt_update
-        && !bytes.is_empty()
-    {
-        mix(&mut h, b"CRDT");
-        mix(&mut h, &(bytes.len() as u64).to_le_bytes());
-        mix(&mut h, bytes);
-        return h;
-    }
-    mix(&mut h, &doc.clock.to_le_bytes());
-    mix(&mut h, doc.title.as_bytes());
-    mix(&mut h, &[0xff]);
-    mix(&mut h, doc.body_preview.as_bytes());
-    mix(&mut h, &[0xfe]);
-    mix(&mut h, &(doc.blocks.len() as u64).to_le_bytes());
-    for block in &doc.blocks {
-        match block {
-            MobileDocBlock::Paragraph { id, text } => {
-                mix(&mut h, b"P");
-                mix(&mut h, id.as_bytes());
-                mix(&mut h, text.as_bytes());
-            }
-            MobileDocBlock::Image {
-                id,
-                blob_key,
-                caption,
-                ..
-            } => {
-                mix(&mut h, b"I");
-                mix(&mut h, id.as_bytes());
-                mix(&mut h, blob_key.as_bytes());
-                mix(&mut h, caption.as_bytes());
-            }
-            MobileDocBlock::Attachment {
-                id, blob_key, name, ..
-            } => {
-                mix(&mut h, b"A");
-                mix(&mut h, id.as_bytes());
-                mix(&mut h, blob_key.as_bytes());
-                mix(&mut h, name.as_bytes());
-            }
-        }
-    }
-    h
+    crdt_rev.or_else(|| ws.doc_crdt_revision(doc_id))
 }
 
 /// Encapsulates `MobileShellView`'s embedded `PlaygroundView` entity and incremental CRDT sync
@@ -348,7 +294,10 @@ pub(super) struct EmbeddedPageEditor {
     entity: Option<Entity<PlaygroundView>>,
     dir: Rc<RefCell<MobileDirShared>>,
     loaded_doc: Option<(String, String)>,
-    last_synced_fingerprint: u64,
+    /// CRDT cache revision of the loaded document that the editor content already contains.
+    synced_crdt_rev: Option<u64>,
+    /// `(workspace id, docs revision, bulk revision, locale)` of the last directory snapshot.
+    dir_snapshot: Option<(String, u64, u64, crate::strings::MobileLocale)>,
     last_seen_view_sv: Vec<u8>,
     last_doc_rev: u64,
     syncing: Rc<std::cell::Cell<bool>>,
@@ -372,15 +321,24 @@ impl EmbeddedPageEditor {
         cx: &mut Context<super::MobileShellView>,
     ) -> Option<Entity<PlaygroundView>> {
         let resolved_theme = state.resolved_theme();
-        let derivation = state.derive_breadcrumb();
-        let ws_id = state.active_workspace_id().to_string();
-        let doc = state.doc_by_id(doc_id).cloned()?;
-        let crdt_update = state
-            .active_workspace()
-            .doc_crdt_updates
-            .get(&doc.id)
-            .cloned();
-        sync_directory_snapshot(state, &self.dir);
+        let in_trash = state.current_entry_in_trash();
+        state.doc_by_id(doc_id)?;
+        let ws = state.active_workspace();
+        let (ws_id, docs_rev, bulk_rev, locale) = (
+            ws.scope.workspace_id.as_str(),
+            ws.docs_revision(),
+            ws.doc_bulk_revision(),
+            state.locale(),
+        );
+        let snapshot = self
+            .dir_snapshot
+            .as_ref()
+            .filter(|(id, _, bulk, loc)| id == ws_id && *bulk == bulk_rev && *loc == locale);
+        if snapshot.is_none_or(|(_, docs, _, _)| *docs != docs_rev) {
+            let since = snapshot.map(|(_, docs, bulk, _)| (*docs, *bulk));
+            sync_directory_snapshot(state, &self.dir, since);
+            self.dir_snapshot = Some((ws_id.to_string(), docs_rev, bulk_rev, locale));
+        }
 
         let form_factor = if content_w >= 720.0 {
             FormFactor::Tablet
@@ -401,13 +359,8 @@ impl EmbeddedPageEditor {
         let entity = if let Some(existing) = self.entity.clone() {
             existing
         } else {
-            let created = create_mobile_playground(
-                resolved_theme,
-                content_w,
-                derivation.in_trash,
-                self.dir.clone(),
-                cx,
-            );
+            let created =
+                create_mobile_playground(resolved_theme, content_w, in_trash, self.dir.clone(), cx);
             let syncing_obs = self.syncing.clone();
             let sub = cx.observe(
                 &created,
@@ -445,7 +398,7 @@ impl EmbeddedPageEditor {
                     if let Some(sv) = next_sv {
                         shell.page_editor.last_seen_view_sv = sv;
                     }
-                    sync_playground_edits_back(&mut shell.state, &active_doc_id, pv);
+                    let crdt_rev = sync_playground_edits_back(&mut shell.state, &active_doc_id, pv);
                     let now_ms = shell.now_ms(cx).max(1.0) as i64;
                     if let Some(shared) = &shell.workspace_bridge {
                         let mut bridge = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -460,16 +413,7 @@ impl EmbeddedPageEditor {
                                 .set_sync_status(affine_client::WorkspaceSyncStatus::Offline);
                         }
                     }
-                    if let Some(updated) = shell.state.doc_by_id(&active_doc_id).cloned() {
-                        let bytes = shell
-                            .state
-                            .active_workspace()
-                            .doc_crdt_updates
-                            .get(&active_doc_id)
-                            .map(Vec::as_slice);
-                        shell.page_editor.last_synced_fingerprint =
-                            doc_content_fingerprint(&updated, bytes);
-                    }
+                    shell.page_editor.synced_crdt_rev = crdt_rev;
                     shell.page_editor.last_doc_rev = rev;
                     syncing_obs.set(false);
                     cx.notify();
@@ -484,56 +428,61 @@ impl EmbeddedPageEditor {
             ThemeMode::Light => PlaygroundTheme::Light,
             ThemeMode::Dark => PlaygroundTheme::Dark,
         };
-        let target_doc = (ws_id.clone(), doc.id.clone());
-        let target_fp = doc_content_fingerprint(&doc, crdt_update.as_deref());
-        let switched_doc = self.loaded_doc.as_ref() != Some(&target_doc);
-        let remote_changed = !switched_doc && self.last_synced_fingerprint != target_fp;
+        let ws = state.active_workspace();
+        let switched_doc = self
+            .loaded_doc
+            .as_ref()
+            .is_none_or(|(ws_id, id)| *ws_id != ws.scope.workspace_id || id != doc_id);
+        let crdt_rev = ws.doc_crdt_revision(doc_id);
+        let remote_changed =
+            !switched_doc && crdt_rev.is_some() && crdt_rev != self.synced_crdt_rev;
 
         self.syncing.set(true);
         let (doc_rev, next_sv) = entity.update(cx, |pv, cx| {
             pv.set_theme(pg_theme, cx);
-            pv.set_page_readonly(derivation.in_trash, cx);
-            if switched_doc {
+            pv.set_page_readonly(in_trash, cx);
+            let crdt_update = ws.doc_crdt_updates().get(doc_id).map(Vec::as_slice);
+            if switched_doc && let Some(doc) = ws.doc(doc_id) {
                 pv.edit_document(cx, |doc_state| {
-                    load_doc_into_playground_state(doc_state, &ws_id, &doc, crdt_update.as_deref());
+                    load_doc_into_playground_state(
+                        doc_state,
+                        &ws.scope.workspace_id,
+                        doc,
+                        crdt_update,
+                    );
                 });
-                pv.set_active_page_id(&doc.id, cx);
-            } else if remote_changed
-                && let Some(update) = crdt_update.as_deref()
-                && !update.is_empty()
-            {
+                pv.set_active_page_id(doc_id, cx);
+            } else if remote_changed && let Some(update) = crdt_update {
                 // Apply remote/bridge CRDT updates incrementally without replacing the session
                 // or wiping the user's undo stack.
                 pv.edit_document(cx, |doc_state| {
-                    if let Ok(page) = doc_state.workspace.ensure_page(&doc.id) {
+                    if let Ok(page) = doc_state.workspace.ensure_page(doc_id) {
                         let _ = page.apply_remote_update_v1(update);
                     }
                 });
             }
-            let sv = pv
-                .document()
-                .workspace
-                .page(&doc.id)
-                .and_then(|p| p.encode_state_vector_v1().ok())
-                .unwrap_or_default();
-            (pv.doc_rev(), sv)
+            let doc_rev = pv.doc_rev();
+            // The state vector only changes together with the document revision.
+            let next_sv =
+                (switched_doc || remote_changed || doc_rev != self.last_doc_rev).then(|| {
+                    pv.document()
+                        .workspace
+                        .page(doc_id)
+                        .and_then(|p| p.encode_state_vector_v1().ok())
+                        .unwrap_or_default()
+                });
+            (doc_rev, next_sv)
         });
         if switched_doc || remote_changed {
-            self.loaded_doc = Some(target_doc);
-            self.last_synced_fingerprint = target_fp;
-            self.last_seen_view_sv = next_sv;
+            self.loaded_doc = Some((ws.scope.workspace_id.clone(), doc_id.to_string()));
+            self.synced_crdt_rev = crdt_rev;
+            self.last_seen_view_sv = next_sv.unwrap_or_default();
             self.last_doc_rev = doc_rev;
         } else if doc_rev != self.last_doc_rev {
-            sync_playground_edits_back(state, doc_id, entity.read(cx));
-            if let Some(updated) = state.doc_by_id(doc_id).cloned() {
-                let bytes = state
-                    .active_workspace()
-                    .doc_crdt_updates
-                    .get(doc_id)
-                    .map(Vec::as_slice);
-                self.last_synced_fingerprint = doc_content_fingerprint(&updated, bytes);
+            self.synced_crdt_rev = sync_playground_edits_back(state, doc_id, entity.read(cx));
+            if let Some(sv) = next_sv {
+                self.last_seen_view_sv = sv;
             }
-            self.last_seen_view_sv = next_sv;
             self.last_doc_rev = doc_rev;
         }
         self.syncing.set(false);
@@ -559,16 +508,9 @@ impl EmbeddedPageEditor {
         if res.is_some() {
             let pv = editor.read(cx);
             let doc_rev = pv.doc_rev();
-            sync_playground_edits_back(state, &doc_id, pv);
-            let ws_id = state.active_workspace_id().to_string();
-            if let Some(updated) = state.doc_by_id(&doc_id).cloned() {
-                let bytes = state
-                    .active_workspace()
-                    .doc_crdt_updates
-                    .get(&doc_id)
-                    .map(Vec::as_slice);
-                self.loaded_doc = Some((ws_id, updated.id.clone()));
-                self.last_synced_fingerprint = doc_content_fingerprint(&updated, bytes);
+            self.synced_crdt_rev = sync_playground_edits_back(state, &doc_id, pv);
+            if state.doc_by_id(&doc_id).is_some() {
+                self.loaded_doc = Some((state.active_workspace_id().to_string(), doc_id.clone()));
                 self.last_seen_view_sv = pv
                     .document()
                     .workspace
@@ -641,4 +583,189 @@ pub(super) fn ingest_media_into_playground(
         }
     });
     inserted
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+    use affine_client::{DirectKind, Origin};
+    use playground::directory::{DocQueryRequest, EditorDocId, WorkspaceDocDirectory};
+    use ui::{
+        Application, Bounds, HeadlessPlatform, WindowBounds, WindowHandle, WindowOptions, point,
+        prelude::*, px, size,
+    };
+    use ui_tokens::ThemeMode;
+
+    use super::MobileShellDocDirectory;
+    use crate::{MobileDocRecord, MobileLocale, MobileShellView, seed_showcase_state};
+
+    #[derive(Clone, Copy)]
+    enum Step {
+        Open(usize, &'static str),
+        Edit(&'static str, fn(&mut MobileDocRecord)),
+    }
+
+    fn retitle(doc: &mut MobileDocRecord) {
+        doc.title.push_str(" v2");
+    }
+
+    fn trash(doc: &mut MobileDocRecord) {
+        doc.trashed = true;
+    }
+
+    fn touch(doc: &mut MobileDocRecord) {
+        doc.body_preview.push('!');
+    }
+
+    /// `(title, preview title)` of every document the editor directory lists, by id.
+    type Listing = BTreeMap<String, (String, String)>;
+
+    fn listing_of(v: &MobileShellView) -> (Listing, Vec<(String, bool)>) {
+        let dir = MobileShellDocDirectory::new(v.page_editor.dir.clone());
+        let page = dir
+            .query_linked_docs(&DocQueryRequest::new("", 1_000))
+            .expect("query editor directory");
+        let previews = |id: &str| dir.doc_preview(&EditorDocId::new(id)).map(|p| p.title);
+        let listed = page
+            .items
+            .iter()
+            .map(|m| {
+                let id = m.doc.id.as_str().to_string();
+                let preview = previews(&id).unwrap_or_default();
+                (id, (m.doc.title.clone(), preview))
+            })
+            .collect();
+        let any_ids = v.state.workspace_store.iter().flat_map(|ws| ws.docs());
+        let has_preview = any_ids
+            .map(|d| (d.id.clone(), previews(&d.id).is_some()))
+            .collect();
+        (listed, has_preview)
+    }
+
+    fn expected_of(v: &MobileShellView) -> (Listing, Vec<(String, bool)>) {
+        let locale = v.state.locale();
+        let ws = v.state.active_workspace();
+        let active = |id: &str| ws.doc(id).is_some_and(|d| !d.trashed);
+        let listed = ws
+            .docs()
+            .iter()
+            .filter(|d| !d.trashed)
+            .map(|d| {
+                (
+                    d.id.clone(),
+                    (d.display_title(locale), d.display_title(locale)),
+                )
+            })
+            .collect();
+        let any_ids = v.state.workspace_store.iter().flat_map(|ws| ws.docs());
+        let has_preview = any_ids.map(|d| (d.id.clone(), active(&d.id))).collect();
+        (listed, has_preview)
+    }
+
+    #[test]
+    fn editor_directory_lists_only_active_docs_of_current_workspace() {
+        use Step::*;
+        let cases: &[(&str, bool, &[Step])] = &[
+            (
+                "personal then primary",
+                false,
+                &[Open(1, "doc-personal-1"), Open(0, "doc-arch")],
+            ),
+            (
+                "edited primary then personal",
+                false,
+                &[
+                    Open(0, "doc-arch"),
+                    Edit("doc-sync", retitle),
+                    Open(1, "doc-personal-1"),
+                ],
+            ),
+            (
+                "edited primary, personal, primary",
+                false,
+                &[
+                    Open(0, "doc-arch"),
+                    Edit("doc-sync", retitle),
+                    Open(1, "doc-personal-2"),
+                    Open(0, "doc-journal"),
+                    Edit("doc-journal", retitle),
+                ],
+            ),
+            (
+                "same doc id in both workspaces",
+                true,
+                &[
+                    Open(0, "doc-arch"),
+                    Open(1, "doc-arch"),
+                    Open(0, "doc-sync"),
+                ],
+            ),
+            (
+                "trash and trashed edits",
+                false,
+                &[
+                    Open(0, "doc-arch"),
+                    Edit("doc-sync", trash),
+                    Edit("doc-trash", touch),
+                ],
+            ),
+        ];
+        for (name, collide, steps) in cases {
+            let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-28");
+            if *collide {
+                let personal = &mut state.workspace_store[1];
+                let mut twin: MobileDocRecord = personal.docs()[0].clone();
+                twin.id = "doc-arch".into();
+                twin.title = "Personal Arch".into();
+                personal.docs_mut().push(twin);
+            }
+            let platform = HeadlessPlatform::new(390, 844, 1.0);
+            let handle: Rc<RefCell<Option<WindowHandle<MobileShellView>>>> = Rc::default();
+            let handle_out = handle.clone();
+            let app = Application::with_platform(platform.clone()).run_embedded(move |cx| {
+                crate::register_mobile_fonts(cx).expect("register mobile fonts");
+                let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(390.0), px(844.0)));
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..WindowOptions::default()
+                };
+                let win = cx
+                    .open_window(options, move |_, cx| {
+                        cx.new(|cx| MobileShellView::new(state, cx))
+                    })
+                    .expect("open headless window");
+                *handle_out.borrow_mut() = Some(win);
+            });
+            let window = handle.borrow_mut().take().expect("window handle");
+            let headless = platform
+                .windows()
+                .into_iter()
+                .next()
+                .expect("headless window");
+            for (at, step) in steps.iter().enumerate() {
+                app.update(|cx| {
+                    window.update(cx, |v, _, cx| {
+                        match *step {
+                            Open(idx, id) => {
+                                v.state.select_workspace(idx, 0.0);
+                                v.state.open_doc(id, Origin::Direct(DirectKind::AllDocs));
+                            }
+                            Edit(id, edit) => {
+                                edit(v.state.active_workspace_mut().doc_mut(id).expect("doc"))
+                            }
+                        }
+                        cx.notify();
+                    })
+                })
+                .expect("apply step");
+                platform.run_until_parked();
+                headless.request_frame();
+                let (actual, expected) = app
+                    .update(|cx| window.update(cx, |v, _, _| (listing_of(v), expected_of(v))))
+                    .expect("read directory");
+                assert_eq!(actual, expected, "{name}: after step {at}");
+            }
+        }
+    }
 }

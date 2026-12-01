@@ -994,7 +994,7 @@ fn journals_week_strip_switches_date_and_creates_new_journal_for_empty_day() {
         .app
         .update(|cx| {
             t.window_handle
-                .update(cx, |v, _, _| v.state.active_workspace().docs.len())
+                .update(cx, |v, _, _| v.state.active_workspace().docs().len())
         })
         .unwrap();
     t.click_id("mobile.journals.create_btn");
@@ -1002,7 +1002,10 @@ fn journals_week_strip_switches_date_and_creates_new_journal_for_empty_day() {
         .app
         .update(|cx| {
             t.window_handle.update(cx, |v, _, _| {
-                (v.state.route.clone(), v.state.active_workspace().docs.len())
+                (
+                    v.state.route.clone(),
+                    v.state.active_workspace().docs().len(),
+                )
             })
         })
         .unwrap();
@@ -1191,10 +1194,8 @@ fn explorer_scrolls_30_docs_keeps_tabbar_fixed_and_opens_30th_doc() {
         .update(|cx| {
             t.window_handle.update(cx, |v, _, cx| {
                 for i in 1..=30 {
-                    v.state
-                        .active_workspace_mut()
-                        .docs
-                        .push(affine_mobile::MobileDocRecord {
+                    v.state.active_workspace_mut().docs_mut().push(
+                        affine_mobile::MobileDocRecord {
                             id: format!("doc-bulk-{i}"),
                             title: format!("Bulk Document {i}"),
                             body_preview: format!("Preview {i}"),
@@ -1206,7 +1207,8 @@ fn explorer_scrolls_30_docs_keeps_tabbar_fixed_and_opens_30th_doc() {
                             clock: 1,
                             outgoing_edges: Vec::new(),
                             blocks: Vec::new(),
-                        });
+                        },
+                    );
                 }
                 v.state.switch_tab(affine_mobile::MobileTab::Explorer, 0.0);
                 cx.notify();
@@ -1285,10 +1287,8 @@ fn touch_swipe_scrolls_30_docs_without_accidental_click_and_back_restores_scroll
         .update(|cx| {
             t.window_handle.update(cx, |v, _, cx| {
                 for i in 1..=30 {
-                    v.state
-                        .active_workspace_mut()
-                        .docs
-                        .push(affine_mobile::MobileDocRecord {
+                    v.state.active_workspace_mut().docs_mut().push(
+                        affine_mobile::MobileDocRecord {
                             id: format!("doc-bulk-{i}"),
                             title: format!("Bulk Document {i}"),
                             body_preview: format!("Preview {i}"),
@@ -1300,7 +1300,8 @@ fn touch_swipe_scrolls_30_docs_without_accidental_click_and_back_restores_scroll
                             clock: 1,
                             outgoing_edges: Vec::new(),
                             blocks: Vec::new(),
-                        });
+                        },
+                    );
                 }
                 v.state.switch_tab(affine_mobile::MobileTab::Explorer, 0.0);
                 cx.notify();
@@ -1439,10 +1440,8 @@ fn mouse_drag_off_list_and_hover_does_not_scroll_or_open_doc() {
         .update(|cx| {
             t.window_handle.update(cx, |v, _, cx| {
                 for i in 1..=30 {
-                    v.state
-                        .active_workspace_mut()
-                        .docs
-                        .push(affine_mobile::MobileDocRecord {
+                    v.state.active_workspace_mut().docs_mut().push(
+                        affine_mobile::MobileDocRecord {
                             id: format!("doc-bulk-{i}"),
                             title: format!("Bulk Document {i}"),
                             body_preview: format!("Preview {i}"),
@@ -1454,7 +1453,8 @@ fn mouse_drag_off_list_and_hover_does_not_scroll_or_open_doc() {
                             clock: 1,
                             outgoing_edges: Vec::new(),
                             blocks: Vec::new(),
-                        });
+                        },
+                    );
                 }
                 v.state.switch_tab(affine_mobile::MobileTab::Explorer, 0.0);
                 cx.notify();

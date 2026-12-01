@@ -1,6 +1,8 @@
 //! Scoped document creation, journal management, trash restore/delete with confirmation,
 //! settings toggles, and Explorer vertical scroll helpers on [`MobileAppState`].
 
+use std::collections::BTreeSet;
+
 use affine_client::{DirectKind, NavTarget, Origin};
 use affine_store::workspace_db::FolderRow;
 use blocksuite_playground_doc::fractional_index::generate_key_between;
@@ -72,7 +74,7 @@ impl MobileAppState {
             let ws_id = ws.scope.workspace_id.clone();
             let doc_id = format!("doc-{ws_id}-new-{seq}");
             let updated_at_ms = 1_764_001_000 + (now_ms.max(0.0) as i64) + (seq as i64);
-            ws.docs.insert(
+            ws.docs_mut().insert(
                 0,
                 MobileDocRecord {
                     id: doc_id.clone(),
@@ -129,7 +131,7 @@ impl MobileAppState {
     pub fn open_or_create_journal_for_date(&mut self, date: &str, now_ms: f64) -> String {
         if let Some(existing_id) = self
             .active_workspace()
-            .docs
+            .docs()
             .iter()
             .find(|d| !d.trashed && d.journal_date.as_deref() == Some(date))
             .map(|d| d.id.clone())
@@ -139,7 +141,7 @@ impl MobileAppState {
         }
         if let Some(trashed_id) = self
             .active_workspace()
-            .docs
+            .docs()
             .iter()
             .find(|d| d.trashed && d.journal_date.as_deref() == Some(date))
             .map(|d| d.id.clone())
@@ -158,7 +160,7 @@ impl MobileAppState {
             let ws_id = ws.scope.workspace_id.clone();
             let doc_id = format!("doc-{ws_id}-journal-{date}-{seq}");
             let updated_at_ms = 1_764_001_000 + (now_ms.max(0.0) as i64) + (seq as i64);
-            ws.docs.insert(
+            ws.docs_mut().insert(
                 0,
                 MobileDocRecord {
                     id: doc_id.clone(),
@@ -194,7 +196,7 @@ impl MobileAppState {
         if ws.scope.workspace_id != ws_id {
             return false;
         }
-        if !ws.docs.iter().any(|d| d.id == doc_id && d.trashed) {
+        if !ws.doc(doc_id).is_some_and(|d| d.trashed) {
             return false;
         }
         self.pending_delete_target = Some((ws_id.to_string(), doc_id.to_string()));
@@ -209,7 +211,10 @@ impl MobileAppState {
         if ws.scope.workspace_id != ws_id {
             return false;
         }
-        let Some(doc) = ws.docs.iter_mut().find(|d| d.id == doc_id && d.trashed) else {
+        if !ws.doc(doc_id).is_some_and(|d| d.trashed) {
+            return false;
+        }
+        let Some(doc) = ws.doc_mut(doc_id) else {
             return false;
         };
         doc.trashed = false;
@@ -228,45 +233,63 @@ impl MobileAppState {
         doc_id: &str,
         now_ms: f64,
     ) -> bool {
-        {
-            let ws = self.active_workspace_mut();
-            if ws.scope.workspace_id != ws_id {
-                return false;
-            }
-            if !ws.docs.iter().any(|d| d.id == doc_id && d.trashed) {
-                return false;
-            }
-            ws.docs.retain(|d| d.id != doc_id);
-            let rows_before = ws.folder_rows.len();
-            ws.folder_rows
-                .retain(|r| !(r.folder_type == "doc" && r.data == doc_id));
-            if ws.folder_rows.len() != rows_before {
-                ws.folder_revision += 1;
-            }
-            for col in &mut ws.collections {
-                col.doc_ids.retain(|id| id != doc_id);
-            }
-            ws.link_graph.replace_edges(doc_id, Vec::new(), u64::MAX);
+        let ws = self.active_workspace();
+        if ws.scope.workspace_id != ws_id || !ws.doc(doc_id).is_some_and(|d| d.trashed) {
+            return false;
         }
-
         self.pending_delete_target = None;
         self.close_sheet(now_ms);
-        {
-            let ws = self.active_workspace_mut();
-            let scope = ws.scope.clone();
+        self.forget_docs(&BTreeSet::from([doc_id.to_string()]), now_ms);
+        true
+    }
+
+    /// Remove `doc_ids` from the active workspace with their CRDT caches, folder links,
+    /// collection memberships, backlinks, and history entries, then navigate safely when the
+    /// open page or a pending delete confirmation referred to one of them.
+    pub(crate) fn forget_docs(&mut self, doc_ids: &BTreeSet<String>, now_ms: f64) {
+        if doc_ids.is_empty() {
+            return;
+        }
+        let pending_hit = self
+            .pending_delete_target
+            .as_ref()
+            .is_some_and(|(ws_id, id)| ws_id == self.active_workspace_id() && doc_ids.contains(id));
+        let ws = self.active_workspace_mut();
+        ws.docs_mut().retain(|d| !doc_ids.contains(&d.id));
+        for doc_id in doc_ids {
+            ws.remove_doc_crdt_update(doc_id);
+            ws.link_graph.replace_edges(doc_id, Vec::new(), u64::MAX);
+        }
+        let rows_before = ws.folder_rows.len();
+        ws.folder_rows
+            .retain(|r| !(r.folder_type == "doc" && doc_ids.contains(&r.data)));
+        if ws.folder_rows.len() != rows_before {
+            ws.folder_revision += 1;
+        }
+        for col in &mut ws.collections {
+            col.doc_ids.retain(|id| !doc_ids.contains(id));
+        }
+        ws.summary.doc_count = ws.active_doc_count();
+        let scope = ws.scope.clone();
+        for doc_id in doc_ids {
             ws.history
-                .remove_target(&scope, &NavTarget::Doc(doc_id.to_string()));
-            if ws.history.is_empty() {
-                ws.history.push(
-                    scope,
-                    NavTarget::AllDocs,
-                    Origin::Direct(DirectKind::AllDocs),
-                    None,
-                );
+                .remove_target(&scope, &NavTarget::Doc(doc_id.clone()));
+        }
+        if ws.history.is_empty() {
+            ws.history.push(
+                scope,
+                NavTarget::AllDocs,
+                Origin::Direct(DirectKind::AllDocs),
+                None,
+            );
+        }
+        if pending_hit {
+            self.pending_delete_target = None;
+            if self.active_sheet == MobileSheet::ConfirmDeleteDoc {
+                self.close_sheet(now_ms);
             }
         }
         self.sync_route_from_history();
-        true
     }
 
     /// Toggle `is_favorite` on a non-trashed document scoped to `(ws_id, doc_id)`.
@@ -275,7 +298,10 @@ impl MobileAppState {
         if ws.scope.workspace_id != ws_id {
             return false;
         }
-        let Some(doc) = ws.docs.iter_mut().find(|d| d.id == doc_id && !d.trashed) else {
+        if !ws.doc(doc_id).is_some_and(|d| !d.trashed) {
+            return false;
+        }
+        let Some(doc) = ws.doc_mut(doc_id) else {
             return false;
         };
         doc.is_favorite = !doc.is_favorite;
@@ -291,7 +317,10 @@ impl MobileAppState {
             if ws.scope.workspace_id != ws_id {
                 return false;
             }
-            let Some(doc) = ws.docs.iter_mut().find(|d| d.id == doc_id && !d.trashed) else {
+            if !ws.doc(doc_id).is_some_and(|d| !d.trashed) {
+                return false;
+            }
+            let Some(doc) = ws.doc_mut(doc_id) else {
                 return false;
             };
             doc.trashed = true;

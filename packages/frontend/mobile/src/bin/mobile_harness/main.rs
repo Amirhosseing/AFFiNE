@@ -2,7 +2,10 @@
 //! - `audit-matrix`: 5 viewports × 2 themes × 3 locales = 30 states × 6 routes
 //! - `fps-replay`: 60 / 120 / 24 / 7 fps byte-identical terminal `FrameSnapshot` replay
 //! - `gallery --out <dir>`: 7 offscreen PNGs (`390×844 @ 2x = 780×1688`) in `< 5s`
+//! - `scale-probe [--json <path>] [--png <dir>]`: 10 / 100 / 1,000-document frame costs and
+//!   work counters, or 1,000-document list PNGs
 
+mod scale;
 mod shell_gallery;
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
@@ -105,6 +108,11 @@ impl MobileSession {
         Ok(res)
     }
 
+    /// Draw one frame of the window when the view changed since the last one.
+    pub(crate) fn draw(&self) {
+        self.headless_win.request_frame();
+    }
+
     fn frame(&self) -> Result<FrameSnapshot> {
         self.headless_win.request_frame();
         self.app.update(|cx| {
@@ -185,7 +193,7 @@ fn current_seq(s: &MobileAppState) -> u64 {
     s.active_workspace().history.current().map_or(1, |e| e.seq)
 }
 
-fn open_doclink_multi(s: &mut MobileAppState) {
+pub(crate) fn open_doclink_multi(s: &mut MobileAppState) {
     s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
     let arch_seq = current_seq(s);
     s.open_doc(
@@ -581,181 +589,17 @@ fn run_fps_replay() -> Result<()> {
     Ok(())
 }
 
-fn run_gallery(out_dir: PathBuf) -> Result<()> {
-    std::fs::create_dir_all(&out_dir)?;
-
-    type ShotSetup = Box<dyn Fn(&mut MobileAppState)>;
-    let shots: Vec<(&str, MobileLocale, ThemeMode, ShotSetup)> = vec![
-        (
-            "mobile-home-light.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|_| {}),
-        ),
-        (
-            "mobile-explorer-light.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| s.switch_tab(MobileTab::Explorer, 0.0)),
-        ),
-        (
-            "mobile-page-breadcrumb-multi.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| s.open_doc("doc-arch", Origin::Direct(DirectKind::Home))),
-        ),
-        (
-            "mobile-location-trail-sheet.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| {
-                open_doclink_multi(s);
-                s.open_sheet(MobileSheet::LocationAndTrail, 0.0);
-                s.settle_animations(500.0);
-            }),
-        ),
-        (
-            "mobile-search-exact.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| s.switch_tab(MobileTab::Search, 0.0)),
-        ),
-        (
-            "mobile-settings-dark.png",
-            MobileLocale::En,
-            ThemeMode::Dark,
-            Box::new(|s| s.open_settings()),
-        ),
-        (
-            "mobile-page-rtl-ar.png",
-            MobileLocale::Ar,
-            ThemeMode::Light,
-            Box::new(|s| s.open_doc("doc-arch", Origin::Direct(DirectKind::Home))),
-        ),
-        (
-            "mobile-page-zh-hans.png",
-            MobileLocale::ZhHans,
-            ThemeMode::Light,
-            Box::new(open_doclink_multi),
-        ),
-        (
-            "mobile-page-doclink-multi-en.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(open_doclink_multi),
-        ),
-        (
-            "mobile-page-doclink-multi-ar.png",
-            MobileLocale::Ar,
-            ThemeMode::Light,
-            Box::new(open_doclink_multi),
-        ),
-        (
-            "mobile-page-blank-untitled.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| {
-                s.create_doc(None, 0.0);
-            }),
-        ),
-        (
-            "search-empty-no-results.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| {
-                s.switch_tab(MobileTab::Search, 0.0);
-                s.search_query = "NonexistentQuery".to_string();
-            }),
-        ),
-        (
-            "journals-today-and-other-day.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| {
-                s.switch_tab(MobileTab::Journals, 0.0);
-                s.select_journal_date("2026-11-26");
-            }),
-        ),
-        (
-            "trash-doc-actions.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| {
-                s.open_doc("doc-trash", Origin::Direct(DirectKind::AllDocs));
-            }),
-        ),
-        (
-            "trash-delete-confirm-sheet.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| {
-                s.open_doc("doc-trash", Origin::Direct(DirectKind::AllDocs));
-                let delete_id = format!(
-                    "mobile.page.trash_delete_btn.{}",
-                    affine_mobile::encode_scoped_doc_target("ws-mobile-rust", "doc-trash")
-                );
-                s.request_delete_doc_scoped("ws-mobile-rust", "doc-trash", Some(&delete_id), 0.0);
-                s.settle_animations(500.0);
-            }),
-        ),
-        (
-            "explorer-30-docs-scrolled.png",
-            MobileLocale::En,
-            ThemeMode::Light,
-            Box::new(|s| {
-                let docs = &mut s.active_workspace_mut().docs;
-                for i in 1..=30 {
-                    docs.push(affine_mobile::MobileDocRecord {
-                        id: format!("doc-bulk-{i}"),
-                        title: format!("Spec Document #{i:02}"),
-                        body_preview: format!("Body preview for document #{i:02}."),
-                        tags: Vec::new(),
-                        updated_at_ms: 1_764_000_000 + i as i64,
-                        is_favorite: false,
-                        trashed: false,
-                        journal_date: None,
-                        clock: 1,
-                        outgoing_edges: Vec::new(),
-                        blocks: Vec::new(),
-                    });
-                }
-                s.switch_tab(MobileTab::Explorer, 0.0);
-                s.explorer_scroll_y = 2000.0;
-            }),
-        ),
-    ];
-
-    // Reuse one HeadlessPlatform + GPU surface across all 390x844 shots.
-    let initial = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-25");
-    let session = start_session(390, 844, 2.0, initial)?;
-
-    for (filename, locale, theme, setup) in shots {
-        let mut next_state = seed_showcase_state(locale, theme, "2026-11-25");
-        setup(&mut next_state);
-        session.update_state(|s| *s = next_state)?;
-        let out_path = out_dir.join(filename);
-        let glyphs = session.render_png(&out_path)?;
-        println!(
-            "gallery: rendered {} (780x1688, {glyphs} glyphs)",
-            out_path.display()
-        );
-    }
-
-    shell_gallery::run_narrow_gallery(&out_dir, open_doclink_multi)?;
-    Ok(())
-}
-
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
         bail!(
-            "usage: mobile-harness <audit-matrix | fps-replay | gallery | shell-gallery --out <dir>>"
+            "usage: mobile-harness <audit-matrix | fps-replay | gallery | shell-gallery --out <dir> | scale-probe [--json <path>] [--png <dir>]>"
         );
     };
     match cmd.as_str() {
         "audit-matrix" => run_audit_matrix(),
         "fps-replay" => run_fps_replay(),
-        "gallery" => run_gallery(shell_gallery::parse_out_dir(
+        "gallery" => shell_gallery::run_gallery(shell_gallery::parse_out_dir(
             &mut args,
             "evidence/mobile-gallery",
         )?),
@@ -763,6 +607,16 @@ fn main() -> Result<()> {
             &mut args,
             "evidence/mobile-shell",
         )?),
+        "scale-probe" => {
+            let rest: Vec<String> = args.collect();
+            let value = |flag: &str| {
+                rest.iter()
+                    .position(|a| a == flag)
+                    .and_then(|i| rest.get(i + 1))
+                    .map(PathBuf::from)
+            };
+            scale::run_scale_probe(value("--json"), value("--png"))
+        }
         other => bail!("unknown subcommand `{other}`"),
     }
 }

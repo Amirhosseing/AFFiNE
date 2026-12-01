@@ -330,7 +330,7 @@ async fn tick_projects_interleaved_peer_and_shell_edits_to_the_same_page() {
         .create_and_open_document(&mut state, "Shared", None, 1_010)
         .unwrap();
     let id = doc.id.as_str();
-    let base = &state.active_workspace().doc_crdt_updates[id];
+    let base = &state.active_workspace().doc_crdt_updates()[id];
     let edit = |client, name: &str| {
         let mut page = PageDocSession::new(id, client).unwrap();
         page.apply_remote_update_v1(base).unwrap();
@@ -401,8 +401,7 @@ async fn tick_projects_interleaved_peer_and_shell_edits_to_the_same_page() {
                 drop(mounted);
                 view.state
                     .active_workspace_mut()
-                    .doc_crdt_updates
-                    .insert(id.to_string(), local);
+                    .set_doc_crdt_update(id, local);
             })
             .unwrap();
     });
@@ -424,7 +423,7 @@ async fn tick_projects_interleaved_peer_and_shell_edits_to_the_same_page() {
                 let projected = &view.state.doc_by_id(id).unwrap().blocks;
                 let mut editor_page = PageDocSession::new(id, 24).unwrap();
                 editor_page
-                    .apply_remote_update_v1(&view.state.active_workspace().doc_crdt_updates[id])
+                    .apply_remote_update_v1(&view.state.active_workspace().doc_crdt_updates()[id])
                     .unwrap();
                 let editor = editor_page.read_page_snapshot().unwrap();
                 for block in ["local-A", "peer-B"] {

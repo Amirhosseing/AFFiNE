@@ -7,11 +7,11 @@ use ui::{
 };
 use ui_kit::LogicalStyled;
 
-use crate::{a11y::derive_explorer_doc_origin, state::MobileAppState, strings::MobileStrings};
+use crate::{a11y::derive_explorer_doc_origin, strings::MobileStrings};
 
 use super::{
     A11yBoundsMap, CHEVRON_LEFT_SVG, MobileFlexExt, MobilePalette, MobileShellView, PLUS_ICON_SVG,
-    a11y_bounds_probe,
+    a11y_bounds_probe, row_dir,
 };
 
 #[derive(Clone, Copy)]
@@ -20,15 +20,6 @@ pub(super) struct ExplorerEnv<'a> {
     pub dir: Direction,
     pub strings: &'static MobileStrings,
     pub a11y_bounds: &'a A11yBoundsMap,
-}
-
-pub(super) fn row_dir(dir: Direction) -> ui::Div {
-    let d = div().flex().flex_row().items_center();
-    if dir.is_rtl() {
-        d.dir_rtl()
-    } else {
-        d.dir_ltr()
-    }
 }
 
 pub(super) fn new_doc_button(
@@ -69,7 +60,7 @@ pub(super) fn new_doc_button(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn explorer_doc_row(
-    ws_id: &str,
+    row_id: String,
     doc_id: String,
     doc_title: String,
     row_h: f32,
@@ -79,10 +70,6 @@ pub(super) fn explorer_doc_row(
     cx: &mut Context<MobileShellView>,
 ) -> impl IntoElement {
     let (palette, dir) = (env.palette, env.dir);
-    let row_id = format!(
-        "mobile.explorer.doc.{}",
-        crate::encode_scoped_doc_target(ws_id, &doc_id)
-    );
     let mut row = row_dir(dir)
         .id(row_id.clone())
         .relative()
@@ -316,194 +303,4 @@ pub(super) fn explorer_compact_meta_cell(
         };
     }
     cell
-}
-
-pub(super) fn render_collection_drilldown(
-    state: &mut MobileAppState,
-    col_id: &str,
-    viewport_h: f32,
-    env: ExplorerEnv<'_>,
-    cx: &mut Context<MobileShellView>,
-) -> impl IntoElement {
-    let locale = state.locale();
-    let ws_id = state.active_workspace_id().to_string();
-    let col = state
-        .active_workspace()
-        .collections
-        .iter()
-        .find(|c| c.id == col_id);
-    let title = col
-        .map(|c| c.name.clone())
-        .unwrap_or_else(|| env.strings.collections.to_string());
-    let docs: Vec<(String, String)> = match col {
-        Some(c) => state
-            .active_workspace()
-            .docs
-            .iter()
-            .filter(|d| !d.trashed && c.doc_ids.iter().any(|id| id == &d.id))
-            .map(|d| (d.id.clone(), d.display_title(locale)))
-            .collect(),
-        None => Vec::new(),
-    };
-    render_doc_list_drilldown(
-        state,
-        ws_id,
-        title,
-        NavTarget::Collection(String::new()),
-        env.strings.collections.to_string(),
-        docs,
-        viewport_h,
-        env,
-        cx,
-    )
-}
-
-pub(super) fn render_tag_drilldown(
-    state: &mut MobileAppState,
-    tag_id: &str,
-    viewport_h: f32,
-    env: ExplorerEnv<'_>,
-    cx: &mut Context<MobileShellView>,
-) -> impl IntoElement {
-    let locale = state.locale();
-    let ws_id = state.active_workspace_id().to_string();
-    let title = state
-        .active_workspace()
-        .tags
-        .iter()
-        .find(|(id, _)| id == tag_id)
-        .map(|(_, name)| format!("#{name}"))
-        .unwrap_or_else(|| format!("#{tag_id}"));
-    let docs: Vec<(String, String)> = state
-        .active_workspace()
-        .docs
-        .iter()
-        .filter(|d| !d.trashed && d.tags.iter().any(|t| t == tag_id))
-        .map(|d| (d.id.clone(), d.display_title(locale)))
-        .collect();
-    render_doc_list_drilldown(
-        state,
-        ws_id,
-        title,
-        NavTarget::Tag(String::new()),
-        env.strings.tags.to_string(),
-        docs,
-        viewport_h,
-        env,
-        cx,
-    )
-}
-
-pub(super) fn render_trash_drilldown(
-    state: &mut MobileAppState,
-    viewport_h: f32,
-    env: ExplorerEnv<'_>,
-    cx: &mut Context<MobileShellView>,
-) -> impl IntoElement {
-    let locale = state.locale();
-    let ws_id = state.active_workspace_id().to_string();
-    let docs: Vec<(String, String)> = state
-        .active_workspace()
-        .docs
-        .iter()
-        .filter(|d| d.trashed)
-        .map(|d| (d.id.clone(), d.display_title(locale)))
-        .collect();
-    render_doc_list_drilldown(
-        state,
-        ws_id,
-        env.strings.trash.to_string(),
-        NavTarget::AllDocs,
-        env.strings.tab_explorer.to_string(),
-        docs,
-        viewport_h,
-        env,
-        cx,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_doc_list_drilldown(
-    state: &mut MobileAppState,
-    ws_id: String,
-    title: String,
-    parent_target: NavTarget,
-    back_label: String,
-    docs: Vec<(String, String)>,
-    viewport_h: f32,
-    env: ExplorerEnv<'_>,
-    cx: &mut Context<MobileShellView>,
-) -> impl IntoElement {
-    let palette = env.palette;
-    let avail_h = (viewport_h - 56.0 - 64.0).max(44.0);
-    let content_h = 32.0 + (docs.len() as f32) * 46.0 + 2.0;
-    let max_scroll = (content_h - avail_h).max(0.0);
-    state.explorer_scroll_y = state.explorer_scroll_y.clamp(0.0, max_scroll);
-    let scroll_y = state.explorer_scroll_y;
-
-    let inner: ui::AnyElement = if docs.is_empty() {
-        let empty_text = if title == env.strings.trash {
-            env.strings.empty_trash_label
-        } else {
-            env.strings.empty_list_label
-        };
-        div()
-            .w_full()
-            .p(px(16.0))
-            .child(
-                div()
-                    .w_full()
-                    .p(px(16.0))
-                    .rounded(px(12.0))
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .text_size(px(13.0))
-                    .text_color(palette.text_secondary)
-                    .align_start_for(env.dir)
-                    .child(empty_text),
-            )
-            .into_any_element()
-    } else {
-        let mut list = div()
-            .w_full()
-            .rounded(px(12.0))
-            .bg(palette.bg_surface)
-            .border_1()
-            .border_color(palette.border)
-            .flex()
-            .flex_col()
-            .overflow_hidden();
-
-        for (idx, (doc_id, doc_title)) in docs.into_iter().enumerate() {
-            let top = 17.0 + (idx as f32) * 46.0 - scroll_y;
-            let row_vis = top >= -1.0 && top + 46.0 <= avail_h + 1.0;
-            list = list.child(explorer_doc_row(
-                &ws_id,
-                doc_id,
-                doc_title,
-                46.0,
-                idx > 0,
-                row_vis,
-                env,
-                cx,
-            ));
-        }
-        div().w_full().p(px(16.0)).child(list).into_any_element()
-    };
-
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(drilldown_header(
-            title,
-            parent_target,
-            back_label,
-            None,
-            env,
-            cx,
-        ))
-        .child(explorer_scroll_viewport(scroll_y, max_scroll, inner, cx))
 }

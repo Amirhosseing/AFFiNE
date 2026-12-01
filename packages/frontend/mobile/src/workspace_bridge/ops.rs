@@ -69,12 +69,7 @@ impl MobileWorkspaceBridge {
     ) -> ClientResult<bool> {
         self.sync_from_state(state, now_ms)?;
         let changed = self.session.rename_document(doc_id, new_title, now_ms)?;
-        if let Some(doc) = state
-            .active_workspace_mut()
-            .docs
-            .iter_mut()
-            .find(|d| d.id == doc_id)
-        {
+        if let Some(doc) = state.active_workspace_mut().doc_mut(doc_id) {
             doc.title = new_title.to_string();
         }
         self.sync_into_state(state, now_ms);
@@ -91,7 +86,7 @@ impl MobileWorkspaceBridge {
     ) -> ClientResult<String> {
         if let Some(existing_id) = state
             .active_workspace()
-            .docs
+            .docs()
             .iter()
             .find(|d| !d.trashed && d.journal_date.as_deref() == Some(date))
             .map(|d| d.id.clone())
@@ -102,7 +97,7 @@ impl MobileWorkspaceBridge {
         }
         if let Some(trashed_id) = state
             .active_workspace()
-            .docs
+            .docs()
             .iter()
             .find(|d| d.trashed && d.journal_date.as_deref() == Some(date))
             .map(|d| d.id.clone())
@@ -119,12 +114,7 @@ impl MobileWorkspaceBridge {
         let doc_id = summary.id.as_str().to_string();
         self.session.enqueue_pending_persist_updates(pending);
         self.session.set_doc_journal_date(&doc_id, date, now_ms)?;
-        if let Some(doc) = state
-            .active_workspace_mut()
-            .docs
-            .iter_mut()
-            .find(|d| d.id == doc_id)
-        {
+        if let Some(doc) = state.active_workspace_mut().doc_mut(&doc_id) {
             doc.journal_date = Some(date.to_string());
         }
         state.open_doc(&doc_id, Origin::Journal);
@@ -146,11 +136,8 @@ impl MobileWorkspaceBridge {
         let next = !self.session.is_doc_favorite(doc_id);
         let changed = self.session.set_doc_favorite(doc_id, next, now_ms)?;
         if changed
-            && let Some(doc) = state
-                .active_workspace_mut()
-                .docs
-                .iter_mut()
-                .find(|d| d.id == doc_id && !d.trashed)
+            && state.doc_by_id(doc_id).is_some_and(|d| !d.trashed)
+            && let Some(doc) = state.active_workspace_mut().doc_mut(doc_id)
         {
             doc.is_favorite = next;
             doc.clock += 1;
@@ -250,7 +237,7 @@ impl MobileWorkspaceBridge {
             .workspace_store
             .iter()
             .find(|w| w.scope.workspace_id == ws_id)
-            .and_then(|w| w.docs.iter().find(|d| d.id == doc_id))
+            .and_then(|w| w.doc(doc_id))
             .is_some_and(|d| !d.trashed);
         if !is_active_untrashed {
             return Ok(false);
@@ -277,7 +264,7 @@ impl MobileWorkspaceBridge {
             .workspace_store
             .iter()
             .find(|w| w.scope.workspace_id == ws_id)
-            .and_then(|w| w.docs.iter().find(|d| d.id == doc_id))
+            .and_then(|w| w.doc(doc_id))
             .is_some_and(|d| d.trashed);
         if !is_trashed {
             return Ok(false);
@@ -285,16 +272,7 @@ impl MobileWorkspaceBridge {
         let _ = self.session.delete_document_permanently(doc_id, now_ms)?;
         let deleted = state.delete_doc_permanently_scoped(ws_id, doc_id, now_ms as f64);
         if deleted {
-            if let Some(ws) = state
-                .workspace_store
-                .iter_mut()
-                .find(|w| w.scope.workspace_id == ws_id)
-            {
-                ws.doc_crdt_updates.remove(doc_id);
-            }
-            self.synced_state_update_hash.remove(doc_id);
-            self.synced_state_title.remove(doc_id);
-            self.projected_session_rev.remove(doc_id);
+            self.forget_bridged_docs([&doc_id.to_string()]);
         }
         Ok(deleted)
     }
@@ -311,7 +289,7 @@ impl MobileWorkspaceBridge {
             .workspace_store
             .iter()
             .find(|w| w.scope.workspace_id == ws_id)
-            .and_then(|w| w.docs.iter().find(|d| d.id == doc_id))
+            .and_then(|w| w.doc(doc_id))
             .is_some_and(|d| d.trashed);
         if already_trashed {
             self.delete_document_permanently(state, ws_id, doc_id, now_ms)
