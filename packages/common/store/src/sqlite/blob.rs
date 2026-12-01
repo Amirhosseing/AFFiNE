@@ -28,15 +28,19 @@ impl SqliteDocStorage {
     }
 
     /// Insert or replace a blob and clear any previous soft-delete timestamp.
+    ///
+    /// The owned fields move into the query arguments. A borrowed bind would copy the payload.
     pub async fn set_blob(&self, blob: SetBlob) -> StoreResult<()> {
+        let SetBlob { key, data, mime } = blob;
+        let size = data.len() as i64;
         sqlx::query(
             "INSERT INTO blobs (key, data, mime, size) VALUES ($1, $2, $3, $4) \
              ON CONFLICT(key) DO UPDATE SET data = $2, mime = $3, size = $4, deleted_at = NULL;",
         )
-        .bind(&blob.key)
-        .bind(&blob.data)
-        .bind(&blob.mime)
-        .bind(blob.data.len() as i64)
+        .bind(key)
+        .bind(data)
+        .bind(mime)
+        .bind(size)
         .execute(&self.pool)
         .await?;
 
