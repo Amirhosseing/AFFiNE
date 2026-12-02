@@ -2,11 +2,13 @@
 
 use std::rc::Rc;
 
+use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
     App, BoxShadow, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
     RenderOnce, SharedString, StatefulInteractiveElement, Styled, ViewElement, Window, div, hsla,
     px,
 };
+use ui_kit::VirtualList;
 
 use crate::{
     DesktopFlexExt, DesktopPalette,
@@ -18,17 +20,35 @@ use crate::{
 const ROW_HEIGHT: f32 = 24.0;
 const TICK_HEIGHT: f32 = 16.0;
 const PANEL_PADDING: f32 = 8.0;
-const RAIL_WIDTH: f32 = 36.0;
+const PANEL_WIDTH: f32 = 200.0;
+/// Rows mounted above and below the visible part of the heading list.
+const OVERSCAN_ROWS: f32 = 2.0;
+/// Width of the tick column, equal to the widest tick.
+const RAIL_WIDTH: f32 = 24.0;
+/// Distance from the pane edge to the tick column (`right: 22px` in Web).
+const RAIL_INSET: f32 = 22.0;
+/// Distance from the top of the pane body to the rail (`top: 256px - 52px` in Web).
+const RAIL_TOP: f32 = 204.0;
+/// Space that the rail keeps free below it (`max-height: calc(100% - 204px - 76px)` in Web).
+const RAIL_BOTTOM: f32 = 76.0;
+/// Distance that the open panel moves away from the ticks (`translateX(-10px)` in Web).
+const PANEL_SHIFT: f32 = 10.0;
+/// Panes at or below this width show no outline rail (`width <= 640px` in Web).
+pub(super) const HIDDEN_MAX_PANE_WIDTH: f32 = 640.0;
 
 pub(crate) fn render_outline_rail(
     pane: PaneId,
     doc: &str,
     store: &DesktopDocStore,
+    width: f32,
     height: f32,
     palette: DesktopPalette,
     cx: &Context<DesktopShellView>,
 ) -> Option<impl IntoElement + use<>> {
-    if height < ROW_HEIGHT + 2.0 * PANEL_PADDING + 2.0 || store.get_doc(doc).is_none() {
+    if width <= HIDDEN_MAX_PANE_WIDTH
+        || height - RAIL_TOP - RAIL_BOTTOM < ROW_HEIGHT + 2.0 * PANEL_PADDING + 2.0
+        || store.get_doc(doc).is_none()
+    {
         return None;
     }
     Some(ViewElement::new(OutlineRail {
@@ -36,7 +56,7 @@ pub(crate) fn render_outline_rail(
         workspace: store.active_workspace().id.clone(),
         pane,
         doc: doc.to_owned(),
-        height,
+        height: height - RAIL_TOP - RAIL_BOTTOM,
         palette,
     }))
 }
@@ -54,6 +74,7 @@ struct OutlineRail {
     workspace: String,
     pane: PaneId,
     doc: String,
+    /// Maximum height of the rail and of its open panel.
     height: f32,
     palette: DesktopPalette,
 }
@@ -114,7 +135,7 @@ impl RenderOnce for OutlineRail {
             .occlude()
             .snapshot(format_args!("desktop.outline.rail.{}", self.pane), None)
             .flex()
-            .items_center();
+            .items_start();
         rail.interactivity().on_hover(move |inside, _, app| {
             hovered.update(app, |hovered, cx| {
                 *hovered = *inside;
@@ -131,8 +152,9 @@ impl RenderOnce for OutlineRail {
                     format_args!("desktop.outline.rail.panel.{}", self.pane),
                     None,
                 )
-                .w(px(200.0))
+                .w(px(PANEL_WIDTH))
                 .p(px(PANEL_PADDING))
+                .pr(px(PANEL_PADDING / 2.0))
                 .flex()
                 .flex_col()
                 .rounded(px(8.0))
@@ -146,10 +168,28 @@ impl RenderOnce for OutlineRail {
                     .collect(),
                 );
 
-            let content_height = headings.len() as f32 * ROW_HEIGHT;
-            let max_list_height = (self.height - 2.0 * PANEL_PADDING - 2.0).min(384.0);
-            let mut rows = div().flex().flex_col().w_full();
-            for heading in headings.iter() {
+            let list = VirtualList::fixed(headings.len(), ROW_HEIGHT);
+            let list_height = list
+                .total_height()
+                .min(self.height - 2.0 * PANEL_PADDING - 2.0);
+            let max_scroll = list.total_height() - list_height;
+            let scroll = window.use_keyed_state(
+                format!(
+                    "desktop.outline.rail.scroll.{}/{}/{}",
+                    self.workspace, self.pane, self.doc
+                ),
+                app,
+                |_, _| 0.0_f32,
+            );
+            let offset = ScrollAxis::new(*scroll.read(app), max_scroll).offset;
+            let slice = list.window(list_height, offset, OVERSCAN_ROWS * ROW_HEIGHT);
+            let mut rows = div()
+                .relative()
+                .top(px(slice.leading_spacer - offset))
+                .flex()
+                .flex_col()
+                .w_full();
+            for heading in &headings[slice.visible_range] {
                 let shell = self.shell.clone();
                 let workspace = self.workspace.clone();
                 let doc = self.doc.clone();
@@ -197,30 +237,34 @@ impl RenderOnce for OutlineRail {
                 row.style().justify_content = Some(ui::JustifyContent::FlexStart);
                 rows = rows.child(row);
             }
-            let panel = if content_height > max_list_height {
-                panel.child(div().h(px(max_list_height)).flex().flex_col().child(
-                    super::vertical_scroll(
-                        format!(
-                            "desktop.outline.rail.scroll.{}/{}/{}",
-                            self.workspace, self.pane, self.doc
-                        ),
-                        rows,
-                    ),
-                ))
-            } else {
-                panel.child(rows)
-            };
+            let panel = panel.child(
+                div()
+                    .id("desktop.outline.rail.list")
+                    .h(px(list_height))
+                    .w_full()
+                    .overflow_hidden()
+                    .on_scroll(move |event, _, app| {
+                        scroll.update(app, |offset, cx| {
+                            let (_, dy) = wheel_delta(event, 0.0);
+                            let mut axis = ScrollAxis::new(*offset, max_scroll);
+                            if axis.apply(dy) {
+                                *offset = axis.offset;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(rows),
+            );
             div()
                 .flex()
-                .items_center()
+                .items_start()
                 .child(panel)
-                .child(div().w(px(RAIL_WIDTH)))
+                .child(div().w(px(PANEL_SHIFT)))
         } else {
-            let mut ticks = div().w(px(RAIL_WIDTH)).pr(px(4.0)).flex().flex_col();
+            let mut ticks = div().w(px(RAIL_WIDTH)).flex().flex_col();
             ticks.style().align_items = Some(ui::AlignItems::FlexEnd);
-            let tick_limit = ((self.height - 2.0 * PANEL_PADDING) / TICK_HEIGHT)
-                .floor()
-                .clamp(1.0, 16.0) as usize;
+            let tick_limit = (self.height / TICK_HEIGHT).floor().clamp(1.0, 16.0) as usize;
             ticks.children(headings.iter().take(tick_limit).map(|heading| {
                 let width = 24.0 - 4.0 * f32::from(heading.level.clamp(1, 3) - 1);
                 div().h(px(TICK_HEIGHT)).flex().items_center().child(
@@ -236,12 +280,8 @@ impl RenderOnce for OutlineRail {
 
         div()
             .absolute()
-            .top_0()
-            .bottom(px(0.0))
-            .right(px(8.0))
-            .flex()
-            .flex_col()
-            .justify_center()
+            .top(px(RAIL_TOP))
+            .right(px(RAIL_INSET))
             .child(rail.child(content))
             .into_any_element()
     }

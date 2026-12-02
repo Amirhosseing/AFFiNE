@@ -693,13 +693,17 @@ fn page_outline_rail_scrolls_to_the_last_heading_over_an_inline_reference() {
         px(rail_bounds.x + rail_bounds.width * 0.5),
         px(rail_bounds.y + rail_bounds.height * 0.5),
     );
+    move_to(rail_center);
+    let panel_bounds = bounds(&panel).unwrap();
+    // The 580 px window leaves a list shorter than the headings, so the list scrolls.
+    assert!(panel_bounds.height < 18.0 * 24.0);
+    // Align the reference with the last row of the list at its bottom limit:
+    // 1 px border, 8 px padding, and half of the 24 px row above the panel bottom.
+    let last_row_center = px(panel_bounds.y + panel_bounds.height - 21.0);
     let editor_position = point(px(680.0), rail_center.y);
-    // Align the reference with the last row of the 384 px list at its bottom limit.
     move_to(editor_position);
-    scroll(
-        editor_position,
-        rail_center.y + px(180.0) - chip_bounds().center().y,
-    );
+    assert!(bounds(&panel).is_none());
+    scroll(editor_position, last_row_center - chip_bounds().center().y);
 
     move_to(rail_center);
     let panel_bounds = bounds(&panel).unwrap();

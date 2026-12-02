@@ -80,10 +80,18 @@ pub(crate) fn render_pane_content(
                     .into_any_element();
             };
 
-            let outline_rail = (show_outline_rail
-                && pane_width >= 640.0
-                && pane.active_mode() == DocViewMode::Page)
-                .then(|| render_outline_rail(pane.id, &doc_id, store, pane_height, palette, cx))
+            let outline_rail = (show_outline_rail && pane.active_mode() == DocViewMode::Page)
+                .then(|| {
+                    render_outline_rail(
+                        pane.id,
+                        &doc_id,
+                        store,
+                        pane_width,
+                        pane_height,
+                        palette,
+                        cx,
+                    )
+                })
                 .flatten();
             div()
                 .relative()
