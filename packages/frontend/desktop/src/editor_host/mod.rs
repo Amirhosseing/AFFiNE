@@ -182,6 +182,8 @@ impl DesktopEditorHost {
         }
         self.syncing = true;
         let mut changed = false;
+        self.workspace_blobs
+            .retain(|id, _| store.workspaces.iter().any(|workspace| &workspace.id == id));
 
         let workspace_id = &store.active_workspace().id;
         let directory = if let Some(directory) = self.directories.get_mut(workspace_id) {
@@ -205,6 +207,14 @@ impl DesktopEditorHost {
             .values_mut()
             .chain(self.peek_editor.iter_mut())
         {
+            if !store
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.id == mounted.workspace_id)
+            {
+                mounted.blob_cursor = 0;
+                continue;
+            }
             let doc = mounted.entity.read(cx).document();
             // Each mounted view starts with the workspace prefix. Only scan its map when
             // an upload or paste has added a source since the last broadcast.
@@ -225,13 +235,17 @@ impl DesktopEditorHost {
                             .push((source.clone(), bytes.clone()));
                     }
                 }
+                // Stop at the first blob from another pane that this editor needs.
+                mounted.blob_cursor += workspace_blobs.entries[mounted.blob_cursor..]
+                    .iter()
+                    .take_while(|(source, _)| doc.blobs.contains_key(source))
+                    .count();
             }
             if &mounted.workspace_id != workspace_id {
                 continue;
             }
-            let doc_id = mounted.doc_id.clone();
             let prev_sv = &mounted.last_seen_view_sv;
-            let (view_rev, next_sv, maybe_update) = doc.workspace.page(&doc_id).map_or(
+            let (view_rev, next_sv, maybe_update) = doc.workspace.page(&mounted.doc_id).map_or(
                 (mounted.last_seen_view_rev, None, None),
                 |page| {
                     let rev = page.revision();
@@ -254,7 +268,7 @@ impl DesktopEditorHost {
                     mounted.last_seen_view_sv = sv;
                 }
                 if !bytes.is_empty() && bytes.as_slice() != [0, 0] {
-                    dirty_updates.push((doc_id, bytes));
+                    dirty_updates.push((mounted.doc_id.clone(), bytes));
                 }
             }
         }
@@ -724,6 +738,75 @@ pub(crate) mod tests {
         let wh = handle_cell.borrow_mut().take().unwrap();
         let hw = platform.windows().into_iter().next().unwrap();
         (platform, app, wh, hw)
+    }
+
+    #[test]
+    fn blob_sync_skips_the_source_reaches_a_peer_and_resets_removed_workspace_cursors() {
+        use super::{DesktopEditorHost, PlaygroundMode};
+        use std::sync::Arc;
+
+        let state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+        let (_, app, wh, _) = open_test_shell(state, 1280, 680);
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                let store = &mut shell.state_mut().store;
+                let workspace_id = store.active_workspace().id.clone();
+                let mut host = DesktopEditorHost::new();
+                let mut mount = |host: &mut DesktopEditorHost| {
+                    host.mount_editor(
+                        None,
+                        "doc-arch",
+                        PlaygroundMode::Page,
+                        ThemeMode::Light,
+                        640.0,
+                        680.0,
+                        store,
+                        cx,
+                    )
+                    .unwrap()
+                };
+                let source = mount(&mut host);
+                let peer = mount(&mut host);
+                let source_view = source.entity.clone();
+                let peer_view = peer.entity.clone();
+                host.pane_editors.insert(0, source);
+
+                let bytes = Arc::new(vec![1, 2, 3]);
+                source_view.update(cx, |view, cx| {
+                    view.edit_document(cx, |doc| {
+                        doc.blobs.insert("upload".into(), bytes.clone());
+                    });
+                });
+                assert!(!host.sync_all(store, cx));
+                assert_eq!(host.pane_editors[&0].blob_cursor, 1);
+                assert_eq!(host.workspace_blobs[&workspace_id].entries.len(), 1);
+
+                host.peek_editor = Some(peer);
+                assert!(host.sync_all(store, cx));
+                assert!(Arc::ptr_eq(
+                    &peer_view.read(cx).document().blobs["upload"],
+                    &bytes,
+                ));
+                assert!(!host.sync_all(store, cx));
+
+                let removed = "removed-workspace";
+                let cache = host.workspace_blobs.remove(&workspace_id).unwrap();
+                host.workspace_blobs.insert(removed.into(), cache);
+                host.pane_editors.get_mut(&0).unwrap().workspace_id = removed.into();
+                host.peek_editor = None;
+                assert!(!host.sync_all(store, cx));
+                assert!(!host.workspace_blobs.contains_key(removed));
+                assert_eq!(host.pane_editors[&0].blob_cursor, 0);
+
+                let mut restored = store.active_workspace().clone();
+                restored.id = removed.into();
+                store.workspaces.push(restored);
+                assert!(!host.sync_all(store, cx));
+                assert_eq!(host.pane_editors[&0].blob_cursor, 1);
+                assert_eq!(host.workspace_blobs[removed].entries.len(), 1);
+            })
+            .unwrap();
+        });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

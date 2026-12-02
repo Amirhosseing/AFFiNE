@@ -38,9 +38,12 @@ impl SearchLine {
             underline: None,
             strikethrough: None,
         };
-        let line = window
-            .text_system()
-            .shape_line(text, px(18.0), &[run], None);
+        let line = window.text_system().shape_line(
+            text,
+            px(ui_tokens::TYPOGRAPHY.font_h6_px),
+            &[run],
+            None,
+        );
         let caret_x = line.x_for_index(utf16_to_byte(&line.text, caret));
         let room = (bounds.size.width - px(1.0)).max(px(0.0));
         let scroll = (caret_x - room).max(px(0.0));
@@ -147,12 +150,12 @@ impl DesktopShellView {
             }
             return true;
         }
-        if !self.quick_search_focus.is_focused(window) {
+        let refocus = !self.quick_search_focus.is_focused(window);
+        if refocus {
             window.focus(&self.quick_search_focus, cx);
-            return true;
         }
         if self.search_input.composing() {
-            return false;
+            return refocus;
         }
 
         match key {
@@ -191,13 +194,20 @@ impl DesktopShellView {
                     }
                 }
             }
-            "v" if command => return false,
+            "v" if command => return refocus,
             _ => {
                 if self
                     .search_input
                     .key(key, modifiers.shift, command)
                     .is_some()
                 {
+                    self.search_input_changed(window, cx);
+                } else if refocus
+                    && !command
+                    && let Some(text) = &event.keystroke.key_char
+                {
+                    // The previous editor owns the input handler until the next draw.
+                    self.search_input.replace(None, text);
                     self.search_input_changed(window, cx);
                 } else {
                     return event.keystroke.key_char.is_none() || command;
@@ -504,6 +514,33 @@ mod tests {
         }
 
         app.input(|handler| handler.replace_text_in_range(Some(0..6), "ab中文cd"));
+        // The caret must follow the 18 px text that the Quick Search modal paints.
+        let advance = app.input(|handler| {
+            let start = handler.bounds_for_range(0..0).expect("first caret");
+            let end = handler.bounds_for_range(6..6).expect("last caret");
+            end.origin.x - start.origin.x
+        });
+        let painted = app.shell(|_, window, _| {
+            let mut font = ui::font(ui_tokens::FONT_SANS);
+            font.fallbacks = Some(blocksuite_editor::default_font_fallbacks());
+            let text = SharedString::from("ab中文cd");
+            let run = TextRun {
+                len: text.len(),
+                font,
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_line(text, px(18.0), &[run], None)
+                .width
+        });
+        assert!(
+            (advance - painted).abs() <= px(0.001),
+            "expected 18 px caret advance {painted:?}, got {advance:?}"
+        );
         let middle = app.input(|handler| handler.bounds_for_range(3..3).expect("CJK caret"));
         app.window.simulate_click(middle.center());
         app.input(|handler| {

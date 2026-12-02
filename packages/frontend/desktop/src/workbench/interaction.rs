@@ -224,10 +224,12 @@ pub(super) fn close_tab_button(
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement + use<> {
-    let id = format!("desktop.pane.{pane}.tab.{tab}.close");
     div()
-        .id(ui::SharedString::from(id.clone()))
-        .snapshot(id, Some("desktop.workbench"))
+        .id(("close-tab", ((pane as u64) << 32) | tab as u64))
+        .snapshot(
+            ui::snap_id!("desktop.pane.{pane}.tab.{tab}.close"),
+            Some("desktop.workbench"),
+        )
         .w(px(24.0))
         .h(px(24.0))
         .flex_shrink(0.0)

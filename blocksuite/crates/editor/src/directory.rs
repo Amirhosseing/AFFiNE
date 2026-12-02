@@ -229,6 +229,26 @@ pub trait WorkspaceDocDirectory {
     }
 }
 
+/// Lowercase query shared by all fields in one search.
+pub struct PreparedQuery {
+    lower: String,
+    units: Vec<u16>,
+    scalar_count: usize,
+}
+
+impl PreparedQuery {
+    pub fn new(query: &str) -> Self {
+        let lower = query.to_lowercase();
+        let units = lower.encode_utf16().collect();
+        let scalar_count = lower.chars().count();
+        Self {
+            lower,
+            units,
+            scalar_count,
+        }
+    }
+}
+
 /// Pure-Rust contiguous substring matcher returning `(score, utf16_highlights)`.
 ///
 /// Uses full-string `str::to_lowercase()` (context-aware Unicode `Final_Sigma` folding) and
@@ -239,80 +259,86 @@ pub fn match_exact_substring_utf16(
     title: &str,
     query: &str,
 ) -> Option<(f64, Vec<Utf16HighlightSpan>)> {
-    if query.is_empty() {
-        return Some((0.0, Vec::new()));
-    }
+    PreparedQuery::new(query).match_utf16(title)
+}
 
-    // Full-string `str::to_lowercase()` applies Unicode SpecialCasing context rules
-    // (including Greek `Final_Sigma`: `"ΟΣ" -> "ος"` vs `"ΟΣΑ" -> "οσα"`). Every scalar
-    // produces the same number of chars as `ch.to_lowercase().count()` (`'Σ'` always
-    // maps to 1 char, either `'σ'` or `'ς'`), letting us track exact UTF-16 ranges.
-    let lower_title = title.to_lowercase();
-    let mut lower_iter = lower_title.chars();
-    let mut hay_chars: Vec<char> = Vec::with_capacity(lower_title.len());
-    let mut hay_utf16_ranges: Vec<(usize, usize)> = Vec::with_capacity(lower_title.len());
-    let mut utf16_cursor = 0usize;
-    for ch in title.chars() {
-        let ch_utf16_len = ch.len_utf16();
-        let start_u16 = utf16_cursor;
-        let end_u16 = utf16_cursor + ch_utf16_len;
-        let folded_count = ch.to_lowercase().count();
-        for _ in 0..folded_count {
-            if let Some(lower) = lower_iter.next() {
-                hay_chars.push(lower);
-                hay_utf16_ranges.push((start_u16, end_u16));
-            }
+impl PreparedQuery {
+    pub fn match_utf16(&self, title: &str) -> Option<(f64, Vec<Utf16HighlightSpan>)> {
+        if self.lower.is_empty() {
+            return Some((0.0, Vec::new()));
         }
-        utf16_cursor = end_u16;
-    }
 
-    let needle_chars: Vec<char> = query.to_lowercase().chars().collect();
-    let n = needle_chars.len();
-    let h = hay_chars.len();
-    if n == 0 {
-        return Some((0.0, Vec::new()));
-    }
-    if n > h {
-        return None;
-    }
+        let lower_title = title.to_lowercase();
+        if !lower_title.contains(self.lower.as_str()) {
+            return None;
+        }
 
-    let mut spans = Vec::new();
-    let mut i = 0usize;
-    while i + n <= h {
-        let at_start_boundary = i == 0 || hay_utf16_ranges[i - 1] != hay_utf16_ranges[i];
-        let at_end_boundary = i + n == h || hay_utf16_ranges[i + n - 1] != hay_utf16_ranges[i + n];
-        if at_start_boundary && at_end_boundary && hay_chars[i..i + n] == needle_chars[..] {
-            let start = hay_utf16_ranges[i].0;
-            let end = hay_utf16_ranges[i + n - 1].1;
-            if let Some(last) = spans.last_mut() {
-                let last: &mut Utf16HighlightSpan = last;
-                if start <= last.end {
-                    last.end = last.end.max(end);
+        // Full-string `str::to_lowercase()` applies Unicode SpecialCasing context rules
+        // (including Greek `Final_Sigma`: `"ΟΣ" -> "ος"` vs `"ΟΣΑ" -> "οσα"`). Every scalar
+        // produces the same number of chars as `ch.to_lowercase().count()` (`'Σ'` always
+        // maps to 1 char, either `'σ'` or `'ς'`), letting us track exact UTF-16 ranges.
+        let mut lower_iter = lower_title.chars();
+        let hay_units: Vec<u16> = lower_title.encode_utf16().collect();
+        let mut hay_utf16_ranges: Vec<(usize, usize)> = Vec::with_capacity(hay_units.len());
+        let mut utf16_cursor = 0usize;
+        let mut scalar_count = 0;
+        for ch in title.chars() {
+            let ch_utf16_len = ch.len_utf16();
+            let start_u16 = utf16_cursor;
+            let end_u16 = utf16_cursor + ch_utf16_len;
+            let folded_count = ch.to_lowercase().count();
+            for _ in 0..folded_count {
+                if let Some(lower) = lower_iter.next() {
+                    scalar_count += 1;
+                    hay_utf16_ranges
+                        .extend(std::iter::repeat_n((start_u16, end_u16), lower.len_utf16()));
+                }
+            }
+            utf16_cursor = end_u16;
+        }
+
+        let n = self.units.len();
+        let h = hay_units.len();
+
+        let mut spans = Vec::new();
+        let mut i = 0usize;
+        while i + n <= h {
+            let at_start_boundary = i == 0 || hay_utf16_ranges[i - 1] != hay_utf16_ranges[i];
+            let at_end_boundary =
+                i + n == h || hay_utf16_ranges[i + n - 1] != hay_utf16_ranges[i + n];
+            if at_start_boundary && at_end_boundary && hay_units[i..i + n] == self.units[..] {
+                let start = hay_utf16_ranges[i].0;
+                let end = hay_utf16_ranges[i + n - 1].1;
+                if let Some(last) = spans.last_mut() {
+                    let last: &mut Utf16HighlightSpan = last;
+                    if start <= last.end {
+                        last.end = last.end.max(end);
+                    } else {
+                        spans.push(Utf16HighlightSpan { start, end });
+                    }
                 } else {
                     spans.push(Utf16HighlightSpan { start, end });
                 }
+                i += n;
             } else {
-                spans.push(Utf16HighlightSpan { start, end });
+                i += 1;
             }
-            i += n;
-        } else {
-            i += 1;
         }
-    }
 
-    if spans.is_empty() {
-        return None;
-    }
+        if spans.is_empty() {
+            return None;
+        }
 
-    // Exact full-title match has score 0.0; partial contiguous substring matches rank
-    // monotonically by coverage ratio (position-independent).
-    let score = if n == h {
-        0.0
-    } else {
-        let ratio = (n as f64) / (h as f64);
-        ((1.0 - ratio) * 0.5).clamp(1e-6, 0.5)
-    };
-    Some((score, spans))
+        // Exact full-title match has score 0.0; partial contiguous substring matches rank
+        // monotonically by coverage ratio (position-independent).
+        let score = if n == h {
+            0.0
+        } else {
+            let ratio = self.scalar_count as f64 / scalar_count as f64;
+            ((1.0 - ratio) * 0.5).clamp(1e-6, 0.5)
+        };
+        Some((score, spans))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -464,6 +490,7 @@ impl WorkspaceDocDirectory for InMemoryDocDirectory {
                 .map_err(|_| DirectoryError::InvalidCursor(raw.clone()))?,
         };
 
+        let prepared = PreparedQuery::new(&req.query);
         let mut matches = Vec::new();
         for doc in self.docs.values() {
             if req.cancel.is_cancelled() {
@@ -473,9 +500,7 @@ impl WorkspaceDocDirectory for InMemoryDocDirectory {
                     cancelled: true,
                 });
             }
-            if let Some((score, title_highlights)) =
-                match_exact_substring_utf16(&doc.title, &req.query)
-            {
+            if let Some((score, title_highlights)) = prepared.match_utf16(&doc.title) {
                 matches.push(MatchedDocSummary {
                     doc: doc.clone(),
                     score,
@@ -680,6 +705,38 @@ mod tests {
                 (got, exp) => {
                     panic!("title={title:?} query={query:?}: got {got:?}, expected {exp:?}")
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_query_preserves_scalar_scores_and_utf16_spans() {
+        let cases = [
+            ("🚀猫🚀", "🚀", Some((1.0 / 3.0, vec![(0, 2), (3, 5)]))),
+            ("前🚀猫后", "🚀猫", Some((0.25, vec![(1, 4)]))),
+            ("🚀🚀", "🚀", Some((0.25, vec![(0, 4)]))),
+            ("İi", "i", Some((1.0 / 3.0, vec![(1, 2)]))),
+            ("İ猫", "i\u{307}", Some((1.0 / 6.0, vec![(0, 1)]))),
+            ("ΟΣ", "οσ", None),
+        ];
+        for (title, query, expected) in cases {
+            let result = PreparedQuery::new(query).match_utf16(title);
+            assert_eq!(result, match_exact_substring_utf16(title, query));
+            let actual = result.map(|(score, spans)| {
+                (
+                    score,
+                    spans
+                        .into_iter()
+                        .map(|span| (span.start, span.end))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            match (actual, expected) {
+                (Some((score, spans)), Some((expected_score, expected_spans))) => {
+                    assert!((score - expected_score).abs() < f64::EPSILON);
+                    assert_eq!(spans, expected_spans);
+                }
+                (actual, expected) => assert_eq!(actual, expected),
             }
         }
     }

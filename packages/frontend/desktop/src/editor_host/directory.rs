@@ -52,7 +52,8 @@ impl DesktopDirectory {
             return;
         }
         let mut docs = InMemoryDocDirectory::new();
-        for meta in store.visible_docs() {
+        let visible_docs = store.visible_docs();
+        for meta in &visible_docs {
             let id = EditorDocId::new(&meta.id);
             docs.upsert(EditorDocSummary {
                 id: id.clone(),
@@ -76,12 +77,9 @@ impl DesktopDirectory {
         for request in &catalog.pending {
             docs.upsert(request.doc.clone());
         }
-        catalog.now_ms = catalog.now_ms.max(
-            store
-                .visible_docs()
-                .first()
-                .map_or(0, |meta| meta.updated_at_ms),
-        );
+        catalog.now_ms = catalog
+            .now_ms
+            .max(visible_docs.first().map_or(0, |meta| meta.updated_at_ms));
         catalog.docs = docs;
         catalog.meta_revision = Some(revision);
     }

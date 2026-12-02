@@ -159,6 +159,37 @@ impl Workbench {
 }
 
 #[test]
+fn quick_search_handles_the_first_key_after_focus_moves() {
+    let app = Workbench::new(1100, 780);
+    let page = app.doc_update("doc-arch");
+    app.key("ctrl-k");
+    let dispatch_after_focus_moves = |key| {
+        app.shell(|view, window, cx| {
+            window.focus(&view.focus_handle, cx);
+            assert!(!view.quick_search_focus.is_focused(window));
+            let event = ui::KeyDownEvent {
+                keystroke: Keystroke::parse(key).unwrap().with_simulated_ime(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            assert!(view.handle_search_key(&event, window, cx));
+        });
+    };
+    // The next rendered frame would restore focus before dispatch.
+    dispatch_after_focus_moves("a");
+    app.shell(|view, window, _| {
+        assert!(view.quick_search_focus.is_focused(window));
+        assert_eq!(view.state.quick_search.query, "a");
+    });
+    app.key("b");
+    app.shell(|view, _, _| assert_eq!(view.state.quick_search.query, "ab"));
+    assert_eq!(app.doc_update("doc-arch"), page);
+
+    dispatch_after_focus_moves("escape");
+    app.shell(|view, _, _| assert!(!view.state.quick_search.open));
+}
+
+#[test]
 fn command_k_searches_with_a_caret_and_opens_the_link_field_with_selected_text() {
     let app = Workbench::new(1100, 780);
     for shortcut in ["ctrl-k", "cmd-k"] {

@@ -1,6 +1,6 @@
 //! `threshold: 0` exact substring weighted search engine with UTF-16 highlight spans.
 
-use blocksuite_editor::{Utf16HighlightSpan, match_exact_substring_utf16};
+use blocksuite_editor::{Utf16HighlightSpan, directory::PreparedQuery};
 use serde::{Deserialize, Serialize};
 
 /// Field weights applied when combining exact substring match scores.
@@ -63,6 +63,7 @@ impl WeightedSearchEngine {
 
     pub fn search(&self, docs: &[SearchDocument], query: &str, limit: usize) -> Vec<SearchHit> {
         let mut hits = Vec::new();
+        let prepared = PreparedQuery::new(query);
 
         for doc in docs {
             if query.is_empty() {
@@ -81,33 +82,31 @@ impl WeightedSearchEngine {
             let mut total_score = 0.0;
             let mut matched = false;
 
-            let title_highlights =
-                if let Some((dist, spans)) = match_exact_substring_utf16(&doc.title, query) {
-                    matched = true;
-                    total_score += self.weights.title * (1.0 - dist);
-                    spans
-                } else {
-                    Vec::new()
-                };
+            let title_highlights = if let Some((dist, spans)) = prepared.match_utf16(&doc.title) {
+                matched = true;
+                total_score += self.weights.title * (1.0 - dist);
+                spans
+            } else {
+                Vec::new()
+            };
 
             let mut matched_tags = Vec::new();
             for tag in &doc.tags {
-                if let Some((dist, _)) = match_exact_substring_utf16(tag, query) {
+                if let Some((dist, _)) = prepared.match_utf16(tag) {
                     matched = true;
                     total_score += self.weights.tags * (1.0 - dist);
                     matched_tags.push(tag.clone());
                 }
             }
 
-            let body_highlights = if let Some((dist, spans)) =
-                match_exact_substring_utf16(&doc.body_preview, query)
-            {
-                matched = true;
-                total_score += self.weights.body * (1.0 - dist);
-                spans
-            } else {
-                Vec::new()
-            };
+            let body_highlights =
+                if let Some((dist, spans)) = prepared.match_utf16(&doc.body_preview) {
+                    matched = true;
+                    total_score += self.weights.body * (1.0 - dist);
+                    spans
+                } else {
+                    Vec::new()
+                };
 
             if matched {
                 hits.push(SearchHit {
@@ -139,6 +138,32 @@ impl WeightedSearchEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_search_preserves_unicode_field_scores_and_highlights() {
+        let docs = [SearchDocument {
+            id: "unicode".into(),
+            title: "🚀猫".into(),
+            tags: vec!["猫🚀猫".into(), "猫".into()],
+            body_preview: "前🚀猫后".into(),
+            updated_at_ms: 100,
+        }];
+        let hits = WeightedSearchEngine::default().search(&docs, "🚀猫", 10);
+        let [hit] = hits.as_slice() else {
+            panic!("Expected one search hit.");
+        };
+        assert_eq!(
+            hit.title_highlights,
+            [Utf16HighlightSpan { start: 0, end: 3 }]
+        );
+        assert_eq!(hit.matched_tags, ["猫🚀猫"]);
+        assert_eq!(
+            hit.body_highlights,
+            [Utf16HighlightSpan { start: 1, end: 4 }]
+        );
+        let expected = 3.0 + 2.0 * (1.0 - (1.0 - 2.0 / 3.0) * 0.5) + 0.75;
+        assert_eq!(hit.score, expected);
+    }
 
     #[test]
     fn exact_substring_weighted_search_rejects_typos_and_ranks_title_above_body() {
