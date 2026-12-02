@@ -5,6 +5,7 @@
 pub mod breadcrumb;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,8 @@ pub const NAV_HISTORY_CAPACITY: usize = 128;
 
 /// Schema version tag embedded in Web `history.state` JSON payloads.
 pub const WEB_HISTORY_STATE_SCHEMA_VERSION: u32 = 1;
+
+static NEXT_VISIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Isolation boundary: provenance walks stop immediately whenever `Scope` changes.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -119,7 +122,7 @@ pub enum LocationChoice {
 }
 
 /// One entry in the per-pane navigation history stack.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavEntry {
     pub seq: u64,
@@ -128,7 +131,32 @@ pub struct NavEntry {
     pub origin: Origin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick: Option<LocationChoice>,
+    #[serde(skip)]
+    visit_seq: u64,
 }
+
+impl NavEntry {
+    /// Order this visit across pane histories. Decoded entries use their original sequence.
+    pub fn visit_seq(&self) -> u64 {
+        if self.visit_seq == 0 {
+            self.seq
+        } else {
+            self.visit_seq
+        }
+    }
+}
+
+impl PartialEq for NavEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.seq == other.seq
+            && self.scope == other.scope
+            && self.target == other.target
+            && self.origin == other.origin
+            && self.pick == other.pick
+    }
+}
+
+impl Eq for NavEntry {}
 
 /// Schema-versioned envelope for serializing a [`NavEntry`] into Web `history.state`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -196,8 +224,7 @@ impl NavHistory {
             return None;
         }
         self.entries.truncate(cur);
-        self.cursor = Some(cur - 1);
-        self.entries.get(cur - 1)
+        self.back()
     }
 
     /// Replace the current history entry in place without increasing stack depth.
@@ -216,6 +243,7 @@ impl NavHistory {
             target,
             origin,
             pick,
+            visit_seq: NEXT_VISIT_SEQ.fetch_add(1, Ordering::Relaxed),
         };
         if let Some(cur) = self.cursor
             && cur < self.entries.len()
@@ -252,6 +280,7 @@ impl NavHistory {
             target,
             origin,
             pick,
+            visit_seq: NEXT_VISIT_SEQ.fetch_add(1, Ordering::Relaxed),
         });
 
         if self.entries.len() > NAV_HISTORY_CAPACITY {
@@ -268,8 +297,7 @@ impl NavHistory {
         if cur == 0 {
             return None;
         }
-        self.cursor = Some(cur - 1);
-        self.entries.get(cur - 1)
+        self.visit_at(cur - 1)
     }
 
     /// Step forward in chronological history.
@@ -278,8 +306,14 @@ impl NavHistory {
         if cur + 1 >= self.entries.len() {
             return None;
         }
-        self.cursor = Some(cur + 1);
-        self.entries.get(cur + 1)
+        self.visit_at(cur + 1)
+    }
+
+    fn visit_at(&mut self, index: usize) -> Option<&NavEntry> {
+        let entry = self.entries.get_mut(index)?;
+        self.cursor = Some(index);
+        entry.visit_seq = NEXT_VISIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        Some(entry)
     }
 
     /// Remove every history entry matching `(scope, target)` while preserving the original
@@ -390,6 +424,7 @@ impl NavHistory {
             target: fallback_target.clone(),
             origin: Origin::Direct(DirectKind::External),
             pick: None,
+            visit_seq: 0,
         };
 
         let Ok(envelope) = serde_json::from_str::<WebHistoryStateEnvelope>(raw) else {
@@ -417,6 +452,29 @@ impl NavHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visits_keep_web_history_state_and_local_sequence() {
+        let scope = Scope::new("u1", "https://app.affine.pro", "ws1");
+        let target = NavTarget::Doc("doc".into());
+        let origin = Origin::Direct(DirectKind::Link);
+        let mut history = NavHistory::new();
+        let seq = history.push(scope.clone(), target.clone(), origin.clone(), None);
+        let first = history.current().unwrap().clone();
+        let json = history.encode_current_web_state_json().unwrap();
+        let mut other = NavHistory::default();
+        other.replace_current(scope.clone(), NavTarget::Home, origin.clone(), None);
+        assert!(other.current().unwrap().visit_seq() > first.visit_seq());
+
+        history.push(scope.clone(), NavTarget::Home, origin, None);
+        assert!(history.back().unwrap().visit_seq() > other.current().unwrap().visit_seq());
+        assert_eq!(history.entry_by_seq(seq), Some(&first));
+        assert_eq!(history.encode_current_web_state_json().unwrap(), json);
+        assert!(!json.contains("visitSeq"));
+        let decoded = NavHistory::decode_web_state_json(&json, scope, target, &HashSet::new());
+        assert_eq!(decoded, first);
+        assert_eq!(decoded.visit_seq(), seq);
+    }
 
     #[test]
     fn remove_target_purges_all_matching_entries_and_keeps_seqs_intact() {

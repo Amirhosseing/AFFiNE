@@ -40,7 +40,7 @@ impl SearchLine {
         };
         let line = window
             .text_system()
-            .shape_line(text, px(14.0), &[run], None);
+            .shape_line(text, px(18.0), &[run], None);
         let caret_x = line.x_for_index(utf16_to_byte(&line.text, caret));
         let room = (bounds.size.width - px(1.0)).max(px(0.0));
         let scroll = (caret_x - room).max(px(0.0));
@@ -155,35 +155,26 @@ impl DesktopShellView {
             "escape" => self.dismiss_modal(window, cx),
             "up" | "down" => {
                 let qs = &mut self.state.quick_search;
-                let items = qs.items(&self.state.store);
+                let items = qs.items_with_split(&self.state.store, &self.state.split);
                 qs.move_selection(if key == "up" { -1 } else { 1 }, items.len());
-                let doc_count = items
-                    .iter()
-                    .take_while(|item| matches!(item, QuickSearchItem::Doc { .. }))
-                    .count();
-                qs.reveal_selection(
-                    doc_count,
-                    modal_size(
-                        window.viewport_size().width.into(),
-                        window.viewport_size().height.into(),
-                        QUICK_SEARCH_HEIGHT,
-                    )
-                    .1,
-                );
+                let vw = window.viewport_size().width.into();
+                let vh = window.viewport_size().height.into();
+                qs.reveal_selection(&items, vw, vh, modal_size(vw, vh, QUICK_SEARCH_HEIGHT).1);
                 cx.notify();
             }
             "enter" => {
-                self.editor_host.sync_all(&mut self.state.store, cx);
                 let qs = &self.state.quick_search;
-                match qs
-                    .items(&self.state.store)
-                    .into_iter()
-                    .nth(qs.selected_index)
-                {
+                let items = qs.items_with_split(&self.state.store, &self.state.split);
+                let index = qs.selected_index.min(items.len().saturating_sub(1));
+                let selected = items.into_iter().nth(index);
+                self.sync_editors(cx);
+                match selected {
                     Some(QuickSearchItem::Doc { doc_id, .. }) => {
                         self.open_search_result(&doc_id, command, window, cx);
                     }
-                    Some(QuickSearchItem::Command(cmd)) => self.run_search_command(cmd, window, cx),
+                    Some(QuickSearchItem::Command(cmd)) => {
+                        self.submit_search_command(cmd, window, cx);
+                    }
                     None => {}
                 }
             }
@@ -218,9 +209,8 @@ pub(crate) fn search_input_handler(
     input: &Utf16ImeBuffer,
     focus: FocusHandle,
     palette: DesktopPalette,
-    cx: &Context<DesktopShellView>,
+    entity: ui::Entity<DesktopShellView>,
 ) -> impl IntoElement + use<> {
-    let entity = cx.entity();
     let shown = input.display_text().into();
     let (selection, reversed) = input.shown_selection();
     let caret = if reversed {
@@ -586,6 +576,215 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn quick_search_recent_uses_visits_and_opens_the_first_result() {
+        use std::collections::HashSet;
+
+        use affine_store::directory::DocMode;
+
+        for click in [false, true] {
+            let app = TestShell::new(1280, 800);
+            let (id, updated_at) = app.shell(|shell, _, cx| {
+                for i in 0..8 {
+                    shell.state.store.create_doc(
+                        format!("Search fixture {i}"),
+                        DocMode::Page,
+                        None,
+                        1_764_310_000_000 + i,
+                    );
+                }
+                let id = shell.state.store.search_docs("", 8)[7].doc_id.clone();
+                let updated_at = shell
+                    .state
+                    .store
+                    .get_doc(&id)
+                    .expect("document")
+                    .meta
+                    .updated_at_ms;
+                shell.state.open_doc_in_active_pane(&id);
+                cx.notify();
+                (id, updated_at)
+            });
+            app.frame();
+            app.click("desktop.sidebar.quick_search");
+            let row = format!("desktop.qs.doc.{id}");
+            app.shell(|shell, window, _| {
+                let state = &shell.state;
+                let items = state
+                    .quick_search
+                    .items_with_split(&state.store, &state.split);
+                assert!(matches!(
+                    &items[0],
+                    QuickSearchItem::Doc { doc_id, recent: true, .. } if doc_id == &id
+                ));
+                let mut docs = HashSet::new();
+                let mut recent_count = 0;
+                for item in items {
+                    if let QuickSearchItem::Doc { doc_id, recent, .. } = item {
+                        assert!(docs.insert(doc_id));
+                        recent_count += usize::from(recent);
+                    }
+                }
+                assert_eq!(docs.len(), 8);
+                assert_eq!(recent_count, 2);
+                let snapshot = window.frame_snapshot();
+                assert_eq!(
+                    snapshot.elements[row.as_str()].bounds.y,
+                    snapshot.elements["desktop.qs.input"].bounds.y + 66.0 + 36.0
+                );
+            });
+            app.key("escape");
+            app.click("desktop.sidebar.all_docs");
+            app.click("desktop.sidebar.quick_search");
+            if click {
+                app.click(&row);
+            } else {
+                app.key("enter");
+            }
+            app.shell(|shell, _, _| {
+                assert_eq!(
+                    shell.state.split.active().active_route().doc_id(),
+                    Some(id.as_str())
+                );
+                assert_eq!(
+                    shell
+                        .state
+                        .store
+                        .get_doc(&id)
+                        .expect("document")
+                        .meta
+                        .updated_at_ms,
+                    updated_at
+                );
+                assert!(!shell.state.quick_search.open);
+            });
+        }
+    }
+
+    #[test]
+    fn quick_search_clips_a_partial_row_and_its_visible_area_opens_the_document() {
+        let app = TestShell::new(1280, 800);
+        app.click("desktop.sidebar.all_docs");
+        app.click("desktop.sidebar.quick_search");
+        app.shell(|shell, _, cx| {
+            shell.state.quick_search.scroll_y = 37.0;
+            cx.notify();
+        });
+        app.frame();
+        let (id, click) = app.shell(|shell, window, _| {
+            let state = &shell.state;
+            let items = state
+                .quick_search
+                .items_with_split(&state.store, &state.split);
+            let QuickSearchItem::Doc { doc_id, .. } = &items[0] else {
+                panic!("first result must be a document");
+            };
+            let row =
+                &window.frame_snapshot().elements[format!("desktop.qs.doc.{doc_id}").as_str()];
+            assert_eq!(row.bounds.height, 44.0);
+            assert_eq!(row.content_mask.y, row.bounds.y + 1.0);
+            assert_eq!(row.bounds.y + row.bounds.height - row.content_mask.y, 43.0);
+            (
+                doc_id.clone(),
+                point(px(row.bounds.x + 12.0), px(row.content_mask.y + 5.0)),
+            )
+        });
+        app.window.simulate_click(click);
+        app.frame();
+        app.shell(|shell, _, _| {
+            assert_eq!(
+                shell.state.split.active().active_route().doc_id(),
+                Some(id.as_str())
+            );
+            assert!(!shell.state.quick_search.open);
+        });
+    }
+
+    #[test]
+    fn quick_search_arrow_keys_reveal_each_result_in_a_short_desktop_window() {
+        let app = TestShell::new(800, 300);
+        app.click("desktop.sidebar.quick_search");
+        let row_ids = app.shell(|shell, _, _| {
+            let state = &shell.state;
+            state
+                .quick_search
+                .items_with_split(&state.store, &state.split)
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| match item {
+                    QuickSearchItem::Doc { doc_id, .. } => format!("desktop.qs.doc.{doc_id}"),
+                    QuickSearchItem::Command(_) => format!("desktop.qs.cmd.{index}"),
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(row_ids.len(), 10);
+        for (index, id) in row_ids
+            .iter()
+            .enumerate()
+            .cycle()
+            .skip(1)
+            .take(row_ids.len())
+        {
+            app.key("down");
+            app.shell(|shell, window, _| {
+                assert_eq!(shell.state.quick_search.selected_index, index);
+                let row = &window.frame_snapshot().elements[id.as_str()];
+                assert!(row.bounds.y >= row.content_mask.y, "{id}");
+                assert!(
+                    row.bounds.y + row.bounds.height
+                        <= row.content_mask.y + row.content_mask.height,
+                    "{id}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn quick_search_arrow_and_enter_create_a_page_with_the_query_title() {
+        use crate::quick_search::QuickCommandId;
+
+        let app = TestShell::new(1280, 800);
+        app.click("desktop.sidebar.quick_search");
+        app.input(|handler| handler.replace_text_in_range(None, "Quarterly Spec"));
+        app.key("down");
+        app.key("up");
+        app.shell(|shell, _, _| {
+            let state = &shell.state;
+            let items = state
+                .quick_search
+                .items_with_split(&state.store, &state.split);
+            assert_eq!(
+                items[state.quick_search.selected_index],
+                QuickSearchItem::Command(QuickCommandId::NewPage)
+            );
+        });
+        app.key("enter");
+        app.shell(|shell, _, _| {
+            let state = &shell.state;
+            let id = state
+                .split
+                .active()
+                .active_route()
+                .doc_id()
+                .expect("active document");
+            let entry = state.store.get_doc(id).expect("created document");
+            assert_eq!(entry.meta.title, "Quarterly Spec");
+            assert_eq!(
+                entry.meta.default_mode,
+                affine_store::directory::DocMode::Page
+            );
+            assert_eq!(
+                entry
+                    .session
+                    .read_page_snapshot()
+                    .expect("document snapshot")
+                    .title(),
+                "Quarterly Spec"
+            );
+            assert!(!state.quick_search.open);
+        });
     }
 
     #[test]

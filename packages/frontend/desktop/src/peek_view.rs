@@ -1,18 +1,14 @@
-//! Centered `PeekView` modal for previewing and editing `@` referenced documents
-//! via a live embedded `Entity<PlaygroundView>`, adhering to iOS 27 `pane_corner = 38pt`
-//! geometry (`22pt` concentric inner card, fixed short `Peek` title, `36×36pt` close button,
-//! and bottom action bar).
+//! Center Peek shell for the live document preview.
 
 use playground::PlaygroundView;
 use ui::{
-    Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, svg,
+    App, AppContext, BoxShadow, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, StatefulInteractiveElement, Styled, Window, div, hsla, px, svg,
 };
-use ui_tokens::FONT_SANS;
 
 use crate::{
-    CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, SPLIT_ICON_SVG,
-    workbench::DesktopShellView,
+    CLOSE_ICON_SVG, DesktopFlexExt, DesktopPalette, SPLIT_ICON_SVG,
+    workbench::{DesktopShellView, backdrop},
 };
 
 /// Actions that promote or dismiss [`PeekViewState`].
@@ -49,217 +45,337 @@ impl PeekViewState {
     }
 }
 
-/// Render the centered `PeekView` modal following iOS 27 `pane_corner = 38pt` geometry.
+const EXPAND_FULL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M12 4h4v4m0-4-5 5M8 16H4v-4m0 4 5-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
+const CONTROL_SIZE: f32 = 32.0;
+const CONTROL_GAP: f32 = 8.0;
+const COMPACT_HEADER_HEIGHT: f32 = 48.0;
+
+fn peek_modal_height(vh: f32) -> f32 {
+    (vh * 0.90).min(900.0).round()
+}
+
+pub(crate) fn peek_body_size(vw: f32, vh: f32) -> (f32, f32) {
+    let compact = vw < 640.0;
+    let width = if compact {
+        (vw - 32.0).max(0.0)
+    } else {
+        (vw * 0.90).min(1248.0)
+    };
+    let height = peek_modal_height(vh);
+    let body_height = if compact {
+        (height - COMPACT_HEADER_HEIGHT).max(0.0)
+    } else {
+        height
+    };
+    (width.round(), body_height)
+}
+
 pub(crate) fn render_peek_view_modal(
     peek_entity: Option<Entity<PlaygroundView>>,
-    width: f32,
-    height: f32,
+    _width: f32,
+    _height: f32,
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement {
-    let body: ui::AnyElement = if let Some(entity) = peek_entity {
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .h_full()
-            .overflow_hidden()
-            .child(entity)
-            .into_any_element()
-    } else {
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w_full()
-            .h_full()
-            .text_size(px(14.0))
-            .text_color(palette.text_muted)
-            .child("Document not found")
-            .into_any_element()
-    };
+    ui::ViewElement::new(PeekModal {
+        editor: peek_entity,
+        palette,
+        shell: cx.entity(),
+    })
+}
 
-    div()
-        .id("desktop.peek.backdrop")
-        // Keeps pointer presses on the modal from also focusing the editors behind it.
-        .occlude()
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .w_full()
-        .h_full()
-        .bg(palette.scrim)
+struct PeekModal {
+    editor: Option<Entity<PlaygroundView>>,
+    palette: DesktopPalette,
+    shell: Entity<DesktopShellView>,
+}
+
+impl RenderOnce for PeekModal {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let compact = vw < 640.0;
+        let (width, body_height) = peek_body_size(vw, vh);
+        let height = peek_modal_height(vh);
+        let header_height = height - body_height;
+        let rail_width = CONTROL_SIZE + CONTROL_GAP;
+        let left = ((vw - width) * 0.5).min((vw - width - rail_width - CONTROL_GAP).max(0.0));
+        let left = if compact { (vw - width) * 0.5 } else { left };
+        let left = left.round();
+        let top = ((vh - height) * 0.5).round();
+        let palette = self.palette;
+
+        let body = if let Some(editor) = self.editor {
+            editor.into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .h_full()
+                .text_size(px(14.0))
+                .text_color(palette.text_muted)
+                .child("Document not found")
+                .into_any_element()
+        };
+
+        let close = control(
+            &self.shell,
+            "desktop.peek.close",
+            "Close",
+            CLOSE_ICON_SVG,
+            PeekAction::Close,
+            palette,
+        );
+        let expand = control(
+            &self.shell,
+            "desktop.peek.open_current",
+            "Expand to full page",
+            EXPAND_FULL_ICON_SVG,
+            PeekAction::OpenInCurrentPane,
+            palette,
+        );
+        let mut controls = div().flex().gap(px(CONTROL_GAP));
+        let controls = if compact {
+            controls.style().justify_content = Some(ui::JustifyContent::FlexEnd);
+            controls
+                .h(px(header_height))
+                .flex_shrink(0.0)
+                .items_center()
+                .px(px(CONTROL_GAP))
+                .child(expand)
+                .child(close)
+        } else {
+            controls = controls.flex_col().child(close).child(expand);
+            controls.child(control(
+                &self.shell,
+                "desktop.peek.open_split",
+                "Open in split view",
+                SPLIT_ICON_SVG,
+                PeekAction::OpenInSplitView,
+                palette,
+            ))
+        };
+
+        let (header, rail) = if compact {
+            (Some(controls.into_any_element()), None)
+        } else {
+            (None, Some(controls.into_any_element()))
+        };
+        let shell = self.shell;
+        div()
+            .absolute()
+            .inset_0()
+            .child(backdrop(
+                "desktop.peek.backdrop",
+                DesktopPalette {
+                    scrim: hsla(0.0, 0.0, 0.0, 0.70),
+                    ..palette
+                },
+                move |_, window, app| {
+                    shell.update(app, |shell, cx| {
+                        shell.sync_editors(cx);
+                        shell.state.apply_peek_action(PeekAction::Close);
+                        shell.dismiss_modal(window, cx);
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .id("desktop.peek.modal")
+                    .snapshot("desktop.peek.modal", Some("desktop.shell.root"))
+                    .w(px(width))
+                    .h(px(height))
+                    .occlude()
+                    .on_click(|_, _, app| app.stop_propagation())
+                    .rounded(px(12.0))
+                    .bg(palette.bg_canvas)
+                    .shadow(
+                        [BoxShadow::new(px(0.0), px(8.0), hsla(0.0, 0.0, 0.0, 0.2))
+                            .blur_radius(px(28.0))]
+                        .into_iter()
+                        .collect(),
+                    )
+                    .child(
+                        div()
+                            .id("desktop.peek.card")
+                            .snapshot("desktop.peek.card", Some("desktop.peek.modal"))
+                            .rounded(px(12.0))
+                            .overflow_hidden()
+                            .w_full()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .children(header)
+                            .child(
+                                div()
+                                    .h(px(body_height))
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .child(body),
+                            ),
+                    ),
+            )
+            .children(rail.map(|rail| {
+                div()
+                    .absolute()
+                    .left(px(left + width + CONTROL_GAP))
+                    .top(px(top + CONTROL_GAP))
+                    .child(rail)
+            }))
+    }
+}
+
+fn control(
+    shell: &Entity<DesktopShellView>,
+    id: &'static str,
+    label: &'static str,
+    icon: &'static [u8],
+    action: PeekAction,
+    palette: DesktopPalette,
+) -> impl IntoElement + use<> {
+    let shell = shell.clone();
+    let mut button = div()
+        .id(id)
+        .snapshot(id, Some("desktop.peek.modal"))
+        .w(px(CONTROL_SIZE))
+        .h(px(CONTROL_SIZE))
+        .rounded(px(8.0))
+        .bg(palette.bg_elevated)
+        .cursor_pointer()
+        .hover(move |style| style.bg(palette.bg_surface))
         .flex()
         .items_center()
         .justify_center()
+        .on_click(move |_, window, app| {
+            app.stop_propagation();
+            shell.update(app, |shell, cx| {
+                shell.sync_editors(cx);
+                shell.state.apply_peek_action(action);
+                shell.dismiss_modal(window, cx);
+            });
+        })
         .child(
-            div()
-                .id("desktop.peek.modal")
-                .snapshot("desktop.peek.modal", Some("desktop.shell.root"))
-                .w(px(width))
-                .h(px(height))
-                .rounded(px(38.0))
-                .bg(palette.bg_elevated)
-                .border_1()
-                .border_color(palette.border_strong)
-                .font_family(FONT_SANS)
-                .flex()
-                .flex_col()
-                .p(px(16.0))
-                .gap(px(12.0))
-                .child(
-                    // Fixed short title "Peek" + top-right 36x36 (r=18) circular close button
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .w_full()
-                        .px(px(4.0))
-                        .pt(px(4.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    svg()
-                                        .data(DOC_ICON_SVG)
-                                        .w(px(16.0))
-                                        .h(px(16.0))
-                                        .flex_shrink(0.0)
-                                        .text_color(palette.accent),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_primary)
-                                        .child("Peek"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("desktop.peek.close")
-                                .snapshot("desktop.peek.close", Some("desktop.peek.modal"))
-                                .w(px(36.0))
-                                .h(px(36.0))
-                                .rounded(px(18.0))
-                                .bg(palette.bg_pill)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.apply_peek_action(PeekAction::Close);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    svg()
-                                        .data(CLOSE_ICON_SVG)
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .text_color(palette.text_primary),
-                                ),
-                        ),
+            svg()
+                .data(icon)
+                .size(px(20.0))
+                .text_color(palette.text_secondary),
+        );
+    button
+        .interactivity()
+        .tooltip(move |_, app| app.new(|_| ControlTooltip(label, palette)).into());
+    button
+}
+
+struct ControlTooltip(&'static str, DesktopPalette);
+
+impl ui::Render for ControlTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(self.1.bg_elevated)
+            .text_color(self.1.text_primary)
+            .text_size(px(12.0))
+            .child(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ui::{Application, Bounds, HeadlessPlatform, WindowBounds, WindowOptions, point, size};
+    use ui_tokens::ThemeMode;
+
+    use crate::{DesktopAppState, register_desktop_fonts};
+
+    use super::*;
+
+    #[test]
+    fn peek_body_size_accounts_for_compact_header_and_desktop_limits() {
+        for (vw, vh, expected) in [
+            (639.0, 800.0, (607.0, 672.0)),
+            (640.0, 800.0, (576.0, 720.0)),
+            (390.0, 40.0, (358.0, 0.0)),
+            (1920.0, 1200.0, (1248.0, 900.0)),
+        ] {
+            assert_eq!(peek_body_size(vw, vh), expected);
+        }
+    }
+
+    #[test]
+    fn peek_view_backdrop_dismisses_only_outside_the_preview() {
+        for (width, height) in [(1280, 800), (640, 800), (390, 844)] {
+            let platform = HeadlessPlatform::new(width, height, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+            let handle = app.update(|cx| {
+                register_desktop_fonts(cx).expect("desktop fonts");
+                let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                state.open_peek_view("doc-sync");
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(width as f32), px(height as f32)),
+                        ))),
+                        ..WindowOptions::default()
+                    },
+                    |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
                 )
-                .child(
-                    // Concentric inner live editor card (R_inner = 38 - 16 = 22px)
-                    div()
-                        .id("desktop.peek.card")
-                        .snapshot("desktop.peek.card", Some("desktop.peek.modal"))
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .rounded(px(22.0))
-                        .overflow_hidden()
-                        .bg(palette.bg_canvas)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(body),
-                )
-                .child(
-                    // Clean bottom action bar (separated from the top-right close button)
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .w_full()
-                        .px(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(palette.text_muted)
-                                .child("Live editable preview"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .id("desktop.peek.open_split")
-                                        .snapshot(
-                                            "desktop.peek.open_split",
-                                            Some("desktop.peek.modal"),
-                                        )
-                                        .h(px(34.0))
-                                        .px(px(14.0))
-                                        .rounded(px(14.0))
-                                        .bg(palette.bg_pill)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state
-                                                .apply_peek_action(PeekAction::OpenInSplitView);
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            svg()
-                                                .data(SPLIT_ICON_SVG)
-                                                .w(px(14.0))
-                                                .h(px(14.0))
-                                                .text_color(palette.text_primary),
-                                        )
-                                        .child("Open in Split View"),
-                                )
-                                .child(
-                                    div()
-                                        .id("desktop.peek.open_current")
-                                        .snapshot(
-                                            "desktop.peek.open_current",
-                                            Some("desktop.peek.modal"),
-                                        )
-                                        .h(px(34.0))
-                                        .px(px(14.0))
-                                        .rounded(px(14.0))
-                                        .bg(palette.accent)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ui::hsla(0.0, 0.0, 1.0, 1.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state
-                                                .apply_peek_action(PeekAction::OpenInCurrentPane);
-                                            cx.notify();
-                                        }))
-                                        .child("Open in Current Pane"),
-                                ),
-                        ),
-                ),
-        )
+                .expect("desktop window")
+            });
+            let window = platform
+                .windows()
+                .into_iter()
+                .next()
+                .expect("headless window");
+            window.request_frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, _| {
+                        assert!(shell.state.peek_view.is_open());
+                        let frame = window.frame_snapshot();
+                        let modal = frame.elements["desktop.peek.modal"].bounds;
+                        let close = frame.elements["desktop.peek.close"].bounds;
+                        assert_eq!(close.width, 32.0);
+                        assert!(close.x + close.width <= width as f32);
+                        if width >= 640 {
+                            assert!(close.x >= modal.x + modal.width + CONTROL_GAP);
+                            assert!(frame.elements.contains_key("desktop.peek.open_split"));
+                        } else {
+                            assert!(close.x < modal.x + modal.width);
+                            assert!(!frame.elements.contains_key("desktop.peek.open_split"));
+                        }
+                    })
+                    .expect("desktop view");
+            });
+
+            window.simulate_click(point(px(width as f32 / 2.0), px(height as f32 / 2.0)));
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, _, _| assert!(shell.state.peek_view.is_open()))
+                    .expect("desktop view");
+            });
+            window.simulate_click(point(px(4.0), px(4.0)));
+            window.request_frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, _| {
+                        assert!(!shell.state.peek_view.is_open());
+                        assert!(
+                            !window
+                                .frame_snapshot()
+                                .elements
+                                .contains_key("desktop.peek.modal")
+                        );
+                    })
+                    .expect("desktop view");
+            });
+        }
+    }
 }
