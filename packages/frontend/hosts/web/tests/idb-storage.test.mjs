@@ -1840,6 +1840,102 @@ void test('writeDocOpsNow writes again a failed transaction and the later deleti
   }
 });
 
+const update = (docId, byte) => ({ docId, bin: Uint8Array.of(byte) });
+const remove = docId => ({ docId, delete: true });
+
+for (const [name, ops, frames] of [
+  ['delete', [remove('note')], [[3], [4]]],
+  ['delete then put', [remove('note'), update('note', 2)], [[2], [3], [4]]],
+  ['put then delete', [update('note', 2), remove('note')], [[3], [4]]],
+]) {
+  void test(`a committed ${name} supersedes older failed ops and keeps later writes`, async t => {
+    t.mock.method(console, 'error', () => {});
+    const opts = {
+      flavour: 'local',
+      type: 'workspace',
+      id: `ws-retry-${name}`,
+      indexedDB: createIdbTestFactory(),
+      BroadcastChannelImpl: createBroadcastBus(),
+      now: () => 1_000,
+    };
+    const storage = createIdbWorkspaceStorage(opts);
+    const peer = createIdbWorkspaceStorage(opts);
+    const reader = createIdbWorkspaceStorage(opts);
+    t.after(() => {
+      storage.close();
+      peer.close();
+      reader.close();
+    });
+    const db = await storage.open();
+    await peer.open();
+    const transaction = db.transaction.bind(db);
+    let attempts = 0;
+    t.mock.method(db, 'transaction', (stores, mode) => {
+      const tx = transaction(stores, mode);
+      if (mode === 'readwrite' && [1, 3].includes(++attempts)) {
+        failUpdateTransaction(tx);
+      }
+      return tx;
+    });
+
+    const older = storage.writeDocOpsNow([
+      update('note', 1),
+      remove('note'),
+      update('other', 5),
+    ]);
+    const deleted = storage.writeDocOpsNow(ops);
+    const later = storage.writeDocOpsNow([update('note', 4)]);
+    await deleted;
+    await peer.writeDocOpsNow([update('note', 3)]);
+    await Promise.all([older, later]);
+
+    const raw = await reader.getDocRaw('note');
+    assert.deepEqual(
+      raw.updates.map(bin => [...bin]),
+      frames
+    );
+    assert.deepEqual((await reader.getDocRaw('other')).updates, [
+      Uint8Array.of(5),
+    ]);
+  });
+}
+
+void test('a failed delete retries and preserves the updates that committed after it', async t => {
+  t.mock.method(console, 'error', () => {});
+  const storage = createIdbWorkspaceStorage({
+    flavour: 'local',
+    type: 'workspace',
+    id: 'ws-retry-failed-delete',
+    indexedDB: createIdbTestFactory(),
+    BroadcastChannelImpl: createBroadcastBus(),
+    now: () => 1_000,
+  });
+  t.after(() => storage.close());
+  const db = await storage.open();
+  await storage.writeDocOpsNow([update('note', 1)]);
+  const transaction = db.transaction.bind(db);
+  t.mock.method(
+    db,
+    'transaction',
+    (stores, mode) => {
+      const tx = transaction(stores, mode);
+      failUpdateTransaction(tx);
+      return tx;
+    },
+    { times: 1 }
+  );
+  await Promise.all([
+    storage.writeDocOpsNow([update('other', 2), remove('note')]),
+    storage.writeDocOpsNow([update('note', 3)]),
+  ]);
+  assert.deepEqual((await storage.getDocRaw('note')).updates, [
+    Uint8Array.of(3),
+  ]);
+  assert.deepEqual((await storage.getDocRaw('other')).updates, [
+    Uint8Array.of(2),
+  ]);
+});
+
 void test('writeDocOpsNow applies deletions and updates in order', async () => {
   const idb = createMemoryIdbFactory();
   const storage = createIdbWorkspaceStorage({

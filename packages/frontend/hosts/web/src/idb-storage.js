@@ -548,7 +548,7 @@ export function createIdbWorkspaceStorage(options) {
   const clearTimer = options.clearTimeout ?? globalThis.clearTimeout;
   /** @typedef {{ docId: string, bin: Uint8Array } | { docId: string, delete: true }} DocOp */
   /**
-   * `writeDocOpsNow` transactions from the oldest one that has not committed,
+   * `writeDocOpsNow` transactions from the oldest one that has not settled,
    * in issue order.
    * @typedef {{ resolve: () => void, reject: (error: Error) => void }} WriteResult
    * @typedef {{ ops: DocOp[], state: 'pending' | 'committed' | 'failed', results: WriteResult[] }} DocWrite
@@ -861,15 +861,16 @@ export function createIdbWorkspaceStorage(options) {
    * When the transaction fails (for example, another connection wrote the
    * same time for a document first), the object waits until its later
    * `writeDocOpsNow` transactions settle, reads the newest stored time of
-   * each document again, and writes the ops again. A document that the
-   * failed ops change and any of these transactions deletes also gets the
-   * later committed ops again, so all ops apply in call order. After a second
-   * failure in a row it waits `WRITE_RETRY_MS` before each new attempt. It
+   * each document again, and writes the ops again. A committed delete
+   * supersedes older failed ops for that document. A failed delete retries
+   * with the updates that committed after it. After a second failure in a
+   * row the object waits `WRITE_RETRY_MS` before each new attempt. It
    * stops after `close()` or a version change.
    *
    * @param {DocOp[]} ops
-   * @returns {Promise<void>} Resolves when the ops commit. Rejects if the
-   * connection closes before it can confirm the write.
+   * @returns {Promise<void>} Resolves when the ops commit or a later delete
+   * supersedes them. Rejects if the connection closes before it can confirm
+   * the write.
    */
   function writeDocOpsNow(ops) {
     if (readonlyMode) {
@@ -902,6 +903,7 @@ export function createIdbWorkspaceStorage(options) {
       () => {
         if (gen !== openGen) return;
         write.state = 'committed';
+        supersedeDocWrites(write);
         if (written.size) {
           try {
             channel?.postMessage({ type: 'clocks', clocks: [...written] });
@@ -919,6 +921,25 @@ export function createIdbWorkspaceStorage(options) {
         settleDocWrites();
       }
     );
+  }
+
+  /** @param {DocWrite} committed */
+  function supersedeDocWrites(committed) {
+    const index = docWrites.indexOf(committed);
+    if (index <= 0) return;
+    const deleted = new Set(
+      committed.ops.filter(op => 'delete' in op).map(op => op.docId)
+    );
+    if (!deleted.size) return;
+    for (let i = 0; i < index; i += 1) {
+      const write = docWrites[i];
+      if (write.state !== 'failed') continue;
+      write.ops = write.ops.filter(op => !deleted.has(op.docId));
+      if (!write.ops.length) {
+        write.state = 'committed';
+        for (const { resolve } of write.results) resolve();
+      }
+    }
   }
 
   /**
@@ -1004,10 +1025,18 @@ export function createIdbWorkspaceStorage(options) {
       docWrites.shift();
       if (retryState === 'idle') delayRetry = false;
     }
+    if (retryState === 'reading') return;
+    if (!docWrites.length) {
+      if (retryTimer !== null) {
+        clearTimer(retryTimer);
+        retryTimer = null;
+      }
+      retryState = 'idle';
+      delayRetry = false;
+      return;
+    }
     if (
-      !docWrites.length ||
       retryState === 'waiting' ||
-      retryState === 'reading' ||
       docWrites.some(write => write.state === 'pending')
     ) {
       return;
@@ -1030,15 +1059,17 @@ export function createIdbWorkspaceStorage(options) {
       return;
     }
     retryState = 'reading';
-    const count = docWrites.length;
+    const newest = docWrites.at(-1);
     const docIds = new Set(
-      docWrites.flatMap(write => write.ops.map(op => op.docId))
+      docWrites
+        .filter(write => write.state === 'failed')
+        .flatMap(write => write.ops.map(op => op.docId))
     );
     void readStoredTimes(docIds).then(
       () => {
         if (gen !== openGen) return;
         // A write that arrived during the read can fail with a stale clock.
-        retryState = docWrites.length === count ? 'ready' : 'due';
+        retryState = docWrites.at(-1) === newest ? 'ready' : 'due';
         settleDocWrites();
       },
       () => {
@@ -1050,29 +1081,25 @@ export function createIdbWorkspaceStorage(options) {
     );
   }
 
-  /** Writes the failed ops again, with the later deletions of their documents. */
+  /** Writes the failed ops again, with the updates after each failed delete. */
   function rewrite() {
-    const failed = docWrites.filter(write => write.state === 'failed');
-    const failedDocs = new Set(
-      failed.flatMap(write => write.ops.map(op => op.docId))
-    );
-    const ordered = new Set(
-      docWrites
-        .flatMap(write => write.ops)
-        .filter(op => 'delete' in op && failedDocs.has(op.docId))
-        .map(op => op.docId)
-    );
-    const ops = docWrites
-      .splice(0)
-      .flatMap(write =>
-        write.state === 'failed'
-          ? write.ops
-          : write.ops.filter(op => ordered.has(op.docId))
-      );
-    issueDocWrite(
-      ops,
-      failed.flatMap(write => write.results)
-    );
+    const deleted = new Set();
+    const ops = [];
+    const results = [];
+    for (const write of docWrites.splice(0)) {
+      if (write.state === 'failed') {
+        results.push(...write.results);
+        for (const op of write.ops) {
+          if ('delete' in op) deleted.add(op.docId);
+          ops.push(op);
+        }
+      } else {
+        ops.push(
+          ...write.ops.filter(op => !('delete' in op) && deleted.has(op.docId))
+        );
+      }
+    }
+    issueDocWrite(ops, results);
   }
 
   /**
