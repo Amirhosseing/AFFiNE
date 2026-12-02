@@ -38,6 +38,7 @@ function noFastLane(reason) {
   return {
     webHostOnly: false,
     desktopLeafOnly: false,
+    desktopRsOnly: false,
     reason,
     checkedPaths: [],
   };
@@ -161,16 +162,19 @@ export function classifyWebHostOnly(options = {}) {
   const webHostOnly = checkedPaths.every(filePath =>
     WEB_HOST_ONLY_ALLOWLIST.has(filePath)
   );
+  const isDesktopRustPath = filePath =>
+    filePath.endsWith('.rs') &&
+    DESKTOP_LEAF_DIRS.some(dir => filePath.startsWith(dir));
+  const desktopRsOnly = checkedPaths.every(isDesktopRustPath);
   return {
     webHostOnly,
     desktopLeafOnly:
       !webHostOnly &&
       checkedPaths.every(
         filePath =>
-          WEB_HOST_ONLY_ALLOWLIST.has(filePath) ||
-          (filePath.endsWith('.rs') &&
-            DESKTOP_LEAF_DIRS.some(dir => filePath.startsWith(dir)))
+          WEB_HOST_ONLY_ALLOWLIST.has(filePath) || isDesktopRustPath(filePath)
       ),
+    desktopRsOnly,
     reason: webHostOnly ? 'allowlist_only' : 'non_allowlist_path',
     checkedPaths,
   };
@@ -315,7 +319,9 @@ function main() {
   if (args.githubOutput) {
     appendFileSync(
       args.githubOutput,
-      `web_host_only=${result.webHostOnly}\ndesktop_leaf_only=${result.desktopLeafOnly}\n`
+      `web_host_only=${result.webHostOnly}\n` +
+        `desktop_leaf_only=${result.desktopLeafOnly}\n` +
+        `desktop_rs_only=${result.desktopRsOnly}\n`
     );
   }
   const summary =
@@ -323,6 +329,7 @@ function main() {
     `(${result.reason}, ${result.checkedPaths.length} path(s))`;
   console.log(summary);
   console.log(`desktop_leaf_only=${result.desktopLeafOnly}`);
+  console.log(`desktop_rs_only=${result.desktopRsOnly}`);
 }
 
 const isMain =

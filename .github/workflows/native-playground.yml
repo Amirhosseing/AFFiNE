@@ -29,6 +29,7 @@ jobs:
       native-ui: ${{ steps.base.outputs.force_all == 'true' && 'true' || steps.filter.outputs.native-ui }}
       web-host-only: ${{ steps.classify.outputs.web_host_only }}
       desktop-leaf-only: ${{ steps.classify.outputs.desktop_leaf_only }}
+      desktop-rs-only: ${{ steps.classify.outputs.desktop_rs_only }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -747,22 +748,27 @@ jobs:
           key: macos-headless
 
       - name: Check workspace all targets
+        if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: cargo check --locked --workspace --all-targets --features harness
 
       - name: Check iOS device and simulator targets
+        if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           CARGO_ENCODED_RUSTFLAGS="" cargo check --locked -p ui-tokens -p ui -p ui-kit --target aarch64-apple-ios
           CARGO_ENCODED_RUSTFLAGS="" cargo check --locked -p ui-tokens -p ui -p ui-kit --target aarch64-apple-ios-sim
 
       - name: Run UI, doc, editor, and playground tests (default and harness)
+        if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: |
           cargo test --locked -p ui-tokens -p ui -p ui-kit -p blocksuite-playground-doc -p blocksuite-editor -p playground
           cargo test --locked -p ui-tokens -p ui -p ui-kit -p blocksuite-playground-doc -p blocksuite-editor -p playground --features harness
 
       - name: Test Desktop on macOS
         if: needs.changes.outputs.desktop-leaf-only == 'true'
-        run: cargo test --locked -p affine-desktop
+        run: |
+          cargo test --locked -p affine-desktop
+          cargo check --locked -p affine-desktop --all-targets --features harness
 
       - name: Deterministic Metal headless render and audit
         if: needs.changes.outputs.desktop-leaf-only != 'true'
@@ -800,7 +806,7 @@ jobs:
   js-room-coop:
     name: JS Room Coop & Rust-JS E2E
     needs: changes
-    if: needs.changes.outputs.native-ui == 'true'
+    if: needs.changes.outputs.native-ui == 'true' && needs.changes.outputs.desktop-rs-only != 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
