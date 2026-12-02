@@ -115,7 +115,7 @@ pub struct WorkspaceSession {
     client_id: u64,
     pub(crate) directory: StoreBackedDocDirectory,
     pub(crate) auth: AuthController,
-    pub(crate) sync: SpaceSyncEngine,
+    pub(crate) sync: Option<SpaceSyncEngine>,
     pub(crate) ws_handle: Option<WsHandle>,
     pub(crate) open_docs: BTreeMap<String, PageDocSession>,
     pub(crate) unopened_unpushed_docs: BTreeMap<String, PageDocSession>,
@@ -172,12 +172,33 @@ impl WorkspaceSession {
         base_url: impl Into<String>,
         initial_now_ms: i64,
     ) -> ClientResult<Self> {
+        let auth = AuthController::new(server_id, base_url, host_kind);
+        let mut sync_cfg = SpaceSyncConfig::workspace(db.space_id(), false);
+        sync_cfg.auth_mode = auth.socket_auth_mode();
+        let sync = SpaceSyncEngine::new(sync_cfg, IdConverter::new(db.space_id()));
+        Self::from_db(db, client_id, auth, Some(sync), initial_now_ms)
+    }
+
+    /// Open a workspace whose updates are written only to a local store.
+    pub fn from_local_workspace_db(
+        db: WorkspaceDb,
+        client_id: u64,
+        host_kind: HostKind,
+        initial_now_ms: i64,
+    ) -> ClientResult<Self> {
+        let auth = AuthController::new("local", "", host_kind);
+        Self::from_db(db, client_id, auth, None, initial_now_ms)
+    }
+
+    fn from_db(
+        db: WorkspaceDb,
+        client_id: u64,
+        auth: AuthController,
+        sync: Option<SpaceSyncEngine>,
+        initial_now_ms: i64,
+    ) -> ClientResult<Self> {
         let space_id = db.space_id().to_string();
         let directory = StoreBackedDocDirectory::new(WorkspaceDirectory::new(db), initial_now_ms);
-        let auth = AuthController::new(server_id, base_url, host_kind);
-        let mut sync_cfg = SpaceSyncConfig::workspace(&space_id, false);
-        sync_cfg.auth_mode = auth.socket_auth_mode();
-        let sync = SpaceSyncEngine::new(sync_cfg, IdConverter::new(&space_id));
         let media_replica_seed = generate_media_replica_seed_hex()?;
         Ok(Self {
             space_id,
@@ -253,12 +274,14 @@ impl WorkspaceSession {
         &mut self.auth
     }
 
-    pub fn sync_engine(&self) -> &SpaceSyncEngine {
-        &self.sync
+    pub fn sync_engine(&self) -> Option<&SpaceSyncEngine> {
+        self.sync.as_ref()
     }
 
-    pub fn sync_engine_mut(&mut self) -> &mut SpaceSyncEngine {
-        &mut self.sync
+    pub(crate) fn is_sync_ready(&self) -> bool {
+        self.sync
+            .as_ref()
+            .is_some_and(|sync| sync.state() == SpaceSyncState::Ready)
     }
 
     pub fn directory(&self) -> &StoreBackedDocDirectory {
@@ -276,21 +299,26 @@ impl WorkspaceSession {
         platform: NativeAuthPlatform,
     ) -> ClientResult<bool> {
         let loaded = self.auth.load_stored_credentials(host, platform)?;
-        self.sync.set_auth_mode(self.auth.socket_auth_mode());
+        if let Some(sync) = &mut self.sync {
+            sync.set_auth_mode(self.auth.socket_auth_mode());
+        }
         Ok(loaded)
     }
 
     /// Derive the current UI-ready [`WorkspaceSyncStatus`].
     pub fn sync_status(&self) -> WorkspaceSyncStatus {
+        let Some(sync) = &self.sync else {
+            return WorkspaceSyncStatus::Offline;
+        };
         let pending_blobs = self
             .blobs
             .values()
             .filter(|(rec, _)| rec.upload_state != BlobUploadState::Uploaded)
             .count();
-        let pending_updates = self.sync.offline_queue().len()
+        let pending_updates = sync.offline_queue().len()
             + self.doc_sync.unqueued_pending_push_count()
             + pending_blobs;
-        match self.sync.state() {
+        match sync.state() {
             SpaceSyncState::Offline => {
                 if pending_updates > 0 {
                     WorkspaceSyncStatus::Syncing { pending_updates }
@@ -324,8 +352,11 @@ impl WorkspaceSession {
         ws_url: &str,
         now_ms: i64,
     ) -> ClientResult<()> {
-        self.sync.set_auth_mode(self.auth.socket_auth_mode());
-        self.sync.connect(now_ms);
+        let Some(sync) = &mut self.sync else {
+            return Ok(());
+        };
+        sync.set_auth_mode(self.auth.socket_auth_mode());
+        sync.connect(now_ms);
         self.flush_outbound_to_host(host, ws_url, now_ms)
     }
 
@@ -336,7 +367,10 @@ impl WorkspaceSession {
         ws_url: &str,
         now_ms: i64,
     ) -> ClientResult<Vec<SpaceSyncEvent>> {
-        self.sync.on_ws_open(now_ms);
+        let Some(sync) = &mut self.sync else {
+            return Ok(Vec::new());
+        };
+        sync.on_ws_open(now_ms);
         self.flush_outbound_to_host(host, ws_url, now_ms)?;
         self.process_sync_events(now_ms)
     }
@@ -350,7 +384,10 @@ impl WorkspaceSession {
         frame: &str,
         now_ms: i64,
     ) -> ClientResult<Vec<SpaceSyncEvent>> {
-        self.sync.on_ws_text(frame, now_ms)?;
+        let Some(sync) = &mut self.sync else {
+            return Ok(Vec::new());
+        };
+        sync.on_ws_text(frame, now_ms)?;
         let events = self.process_sync_events(now_ms)?;
         self.flush_outbound_to_host(host, ws_url, now_ms)?;
         Ok(events)
@@ -364,7 +401,10 @@ impl WorkspaceSession {
         reason: &str,
         now_ms: i64,
     ) -> ClientResult<Vec<SpaceSyncEvent>> {
-        self.sync.on_ws_error(reason, now_ms);
+        let Some(sync) = &mut self.sync else {
+            return Ok(Vec::new());
+        };
+        sync.on_ws_error(reason, now_ms);
         let events = self.process_sync_events(now_ms)?;
         self.flush_outbound_to_host(host, ws_url, now_ms)?;
         Ok(events)
@@ -377,7 +417,10 @@ impl WorkspaceSession {
         ws_url: &str,
         now_ms: i64,
     ) -> ClientResult<Vec<SpaceSyncEvent>> {
-        self.sync.on_tick(now_ms)?;
+        let Some(sync) = &mut self.sync else {
+            return Ok(Vec::new());
+        };
+        sync.on_tick(now_ms)?;
         self.poll_invalidation_repair(now_ms);
         let events = self.process_sync_events(now_ms)?;
         self.flush_outbound_to_host(host, ws_url, now_ms)?;
@@ -474,7 +517,12 @@ impl WorkspaceSession {
             } else {
                 PushDocIntent::Update
             };
-            self.push_local_doc_update(item.doc_id.clone(), item.update.clone(), intent, now_ms)?;
+            self.push_local_doc_update(
+                item.doc_id.as_str(),
+                item.update.as_slice(),
+                intent,
+                now_ms,
+            )?;
         }
         Ok((summary, pending))
     }
@@ -665,7 +713,7 @@ impl WorkspaceSession {
         );
         let push = self.push_local_doc_update(
             doc_id,
-            inserted.update_v1.clone(),
+            inserted.update_v1.as_slice(),
             PushDocIntent::Update,
             now_ms,
         )?;
@@ -699,7 +747,7 @@ impl WorkspaceSession {
         if let Some(c) = commit {
             let push = self.push_local_doc_update(
                 doc_id,
-                c.update.clone(),
+                c.update.as_slice(),
                 PushDocIntent::Update,
                 now_ms,
             )?;

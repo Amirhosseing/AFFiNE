@@ -51,7 +51,7 @@ const TABLES: [WorkspaceDbTableName; 3] = [
 pub trait LocalDocStore {
     /// Append a CRDT update to document `doc_id` of workspace `workspace_id`. The store keeps
     /// the updates and deletions in call order until it has written them.
-    fn push_update(&self, workspace_id: &str, doc_id: &str, update: &[u8]);
+    fn push_update(&self, workspace_id: &str, doc_id: &str, update: Vec<u8>);
     /// Remove every update of document `doc_id` of workspace `workspace_id` that came before.
     fn delete_doc(&self, workspace_id: &str, doc_id: &str);
     /// Remember the active workspace and the document that its active pane shows.
@@ -86,9 +86,9 @@ impl LocalWorkspaces {
                     session.drain_pending_deleted_docs(),
                 )
             };
-            for update in &updates {
+            for update in updates {
                 self.store
-                    .push_update(workspace_id, &update.doc_id, &update.update);
+                    .push_update(workspace_id, &update.doc_id, update.update);
             }
             for doc_id in &deleted {
                 self.store.delete_doc(workspace_id, doc_id);
@@ -193,7 +193,7 @@ impl MergedWorkspace {
         let client_id = try_random_client_id()?;
         let db = self.workspace_db(space_id, client_id)?;
         let mut session =
-            WorkspaceSession::from_workspace_db(db, client_id, HostKind::Web, "local", "", now_ms)?;
+            WorkspaceSession::from_local_workspace_db(db, client_id, HostKind::Web, now_ms)?;
         for (id, bytes) in &self.pages {
             let mut page = PageDocSession::new(id, client_id)?;
             page.apply_remote_update_v1(bytes)?;
@@ -430,12 +430,10 @@ mod tests {
     }
 
     impl LocalDocStore for MemoryStore {
-        fn push_update(&self, workspace_id: &str, doc_id: &str, update: &[u8]) {
+        fn push_update(&self, workspace_id: &str, doc_id: &str, update: Vec<u8>) {
             let mut workspaces = self.workspaces.borrow_mut();
             let docs = workspaces.entry(workspace_id.to_owned()).or_default();
-            docs.entry(doc_id.to_owned())
-                .or_default()
-                .push(update.to_vec());
+            docs.entry(doc_id.to_owned()).or_default().push(update);
         }
 
         fn delete_doc(&self, workspace_id: &str, doc_id: &str) {
@@ -638,7 +636,7 @@ mod tests {
                 for (workspace_id, docs) in tab.workspaces.borrow().iter() {
                     for (doc_id, frames) in docs {
                         for frame in frames {
-                            both.push_update(workspace_id, doc_id, frame);
+                            both.push_update(workspace_id, doc_id, frame.clone());
                         }
                     }
                 }

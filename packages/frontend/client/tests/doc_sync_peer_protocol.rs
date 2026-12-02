@@ -1895,7 +1895,7 @@ async fn doc_level_permission_revoked_and_empty_remote_load_do_not_disrupt_space
         }
     });
     assert_eq!(
-        session.sync_engine().state(),
+        session.sync_engine().unwrap().state(),
         affine_store::sync::SpaceSyncState::Ready
     );
     assert!(

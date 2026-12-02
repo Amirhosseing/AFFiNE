@@ -43,7 +43,7 @@ impl WorkspaceSession {
     /// Ensure an already-hydrated local document has initiated its incremental `space:load-doc`
     /// handshake when connected (`Ready`). Marks `load_in_flight` only after dispatch succeeds.
     pub(crate) fn ensure_loaded_doc_synced(&mut self, doc_id: &str, now_ms: i64) {
-        if self.sync.state() != SpaceSyncState::Ready
+        if !self.is_sync_ready()
             || self.doc_sync.is_permanently_deleted(doc_id)
             || self.doc_sync.is_synced(doc_id)
             || self.doc_sync.is_load_in_flight(doc_id)
@@ -63,12 +63,15 @@ impl WorkspaceSession {
         doc_id: &str,
         now_ms: i64,
     ) -> ClientResult<T> {
+        let Some(sync) = &mut self.sync else {
+            return Err(ClientError::DocNotFound(doc_id.to_string()));
+        };
         let Ok(can_dispatch) = self.doc_sync.begin_remote_load(doc_id) else {
             return Err(ClientError::DocNotFound(doc_id.to_string()));
         };
         if can_dispatch
-            && self.sync.state() == SpaceSyncState::Ready
-            && self.sync.load_doc(doc_id, None, now_ms).is_ok()
+            && sync.state() == SpaceSyncState::Ready
+            && sync.load_doc(doc_id, None, now_ms).is_ok()
         {
             self.doc_sync.mark_load_in_flight(doc_id);
         }
@@ -76,10 +79,11 @@ impl WorkspaceSession {
     }
 
     pub(crate) fn poll_invalidation_repair(&mut self, now_ms: i64) {
-        if self.sync.state() == SpaceSyncState::Ready
+        if let Some(sync) = &mut self.sync
+            && sync.state() == SpaceSyncState::Ready
             && self.doc_sync.take_due_invalidation_repair(now_ms)
         {
-            if self.sync.load_doc_timestamps(None, now_ms).is_ok() {
+            if sync.load_doc_timestamps(None, now_ms).is_ok() {
                 self.doc_sync.on_invalidation_repair_started();
             } else {
                 self.doc_sync.on_doc_invalidated(now_ms);
@@ -88,7 +92,10 @@ impl WorkspaceSession {
     }
 
     pub(crate) fn process_sync_events(&mut self, now_ms: i64) -> ClientResult<Vec<SpaceSyncEvent>> {
-        let events = self.sync.drain_events();
+        let Some(sync) = &mut self.sync else {
+            return Ok(Vec::new());
+        };
+        let events = sync.drain_events();
         let mut first_err: Option<ClientError> = None;
         for ev in &events {
             let res: ClientResult<()> = match ev {
@@ -152,7 +159,7 @@ impl WorkspaceSession {
                     Ok(())
                 }
                 SpaceSyncEvent::PermissionRevoked { doc_id, .. } => {
-                    if self.sync.state() == SpaceSyncState::Ready {
+                    if self.is_sync_ready() {
                         if let Some(id) = doc_id {
                             self.doc_sync.on_doc_permission_revoked(id);
                             self.unopened_unpushed_docs.remove(id);
@@ -181,9 +188,11 @@ impl WorkspaceSession {
     }
 
     fn handle_joined(&mut self, now_ms: i64) {
-        for doc_id in self.doc_sync.pending_delete_doc_ids_to_dispatch() {
-            if self.sync.delete_doc(&doc_id, now_ms).is_ok() {
-                self.doc_sync.mark_delete_in_flight(&doc_id);
+        if let Some(sync) = &mut self.sync {
+            for doc_id in self.doc_sync.pending_delete_doc_ids_to_dispatch() {
+                if sync.delete_doc(&doc_id, now_ms).is_ok() {
+                    self.doc_sync.mark_delete_in_flight(&doc_id);
+                }
             }
         }
         let root_id = self.space_id.clone();
@@ -198,9 +207,11 @@ impl WorkspaceSession {
                 self.dispatch_incremental_load(&table_doc_id, now_ms);
             }
         }
-        for doc_id in self.doc_sync.loading_doc_ids_to_dispatch() {
-            if self.sync.load_doc(&doc_id, None, now_ms).is_ok() {
-                self.doc_sync.mark_load_in_flight(&doc_id);
+        if let Some(sync) = &mut self.sync {
+            for doc_id in self.doc_sync.loading_doc_ids_to_dispatch() {
+                if sync.load_doc(&doc_id, None, now_ms).is_ok() {
+                    self.doc_sync.mark_load_in_flight(&doc_id);
+                }
             }
         }
         let open_ids: Vec<String> = self.open_docs.keys().cloned().collect();
@@ -218,10 +229,10 @@ impl WorkspaceSession {
 
     fn dispatch_incremental_load(&mut self, doc_id: &str, now_ms: i64) {
         let state_vector = self.local_state_vector_for_doc(doc_id);
-        if self
-            .sync
-            .load_doc(doc_id, state_vector.as_deref(), now_ms)
-            .is_ok()
+        if let Some(sync) = &mut self.sync
+            && sync
+                .load_doc(doc_id, state_vector.as_deref(), now_ms)
+                .is_ok()
         {
             self.doc_sync.mark_load_in_flight(doc_id);
         }
@@ -372,7 +383,7 @@ impl WorkspaceSession {
     ) -> ClientResult<()> {
         let res = self.apply_doc_loaded(doc_id, missing, state, timestamp, now_ms);
         if self.doc_sync.take_stale_reload_needed(doc_id)
-            && self.sync.state() == SpaceSyncState::Ready
+            && self.is_sync_ready()
             && !self.doc_sync.is_permanently_deleted(doc_id)
             && !self.doc_sync.is_load_in_flight(doc_id)
         {
@@ -514,9 +525,7 @@ impl WorkspaceSession {
 
     fn trigger_reconcile_after_remote_error(&mut self, doc_id: &str, now_ms: i64) {
         self.doc_sync.on_remote_apply_failed(doc_id);
-        if self.sync.state() != SpaceSyncState::Ready
-            || self.doc_sync.is_permanently_deleted(doc_id)
-        {
+        if !self.is_sync_ready() || self.doc_sync.is_permanently_deleted(doc_id) {
             return;
         }
         if self.doc_sync.is_load_in_flight(doc_id) {
@@ -579,7 +588,7 @@ impl WorkspaceSession {
                     || open_docs.contains_key(id)
                     || unopened_unpushed_docs.contains_key(id)
             });
-        if self.sync.state() != SpaceSyncState::Ready {
+        if !self.is_sync_ready() {
             return;
         }
         for doc_id in advanced {

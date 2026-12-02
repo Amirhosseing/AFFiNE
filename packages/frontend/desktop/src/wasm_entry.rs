@@ -103,6 +103,7 @@ mod web_store {
             doc_id: &str,
         ) -> Vec<js_sys::Uint8Array>;
 
+        // The host retains the bytes until its next microtask.
         #[wasm_bindgen(method, js_name = pushUpdate)]
         fn push_update(this: &WebDesktopStore, workspace_id: &str, doc_id: &str, update: Vec<u8>);
 
@@ -161,8 +162,8 @@ mod web_store {
     }
 
     impl LocalDocStore for WebDesktopStore {
-        fn push_update(&self, workspace_id: &str, doc_id: &str, update: &[u8]) {
-            WebDesktopStore::push_update(self, workspace_id, doc_id, update.to_vec());
+        fn push_update(&self, workspace_id: &str, doc_id: &str, update: Vec<u8>) {
+            WebDesktopStore::push_update(self, workspace_id, doc_id, update);
         }
 
         fn delete_doc(&self, workspace_id: &str, doc_id: &str) {

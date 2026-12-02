@@ -516,12 +516,9 @@ pub(crate) fn render_doc_inspector(
                     let indent = (h.level.saturating_sub(1) as f32) * 12.0;
                     rows.push(
                         div()
-                            .id(ui::SharedString::from(format!(
-                                "desktop.inspector.heading.{}",
-                                h.block_id
-                            )))
+                            .id(("desk-outline", stable_fnv1a_u64(&block_id)))
                             .snapshot(
-                                format_args!("desktop.inspector.heading.{}", h.block_id),
+                                format_args!("desktop.inspector.heading.{block_id}"),
                                 Some("desktop.inspector"),
                             )
                             .h(px(OUTLINE_ROW_HEIGHT))
@@ -741,4 +738,12 @@ fn info_row(label: &'static str, value: String, palette: DesktopPalette) -> ui::
                 .text_color(palette.text_primary)
                 .child(value),
         )
+}
+
+fn stable_fnv1a_u64(id: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    id.bytes().fold(OFFSET, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+    })
 }

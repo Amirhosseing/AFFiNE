@@ -1086,6 +1086,7 @@ async fn online_delete_acked_before_flush_leaves_no_orphan_pending_remote_delete
     assert!(
         session
             .sync_engine()
+            .unwrap()
             .offline_queue()
             .iter()
             .any(|e| e.doc_id == doc_id)
@@ -1118,6 +1119,7 @@ async fn online_delete_acked_before_flush_leaves_no_orphan_pending_remote_delete
     assert!(
         !session
             .sync_engine()
+            .unwrap()
             .offline_queue()
             .iter()
             .any(|e| e.doc_id == doc_id),

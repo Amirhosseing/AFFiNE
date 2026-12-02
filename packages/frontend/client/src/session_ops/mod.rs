@@ -33,7 +33,10 @@ impl WorkspaceSession {
         ws_url: &str,
         now_ms: i64,
     ) -> ClientResult<()> {
-        while let Some(item) = self.sync.peek_outbound() {
+        let Some(sync) = &mut self.sync else {
+            return Ok(());
+        };
+        while let Some(item) = sync.peek_outbound() {
             match item {
                 SpaceSyncOutbound::Transport(EngineIoOutput::OpenWebsocket { .. }) => {
                     let ctx = self.auth.api_context();
@@ -44,11 +47,11 @@ impl WorkspaceSession {
                     }
                     match host.ws_connect(ws_url, &headers) {
                         Ok(handle) => {
-                            let _ = self.sync.pop_outbound();
+                            let _ = sync.pop_outbound();
                             self.ws_handle = Some(handle);
                         }
                         Err(err) => {
-                            let _ = self.sync.pop_outbound();
+                            let _ = sync.pop_outbound();
                             self.handle_outbound_ws_error(host, &err.to_string(), now_ms);
                             return Err(err);
                         }
@@ -61,16 +64,16 @@ impl WorkspaceSession {
                         self.handle_outbound_ws_error(host, &err.to_string(), now_ms);
                         return Err(err);
                     }
-                    let _ = self.sync.pop_outbound();
+                    let _ = sync.pop_outbound();
                 }
                 SpaceSyncOutbound::Transport(EngineIoOutput::CloseTransport) => {
-                    let _ = self.sync.pop_outbound();
+                    let _ = sync.pop_outbound();
                     if let Some(handle) = self.ws_handle.take() {
                         host.ws_close(handle)?;
                     }
                 }
                 _ => {
-                    let _ = self.sync.pop_outbound();
+                    let _ = sync.pop_outbound();
                 }
             }
         }
@@ -78,12 +81,18 @@ impl WorkspaceSession {
     }
 
     fn handle_outbound_ws_error(&mut self, host: &mut dyn HostBridge, reason: &str, now_ms: i64) {
-        self.sync.on_ws_error(reason, now_ms);
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        sync.on_ws_error(reason, now_ms);
         let _ = self.process_sync_events(now_ms);
-        while let Some(post) = self.sync.peek_outbound() {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        while let Some(post) = sync.peek_outbound() {
             match post {
                 SpaceSyncOutbound::Transport(EngineIoOutput::CloseTransport) => {
-                    let _ = self.sync.pop_outbound();
+                    let _ = sync.pop_outbound();
                     if let Some(handle) = self.ws_handle.take() {
                         let _ = host.ws_close(handle);
                     }
@@ -92,7 +101,7 @@ impl WorkspaceSession {
                 | SpaceSyncOutbound::Transport(
                     EngineIoOutput::SendWsText(_) | EngineIoOutput::SendWsBinary(_),
                 ) => {
-                    let _ = self.sync.pop_outbound();
+                    let _ = sync.pop_outbound();
                 }
                 _ => break,
             }
@@ -111,9 +120,10 @@ impl WorkspaceSession {
         intent: PushDocIntent,
         now_ms: i64,
     ) -> ClientResult<()> {
-        self.sync
-            .push_doc_update(doc_id.to_string(), update, intent, now_ms)?;
-        self.doc_sync.record_reconcile_push_dispatched(doc_id);
+        if let Some(sync) = &mut self.sync {
+            sync.push_doc_update(doc_id.to_string(), update, intent, now_ms)?;
+            self.doc_sync.record_reconcile_push_dispatched(doc_id);
+        }
         Ok(())
     }
 
@@ -142,12 +152,8 @@ impl WorkspaceSession {
         let Some(page) = page_opt else {
             // Document is not yet hydrated from SQLite; stage the delta without inserting an
             // empty PageDocSession into `open_docs` so later hydration merges with the disk base.
-            let push = self.push_local_doc_update(
-                doc_id,
-                update_v1.to_vec(),
-                PushDocIntent::Update,
-                now_ms,
-            )?;
+            let push =
+                self.push_local_doc_update(doc_id, update_v1, PushDocIntent::Update, now_ms)?;
             self.unhydrated_pending_deltas
                 .entry(doc_id.to_string())
                 .or_default()
@@ -228,7 +234,7 @@ impl WorkspaceSession {
             );
         }
         let push =
-            self.push_local_doc_update(doc_id, diff.clone(), PushDocIntent::Update, now_ms)?;
+            self.push_local_doc_update(doc_id, diff.as_slice(), PushDocIntent::Update, now_ms)?;
         self.push_stamped_persist_update(
             PendingDocUpdate {
                 doc_id: doc_id.to_string(),
@@ -312,7 +318,7 @@ impl WorkspaceSession {
                     );
                     let push = self.push_local_doc_update(
                         doc_id,
-                        diff.clone(),
+                        diff.as_slice(),
                         PushDocIntent::Update,
                         now_ms,
                     )?;
@@ -391,7 +397,9 @@ impl WorkspaceSession {
         self.evicted_remote_doc_ids.retain(|id| id != doc_id);
         #[cfg(not(target_family = "wasm"))]
         self.clock_receipts.forget(doc_id);
-        self.sync.discard_offline_writes_for_doc(doc_id);
+        if let Some(sync) = &mut self.sync {
+            sync.discard_offline_writes_for_doc(doc_id);
+        }
         self.doc_sync.mark_permanently_deleted(doc_id);
         if self.active_doc_id.as_deref() == Some(doc_id) {
             self.active_doc_id = None;
@@ -401,8 +409,9 @@ impl WorkspaceSession {
         if !self.pending_deleted_docs.iter().any(|d| d == doc_id) {
             self.pending_deleted_docs.push(doc_id.to_string());
         }
-        if self.sync.state() == SpaceSyncState::Ready
-            && self.sync.delete_doc(doc_id, now_ms).is_ok()
+        if let Some(sync) = &mut self.sync
+            && sync.state() == SpaceSyncState::Ready
+            && sync.delete_doc(doc_id, now_ms).is_ok()
         {
             self.doc_sync.mark_delete_in_flight(doc_id);
         }
@@ -449,7 +458,7 @@ impl WorkspaceSession {
     /// slots of a batch of `limit` in-memory unopened subdocs. Empty while the session is offline.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn unpushed_subdocs_to_hydrate(&self, limit: usize) -> Vec<String> {
-        if self.sync.state() != SpaceSyncState::Ready {
+        if !self.is_sync_ready() {
             return Vec::new();
         }
         self.doc_sync
@@ -701,7 +710,7 @@ mod tests {
             assert!(err.to_string().contains("simulated ws_send failure"));
             assert!(
                 matches!(
-                    session.sync_engine().state(),
+                    session.sync_engine().unwrap().state(),
                     SpaceSyncState::ReconnectScheduled { .. }
                 ),
                 "ws_send failure at offset {fail_offset} must transition to ReconnectScheduled"
@@ -711,14 +720,14 @@ mod tests {
                 "failed connection handle must be closed"
             );
             assert!(
-                session.sync_engine().peek_outbound().is_none(),
+                session.sync_engine().unwrap().peek_outbound().is_none(),
                 "no stale outbound frames may remain after ws_send disconnect"
             );
 
             // Reconnect on connection #2 without further send errors.
             host.fail_on_send_call = None;
             let SpaceSyncState::ReconnectScheduled { next_attempt_at_ms } =
-                session.sync_engine().state()
+                session.sync_engine().unwrap().state()
             else {
                 panic!("expected ReconnectScheduled");
             };
@@ -841,7 +850,12 @@ mod tests {
         // bounded and schedules a follow-up incremental load-doc after DocLoaded applies.
         let active_doc = "remote-burst-doc";
         assert_eq!(session.doc_sync.begin_remote_load(active_doc), Ok(true));
-        session.sync.load_doc(active_doc, None, 5_000).unwrap();
+        session
+            .sync
+            .as_mut()
+            .unwrap()
+            .load_doc(active_doc, None, 5_000)
+            .unwrap();
         session.doc_sync.mark_load_in_flight(active_doc);
         session
             .flush_outbound_to_host(&mut host, TEST_WS_URL, 5_000)

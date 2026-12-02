@@ -179,16 +179,20 @@ impl DesktopEditorHost {
         self.syncing = true;
         let mut changed = false;
 
-        let workspace_id = store.active_workspace().id.clone();
-        let directory = self
-            .directories
-            .entry(workspace_id.clone())
-            .or_insert_with(|| DesktopDirectory::new(workspace_id.clone()));
+        let workspace_id = &store.active_workspace().id;
+        let directory = if let Some(directory) = self.directories.get_mut(workspace_id) {
+            directory
+        } else {
+            self.directories
+                .entry(workspace_id.clone())
+                .or_insert_with(|| DesktopDirectory::new(workspace_id.clone()))
+        };
         changed |= directory.commit_creates(store);
         if directory.has_pending_creates() {
             self.syncing = false;
             return changed;
         }
+        let workspace_id = &store.active_workspace().id;
 
         // 1. Collect incremental view-originated edits (`O(delta)` via `encode_diff_v1`).
         let mut dirty_updates: Vec<(String, Vec<u8>)> = Vec::new();
@@ -201,10 +205,14 @@ impl DesktopEditorHost {
             // Each mounted view starts with the workspace prefix. Only scan its map when
             // an upload or paste has added a source since the last broadcast.
             if doc.blobs.len() > mounted.blob_cursor {
-                let workspace_blobs = self
-                    .workspace_blobs
-                    .entry(mounted.workspace_id.clone())
-                    .or_default();
+                let workspace_blobs =
+                    if let Some(blobs) = self.workspace_blobs.get_mut(&mounted.workspace_id) {
+                        blobs
+                    } else {
+                        self.workspace_blobs
+                            .entry(mounted.workspace_id.clone())
+                            .or_default()
+                    };
                 for (source, bytes) in &doc.blobs {
                     if !workspace_blobs.sources.contains(source) {
                         workspace_blobs.sources.insert(source.clone());
@@ -214,7 +222,7 @@ impl DesktopEditorHost {
                     }
                 }
             }
-            if mounted.workspace_id != workspace_id {
+            if &mounted.workspace_id != workspace_id {
                 continue;
             }
             let doc_id = mounted.doc_id.clone();
@@ -257,17 +265,18 @@ impl DesktopEditorHost {
         directory.refresh(store);
 
         // 3. Install the new blobs before refreshing any updated block that refers to them.
+        let workspace_id = &store.active_workspace().id;
         let workspace_blobs = self
             .workspace_blobs
-            .entry(workspace_id.clone())
-            .or_default();
+            .get(workspace_id)
+            .map_or(&[][..], |blobs| blobs.entries.as_slice());
         for mounted in self
             .pane_editors
             .values_mut()
             .chain(self.peek_editor.iter_mut())
-            .filter(|mounted| mounted.workspace_id == workspace_id)
+            .filter(|mounted| &mounted.workspace_id == workspace_id)
         {
-            let blobs = &workspace_blobs.entries[mounted.blob_cursor..];
+            let blobs = &workspace_blobs[mounted.blob_cursor..];
             let entry = store
                 .get_doc(&mounted.doc_id)
                 .filter(|entry| entry.revision > mounted.last_synced_store_rev);
@@ -291,7 +300,7 @@ impl DesktopEditorHost {
                         cx,
                     )
                 });
-                mounted.blob_cursor = workspace_blobs.entries.len();
+                mounted.blob_cursor = workspace_blobs.len();
                 mounted.last_seen_view_rev = new_view_rev;
                 mounted.last_seen_view_sv = new_view_sv;
                 if let (Some(entry), Some(update)) = (entry, update) {

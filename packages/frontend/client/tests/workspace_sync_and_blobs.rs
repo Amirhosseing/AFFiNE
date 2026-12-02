@@ -97,7 +97,7 @@ fn multi_doc_switching_at_directory_auth_spacesync_and_blob_undo_pipeline() {
         .create_document("Sync Protocol", EditorDocMode::Page, Some("op-b"), 2_100)
         .unwrap();
     assert_ne!(doc_a.id, doc_b.id);
-    assert!(session.sync_engine().offline_queue().len() >= 2);
+    assert!(session.sync_engine().unwrap().offline_queue().len() >= 2);
     assert!(matches!(
         session.sync_status(),
         WorkspaceSyncStatus::Syncing { pending_updates } if pending_updates >= 2
