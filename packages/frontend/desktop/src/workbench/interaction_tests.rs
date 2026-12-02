@@ -277,7 +277,7 @@ fn resizing_clamps_at_limits_and_pointer_down_activates_either_split_pane() {
 }
 
 #[test]
-fn workbench_buttons_close_an_inactive_tab_and_move_the_current_page_to_trash() {
+fn workbench_buttons_close_an_inactive_tab_and_confirm_before_moving_the_page_to_trash() {
     let app = Workbench::new(1100, 780);
     app.key("ctrl-n");
     let new_id = app.shell(|view, _, _| {
@@ -298,7 +298,20 @@ fn workbench_buttons_close_an_inactive_tab_and_move_the_current_page_to_trash() 
             Some(new_id.as_str())
         );
     });
-    app.click("desktop.topbar.move_to_trash");
+    for action in ["cancel", "confirm"] {
+        app.click("desktop.topbar.more");
+        app.click("desktop.header.menu.trash");
+        app.shell(|view, _, _| {
+            assert!(
+                view.state
+                    .store
+                    .trashed_docs()
+                    .iter()
+                    .all(|doc| doc.id != new_id)
+            );
+        });
+        app.click(&format!("desktop.header.trash.{action}"));
+    }
     app.shell(|view, _, _| {
         assert!(
             view.state

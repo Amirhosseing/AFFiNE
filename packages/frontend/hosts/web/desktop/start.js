@@ -189,7 +189,8 @@ export async function startDesktop(
         params.get('workspace') || undefined,
         params.get('doc') || undefined,
         store ?? undefined,
-        Date.now()
+        Date.now(),
+        () => clearDesktopSplit(globalThis)
       );
     } finally {
       store?.releaseInitialFrames?.();
@@ -200,6 +201,14 @@ export async function startDesktop(
   return typeof locks?.request === 'function'
     ? locks.request(DESKTOP_START_LOCK, mount)
     : mount();
+}
+
+/** Removes a closed split from the current URL without adding a history entry. */
+export function clearDesktopSplit(env) {
+  const url = new URL(env.location.href);
+  if (!url.searchParams.has('split')) return;
+  url.searchParams.delete('split');
+  env.history.replaceState(env.history.state, '', url);
 }
 
 /** Name of the Web Locks API lock that desktop startup holds. */

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 
 import {
+  clearDesktopSplit,
   DESKTOP_START_LOCK,
   flushDesktopOnHide,
   openDesktopStore,
@@ -71,7 +72,10 @@ void test('the desktop registers fonts in order, then, under the start lock, ope
         default: async () => calls.push('init'),
         register_web_desktop_font: bytes => calls.push(['font', ...bytes]),
         web_desktop_workspace_ids: () => ['ws-a', 'ws-b'],
-        wasm_desktop_main: (...args) => calls.push(['mount', ...args]),
+        wasm_desktop_main: (...args) => {
+          assert.equal(typeof args.pop(), 'function');
+          calls.push(['mount', ...args]);
+        },
       };
       const preview = {
         registerFont: bytes => calls.push(['preview', ...bytes]),
@@ -104,6 +108,32 @@ void test('the desktop registers fonts in order, then, under the start lock, ope
       ]);
     });
   }
+});
+
+void test('closing the final split removes only split from the desktop URL', () => {
+  const state = { scroll: 24 };
+  const env = {
+    location: {
+      href: 'https://example.com/desktop/?workspace=ws&doc=page&theme=dark&split=1&split=true#block',
+    },
+    history: {
+      state,
+      replaceState(received, title, url) {
+        assert.equal(received, state);
+        assert.equal(title, '');
+        env.location.href = url.href;
+        this.calls++;
+      },
+      calls: 0,
+    },
+  };
+  clearDesktopSplit(env);
+  clearDesktopSplit(env);
+  assert.equal(env.history.calls, 1);
+  assert.equal(
+    env.location.href,
+    'https://example.com/desktop/?workspace=ws&doc=page&theme=dark#block'
+  );
 });
 
 void test('an unavailable font stops desktop startup', async t => {

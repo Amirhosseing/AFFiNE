@@ -14,16 +14,21 @@ use blocksuite_editor::inline_input::Utf16ImeBuffer;
 pub(crate) use interaction::backdrop;
 use interaction::{ResizeDrag, ResizeTarget, resize_capture, resize_handle};
 pub(crate) use search_input::search_input_handler;
+use topbar::{
+    APP_TABS_HEIGHT, HEADER_HEIGHT, HeaderOverlay, HeaderPosition, SPLIT_BREAKPOINT, ThreePaneDrag,
+    TitleEdit, render_app_tabs, render_detail_header, render_header_overlay, render_split_dividers,
+    sidebar_switch,
+};
 use ui::{
-    Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Window, div, px, svg,
+    Context, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, Render,
+    Styled, Window, div, px,
 };
 use ui_tokens::FONT_SANS;
 
 pub use crate::state::{DesktopAppState, DesktopModal, DocInspectorTab};
 
 use crate::{
-    CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, EDGELESS_ICON_SVG,
+    DesktopFlexExt,
     editor_host::DesktopEditorHost,
     palette_for,
     pane_render::render_pane_content,
@@ -45,6 +50,14 @@ pub struct DesktopShellView {
     focus_handle: FocusHandle,
     quick_search_focus: FocusHandle,
     settings_focus: FocusHandle,
+    header_focus: FocusHandle,
+    header_overlay: Option<HeaderOverlay>,
+    title_edit: Option<TitleEdit>,
+    three_pane_drag: Option<ThreePaneDrag>,
+    #[cfg(target_arch = "wasm32")]
+    web_split_closed: Option<js_sys::Function>,
+    #[cfg(target_arch = "wasm32")]
+    was_split: bool,
     modal_return_focus: Option<FocusHandle>,
     search_input: Utf16ImeBuffer,
     resize: Option<ResizeDrag>,
@@ -67,11 +80,106 @@ impl DesktopShellView {
             focus_handle: cx.focus_handle(),
             quick_search_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
+            header_focus: cx.focus_handle(),
+            header_overlay: None,
+            title_edit: None,
+            three_pane_drag: None,
+            #[cfg(target_arch = "wasm32")]
+            web_split_closed: None,
+            #[cfg(target_arch = "wasm32")]
+            was_split: false,
             modal_return_focus: None,
             search_input: Utf16ImeBuffer::default(),
             resize: None,
             docked_sidebar_open: None,
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn use_web_chrome(&mut self, on_split_closed: Option<js_sys::Function>) {
+        self.state.web_chrome = true;
+        self.was_split = self.state.split.is_split();
+        self.web_split_closed = on_split_closed;
+    }
+
+    fn capture_header_key(
+        &mut self,
+        event: &ui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if self.header_overlay.is_some() {
+            if key == "escape" {
+                self.close_header_overlay(window, cx);
+            } else if key == "tab" || key == "enter" || key == "space" {
+                return;
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        } else if self.title_edit.is_some() {
+            if matches!(key, "escape" | "enter") && !self.title_is_composing(cx) {
+                self.finish_title_edit(key == "enter", cx);
+                window.focus(&self.focus_handle, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        } else {
+            self.capture_modal_key(event, window, cx);
+        }
+    }
+
+    fn workbench_key(
+        &mut self,
+        event: &ui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.header_overlay.is_none() && self.title_edit.is_none() {
+            self.handle_key_down(event, window, cx);
+        }
+    }
+
+    fn render_sidebar_panel(
+        &mut self,
+        active_route: &crate::split_view::DesktopRoute,
+        width: f32,
+        height: f32,
+        palette: crate::DesktopPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let scroll = self.state.sidebar.scroll_y;
+        let previous_rows = self.sidebar_rows.row_count();
+        let sidebar = &mut self.state.sidebar;
+        let rows = &mut self.sidebar_rows;
+        let store = &self.state.store;
+        let element = render_sidebar(
+            sidebar,
+            store,
+            rows,
+            active_route,
+            width,
+            height,
+            palette,
+            cx,
+        );
+        if rows.row_count() < previous_rows
+            && scroll > rows.max_scroll()
+            && rows.max_scroll() < rows.viewport_height()
+        {
+            sidebar.scroll_y = 0.0;
+            return render_sidebar(
+                sidebar,
+                store,
+                rows,
+                active_route,
+                width,
+                height,
+                palette,
+                cx,
+            );
+        }
+        element
     }
 
     pub fn state(&self) -> &DesktopAppState {
@@ -175,8 +283,22 @@ impl Render for DesktopShellView {
         // Sync all mounted editors BEFORE pruning closed panes so closing a split pane
         // never discards uncommitted Yjs V1 edits.
         self.editor_host.sync_all(&mut self.state.store, cx);
+        if !self.state.web_chrome {
+            self.state.split.sync_app_tab();
+        }
         self.save_local_workspaces_if_changed();
-        let active_pane_ids: Vec<_> = self.state.split.panes.iter().map(|p| p.id).collect();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let split = self.state.split.is_split();
+            if self.was_split
+                && !split
+                && let Some(notify) = &self.web_split_closed
+            {
+                let _ = notify.call0(&wasm_bindgen::JsValue::UNDEFINED);
+            }
+            self.was_split = split;
+        }
+        let active_pane_ids = self.state.split.mounted_pane_ids();
         self.editor_host.retain_panes(&active_pane_ids, cx);
         self.editor_host.begin_html_embed_frame();
 
@@ -186,14 +308,22 @@ impl Render for DesktopShellView {
             && !peek_open
             && matches!(self.state.modal, Some(DesktopModal::Settings));
 
+        if quick_search_open || peek_open || settings_open {
+            self.header_overlay = None;
+        }
+        self.drop_stale_header_controls(cx);
         let modal_focus = if quick_search_open {
             Some(self.quick_search_focus.clone())
         } else if settings_open {
             Some(self.settings_focus.clone())
+        } else if self.header_overlay.is_some() {
+            Some(self.header_focus.clone())
         } else {
             None
         };
-        self.update_shell_focus(modal_focus, window, cx);
+        if self.header_overlay.is_none() || !self.header_focus.contains_focused(window, cx) {
+            self.update_shell_focus(modal_focus, window, cx);
+        }
         self.sync_search_input();
 
         let palette = palette_for(self.state.theme);
@@ -201,6 +331,16 @@ impl Render for DesktopShellView {
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
         let compact = vp_w < 700.0;
+        let folded = vp_w < SPLIT_BREAKPOINT;
+        let native_tabs_h = if self.state.web_chrome {
+            0.0
+        } else {
+            APP_TABS_HEIGHT
+        };
+        let body_h = (vp_h - native_tabs_h).max(0.0);
+        if folded || self.state.split.panes.len() != 3 {
+            self.three_pane_drag = None;
+        }
         match (compact, self.docked_sidebar_open) {
             (true, None) => {
                 self.docked_sidebar_open = Some(self.state.sidebar.open);
@@ -231,229 +371,43 @@ impl Render for DesktopShellView {
             || settings_open
             || drawer_open
             || inspector_floating
-            || self.resize.is_some();
-        let pane_body_h = (vp_h - 86.0).max(160.0);
+            || self.header_overlay.is_some()
+            || self.title_edit.is_some()
+            || self.resize.is_some()
+            || self.three_pane_drag.is_some();
+        let pane_body_h = (body_h - HEADER_HEIGHT).max(0.0);
 
         let active_route = self.state.split.active().active_route().clone();
         let active_doc_id = active_route.doc_id().map(ToOwned::to_owned);
-        let active_mode = self.state.split.active().active_mode();
-        let active_title = self.state.route_title(&active_route);
-        let is_fav = active_doc_id
-            .as_deref()
-            .and_then(|id| self.state.store.get_doc(id))
-            .is_some_and(|e| e.meta.is_favorite);
-        let can_back = self.state.split.active().can_go_back();
-        let can_fwd = self.state.split.active().can_go_forward();
-        #[cfg(not(target_family = "wasm"))]
-        let is_readonly_sqlite = self.state.store.sqlite_backing.is_some();
-        #[cfg(target_family = "wasm")]
-        let is_readonly_sqlite = false;
-
-        let topbar = topbar::render_topbar(
-            &active_title,
-            active_doc_id.clone(),
-            active_mode,
-            is_fav,
-            can_back,
-            can_fwd,
-            is_readonly_sqlite,
-            active_doc_id
-                .as_deref()
-                .and_then(|id| self.state.store.get_doc(id))
-                .is_some_and(|entry| !entry.meta.trashed),
-            workbench_w < 640.0,
-            self.state.split.is_split(),
-            palette,
-            cx,
-        );
-
-        // Render 1..=3 split panes
         let pane_count = self.state.split.panes.len();
-        let active_pane_idx = self.state.split.active_pane;
-        let split_ratio = self.state.split.split_ratio;
-        let mut panes_row = div()
-            .flex()
-            .flex_row()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .items_stretch();
-
+        let visible_panes = if folded {
+            let active = self.state.split.active_pane;
+            active..active + 1
+        } else {
+            0..pane_count
+        };
+        let widths = self.state.split.pane_fractions();
+        let mut panes_row = div().flex().w_full().h_full().items_stretch();
         let mut pane_origin_x = sidebar_w;
-        let pane_origin_y = 84.0;
-        for idx in 0..pane_count {
-            let pane_w = if pane_count == 1 {
-                workbench_w
-            } else if pane_count == 2 {
-                if idx == 0 {
-                    workbench_w * split_ratio
-                } else {
-                    workbench_w * (1.0 - split_ratio)
-                }
-            } else {
-                workbench_w / (pane_count as f32)
-            };
-            let is_focused = idx == active_pane_idx;
-            let tab_meta: Vec<(usize, String, DocViewMode, bool)> = self.state.split.panes[idx]
-                .tabs
-                .iter()
-                .enumerate()
-                .map(|(t_idx, t)| {
-                    (
-                        t_idx,
-                        self.state.route_title(&t.route),
-                        t.mode,
-                        t_idx == self.state.split.panes[idx].active_tab,
-                    )
-                })
-                .collect();
-
-            let mut tab_bar = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .h(px(36.0))
-                .px(px(10.0))
-                .bg(palette.bg_surface)
-                .border_b_1()
-                .border_color(if is_focused && pane_count > 1 {
-                    palette.accent
-                } else {
-                    palette.border
-                });
-
-            let can_close_tabs = tab_meta.len() > 1;
-            let mut tab_strip = div()
-                .id(ui::SharedString::from(format!("desktop.pane.{idx}.tabs")))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .min_w_0();
-            tab_strip.style().overflow.x = Some(ui::Overflow::Scroll);
-            for (t_idx, label, mode, is_active_tab) in tab_meta {
-                let mut tab = div().id(ui::SharedString::from(format!(
-                    "desktop.pane.{idx}.tab.{t_idx}"
-                )));
-                tab.style().max_size.width = Some(px(200.0).into());
-                tab_strip = tab_strip.child(
-                    tab.flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .h(px(28.0))
-                        .flex_shrink(0.0)
-                        .pl(px(8.0))
-                        .pr(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(if is_active_tab {
-                            palette.bg_elevated
-                        } else {
-                            ui::hsla(0.0, 0.0, 0.0, 0.0)
-                        })
-                        .border_1()
-                        .border_color(if is_active_tab {
-                            palette.border
-                        } else {
-                            ui::hsla(0.0, 0.0, 0.0, 0.0)
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.split.focus_pane(idx);
-                            this.state.split.panes[idx].select_tab(t_idx);
-                            cx.notify();
-                        }))
-                        .child(
-                            svg()
-                                .data(if mode == DocViewMode::Edgeless {
-                                    EDGELESS_ICON_SVG
-                                } else {
-                                    DOC_ICON_SVG
-                                })
-                                .w(px(12.0))
-                                .h(px(12.0))
-                                .text_color(if is_active_tab {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                }),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_ellipsis()
-                                .text_size(px(12.0))
-                                .font_weight(if is_active_tab {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active_tab {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .child(label),
-                        )
-                        .children(
-                            can_close_tabs
-                                .then(|| interaction::close_tab_button(idx, t_idx, palette, cx)),
-                        ),
-                );
-            }
-            tab_bar = tab_bar.child(tab_strip);
-
-            if pane_count > 1 {
-                let pane_mode_label = self.state.split.panes[idx].active_mode().label();
-                tab_bar = tab_bar.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(if is_focused {
-                                    palette.accent_soft
-                                } else {
-                                    palette.bg_pill
-                                })
-                                .text_size(px(11.0))
-                                .text_color(if is_focused {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                })
-                                .child(pane_mode_label),
-                        )
-                        .child(
-                            div()
-                                .id(ui::SharedString::from(format!("desktop.pane.{idx}.close")))
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(5.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.editor_host.sync_all(&mut this.state.store, cx);
-                                    this.state.split.close_pane(idx);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    svg()
-                                        .data(CLOSE_ICON_SVG)
-                                        .w(px(12.0))
-                                        .h(px(12.0))
-                                        .text_color(palette.text_muted),
-                                ),
-                        ),
-                );
-            }
+        let pane_origin_y = native_tabs_h + HEADER_HEIGHT;
+        for idx in visible_panes.clone() {
+            let pane_w = workbench_w * if folded { 1.0 } else { widths[idx] };
+            let first = idx == visible_panes.start;
+            let last = idx + 1 == visible_panes.end;
+            let header = render_detail_header(
+                self,
+                HeaderPosition {
+                    index: idx,
+                    first,
+                    last,
+                    split_visible: pane_count > 1,
+                    width: pane_w,
+                    right: pane_origin_x + pane_w,
+                    bottom: pane_origin_y,
+                },
+                palette,
+                cx,
+            );
 
             let content = render_pane_content(
                 &mut self.state.split.panes[idx],
@@ -486,6 +440,8 @@ impl Render for DesktopShellView {
                     Some("desktop.workbench"),
                 )
                 .w(px(pane_w))
+                .flex_shrink(0.0)
+                .relative()
                 .h_full()
                 .flex()
                 .flex_col()
@@ -497,11 +453,26 @@ impl Render for DesktopShellView {
                         cx.notify();
                     }
                 }))
-                .child(tab_bar)
-                .child(div().flex_1().min_h_0().w_full().child(content));
+                .child(header)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(content),
+                );
 
-            if idx + 1 < pane_count {
-                pane_el = pane_el.border_r_1().border_color(palette.border_strong);
+            if !last {
+                pane_el = pane_el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom(px(0.0))
+                        .right(px(0.0))
+                        .w(px(1.0))
+                        .bg(palette.border),
+                );
             }
             panes_row = panes_row.child(pane_el);
         }
@@ -515,41 +486,63 @@ impl Render for DesktopShellView {
             .flex()
             .flex_col()
             .bg(palette.bg_canvas)
-            .child(topbar)
             .child(panes_row);
 
         let mut root = div()
             .id("desktop.shell.root")
             .snapshot("desktop.shell.root", None)
             .track_focus(&self.focus_handle)
-            .capture_key_down(cx.listener(Self::capture_modal_key))
-            .on_key_down(cx.listener(Self::handle_key_down))
+            .capture_key_down(cx.listener(Self::capture_header_key))
+            .on_key_down(cx.listener(Self::workbench_key))
             .relative()
             .w_full()
             .h_full()
             .bg(palette.bg_canvas)
             .font_family(FONT_SANS)
             .flex()
-            .flex_row()
+            .flex_col()
             .items_stretch();
-
+        if !self.state.web_chrome {
+            root = root.child(render_app_tabs(self, palette, cx));
+        }
+        let mut body = div().w_full().flex_1().min_h_0().flex().items_stretch();
         if sidebar_w > 0.0 {
-            root = root.child(render_sidebar(
-                &mut self.state.sidebar,
-                &self.state.store,
-                &mut self.sidebar_rows,
+            let sidebar_header_h = if self.state.web_chrome {
+                HEADER_HEIGHT
+            } else {
+                0.0
+            };
+            let panel = self.render_sidebar_panel(
                 &active_route,
                 sidebar_w,
-                vp_h,
+                body_h - sidebar_header_h,
                 palette,
                 cx,
-            ));
+            );
+            let sidebar = div()
+                .w(px(sidebar_w))
+                .h_full()
+                .flex_shrink(0.0)
+                .flex()
+                .flex_col()
+                .bg(palette.bg_sidebar)
+                .children(self.state.web_chrome.then(|| {
+                    div()
+                        .h(px(sidebar_header_h))
+                        .flex_shrink(0.0)
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .child(sidebar_switch("desktop.sidebar.collapse", palette, cx))
+                }))
+                .child(div().flex_1().min_h_0().w_full().child(panel));
+            body = body.child(sidebar);
         }
 
-        root = root.child(workbench);
+        body = body.child(workbench);
 
         if let Some(tab) = self.state.inspector_tab.filter(|_| inspector_w > 0.0) {
-            root = root.child(div().w(px(inspector_w)).h_full().overflow_hidden().child(
+            body = body.child(div().w(px(inspector_w)).h_full().overflow_hidden().child(
                 render_doc_inspector(
                     tab,
                     active_doc_id.as_deref(),
@@ -560,20 +553,22 @@ impl Render for DesktopShellView {
             ));
         }
 
+        root = root.child(body);
         if sidebar_w > 0.0 {
             root = root.child(resize_handle(
                 ResizeTarget::Sidebar,
                 sidebar_w,
-                0.0,
+                native_tabs_h,
                 palette,
                 cx,
             ));
         }
-        if pane_count == 2 && workbench_w > 0.0 {
-            root = root.child(resize_handle(
-                ResizeTarget::Split(workbench_w),
-                sidebar_w + workbench_w * split_ratio,
-                48.0,
+        if !folded {
+            root = root.children(render_split_dividers(
+                self,
+                sidebar_w,
+                native_tabs_h,
+                workbench_w,
                 palette,
                 cx,
             ));
@@ -615,10 +610,7 @@ impl Render for DesktopShellView {
         }
 
         if drawer_open {
-            let sidebar = render_sidebar(
-                &mut self.state.sidebar,
-                &self.state.store,
-                &mut self.sidebar_rows,
+            let sidebar = self.render_sidebar_panel(
                 &active_route,
                 (vp_w - 32.0).clamp(0.0, 320.0),
                 vp_h,
@@ -696,6 +688,9 @@ impl Render for DesktopShellView {
             ));
         }
 
+        if let Some(header_overlay) = render_header_overlay(self, (vp_w, vp_h), palette, cx) {
+            root = root.child(header_overlay);
+        }
         self.editor_host.sync_html_embeds(panes_shielded, cx);
 
         root
@@ -704,6 +699,357 @@ impl Render for DesktopShellView {
 
 #[cfg(test)]
 mod tests {
+    use super::{DesktopAppState, DesktopShellView, px};
+    use crate::register_desktop_fonts;
+    use ui::{
+        AnyWindowHandle, AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform,
+        HeadlessWindow, Keystroke, Pixels, PlatformInputHandler, PlatformWindow, Point,
+        WindowBounds, WindowHandle, WindowOptions, harness::SnapshotRect, point, size,
+    };
+    use ui_tokens::ThemeMode;
+
+    struct HeaderTest {
+        app: ApplicationHandle,
+        shell: WindowHandle<DesktopShellView>,
+        window: HeadlessWindow,
+    }
+
+    impl HeaderTest {
+        fn web(width: u32, height: u32, split: bool) -> Self {
+            let platform = HeadlessPlatform::new(width, height, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+            let shell = app.update(|cx| {
+                register_desktop_fonts(cx).expect("desktop fonts");
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(width as f32), px(height as f32)),
+                        ))),
+                        ..WindowOptions::default()
+                    },
+                    |_, cx| {
+                        cx.new(|cx| {
+                            let mut state =
+                                DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                            state.web_chrome = true;
+                            if split {
+                                state.open_split_edgeless_for_active_doc();
+                            }
+                            DesktopShellView::new(state, cx)
+                        })
+                    },
+                )
+                .expect("desktop window")
+            });
+            let window = platform.windows().pop().expect("headless window");
+            window.request_frame();
+            Self { app, shell, window }
+        }
+
+        fn center(&self, id: &str) -> Point<Pixels> {
+            self.app.update(|cx| {
+                self.shell
+                    .update(cx, |_, window, _| {
+                        let bounds = window.frame_snapshot().elements[id].bounds;
+                        point(
+                            px(bounds.x + bounds.width * 0.5),
+                            px(bounds.y + bounds.height * 0.5),
+                        )
+                    })
+                    .expect("desktop shell")
+            })
+        }
+
+        fn click(&self, id: &str) {
+            self.window.simulate_click(self.center(id));
+            self.window.request_frame();
+        }
+
+        fn input(&self, f: impl FnOnce(&mut PlatformInputHandler)) {
+            let mut window = self.window.clone();
+            let mut handler = window.take_input_handler().expect("focused title input");
+            f(&mut handler);
+            window.set_input_handler(handler);
+            self.window.request_frame();
+        }
+
+        fn key(&self, key: &'static str) {
+            self.app.update(|cx| {
+                AnyWindowHandle::from(self.shell)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(Keystroke::parse(key).expect("key"), cx);
+                    })
+                    .expect("desktop window")
+            });
+            self.window.request_frame();
+        }
+    }
+
+    #[test]
+    fn web_header_renames_with_enter_or_blur_and_trashes_only_after_confirmation() {
+        let ui = HeaderTest::web(1280, 800, false);
+        for (text, exit, expected) in [
+            ("Cancelled", "escape", "AFFiNE Desktop Shell Architecture"),
+            ("标题 👋", "enter", "标题 👋"),
+            ("After blur", "blur", "After blur"),
+        ] {
+            ui.click("desktop.topbar.title");
+            ui.input(|input| input.replace_text_in_range(None, text));
+            if exit == "blur" {
+                ui.click("desktop.topbar.more");
+                ui.key("escape");
+            } else {
+                ui.key(exit);
+            }
+            ui.app.update(|cx| {
+                ui.shell
+                    .update(cx, |shell, _, _| {
+                        assert_eq!(
+                            shell
+                                .state
+                                .store
+                                .get_doc("doc-arch")
+                                .expect("document")
+                                .meta
+                                .title,
+                            expected
+                        );
+                    })
+                    .expect("desktop shell")
+            });
+        }
+
+        for (action, trashed) in [("cancel", false), ("confirm", true)] {
+            ui.click("desktop.topbar.more");
+            ui.click("desktop.header.menu.trash");
+            ui.app.update(|cx| {
+                ui.shell
+                    .update(cx, |shell, _, _| {
+                        assert!(
+                            !shell
+                                .state
+                                .store
+                                .get_doc("doc-arch")
+                                .expect("document")
+                                .meta
+                                .trashed
+                        );
+                    })
+                    .expect("desktop shell")
+            });
+            ui.click(&format!("desktop.header.trash.{action}"));
+            ui.app.update(|cx| {
+                ui.shell
+                    .update(cx, |shell, _, _| {
+                        assert_eq!(
+                            shell
+                                .state
+                                .store
+                                .get_doc("doc-arch")
+                                .expect("document")
+                                .meta
+                                .trashed,
+                            trashed
+                        );
+                    })
+                    .expect("desktop shell")
+            });
+        }
+    }
+
+    #[test]
+    fn title_escape_cancels_preedit_before_it_can_cancel_the_rename() {
+        let draft = "First draft";
+        let original = "AFFiNE Desktop Shell Architecture";
+        for (exit, expected) in [("enter", draft), ("escape", original)] {
+            let ui = HeaderTest::web(1280, 800, false);
+            ui.click("desktop.topbar.title");
+            ui.input(|input| {
+                input.replace_text_in_range(None, draft);
+                input.replace_and_mark_text_in_range(None, "候補", Some(2..2));
+                assert_eq!(input.marked_text_range(), Some(11..13));
+            });
+            ui.key("escape");
+            ui.app.update(|cx| {
+                ui.shell
+                    .update(cx, |_, window, _| {
+                        assert!(
+                            window.frame_snapshot().elements["desktop.topbar.title_input"].focused
+                        );
+                    })
+                    .expect("desktop shell")
+            });
+            ui.input(|input| {
+                assert!(input.marked_text_range().is_none());
+                assert_eq!(
+                    input.text_for_range(0..13, &mut None).as_deref(),
+                    Some(draft)
+                );
+            });
+            ui.key(exit);
+            ui.app.update(|cx| {
+                ui.shell
+                    .update(cx, |shell, _, _| {
+                        assert!(shell.title_edit.is_none());
+                        assert_eq!(
+                            shell.state.store.get_doc("doc-arch").unwrap().meta.title,
+                            expected
+                        );
+                    })
+                    .expect("desktop shell")
+            });
+        }
+    }
+
+    #[test]
+    fn narrow_trash_dialog_contains_a_long_title_and_accepts_confirmation() {
+        let viewport = SnapshotRect::new(0.0, 0.0, 390.0, 460.0);
+        let ui = HeaderTest::web(390, 460, false);
+        let long_title = "Quarterly planning notes ".repeat(60).trim_end().to_owned();
+        ui.click("desktop.topbar.title");
+        ui.input(|input| input.replace_text_in_range(None, &long_title));
+        ui.key("enter");
+        ui.click("desktop.topbar.more");
+        ui.click("desktop.header.menu.trash");
+
+        ui.app.update(|cx| {
+            ui.shell
+                .update(cx, |shell, window, _| {
+                    let doc = &shell.state.store.get_doc("doc-arch").unwrap().meta;
+                    assert_eq!(doc.title, long_title);
+                    assert!(!doc.trashed);
+                    let frame = window.frame_snapshot();
+                    let elements = &frame.elements;
+                    let dialog = elements["desktop.header.dialog"].bounds;
+                    assert_contains(viewport, dialog);
+                    for id in [
+                        "desktop.header.trash.cancel",
+                        "desktop.header.trash.confirm",
+                        "desktop.header.trash.body",
+                    ] {
+                        let element = &elements[id];
+                        assert_contains(dialog, element.bounds);
+                        assert_contains(element.content_mask, element.bounds);
+                    }
+                    assert!(
+                        elements["desktop.header.trash.body"].bounds.bottom()
+                            <= elements["desktop.header.trash.cancel"].bounds.y
+                    );
+                })
+                .expect("desktop shell")
+        });
+
+        ui.click("desktop.header.trash.confirm");
+        ui.app.update(|cx| {
+            ui.shell
+                .update(cx, |shell, _, _| {
+                    assert!(shell.state.store.get_doc("doc-arch").unwrap().meta.trashed);
+                    assert!(shell.header_overlay.is_none());
+                })
+                .expect("desktop shell")
+        });
+    }
+
+    fn assert_contains(outer: SnapshotRect, inner: SnapshotRect) {
+        assert!(!inner.is_empty(), "{inner:?}");
+        assert!(
+            outer.contains_point(inner.x, inner.y)
+                && outer.contains_point(inner.right(), inner.bottom()),
+            "{outer:?} does not contain {inner:?}"
+        );
+    }
+
+    #[test]
+    fn close_split_does_not_overlap_header_buttons() {
+        for (width, visible) in [(1200, 2), (1500, 3), (390, 1)] {
+            let ui = HeaderTest::web(width, 460, true);
+            if visible == 3 {
+                ui.app.update(|cx| {
+                    ui.shell
+                        .update(cx, |shell, _, cx| {
+                            shell.state.open_split_edgeless_for_active_doc();
+                            cx.notify();
+                        })
+                        .expect("desktop shell")
+                });
+                ui.window.request_frame();
+            }
+            ui.app.update(|cx| {
+                ui.shell
+                    .update(cx, |_, window, _| {
+                        let frame = window.frame_snapshot();
+                        let header_ids: Vec<_> = frame
+                            .elements
+                            .keys()
+                            .filter_map(|id| id.strip_suffix(".close_split"))
+                            .collect();
+                        assert_eq!(header_ids.len(), visible);
+                        for prefix in header_ids {
+                            let close = frame.elements[&format!("{prefix}.close_split")].bounds;
+                            for (id, element) in &frame.elements {
+                                if !id.strip_prefix(prefix).is_some_and(|suffix| {
+                                    suffix.starts_with('.') && suffix != ".close_split"
+                                }) || !element.interactive
+                                {
+                                    continue;
+                                }
+                                let b = element.bounds;
+                                assert!(
+                                    close.right() <= b.x
+                                        || b.right() <= close.x
+                                        || close.bottom() <= b.y
+                                        || b.bottom() <= close.y,
+                                    "{width}px: {prefix}.close_split {close:?} overlaps {id} {b:?}"
+                                );
+                            }
+                        }
+                    })
+                    .expect("desktop shell")
+            });
+        }
+    }
+
+    #[test]
+    fn web_split_folds_to_active_pane_and_keeps_the_other_pane() {
+        let ui = HeaderTest::web(390, 844, true);
+        ui.app.update(|cx| {
+            ui.shell
+                .update(cx, |shell, window, _| {
+                    assert_eq!(shell.state.split.panes.len(), 2);
+                    let frame = window.frame_snapshot();
+                    assert!(!frame.elements.contains_key("desktop.pane.0"));
+                    assert!(!frame.elements.contains_key("desktop.app_tabs"));
+                    assert_eq!(frame.elements["desktop.pane.1"].bounds.width, 390.0);
+                    assert_eq!(frame.elements["desktop.pane.1.topbar"].bounds.height, 52.0);
+                })
+                .expect("desktop shell")
+        });
+        ui.click("desktop.pane.1.topbar.more");
+        ui.app.update(|cx| {
+            ui.shell
+                .update(cx, |_, window, _| {
+                    assert!(
+                        !window
+                            .frame_snapshot()
+                            .elements
+                            .contains_key("desktop.header.menu.split")
+                    );
+                })
+                .expect("desktop shell")
+        });
+        ui.key("escape");
+        ui.click("desktop.pane.1.topbar.close_split");
+        ui.app.update(|cx| {
+            ui.shell
+                .update(cx, |shell, _, _| {
+                    assert_eq!(shell.state.split.panes.len(), 1);
+                    assert_eq!(shell.state.split.active().id, 1);
+                })
+                .expect("desktop shell")
+        });
+    }
+
     #[test]
     fn all_docs_stays_visible_when_a_deep_sidebar_scroll_loses_rows() {
         use super::DesktopShellView;

@@ -1,6 +1,8 @@
 //! Multi-tab workbench panes, side-by-side Split View, and per-pane independent
 //! navigation history (`Alt/Cmd+[` and `Alt/Cmd+]`) backed by `affine_client::NavHistory`.
 
+use std::collections::BTreeMap;
+
 use affine_client::{DirectKind, NavHistory, NavTarget, Origin, Scope};
 use blocksuite_editor::{block_flow::BlockFlow, edgeless::EdgelessCanvasState};
 
@@ -97,6 +99,7 @@ pub struct PaneState {
     pub block_flow: BlockFlow,
     pub edgeless: EdgelessCanvasState,
     next_tab_id: u64,
+    inactive_history: BTreeMap<u64, NavHistory>,
 }
 
 impl PaneState {
@@ -121,6 +124,7 @@ impl PaneState {
             block_flow: BlockFlow::new(),
             edgeless: EdgelessCanvasState::new(),
             next_tab_id: 2,
+            inactive_history: BTreeMap::new(),
         }
     }
 
@@ -170,10 +174,13 @@ impl PaneState {
             .iter()
             .position(|t| t.route == route && t.mode == mode)
         {
-            self.active_tab = pos;
-            self.scroll_y = 0.0;
+            self.select_tab(pos);
             return;
         }
+        self.push_tab(scope, route, mode);
+    }
+
+    pub(crate) fn push_tab(&mut self, scope: Scope, route: DesktopRoute, mode: DocViewMode) {
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
         let target = route.to_nav_target();
@@ -182,15 +189,20 @@ impl PaneState {
             route,
             mode,
         });
-        self.active_tab = self.tabs.len() - 1;
-        self.scroll_y = 0.0;
-        self.edgeless.camera_initialized = false;
+        self.select_tab(self.tabs.len() - 1);
         self.history
             .push(scope, target, Origin::Direct(DirectKind::AllDocs), None);
     }
 
     pub fn select_tab(&mut self, idx: usize) {
-        if idx < self.tabs.len() {
+        if idx < self.tabs.len() && idx != self.active_tab {
+            let history = self
+                .inactive_history
+                .remove(&self.tabs[idx].id)
+                .unwrap_or_default();
+            let old_history = std::mem::replace(&mut self.history, history);
+            self.inactive_history
+                .insert(self.active_tab().id, old_history);
             self.active_tab = idx;
             self.scroll_y = 0.0;
             self.edgeless.camera_initialized = false;
@@ -202,11 +214,17 @@ impl PaneState {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return false;
         }
-        self.tabs.remove(idx);
+        if idx == self.active_tab {
+            self.select_tab(if idx + 1 < self.tabs.len() {
+                idx + 1
+            } else {
+                idx - 1
+            });
+        }
+        let closed = self.tabs.remove(idx);
+        self.inactive_history.remove(&closed.id);
         if idx < self.active_tab {
             self.active_tab -= 1;
-        } else if idx == self.active_tab {
-            self.select_tab(idx.min(self.tabs.len() - 1));
         }
         true
     }
@@ -249,6 +267,16 @@ pub struct SplitLayout {
     /// Relative width ratio of the first pane in 2-pane horizontal split (`0.25..=0.75`).
     pub split_ratio: f32,
     next_pane_id: PaneId,
+    three_pane_dividers: [f32; 2],
+    app_tab_owner: u64,
+    app_tab_splits: BTreeMap<u64, AppTabSplit>,
+}
+
+struct AppTabSplit {
+    panes: Vec<PaneState>,
+    active: usize,
+    split_ratio: f32,
+    dividers: [f32; 2],
 }
 
 impl SplitLayout {
@@ -262,6 +290,9 @@ impl SplitLayout {
             active_pane: 0,
             split_ratio: 0.5,
             next_pane_id: 2,
+            three_pane_dividers: [1.0 / 3.0, 2.0 / 3.0],
+            app_tab_owner: 1,
+            app_tab_splits: BTreeMap::new(),
         }
     }
 
@@ -287,6 +318,77 @@ impl SplitLayout {
         self.split_ratio = ratio.clamp(Self::MIN_RATIO, Self::MAX_RATIO);
     }
 
+    pub(crate) fn sync_app_tab(&mut self) {
+        let active_tab_id = self.panes[0].active_tab().id;
+        if active_tab_id != self.app_tab_owner {
+            let previous = self.app_tab_owner;
+            let panes = self.panes.split_off(1);
+            if !panes.is_empty() && self.panes[0].tabs.iter().any(|tab| tab.id == previous) {
+                self.app_tab_splits.insert(
+                    previous,
+                    AppTabSplit {
+                        panes,
+                        active: self.active_pane,
+                        split_ratio: self.split_ratio,
+                        dividers: self.three_pane_dividers,
+                    },
+                );
+            }
+            if let Some(tab) = self.app_tab_splits.remove(&active_tab_id) {
+                self.panes.extend(tab.panes);
+                self.active_pane = tab.active;
+                self.split_ratio = tab.split_ratio;
+                self.three_pane_dividers = tab.dividers;
+            } else {
+                self.active_pane = 0;
+                self.split_ratio = 0.5;
+                self.three_pane_dividers = [1.0 / 3.0, 2.0 / 3.0];
+            }
+            self.app_tab_owner = active_tab_id;
+        }
+        self.app_tab_splits
+            .retain(|id, _| self.panes[0].tabs.iter().any(|tab| tab.id == *id));
+    }
+
+    pub(crate) fn app_tab_split_panes(&self, tab_id: u64) -> &[PaneState] {
+        if tab_id == self.app_tab_owner {
+            &self.panes[1..]
+        } else {
+            self.app_tab_splits
+                .get(&tab_id)
+                .map_or(&[], |tab| tab.panes.as_slice())
+        }
+    }
+
+    pub(crate) fn mounted_pane_ids(&self) -> Vec<PaneId> {
+        self.panes
+            .iter()
+            .chain(self.app_tab_splits.values().flat_map(|tab| &tab.panes))
+            .map(|pane| pane.id)
+            .collect()
+    }
+
+    pub(crate) fn pane_fractions(&self) -> [f32; 3] {
+        match self.panes.len() {
+            1 => [1.0, 0.0, 0.0],
+            2 => [self.split_ratio, 1.0 - self.split_ratio, 0.0],
+            _ => {
+                let [first, second] = self.three_pane_dividers;
+                [first, second - first, 1.0 - second]
+            }
+        }
+    }
+
+    pub(crate) fn move_three_pane_divider(&mut self, divider: usize, ratio: f32) {
+        let [first, second] = self.three_pane_dividers;
+        let minimum = Self::MIN_RATIO;
+        self.three_pane_dividers[divider] = if divider == 0 {
+            ratio.clamp(minimum, second - minimum)
+        } else {
+            ratio.clamp(first + minimum, 1.0 - minimum)
+        };
+    }
+
     /// Open `route` in a side-by-side split pane (creating one if currently single-pane,
     /// or reusing the rightmost split pane when already at `MAX_PANES`).
     pub fn open_in_split(&mut self, scope: Scope, route: DesktopRoute, mode: DocViewMode) -> usize {
@@ -298,7 +400,7 @@ impl SplitLayout {
             self.active_pane
         } else {
             let last = self.panes.len() - 1;
-            self.panes[last].open_tab(scope, route, mode);
+            self.panes[last].navigate(scope, route, Some(mode));
             self.active_pane = last;
             last
         }
@@ -317,9 +419,23 @@ impl SplitLayout {
         if self.panes.len() <= 1 || idx >= self.panes.len() {
             return false;
         }
-        self.panes.remove(idx);
-        if self.active_pane >= self.panes.len() {
-            self.active_pane = self.panes.len() - 1;
+        let widths = self.pane_fractions();
+        let mut closed = self.panes.remove(idx);
+        if idx == 0 {
+            let pane = &mut self.panes[0];
+            closed.active_tab_mut().route = pane.active_route().clone();
+            closed.active_tab_mut().mode = pane.active_mode();
+            pane.tabs = closed.tabs;
+            pane.active_tab = closed.active_tab;
+            pane.inactive_history = closed.inactive_history;
+            pane.next_tab_id = closed.next_tab_id;
+        }
+        if idx < self.active_pane || self.active_pane == self.panes.len() {
+            self.active_pane -= 1;
+        }
+        if self.panes.len() == 2 {
+            let first = widths[usize::from(idx == 0)];
+            self.set_split_ratio(first / (1.0 - widths[idx]));
         }
         true
     }
@@ -331,6 +447,55 @@ mod tests {
 
     fn test_scope() -> Scope {
         Scope::new("u-1", "https://app.affine.pro", "ws-1")
+    }
+
+    #[test]
+    fn app_tabs_keep_independent_history_and_split_panes() {
+        let mut layout =
+            SplitLayout::single(test_scope(), DesktopRoute::AllDocs, DocViewMode::Page);
+        layout
+            .active_mut()
+            .navigate(test_scope(), DesktopRoute::Journals, None);
+        layout.open_in_split(test_scope(), DesktopRoute::Favorites, DocViewMode::Page);
+        let right = layout.active().id;
+
+        layout.panes[0].push_tab(test_scope(), DesktopRoute::Trash, DocViewMode::Page);
+        layout.sync_app_tab();
+        assert_eq!(layout.panes.len(), 1);
+        assert!(!layout.active().can_go_back());
+
+        layout.panes[0].select_tab(0);
+        layout.sync_app_tab();
+        assert_eq!(layout.active().id, right);
+        assert!(layout.panes[0].go_back());
+        assert_eq!(layout.panes[0].active_route(), &DesktopRoute::AllDocs);
+        assert!(layout.close_pane(0));
+        assert_eq!(layout.active().tabs.len(), 2);
+        assert_eq!(layout.active().active_route(), &DesktopRoute::Favorites);
+    }
+
+    #[test]
+    fn three_pane_dividers_move_only_the_adjacent_panes_and_keep_focus_on_close() {
+        let mut layout =
+            SplitLayout::single(test_scope(), DesktopRoute::AllDocs, DocViewMode::Page);
+        layout.open_in_split(test_scope(), DesktopRoute::Journals, DocViewMode::Page);
+        layout.open_in_split(test_scope(), DesktopRoute::Favorites, DocViewMode::Page);
+        let [first, _, third] = layout.pane_fractions();
+        layout.move_three_pane_divider(0, 0.35);
+        let [new_first, _, new_third] = layout.pane_fractions();
+        assert_eq!(new_first, 0.35);
+        assert_eq!(new_third, third);
+        layout.move_three_pane_divider(1, 0.73);
+        let [still_first, second, new_third] = layout.pane_fractions();
+        assert_ne!(still_first, first);
+        assert_eq!(still_first, new_first);
+        assert!((second - 0.38).abs() < 1e-6);
+        assert!((new_third - 0.27).abs() < 1e-6);
+
+        layout.focus_pane(1);
+        let focused = layout.active().id;
+        assert!(layout.close_pane(0));
+        assert_eq!(layout.active().id, focused);
     }
 
     #[test]

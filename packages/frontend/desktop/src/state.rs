@@ -66,6 +66,7 @@ pub struct DesktopAppState {
     pub draft_store_error: Option<String>,
     pub sidebar: SidebarState,
     pub split: SplitLayout,
+    pub(crate) web_chrome: bool,
     /// Workbench layouts of the inactive workspaces, keyed by workspace ID.
     pub parked_layouts: BTreeMap<String, SplitLayout>,
     pub quick_search: QuickSearchState,
@@ -211,6 +212,7 @@ impl DesktopAppState {
             draft_store_error,
             sidebar: SidebarState::default(),
             split,
+            web_chrome: false,
             parked_layouts: BTreeMap::new(),
             quick_search: QuickSearchState::default(),
             peek_view: PeekViewState::default(),
@@ -272,24 +274,6 @@ impl DesktopAppState {
         };
     }
 
-    /// Resolve the best target document for the topbar `Peek` action without hardcoding IDs.
-    pub fn resolve_peek_target(&self) -> Option<String> {
-        self.split
-            .active()
-            .active_route()
-            .doc_id()
-            .and_then(|id| self.store.get_doc(id))
-            .and_then(|entry| {
-                entry
-                    .meta
-                    .outgoing_refs
-                    .first()
-                    .cloned()
-                    .or_else(|| Some(entry.meta.id.clone()))
-            })
-            .or_else(|| self.store.visible_docs().first().map(|d| d.id.clone()))
-    }
-
     pub fn navigate_active_pane(&mut self, route: DesktopRoute) {
         let scope = self.current_scope();
         let mode = match &route {
@@ -311,9 +295,13 @@ impl DesktopAppState {
                     DocMode::Page => DocViewMode::Page,
                     DocMode::Edgeless => DocViewMode::Edgeless,
                 });
-        self.split
-            .active_mut()
-            .open_tab(scope, DesktopRoute::Doc(doc_id.to_string()), mode);
+        let route = DesktopRoute::Doc(doc_id.to_string());
+        if self.web_chrome || self.split.active_pane != 0 {
+            self.split.active_mut().navigate(scope, route, Some(mode));
+        } else {
+            self.split.active_mut().open_tab(scope, route, mode);
+            self.split.sync_app_tab();
+        }
     }
 
     pub fn open_doc_in_split(&mut self, doc_id: &str) {
@@ -327,6 +315,98 @@ impl DesktopAppState {
                 });
         self.split
             .open_in_split(scope, DesktopRoute::Doc(doc_id.to_string()), mode);
+    }
+
+    pub(crate) fn open_app_tab(&mut self, mode: DocViewMode) {
+        let scope = self.current_scope();
+        self.split.panes[0].push_tab(scope, DesktopRoute::AllDocs, mode);
+        self.split.sync_app_tab();
+    }
+
+    pub(crate) fn duplicate_header_doc(&mut self, doc_id: &str) -> Option<String> {
+        use affine_client::ClientError;
+        use affine_store::directory::{CreateDocId, CreateDocRequest, DocId};
+        use blocksuite_playground_doc::{session::PageDocSession, try_random_client_id};
+
+        if self.store.is_readonly_sqlite() || !self.store.ensure_doc_hydrated(doc_id).ok()? {
+            return None;
+        }
+        let now = self.tick_ms();
+        let source = self
+            .store
+            .get_doc(doc_id)
+            .filter(|entry| !entry.meta.trashed)?;
+        let client_id = try_random_client_id().ok()?;
+        let id = format!("doc-{client_id:x}");
+        let mut page = PageDocSession::new(&id, client_id).ok()?;
+        page.apply_remote_update_v1(&source.session.encode_update_v1().ok()?)
+            .ok()?;
+        let root = source.snapshot.root.as_ref()?;
+        let title = if source.meta.title.is_empty() {
+            "Copy of Untitled".to_string()
+        } else {
+            format!("Copy of {}", source.meta.title)
+        };
+        page.set_block_title_text(&root.id, &title, now.max(0) as u64)
+            .ok()?;
+        let typed_id = DocId::new(id.clone()).ok()?;
+        let mut meta = source.meta.clone();
+        let note_id = source.note_id.clone();
+        let surface_id = source.surface_id.clone();
+        meta.id.clone_from(&id);
+        meta.title = title;
+        meta.is_favorite = false;
+        meta.journal_date = None;
+        meta.tags.clear();
+        meta.updated_at_ms = now;
+        let update = page.encode_update_v1().ok()?;
+        let request = CreateDocRequest {
+            id: CreateDocId::explicit(typed_id),
+            title: meta.title.clone(),
+            mode: meta.default_mode,
+            now_ms: now,
+        };
+        if let Some(result) = self.store.with_session(now, |session| {
+            let empty_page = PageDocSession::new(&id, client_id)
+                .map_err(|error| ClientError::Store(error.to_string()))?;
+            session
+                .directory()
+                .lock_directory()
+                .create_doc(request)
+                .map_err(|error| ClientError::Store(error.to_string()))?;
+            let updates = session.directory_mut().drain_pending_updates();
+            session.enqueue_pending_persist_updates(updates.clone());
+            for update in updates {
+                session.queue_doc_update(&update.doc_id, update.update, now)?;
+            }
+            session.register_loaded_doc(id.clone(), empty_page);
+            session.merge_local_doc_update(&id, &update, now)
+        }) {
+            result.ok()?.then_some(())?;
+            self.store.mark_writer_started(&id);
+        }
+        self.store.register_seeded(meta, page, note_id, surface_id);
+        self.store.index_doc_links(&id);
+        Some(id)
+    }
+
+    pub(crate) fn open_doc_in_split_with_mode(&mut self, doc_id: String, mode: DocViewMode) {
+        let scope = self.current_scope();
+        self.split
+            .open_in_split(scope, DesktopRoute::Doc(doc_id), mode);
+    }
+
+    pub(crate) fn rename_header_doc(&mut self, doc_id: &str, title: &str) -> bool {
+        if self.store.is_readonly_sqlite()
+            || !self
+                .store
+                .get_doc(doc_id)
+                .is_some_and(|doc| !doc.meta.trashed && doc.meta.title != title)
+        {
+            return false;
+        }
+        let now = self.tick_ms();
+        self.store.rename_doc(doc_id, title, now)
     }
 
     pub fn open_split_edgeless_for_active_doc(&mut self) {
@@ -390,6 +470,17 @@ impl DesktopAppState {
         }
         let now = self.tick_ms();
         self.store.trash_doc(doc_id, now)
+    }
+
+    pub(crate) fn trash_header_doc(&mut self, doc_id: &str) {
+        if self.trash_doc(doc_id) {
+            let scope = self.current_scope();
+            for pane in &mut self.split.panes {
+                if pane.active_route().doc_id() == Some(doc_id) {
+                    pane.navigate(scope.clone(), DesktopRoute::Trash, None);
+                }
+            }
+        }
     }
 
     pub fn restore_doc(&mut self, doc_id: &str) -> bool {
@@ -538,6 +629,64 @@ fn initial_route(store: &DesktopDocStore) -> DesktopRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn duplicate_queues_the_workspace_root_and_survives_local_reopen() {
+        use std::sync::{Arc, Mutex};
+
+        use affine_client::{HostKind, SqliteWorkspaceStore};
+        use affine_store::directory::DocId;
+        use blocksuite_playground_doc::read::BlockContent;
+
+        use crate::doc_store::SessionWriter;
+
+        const SERVER: &str = "test-server";
+        const ORIGIN: &str = "https://example.com";
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let space = state.store.active_workspace().id.clone();
+        let now = state.logical_clock_ms;
+        let sqlite = SqliteWorkspaceStore::open_in_memory(&space).await.unwrap();
+        let session = Arc::new(Mutex::new(
+            sqlite
+                .load_workspace_session("desktop", 41, HostKind::Native, SERVER, ORIGIN, now)
+                .await
+                .unwrap(),
+        ));
+        state.store.bind_writer(SessionWriter::new(
+            space.clone(),
+            session.clone(),
+            Default::default(),
+            now,
+        ));
+
+        let copy = state.duplicate_header_doc("doc-arch").expect("copy");
+        let title = "Copy of AFFiNE Desktop Shell Architecture";
+        state.store.unbind_writer();
+        let mut session = Arc::into_inner(session).unwrap().into_inner().unwrap();
+        let queued = session.sync_engine().unwrap().offline_queue();
+        assert!(queued.iter().any(|update| update.doc_id == space));
+        assert!(queued.iter().any(|update| update.doc_id == copy));
+        sqlite
+            .flush_session_mutations(&mut session, Some(SERVER), state.logical_clock_ms)
+            .await
+            .unwrap();
+        drop(session);
+
+        let reopened = sqlite
+            .load_workspace_session("desktop", 42, HostKind::Native, SERVER, ORIGIN, now)
+            .await
+            .unwrap();
+        let entry = reopened
+            .directory()
+            .lock_directory()
+            .get_doc(&DocId::new(copy.clone()).unwrap())
+            .unwrap()
+            .expect("copy in persisted directory");
+        assert_eq!(entry.title, title);
+        let page = sqlite.load_doc_session(&copy, 42).await.unwrap().unwrap();
+        let root = page.read_page_snapshot().unwrap().root.unwrap();
+        assert!(matches!(&root.content, BlockContent::Page { title: text } if text.plain == title));
+    }
 
     #[test]
     fn sidebar_folder_crud_and_trash_lifecycle() {

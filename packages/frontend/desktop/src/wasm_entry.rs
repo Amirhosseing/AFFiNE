@@ -201,6 +201,7 @@ pub fn wasm_desktop_main(
     doc_id: Option<String>,
     store: Option<WebDesktopStore>,
     now_ms: f64,
+    on_split_closed: Option<js_sys::Function>,
 ) -> Result<(), wasm_bindgen::JsError> {
     use ui::AppContext as _;
 
@@ -248,6 +249,7 @@ pub fn wasm_desktop_main(
         if let Err(err) = cx.open_window(ui::WindowOptions::default(), |_, cx| {
             cx.new(|cx| {
                 let mut shell = crate::workbench::DesktopShellView::new(state, cx);
+                shell.use_web_chrome(on_split_closed);
                 if let Some((sessions, store)) = local {
                     web_store::keep_bound(shell.bind_local_workspaces(
                         sessions,

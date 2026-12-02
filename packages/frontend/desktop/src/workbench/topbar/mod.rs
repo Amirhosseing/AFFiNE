@@ -1,0 +1,502 @@
+//! Document headers and window-level desktop controls.
+
+mod menu;
+mod tabs;
+mod title;
+
+pub(super) use menu::{HeaderOverlay, render_header_overlay};
+pub(super) use tabs::{ThreePaneDrag, render_app_tabs, render_split_dividers};
+pub(super) use title::TitleEdit;
+
+use ui::{
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, svg,
+};
+
+use super::{DesktopShellView, backdrop, interaction};
+use crate::{
+    CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG, INFO_ICON_SVG,
+    SIDEBAR_TOGGLE_SVG, STAR_FILLED_SVG,
+    split_view::{DocViewMode, PaneId},
+};
+
+pub(super) const HEADER_HEIGHT: f32 = 52.0;
+pub(super) const APP_TABS_HEIGHT: f32 = 40.0;
+pub(super) const SPLIT_BREAKPOINT: f32 = 640.0;
+
+#[derive(Clone, PartialEq, Eq)]
+struct DocTarget {
+    workspace: String,
+    pane: PaneId,
+    tab: u64,
+    doc: String,
+}
+
+impl DocTarget {
+    fn pane_index(&self, shell: &DesktopShellView) -> Option<usize> {
+        (shell.state.store.active_workspace().id == self.workspace)
+            .then(|| {
+                shell.state.split.panes.iter().position(|pane| {
+                    pane.id == self.pane
+                        && pane.active_tab().id == self.tab
+                        && pane.active_route().doc_id() == Some(self.doc.as_str())
+                })
+            })
+            .flatten()
+    }
+
+    fn activate(&self, shell: &mut DesktopShellView) -> bool {
+        let Some(index) = self.pane_index(shell) else {
+            return false;
+        };
+        shell.state.split.focus_pane(index);
+        true
+    }
+}
+
+pub(super) fn button(
+    id: impl Into<SharedString>,
+    disabled: bool,
+    palette: DesktopPalette,
+    on_click: impl Fn(&ui::ClickEvent, &mut Window, &mut ui::App) + 'static,
+) -> Stateful<ui::Div> {
+    button_with_hover(id, disabled, palette.bg_hover, palette, on_click)
+}
+
+fn button_with_hover(
+    id: impl Into<SharedString>,
+    disabled: bool,
+    hover: ui::Hsla,
+    palette: DesktopPalette,
+    on_click: impl Fn(&ui::ClickEvent, &mut Window, &mut ui::App) + 'static,
+) -> Stateful<ui::Div> {
+    let id = id.into();
+    let element = div()
+        .id(id.clone())
+        .snapshot(id, Some("desktop.workbench.topbar"))
+        .h(px(32.0))
+        .flex_shrink(0.0)
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center();
+    if disabled {
+        element.opacity(0.3).cursor(ui::CursorStyle::Arrow)
+    } else {
+        element
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .focus_visible(move |s| s.bg(palette.bg_active))
+            .on_click(on_click)
+    }
+}
+
+fn glyph(icon: &'static [u8], color: ui::Hsla) -> impl IntoElement {
+    svg().data(icon).w(px(18.0)).h(px(18.0)).text_color(color)
+}
+
+fn icon_button(
+    id: impl Into<SharedString>,
+    icon: &'static [u8],
+    disabled: bool,
+    palette: DesktopPalette,
+    on_click: impl Fn(&ui::ClickEvent, &mut Window, &mut ui::App) + 'static,
+) -> Stateful<ui::Div> {
+    button(id, disabled, palette, on_click)
+        .w(px(32.0))
+        .child(glyph(icon, palette.text_secondary))
+}
+
+pub(super) fn sidebar_switch(
+    id: &'static str,
+    palette: DesktopPalette,
+    cx: &mut Context<DesktopShellView>,
+) -> Stateful<ui::Div> {
+    icon_button(
+        id,
+        SIDEBAR_TOGGLE_SVG,
+        false,
+        palette,
+        cx.listener(|this, _, _, cx| {
+            this.state.sidebar.toggle_open();
+            cx.notify();
+        }),
+    )
+}
+
+pub(super) struct HeaderPosition {
+    pub index: usize,
+    pub first: bool,
+    pub last: bool,
+    pub split_visible: bool,
+    pub width: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+pub(super) fn render_detail_header(
+    shell: &DesktopShellView,
+    position: HeaderPosition,
+    palette: DesktopPalette,
+    cx: &mut Context<DesktopShellView>,
+) -> impl IntoElement + use<> {
+    let HeaderPosition {
+        index,
+        first,
+        last,
+        split_visible,
+        width,
+        right,
+        bottom,
+    } = position;
+    let pane = &shell.state.split.panes[index];
+    let mode = pane.active_mode();
+    let route = pane.active_route();
+    let narrow = width < 500.0;
+    let inset = if width < 360.0 { 8.0 } else { 16.0 };
+    let id = |name: &str| -> SharedString {
+        if index == 0 {
+            format!("desktop.topbar.{name}").into()
+        } else {
+            format!("desktop.pane.{index}.topbar.{name}").into()
+        }
+    };
+    let header_id = if index == 0 {
+        SharedString::from("desktop.workbench.topbar")
+    } else {
+        format!("desktop.pane.{index}.topbar").into()
+    };
+    let mut header = div()
+        .id(header_id.clone())
+        .snapshot(header_id, Some("desktop.workbench"))
+        .relative()
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(HEADER_HEIGHT))
+        .flex_shrink(0.0)
+        .gap(px(if narrow { 4.0 } else { 8.0 }))
+        .px(px(inset))
+        .bg(palette.bg_canvas)
+        .border_b(px(0.5))
+        .border_color(palette.border);
+    if first && !shell.state.sidebar.open {
+        header = header.child(sidebar_switch("desktop.topbar.sidebar_toggle", palette, cx));
+    }
+    let close_split = if split_visible {
+        let pane_id = pane.id;
+        let active = shell.state.split.active_pane == index;
+        let indicator = button(
+            id("split_indicator"),
+            false,
+            palette,
+            cx.listener(move |this, _, _, cx| {
+                if let Some(index) = this
+                    .state
+                    .split
+                    .panes
+                    .iter()
+                    .position(|pane| pane.id == pane_id)
+                {
+                    this.state.split.focus_pane(index);
+                    cx.notify();
+                }
+            }),
+        )
+        .w(px(36.0))
+        .h(px(12.0))
+        .gap(px(3.0))
+        .children((0..3).map(|_| {
+            div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(if active {
+                palette.accent
+            } else {
+                palette.border_strong
+            })
+        }));
+        header = header.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right(px(0.0))
+                .flex()
+                .justify_center()
+                .child(indicator),
+        );
+        Some(icon_button(
+            id("close_split"),
+            CLOSE_ICON_SVG,
+            false,
+            palette,
+            cx.listener(move |this, _, window, cx| {
+                if let Some(index) = this
+                    .state
+                    .split
+                    .panes
+                    .iter()
+                    .position(|pane| pane.id == pane_id)
+                {
+                    this.sync_editors(cx);
+                    this.state.split.close_pane(index);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            }),
+        ))
+    } else {
+        None
+    };
+    let Some(entry) = route.doc_id().and_then(|id| shell.state.store.get_doc(id)) else {
+        return header
+            .child(div().truncate().child(shell.state.route_title(route)))
+            .children(
+                shell
+                    .state
+                    .store
+                    .is_readonly_sqlite()
+                    .then(|| crate::pane_render::render_readonly_sqlite_badge(palette)),
+            )
+            .child(div().flex_1())
+            .children(close_split);
+    };
+    let target = DocTarget {
+        workspace: shell.state.store.active_workspace().id.clone(),
+        pane: pane.id,
+        tab: pane.active_tab().id,
+        doc: entry.meta.id.clone(),
+    };
+    let readonly = shell.state.store.is_readonly_sqlite();
+    let writable = !readonly && !entry.meta.trashed && entry.is_hydrated();
+    let mut modes = div()
+        .id(id("mode_switch"))
+        .snapshot(id("mode_switch"), Some("desktop.workbench.topbar"))
+        .p(px(4.0))
+        .gap(px(8.0))
+        .flex()
+        .flex_shrink(0.0)
+        .rounded(px(8.0))
+        .bg(palette.bg_pill);
+    for (choice, name, icon) in [
+        (DocViewMode::Page, "mode.page", DOC_ICON_SVG),
+        (DocViewMode::Edgeless, "mode.edgeless", EDGELESS_ICON_SVG),
+    ] {
+        if entry.meta.trashed && mode != choice {
+            continue;
+        }
+        let target = target.clone();
+        let btn = icon_button(
+            id(name),
+            icon,
+            false,
+            palette,
+            cx.listener(move |this, _, _, cx| {
+                if target.activate(this) && this.state.split.active().active_mode() != choice {
+                    this.sync_editors(cx);
+                    this.state.split.active_mut().set_mode(choice);
+                    cx.notify();
+                }
+            }),
+        )
+        .w(px(24.0))
+        .h(px(24.0))
+        .rounded(px(4.0))
+        .when(mode == choice, |el| el.bg(palette.bg_elevated));
+        modes = modes.child(btn);
+    }
+    header = header.child(modes);
+    let mut title = div().flex().items_center().min_w_0().gap(px(4.0));
+    if let Some(edit) = &shell.title_edit
+        && edit.target == target
+    {
+        title = title.flex_1().child(edit.input.clone());
+    } else {
+        let name = shell.state.route_title(route);
+        let label = div()
+            .truncate()
+            .text_size(px(16.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.text_primary)
+            .child(name);
+        title = if writable {
+            let target = target.clone();
+            let original = entry.meta.title.clone();
+            title.child(
+                button(
+                    id("title"),
+                    false,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        this.begin_title_edit(
+                            target.clone(),
+                            original.clone(),
+                            palette,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .flex_shrink(1.0)
+                .min_w_0()
+                .px(px(4.0))
+                .child(label),
+            )
+        } else {
+            title.child(label)
+        };
+    }
+    header = header.child(title);
+    if readonly {
+        header = header.child(
+            div()
+                .id(id("readonly_sqlite_badge"))
+                .snapshot(
+                    id("readonly_sqlite_badge"),
+                    Some("desktop.workbench.topbar"),
+                )
+                .flex_shrink(0.0)
+                .rounded(px(4.0))
+                .px(px(8.0))
+                .py(px(2.0))
+                .bg(palette.bg_pill)
+                .text_size(px(12.0))
+                .text_color(palette.text_secondary)
+                .child("Read-only"),
+        );
+    }
+    if let Some(date) = &entry.meta.journal_date {
+        header = header.child(
+            div()
+                .flex_shrink(0.0)
+                .text_size(px(12.0))
+                .text_color(palette.text_secondary)
+                .child(if date == &shell.state.today_date {
+                    "Today".into()
+                } else {
+                    date.clone()
+                }),
+        );
+        if date != &shell.state.today_date {
+            let target = target.clone();
+            let today_exists =
+                shell.state.store.journal_docs().iter().any(|doc| {
+                    doc.journal_date.as_deref() == Some(shell.state.today_date.as_str())
+                });
+            header = header.child(
+                button(
+                    id("today"),
+                    readonly && !today_exists,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        if target.activate(this) {
+                            this.sync_editors(cx);
+                            this.state.open_today_journal();
+                            cx.notify();
+                        }
+                    }),
+                )
+                .px(px(4.0))
+                .text_size(px(12.0))
+                .text_color(palette.accent)
+                .child("Today"),
+            );
+        }
+    }
+    if entry.meta.is_favorite && !narrow {
+        header = header.child(glyph(STAR_FILLED_SVG, palette.accent));
+    }
+    header = header.child(div().flex_1().min_w_0());
+    if !narrow {
+        header = header.child(share_button(id("share"), target.clone(), palette, cx));
+    }
+    if mode == DocViewMode::Edgeless {
+        let target = target.clone();
+        header = header.child(
+            button(
+                id("present"),
+                false,
+                palette,
+                cx.listener(move |this, _, window, cx| {
+                    if target.activate(this) {
+                        window.toggle_fullscreen();
+                        cx.notify();
+                    }
+                }),
+            )
+            .px(px(6.0))
+            .text_size(px(13.0))
+            .text_color(palette.text_secondary)
+            .child("Present"),
+        );
+    }
+    let menu_target = target.clone();
+    let control_width = if narrow { 36.0 } else { 40.0 };
+    let controls_from_more = 1 + u8::from(last) + u8::from(split_visible);
+    let menu_right = right - inset - control_width * f32::from(controls_from_more);
+    header = header.child(icon_button(
+        id("more"),
+        ui_tokens::icons::MORE_HORIZONTAL.svg.as_bytes(),
+        false,
+        palette,
+        cx.listener(move |this, _, window, cx| {
+            if menu_target.activate(this) {
+                this.show_header_overlay(
+                    HeaderOverlay::menu(menu_target.clone(), menu_right, bottom, narrow),
+                    window,
+                    cx,
+                );
+            }
+        }),
+    ));
+    let info_target = target;
+    header = header.child(icon_button(
+        id("doc_info"),
+        INFO_ICON_SVG,
+        false,
+        palette,
+        cx.listener(move |this, _, window, cx| {
+            if info_target.activate(this) {
+                this.show_header_overlay(HeaderOverlay::info(info_target.clone()), window, cx);
+            }
+        }),
+    ));
+    if last {
+        header = header.child(icon_button(
+            id("inspector_toggle"),
+            SIDEBAR_TOGGLE_SVG,
+            false,
+            palette,
+            cx.listener(|this, _, _, cx| {
+                this.state.toggle_inspector();
+                cx.notify();
+            }),
+        ));
+    }
+    header.children(close_split)
+}
+
+fn share_button(
+    id: SharedString,
+    target: DocTarget,
+    palette: DesktopPalette,
+    cx: &mut Context<DesktopShellView>,
+) -> Stateful<ui::Div> {
+    button_with_hover(
+        id,
+        false,
+        palette.accent.opacity(0.88),
+        palette,
+        cx.listener(move |this, _, window, cx| {
+            if target.activate(this) {
+                this.show_header_overlay(HeaderOverlay::share(target.clone()), window, cx);
+            }
+        }),
+    )
+    .px(px(8.0))
+    .gap(px(4.0))
+    .bg(palette.accent)
+    .text_size(px(13.0))
+    .text_color(ui::white())
+    .child(glyph(ui_tokens::icons::LOCK.svg.as_bytes(), ui::white()))
+    .child("Share")
+}
