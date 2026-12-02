@@ -5,12 +5,15 @@
 
 use std::path::Path;
 
+#[cfg(feature = "cloud-sync")]
+use crate::host::HostBridge;
+#[cfg(feature = "cloud-sync")]
+use affine_store::sync::SpaceSyncEvent;
 use affine_store::{
     sqlite::{
         BlobRecord, CheckedAdvance, PeerProof, PendingBlobUpload, SetBlob, SqliteDocStorage,
         UpdateStamp, millis_to_naive_utc, naive_utc_to_millis, resolve_workspace_db_path,
     },
-    sync::SpaceSyncEvent,
     workspace_db::{PendingDocUpdate, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb, WorkspaceDbTableName},
 };
 use blocksuite_playground_doc::session::PageDocSession;
@@ -18,12 +21,13 @@ use blocksuite_playground_doc::session::PageDocSession;
 use crate::{
     ClientError, ClientResult,
     blob_ingest::IngestedBlobRecord,
-    host::{HostBridge, HostKind},
+    host::HostKind,
     session::WorkspaceSession,
     session_ops::{RowProof, RowStamp},
 };
 
 /// Most unopened subdocs with unpushed local changes that a session holds in memory at once.
+#[cfg(feature = "cloud-sync")]
 const UNPUSHED_SUBDOC_BATCH: usize = 16;
 
 /// Native SQLite WAL workspace store bound to a single `<spaceId>.db`.
@@ -165,7 +169,10 @@ impl SqliteWorkspaceStore {
         let mut session = WorkspaceSession::from_workspace_db(
             db, client_id, host_kind, server_id, base_url, now_ms,
         )?;
-        session.has_sqlite_backing = !self.storage.is_read_only();
+        #[cfg(feature = "cloud-sync")]
+        {
+            session.has_sqlite_backing = !self.storage.is_read_only();
+        }
         let all_deleted = self.storage.list_permanently_deleted_doc_ids().await?;
         let deleted_set: std::collections::HashSet<&str> =
             all_deleted.iter().map(String::as_str).collect();
@@ -211,10 +218,13 @@ impl SqliteWorkspaceStore {
         doc_id: &str,
         now_ms: i64,
     ) -> ClientResult<&'a PageDocSession> {
+        #[cfg(not(feature = "cloud-sync"))]
+        let _ = now_ms;
         if session.is_permanently_deleted(doc_id) {
             return Err(ClientError::DocNotFound(doc_id.to_string()));
         }
         if session.is_doc_loaded(doc_id) {
+            #[cfg(feature = "cloud-sync")]
             session.ensure_loaded_doc_synced(doc_id, now_ms);
             return session.open_document(doc_id);
         }
@@ -234,6 +244,8 @@ impl SqliteWorkspaceStore {
             },
         };
         if let Some((mut page, clock_ms)) = candidate {
+            #[cfg(not(feature = "cloud-sync"))]
+            let _ = clock_ms;
             if has_pending_deltas {
                 session.replay_unhydrated_deltas_into(doc_id, &mut page);
             }
@@ -243,22 +255,26 @@ impl SqliteWorkspaceStore {
                 .and_then(|snap| snap.root)
                 .is_some();
             if has_root_baseline {
-                // Another session can write this document after this session started: push those
-                // rows through reconciliation instead of counting them as already pushed.
-                let server_id = session.auth().server_id().to_string();
-                if let Some(clock_ms) = clock_ms
-                    && !server_id.trim().is_empty()
-                    && !self.storage.is_read_only()
-                    && !session.doc_sync().needs_reconcile_push(doc_id)
-                    && self
-                        .storage
-                        .get_peer_pushed_clock(&server_id, doc_id)
-                        .await?
-                        .is_none_or(|pushed| naive_utc_to_millis(pushed.timestamp) < clock_ms)
+                #[cfg(feature = "cloud-sync")]
                 {
-                    session.seed_unpushed_docs([doc_id.to_string()]);
+                    // Another session can write this document after this session started: push those
+                    // rows through reconciliation instead of counting them as already pushed.
+                    let server_id = session.auth().server_id().to_string();
+                    if let Some(clock_ms) = clock_ms
+                        && !server_id.trim().is_empty()
+                        && !self.storage.is_read_only()
+                        && !session.doc_sync().needs_reconcile_push(doc_id)
+                        && self
+                            .storage
+                            .get_peer_pushed_clock(&server_id, doc_id)
+                            .await?
+                            .is_none_or(|pushed| naive_utc_to_millis(pushed.timestamp) < clock_ms)
+                    {
+                        session.seed_unpushed_docs([doc_id.to_string()]);
+                    }
                 }
                 session.register_loaded_doc(doc_id, page);
+                #[cfg(feature = "cloud-sync")]
                 session.ensure_loaded_doc_synced(doc_id, now_ms);
                 return session.open_document(doc_id);
             }
@@ -269,7 +285,10 @@ impl SqliteWorkspaceStore {
         if self.storage.is_read_only() {
             return Err(ClientError::DocNotFound(doc_id.to_string()));
         }
-        session.request_remote_doc_load(doc_id, now_ms)
+        #[cfg(feature = "cloud-sync")]
+        return session.request_remote_doc_load(doc_id, now_ms);
+        #[cfg(not(feature = "cloud-sync"))]
+        Err(ClientError::DocNotFound(doc_id.to_string()))
     }
 
     /// Atomically flush all pending CRDT updates, permanent document deletions, durable
@@ -284,7 +303,7 @@ impl SqliteWorkspaceStore {
     /// unpushed subdocs, the host must call this method periodically even when no new local edit
     /// waits. Only this call pushes the documents that changed offline and were never opened, and
     /// only this call releases the subdocs that the server acknowledged. A host that flushes only
-    /// after local edits leaves those documents unpushed. [`Self::on_sync_tick`] runs this flush on
+    /// after local edits leaves those documents unpushed. `on_sync_tick` runs this flush on
     /// each sync timer tick.
     ///
     /// After the commit, unopened subdocs with no change left to push leave memory, and while
@@ -302,6 +321,7 @@ impl SqliteWorkspaceStore {
     ) -> ClientResult<usize> {
         let written = self.commit_session_mutations(session, peer, now_ms).await?;
         session.release_settled_unopened_docs();
+        #[cfg(feature = "cloud-sync")]
         self.hydrate_unpushed_subdocs(session, now_ms).await?;
         Ok(written)
     }
@@ -310,6 +330,7 @@ impl SqliteWorkspaceStore {
     /// [`Self::flush_session_mutations`], then advance its sync timers and send the frames that
     /// the flush and the timers queued to `host`. Hosts call this on every sync timer tick and
     /// give each returned event to the shell.
+    #[cfg(feature = "cloud-sync")]
     pub async fn on_sync_tick(
         &self,
         session: &mut WorkspaceSession,
@@ -419,18 +440,23 @@ impl SqliteWorkspaceStore {
             .iter()
             .map(|(u, _)| u.clone())
             .collect();
+        #[cfg(feature = "cloud-sync")]
         let doc_sync = &rollback.session.doc_sync;
         let update_stamps: Vec<UpdateStamp> = rollback
             .stamped_updates
             .iter()
-            .map(|(u, stamp)| UpdateStamp {
-                event_ms: stamp.event_ms,
-                held_by_peer: has_peer
-                    && match stamp.proof {
-                        RowProof::Remote => true,
-                        RowProof::Pushed(seq) => doc_sync.is_push_acked(&u.doc_id, seq),
-                        RowProof::Unproven => false,
-                    },
+            .map(|entry| {
+                let stamp = entry.1;
+                UpdateStamp {
+                    event_ms: stamp.event_ms,
+                    held_by_peer: has_peer
+                        && match stamp.proof {
+                            RowProof::Remote => true,
+                            #[cfg(feature = "cloud-sync")]
+                            RowProof::Pushed(seq) => doc_sync.is_push_acked(&entry.0.doc_id, seq),
+                            RowProof::Unproven => false,
+                        },
+                }
             })
             .collect();
         let proof = has_peer.then_some(PeerProof {
@@ -464,6 +490,7 @@ impl SqliteWorkspaceStore {
         for ((row, (_, stamp)), sent) in new_rows {
             let push_seq = match stamp.proof {
                 RowProof::Remote => None,
+                #[cfg(feature = "cloud-sync")]
                 RowProof::Pushed(seq) => Some(seq),
                 RowProof::Unproven => continue,
             };
@@ -536,6 +563,7 @@ impl SqliteWorkspaceStore {
     /// Load the next batch of unopened subdocs whose local changes the server has not
     /// acknowledged, and start their reconciliation. Loads nothing while the session is offline,
     /// and holds at most 16 such subdocs in memory.
+    #[cfg(feature = "cloud-sync")]
     async fn hydrate_unpushed_subdocs(
         &self,
         session: &mut WorkspaceSession,
@@ -675,6 +703,8 @@ impl SqliteWorkspaceStore {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "cloud-sync")]
+
     use affine_store::share_ingest::{
         ShareIngestRequest, SharePayloadKind, ingest_share_item_into_sqlite,
     };
@@ -1293,5 +1323,40 @@ mod tests {
         assert_eq!(pushed, clock);
         store.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use crate::{EditorDocMode, WorkspaceSyncStatus};
+
+    #[tokio::test]
+    async fn sqlite_session_persists_and_hydrates_a_local_document() {
+        let store = SqliteWorkspaceStore::open_in_memory("local").await.unwrap();
+        let mut session = store
+            .load_workspace_session("user", 1, HostKind::Native, "", "", 1_000)
+            .await
+            .unwrap();
+        let (doc, updates) = session
+            .create_document("Local document", EditorDocMode::Page, None, 1_001)
+            .unwrap();
+        session.enqueue_pending_persist_updates(updates);
+        store
+            .flush_session_mutations(&mut session, None, 1_002)
+            .await
+            .unwrap();
+
+        let mut reopened = store
+            .load_workspace_session("user", 2, HostKind::Native, "", "", 1_003)
+            .await
+            .unwrap();
+        assert_eq!(reopened.sync_status(), WorkspaceSyncStatus::Offline);
+        assert!(!reopened.is_doc_loaded(doc.id.as_str()));
+        store
+            .open_or_hydrate_document(&mut reopened, doc.id.as_str(), 1_004)
+            .await
+            .unwrap();
+        assert!(reopened.is_doc_loaded(doc.id.as_str()));
     }
 }

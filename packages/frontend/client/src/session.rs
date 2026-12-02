@@ -7,11 +7,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use affine_store::{
     directory::WorkspaceDirectory,
-    id_converter::IdConverter,
-    sync::{PushDocIntent, SpaceSyncConfig, SpaceSyncEngine, SpaceSyncEvent, SpaceSyncState},
+    sync::PushDocIntent,
     workspace_db::{
         PendingDocUpdate, WorkspaceDb, derive_page_id_for_op, rotate_doc_session_client_if_required,
     },
+};
+#[cfg(feature = "cloud-sync")]
+use affine_store::{
+    id_converter::IdConverter,
+    sync::{SpaceSyncConfig, SpaceSyncEngine},
 };
 use blocksuite_editor::{
     DirectoryError, DocQueryPage, DocQueryRequest, EditorDocId, EditorDocMode, EditorDocSummary,
@@ -24,8 +28,12 @@ use blocksuite_playground_doc::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "cloud-sync", not(target_family = "wasm")))]
+use crate::doc_sync::parse_db_table_doc_id;
 #[cfg(not(target_family = "wasm"))]
 use crate::doc_sync::receipts::ClockReceipts;
+#[cfg(feature = "cloud-sync")]
+use crate::host::WsHandle;
 use crate::{
     ClientError, ClientResult,
     auth::{AuthController, NativeAuthPlatform},
@@ -34,8 +42,8 @@ use crate::{
         ingest_generated_media_into_doc_session,
     },
     doc_directory::StoreBackedDocDirectory,
-    doc_sync::{DocSyncCoordinator, driver::parse_db_table_doc_id},
-    host::{HostBridge, HostKind, WsHandle},
+    doc_sync::DocSyncCoordinator,
+    host::{HostBridge, HostKind},
     session_ops::RowStamp,
 };
 
@@ -89,15 +97,19 @@ fn generate_media_replica_seed_hex() -> ClientResult<String> {
 
 /// Most documents and bytes of passive remote broadcasts that a SQLite-backed session stages
 /// before a flush finds their documents in SQLite.
+#[cfg(any(feature = "cloud-sync", test))]
 pub(crate) const MAX_UNVERIFIED_REMOTE_DOCS: usize = 64;
+#[cfg(any(feature = "cloud-sync", test))]
 pub(crate) const MAX_UNVERIFIED_REMOTE_BYTES: usize = 1024 * 1024;
 /// Most documents whose staged remote bytes a SQLite-backed session dropped before a flush
 /// looked them up in SQLite.
+#[cfg(any(feature = "cloud-sync", test))]
 pub(crate) const MAX_EVICTED_REMOTE_DOCS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnhydratedDeltaOrigin {
     Local,
+    #[cfg_attr(not(any(feature = "cloud-sync", test)), allow(dead_code))]
     Remote,
 }
 
@@ -115,20 +127,23 @@ pub struct WorkspaceSession {
     client_id: u64,
     pub(crate) directory: StoreBackedDocDirectory,
     pub(crate) auth: AuthController,
+    #[cfg(feature = "cloud-sync")]
     pub(crate) sync: Option<SpaceSyncEngine>,
+    #[cfg(feature = "cloud-sync")]
     pub(crate) ws_handle: Option<WsHandle>,
     pub(crate) open_docs: BTreeMap<String, PageDocSession>,
     pub(crate) unopened_unpushed_docs: BTreeMap<String, PageDocSession>,
     pub(crate) disk_baseline_doc_ids: BTreeSet<String>,
     pub(crate) unhydrated_pending_deltas: BTreeMap<String, Vec<UnhydratedDelta>>,
     /// `true` when `SqliteWorkspaceStore` loaded this session, so other writers can add docs.
+    #[cfg(any(feature = "cloud-sync", test))]
     pub(crate) has_sqlite_backing: bool,
     /// Oldest first, documents with staged remote bytes that no flush found in SQLite yet.
     pub(crate) unverified_remote_docs: VecDeque<(String, usize)>,
     /// Oldest first, documents whose staged remote bytes left memory before a flush found them.
     pub(crate) evicted_remote_doc_ids: VecDeque<String>,
     pub(crate) active_doc_id: Option<String>,
-    blobs: BTreeMap<String, (IngestedBlobRecord, Vec<u8>)>,
+    pub(crate) blobs: BTreeMap<String, (IngestedBlobRecord, Vec<u8>)>,
     pub(crate) pending_persist_updates: Vec<(PendingDocUpdate, RowStamp)>,
     pub(crate) pending_deleted_docs: Vec<String>,
     pub(crate) doc_sync: DocSyncCoordinator,
@@ -173,10 +188,20 @@ impl WorkspaceSession {
         initial_now_ms: i64,
     ) -> ClientResult<Self> {
         let auth = AuthController::new(server_id, base_url, host_kind);
-        let mut sync_cfg = SpaceSyncConfig::workspace(db.space_id(), false);
-        sync_cfg.auth_mode = auth.socket_auth_mode();
-        let sync = SpaceSyncEngine::new(sync_cfg, IdConverter::new(db.space_id()));
-        Self::from_db(db, client_id, auth, Some(sync), initial_now_ms)
+        #[cfg(feature = "cloud-sync")]
+        let sync = {
+            let mut sync_cfg = SpaceSyncConfig::workspace(db.space_id(), false);
+            sync_cfg.auth_mode = auth.socket_auth_mode();
+            SpaceSyncEngine::new(sync_cfg, IdConverter::new(db.space_id()))
+        };
+        Self::from_db(
+            db,
+            client_id,
+            auth,
+            #[cfg(feature = "cloud-sync")]
+            Some(sync),
+            initial_now_ms,
+        )
     }
 
     /// Open a workspace whose updates are written only to a local store.
@@ -187,14 +212,21 @@ impl WorkspaceSession {
         initial_now_ms: i64,
     ) -> ClientResult<Self> {
         let auth = AuthController::new("local", "", host_kind);
-        Self::from_db(db, client_id, auth, None, initial_now_ms)
+        Self::from_db(
+            db,
+            client_id,
+            auth,
+            #[cfg(feature = "cloud-sync")]
+            None,
+            initial_now_ms,
+        )
     }
 
     fn from_db(
         db: WorkspaceDb,
         client_id: u64,
         auth: AuthController,
-        sync: Option<SpaceSyncEngine>,
+        #[cfg(feature = "cloud-sync")] sync: Option<SpaceSyncEngine>,
         initial_now_ms: i64,
     ) -> ClientResult<Self> {
         let space_id = db.space_id().to_string();
@@ -205,12 +237,15 @@ impl WorkspaceSession {
             client_id,
             directory,
             auth,
+            #[cfg(feature = "cloud-sync")]
             sync,
+            #[cfg(feature = "cloud-sync")]
             ws_handle: None,
             open_docs: BTreeMap::new(),
             unopened_unpushed_docs: BTreeMap::new(),
             disk_baseline_doc_ids: BTreeSet::new(),
             unhydrated_pending_deltas: BTreeMap::new(),
+            #[cfg(any(feature = "cloud-sync", test))]
             has_sqlite_backing: false,
             unverified_remote_docs: VecDeque::new(),
             evicted_remote_doc_ids: VecDeque::new(),
@@ -274,16 +309,6 @@ impl WorkspaceSession {
         &mut self.auth
     }
 
-    pub fn sync_engine(&self) -> Option<&SpaceSyncEngine> {
-        self.sync.as_ref()
-    }
-
-    pub(crate) fn is_sync_ready(&self) -> bool {
-        self.sync
-            .as_ref()
-            .is_some_and(|sync| sync.state() == SpaceSyncState::Ready)
-    }
-
     pub fn directory(&self) -> &StoreBackedDocDirectory {
         &self.directory
     }
@@ -299,132 +324,17 @@ impl WorkspaceSession {
         platform: NativeAuthPlatform,
     ) -> ClientResult<bool> {
         let loaded = self.auth.load_stored_credentials(host, platform)?;
+        #[cfg(feature = "cloud-sync")]
         if let Some(sync) = &mut self.sync {
             sync.set_auth_mode(self.auth.socket_auth_mode());
         }
         Ok(loaded)
     }
 
-    /// Derive the current UI-ready [`WorkspaceSyncStatus`].
+    /// Return the offline status of a local workspace.
+    #[cfg(not(feature = "cloud-sync"))]
     pub fn sync_status(&self) -> WorkspaceSyncStatus {
-        let Some(sync) = &self.sync else {
-            return WorkspaceSyncStatus::Offline;
-        };
-        let pending_blobs = self
-            .blobs
-            .values()
-            .filter(|(rec, _)| rec.upload_state != BlobUploadState::Uploaded)
-            .count();
-        let pending_updates = sync.offline_queue().len()
-            + self.doc_sync.unqueued_pending_push_count()
-            + pending_blobs;
-        match sync.state() {
-            SpaceSyncState::Offline => {
-                if pending_updates > 0 {
-                    WorkspaceSyncStatus::Syncing { pending_updates }
-                } else {
-                    WorkspaceSyncStatus::Offline
-                }
-            }
-            SpaceSyncState::Connecting | SpaceSyncState::Joining => WorkspaceSyncStatus::Connecting,
-            SpaceSyncState::Ready => {
-                if pending_updates > 0 {
-                    WorkspaceSyncStatus::Syncing { pending_updates }
-                } else {
-                    WorkspaceSyncStatus::Synced
-                }
-            }
-            SpaceSyncState::ReconnectScheduled { next_attempt_at_ms } => {
-                WorkspaceSyncStatus::ReconnectScheduled {
-                    next_attempt_at_ms,
-                    pending_updates,
-                }
-            }
-            SpaceSyncState::AuthRequired => WorkspaceSyncStatus::AuthRequired,
-            SpaceSyncState::PermissionRevoked => WorkspaceSyncStatus::PermissionRevoked,
-        }
-    }
-
-    /// Connect the `SpaceSync` room over `HostBridge` and flush initial outbound frames.
-    pub fn connect_sync(
-        &mut self,
-        host: &mut dyn HostBridge,
-        ws_url: &str,
-        now_ms: i64,
-    ) -> ClientResult<()> {
-        let Some(sync) = &mut self.sync else {
-            return Ok(());
-        };
-        sync.set_auth_mode(self.auth.socket_auth_mode());
-        sync.connect(now_ms);
-        self.flush_outbound_to_host(host, ws_url, now_ms)
-    }
-
-    /// Notify that the WebSocket connection opened and flush Engine.IO/Socket.IO handshakes.
-    pub fn on_ws_open(
-        &mut self,
-        host: &mut dyn HostBridge,
-        ws_url: &str,
-        now_ms: i64,
-    ) -> ClientResult<Vec<SpaceSyncEvent>> {
-        let Some(sync) = &mut self.sync else {
-            return Ok(Vec::new());
-        };
-        sync.on_ws_open(now_ms);
-        self.flush_outbound_to_host(host, ws_url, now_ms)?;
-        self.process_sync_events(now_ms)
-    }
-
-    /// Feed an inbound WebSocket text frame into `SpaceSyncEngine`, apply remote CRDT updates,
-    /// and flush any automatic responses back to `HostBridge`.
-    pub fn on_ws_text(
-        &mut self,
-        host: &mut dyn HostBridge,
-        ws_url: &str,
-        frame: &str,
-        now_ms: i64,
-    ) -> ClientResult<Vec<SpaceSyncEvent>> {
-        let Some(sync) = &mut self.sync else {
-            return Ok(Vec::new());
-        };
-        sync.on_ws_text(frame, now_ms)?;
-        let events = self.process_sync_events(now_ms)?;
-        self.flush_outbound_to_host(host, ws_url, now_ms)?;
-        Ok(events)
-    }
-
-    /// Notify that the WebSocket transport errored/dropped at `now_ms`.
-    pub fn on_ws_error(
-        &mut self,
-        host: &mut dyn HostBridge,
-        ws_url: &str,
-        reason: &str,
-        now_ms: i64,
-    ) -> ClientResult<Vec<SpaceSyncEvent>> {
-        let Some(sync) = &mut self.sync else {
-            return Ok(Vec::new());
-        };
-        sync.on_ws_error(reason, now_ms);
-        let events = self.process_sync_events(now_ms)?;
-        self.flush_outbound_to_host(host, ws_url, now_ms)?;
-        Ok(events)
-    }
-
-    /// Advance deterministic reconnect / ACK / retry / invalidation timers at `now_ms`.
-    pub fn on_tick(
-        &mut self,
-        host: &mut dyn HostBridge,
-        ws_url: &str,
-        now_ms: i64,
-    ) -> ClientResult<Vec<SpaceSyncEvent>> {
-        let Some(sync) = &mut self.sync else {
-            return Ok(Vec::new());
-        };
-        sync.on_tick(now_ms)?;
-        self.poll_invalidation_repair(now_ms);
-        let events = self.process_sync_events(now_ms)?;
-        self.flush_outbound_to_host(host, ws_url, now_ms)?;
-        Ok(events)
+        WorkspaceSyncStatus::Offline
     }
 
     /// Create a new document in `StoreBackedDocDirectory`, seed its page skeleton, queue its
@@ -572,6 +482,7 @@ impl WorkspaceSession {
         self.open_docs.insert(doc_id, page);
     }
 
+    #[cfg(any(feature = "cloud-sync", not(target_family = "wasm")))]
     pub(crate) fn local_doc_update_v1(&self, doc_id: &str) -> Option<Vec<u8>> {
         self.open_docs
             .get(doc_id)
@@ -580,6 +491,7 @@ impl WorkspaceSession {
     }
 
     /// True when the workspace root, a `db$*` table, or an in-memory subdoc holds `doc_id`.
+    #[cfg(feature = "cloud-sync")]
     pub(crate) fn has_local_state(&self, doc_id: &str) -> bool {
         doc_id == self.space_id
             || parse_db_table_doc_id(doc_id).is_some()

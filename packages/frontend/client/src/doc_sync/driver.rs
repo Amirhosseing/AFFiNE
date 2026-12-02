@@ -1,7 +1,9 @@
 //! Bidirectional per-document sync event driver for [`WorkspaceSession`].
 
+#[cfg(feature = "cloud-sync")]
 use std::collections::BTreeMap;
 
+#[cfg(feature = "cloud-sync")]
 use affine_store::{
     sync::{
         DocLifecycleAction, PushDocIntent, SPACE_DELETE_DOC, SPACE_DOC_LIFECYCLE, SPACE_JOIN_BATCH,
@@ -9,36 +11,31 @@ use affine_store::{
     },
     workspace_db::{PendingDocUpdate, WORKSPACE_DB_TABLE_NAMES, WorkspaceDbTableName},
 };
+#[cfg(feature = "cloud-sync")]
 use blocksuite_playground_doc::session::PageDocSession;
 
+#[cfg(feature = "cloud-sync")]
+use super::parse_db_table_doc_id;
+#[cfg(feature = "cloud-sync")]
 use crate::{ClientError, ClientResult, session::WorkspaceSession, session_ops::RowStamp};
 
 pub(crate) fn is_non_empty_update(bin: &[u8]) -> bool {
     !bin.is_empty() && bin != [0, 0]
 }
 
+#[cfg(feature = "cloud-sync")]
 fn is_usable_state_vector(sv: &[u8]) -> bool {
     !sv.is_empty() && sv != [0, 0]
 }
 
-pub(crate) fn parse_db_table_doc_id(doc_id: &str) -> Option<WorkspaceDbTableName> {
-    let suffix = doc_id.strip_prefix("db$")?;
-    match suffix {
-        "folders" => Some(WorkspaceDbTableName::Folders),
-        "docProperties" => Some(WorkspaceDbTableName::DocProperties),
-        "docCustomPropertyInfo" => Some(WorkspaceDbTableName::DocCustomPropertyInfo),
-        "pinnedCollections" => Some(WorkspaceDbTableName::PinnedCollections),
-        "explorerIcon" => Some(WorkspaceDbTableName::ExplorerIcon),
-        _ => None,
-    }
-}
-
+#[cfg(feature = "cloud-sync")]
 enum ManagedDocKind {
     Root,
     DbTable(WorkspaceDbTableName),
     Page,
 }
 
+#[cfg(feature = "cloud-sync")]
 impl WorkspaceSession {
     /// Ensure an already-hydrated local document has initiated its incremental `space:load-doc`
     /// handshake when connected (`Ready`). Marks `load_in_flight` only after dispatch succeeds.

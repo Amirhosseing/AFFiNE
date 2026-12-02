@@ -1,10 +1,10 @@
 //! Queue of CRDT updates waiting for the next SQLite flush, with the event time and the sync
 //! proof of each row.
 
-use std::{
-    borrow::Cow,
-    hash::{DefaultHasher, Hash, Hasher},
-};
+use std::borrow::Cow;
+
+#[cfg(feature = "cloud-sync")]
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use affine_store::{sync::PushDocIntent, workspace_db::PendingDocUpdate};
 
@@ -18,6 +18,7 @@ pub(crate) enum RowProof {
     /// The content came from the server.
     Remote,
     /// The content went out in the local push with this sequence number.
+    #[cfg(feature = "cloud-sync")]
     Pushed(u64),
 }
 
@@ -43,6 +44,7 @@ impl RowStamp {
     }
 }
 
+#[cfg(feature = "cloud-sync")]
 fn update_digest(doc_id: &str, update: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     doc_id.hash(&mut hasher);
@@ -54,6 +56,7 @@ fn update_digest(doc_id: &str, update: &[u8]) -> u64 {
 #[derive(Clone, Debug)]
 pub(crate) struct LocalPush {
     stamp: RowStamp,
+    #[cfg(feature = "cloud-sync")]
     digest: Option<u64>,
 }
 
@@ -64,13 +67,19 @@ impl LocalPush {
     }
 
     /// Stamp for `update`: proven by this push only when it is the pushed update.
-    fn stamp_for(&self, update: &PendingDocUpdate) -> RowStamp {
+    fn stamp_for(
+        &self,
+        #[cfg_attr(not(feature = "cloud-sync"), allow(unused_variables))] update: &PendingDocUpdate,
+    ) -> RowStamp {
+        #[cfg(feature = "cloud-sync")]
         let proof = match self.digest {
             Some(digest) if update_digest(&update.doc_id, &update.update) == digest => {
                 self.stamp.proof
             }
             _ => RowProof::Unproven,
         };
+        #[cfg(not(feature = "cloud-sync"))]
+        let proof = RowProof::Unproven;
         RowStamp {
             proof,
             ..self.stamp
@@ -86,6 +95,7 @@ impl WorkspaceSession {
         intent: PushDocIntent,
         now_ms: i64,
     ) -> ClientResult<LocalPush> {
+        #[cfg(feature = "cloud-sync")]
         let (proof, digest) = if let Some(sync) = &mut self.sync {
             let doc_id = doc_id.into();
             let update = update.into();
@@ -96,11 +106,17 @@ impl WorkspaceSession {
         } else {
             (RowProof::Unproven, None)
         };
+        #[cfg(not(feature = "cloud-sync"))]
+        let proof = {
+            let _ = (doc_id, update, intent);
+            RowProof::Unproven
+        };
         Ok(LocalPush {
             stamp: RowStamp {
                 event_ms: Some(now_ms),
                 proof,
             },
+            #[cfg(feature = "cloud-sync")]
             digest,
         })
     }
@@ -200,7 +216,9 @@ mod tests {
     use blocksuite_playground_doc::{read::BlockContent, session::PageDocSession};
 
     use super::*;
-    use crate::{EditorDocMode, HostKind, MemoryHostBridge, WorkspaceSyncStatus};
+    #[cfg(feature = "cloud-sync")]
+    use crate::MemoryHostBridge;
+    use crate::{EditorDocMode, HostKind, WorkspaceSyncStatus};
 
     const SPACE: &str = "local-workspace";
     const USER: &str = "local-user";
@@ -251,6 +269,7 @@ mod tests {
         assert!(body_writes.iter().all(|update| update.doc_id == id));
         writes.extend(body_writes);
         assert_eq!(session.pending_persist_count(), 0);
+        #[cfg(feature = "cloud-sync")]
         assert!(session.sync_engine().is_none());
         assert!(session.pending_push_doc_ids().is_empty());
         assert_eq!(session.sync_status(), WorkspaceSyncStatus::Offline);
@@ -334,6 +353,7 @@ mod tests {
         assert!(writes.iter().all(|update| update.doc_id != id));
     }
 
+    #[cfg(feature = "cloud-sync")]
     #[test]
     fn local_session_ignores_websocket_events_and_ticks() {
         let db = WorkspaceDb::new(SPACE, USER, 1);

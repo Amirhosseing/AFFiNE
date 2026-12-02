@@ -8,6 +8,8 @@
 //! [`AuthController::apply_native_tokens`], [`AuthController::clear_native_session`], and
 //! [`AuthController::apply_session_response`].
 
+#[cfg(feature = "cloud-sync")]
+use affine_store::sync::SocketAuthMode;
 use affine_store::{
     api_client::{
         ApiHttpRequest, ApiRequestContext, AuthSessionMeta, AuthSessionUser, AuthTokenPairResponse,
@@ -16,7 +18,6 @@ use affine_store::{
     auth::{
         MAX_EXPIRES_IN_SECS, parse_and_validate_token_pair_response, validate_token_pair_fields,
     },
-    sync::SocketAuthMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +268,7 @@ impl AuthController {
     ///
     /// Native hosts without stored tokens return [`SocketAuthMode::Unauthenticated`] and never
     /// fall back to [`SocketAuthMode::WebCookie`].
+    #[cfg(feature = "cloud-sync")]
     pub fn socket_auth_mode(&self) -> SocketAuthMode {
         match self.host_kind {
             HostKind::Web => SocketAuthMode::WebCookie,
@@ -435,6 +437,7 @@ mod tests {
         };
         let pair = StoredAuthTokenPair::from_wire(valid_wire.clone(), 1_700_000_000_000).unwrap();
         auth.apply_native_tokens(pair);
+        #[cfg(feature = "cloud-sync")]
         assert_eq!(
             auth.socket_auth_mode(),
             SocketAuthMode::NativeJwt {
@@ -448,6 +451,7 @@ mod tests {
                 .load_stored_credentials(&mut host, NativeAuthPlatform::Android)
                 .unwrap()
         );
+        #[cfg(feature = "cloud-sync")]
         assert_eq!(auth.socket_auth_mode(), SocketAuthMode::Unauthenticated);
         assert_eq!(auth.state(), &AuthSessionState::SignedOut);
 

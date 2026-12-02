@@ -19,7 +19,7 @@ path = "src/bin/desktop_harness/main.rs"
 required-features = ["harness"]
 
 [dependencies]
-affine-client = { path = "../client" }
+affine-client = { path = "../client", default-features = false }
 affine-legacy-import = { path = "../legacy-import" }
 affine-store = { path = "../../common/store", default-features = false }
 anyhow.workspace = true
@@ -37,6 +37,7 @@ ui-tokens = { path = "../../ui/tokens" }
 y-octo.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+affine-client = { path = "../client", features = ["cloud-sync"] }
 image.workspace = true
 tokio.workspace = true
 

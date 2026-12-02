@@ -10,23 +10,25 @@ mod remote_apply;
 pub(crate) use persist::RowProof;
 pub(crate) use persist::RowStamp;
 
-use affine_store::{
-    sync::{EngineIoOutput, PushDocIntent, SpaceSyncOutbound, SpaceSyncState},
-    workspace_db::PendingDocUpdate,
-};
+#[cfg(feature = "cloud-sync")]
+use affine_store::sync::{EngineIoOutput, SpaceSyncOutbound, SpaceSyncState};
+use affine_store::{sync::PushDocIntent, workspace_db::PendingDocUpdate};
 use blocksuite_editor::EditorDocId;
 use blocksuite_playground_doc::read::BlockContent;
 
 use crate::{
     ClientError, ClientResult,
-    doc_sync::driver::is_non_empty_update,
-    host::HostBridge,
+    doc_sync::is_non_empty_update,
     session::{
         UnhydratedDelta, UnhydratedDeltaOrigin, WorkspaceSession, rotate_page_client_if_required,
     },
 };
 
+#[cfg(feature = "cloud-sync")]
+use crate::host::HostBridge;
+
 impl WorkspaceSession {
+    #[cfg(feature = "cloud-sync")]
     pub(crate) fn flush_outbound_to_host(
         &mut self,
         host: &mut dyn HostBridge,
@@ -80,6 +82,7 @@ impl WorkspaceSession {
         Ok(())
     }
 
+    #[cfg(feature = "cloud-sync")]
     fn handle_outbound_ws_error(&mut self, host: &mut dyn HostBridge, reason: &str, now_ms: i64) {
         let Some(sync) = &mut self.sync else {
             return;
@@ -113,6 +116,7 @@ impl WorkspaceSession {
 
     /// Resend existing local state of `doc_id` for cold-start reconciliation. The push writes no
     /// new SQLite row.
+    #[cfg(feature = "cloud-sync")]
     pub(crate) fn push_reconcile_doc_update(
         &mut self,
         doc_id: &str,
@@ -397,6 +401,7 @@ impl WorkspaceSession {
         self.evicted_remote_doc_ids.retain(|id| id != doc_id);
         #[cfg(not(target_family = "wasm"))]
         self.clock_receipts.forget(doc_id);
+        #[cfg(feature = "cloud-sync")]
         if let Some(sync) = &mut self.sync {
             sync.discard_offline_writes_for_doc(doc_id);
         }
@@ -409,6 +414,7 @@ impl WorkspaceSession {
         if !self.pending_deleted_docs.iter().any(|d| d == doc_id) {
             self.pending_deleted_docs.push(doc_id.to_string());
         }
+        #[cfg(feature = "cloud-sync")]
         if let Some(sync) = &mut self.sync
             && sync.state() == SpaceSyncState::Ready
             && sync.delete_doc(doc_id, now_ms).is_ok()
@@ -456,7 +462,7 @@ impl WorkspaceSession {
 
     /// Unopened subdocs with local changes that the server has not acknowledged, up to the free
     /// slots of a batch of `limit` in-memory unopened subdocs. Empty while the session is offline.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "cloud-sync", not(target_family = "wasm")))]
     pub(crate) fn unpushed_subdocs_to_hydrate(&self, limit: usize) -> Vec<String> {
         if !self.is_sync_ready() {
             return Vec::new();
@@ -501,6 +507,8 @@ impl WorkspaceSession {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "cloud-sync")]
+
     use std::collections::BTreeMap;
 
     use affine_store::sync::{

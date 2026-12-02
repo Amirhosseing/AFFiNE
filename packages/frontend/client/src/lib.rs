@@ -21,11 +21,13 @@ pub mod search;
 pub mod server;
 pub mod session;
 mod session_ops;
+#[cfg(feature = "cloud-sync")]
+mod session_sync;
 #[cfg(not(target_family = "wasm"))]
 pub mod sqlite_session;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "cloud-sync", not(target_family = "wasm")))]
 mod sqlite_sync_host;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "cloud-sync", not(target_family = "wasm")))]
 pub use sqlite_sync_host::SqliteSyncHost;
 
 use thiserror::Error;

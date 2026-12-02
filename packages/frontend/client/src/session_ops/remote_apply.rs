@@ -1,17 +1,25 @@
 //! Remote CRDT updates on [`WorkspaceSession`], and the deltas that the session stages for
 //! documents it has not loaded.
 
+#[cfg(any(feature = "cloud-sync", not(target_family = "wasm"), test))]
 use affine_store::workspace_db::PendingDocUpdate;
+#[cfg(any(feature = "cloud-sync", test))]
 use blocksuite_editor::EditorDocId;
 
-use super::persist::RowStamp;
+use crate::session::WorkspaceSession;
+#[cfg(any(feature = "cloud-sync", test))]
 use crate::{
     ClientError, ClientResult,
-    doc_sync::driver::{is_non_empty_update, parse_db_table_doc_id},
     session::{
         MAX_EVICTED_REMOTE_DOCS, MAX_UNVERIFIED_REMOTE_BYTES, MAX_UNVERIFIED_REMOTE_DOCS,
-        UnhydratedDelta, UnhydratedDeltaOrigin, WorkspaceSession, rotate_page_client_if_required,
+        UnhydratedDelta,
     },
+};
+#[cfg(any(feature = "cloud-sync", not(target_family = "wasm"), test))]
+use crate::{
+    doc_sync::{is_non_empty_update, parse_db_table_doc_id},
+    session::{UnhydratedDeltaOrigin, rotate_page_client_if_required},
+    session_ops::RowStamp,
 };
 
 impl WorkspaceSession {
@@ -34,10 +42,12 @@ impl WorkspaceSession {
         }
     }
 
+    #[cfg(any(feature = "cloud-sync", test))]
     pub(crate) fn has_disk_baseline(&self, doc_id: &str) -> bool {
         self.disk_baseline_doc_ids.contains(doc_id)
     }
 
+    #[cfg(any(feature = "cloud-sync", test))]
     pub(crate) fn has_local_unhydrated_deltas(&self, doc_id: &str) -> bool {
         self.unhydrated_pending_deltas
             .get(doc_id)
@@ -70,6 +80,7 @@ impl WorkspaceSession {
     }
 
     /// Drop the staged remote deltas of `doc_id` and keep its staged local deltas.
+    #[cfg(any(feature = "cloud-sync", not(target_family = "wasm"), test))]
     pub(crate) fn drop_remote_unhydrated_deltas(&mut self, doc_id: &str) {
         self.forget_unverified_remote_doc(doc_id);
         if let Some(deltas) = self.unhydrated_pending_deltas.get_mut(doc_id) {
@@ -98,6 +109,7 @@ impl WorkspaceSession {
     /// writer can have added it, so the next flush keeps it only if SQLite has the document.
     /// Above the limits, the oldest document loses its staged remote deltas, and the next flush
     /// looks it up in SQLite by ID to load it again from the server.
+    #[cfg(any(feature = "cloud-sync", test))]
     fn stage_unverified_remote_delta(&mut self, doc_id: &str, update: &[u8]) {
         let docs = &mut self.unverified_remote_docs;
         match docs.iter_mut().find(|(id, _)| id == doc_id) {
@@ -141,6 +153,7 @@ impl WorkspaceSession {
 
     /// Apply or stage remote `update_v1` of `doc_id`. Returns `true` when the update is applied
     /// or staged for SQLite.
+    #[cfg(any(feature = "cloud-sync", test))]
     pub(crate) fn apply_remote_update_bytes(
         &mut self,
         doc_id: &str,
@@ -206,6 +219,7 @@ impl WorkspaceSession {
         }
     }
 
+    #[cfg(any(feature = "cloud-sync", test))]
     fn push_remote_persist_update(&mut self, doc_id: &str, update_v1: &[u8], now_ms: i64) {
         self.push_stamped_persist_update(
             PendingDocUpdate {
@@ -289,6 +303,7 @@ impl WorkspaceSession {
         self.doc_sync.seed_unpushed_docs(found);
     }
 
+    #[cfg(any(feature = "cloud-sync", test))]
     pub(crate) fn apply_remote_db_table_update(
         &mut self,
         doc_id: &str,
