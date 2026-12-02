@@ -1,21 +1,29 @@
+mod menu;
+mod rows;
+
 use std::collections::BTreeSet;
 
 use affine_store::directory::DocMode;
 use ui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, RenderOnce, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder as _, px, svg,
+    App, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Point, RenderOnce, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px, svg,
 };
-use ui_tokens::{FONT_SANS, icons::MORE_HORIZONTAL};
+use ui_tokens::FONT_SANS;
+
+use menu::render_menu;
+use rows::{doc_row, empty};
 
 use super::{
-    PaneLocation, button, display_time,
+    PaneLocation, button,
     doc_order::{DocOrder, order_docs},
-    menu_button, selection_icon, tag_chip, update_tag, vertical_scroll,
+    menu_button,
+    scroll::{DocRowKey, RowStyle, virtual_scroll},
+    update_tag, vertical_scroll,
 };
 use crate::{
-    COLLECTION_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG,
-    TAG_ICON_SVG, doc_store::DesktopDocMeta, split_view::DesktopRoute, workbench::DesktopShellView,
+    COLLECTION_ICON_SVG, DesktopPalette, TAG_ICON_SVG, doc_store::DesktopDocMeta,
+    split_view::DesktopRoute, workbench::DesktopShellView,
 };
 
 pub(crate) fn render_doc_list_view(
@@ -265,12 +273,14 @@ impl RenderOnce for DocsExplorer {
                 .collect()
         };
         let docs = order_docs(store, available, state.filter, state.order, state.ascending);
-        let shown: Vec<_> = docs.iter().map(|doc| doc.id.clone()).collect();
-        let selected: Vec<_> = shown
-            .iter()
-            .filter(|id| state.selected.contains(*id))
-            .cloned()
-            .collect();
+        let selected: Vec<_> = if state.selecting {
+            docs.iter()
+                .filter(|doc| state.selected.contains(&doc.id))
+                .map(|doc| doc.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let writable = !store.is_readonly_sqlite();
         let mut root = div()
             .relative()
@@ -334,6 +344,7 @@ impl RenderOnce for DocsExplorer {
                         palette,
                         writable,
                     )
+                    .snapshot("desktop.explorer.select", Some("desktop.workbench"))
                     .when(writable, |button| {
                         button.on_click(controls.change(|state, _| {
                             state.selecting = !state.selecting;
@@ -353,7 +364,12 @@ impl RenderOnce for DocsExplorer {
             );
         }
         if state.selecting && !overview && writable {
-            let all_selected = !shown.is_empty() && shown.len() == selected.len();
+            let all_selected = !docs.is_empty() && docs.len() == selected.len();
+            let shown = if all_selected {
+                BTreeSet::new()
+            } else {
+                docs.iter().map(|doc| doc.id.clone()).collect()
+            };
             root = root.child(
                 div()
                     .flex()
@@ -368,12 +384,9 @@ impl RenderOnce for DocsExplorer {
                             palette,
                             true,
                         )
+                        .snapshot("desktop.explorer.select_all", Some("desktop.workbench"))
                         .on_click(controls.change(move |state, _| {
-                            state.selected = if all_selected {
-                                BTreeSet::new()
-                            } else {
-                                shown.iter().cloned().collect()
-                            };
+                            state.selected = shown.clone();
                         })),
                     )
                     .child(
@@ -394,6 +407,7 @@ impl RenderOnce for DocsExplorer {
                             palette,
                             !selected.is_empty(),
                         )
+                        .snapshot("desktop.explorer.trash", Some("desktop.workbench"))
                         .when(!selected.is_empty(), |button| {
                             button.on_click(controls.doc_action(selected.clone(), DocAction::Trash))
                         }),
@@ -468,45 +482,33 @@ impl RenderOnce for DocsExplorer {
             }
         } else if docs.is_empty() {
             content = content.child(empty("No documents", palette));
-        } else {
-            let colors = &store.tag_colors;
-            let cards = docs.iter().map(|doc| {
-                doc_item(
-                    doc,
-                    colors,
-                    state.grid,
-                    (
-                        state.selecting && writable,
-                        state.selected.contains(&doc.id),
-                    ),
-                    palette,
-                    &controls,
-                )
-            });
-            if state.grid {
-                let mut cards = cards.peekable();
-                while let Some(first) = cards.next() {
-                    let second = cards
-                        .next()
-                        .unwrap_or_else(|| div().flex_1().into_any_element());
-                    content = content.child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .gap(px(12.0))
-                            .pb(px(12.0))
-                            .child(first)
-                            .child(second),
-                    );
-                }
-            } else {
-                content = content.children(cards);
-            }
         }
         let scroll_key = format!("desktop.explorer.scroll.{}", self.pane_idx);
-        root = root.child(vertical_scroll(scroll_key, content));
+        root = if overview || docs.is_empty() {
+            root.child(vertical_scroll(scroll_key, content))
+        } else {
+            let render_controls = controls.clone();
+            let grid = state.grid;
+            let selecting = state.selecting && writable;
+            let style = if grid {
+                RowStyle::Grid { selecting }
+            } else {
+                RowStyle::List { selecting }
+            };
+            root.child(virtual_scroll(
+                scroll_key,
+                controls.location.key("desktop.explorer.scroll"),
+                docs.into_iter().map(DocRowKey::explorer).collect(),
+                style,
+                move |keys, app| doc_row(keys, grid, writable, palette, &render_controls, app),
+            ))
+        };
         if let Some(popup) = &state.popup {
-            let tags = store.all_tags_with_counts();
+            let tags = if matches!(popup.menu, Menu::Tag) {
+                store.all_tags_with_counts()
+            } else {
+                Vec::new()
+            };
             root = root.child(ui::deferred(ui::anchored().position(popup.position).child(
                 render_menu(
                     popup,
@@ -520,268 +522,4 @@ impl RenderOnce for DocsExplorer {
         }
         root.into_any_element()
     }
-}
-
-fn empty(label: &'static str, palette: DesktopPalette) -> Div {
-    div()
-        .flex()
-        .justify_center()
-        .py(px(64.0))
-        .text_color(palette.text_muted)
-        .child(label)
-}
-
-fn doc_item(
-    doc: &DesktopDocMeta,
-    colors: &std::collections::BTreeMap<String, u32>,
-    grid: bool,
-    (selecting, selected): (bool, bool),
-    palette: DesktopPalette,
-    controls: &Controls,
-) -> AnyElement {
-    let id = doc.id.clone();
-    let menu_id = id.clone();
-    let check_id = id.clone();
-    let aux_id = id.clone();
-    let group: SharedString = format!("desktop.explorer.hover.{id}").into();
-    let icon = if doc.default_mode == DocMode::Edgeless {
-        EDGELESS_ICON_SVG
-    } else {
-        DOC_ICON_SVG
-    };
-    let base = div()
-        .id(format!("desktop.list.doc.{id}"))
-        .snapshot(
-            format_args!("desktop.list.doc.{id}"),
-            Some("desktop.workbench"),
-        )
-        .group(group.clone())
-        .min_w_0()
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .hover(move |style| style.bg(palette.bg_hover))
-        .bg(if selected {
-            palette.bg_active
-        } else {
-            ui::transparent_black()
-        });
-    let mut base = if selecting {
-        base.on_click(controls.change(move |state, _| {
-            if !state.selected.remove(&check_id) {
-                state.selected.insert(check_id.clone());
-            }
-        }))
-    } else {
-        base.on_click(controls.doc_action(vec![id.clone()], DocAction::Open))
-    };
-    base.interactivity()
-        .on_aux_click(controls.open_popup(move || Menu::Row(aux_id.clone())));
-    let more = div()
-        .id(format!("desktop.explorer.row.menu.{id}"))
-        .size(px(28.0))
-        .flex_shrink(0.0)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .hover(move |style| style.bg(palette.bg_pill))
-        .group_hover(group, |mut style| {
-            style.visibility = Some(ui::Visibility::Visible);
-            style
-        })
-        .on_click(controls.open_popup(move || Menu::Row(menu_id.clone())))
-        .child(
-            svg()
-                .data(MORE_HORIZONTAL.svg.as_bytes())
-                .size(px(18.0))
-                .text_color(palette.text_secondary),
-        );
-    let mut more = more;
-    more.style().visibility = Some(ui::Visibility::Hidden);
-    let title = if doc.title.is_empty() {
-        "Untitled".to_string()
-    } else {
-        doc.title.clone()
-    };
-    let title_row = div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .min_w_0()
-        .when(selecting, |row| {
-            row.child(selection_icon(selected, palette))
-        })
-        .child(
-            svg()
-                .data(icon)
-                .size(px(18.0))
-                .flex_shrink(0.0)
-                .text_color(palette.text_secondary),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::MEDIUM)
-                .child(title),
-        );
-    let tags = div().flex().flex_wrap().gap(px(4.0)).min_w_0().children(
-        doc.tags
-            .iter()
-            .map(|tag| tag_chip(tag, colors.get(tag).copied(), palette)),
-    );
-    let timestamp = div()
-        .flex_shrink(0.0)
-        .text_size(px(12.0))
-        .text_color(palette.text_muted)
-        .child(display_time(Some(doc.updated_at_ms)));
-    if grid {
-        base.flex()
-            .flex_1()
-            .flex_col()
-            .min_h(px(148.0))
-            .p(px(12.0))
-            .gap(px(8.0))
-            .border_1()
-            .border_color(palette.border)
-            .child(title_row.child(more))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .truncate()
-                    .text_size(px(13.0))
-                    .text_color(palette.text_muted)
-                    .child(doc.summary.clone()),
-            )
-            .child(tags)
-            .child(timestamp)
-    } else {
-        base.flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .min_h(px(38.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .child(title_row.flex_1().min_w(px(96.0)))
-            .child(tags)
-            .child(timestamp)
-            .child(more)
-    }
-    .into_any_element()
-}
-
-fn render_menu(
-    popup: &Popup,
-    controls: &Controls,
-    palette: DesktopPalette,
-    (writable, can_split): (bool, bool),
-    tags: Vec<(String, u32, usize)>,
-    selected: Vec<String>,
-) -> Stateful<Div> {
-    let state = controls.state.clone();
-    let mut menu = div()
-        .id("desktop.explorer.menu")
-        .snapshot("desktop.explorer.menu", Some("desktop.workbench"))
-        .occlude()
-        .flex()
-        .flex_col()
-        .w(px(192.0))
-        .p(px(4.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.bg_elevated);
-    menu.interactivity().on_mouse_down_out(move |_, _, app| {
-        state.update(app, |state, cx| {
-            state.popup = None;
-            cx.notify();
-        });
-    });
-    let option = |label: SharedString, enabled| {
-        let mut row = button(label.clone(), label, palette, enabled);
-        row.style().justify_content = Some(ui::JustifyContent::FlexStart);
-        row
-    };
-    match &popup.menu {
-        Menu::Order => {
-            for (label, order) in [
-                ("Updated", DocOrder::Updated),
-                ("Created", DocOrder::Created),
-                ("Title", DocOrder::Title),
-            ] {
-                for (direction, ascending) in [("ascending", true), ("descending", false)] {
-                    menu = menu.child(
-                        option(format!("{label} {direction}").into(), true).on_click(
-                            controls.change(move |state, _| {
-                                state.order = order;
-                                state.ascending = ascending;
-                                state.popup = None;
-                            }),
-                        ),
-                    );
-                }
-            }
-        }
-        Menu::Filter => {
-            for (label, filter) in [
-                ("All", None),
-                ("Page", Some(DocMode::Page)),
-                ("Edgeless", Some(DocMode::Edgeless)),
-            ] {
-                menu = menu.child(option(label.into(), true).on_click(controls.change(
-                    move |state, _| {
-                        state.filter = filter;
-                        state.popup = None;
-                    },
-                )));
-            }
-        }
-        Menu::Row(id) => {
-            menu = menu
-                .child(
-                    option("Open in center peek".into(), true)
-                        .on_click(controls.doc_action(vec![id.clone()], DocAction::Peek)),
-                )
-                .when(can_split, |menu| {
-                    menu.child(
-                        option("Open in split view".into(), true)
-                            .snapshot("desktop.explorer.menu.split", Some("desktop.workbench"))
-                            .on_click(controls.doc_action(vec![id.clone()], DocAction::Split)),
-                    )
-                })
-                .child(
-                    option("Move to Trash".into(), writable).when(writable, |button| {
-                        button
-                            .text_color(palette.danger)
-                            .on_click(controls.doc_action(vec![id.clone()], DocAction::Trash))
-                    }),
-                );
-        }
-        Menu::Tag => {
-            if tags.is_empty() {
-                menu = menu.child(option("No workspace tags".into(), false));
-            } else {
-                menu.style().max_size.height = Some(px(224.0).into());
-                menu = menu.child(vertical_scroll(
-                    "desktop.explorer.tag_picker",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .children(tags.into_iter().map(|(tag, _, _)| {
-                            option(tag.clone().into(), writable).when(writable, |button| {
-                                button.on_click(
-                                    controls.doc_action(selected.clone(), DocAction::Tag(tag)),
-                                )
-                            })
-                        })),
-                ));
-            }
-        }
-    }
-    menu
 }

@@ -8,11 +8,14 @@ use ui::{
 use ui_tokens::FONT_SANS;
 
 use super::{
-    PaneLocation, button, button_with_fill, display_time, max_width, selection_icon,
-    vertical_scroll,
+    PaneLocation, button, button_with_fill, display_time, max_width,
+    scroll::{DocRowKey, RowStyle, doc_identity, virtual_scroll},
+    selection_icon, vertical_scroll,
 };
 use crate::{
-    DesktopPalette, TRASH_ICON_SVG, doc_store::DesktopDocStore, state::DesktopAppState,
+    DesktopPalette, TRASH_ICON_SVG,
+    doc_store::{DesktopDocMeta, DesktopDocStore},
+    state::DesktopAppState,
     workbench::DesktopShellView,
 };
 
@@ -60,6 +63,9 @@ pub(crate) fn capture_trash_confirm_key(
         return false;
     }
     let shell_id = cx.entity_id();
+    cx.global_mut::<TrashConfirmations>()
+        .0
+        .retain(|_, (_, selection)| selection.upgrade().is_some());
     let Some((location, owner)) = cx.global::<TrashConfirmations>().0.get(&shell_id) else {
         return false;
     };
@@ -184,14 +190,13 @@ impl RenderOnce for TrashView {
         let docs = store.trashed_docs();
         let writable = !store.is_readonly_sqlite();
         let state = controls.selection.read(app);
-        let all: Vec<_> = docs.iter().map(|doc| doc.id.clone()).collect();
-        let selected: Vec<_> = all
+        let selected: Vec<_> = docs
             .iter()
-            .filter(|id| state.selected.contains(*id))
-            .cloned()
+            .filter(|doc| state.selected.contains(&doc.id))
+            .map(|doc| doc.id.clone())
             .collect();
-        let has_rows = !all.is_empty();
-        let all_selected = has_rows && all.len() == selected.len();
+        let has_rows = !docs.is_empty();
+        let all_selected = has_rows && docs.len() == selected.len();
         let has_selection = !selected.is_empty();
         let mut heading = div()
             .flex()
@@ -223,6 +228,7 @@ impl RenderOnce for TrashView {
                 .snapshot("desktop.trash.empty", Some("desktop.trash.view"))
                 .text_color(palette.danger);
             heading = if writable {
+                let all: Vec<_> = docs.iter().map(|doc| doc.id.clone()).collect();
                 heading
                     .child(select_all.on_click(controls.action(
                         all.clone(),
@@ -290,89 +296,42 @@ impl RenderOnce for TrashView {
             );
         }
 
-        let mut rows = div().flex().flex_col().w_full();
-        if !has_rows {
-            rows = rows.child(
+        let request = state
+            .pending
+            .as_ref()
+            .map(|request| (request.ids.len(), request.empty_trash));
+        let scroll_key = controls.location.key("desktop.trash.scroll");
+        root = if has_rows {
+            let render_controls = controls.clone();
+            root.child(virtual_scroll(
+                scroll_key,
+                controls.location.key("desktop.trash.rows"),
+                docs.into_iter().map(DocRowKey::trash).collect(),
+                RowStyle::Trash,
+                move |keys, app| {
+                    let store = &render_controls.shell.read(app).state.store;
+                    let selection = render_controls.selection.read(app);
+                    keys.first()
+                        .and_then(|key| store.get_doc(&key.id))
+                        .map_or_else(
+                            || div().into_any_element(),
+                            |doc| {
+                                trash_row(&doc.meta, selection, palette, writable, &render_controls)
+                            },
+                        )
+                },
+            ))
+        } else {
+            root.child(vertical_scroll(
+                scroll_key,
                 div()
                     .py(px(64.0))
                     .flex()
                     .justify_center()
                     .text_color(palette.text_muted)
                     .child("Trash is empty."),
-            );
-        }
-        for doc in docs {
-            let checked = state.selected.contains(&doc.id);
-            let select = button(
-                format!("desktop.trash.select.{}", doc.id),
-                "",
-                palette,
-                writable,
-            )
-            .child(selection_icon(checked, palette));
-            let select = if writable {
-                select.on_click(controls.action(vec![doc.id.clone()], |selection, _, ids| {
-                    if let Some(id) = ids.into_iter().next()
-                        && !selection.selected.remove(&id)
-                    {
-                        selection.selected.insert(id);
-                    }
-                }))
-            } else {
-                select
-            };
-            rows = rows.child(
-                div()
-                    .id(format!("desktop.trash.row.{}", doc.id))
-                    .snapshot(
-                        format_args!("desktop.trash.row.{}", doc.id),
-                        Some("desktop.workbench"),
-                    )
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .hover(move |style| style.bg(palette.bg_hover))
-                    .child(select)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(100.0))
-                            .truncate()
-                            .child(doc.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(palette.text_muted)
-                            .child(display_time(Some(doc.updated_at_ms))),
-                    )
-                    .child(restore_button(
-                        format!("desktop.trash.restore.{}", doc.id),
-                        vec![doc.id.clone()],
-                        palette,
-                        writable,
-                        &controls,
-                    ))
-                    .child(delete_button(
-                        format!("desktop.trash.delete.{}", doc.id),
-                        vec![doc.id.clone()],
-                        palette,
-                        writable,
-                        &controls,
-                    )),
-            );
-        }
-        let request = state
-            .pending
-            .as_ref()
-            .map(|request| (request.ids.len(), request.empty_trash));
-        root = root.child(vertical_scroll(
-            controls.location.key("desktop.trash.scroll"),
-            rows,
-        ));
+            ))
+        };
         if let Some((count, empty_trash)) = request
             && self.pane_idx == self.shell.read(app).state.split.active_pane
             && app.has_global::<TrashConfirmations>()
@@ -391,6 +350,72 @@ impl RenderOnce for TrashView {
         }
         root.into_any_element()
     }
+}
+
+fn trash_row(
+    doc: &DesktopDocMeta,
+    state: &TrashSelection,
+    palette: DesktopPalette,
+    writable: bool,
+    controls: &TrashControls,
+) -> AnyElement {
+    let identity = doc_identity(&doc.id);
+    let checked = state.selected.contains(&doc.id);
+    let select = button(("DesktopTrashSelect", identity), "", palette, writable)
+        .child(selection_icon(checked, palette));
+    let select = if writable {
+        select.on_click(controls.action(vec![doc.id.clone()], |selection, _, ids| {
+            if let Some(id) = ids.into_iter().next()
+                && !selection.selected.remove(&id)
+            {
+                selection.selected.insert(id);
+            }
+        }))
+    } else {
+        select
+    };
+    div()
+        .id(("DesktopTrashRow", identity))
+        .snapshot(
+            ui::snap_id!("desktop.trash.row.{}", doc.id),
+            Some("desktop.workbench"),
+        )
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .hover(move |style| style.bg(palette.bg_hover))
+        .child(select)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(100.0))
+                .truncate()
+                .child(doc.title.clone()),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(palette.text_muted)
+                .child(display_time(Some(doc.updated_at_ms))),
+        )
+        .child(restore_button(
+            format!("desktop.trash.restore.{}", doc.id),
+            vec![doc.id.clone()],
+            palette,
+            writable,
+            controls,
+        ))
+        .child(delete_button(
+            format!("desktop.trash.delete.{}", doc.id),
+            vec![doc.id.clone()],
+            palette,
+            writable,
+            controls,
+        ))
+        .into_any_element()
 }
 
 fn restore_button(
