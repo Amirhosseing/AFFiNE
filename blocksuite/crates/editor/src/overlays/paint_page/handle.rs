@@ -639,6 +639,7 @@ mod tests {
                     layout: &layout,
                     geometry,
                     window: (window_width, 800.0),
+                    pane_origin: point(px(0.0), px(0.0)),
                     bottom_inset: 0.0,
                     bottom_toolbar_inset: 0.0,
                     scroll_y: 0.0,

@@ -437,53 +437,6 @@ impl PlaygroundView {
         }
         false
     }
-
-    /// Handle an action from the desktop code block `⋮` More menu.
-    pub(super) fn handle_code_more_action(
-        &mut self,
-        block_id: String,
-        action: blocksuite_editor::overlays::CodeMoreActionKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use blocksuite_editor::overlays::{BlockMenuAction, CodeMoreActionKind, OverlayEvent};
-        match action {
-            CodeMoreActionKind::Wrap => {
-                self.dispatch_overlay_event(OverlayEvent::ToggleCodeWrap(block_id), window, cx);
-            }
-            CodeMoreActionKind::LineNumber => {
-                self.dispatch_overlay_event(
-                    OverlayEvent::ToggleCodeLineNumber(block_id),
-                    window,
-                    cx,
-                );
-            }
-            CodeMoreActionKind::Duplicate => {
-                let now_ms = self.now_ms(cx);
-                self.overlays.close_code_more_menu(now_ms);
-                self.dispatch_overlay_event(
-                    OverlayEvent::BlockMenuAction {
-                        block_id,
-                        action: BlockMenuAction::Duplicate,
-                    },
-                    window,
-                    cx,
-                );
-            }
-            CodeMoreActionKind::Delete => {
-                let now_ms = self.now_ms(cx);
-                self.overlays.close_code_more_menu(now_ms);
-                self.dispatch_overlay_event(
-                    OverlayEvent::BlockMenuAction {
-                        block_id,
-                        action: BlockMenuAction::Delete,
-                    },
-                    window,
-                    cx,
-                );
-            }
-        }
-    }
 }
 
 #[cfg(test)]

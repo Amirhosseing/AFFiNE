@@ -142,7 +142,7 @@ use toolbar::{FormatToolbar, utf16_to_byte};
 use std::collections::{BTreeSet, HashMap};
 
 use blocksuite_playground_doc::read::PageSnapshot;
-use ui::{Context, Motion, MotionCurve, Window};
+use ui::{Context, Motion, MotionCurve, Pixels, Point, Window};
 
 /// Host callbacks required by [`Overlays`] page-layer and popover builders.
 pub trait OverlayHost: 'static + Sized {
@@ -241,8 +241,10 @@ pub struct OverlayScene<'a> {
     pub snapshot: &'a PageSnapshot,
     pub layout: &'a FlowLayout,
     pub geometry: PageGeometry,
-    /// Window size in logical pixels.
+    /// Editor pane size in logical pixels.
     pub window: (f32, f32),
+    /// Window coordinates of the editor pane's top-left corner.
+    pub pane_origin: Point<Pixels>,
     /// Bottom window inset (effective soft-keyboard / safe-area occlusion in logical px).
     pub bottom_inset: f32,
     /// Additional bottom height reserved by the docked mobile toolbar / context bar.

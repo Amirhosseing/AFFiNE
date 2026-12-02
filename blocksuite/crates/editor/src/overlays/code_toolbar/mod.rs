@@ -67,10 +67,12 @@ impl CodeToolbarHover {
 }
 
 /// Action dispatched from the code block `⋮` More menu or touch docked toolbar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodeMoreActionKind {
     Wrap,
     LineNumber,
+    CopyMarkdown { generation: u64, doc_id: String },
+    CopyLink { generation: u64, doc_id: String },
     Duplicate,
     Delete,
 }
@@ -118,6 +120,15 @@ impl Overlays {
         self.close_code_lang_picker(now_ms);
         self.close_block_menu(now_ms);
         self.close_context_menu(now_ms);
+        if self.code_toolbar_rect.is_some_and(|rect| {
+            rect.contains(
+                anchor_screen.x + anchor_screen.w * 0.5,
+                anchor_screen.y + anchor_screen.h * 0.5,
+            )
+        }) {
+            // The docked menu occupies the same area as a context toast.
+            self.context_toast = None;
+        }
         let presence = match self.code_more_menu.take() {
             Some(prev) => prev.presence.reopened(now_ms),
             None => Presence::opening(now_ms),

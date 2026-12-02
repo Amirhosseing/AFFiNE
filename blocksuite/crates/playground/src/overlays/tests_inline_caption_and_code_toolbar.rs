@@ -493,14 +493,14 @@ fn code_toolbar_hover_only_more_menu_leave_delay_and_tablet_mobile_defaults() {
         );
         s.click(&f_focus, &format!("page.block.{code_id}.wrap"));
 
-        // On 820pt Tablet all buttons fit at once; on 360pt Phone scrolling reveals collapse & duplicate.
+        // On 820pt Tablet all strip buttons fit. On 360pt Phone scrolling reveals Collapse.
         let f_scrolled = if width < 500 {
             s.overlay(OverlayEvent::TouchContextBarScroll(-160.0));
             s.frame()
         } else {
             f_focus.clone()
         };
-        for suffix in ["line_number", "collapse", "duplicate"] {
+        for suffix in ["line_number", "collapse"] {
             let btn = element(&f_scrolled, &format!("page.block.{code_id}.{suffix}")).bounds;
             assert!(
                 btn.width >= 44.0 && btn.height >= 44.0,

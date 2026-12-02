@@ -54,8 +54,8 @@ impl PlaygroundView {
         let selected_embed_block = self.selected_embed_block_id(layout);
         let selected_callout_block = self.selected_callout_block_id(layout);
         let selected_latex_block = self.selected_latex_block_id(layout);
-        let avail_win_h =
-            (self.window_size.1 - self.ime_insets.last_bottom).max(self.topbar_height());
+        let topbar_height = self.topbar_height();
+        let avail_win_h = (self.window_size.1 - self.ime_insets.last_bottom).max(topbar_height);
         let bottom_toolbar_inset = self.overlays.keyboard_toolbar_reserved_height(avail_win_h);
         let (dx, dy) = self.view_window_offset();
         let screen_transform = screen_transform.map(|t| OverlayScreenTransform {
@@ -68,6 +68,7 @@ impl PlaygroundView {
             layout,
             geometry: self.current_page_geometry(self.window_size.0),
             window: self.window_size,
+            pane_origin: self.pane_origin(),
             bottom_inset: self.ime_insets.last_bottom,
             bottom_toolbar_inset,
             scroll_y: blocksuite_editor::scroll::snap_device_pixel(
@@ -91,7 +92,7 @@ impl PlaygroundView {
             suppress_floating_format_buttons: self.native_selection_ui,
             page_readonly: self.mode == PlaygroundMode::Page && self.page_readonly,
             local_collapsed,
-            topbar_height: self.topbar_height(),
+            topbar_height,
         }
     }
 
@@ -275,7 +276,7 @@ impl PlaygroundView {
                 return;
             }
             OverlayEvent::CodeMoreAction { block_id, action } => {
-                self.handle_code_more_action(block_id.clone(), *action, window, cx);
+                self.handle_code_more_action(block_id.clone(), action.clone(), window, cx);
                 return;
             }
             _ if self.handle_embed_and_code_event(&event, window, cx) => return,

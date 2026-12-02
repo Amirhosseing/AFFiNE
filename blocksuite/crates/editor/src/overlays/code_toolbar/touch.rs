@@ -8,7 +8,7 @@ use ui::{
 };
 
 use crate::{
-    block_flow::{CodePreviewKind, FormFactor, code_line_number_default},
+    block_flow::{CodePreviewKind, FlowRect, FormFactor, code_line_number_default},
     theme::{Palette, TYPOGRAPHY},
 };
 
@@ -77,11 +77,19 @@ impl Overlays {
         let copied = self.copied_block() == Some(block_id);
 
         let btn = 44.0_f32;
-        let gap = 2.0_f32;
-        let sep_slot = 9.0_f32;
         let vp = scene.popover_viewport();
         let max_w = (vp.w - 2.0 * POPOVER_EDGE_MARGIN).max(200.0);
+        let compact = max_w < 400.0;
+        let gap = if compact { 0.0 } else { 2.0 };
+        let sep_slot = if compact { 6.0 } else { 9.0 };
         let chrome = 2.0 * (TOOLBAR_PADDING + POPOVER_BORDER);
+        let pinned_right_w = btn
+            + gap
+            + if scene.page_readonly {
+                0.0
+            } else {
+                sep_slot + btn + 2.0 * gap
+            };
         let hover_bg = palette.hover;
         let brand_bg = palette.brand.opacity(0.14);
         let danger = palette.error;
@@ -99,27 +107,33 @@ impl Overlays {
             (
                 btn,
                 Box::new(move |fully_visible| {
-                    let mut el = div()
-                        .id(dom_id)
-                        .w(px(btn))
-                        .h(px(btn))
+                    if !fully_visible {
+                        return div().into_any_element();
+                    }
+                    let face = div()
+                        .id("face")
+                        .size_full()
                         .rounded(px(4.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
                         .when(active, |d| d.bg(brand_bg))
                         .hover(move |s| s.bg(hover_bg))
+                        .child(glyph);
+                    div()
+                        .id(dom_id)
+                        .flex_none()
+                        .w(px(btn))
+                        .h(px(btn))
+                        .when(suffix == "more", |d| d.p(px(4.0)))
+                        .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(click_handler)
-                        .child(glyph);
-                    if fully_visible {
-                        el = el
-                            .snapshot(format_args!("{snap_prefix}.{suffix}"), Some("root.canvas"))
-                            .snapshot_focused(active)
-                            .snapshot_text(label);
-                    }
-                    el.into_any_element()
+                        .snapshot(format_args!("{snap_prefix}.{suffix}"), Some("root.canvas"))
+                        .snapshot_focused(active)
+                        .snapshot_text(label)
+                        .child(face)
+                        .into_any_element()
                 }),
             )
         };
@@ -129,20 +143,30 @@ impl Overlays {
         // 1. Language picker trigger (writable only)
         if !scene.page_readonly {
             let lang_display = display_code_language(code_lang);
-            let lang_w = 80.0_f32;
+            // Leave room for every icon button on a 390 pt dock.
+            let lang_w = if compact {
+                (max_w - chrome - pinned_right_w - 5.0 * btn).clamp(50.0, 80.0)
+            } else {
+                80.0
+            };
+            let lang_padding = if compact { 3.0 } else { 6.0 };
+            let chevron_size = if compact { 12.0 } else { 16.0 };
             let lang_ev = OverlayEvent::OpenCodeLangPicker(block_id.to_string());
             let click_handler = emit(cx, move |_: &ClickEvent| lang_ev.clone());
             let dom_id = SharedString::from(format!("code-touch-lang-{block_id}"));
             let text_col = palette.text_primary;
-            let chevron = icon("ArrowDownSmallIcon", 16.0, palette.icon);
+            let chevron = icon("ArrowDownSmallIcon", chevron_size, palette.icon);
             items.push((
                 lang_w,
                 Box::new(move |fully_visible| {
-                    let mut el = div()
+                    if !fully_visible {
+                        return div().into_any_element();
+                    }
+                    div()
                         .id(dom_id)
                         .w(px(lang_w))
                         .h(px(btn))
-                        .px(px(6.0))
+                        .px(px(lang_padding))
                         .rounded(px(4.0))
                         .flex()
                         .items_center()
@@ -156,14 +180,11 @@ impl Overlays {
                         .hover(move |s| s.bg(hover_bg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(click_handler)
-                        .child(lang_display.clone())
-                        .child(chevron);
-                    if fully_visible {
-                        el = el
-                            .snapshot(format_args!("{snap_prefix}.language"), Some("root.canvas"))
-                            .snapshot_text(lang_display);
-                    }
-                    el.into_any_element()
+                        .child(div().min_w(px(0.0)).truncate().child(lang_display.clone()))
+                        .child(div().flex_none().child(chevron))
+                        .snapshot(format_args!("{snap_prefix}.language"), Some("root.canvas"))
+                        .snapshot_text(lang_display)
+                        .into_any_element()
                 }),
             ));
         }
@@ -183,7 +204,10 @@ impl Overlays {
             items.push((
                 preview_w,
                 Box::new(move |fully_visible| {
-                    let mut el = div()
+                    if !fully_visible {
+                        return div().into_any_element();
+                    }
+                    div()
                         .id(dom_id)
                         .w(px(preview_w))
                         .h(px(btn))
@@ -200,14 +224,11 @@ impl Overlays {
                         .hover(move |s| s.bg(hover_bg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(click_handler)
-                        .child(preview_label);
-                    if fully_visible {
-                        el = el
-                            .snapshot(format_args!("{snap_prefix}.preview"), Some("root.canvas"))
-                            .snapshot_focused(in_preview)
-                            .snapshot_text(preview_label);
-                    }
-                    el.into_any_element()
+                        .child(preview_label)
+                        .snapshot(format_args!("{snap_prefix}.preview"), Some("root.canvas"))
+                        .snapshot_focused(in_preview)
+                        .snapshot_text(preview_label)
+                        .into_any_element()
                 }),
             ));
         }
@@ -227,7 +248,7 @@ impl Overlays {
             cx,
         ));
 
-        // 4..8. Writable actions: Caption, Wrap, Line number, Collapse, Duplicate
+        // 4..7. Writable actions: Caption, Wrap, Line number, Collapse
         if !scene.page_readonly {
             items.push(make_icon_item(
                 "caption_btn",
@@ -294,17 +315,6 @@ impl Overlays {
                 icon(fold_icon, 16.0, fold_color).into_any_element(),
                 cx,
             ));
-            items.push(make_icon_item(
-                "duplicate",
-                false,
-                "Duplicate",
-                OverlayEvent::CodeMoreAction {
-                    block_id: block_id.to_string(),
-                    action: CodeMoreActionKind::Duplicate,
-                },
-                icon("DuplicateIcon", 16.0, palette.icon).into_any_element(),
-                cx,
-            ));
         }
 
         let mut content_w = 0.0_f32;
@@ -314,11 +324,6 @@ impl Overlays {
             }
             content_w += *w;
         }
-        let pinned_right_w = if scene.page_readonly {
-            0.0
-        } else {
-            sep_slot + btn + 2.0 * gap
-        };
         let width = (content_w + pinned_right_w + chrome).min(max_w).round();
         let height = (btn + chrome).round();
         let avail_w = (width - chrome - pinned_right_w).max(btn);
@@ -387,6 +392,26 @@ impl Overlays {
                 .child(del_btn);
         }
 
-        Some(root.into_any_element())
+        let more_anchor = FlowRect::new(
+            rect.right() - TOOLBAR_PADDING - POPOVER_BORDER - btn,
+            rect.y + TOOLBAR_PADDING + POPOVER_BORDER,
+            btn,
+            btn,
+        );
+        let more_open = self
+            .code_more_menu()
+            .is_some_and(|menu| menu.block_id == block_id);
+        let (_, more) = make_icon_item(
+            "more",
+            more_open,
+            "More",
+            OverlayEvent::ToggleCodeMoreMenu {
+                block_id: block_id.to_owned(),
+                anchor: more_anchor,
+            },
+            icon("MoreVerticalIcon", 16.0, palette.icon).into_any_element(),
+            cx,
+        );
+        Some(root.child(more(true)).into_any_element())
     }
 }

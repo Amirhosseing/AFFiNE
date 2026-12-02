@@ -91,7 +91,7 @@ pub fn place_popover(
 }
 
 impl Overlays {
-    /// Build the screen-space popovers, positioned in window coordinates: the formatting
+    /// Build the popovers in editor pane coordinates: the formatting
     /// toolbar, slash menu, `@` linked-doc menu, link/reference popup, equation/bookmark
     /// prompts, block action menu, and mobile keyboard toolbar. Call after [`Overlays::page_layer`]
     /// in the same frame.

@@ -222,7 +222,13 @@ impl PlaygroundView {
 
     /// Logical window origin `(x, y)` of the active editor canvas.
     pub fn canvas_origin(&self) -> Point<Pixels> {
-        let topbar = self.topbar_height();
+        let mut origin = self.pane_origin();
+        origin.y += px(self.topbar_height());
+        origin
+    }
+
+    /// Logical window origin of the editor pane, before the top bar.
+    pub(crate) fn pane_origin(&self) -> Point<Pixels> {
         let (ox, oy) = if self.hide_chrome {
             self.embedded_probe
                 .get()
@@ -231,7 +237,7 @@ impl PlaygroundView {
         } else {
             (0.0, 0.0)
         };
-        point(px(ox), px(oy + topbar))
+        point(px(ox), px(oy))
     }
 
     /// Single authoritative `(origin, size)` of the active editor canvas in window coordinates,
@@ -362,12 +368,12 @@ mod tests {
     use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
     use ui::{
         Application, Bounds, Context, Entity, EntityInputHandler, HeadlessPlatform, Modifiers,
-        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Window,
-        WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, TouchEvent,
+        TouchId, TouchPhase, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
     };
 
     use crate::{
-        PlaygroundMode, PlaygroundOptions, PlaygroundView,
+        FormFactor, PlaygroundMode, PlaygroundOptions, PlaygroundView,
         edgeless::{EdgelessInlineEdit, EdgelessLabelEditor, LabelTarget},
         editor_session::{DocPoint, DocumentSelection},
     };
@@ -495,6 +501,86 @@ mod tests {
                 click_count: 1,
             }));
             self.hw.request_frame();
+        }
+    }
+
+    #[test]
+    fn embedded_code_more_toggles_on_trigger_and_dismisses_on_outside_click() {
+        for (form_factor, pane_width) in [(FormFactor::Desktop, 1040), (FormFactor::Phone, 390)] {
+            let h = EmbeddedTestHarness::new(
+                pane_width + 240,
+                886,
+                240.0,
+                86.0,
+                pane_width as f32,
+                800.0,
+                PlaygroundMode::Page,
+            );
+            h.app.update(|cx| {
+                h.win
+                    .update(cx, |_, window, cx| {
+                        h.editor.update(cx, |view, cx| {
+                            assert_eq!(view.canvas_origin(), point(px(240.0), px(86.0)));
+                            view.set_form_factor(form_factor, window, cx);
+                            let layout = view.flow_layout().unwrap();
+                            let code = layout.block("showcase-code").unwrap();
+                            view.scroll_y = code.y - 100.0;
+                            cx.notify();
+                        });
+                    })
+                    .unwrap();
+            });
+            h.hw.request_frame();
+
+            let center = |id: &str| {
+                h.app.update(|cx| {
+                    h.win
+                        .update(cx, |_, window, _| {
+                            let bounds = window.frame_snapshot().elements[id].bounds;
+                            (
+                                bounds.x + bounds.width * 0.5,
+                                bounds.y + bounds.height * 0.5,
+                            )
+                        })
+                        .unwrap()
+                })
+            };
+            let menu_open = || {
+                h.app
+                    .update(|cx| h.editor.read(cx).overlays().code_more_menu().is_some())
+            };
+            let click = |x, y| {
+                if form_factor == FormFactor::Desktop {
+                    h.mouse_move(x, y, false);
+                    h.mouse_down(x, y);
+                    h.mouse_up(x, y);
+                } else {
+                    for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                        h.hw.dispatch_input(PlatformInput::Touch(TouchEvent {
+                            id: TouchId(1),
+                            phase,
+                            position: point(px(x), px(y)),
+                            predicted_position: None,
+                            force: None,
+                        }));
+                        h.hw.request_frame();
+                    }
+                }
+            };
+            let (x, y) = center("page.block.showcase-code");
+            if form_factor == FormFactor::Desktop {
+                h.mouse_move(x, y, false);
+            } else {
+                click(x, y);
+            }
+
+            let (x, y) = center("page.block.showcase-code.more");
+            for expected_open in [true, false, true] {
+                click(x, y);
+                assert_eq!(menu_open(), expected_open, "{form_factor:?}");
+            }
+            click(250.0, 100.0);
+            assert!(!menu_open(), "{form_factor:?}");
         }
     }
 
