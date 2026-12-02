@@ -558,13 +558,14 @@ jobs:
       - name: Deterministic headless render, audit, 4-fps check, and 30-frame bench
         run: |
           t0=$(date +%s)
+          CARGO_ENCODED_RUSTFLAGS="" cargo build --locked --workspace --features harness --bin bs-harness --tests
           mkdir -p artifacts
-          cargo run --locked --bin bs-harness --features harness -- render \
+          ./target/debug/bs-harness render \
             --out artifacts/linux-run1.png \
             --snapshot artifacts/linux-run1.json \
             --width 1280 \
             --height 800
-          cargo run --locked --bin bs-harness --features harness -- render \
+          ./target/debug/bs-harness render \
             --out artifacts/linux-run2.png \
             --snapshot artifacts/linux-run2.json \
             --width 1280 \
@@ -576,10 +577,10 @@ jobs:
           echo "Run 1 SHA256: $sha1"
           echo "Run 2 SHA256: $sha2"
           test "$sha1" = "$sha2"
-          cargo run --locked --bin bs-harness --features harness -- audit --snapshot artifacts/linux-run1.json
-          cargo run --locked --bin bs-harness --features harness -- audit-states
-          cargo run --locked --bin bs-harness --features harness -- fps-check
-          cargo run --locked --bin bs-harness --features harness -- bench \
+          ./target/debug/bs-harness audit --snapshot artifacts/linux-run1.json
+          ./target/debug/bs-harness audit-states
+          ./target/debug/bs-harness fps-check
+          ./target/debug/bs-harness bench \
             --json artifacts/perf-metrics.json \
             --commit "${{ github.sha }}"
           test -s artifacts/perf-metrics.json

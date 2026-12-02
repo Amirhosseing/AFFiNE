@@ -324,15 +324,20 @@ struct IosHostS3SmokeTest {
   @MainActor
   static func testTouchOwnershipPartitionAndReadonlyDocPositions() {
     let vc = MetalHostViewController()
+    smokeLog("[2/7] Constructed MetalHostViewController")
     vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+    smokeLog("[2/7] Accessed the view and set its frame")
     vc.loadViewIfNeeded()
     vc.view.layoutIfNeeded()
+    smokeLog("[2/7] Completed view layout")
     guard let handle = vc.hostPointer else {
       requireS3(false, "hostPointer must be initialized")
       return
     }
     _ = affine_ios_host_render_frame(handle, 1.0)
+    smokeLog("[2/7] Rendered the first frame")
     let textInteraction = vc.textHostView.interactions.compactMap { $0 as? UITextInteraction }.first
+    smokeLog("[2/7] Read the text interaction")
     requireS3(textInteraction != nil && textInteraction?.delegate === vc, "UITextInteraction must bind delegate to MetalHostViewController")
 
     // Topbar buttons (`Page` / `Edgeless` / `Theme` at y = 26) must bypass UITextInteraction (`interactionShouldBegin == false`).

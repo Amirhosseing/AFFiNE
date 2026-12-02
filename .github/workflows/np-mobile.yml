@@ -300,29 +300,61 @@ jobs:
           REPO_ROOT="$(cd ../.. && pwd)"
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
           WASM_RUSTFLAGS="$(printf '%s\037%s\037%s' "--remap-path-prefix=${REPO_ROOT}=/src" "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" "-Ctarget-feature=+simd128")"
-          for kind in mermaid math typst pdf; do
-            CARGO_ENCODED_RUSTFLAGS="$WASM_RUSTFLAGS" cargo rustc --locked --target wasm32-unknown-unknown --profile wasm-worker-size -p blocksuite-preview --lib --crate-type cdylib --no-default-features --features "${kind},wasm-worker"
+          work_dir=$(mktemp -d)
+          set -m
+          trap 'exit 1' USR1
+          trap 'for pid in $(jobs -pr); do kill -- "-$pid" 2>/dev/null || true; done; wait || true; rm -rf "$work_dir"' EXIT
+
+          kinds=(mermaid math typst pdf)
+          pids=()
+          optimize_wasm() {
             wasm-opt -Oz --strip-debug --strip-producers \
               --enable-bulk-memory \
               --enable-nontrapping-float-to-int \
               --enable-sign-ext \
               --enable-mutable-globals \
-              --enable-simd \
-              "target/wasm32-unknown-unknown/wasm-worker-size/blocksuite_preview.wasm" \
-              -o "/tmp/preview-wasm/${kind}.wasm"
+              --enable-simd "$1" -o "$2"
+          }
+
+          postprocess() (
+            local kind="$1"
+            shift
+            trap 'rc=$?; if [ "$rc" -ne 0 ]; then
+              printf "Wasm post-processing for %s failed (status %s)\n" "$kind" "$rc" >&3
+              cat "$work_dir/${kind}.log" >&3
+              kill -USR1 "$$"
+            fi' EXIT
+            "$@"
+          )
+
+          # Wait on Cargo so a failed optimizer can interrupt the build.
+          for kind in "${kinds[@]}"; do
+            CARGO_ENCODED_RUSTFLAGS="$WASM_RUSTFLAGS" cargo rustc --locked --target wasm32-unknown-unknown --profile wasm-worker-size -p blocksuite-preview --lib --crate-type cdylib --no-default-features --features "${kind},wasm-worker" &
+            wait "$!"
+            cp target/wasm32-unknown-unknown/wasm-worker-size/blocksuite_preview.wasm "$work_dir/${kind}.wasm"
+            postprocess "$kind" optimize_wasm "$work_dir/${kind}.wasm" "/tmp/preview-wasm/${kind}.wasm" 3>&2 > "$work_dir/${kind}.log" 2>&1 &
+            pids+=("$!")
+          done
+          CARGO_ENCODED_RUSTFLAGS="$WASM_RUSTFLAGS" cargo build --locked --profile wasm-release-size -p playground --lib --target wasm32-unknown-unknown &
+          wait "$!"
+
+          bindgen_playground() {
+            wasm-bindgen --target web --out-dir /tmp/preview-wasm/pkg target/wasm32-unknown-unknown/wasm-release-size/playground.wasm
+            optimize_wasm /tmp/preview-wasm/pkg/playground_bg.wasm /tmp/preview-wasm/pkg/playground_bg.opt.wasm
+            mv /tmp/preview-wasm/pkg/playground_bg.opt.wasm /tmp/preview-wasm/pkg/playground_bg.wasm
+          }
+          postprocess playground bindgen_playground 3>&2 > "$work_dir/playground.log" 2>&1 &
+          pids+=("$!")
+          kinds+=(playground)
+          for i in "${!pids[@]}"; do
+            wait "${pids[$i]}"
+            kind=${kinds[$i]}
+            echo "=== $kind Wasm post-processing ==="
+            cat "$work_dir/${kind}.log"
+          done
+          for kind in mermaid math typst pdf; do
             test -s "/tmp/preview-wasm/${kind}.wasm"
           done
-          CARGO_ENCODED_RUSTFLAGS="$WASM_RUSTFLAGS" cargo build --locked --profile wasm-release-size -p playground --lib --target wasm32-unknown-unknown
-          wasm-bindgen --target web --out-dir /tmp/preview-wasm/pkg target/wasm32-unknown-unknown/wasm-release-size/playground.wasm
-          wasm-opt -Oz --strip-debug --strip-producers \
-            --enable-bulk-memory \
-            --enable-nontrapping-float-to-int \
-            --enable-sign-ext \
-            --enable-mutable-globals \
-            --enable-simd \
-            /tmp/preview-wasm/pkg/playground_bg.wasm \
-            -o /tmp/preview-wasm/pkg/playground_bg.opt.wasm
-          mv /tmp/preview-wasm/pkg/playground_bg.opt.wasm /tmp/preview-wasm/pkg/playground_bg.wasm
           test -s /tmp/preview-wasm/pkg/playground_bg.wasm
           {
             echo "### 5-Wasm Bundle Sizes (post wasm-opt -Oz)"
@@ -529,25 +561,21 @@ jobs:
           test "$IOS_LIB_BYTES" -le 650000000
 
       - name: Link zero-CocoaPods Swift iOS host and run 7/7 Simulator smoke tests
+        shell: bash
         run: |
-          (
-            SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
-            import json, sys
-            data = json.load(sys.stdin)["devices"]
-            for runtime, devs in sorted(data.items(), reverse=True):
-                if "iOS" not in runtime:
-                    continue
-                for d in devs:
-                    if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                        print(d["udid"])
-                        sys.exit(0)
-            sys.exit(1)
-            ')
-            echo "$SIM_UDID" > /tmp/sim_udid
-            echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
-            xcrun simctl boot "$SIM_UDID" || true
-          ) &
-          PID_SIM=$!
+          monotonic_ms() {
+            python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
+          }
+
+          run_timed() {
+            local label="$1" started rc=0
+            shift
+            started=$(monotonic_ms)
+            echo "Start $label at ${started}ms"
+            "$@" || rc=$?
+            echo "End $label after $(( $(monotonic_ms) - started ))ms (status $rc)"
+            return "$rc"
+          }
 
           SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
           SMOKE_SOURCES=()
@@ -558,7 +586,7 @@ jobs:
             SMOKE_SOURCES+=("$f")
           done
 
-          swiftc -emit-executable \
+          run_timed AffineIosHost swiftc -emit-executable \
             -sdk "$SDK" \
             -target arm64-apple-ios16.0-simulator \
             -import-objc-header packages/frontend/hosts/ios/include/affine_mobile_host.h \
@@ -578,10 +606,9 @@ jobs:
             -framework StoreKit \
             -framework AuthenticationServices \
             -o /tmp/AffineIosHost \
-            packages/frontend/hosts/ios/Sources/*.swift &
-          PID_APP=$!
+            packages/frontend/hosts/ios/Sources/*.swift
 
-          swiftc -emit-executable \
+          run_timed IosHostS3SmokeTest swiftc -emit-executable \
             -sdk "$SDK" \
             -target arm64-apple-ios16.0-simulator \
             -import-objc-header packages/frontend/hosts/ios/include/affine_mobile_host.h \
@@ -602,18 +629,34 @@ jobs:
             -framework AuthenticationServices \
             -o /tmp/IosHostS3SmokeTest \
             "${SMOKE_SOURCES[@]}" \
-            packages/frontend/hosts/ios/tests/IosHostS3SmokeTest.swift &
-          PID_SMOKE=$!
+            packages/frontend/hosts/ios/tests/IosHostS3SmokeTest.swift
 
-          wait "$PID_APP"
-          wait "$PID_SMOKE"
-          wait "$PID_SIM"
           test -s /tmp/AffineIosHost
           test -s /tmp/IosHostS3SmokeTest
-          SIM_UDID=$(cat /tmp/sim_udid)
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for runtime, devs in sorted(data.items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+          boot_rc=0
+          boot_output=$(xcrun simctl boot "$SIM_UDID" 2>&1) || boot_rc=$?
+          if [ "$boot_rc" -ne 0 ]; then
+            printf '%s\n' "$boot_output" >&2
+            if ! grep -Fxq 'Unable to boot device in current state: Booted' <<< "$boot_output"; then
+              exit "$boot_rc"
+            fi
+          fi
           echo "Running iOS smoke tests on Simulator UDID: $SIM_UDID"
-          xcrun simctl bootstatus "$SIM_UDID" -b
-          if xcrun simctl spawn "$SIM_UDID" /tmp/IosHostS3SmokeTest; then
+          run_timed "Simulator bootstatus" xcrun simctl bootstatus "$SIM_UDID" -b
+          if SIMCTL_CHILD_NSUnbufferedIO=YES xcrun simctl spawn "$SIM_UDID" /tmp/IosHostS3SmokeTest; then
             :
           else
             rc=$?
