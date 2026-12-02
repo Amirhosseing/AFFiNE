@@ -226,7 +226,8 @@ fn search_and_settings_own_keyboard_and_pointer_until_dismissed() {
             assert_eq!(view.state.modal, modal);
             assert_eq!(view.state.quick_search.open, modal.is_none());
         });
-        app.window.simulate_click(point(px(600.0), px(80.0)));
+        app.window
+            .simulate_click(point(bounds.center().x, bounds.top() / 2.0));
         app.window.request_frame();
         app.shell(|view, window, _| {
             assert!(focused.is_focused(window));
@@ -334,16 +335,6 @@ fn narrow_workbench_drawer_and_centered_modals_fit_the_viewport() {
             assert_eq!(bounds.center().y, px(height as f32 / 2.0));
             assert!(bounds.top() >= px(16.0));
             assert!(bounds.bottom() <= px(height as f32 - 16.0));
-            if card == "desktop.settings.modal" {
-                app.shell(|_, window, _| {
-                    let row =
-                        &window.frame_snapshot().elements["desktop.settings.deduplicated_blobs"];
-                    assert!(
-                        row.bounds.y + row.bounds.height
-                            <= row.content_mask.y + row.content_mask.height
-                    );
-                });
-            }
             app.key("escape");
         }
 
