@@ -128,42 +128,54 @@ impl PlaygroundView {
         drag.promoted |= (pos_x - drag.start_x).abs() >= 4.0;
         if drag.promoted {
             self.auto_scroll_database_drag(&drag.block_id, pos_x, pos_y, true, window);
-            let hits = self.flow.database_authoring_hits(&drag.block_id);
-            let source = hits
-                .iter()
-                .find(|hit| lane_key(hit) == Some(drag.key.as_str()));
             let center = |rect: FlowRect| rect.x + rect.w * 0.5;
             let ghost_x = pos_x - drag.grab_x;
             let ghost_center = ghost_x + drag.ghost.w * 0.5;
-            let lanes = hits.iter().filter_map(|hit| {
-                let key = lane_key(hit)?;
-                let screen =
-                    self.database_local_rect_to_screen(&drag.block_id, hit.rect, true, window)?;
-                Some((key, hit.rect, screen))
-            });
-            drag.target = source.and_then(|source| {
-                let (key, target, _) = lanes.min_by(|a, b| {
-                    (center(a.2) - ghost_center)
-                        .abs()
-                        .total_cmp(&(center(b.2) - ghost_center).abs())
-                })?;
+            // One pass finds the dragged lane and the lane nearest to the ghost center.
+            let mut source = None;
+            let mut nearest: Option<(&str, FlowRect, f32)> = None;
+            for hit in self.flow.database_authoring_hits(&drag.block_id) {
+                let Some(key) = lane_key(hit) else {
+                    continue;
+                };
+                if source.is_none() && key == drag.key {
+                    source = Some(hit.rect);
+                }
+                let Some(screen) =
+                    self.database_local_rect_to_screen(&drag.block_id, hit.rect, true, window)
+                else {
+                    continue;
+                };
+                let distance = (center(screen) - ghost_center).abs();
+                if nearest.is_none_or(|(_, _, best)| distance < best) {
+                    nearest = Some((key, hit.rect, distance));
+                }
+            }
+            let drop = source.zip(nearest).and_then(|(source, (key, target, _))| {
                 if key == drag.key || key == "Ungroups" {
                     return None;
                 }
-                let after = (target.x > source.rect.x) ^ window.layout_direction().is_rtl();
-                Some(LaneDrop {
-                    key: key.into(),
-                    side: if after {
-                        LaneDropSide::After
-                    } else {
-                        LaneDropSide::Before
-                    },
-                })
+                let after = (target.x > source.x) ^ window.layout_direction().is_rtl();
+                let side = if after {
+                    LaneDropSide::After
+                } else {
+                    LaneDropSide::Before
+                };
+                Some((key, side))
             });
+            match (drop, &mut drag.target) {
+                (Some((key, side)), Some(target)) if target.key == key => target.side = side,
+                (drop, target) => {
+                    *target = drop.map(|(key, side)| LaneDrop {
+                        key: key.into(),
+                        side,
+                    });
+                }
+            }
             drag.ghost.x = ghost_x;
             if let Some(source) = source
                 && let Some(rect) =
-                    self.database_local_rect_to_screen(&drag.block_id, source.rect, true, window)
+                    self.database_local_rect_to_screen(&drag.block_id, source, true, window)
             {
                 drag.ghost.y = rect.y;
             }
@@ -179,15 +191,18 @@ impl PlaygroundView {
         window: &Window,
     ) -> Option<FlowRect> {
         let drop = drag.target.as_ref()?;
-        let hits = self.flow.database_authoring_hits(&drag.block_id);
-        let target = hits
-            .iter()
-            .find(|hit| lane_key(hit) == Some(&drop.key))?
-            .rect;
-        let height = hits
-            .iter()
-            .filter(|hit| lane_key(hit).is_some())
-            .fold(0.0_f32, |height, hit| height.max(hit.rect.h));
+        let mut target = None;
+        let mut height = 0.0_f32;
+        for hit in self.flow.database_authoring_hits(&drag.block_id) {
+            let Some(key) = lane_key(hit) else {
+                continue;
+            };
+            if target.is_none() && key == drop.key {
+                target = Some(hit.rect);
+            }
+            height = height.max(hit.rect.h);
+        }
+        let target = target?;
         let right = (drop.side == LaneDropSide::After) ^ window.layout_direction().is_rtl();
         let x = if right {
             target.right() - 2.0

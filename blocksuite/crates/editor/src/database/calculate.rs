@@ -103,8 +103,10 @@ pub fn compute_stat(
     rows: &[DatabaseRow],
 ) -> Option<String> {
     let calc = canonical_stat_calc(calc);
-    if calc == "none" {
-        return None;
+    match calc {
+        "none" => return None,
+        "count-all" => return Some(rows.len().to_string()),
+        _ => {}
     }
     let column = data.columns.iter().find(|c| c.id == column_id);
     let col_type = column.map_or("title", |c| c.column_type.as_str());
@@ -113,7 +115,12 @@ pub fn compute_stat(
     let mut count_values = 0;
     let mut checked = 0;
     let mut distinct = HashSet::new();
+    // Only the median needs the values. The other numeric statistics fold as they go.
     let mut numbers = Vec::new();
+    let mut number_count = 0_usize;
+    let mut sum = -0.0_f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
     for row in rows {
         key.0.clone_from(&row.row_id);
         let (value_count, value, number) = match col_type {
@@ -187,7 +194,15 @@ pub fn compute_stat(
         if calc == "count-unique-values" {
             distinct.extend(value);
         }
-        numbers.extend(number);
+        if let Some(number) = number {
+            number_count += 1;
+            sum += number;
+            min = min.min(number);
+            max = max.max(number);
+            if calc == "median" {
+                numbers.push(number);
+            }
+        }
     }
     let total = rows.len();
     let present = if col_type == "checkbox" {
@@ -208,24 +223,19 @@ pub fn compute_stat(
         "progress" => format!("{}%", trim_decimals(value)),
         _ => format_number_cell(value, column.map_or(&serde_json::Value::Null, |c| &c.data)),
     };
-    let min = |numbers: &[f64]| numbers.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = |numbers: &[f64]| numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let numeric_stat = matches!(calc, "sum" | "average" | "median" | "min" | "max" | "range");
-    if numeric_stat && is_numeric_type(col_type) && numbers.is_empty() {
+    if numeric_stat && is_numeric_type(col_type) && number_count == 0 {
         return Some("None".into());
     }
     match calc {
-        "count-all" => Some(total.to_string()),
         "count-values" => Some(count_values.to_string()),
         "count-unique-values" => Some(distinct.len().to_string()),
         "count-empty" => Some(empty.to_string()),
         "count-not-empty" => Some(present.to_string()),
         "percent-empty" => Some(percent(empty)),
         "percent-not-empty" => Some(percent(present)),
-        "sum" if is_numeric_type(col_type) => Some(numeric(numbers.iter().sum())),
-        "average" if is_numeric_type(col_type) => {
-            Some(numeric(numbers.iter().sum::<f64>() / numbers.len() as f64))
-        }
+        "sum" if is_numeric_type(col_type) => Some(numeric(sum)),
+        "average" if is_numeric_type(col_type) => Some(numeric(sum / number_count as f64)),
         "median" if is_numeric_type(col_type) => {
             numbers.sort_unstable_by(f64::total_cmp);
             let mid = numbers.len() / 2;
@@ -236,9 +246,9 @@ pub fn compute_stat(
             };
             Some(numeric(median))
         }
-        "min" if is_numeric_type(col_type) => Some(numeric(min(&numbers))),
-        "max" if is_numeric_type(col_type) => Some(numeric(max(&numbers))),
-        "range" if is_numeric_type(col_type) => Some(numeric(max(&numbers) - min(&numbers))),
+        "min" if is_numeric_type(col_type) => Some(numeric(min)),
+        "max" if is_numeric_type(col_type) => Some(numeric(max)),
+        "range" if is_numeric_type(col_type) => Some(numeric(max - min)),
         _ => None,
     }
 }
@@ -564,6 +574,90 @@ mod tests {
             compute_stat("percent-empty", &data, "n", &[]).as_deref(),
             Some("0%")
         );
+    }
+
+    #[test]
+    fn numeric_statistics_match_collected_values_and_count_all_reads_only_the_row_count() {
+        let row = |id: String| DatabaseRow {
+            row_id: id,
+            title: RichText {
+                plain: String::new(),
+                delta: Vec::new(),
+            },
+            created_at: None,
+        };
+        for (col_type, values) in [
+            ("number", vec![]),
+            ("number", vec![Some(0.0)]),
+            ("number", vec![Some(-0.0), None, Some(0.0)]),
+            ("number", vec![Some(0.1), Some(0.2), Some(0.3), None]),
+            (
+                "number",
+                vec![Some(1e15), Some(-3.25), Some(7.0), Some(-1e15)],
+            ),
+            ("progress", vec![Some(10.0), Some(35.0), None, Some(90.0)]),
+        ] {
+            let mut data = DatabaseData {
+                columns: vec![DatabaseColumn {
+                    id: "n".into(),
+                    name: "n".into(),
+                    column_type: col_type.into(),
+                    data: serde_json::json!({}),
+                }],
+                ..Default::default()
+            };
+            let rows: Vec<_> = (0..values.len()).map(|i| row(format!("r{i}"))).collect();
+            for (row, value) in rows.iter().zip(&values) {
+                if let Some(value) = value {
+                    data.cells.insert(
+                        (row.row_id.clone(), "n".into()),
+                        DatabaseCellValue::Number(*value),
+                    );
+                }
+            }
+            let numbers: Vec<f64> = values.iter().flatten().copied().collect();
+            let format = |value: f64| match col_type {
+                "progress" => format!("{}%", trim_decimals(value)),
+                _ => format_number_cell(value, &data.columns[0].data),
+            };
+            let min = numbers.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let sum: f64 = numbers.iter().sum();
+            let mut sorted = numbers.clone();
+            sorted.sort_unstable_by(f64::total_cmp);
+            let mid = sorted.len() / 2;
+            let median = match sorted.len() {
+                0 => 0.0,
+                n if n.is_multiple_of(2) => f64::midpoint(sorted[mid - 1], sorted[mid]),
+                _ => sorted[mid],
+            };
+            let reference = |value: f64| {
+                if numbers.is_empty() {
+                    "None".to_string()
+                } else {
+                    format(value)
+                }
+            };
+            for (calc, expected) in [
+                ("count-all", values.len().to_string()),
+                ("sum", reference(sum)),
+                ("average", reference(sum / numbers.len() as f64)),
+                ("median", reference(median)),
+                ("min", reference(min)),
+                ("max", reference(max)),
+                ("range", reference(max - min)),
+            ] {
+                assert_eq!(
+                    compute_stat(calc, &data, "n", &rows).as_deref(),
+                    Some(expected.as_str()),
+                    "{calc} on {col_type} {values:?}"
+                );
+            }
+            assert_eq!(
+                compute_stat("count-all", &data, "missing", &rows),
+                Some(rows.len().to_string())
+            );
+        }
     }
 
     #[test]

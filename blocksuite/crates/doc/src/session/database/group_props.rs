@@ -333,6 +333,77 @@ fn group_property_copy(page: &PageDocSession, value: SessionReadValue) -> DocRes
     }
 }
 
+fn default_group_property(key: &str) -> SessionValue {
+    SessionValue::Map(vec![
+        ("key".into(), SessionValue::Any(Any::String(key.into()))),
+        ("hide".into(), SessionValue::Any(Any::False)),
+        ("manuallyCardSort".into(), SessionValue::Array(Vec::new())),
+    ])
+}
+
+fn group_property_key(page: &PageDocSession, item: &SessionReadValue) -> DocResult<Option<String>> {
+    Ok(match item {
+        SessionReadValue::Map(id) => match page
+            .inner()
+            .get_map_value(&TypeTarget::Identity(id.clone()), "key")?
+        {
+            Some(SessionReadValue::Any(Any::String(key))) => Some(key),
+            _ => None,
+        },
+        SessionReadValue::Any(Any::Object(fields)) => match fields.get("key") {
+            Some(Any::String(key)) => Some(key.clone()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Move the `source` lane entry next to `target` inside the shared `groupProperties` array.
+/// This removes and inserts only the moved entry, so concurrent edits to the other lane maps
+/// (card order, visibility) merge. Lanes without an entry get one first, in display order.
+fn move_group_property_in_array(
+    page: &mut PageDocSession,
+    arr: &TypeTarget,
+    ordered_keys: &[String],
+    source: &str,
+    (target, after): (&str, bool),
+) -> DocResult<()> {
+    let mut stored = Vec::new();
+    for item in page.inner().read_array(arr)? {
+        stored.push(group_property_key(page, &item)?);
+    }
+    let position = |stored: &[Option<String>], key: &str| {
+        stored.iter().position(|k| k.as_deref() == Some(key))
+    };
+    for (order_idx, key) in ordered_keys.iter().enumerate() {
+        if position(&stored, key).is_some() {
+            continue;
+        }
+        let at = ordered_keys[..order_idx]
+            .iter()
+            .rev()
+            .find_map(|prev| position(&stored, prev).map(|pos| pos + 1))
+            .unwrap_or(0);
+        page.inner_mut()
+            .array_insert(arr, at as u64, vec![default_group_property(key)])?;
+        stored.insert(at, Some(key.clone()));
+    }
+    let (Some(from), Some(over)) = (position(&stored, source), position(&stored, target)) else {
+        return Ok(());
+    };
+    let to = over - usize::from(over > from) + usize::from(after);
+    if to == from {
+        return Ok(());
+    }
+    let Some(item) = page.inner().read_array_at(arr, from as u64)? else {
+        return Ok(());
+    };
+    let moved = group_property_copy(page, item)?;
+    page.inner_mut().array_remove(arr, from as u64, 1)?;
+    page.inner_mut().array_insert(arr, to as u64, vec![moved])?;
+    Ok(())
+}
+
 fn reorder_group_properties(
     page: &PageDocSession,
     current: Option<SessionReadValue>,
@@ -364,13 +435,9 @@ fn reorder_group_properties(
         }
     }
     let mut ordered = keys.iter().map(|key| {
-        by_key.remove(*key).unwrap_or_else(|| {
-            SessionValue::Map(vec![
-                ("key".into(), SessionValue::Any(Any::String((*key).into()))),
-                ("hide".into(), SessionValue::Any(Any::False)),
-                ("manuallyCardSort".into(), SessionValue::Array(Vec::new())),
-            ])
-        })
+        by_key
+            .remove(*key)
+            .unwrap_or_else(|| default_group_property(key))
     });
     // Keep entries outside the current lanes.
     let mut props: Vec<_> = original
@@ -426,9 +493,23 @@ impl PageDocSession {
                         ) {
                             continue;
                         }
-                        let current = page.inner().get_map_value(&map, "groupProperties")?;
-                        let reordered = reorder_group_properties(page, current, &keys)?;
-                        page.inner_mut().map_set(&map, "groupProperties".into(), reordered)?;
+                        match page.inner().get_map_value(&map, "groupProperties")? {
+                            Some(SessionReadValue::Array(id)) => move_group_property_in_array(
+                                page,
+                                &TypeTarget::Identity(id),
+                                ordered_keys,
+                                source,
+                                (target, after),
+                            )?,
+                            current => {
+                                let reordered = reorder_group_properties(page, current, &keys)?;
+                                page.inner_mut().map_set(
+                                    &map,
+                                    "groupProperties".into(),
+                                    reordered,
+                                )?;
+                            }
+                        }
                     }
                     SessionReadValue::Any(Any::Object(mut fields))
                         if matches!(fields.get("id"), Some(Any::String(id)) if id == view_id)
@@ -450,5 +531,163 @@ impl PageDocSession {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use y_octo::{Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
+
+    use crate::{
+        read::{BlockContent, DatabaseGroupProperty},
+        schema::{BlockSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec},
+        session::PageDocSession,
+    };
+
+    fn seed_board(client_id: u64) -> PageDocSession {
+        let mut page = PageDocSession::new("page-lanes", client_id).unwrap();
+        page.add_block(
+            "p1",
+            BlockSpec::Page {
+                title: "Lanes".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block("n1", BlockSpec::Note { xywh: None }, Some("p1"), None, 2)
+            .unwrap();
+        let lane = |key: &str, sort: &[&str]| json!({ "key": key, "hide": false, "manuallyCardSort": sort });
+        page.add_block(
+            "db",
+            BlockSpec::Database(DatabaseSpec {
+                title: "Board".into(),
+                columns: vec![DatabaseColumnSpec {
+                    id: "c-status".into(),
+                    column_type: "select".into(),
+                    name: "Status".into(),
+                    data: json!({ "options": [] }),
+                }],
+                views: vec![DatabaseViewSpec {
+                    id: "v-kanban".into(),
+                    name: "Board".into(),
+                    mode: "kanban".into(),
+                    raw: json!({
+                        "groupBy": { "type": "groupBy", "columnId": "c-status", "name": "select" },
+                        "groupProperties": [
+                            lane("todo", &["r1", "r2"]),
+                            lane("doing", &["r5"]),
+                            lane("done", &["r3", "r4"]),
+                        ],
+                    }),
+                }],
+                cells: Default::default(),
+            }),
+            Some("n1"),
+            None,
+            3,
+        )
+        .unwrap();
+        page.stop_capturing().unwrap();
+        page
+    }
+
+    fn lanes(page: &PageDocSession) -> Vec<DatabaseGroupProperty> {
+        let snapshot = page.read_page_snapshot().unwrap();
+        let BlockContent::Database(data) = &snapshot.block("db").unwrap().content else {
+            panic!("expected a database");
+        };
+        data.views[0].group_properties.clone()
+    }
+
+    /// Set `manuallyCardSort` and `hide` on the stored map of `key`, as a peer does.
+    fn edit_lane(page: &mut PageDocSession, key: &str, sort: &[&str], now_ms: u64) {
+        page.structural_edit(now_ms, |page| {
+            let views = TypeTarget::Path(TypePath::root("blocks").key("db").key("prop:views"));
+            let Some(SessionReadValue::Map(view)) = page.inner().read_array_at(&views, 0)? else {
+                panic!("expected a view map");
+            };
+            let Some(SessionReadValue::Array(arr)) = page
+                .inner()
+                .get_map_value(&TypeTarget::Identity(view), "groupProperties")?
+            else {
+                panic!("expected a lane array");
+            };
+            for item in page.inner().read_array(&TypeTarget::Identity(arr))? {
+                let SessionReadValue::Map(id) = item else {
+                    continue;
+                };
+                let lane = TypeTarget::Identity(id);
+                if matches!(
+                    page.inner().get_map_value(&lane, "key")?,
+                    Some(SessionReadValue::Any(Any::String(ref k))) if k == key
+                ) {
+                    let sort = sort
+                        .iter()
+                        .map(|id| SessionValue::Any(Any::String((*id).into())))
+                        .collect();
+                    page.inner_mut().map_set(
+                        &lane,
+                        "manuallyCardSort".into(),
+                        SessionValue::Array(sort),
+                    )?;
+                    page.inner_mut()
+                        .map_set(&lane, "hide".into(), SessionValue::Any(Any::True))?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    }
+
+    #[test]
+    fn kanban_lane_move_merges_with_concurrent_edits_of_unmoved_lanes() {
+        let ordered = ["todo", "doing", "done"].map(String::from);
+        let lane = |key: &str, hide: bool, sort: &[&str]| DatabaseGroupProperty {
+            key: key.into(),
+            hide,
+            manually_card_sort: sort.iter().map(|s| s.to_string()).collect(),
+        };
+        let expected = vec![
+            lane("doing", false, &["r5"]),
+            lane("todo", true, &["r2", "r1"]),
+            lane("done", true, &["r4", "r3"]),
+        ];
+        // (client of the replica that moves the lane, client of the replica that edits lanes)
+        for (mover_id, editor_id) in [(10, 20), (20, 10)] {
+            let mut mover = seed_board(mover_id);
+            let mut editor = PageDocSession::new("page-lanes", editor_id).unwrap();
+            editor
+                .apply_remote_update_v1(&mover.encode_update_v1().unwrap())
+                .unwrap();
+            let mover_sv = mover.encode_state_vector_v1().unwrap();
+            let editor_sv = editor.encode_state_vector_v1().unwrap();
+
+            mover
+                .move_database_kanban_lane("db", "v-kanban", &ordered, "doing", ("todo", false), 10)
+                .unwrap()
+                .unwrap();
+            edit_lane(&mut editor, "todo", &["r2", "r1"], 11);
+            edit_lane(&mut editor, "done", &["r4", "r3"], 12);
+
+            let to_editor = mover.encode_diff_v1(&editor_sv).unwrap();
+            let to_mover = editor.encode_diff_v1(&mover_sv).unwrap();
+            mover.apply_remote_update_v1(&to_mover).unwrap();
+            editor.apply_remote_update_v1(&to_editor).unwrap();
+
+            assert_eq!(
+                lanes(&mover),
+                expected,
+                "mover {mover_id}, editor {editor_id}"
+            );
+            assert_eq!(
+                lanes(&editor),
+                expected,
+                "mover {mover_id}, editor {editor_id}"
+            );
+        }
     }
 }

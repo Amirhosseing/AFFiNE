@@ -57,118 +57,128 @@ impl PlaygroundView {
         let pos_x = f32::from(event.position.x);
         let pos_y = f32::from(event.position.y);
         if self.is_database_write_readonly() {
-            self.database_drag = None;
+            if self.database_drag.is_some() {
+                // The view turned read-only during the drag: drop it with its previews.
+                self.dismiss_all_database_authoring(None, cx);
+            }
             self.update_database_hover(Some((pos_x, pos_y)), window, cx);
             return false;
         }
-        let Some(drag) = self.database_drag.clone() else {
+        // Each arm writes the drag back, so a move never copies its strings.
+        let Some(mut drag) = self.database_drag.take() else {
             self.update_database_hover(Some((pos_x, pos_y)), window, cx);
             return false;
         };
         if event.pressed_button != Some(MouseButton::Left) {
+            self.database_drag = Some(drag);
             return self.database_authoring_mouse_up(window, cx);
         }
         match drag {
             DatabaseDragState::ColumnResize {
-                block_id,
-                column_id,
+                ref block_id,
+                ref column_id,
                 start_x,
                 start_width,
             } => {
-                let Some((local_x, _)) =
-                    self.database_block_local_coords(&block_id, pos_x, pos_y, window)
-                else {
-                    return true;
-                };
-                let scroll_x = self
-                    .flow_layout()
-                    .and_then(|l| l.block(&block_id).and_then(|b| b.body.code_scroll))
-                    .map_or(0.0, |cs| self.overlays.code_scroll_x_for(&block_id, cs));
-                let frozen = self.flow.database_authoring_hits(&block_id).iter().any(|hit| {
-                    !hit.scrolls_x && matches!(&hit.kind,
-                        DatabaseAuthoringHitKind::ResizeColumnHandle { column_id: id, .. } if *id == column_id)
-                });
-                let cur_x = if frozen { local_x } else { local_x + scroll_x };
-                let next_w = (start_width + (cur_x - start_x)).max(65.0).round() as i32;
-                self.flow
-                    .database_state
-                    .authoring_mut(&block_id)
-                    .column_resize = Some(ColumnResizePreview {
-                    column_id,
-                    preview_width_px: next_w,
-                });
-                cx.notify();
+                if let Some((local_x, _)) =
+                    self.database_block_local_coords(block_id, pos_x, pos_y, window)
+                {
+                    let scroll_x = self
+                        .flow_layout()
+                        .and_then(|l| l.block(block_id).and_then(|b| b.body.code_scroll))
+                        .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs));
+                    let frozen = self.flow.database_authoring_hits(block_id).iter().any(|hit| {
+                        !hit.scrolls_x && matches!(&hit.kind,
+                            DatabaseAuthoringHitKind::ResizeColumnHandle { column_id: id, .. } if id == column_id)
+                    });
+                    let cur_x = if frozen { local_x } else { local_x + scroll_x };
+                    let next_w = (start_width + (cur_x - start_x)).max(65.0).round() as i32;
+                    match &mut self
+                        .flow
+                        .database_state
+                        .authoring_mut(block_id)
+                        .column_resize
+                    {
+                        Some(preview) if preview.column_id == *column_id => {
+                            preview.preview_width_px = next_w;
+                        }
+                        slot => {
+                            *slot = Some(ColumnResizePreview {
+                                column_id: column_id.clone(),
+                                preview_width_px: next_w,
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+                self.database_drag = Some(drag);
                 true
             }
             DatabaseDragState::ProgressScrub {
-                block_id,
-                row_id,
-                column_id,
+                ref block_id,
+                ref row_id,
+                ref column_id,
                 bar_x,
                 bar_w,
                 scrolls_x,
             } => {
-                let Some((local_x, _)) =
-                    self.database_block_local_coords(&block_id, pos_x, pos_y, window)
-                else {
-                    return true;
-                };
-                let scroll_x = if scrolls_x {
-                    self.flow_layout()
-                        .and_then(|l| l.block(&block_id).and_then(|b| b.body.code_scroll))
-                        .map_or(0.0, |cs| self.overlays.code_scroll_x_for(&block_id, cs))
-                } else {
-                    0.0
-                };
-                let x = if self.database_record_sheet.is_some() {
-                    pos_x
-                } else {
-                    local_x + scroll_x
-                };
-                let value = database::progress_from_bar_x(x, bar_x, bar_w);
-                self.flow
-                    .database_state
-                    .authoring_mut(&block_id)
-                    .progress_preview = Some(ProgressScrubPreview {
-                    row_id,
-                    column_id,
-                    value,
-                });
-                cx.notify();
+                if let Some((local_x, _)) =
+                    self.database_block_local_coords(block_id, pos_x, pos_y, window)
+                {
+                    let scroll_x = if scrolls_x {
+                        self.flow_layout()
+                            .and_then(|l| l.block(block_id).and_then(|b| b.body.code_scroll))
+                            .map_or(0.0, |cs| self.overlays.code_scroll_x_for(block_id, cs))
+                    } else {
+                        0.0
+                    };
+                    let x = if self.database_record_sheet.is_some() {
+                        pos_x
+                    } else {
+                        local_x + scroll_x
+                    };
+                    let value = database::progress_from_bar_x(x, bar_x, bar_w);
+                    match &mut self
+                        .flow
+                        .database_state
+                        .authoring_mut(block_id)
+                        .progress_preview
+                    {
+                        Some(preview)
+                            if preview.row_id == *row_id && preview.column_id == *column_id =>
+                        {
+                            preview.value = value;
+                        }
+                        slot => {
+                            *slot = Some(ProgressScrubPreview {
+                                row_id: row_id.clone(),
+                                column_id: column_id.clone(),
+                                value,
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+                self.database_drag = Some(drag);
                 true
             }
             DatabaseDragState::CalendarReschedule {
-                block_id,
-                row_id,
+                ref block_id,
+                ref row_id,
                 origin_day,
-                target_day,
+                ref mut target_day,
                 grab_day_offset,
-                source_chip_rect,
-                grab_offset_x,
-                grab_offset_y,
+                ref mut pointer_screen,
                 start_screen,
-                event_title,
-                promoted,
+                ref mut promoted,
                 ..
             } => {
-                if !promoted && (pos_x - start_screen.0).hypot(pos_y - start_screen.1) < 4.0 {
-                    self.database_drag = Some(DatabaseDragState::CalendarReschedule {
-                        block_id,
-                        row_id,
-                        origin_day,
-                        target_day,
-                        grab_day_offset,
-                        source_chip_rect,
-                        grab_offset_x,
-                        grab_offset_y,
-                        pointer_screen: (pos_x, pos_y),
-                        start_screen,
-                        event_title,
-                        promoted: false,
-                    });
+                if !*promoted && (pos_x - start_screen.0).hypot(pos_y - start_screen.1) < 4.0 {
+                    *pointer_screen = (pos_x, pos_y);
+                    self.database_drag = Some(drag);
                     return false;
                 }
-                if !promoted {
+                if !*promoted {
                     self.finish_inline_targets(
                         crate::overlays::InlineTargetEnd::DiscardPreedit,
                         Some(window),
@@ -176,55 +186,41 @@ impl PlaygroundView {
                     );
                     self.flow
                         .database_state
-                        .authoring_mut(&block_id)
+                        .authoring_mut(block_id)
                         .dismiss_popovers();
                 }
                 let Some((local_x, local_y)) =
-                    self.database_block_local_coords(&block_id, pos_x, pos_y, window)
+                    self.database_block_local_coords(block_id, pos_x, pos_y, window)
                 else {
+                    self.database_drag = Some(drag);
                     return true;
                 };
-                let hovered_day = self
-                    .flow
-                    .database_authoring_hits(&block_id)
-                    .iter()
-                    .find_map(|h| match h.kind {
-                        DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index }
-                            if h.rect.contains(local_x, local_y) =>
-                        {
-                            Some(day_index)
-                        }
-                        _ => None,
-                    });
-                let next_day = hovered_day.map_or(target_day, |day| day - grab_day_offset);
-                self.database_drag = Some(DatabaseDragState::CalendarReschedule {
-                    block_id: block_id.clone(),
-                    row_id: row_id.clone(),
-                    origin_day,
-                    target_day: next_day,
-                    grab_day_offset,
-                    source_chip_rect,
-                    grab_offset_x,
-                    grab_offset_y,
-                    pointer_screen: (pos_x, pos_y),
-                    start_screen,
-                    event_title,
-                    promoted: true,
-                });
-                if !promoted || next_day != target_day {
+                let hovered_day =
                     self.flow
-                        .database_state
-                        .authoring_mut(&block_id)
-                        .calendar_resize_end = None;
-                    self.flow
-                        .database_state
-                        .authoring_mut(&block_id)
-                        .calendar_drag = Some(CalendarDragState {
-                        row_id,
+                        .database_authoring_hits(block_id)
+                        .iter()
+                        .find_map(|h| match h.kind {
+                            DatabaseAuthoringHitKind::CalendarDayDropTarget { day_index }
+                                if h.rect.contains(local_x, local_y) =>
+                            {
+                                Some(day_index)
+                            }
+                            _ => None,
+                        });
+                let next_day = hovered_day.map_or(*target_day, |day| day - grab_day_offset);
+                if !*promoted || next_day != *target_day {
+                    let auth = self.flow.database_state.authoring_mut(block_id);
+                    auth.calendar_resize_end = None;
+                    auth.calendar_drag = Some(CalendarDragState {
+                        row_id: row_id.clone(),
                         origin_day,
                         target_day: next_day,
                     });
                 }
+                *target_day = next_day;
+                *pointer_screen = (pos_x, pos_y);
+                *promoted = true;
+                self.database_drag = Some(drag);
                 cx.notify();
                 true
             }
@@ -418,5 +414,127 @@ impl PlaygroundView {
             self.sync_database_authoring_input(Some(window), cx);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        HOME_PAGE_ID, PlaygroundTheme,
+        database_authoring::{
+            tests_dnd_motion::{mouse_down, mouse_move, mouse_up},
+            tests_view_controls::Fixture,
+        },
+        room_client::DocState,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Interrupt {
+        SetDocument,
+        SwitchPage,
+        HostReadonly,
+        ReadonlyFlag,
+    }
+
+    #[test]
+    fn kanban_lane_drag_writes_nothing_after_document_page_or_readonly_change() {
+        const GHOST: &str = "overlay.kanban_lane_drag_ghost";
+        for interrupt in [
+            Interrupt::SetDocument,
+            Interrupt::SwitchPage,
+            Interrupt::HostReadonly,
+            Interrupt::ReadonlyFlag,
+        ] {
+            let f = Fixture::open(PlaygroundTheme::Light);
+            f.switch_view("v-kanban");
+            let db = f.db.clone();
+            let header = |key: &str| {
+                f.update(|v, w, _| {
+                    let rect = v.kanban_lane_header(&db, key).unwrap();
+                    let screen = v
+                        .database_clipped_local_rect_to_screen(&db, rect, true, w)
+                        .unwrap();
+                    (screen.x + 24.0, screen.y + 14.0)
+                })
+            };
+            let encode = |page_id: &str| {
+                f.update(|v, _, _| {
+                    v.state
+                        .workspace
+                        .page(page_id)
+                        .unwrap()
+                        .encode_update_v1()
+                        .unwrap()
+                })
+            };
+            let (sx, sy) = header("opt-doing");
+            let (ex, ey) = header("opt-todo");
+            mouse_down(&f.hw, sx, sy);
+            mouse_move(&f.hw, ex, ey, true);
+            f.tick();
+            f.update(|v, w, _| {
+                assert!(v.database_drag.is_some(), "{interrupt:?}");
+                assert!(
+                    w.frame_snapshot().elements.contains_key(GHOST),
+                    "{interrupt:?}"
+                );
+            });
+            let home = encode(HOME_PAGE_ID);
+            let shown_page = f.update(|v, _, cx| {
+                match interrupt {
+                    Interrupt::SetDocument => {
+                        let mut doc = DocState::new("db-view-controls-copy", 92).unwrap();
+                        doc.workspace.initialize_meta().unwrap();
+                        doc.workspace.create_page(HOME_PAGE_ID, "Copy", 1).unwrap();
+                        let page = doc.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+                        page.apply_remote_update_v1(&home).unwrap();
+                        v.set_document(doc, cx);
+                    }
+                    Interrupt::SwitchPage => {
+                        v.state
+                            .workspace
+                            .create_page("page-copy", "Copy", 1)
+                            .unwrap();
+                        let page = v.state.workspace.ensure_page("page-copy").unwrap();
+                        page.apply_remote_update_v1(&home).unwrap();
+                        v.switch_active_page("page-copy", None, false, cx);
+                    }
+                    Interrupt::HostReadonly => v.set_readonly_immediate(true, cx),
+                    Interrupt::ReadonlyFlag => v.database_readonly = true,
+                }
+                v.page_id.clone().unwrap()
+            });
+            if !matches!(interrupt, Interrupt::ReadonlyFlag) {
+                f.update(|v, w, _| {
+                    assert!(v.database_drag.is_none(), "{interrupt:?}");
+                    assert!(
+                        !w.frame_snapshot().elements.contains_key(GHOST),
+                        "{interrupt:?}"
+                    );
+                });
+            }
+            let shown = encode(&shown_page);
+            mouse_move(&f.hw, ex + 8.0, ey, true);
+            f.tick();
+            f.update(|v, w, cx| {
+                assert!(v.database_drag.is_none(), "{interrupt:?}");
+                assert!(
+                    !w.frame_snapshot().elements.contains_key(GHOST),
+                    "{interrupt:?}"
+                );
+                match interrupt {
+                    Interrupt::HostReadonly => v.set_readonly_immediate(false, cx),
+                    Interrupt::ReadonlyFlag => v.database_readonly = false,
+                    Interrupt::SetDocument | Interrupt::SwitchPage => {}
+                }
+            });
+            mouse_move(&f.hw, ex, ey, true);
+            mouse_up(&f.hw, ex, ey);
+            f.tick();
+            assert_eq!(encode(&shown_page), shown, "{interrupt:?}");
+            if matches!(interrupt, Interrupt::SwitchPage) {
+                assert_eq!(encode(HOME_PAGE_ID), home, "{interrupt:?}");
+            }
+        }
     }
 }

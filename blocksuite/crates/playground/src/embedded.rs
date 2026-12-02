@@ -35,6 +35,10 @@ impl PlaygroundView {
     /// Synchronize Page, Edgeless, and Database read-only gates without requiring a `Window`.
     pub fn set_readonly_immediate(&mut self, readonly: bool, cx: &mut Context<Self>) {
         let mut changed = false;
+        if readonly && !self.is_database_write_readonly() {
+            // A database drag or popover of the writable view must not commit after this.
+            self.dismiss_all_database_authoring(None, cx);
+        }
         if readonly {
             if self.finish_inline_targets(InlineTargetEnd::DiscardPreedit, None, Some(cx)) {
                 changed = true;
@@ -204,6 +208,7 @@ impl PlaygroundView {
             window.as_deref_mut(),
             Some(cx),
         );
+        self.dismiss_all_database_authoring(None, cx);
         self.editor = Default::default();
         self.last_link_popup_caret = None;
         self.overlays.reset();

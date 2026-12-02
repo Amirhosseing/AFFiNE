@@ -549,6 +549,7 @@ impl PlaygroundView {
     /// Replace the shown document, e.g. with one prepared by a host or a test.
     pub fn set_document(&mut self, state: crate::DocState, cx: &mut ui::Context<Self>) {
         self.finish_inline_targets(InlineTargetEnd::DiscardPreedit, None, Some(cx));
+        self.dismiss_all_database_authoring(None, cx);
         self.editor = Default::default();
         self.full_width_pages.clear();
         self.overlays.reset();
@@ -580,7 +581,6 @@ impl PlaygroundView {
         self.last_link_popup_caret = None;
         self.database_readonly_toast_shown = false;
         self.database_record_sheet = None;
-        self.database_settle = None;
         self.database_hover = Default::default();
         self.pending_media_pick = None;
         self.image_resize_drag = None;

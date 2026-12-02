@@ -31,7 +31,7 @@ fn rotation_matrix_around(cx: f32, cy: f32, angle_deg: f32) -> TransformationMat
 
 fn paint_floating_capsule(
     rect: FlowRect,
-    label: String,
+    label: &str,
     bg: Hsla,
     border: Hsla,
     ink: Hsla,
@@ -45,7 +45,7 @@ fn paint_floating_capsule(
         ink.opacity(opacity),
     );
     let laid = std::rc::Rc::new(layout_inline(
-        &label,
+        label,
         &style,
         (rect.w - 16.0).max(16.0),
         rect.h.max(18.0),
@@ -95,7 +95,7 @@ fn paint_glowing_drop_line(
     brand: Hsla,
     snapshot_id: Option<&'static str>,
 ) -> AnyElement {
-    let glow: Hsla = ui::rgba(0x1e96eb59).into(); // rgba(30, 150, 235, 0.35)
+    let glow = brand.opacity(89.0 / 255.0); // rgba(30, 150, 235, 0x59)
     let mut el = div()
         .absolute()
         .left(px(x))
@@ -253,10 +253,10 @@ impl PlaygroundView {
         out.extend(self.database_hover_overlay_elements(&palette, window));
 
         // 2. Active drag visuals.
-        if let Some(drag) = self.database_drag.clone() {
-            match drag {
-                DatabaseDragState::KanbanLane(drag) if drag.promoted => {
-                    if let Some(line) = self.kanban_lane_drop_line(&drag, window) {
+        if let Some(drag) = &self.database_drag {
+            match *drag {
+                DatabaseDragState::KanbanLane(ref drag) if drag.promoted => {
+                    if let Some(line) = self.kanban_lane_drop_line(drag, window) {
                         out.push(paint_glowing_drop_line(
                             line.x,
                             line.y,
@@ -287,16 +287,16 @@ impl PlaygroundView {
                     }
                 }
                 DatabaseDragState::ColumnResize {
-                    block_id,
-                    column_id,
+                    ref block_id,
+                    ref column_id,
                     ..
                 } => {
                     self.push_group_scoped_table_resize_guide(
-                        &block_id, &column_id, &palette, window, &mut out,
+                        block_id, column_id, &palette, window, &mut out,
                     );
                 }
                 DatabaseDragState::KanbanMoveCard {
-                    block_id,
+                    ref block_id,
                     drop_line_local,
                     source_card_rect,
                     grab_offset_x,
@@ -306,12 +306,9 @@ impl PlaygroundView {
                     ..
                 } if promoted => {
                     // Source card in-place 0.5 opacity placeholder wash.
-                    if let Some(src_screen) = self.database_local_rect_to_screen(
-                        &block_id,
-                        source_card_rect,
-                        true,
-                        window,
-                    ) {
+                    if let Some(src_screen) =
+                        self.database_local_rect_to_screen(block_id, source_card_rect, true, window)
+                    {
                         out.push(
                             div()
                                 .absolute()
@@ -328,7 +325,7 @@ impl PlaygroundView {
                     // 3px glowing brand blue horizontal insertion indicator.
                     if let Some((lx, ly, lw)) = drop_line_local
                         && let Some(line_screen) = self.database_local_rect_to_screen(
-                            &block_id,
+                            block_id,
                             FlowRect::new(lx, ly, lw, 3.0),
                             true,
                             window,
@@ -361,24 +358,24 @@ impl PlaygroundView {
                             .into_any_element(),
                     );
                     out.extend(self.floating_database_region(
-                        &block_id,
+                        block_id,
                         source_card_rect,
                         ghost_rect,
                         -3.0,
                     ));
                 }
                 DatabaseDragState::CalendarReschedule {
-                    block_id,
-                    row_id,
+                    ref block_id,
+                    ref row_id,
                     source_chip_rect,
                     grab_offset_x,
                     grab_offset_y,
                     pointer_screen,
-                    event_title,
+                    ref event_title,
                     promoted,
                     ..
                 } if promoted => {
-                    self.paint_calendar_range_outline(&block_id, &row_id, window, &mut out);
+                    self.paint_calendar_range_outline(block_id, row_id, window, &mut out);
                     // Floating event capsule tracking pointer.
                     let ghost_rect = FlowRect::new(
                         (pointer_screen.0 - grab_offset_x).round(),
@@ -407,23 +404,25 @@ impl PlaygroundView {
                     ));
                 }
                 DatabaseDragState::CalendarResize {
-                    block_id, row_id, ..
+                    ref block_id,
+                    ref row_id,
+                    ..
                 } => {
-                    self.paint_calendar_range_outline(&block_id, &row_id, window, &mut out);
+                    self.paint_calendar_range_outline(block_id, row_id, window, &mut out);
                 }
                 DatabaseDragState::TableRowReorder {
-                    block_id,
+                    ref block_id,
                     drop_line_local,
                     source_row_rect,
                     grab_offset_x,
                     grab_offset_y,
                     pointer_screen,
-                    row_title,
+                    ref row_title,
                     promoted,
                     ..
                 } if promoted => {
                     if let Some(src_screen) = self.database_clipped_local_rect_to_screen(
-                        &block_id,
+                        block_id,
                         source_row_rect,
                         true,
                         window,
@@ -441,7 +440,7 @@ impl PlaygroundView {
                     }
                     if let Some((lx, ly, lw)) = drop_line_local
                         && let Some(line_screen) = self.database_clipped_local_rect_to_screen(
-                            &block_id,
+                            block_id,
                             FlowRect::new(lx, ly, lw, 2.0),
                             true,
                             window,
@@ -483,7 +482,7 @@ impl PlaygroundView {
                     ));
                 }
                 DatabaseDragState::TableColumnReorder {
-                    block_id,
+                    ref block_id,
                     drop_line_local,
                     source_header_rect,
                     grab_offset_x,
@@ -493,9 +492,9 @@ impl PlaygroundView {
                     ..
                 } if promoted => {
                     if let Some(src_screen) = self.database_clipped_local_rect_to_screen(
-                        &block_id,
+                        block_id,
                         source_header_rect,
-                        self.table_rect_scrolls(&block_id, source_header_rect),
+                        self.table_rect_scrolls(block_id, source_header_rect),
                         window,
                     ) {
                         out.push(
@@ -511,7 +510,7 @@ impl PlaygroundView {
                     }
                     if let Some((lx, ly, lh)) = drop_line_local
                         && let Some(line_screen) = self.database_clipped_local_rect_to_screen(
-                            &block_id,
+                            block_id,
                             FlowRect::new(lx, ly, 2.0, lh),
                             true,
                             window,
@@ -542,12 +541,9 @@ impl PlaygroundView {
                             .snapshot("overlay.table_column_drag_ghost", None)
                             .into_any_element(),
                     );
-                    if let Some(header) = self.floating_database_region(
-                        &block_id,
-                        source_header_rect,
-                        ghost_rect,
-                        0.0,
-                    ) {
+                    if let Some(header) =
+                        self.floating_database_region(block_id, source_header_rect, ghost_rect, 0.0)
+                    {
                         out.push(header);
                     }
                 }
@@ -646,7 +642,7 @@ impl PlaygroundView {
                         );
                         out.push(paint_floating_capsule(
                             rect,
-                            title.clone(),
+                            title,
                             palette.background,
                             palette.brand,
                             palette.text_primary,
