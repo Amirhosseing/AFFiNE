@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use y_octo::{Any, DocSession, SessionReadValue, SessionValue, TypeTarget, YTypeKind};
+use y_octo::{Any, DocSession, SessionReadValue, SessionValue, TypePath, TypeTarget, YTypeKind};
 
 use super::{WorkspaceCollection, WorkspaceTag, array_values, as_string, field, y_error};
 use crate::error::StoreResult;
@@ -167,66 +167,23 @@ pub(super) fn edit_list(
     name: &str,
     path: &[&str],
     list: Option<SessionReadValue>,
-    items: &[SessionReadValue],
     matches: &[(usize, &SessionReadValue)],
     edit: ListEdit<'_>,
 ) -> StoreResult<()> {
-    if let Some(SessionReadValue::Array(id)) = list {
-        return edit_shared_list(root, &TypeTarget::Identity(id), matches, edit);
-    }
-
-    let mut plain: Vec<_> = items
-        .iter()
-        .filter_map(|v| {
-            if let SessionReadValue::Any(value) = v {
-                Some(value.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-    match edit {
-        ListEdit::Insert(_) => {}
-        ListEdit::RenameTag(label, now) => {
-            if let Some((index, _)) = matches.first()
-                && let Some(Any::Object(item)) = plain.get_mut(*index)
-            {
-                item.insert("value".into(), Any::String(label.into()));
-                item.insert("updateDate".into(), Any::Float64((now as f64).into()));
-            }
-        }
-        ListEdit::Replace(_) | ListEdit::Remove => {
-            for (index, _) in matches.iter().rev() {
-                plain.remove(*index);
-            }
-        }
-    }
-    let mut items: Vec<_> = if name == "setting" {
-        plain.into_iter().map(SessionValue::Any).collect()
+    let target = if let Some(SessionReadValue::Array(id)) = list {
+        TypeTarget::Identity(id)
     } else {
-        plain.into_iter().map(lift_record).collect()
+        if let Some(init) = prepare_list_init(root, name, path)? {
+            init.apply(root)?;
+        }
+        TypeTarget::Path(
+            path.iter()
+                .fold(TypePath::root(name), |path, key| path.key(*key)),
+        )
     };
     match edit {
-        ListEdit::Insert(item) => items.push(item),
-        ListEdit::Replace(item) => {
-            if let Some((index, _)) = matches.first() {
-                items.insert(*index, item);
-            }
-        }
-        _ => {}
-    }
-    write_list(root, name, path, items)
-}
-
-fn edit_shared_list(
-    root: &mut DocSession<()>,
-    target: &TypeTarget,
-    matches: &[(usize, &SessionReadValue)],
-    edit: ListEdit<'_>,
-) -> StoreResult<()> {
-    match edit {
         ListEdit::Insert(item) => {
-            root.array_push(target, vec![item]).map_err(y_error)?;
+            root.array_push(&target, vec![item]).map_err(y_error)?;
         }
         ListEdit::RenameTag(label, now) => match matches.first() {
             Some((_, SessionReadValue::Map(id))) => {
@@ -248,19 +205,19 @@ fn edit_shared_list(
                 let mut next = item.clone();
                 next.insert("value".into(), Any::String(label.into()));
                 next.insert("updateDate".into(), Any::Float64((now as f64).into()));
-                replace_legacy_record(root, target, *index as u64, *next)?;
+                replace_legacy_record(root, &target, *index as u64, *next)?;
             }
             _ => {}
         },
         ListEdit::Replace(_) | ListEdit::Remove => {
             for (index, _) in matches.iter().rev() {
-                root.array_remove(target, *index as u64, 1)
+                root.array_remove(&target, *index as u64, 1)
                     .map_err(y_error)?;
             }
             if let ListEdit::Replace(item) = edit
                 && let Some((index, _)) = matches.first()
             {
-                root.array_insert(target, *index as u64, vec![item])
+                root.array_insert(&target, *index as u64, vec![item])
                     .map_err(y_error)?;
             }
         }
@@ -278,13 +235,6 @@ fn replace_legacy_record(
     root.array_insert(array, index, vec![shared_record(fields)])
         .map(drop)
         .map_err(y_error)
-}
-
-fn lift_record(value: Any) -> SessionValue {
-    match value {
-        Any::Object(fields) => shared_record(*fields),
-        value => SessionValue::Any(value),
-    }
 }
 
 fn shared_record(fields: y_octo::AHashMap<String, Any>) -> SessionValue {
@@ -306,58 +256,79 @@ fn shared_record(fields: y_octo::AHashMap<String, Any>) -> SessionValue {
     )
 }
 
-fn write_list(
+pub(in crate::workspace_db) struct ListInit {
+    parent: TypeTarget,
+    key: String,
+    value: SessionValue,
+}
+
+impl ListInit {
+    pub(in crate::workspace_db) fn apply(self, root: &mut DocSession<()>) -> StoreResult<()> {
+        root.map_set(&self.parent, self.key, self.value)
+            .map(drop)
+            .map_err(y_error)
+    }
+}
+
+pub(super) fn prepare_list_init(
     root: &mut DocSession<()>,
     name: &str,
     path: &[&str],
-    list: Vec<SessionValue>,
-) -> StoreResult<()> {
+) -> StoreResult<Option<ListInit>> {
     let map = TypeTarget::from(root.ensure_root(name, YTypeKind::Map).map_err(y_error)?);
-    set_list(root, &map, path, list)
+    prepare_at(root, map, path)
 }
 
-fn set_list(
-    root: &mut DocSession<()>,
-    map: &TypeTarget,
+fn prepare_at(
+    root: &DocSession<()>,
+    parent: TypeTarget,
     path: &[&str],
-    list: Vec<SessionValue>,
-) -> StoreResult<()> {
-    let Some((name, rest)) = path.split_first() else {
-        return Ok(());
+) -> StoreResult<Option<ListInit>> {
+    let Some((key, rest)) = path.split_first() else {
+        return Ok(None);
     };
-    let value = if rest.is_empty() {
-        SessionValue::Array(list)
-    } else {
-        match root.get_map_value(map, name).map_err(y_error)? {
-            Some(SessionReadValue::Map(id)) => {
-                return set_list(root, &TypeTarget::Identity(id), rest, list);
-            }
-            Some(SessionReadValue::Any(Any::Object(object))) => lift_list_path(*object, rest, list),
-            _ => lift_list_path(Default::default(), rest, list),
+    let current = match root.get_map_value(&parent, key).map_err(y_error)? {
+        Some(SessionReadValue::Map(id)) if !rest.is_empty() => {
+            return prepare_at(root, TypeTarget::Identity(id), rest);
+        }
+        Some(SessionReadValue::Array(_)) if rest.is_empty() => return Ok(None),
+        Some(SessionReadValue::Any(value)) => Some(value),
+        None => None,
+        _ => return Err(y_error(format!("invalid navigation field {key}"))),
+    };
+    Ok(Some(ListInit {
+        parent,
+        key: (*key).into(),
+        value: lift_list_path(current, rest)?,
+    }))
+}
+
+fn lift_list_path(current: Option<Any>, path: &[&str]) -> StoreResult<SessionValue> {
+    let Some((key, rest)) = path.split_first() else {
+        let values = match current {
+            Some(Any::Array(values)) => values,
+            None | Some(Any::Null | Any::Undefined) => Vec::new(),
+            _ => return Err(y_error("navigation list is not an array")),
+        };
+        return Ok(SessionValue::Array(
+            values.into_iter().map(SessionValue::Any).collect(),
+        ));
+    };
+    let mut fields = match current {
+        Some(Any::Object(fields)) => *fields,
+        None | Some(Any::Null | Any::Undefined) => Default::default(),
+        _ => {
+            return Err(y_error(format!(
+                "navigation parent of {key} is not an object"
+            )));
         }
     };
-    root.map_set(map, name.to_string(), value)
-        .map(drop)
-        .map_err(y_error)
-}
-
-fn lift_list_path(
-    mut fields: y_octo::AHashMap<String, Any>,
-    path: &[&str],
-    list: Vec<SessionValue>,
-) -> SessionValue {
-    let Some((name, rest)) = path.split_first() else {
-        return SessionValue::Array(list);
-    };
-    let child = match fields.remove(*name) {
-        Some(Any::Object(child)) => *child,
-        _ => Default::default(),
-    };
+    let child = lift_list_path(fields.remove(*key), rest)?;
     let mut values: Vec<_> = fields
         .into_iter()
         .map(|(key, value)| (key, SessionValue::Any(value)))
         .collect();
-    values.push((name.to_string(), lift_list_path(child, rest, list)));
+    values.push(((*key).into(), child));
     values.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    SessionValue::Map(values)
+    Ok(SessionValue::Map(values))
 }

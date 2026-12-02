@@ -1,4 +1,5 @@
 pub mod root_doc;
+mod root_doc_page_tags;
 pub mod share_destinations;
 pub mod tables;
 

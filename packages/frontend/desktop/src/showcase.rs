@@ -15,7 +15,9 @@ use crate::doc_store::{
 use affine_client::{LinkGraph, WeightedSearchEngine, domain::CollectionRule};
 use affine_store::{
     directory::WorkspaceDirectory,
-    workspace_db::{FolderRow, WorkspaceDb},
+    workspace_db::{
+        CollectionFilter, FolderRow, NavigationEdit, WorkspaceCollection, WorkspaceDb, WorkspaceTag,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -25,12 +27,52 @@ pub const SHOWCASE_WORKSPACE_ID: &str = "ws-affine-desktop";
 /// IDs of the showcase workspaces, in workspace switcher order.
 pub const SHOWCASE_WORKSPACE_IDS: [&str; 2] = [SHOWCASE_WORKSPACE_ID, "ws-local-scratch"];
 
+const TAG_COLORS: [(&str, u32); 5] = [
+    ("rust", 0x1E96EB),
+    ("architecture", 0x7C5CFA),
+    ("release", 0x16A34A),
+    ("design", 0xE11D48),
+    ("journal", 0xD97706),
+];
+
+const RUST_COLLECTION: (&str, &str) = ("col-rust-core", "Rust Native Core");
+const WHITEBOARD_COLLECTION: (&str, &str) = ("col-whiteboards", "Design Whiteboards");
+
 impl DesktopDocStore {
     /// Seed a realistic multi-document AFFiNE desktop workspace with rich Page + Edgeless content.
     pub fn seed_showcase(today_date: &str) -> Self {
         let client_id = client_id_from_seed(0x4146_4649_4E45);
         let mut db = WorkspaceDb::new(SHOWCASE_WORKSPACE_ID, "u-demo", client_id);
         let _ = db.initialize_meta();
+        let tag_edits = TAG_COLORS.map(|(id, rgb)| {
+            NavigationEdit::CreateTag(WorkspaceTag {
+                id: id.into(),
+                name: id.into(),
+                color: format!("#{rgb:06x}"),
+            })
+        });
+        let collection_edits = [
+            (RUST_COLLECTION, "tags", "include-all", "rust"),
+            (WHITEBOARD_COLLECTION, "docPrimaryMode", "is", "edgeless"),
+        ]
+        .map(|((id, name), key, method, value)| {
+            NavigationEdit::CreateCollection(WorkspaceCollection {
+                id: id.into(),
+                name: name.into(),
+                allow_list: Vec::new(),
+                filters: vec![CollectionFilter {
+                    kind: "system".into(),
+                    key: key.into(),
+                    method: method.into(),
+                    value: Some(value.into()),
+                }],
+            })
+        });
+        for edit in tag_edits.into_iter().chain(collection_edits) {
+            if let Err(err) = db.edit_navigation(&edit, 1_764_300_000) {
+                eprintln!("desktop showcase navigation seed failed: {err}");
+            }
+        }
         let _ = db.drain_pending_updates();
         let mut store = Self::showcase_shell(WorkspaceDirectory::new(db));
         for seeded in [
@@ -120,23 +162,20 @@ impl DesktopDocStore {
             folder_cache: Default::default(),
             collections: vec![
                 DesktopCollection {
-                    id: "col-rust-core".into(),
-                    name: "Rust Native Core".into(),
+                    id: RUST_COLLECTION.0.into(),
+                    name: RUST_COLLECTION.1.into(),
                     rules: vec![CollectionRule::HasTag("rust".into())],
                 },
                 DesktopCollection {
-                    id: "col-whiteboards".into(),
-                    name: "Design Whiteboards".into(),
+                    id: WHITEBOARD_COLLECTION.0.into(),
+                    name: WHITEBOARD_COLLECTION.1.into(),
                     rules: vec![CollectionRule::ModeIs("edgeless".into())],
                 },
             ],
-            tag_colors: BTreeMap::from([
-                ("rust".into(), 0x1E96EB),
-                ("architecture".into(), 0x7C5CFA),
-                ("release".into(), 0x16A34A),
-                ("design".into(), 0xE11D48),
-                ("journal".into(), 0xD97706),
-            ]),
+            tag_colors: TAG_COLORS
+                .into_iter()
+                .map(|(id, rgb)| (id.into(), rgb))
+                .collect(),
             link_graph: LinkGraph::default(),
             search_engine: WeightedSearchEngine::default(),
             next_seq: 100,
@@ -605,4 +644,152 @@ fn seed_surface_diagram(session: &mut PageDocSession, surface_id: &str, base_ms:
         y_octo::SessionValue::Any(color("#7c3aed", "#a78bfa")),
         base_ms + 13,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use ui::{AppContext, Application, HeadlessPlatform};
+    use ui_tokens::ThemeMode;
+
+    use super::*;
+    use crate::{DesktopAppState, DesktopShellView, doc_store::LocalUpdates};
+
+    const DATE: &str = "2026-12-02";
+    const NOW_MS: i64 = 1_764_301_000;
+
+    fn open_and_save(storage: &Rc<LocalUpdates>, edit: impl FnOnce(&mut DesktopDocStore)) {
+        let (state, sessions) =
+            DesktopAppState::open_local(&storage.0.borrow(), ThemeMode::Light, DATE, NOW_MS)
+                .expect("open showcase");
+        let app = Application::with_platform(HeadlessPlatform::new(1, 1, 1.0)).run_embedded(|_| {});
+        app.update(|cx| {
+            let view = cx.new(|cx| DesktopShellView::new(state, cx));
+            view.update(cx, |view, cx| {
+                view.bind_local_workspaces(sessions, storage.clone(), NOW_MS, cx);
+                edit(&mut view.state_mut().store);
+                view.save_local_workspaces();
+            });
+        });
+    }
+
+    #[test]
+    fn showcase_collection_rules_members_and_tag_colors_survive_first_open_and_cold_reopen() {
+        let storage = Rc::new(LocalUpdates::default());
+        open_and_save(&storage, |_| {});
+        let (reopened, _) =
+            DesktopAppState::open_local(&storage.0.borrow(), ThemeMode::Light, DATE, NOW_MS)
+                .expect("cold reopen showcase");
+
+        for state in [
+            DesktopAppState::seed_showcase(ThemeMode::Light, DATE),
+            reopened,
+        ] {
+            let store = &state.store;
+            let root = store.directory.db().root();
+            let collections = root.navigation_collections().unwrap().unwrap();
+            assert_eq!(collections.len(), 2);
+            assert_eq!(store.collections.len(), 2);
+            for (id, name, key, method, value, rule, members) in [
+                (
+                    "col-rust-core",
+                    "Rust Native Core",
+                    "tags",
+                    "include-all",
+                    "rust",
+                    CollectionRule::HasTag("rust".into()),
+                    &["doc-arch", "doc-sync"][..],
+                ),
+                (
+                    "col-whiteboards",
+                    "Design Whiteboards",
+                    "docPrimaryMode",
+                    "is",
+                    "edgeless",
+                    CollectionRule::ModeIs("edgeless".into()),
+                    &["doc-board"][..],
+                ),
+            ] {
+                let collection = collections
+                    .iter()
+                    .find(|collection| collection.id == id)
+                    .unwrap();
+                assert_eq!(collection.name, name);
+                assert!(collection.allow_list.is_empty());
+                assert_eq!(
+                    collection.filters,
+                    [CollectionFilter {
+                        kind: "system".into(),
+                        key: key.into(),
+                        method: method.into(),
+                        value: Some(value.into()),
+                    }]
+                );
+                let projected = store
+                    .collections
+                    .iter()
+                    .find(|collection| collection.id == id)
+                    .unwrap();
+                assert_eq!(projected.name, name);
+                assert_eq!(projected.rules, [rule]);
+                let ids: Vec<_> = store
+                    .docs_for_collection(id)
+                    .iter()
+                    .map(|doc| doc.id.as_str())
+                    .collect();
+                assert_eq!(ids, members);
+            }
+
+            let tags = root.navigation_tags().unwrap().unwrap();
+            assert_eq!(tags.len(), 5);
+            assert_eq!(store.tag_colors.len(), 5);
+            for (id, color, rgb) in [
+                ("rust", "#1e96eb", 0x1E96EB),
+                ("architecture", "#7c5cfa", 0x7C5CFA),
+                ("release", "#16a34a", 0x16A34A),
+                ("design", "#e11d48", 0xE11D48),
+                ("journal", "#d97706", 0xD97706),
+            ] {
+                let tag = tags.iter().find(|tag| tag.id == id).unwrap();
+                assert_eq!(tag.name, id);
+                assert_eq!(tag.color, color);
+                assert_eq!(store.tag_colors[id], rgb);
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_all_showcase_collections_and_tag_definitions_survives_cold_reopen() {
+        let storage = Rc::new(LocalUpdates::default());
+        open_and_save(&storage, |_| {});
+        open_and_save(&storage, |store| {
+            for id in ["col-rust-core", "col-whiteboards"] {
+                assert!(store.delete_collection(id));
+            }
+            for id in ["rust", "architecture", "release", "design", "journal"] {
+                assert!(store.delete_tag(id));
+            }
+        });
+
+        let (mut reopened, _) =
+            DesktopAppState::open_local(&storage.0.borrow(), ThemeMode::Light, DATE, NOW_MS)
+                .expect("cold reopen cleared showcase");
+        let store = &reopened.store;
+        let root = store.directory.db().root();
+        assert_eq!(root.navigation_collections().unwrap(), Some(Vec::new()));
+        assert_eq!(root.navigation_tags().unwrap(), Some(Vec::new()));
+        assert!(store.collections.is_empty());
+        assert!(store.tag_colors.is_empty());
+        assert!(store.all_tags_with_counts().is_empty());
+
+        reopened.switch_workspace(1);
+        assert_eq!(
+            reopened.store.active_workspace().name,
+            "Local Research Vault"
+        );
+        assert!(reopened.store.visible_docs().is_empty());
+        assert!(reopened.store.collections.is_empty());
+        assert!(reopened.store.all_tags_with_counts().is_empty());
+    }
 }

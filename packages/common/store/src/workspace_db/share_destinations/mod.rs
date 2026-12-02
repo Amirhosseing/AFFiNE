@@ -7,7 +7,12 @@ use y_octo::{Any, DocSession, SessionReadValue, SessionValue, TypePath, TypeTarg
 
 mod records;
 
-use self::records::{ListEdit, collection_record, edit_list, merge_collection, tag_record};
+use self::records::{
+    ListEdit, ListInit, collection_record, edit_list, merge_collection, prepare_list_init,
+    tag_record,
+};
+#[cfg(test)]
+use super::PageIdSource;
 use super::WorkspaceRootDoc;
 use crate::error::{StoreError, StoreResult};
 
@@ -51,6 +56,33 @@ const TAGS: &[&str] = &["properties", "tags", "options"];
 const COLLECTIONS: &[&str] = &["collections"];
 
 impl WorkspaceRootDoc {
+    /// Convert legacy navigation lists to shared arrays and return their V1 update.
+    ///
+    /// Use one writer and sync its update before replicas edit these lists offline.
+    /// Returns `Ok(None)` when both lists are already shared.
+    pub fn migrate_navigation_lists(&mut self) -> StoreResult<Option<Vec<u8>>> {
+        let lists = self.prepare_navigation_lists()?;
+        if lists.is_empty() {
+            return Ok(None);
+        }
+        self.with_tx(|root| {
+            for init in lists {
+                init.apply(root)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn prepare_navigation_lists(&mut self) -> StoreResult<Vec<ListInit>> {
+        let mut lists = Vec::new();
+        for (name, path) in [("meta", TAGS), ("setting", COLLECTIONS)] {
+            if let Some(init) = prepare_list_init(&mut self.root, name, path)? {
+                lists.push(init);
+            }
+        }
+        Ok(lists)
+    }
+
     /// Read tag definitions without writing back to the root.
     pub fn navigation_tags(&self) -> StoreResult<Option<Vec<WorkspaceTag>>> {
         self.read_navigation("meta", TAGS, |root, item| {
@@ -217,15 +249,7 @@ impl WorkspaceRootDoc {
         }
         self.with_tx(|root| {
             if changed {
-                edit_list(
-                    root,
-                    name,
-                    path,
-                    list,
-                    items.as_slice(),
-                    matches.as_slice(),
-                    operation,
-                )?;
+                edit_list(root, name, path, list, &matches, operation)?;
             }
             for page in pages {
                 page.apply(root)?;
@@ -339,15 +363,7 @@ impl WorkspaceRootDoc {
                 }
             }
             if let Some(mutation) = col_mutation {
-                edit_list(
-                    root,
-                    "setting",
-                    COLLECTIONS,
-                    list,
-                    &items,
-                    &matches,
-                    mutation,
-                )?;
+                edit_list(root, "setting", COLLECTIONS, list, &matches, mutation)?;
             }
             Ok(())
         })
@@ -760,3 +776,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod concurrent_edit_tests;

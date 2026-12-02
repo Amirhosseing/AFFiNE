@@ -161,7 +161,7 @@ impl WorkspaceRootDoc {
         self.root.read_array(&pages_target).is_ok()
     }
 
-    /// Explicitly initialize `meta.pages = []` for a brand-new local workspace.
+    /// Initialize the shared page, tag, and collection lists for a new workspace.
     ///
     /// Matches `0.27.5` `WorkspaceMeta.initialize()`. Returns `Ok(None)` with zero writeback
     /// when `meta.pages` is already an array.
@@ -178,8 +178,12 @@ impl WorkspaceRootDoc {
             .ensure_root("spaces", YTypeKind::Map)
             .map_err(|err| StoreError::YOcto(err.to_string()))?;
         let meta_target = TypeTarget::from(meta_id);
+        let navigation_lists = self.prepare_navigation_lists()?;
 
         self.with_tx(|root| {
+            for init in navigation_lists {
+                init.apply(root)?;
+            }
             root.map_set(
                 &meta_target,
                 "pages".to_string(),
@@ -400,72 +404,6 @@ impl WorkspaceRootDoc {
         )
     }
 
-    /// Set the `tags` of `page_id` in `meta.pages` to the set `tags`. Edits the existing
-    /// `Y.Array` in place: it removes the tags that are not in `tags` and appends the missing
-    /// ones, so a concurrent edit of another tag merges. Only a page without a `tags` array
-    /// gets a new one. Returns `Ok(None)` when the set is unchanged.
-    pub fn set_page_tags(
-        &mut self,
-        page_id: &str,
-        tags: &[String],
-    ) -> StoreResult<Option<Vec<u8>>> {
-        let Some(target) = self.find_page_map_target(page_id)? else {
-            return Err(StoreError::DocNotFound(page_id.to_string()));
-        };
-        let wanted: BTreeSet<&str> = tags.iter().map(String::as_str).collect();
-        let current = self
-            .root
-            .get_map_value(&target, "tags")
-            .map_err(|err| StoreError::YOcto(err.to_string()))?;
-        let Some(SessionReadValue::Array(array_id)) = current else {
-            let mut seen = BTreeSet::new();
-            let tags = tags
-                .iter()
-                .filter(|tag| seen.insert(tag.as_str()))
-                .map(|tag| SessionValue::Any(Any::String(tag.clone())))
-                .collect();
-            return self.with_tx(|root| {
-                root.map_set(&target, "tags".to_string(), SessionValue::Array(tags))
-                    .map(drop)
-                    .map_err(|err| StoreError::YOcto(err.to_string()))
-            });
-        };
-        let array = TypeTarget::Identity(array_id);
-        let items = self
-            .root
-            .read_array(&array)
-            .map_err(|err| StoreError::YOcto(err.to_string()))?;
-        let mut kept = BTreeSet::new();
-        let mut removed = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            match item {
-                SessionReadValue::Any(Any::String(tag))
-                    if wanted.contains(tag.as_str()) && kept.insert(tag.as_str()) => {}
-                _ => removed.push(index as u64),
-            }
-        }
-        let mut seen = kept.clone();
-        let added: Vec<SessionValue> = tags
-            .iter()
-            .filter(|tag| seen.insert(tag.as_str()))
-            .map(|tag| SessionValue::Any(Any::String(tag.clone())))
-            .collect();
-        if removed.is_empty() && added.is_empty() {
-            return Ok(None);
-        }
-        self.with_tx(|root| {
-            for index in removed.into_iter().rev() {
-                root.array_remove(&array, index, 1)
-                    .map_err(|err| StoreError::YOcto(err.to_string()))?;
-            }
-            if !added.is_empty() {
-                root.array_push(&array, added)
-                    .map_err(|err| StoreError::YOcto(err.to_string()))?;
-            }
-            Ok(())
-        })
-    }
-
     /// Soft-delete (move to trash) `page_id` in `meta.pages`.
     pub fn trash_page(
         &mut self,
@@ -650,21 +588,7 @@ impl WorkspaceRootDoc {
                     "trashDate" => {
                         trash_date_ms = any_to_i64(&value);
                     }
-                    "tags" => {
-                        if let SessionReadValue::Array(arr_id) = value {
-                            for tag in self
-                                .root
-                                .read_array(&TypeTarget::Identity(arr_id))
-                                .map_err(|err| StoreError::YOcto(err.to_string()))?
-                            {
-                                if let SessionReadValue::Any(Any::String(s)) = tag
-                                    && !tags.contains(&s)
-                                {
-                                    tags.push(s);
-                                }
-                            }
-                        }
-                    }
+                    "tags" => tags = self.read_page_tags(value)?,
                     _ => {}
                 }
             }
@@ -768,6 +692,30 @@ fn any_to_i64(value: &SessionReadValue) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialize_meta_persists_empty_shared_navigation_lists() {
+        let mut seed = WorkspaceRootDoc::new("ws", 1);
+        let initial = seed.initialize_meta().unwrap().unwrap();
+        let mut reopened = WorkspaceRootDoc::from_update_v1("ws", 2, &initial).unwrap();
+        assert!(reopened.is_meta_initialized());
+        assert_eq!(reopened.navigation_tags().unwrap(), Some(vec![]));
+        assert_eq!(reopened.navigation_collections().unwrap(), Some(vec![]));
+        for path in [
+            TypePath::root("meta")
+                .key("properties")
+                .key("tags")
+                .key("options"),
+            TypePath::root("setting").key("collections"),
+        ] {
+            assert_eq!(
+                reopened.root.read_array(&TypeTarget::Path(path)).unwrap(),
+                []
+            );
+        }
+        assert!(reopened.initialize_meta().unwrap().is_none());
+        assert!(!reopened.has_local_writeback().unwrap());
+    }
 
     #[test]
     fn create_page_rejects_uninitialized_meta_and_reserved_ids_without_writeback() {
