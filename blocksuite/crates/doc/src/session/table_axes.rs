@@ -46,6 +46,36 @@ fn nested_target(entries: &Entries, group: &str) -> Option<TypeTarget> {
 }
 
 impl PageDocSession {
+    pub(super) fn invalidate_after_inner_mut(&mut self) {
+        self.bump_revision();
+        self.table_extra_axis_ids.get_mut().clear();
+    }
+
+    pub(super) fn record_revision(
+        &self,
+        commits: &[y_octo::SessionCommit<super::SelectionSnapshot>],
+    ) {
+        if commits.is_empty() {
+            return;
+        }
+        self.bump_revision();
+        let mut cache = self.table_extra_axis_ids.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
+        for change in commits.iter().flat_map(|commit| &commit.changed) {
+            if change
+                .path
+                .as_ref()
+                .is_some_and(|path| path.root == "blocks" && path.segments.is_empty())
+            {
+                for key in &change.keys {
+                    cache.remove(key);
+                }
+            }
+        }
+    }
+
     pub(super) fn table_axis_keys(
         &self,
         entries: &Entries,
@@ -545,6 +575,150 @@ mod tests {
         assert!(!mixed.table_extra_axis_ids.borrow().contains_key("tbl"));
         let (rows, _) = mixed.reserved_table_axis_ids("tbl", &table).unwrap();
         assert!(rows.contains("flat-r") && rows.contains("shadow-r"));
+    }
+
+    #[test]
+    fn deleted_tables_release_cached_axes_and_keep_surviving_physical_keys() {
+        use y_octo::{SessionReadValue, SessionTxOrigin};
+
+        #[derive(Debug)]
+        enum Delete {
+            Local,
+            Remote,
+            OuterTransaction,
+        }
+
+        let props = [
+            ("prop:rows.phys-r.order".into(), str_val("a0")),
+            ("prop:rows.phys-r.rowId".into(), str_val("log-r")),
+            ("prop:columns.phys-c.order".into(), str_val("a0")),
+            ("prop:columns.phys-c.columnId".into(), str_val("log-c")),
+        ];
+        for (count, mode) in [
+            (1, Delete::Local),
+            (10, Delete::Local),
+            (25, Delete::Local),
+            (25, Delete::Remote),
+            (1, Delete::OuterTransaction),
+            (10, Delete::OuterTransaction),
+            (25, Delete::OuterTransaction),
+        ] {
+            let mut page = seed_table_page(props.to_vec());
+            let mut imported = props.to_vec();
+            imported.extend((0..158).map(|i| {
+                (
+                    format!("prop:cells.orphan-{i}:orphan-col.text"),
+                    str_val("x"),
+                )
+            }));
+            let ids: Vec<_> = (0..count).map(|i| format!("imported-{i}")).collect();
+            page.structural_edit(4, |page| {
+                for id in &ids {
+                    page.add_raw_block(
+                        id,
+                        "affine:table",
+                        1,
+                        imported.clone(),
+                        Some("note"),
+                        None,
+                        4,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            page.read_page_snapshot().unwrap();
+            let cache_size = || {
+                let cache = page.table_extra_axis_ids.borrow();
+                (
+                    cache.len(),
+                    cache
+                        .values()
+                        .map(|(_, rows, cols)| rows.len() + cols.len())
+                        .sum::<usize>(),
+                )
+            };
+            let before = cache_size();
+            assert_eq!(before, (count + 1, count * 161 + 2));
+
+            let delete = |page: &mut PageDocSession| {
+                page.structural_edit(5, |page| {
+                    for id in &ids {
+                        page.delete_block_subtree("note", id, 5)?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap()
+            };
+            match mode {
+                Delete::Remote => {
+                    let mut peer = PageDocSession::new(page.guid(), 20).unwrap();
+                    peer.apply_remote_update_v1(&page.encode_update_v1().unwrap())
+                        .unwrap();
+                    let sv = page.encode_state_vector_v1().unwrap();
+                    page.apply_remote_update_v1(&delete(&mut peer).update)
+                        .unwrap();
+                    assert_eq!(page.encode_state_vector_v1().unwrap(), sv);
+                }
+                Delete::Local => {
+                    delete(&mut page);
+                }
+                Delete::OuterTransaction => {
+                    page.inner_mut().begin_tx(SessionTxOrigin::Tracked).unwrap();
+                    for id in &ids {
+                        assert!(page.delete_block_subtree("note", id, 5).unwrap().is_none());
+                    }
+                    assert!(page.inner_mut().commit_tx().unwrap().is_some());
+                    let snapshot = page.read_page_snapshot().unwrap();
+                    assert!(ids.iter().all(|id| snapshot.block(id).is_none()));
+                    let BlockContent::Table(table) = &snapshot.block("tbl").unwrap().content else {
+                        panic!("expected table");
+                    };
+                    let _cache = page.table_extra_axis_ids.borrow();
+                    for _ in 0..2 {
+                        let mut visited = 0;
+                        page.visit_reserved_table_axis_ids("tbl", table, |_| visited += 1)
+                            .unwrap();
+                        assert_eq!(visited, 4);
+                    }
+                }
+            }
+            for id in &ids {
+                assert!(page.read_table_block(id).unwrap().is_none());
+            }
+            let cache = page.table_extra_axis_ids.borrow();
+            let after = (
+                cache.len(),
+                cache
+                    .values()
+                    .map(|(_, rows, cols)| rows.len() + cols.len())
+                    .sum::<usize>(),
+            );
+            println!("count={count} mode={mode:?}: {before:?} -> {after:?} (entries, axis IDs)");
+            assert_eq!(after, (1, 2));
+            assert!(cache.contains_key("tbl"));
+            drop(cache);
+
+            page.set_table_column_width("tbl", "log-c", 120.0, 6)
+                .unwrap()
+                .unwrap();
+            let block = crate::session::block_target("tbl");
+            assert_eq!(
+                page.session
+                    .get_map_value(&block, "prop:columns.phys-c.width")
+                    .unwrap(),
+                Some(SessionReadValue::Any(Any::Integer(120)))
+            );
+            assert_eq!(
+                page.session
+                    .get_map_value(&block, "prop:columns.log-c.width")
+                    .unwrap(),
+                None
+            );
+            page.delete_block_subtree("note", "tbl", 7).unwrap();
+            assert!(page.table_extra_axis_ids.borrow().is_empty());
+        }
     }
 
     #[test]
