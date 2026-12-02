@@ -10,6 +10,13 @@ use crate::PlaygroundView;
 use super::{inline::DatabaseInlineTarget, snapshot_database};
 
 impl PlaygroundView {
+    /// Get the row and column of the focused Table cell.
+    pub fn database_focused_cell(&self, block_id: &str) -> Option<(&str, &str)> {
+        let state = self.flow.database_state.ui_state(block_id)?;
+        let (row, column) = state.focused_cell.as_ref()?;
+        Some((row, column))
+    }
+
     /// Route control/navigation keys to an active database authoring input. Printable text and
     /// CJK IME composition enter exclusively via [`ui::EntityInputHandler`]. `Cmd/Ctrl+Z` /
     /// `Shift+Cmd/Ctrl+Z` dismiss popovers and pass through to native Undo/Redo.
@@ -176,7 +183,13 @@ impl PlaygroundView {
             );
         }
         if self.database_navigation_ready(&block_id) {
-            return false;
+            return self.database_input.is_none()
+                && self.dispatch_database_navigation(
+                    &block_id,
+                    DatabaseNavKey::Escape,
+                    window,
+                    cx,
+                );
         }
         let clears_search = self
             .flow
