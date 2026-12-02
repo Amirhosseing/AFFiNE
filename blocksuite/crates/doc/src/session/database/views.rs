@@ -140,12 +140,8 @@ impl PageDocSession {
         let Some((_, _, view)) = find_view(self, block_id, view_id)? else {
             return Ok(None);
         };
-        let columns = entry_field(self, &view, "columns")?
-            .map(|columns| self.export_y_value(&columns))
-            .transpose()?;
-        let current = DatabaseViewColumn::project(columns.as_ref())
-            .into_iter()
-            .find(|column| column.id == column_id);
+        let columns = entry_field(self, &view, "columns")?;
+        let current = DatabaseViewColumn::project_column(self, columns.as_ref(), column_id)?;
         let unchanged = match (field, &value) {
             ("width", Any::Float64(width)) => {
                 current.and_then(|column| column.width) == Some(width.0)

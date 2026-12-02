@@ -91,14 +91,17 @@ impl TextAlign {
 }
 
 mod database;
+mod database_views;
 mod heading;
 mod rich_blocks;
 pub(crate) use rich_blocks::detect_table_storage_mode;
 mod surface;
 pub use database::{
-    DatabaseCalendarCard, DatabaseCalendarDate, DatabaseCellValue, DatabaseColumn, DatabaseData,
-    DatabaseGroupBy, DatabaseGroupProperty, DatabaseRow, DatabaseSelectOption, DatabaseView,
-    DatabaseViewColumn, DatabaseViewHeader, DatabaseViewMode,
+    DatabaseCellValue, DatabaseColumn, DatabaseData, DatabaseRow, DatabaseSelectOption,
+};
+pub use database_views::{
+    DatabaseCalendarCard, DatabaseCalendarDate, DatabaseGroupBy, DatabaseGroupProperty,
+    DatabaseView, DatabaseViewColumn, DatabaseViewHeader, DatabaseViewMode,
 };
 pub use heading::slot_after_collapsed_heading;
 pub use rich_blocks::{TableCell, TableColumn, TableData, TableRow};
