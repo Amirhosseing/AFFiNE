@@ -1949,48 +1949,64 @@ void test('writeDocOpsNow writes again a failed transaction and the later deleti
 const update = (docId, byte) => ({ docId, bin: Uint8Array.of(byte) });
 const remove = docId => ({ docId, delete: true });
 
+async function openQuotaLimitedStorage(t, id) {
+  const quota = new DOMException('Storage is full', 'QuotaExceededError');
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const errors = t.mock.method(console, 'error', () => {});
+  const failures = [];
+  const storage = createIdbWorkspaceStorage({
+    flavour: 'local',
+    type: 'workspace',
+    id: `ws-quota-${id}`,
+    indexedDB: createIdbTestFactory(),
+    BroadcastChannelImpl: createBroadcastBus(),
+    onDocWriteFailure: error => failures.push(error),
+    setTimeout: () => assert.fail('quota failures must not start a timer'),
+  });
+  t.after(() => storage.close());
+  const db = await storage.open();
+  const transaction = db.transaction.bind(db);
+  const batches = [];
+  let full = true;
+  t.mock.method(db, 'transaction', (stores, mode) => {
+    const tx = transaction(stores, mode);
+    if (mode !== 'readwrite') return tx;
+    const batch = [];
+    batches.push(batch);
+    const updates = tx.objectStore('updates');
+    const objectStore = tx.objectStore.bind(tx);
+    const add = updates.add.bind(updates);
+    updates.add = record => {
+      batch.push(record.docId);
+      return add(record);
+    };
+    tx.objectStore = name => (name === 'updates' ? updates : objectStore(name));
+    if (full) {
+      tx.commit = () => {
+        Object.defineProperty(tx, 'error', { value: quota, writable: true });
+        tx.abort(quota);
+      };
+    }
+    return tx;
+  });
+
+  return {
+    storage,
+    quota,
+    batches,
+    failures,
+    warnings,
+    errors,
+    freeSpace: () => {
+      full = false;
+    },
+  };
+}
+
 for (const resume of ['new write', 'explicit retry', 'delete']) {
   void test(`quota failures pause without a timer and preserve the frames needed for a ${resume}`, async t => {
-    const quota = new DOMException('Storage is full', 'QuotaExceededError');
-    const warnings = t.mock.method(console, 'warn', () => {});
-    const errors = t.mock.method(console, 'error', () => {});
-    const failures = [];
-    const storage = createIdbWorkspaceStorage({
-      flavour: 'local',
-      type: 'workspace',
-      id: `ws-quota-${resume}`,
-      indexedDB: createIdbTestFactory(),
-      BroadcastChannelImpl: createBroadcastBus(),
-      onDocWriteFailure: error => failures.push(error),
-      setTimeout: () => assert.fail('quota failures must not start a timer'),
-    });
-    t.after(() => storage.close());
-    const db = await storage.open();
-    const transaction = db.transaction.bind(db);
-    const batches = [];
-    let full = true;
-    t.mock.method(db, 'transaction', (stores, mode) => {
-      const tx = transaction(stores, mode);
-      if (mode !== 'readwrite') return tx;
-      const batch = [];
-      batches.push(batch);
-      const updates = tx.objectStore('updates');
-      const objectStore = tx.objectStore.bind(tx);
-      const add = updates.add.bind(updates);
-      updates.add = record => {
-        batch.push(record.docId);
-        return add(record);
-      };
-      tx.objectStore = name =>
-        name === 'updates' ? updates : objectStore(name);
-      if (full) {
-        tx.commit = () => {
-          Object.defineProperty(tx, 'error', { value: quota, writable: true });
-          tx.abort(quota);
-        };
-      }
-      return tx;
-    });
+    const { storage, quota, batches, failures, warnings, errors, freeSpace } =
+      await openQuotaLimitedStorage(t, resume);
 
     await assert.rejects(
       storage.writeDocOpsNow([update('root', 1), update('large', 2)]),
@@ -2003,7 +2019,12 @@ for (const resume of ['new write', 'explicit retry', 'delete']) {
     assert.equal(await storage.getDocRaw('root'), null);
     assert.equal(await storage.getDocRaw('large'), null);
 
-    full = false;
+    if (resume === 'delete') {
+      await assert.rejects(storage.writeDocOpsNow([update('large', 4)]), quota);
+      await assert.rejects(storage.writeDocOpsNow([update('large', 5)]), quota);
+      assert.equal(batches.length, 3);
+    }
+    freeSpace();
     if (resume === 'explicit retry') {
       const replay = storage.retryPausedWrites();
       assert.deepEqual(batches.at(-1), ['root', 'large']);
@@ -2019,7 +2040,7 @@ for (const resume of ['new write', 'explicit retry', 'delete']) {
       );
       await replay;
     }
-    assert.equal(batches.length, 3);
+    assert.equal(batches.length, resume === 'delete' ? 4 : 3);
     assert.equal(storage.retryPausedWrites(), null);
     assert.deepEqual(
       (await storage.getDocRaw('root')).updates,
@@ -2033,6 +2054,58 @@ for (const resume of ['new write', 'explicit retry', 'delete']) {
     );
   });
 }
+
+for (const count of [64, 256, 512]) {
+  void test(`quota replay attempts grow linearly and preserve ${count} frames in order`, async t => {
+    const { storage, quota, batches, freeSpace } =
+      await openQuotaLimitedStorage(t, count);
+    const frames = Array.from({ length: count }, (_, index) => {
+      const bin = new Uint8Array(8 * 1024);
+      new DataView(bin.buffer).setUint32(0, index);
+      return bin;
+    });
+    for (const bin of frames) {
+      await assert.rejects(
+        storage.writeDocOpsNow([{ docId: 'root', bin }]),
+        quota
+      );
+    }
+    const attempts = batches.reduce((sum, batch) => sum + batch.length, 0);
+
+    freeSpace();
+    const replay = storage.retryPausedWrites();
+    assert.equal(batches.at(-1).length, count);
+    await replay;
+    const restored = (await storage.getAllDocsRaw()).get('root');
+    assert.deepEqual(restored, frames);
+    t.diagnostic(
+      `Attempted ${attempts} ops during quota failure and restored ${restored.length}/${count} frames`
+    );
+    assert.ok(
+      attempts <= 2 * count,
+      `Attempted ${attempts} ops for ${count} writes`
+    );
+  });
+}
+
+void test('new writes resume a quota replay once the retry threshold is reached', async t => {
+  const { storage, quota, batches, freeSpace } = await openQuotaLimitedStorage(
+    t,
+    'automatic-retry'
+  );
+  await assert.rejects(storage.writeDocOpsNow([update('root', 1)]), quota);
+  await assert.rejects(storage.writeDocOpsNow([update('root', 2)]), quota);
+
+  freeSpace();
+  await assert.rejects(storage.writeDocOpsNow([update('root', 3)]), quota);
+  assert.equal(batches.length, 2);
+  await storage.writeDocOpsNow([update('root', 4)]);
+  assert.equal(batches.length, 3);
+  assert.deepEqual(
+    (await storage.getAllDocsRaw()).get('root'),
+    [1, 2, 3, 4].map(byte => Uint8Array.of(byte))
+  );
+});
 
 for (const [name, ops, frames] of [
   ['delete', [remove('note')], [[3], [4]]],

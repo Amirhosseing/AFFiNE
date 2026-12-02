@@ -561,7 +561,9 @@ export function createIdbWorkspaceStorage(options) {
   /** @type {'idle' | 'waiting' | 'due' | 'reading' | 'ready' | 'paused'} */
   let retryState = 'idle';
   let delayRetry = false;
-  let warnedAboutQuota = false;
+  /** @type {Error | null} */
+  let quotaError = null;
+  let quotaRetryAfter = 0;
 
   /** @param {MessageEvent} event */
   function handleChannelMessage(event) {
@@ -694,7 +696,8 @@ export function createIdbWorkspaceStorage(options) {
     }
     retryState = 'idle';
     delayRetry = false;
-    warnedAboutQuota = false;
+    quotaError = null;
+    quotaRetryAfter = 0;
     const error = versionError || new Error('IndexedDB storage was closed');
     for (const write of docWrites.splice(0)) {
       for (const { reject } of write.results) reject(error);
@@ -869,7 +872,9 @@ export function createIdbWorkspaceStorage(options) {
    * with the updates that committed after it. After a second failure in a
    * row the object waits `WRITE_RETRY_MS` before each new attempt. It
    * stops after `close()` or a version change. When the quota is exceeded,
-   * it keeps the ops and waits for a new write or an explicit retry.
+   * it keeps the ops. If a replay from a new update also exceeds the quota,
+   * another automatic replay waits for as many new ops as it just attempted.
+   * A delete or explicit retry can start a replay at once.
    *
    * @param {DocOp[]} ops
    * @returns {Promise<void>} Resolves when the ops commit or a later delete
@@ -886,6 +891,14 @@ export function createIdbWorkspaceStorage(options) {
     return new Promise((resolve, reject) => {
       const results = [{ resolve, reject }];
       if (retryState === 'paused') {
+        if (ops.length && !ops.some(op => 'delete' in op)) {
+          quotaRetryAfter -= ops.length;
+          if (quotaRetryAfter > 0) {
+            docWrites.push({ ops, state: 'failed', results: [] });
+            reject(quotaError);
+            return;
+          }
+        }
         docWrites.push({ ops, state: 'queued', results });
         settleDocWrites();
       } else {
@@ -899,8 +912,12 @@ export function createIdbWorkspaceStorage(options) {
     return retryState === 'paused' ? writeDocOpsNow([]) : null;
   }
 
-  /** @param {DocOp[]} ops @param {WriteResult[]} results */
-  function issueDocWrite(ops, results) {
+  /**
+   * @param {DocOp[]} ops
+   * @param {WriteResult[]} results
+   * @param {boolean} [autoQuotaReplay]
+   */
+  function issueDocWrite(ops, results, autoQuotaReplay = false) {
     const gen = openGen;
     /** @type {DocWrite} */
     const write = { ops, state: 'pending', results };
@@ -939,13 +956,14 @@ export function createIdbWorkspaceStorage(options) {
             retryTimer = null;
           }
           retryState = 'paused';
-          if (!warnedAboutQuota) {
-            warnedAboutQuota = true;
+          if (quotaError === null) {
             console.warn(
               'IndexedDB could not save the changes because storage is full',
               error
             );
           }
+          quotaError = error;
+          if (autoQuotaReplay) quotaRetryAfter = ops.length;
           for (const failed of docWrites) {
             if (failed.state !== 'failed') continue;
             for (const { reject } of failed.results.splice(0)) reject(error);
@@ -1071,7 +1089,8 @@ export function createIdbWorkspaceStorage(options) {
       }
       retryState = 'idle';
       delayRetry = false;
-      warnedAboutQuota = false;
+      quotaError = null;
+      quotaRetryAfter = 0;
       return;
     }
     if (
@@ -1081,10 +1100,15 @@ export function createIdbWorkspaceStorage(options) {
       return;
     }
     if (retryState === 'paused') {
-      if (docWrites.some(write => write.state === 'queued')) {
+      const queued = docWrites.filter(write => write.state === 'queued');
+      if (queued.length) {
+        const forceReplay = queued.some(
+          ({ ops }) => !ops.length || ops.some(op => 'delete' in op)
+        );
+        quotaRetryAfter = 0;
         retryState = 'idle';
         delayRetry = false;
-        rewrite();
+        rewrite(!forceReplay);
       }
       return;
     }
@@ -1128,8 +1152,11 @@ export function createIdbWorkspaceStorage(options) {
     );
   }
 
-  /** Writes the failed ops again, with the updates after each failed delete. */
-  function rewrite() {
+  /**
+   * Writes the failed ops again, with the updates after each failed delete.
+   * @param {boolean} [autoQuotaReplay]
+   */
+  function rewrite(autoQuotaReplay = false) {
     const superseded = new Set(
       docWrites
         .filter(write => write.state === 'queued')
@@ -1154,7 +1181,7 @@ export function createIdbWorkspaceStorage(options) {
         );
       }
     }
-    issueDocWrite(ops, results);
+    issueDocWrite(ops, results, autoQuotaReplay);
   }
 
   /**
