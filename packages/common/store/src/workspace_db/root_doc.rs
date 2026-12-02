@@ -365,6 +365,41 @@ impl WorkspaceRootDoc {
         Ok(commit.map(|c| c.update))
     }
 
+    /// Define a tag using the BlockSuite tag option format.
+    pub fn define_tag(
+        &mut self,
+        tag_id: &str,
+        name: &str,
+        color: &str,
+        now_ms: i64,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        self.edit_workspace_navigation(
+            &super::NavigationEdit::CreateTag(super::WorkspaceTag {
+                id: tag_id.into(),
+                name: name.into(),
+                color: color.into(),
+            }),
+            now_ms,
+        )
+    }
+
+    /// Define a collection using the AFFiNE collection format.
+    pub fn define_collection(
+        &mut self,
+        collection_id: &str,
+        name: &str,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        self.edit_workspace_navigation(
+            &super::NavigationEdit::CreateCollection(super::WorkspaceCollection {
+                id: collection_id.into(),
+                name: name.into(),
+                allow_list: Vec::new(),
+                filters: Vec::new(),
+            }),
+            0,
+        )
+    }
+
     /// Set the `tags` of `page_id` in `meta.pages` to the set `tags`. Edits the existing
     /// `Y.Array` in place: it removes the tags that are not in `tags` and appends the missing
     /// ones, so a concurrent edit of another tag merges. Only a page without a `tags` array

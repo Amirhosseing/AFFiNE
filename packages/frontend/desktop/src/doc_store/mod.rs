@@ -60,18 +60,27 @@ impl DesktopCollection {
         if doc.trashed {
             return false;
         }
-        if self.rules.is_empty() {
-            return false;
+        if self
+            .rules
+            .iter()
+            .any(|rule| matches!(rule, CollectionRule::IncludeDocIds(ids) if ids.contains(&doc.id)))
+        {
+            return true;
         }
-        self.rules.iter().all(|rule| match rule {
-            CollectionRule::HasTag(tag) => doc.tags.iter().any(|t| t == tag),
-            CollectionRule::ModeIs(mode) => doc.default_mode.as_str() == mode,
-            CollectionRule::TitleContains(needle) => doc
-                .title
-                .to_ascii_lowercase()
-                .contains(&needle.to_ascii_lowercase()),
-            CollectionRule::IncludeDocIds(ids) => ids.iter().any(|id| id == &doc.id),
-        })
+        let mut filters = self
+            .rules
+            .iter()
+            .filter(|rule| !matches!(rule, CollectionRule::IncludeDocIds(_)))
+            .peekable();
+        filters.peek().is_some()
+            && filters.all(|rule| match rule {
+                CollectionRule::HasTag(tag) => doc.tags.contains(tag),
+                CollectionRule::ModeIs(mode) => doc.default_mode.as_str() == mode,
+                CollectionRule::TitleContains(needle) => {
+                    doc.title.to_lowercase().contains(&needle.to_lowercase())
+                }
+                CollectionRule::IncludeDocIds(_) => true,
+            })
     }
 }
 
@@ -349,6 +358,33 @@ impl DesktopDocStore {
         id
     }
 
+    pub(crate) fn rename_folder(&mut self, id: &str, name: &str) {
+        if self.is_readonly_sqlite() {
+            return;
+        }
+        let Some(index) = self
+            .folder_rows
+            .iter()
+            .position(|row| row.id == id && row.folder_type == "folder")
+        else {
+            return;
+        };
+        let current = &self.folder_rows[index];
+        if current.data == name {
+            return;
+        }
+        let mut renamed = current.clone();
+        renamed.data = name.to_owned();
+        let now = self.writer_now();
+        if let Some(Err(_)) =
+            self.with_session(now, |session| session.upsert_folder_row(&renamed, now))
+        {
+            return;
+        }
+        self.folder_rows[index] = renamed;
+        self.folders_changed();
+    }
+
     /// Move (or add) a document placement into a folder with a valid fractional index.
     pub fn move_doc_to_folder(&mut self, doc_id: &str, target_folder_id: Option<&str>) {
         let row = target_folder_id.map(|folder_id| FolderRow {
@@ -412,6 +448,9 @@ impl DesktopDocStore {
 mod hydration;
 mod load;
 mod mutations;
+mod navigation;
+#[cfg(test)]
+pub(crate) use navigation::tests::LocalUpdates;
 mod skeleton;
 mod views;
 mod writer;

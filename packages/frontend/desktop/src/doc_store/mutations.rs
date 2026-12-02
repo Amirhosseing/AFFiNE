@@ -448,6 +448,7 @@ impl DesktopDocStore {
 
     /// Index every document link and resolve the folder forest after a bulk load.
     pub(crate) fn reindex_all(&mut self) {
+        self.load_navigation();
         self.link_graph = LinkGraph::default();
         for entry in self.docs.values() {
             self.link_graph

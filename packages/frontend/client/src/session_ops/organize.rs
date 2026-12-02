@@ -15,6 +15,30 @@ use crate::{
 };
 
 impl WorkspaceSession {
+    /// Edit workspace tag or collection metadata, then queue the root update for sync and storage.
+    pub fn edit_workspace_navigation(
+        &mut self,
+        edit: &affine_store::workspace_db::NavigationEdit,
+        now_ms: i64,
+    ) -> ClientResult<bool> {
+        let update = self
+            .directory
+            .lock_directory()
+            .db_mut()
+            .edit_navigation(edit, now_ms)
+            .map_err(|err| ClientError::Store(err.to_string()))?;
+        if let Some(bytes) = &update {
+            let push = self.push_local_doc_update(
+                self.space_id.clone(),
+                bytes.as_slice(),
+                PushDocIntent::Update,
+                now_ms,
+            )?;
+            self.drain_directory_updates_stamped(push);
+        }
+        Ok(update.is_some())
+    }
+
     /// Pushes a local `db$*` table delta through the per-document sync coordinator and stamps
     /// the drained directory updates with its watermark for SQLite WAL persistence.
     fn push_db_table_update(

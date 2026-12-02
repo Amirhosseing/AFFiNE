@@ -119,6 +119,7 @@ pub(crate) struct DocViews {
     pub(crate) trashed: Vec<String>,
     pub(crate) journals: Vec<String>,
     pub(crate) tags: Vec<(String, u32, usize)>,
+    pub(crate) tag_labels: BTreeMap<String, String>,
     /// Matching visible document count of each collection, in `DesktopDocStore::collections` order.
     pub(crate) collection_counts: Vec<usize>,
     pub(crate) folders: SidebarFolderTree,
@@ -174,7 +175,14 @@ impl DocViews {
             .iter()
             .map(|c| visible.iter().filter(|d| c.matches(d)).count())
             .collect();
+        let tag_labels = store
+            .derived
+            .navigation
+            .get(&store.active_workspace().id)
+            .and_then(|navigation| navigation.tags.clone())
+            .unwrap_or_default();
         Self {
+            tag_labels,
             folders: SidebarFolderTree::build(store.folder_forest().as_deref(), store),
             visible: ids(visible),
             favorites: ids(favorites),
@@ -196,6 +204,7 @@ struct SearchCache {
 /// Revision counter and lazily built caches of the derived views.
 #[derive(Default)]
 pub(crate) struct DerivedCache {
+    pub(super) navigation: BTreeMap<String, super::navigation::NavigationProjection>,
     /// Advances on every change to document metadata, membership, or folder placement.
     pub(crate) meta_rev: u64,
     /// Advances on every change to folder rows; keys the sanitized folder forest.

@@ -1,0 +1,477 @@
+//! Visible sidebar rows and their interactions.
+
+use affine_store::directory::DocMode;
+use ui::{
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
+};
+
+use super::{SidebarRow, TreeGroup};
+use crate::{
+    CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, COLLECTION_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt,
+    DesktopPalette, EDGELESS_ICON_SVG, FOLDER_ICON_SVG, JOURNAL_ICON_SVG, PLUS_ICON_SVG,
+    TAG_ICON_SVG, TRASH_ICON_SVG,
+    doc_store::{DesktopDocMeta, DesktopDocStore, DocViews},
+    sidebar::{
+        Popup, SidebarSection, SidebarState, TreeMenu, TreeTarget, add_doc_or_folder, close_drawer,
+        route_row,
+    },
+    split_view::DesktopRoute,
+    workbench::DesktopShellView,
+};
+
+pub(super) fn render_row(
+    row: &SidebarRow,
+    sidebar: &SidebarState,
+    store: &DesktopDocStore,
+    views: &DocViews,
+    active_route: &DesktopRoute,
+    palette: DesktopPalette,
+    cx: &mut Context<DesktopShellView>,
+) -> ui::AnyElement {
+    let presentation = RowPresentation {
+        sidebar,
+        active_route,
+        readonly: store.is_readonly_sqlite(),
+        palette,
+        cx,
+    };
+    match row {
+        SidebarRow::Trash => route_row(
+            "desktop.sidebar.trash",
+            TRASH_ICON_SVG,
+            "Trash",
+            DesktopRoute::Trash,
+            matches!(active_route, DesktopRoute::Trash),
+            palette,
+            cx,
+        )
+        .into_any_element(),
+        SidebarRow::Section(section) => presentation.section(*section).into_any_element(),
+        SidebarRow::Empty(message, depth) => div()
+            .flex()
+            .items_center()
+            .h(px(36.0))
+            .flex_shrink(0.0)
+            .pl(px(indent(*depth)))
+            .when(*depth == 0, |el| el.justify_center())
+            .text_size(px(13.0))
+            .text_color(palette.text_muted)
+            .when(*message == "No tags", |el| {
+                el.gap(px(8.0)).child(icon_view(TAG_ICON_SVG, palette))
+            })
+            .child(*message)
+            .into_any_element(),
+        SidebarRow::Favorite(doc_id) => presentation.document(
+            format!("desktop.sidebar.fav.{doc_id}"),
+            store.get_doc(doc_id).map(|doc| &doc.meta),
+            None,
+            0,
+        ),
+        SidebarRow::FolderDoc {
+            folder_id,
+            doc_id,
+            depth,
+        } => presentation.document(
+            format!("desktop.sidebar.fdoc.{folder_id}.{doc_id}"),
+            store.get_doc(doc_id).map(|doc| &doc.meta),
+            Some(folder_id.clone()),
+            *depth,
+        ),
+        SidebarRow::GroupDoc { group, doc_id } => presentation.document(
+            match group {
+                TreeGroup::Collection(id) => format!("desktop.sidebar.col_doc.{id}.{doc_id}"),
+                TreeGroup::Tag(tag) => format!("desktop.sidebar.tag_doc.{tag}.{doc_id}"),
+            },
+            store.get_doc(doc_id).map(|doc| &doc.meta),
+            None,
+            1,
+        ),
+        SidebarRow::Folder { id, depth } => {
+            let row_id = format!("desktop.sidebar.folder.{id}");
+            let name = views.folders.name(id).unwrap_or_default().to_owned();
+            let expanded = sidebar.expanded_folders.contains(id);
+            let folder = id.clone();
+            let target = TreeTarget::Folder(id.clone());
+            let row = presentation
+                .node(
+                    &row_id,
+                    NodeIcon::Svg(FOLDER_ICON_SVG),
+                    name,
+                    *depth,
+                    Some(expanded),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.sidebar.toggle_folder(&folder);
+                    this.state.sidebar.dismiss_popups();
+                    cx.notify();
+                }));
+            presentation
+                .actions(row, &row_id, target, true)
+                .into_any_element()
+        }
+        SidebarRow::Collection(index) => {
+            let Some(collection) = store.collections.get(*index) else {
+                return div().into_any_element();
+            };
+            let id = collection.id.clone();
+            presentation.group(
+                format!("desktop.sidebar.col.{id}"),
+                NodeIcon::Svg(COLLECTION_ICON_SVG),
+                collection.name.clone(),
+                TreeGroup::Collection(id.clone()),
+                DesktopRoute::Collection(id),
+            )
+        }
+        SidebarRow::Tag(index) => {
+            let Some((tag, color, _)) = views.tags.get(*index) else {
+                return div().into_any_element();
+            };
+            presentation.group(
+                format!("desktop.sidebar.tag.{tag}"),
+                NodeIcon::Dot(*color),
+                views
+                    .tag_labels
+                    .get(tag)
+                    .cloned()
+                    .unwrap_or_else(|| tag.clone()),
+                TreeGroup::Tag(tag.clone()),
+                DesktopRoute::Tag(tag.clone()),
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NodeIcon {
+    Svg(&'static [u8]),
+    Dot(u32),
+}
+
+struct RowPresentation<'a, 'b> {
+    sidebar: &'a SidebarState,
+    active_route: &'a DesktopRoute,
+    readonly: bool,
+    palette: DesktopPalette,
+    cx: &'a Context<'b, DesktopShellView>,
+}
+
+impl RowPresentation<'_, '_> {
+    fn section(&self, section: SidebarSection) -> ui::Stateful<ui::Div> {
+        let (id, label) = match section {
+            SidebarSection::Favorites => ("desktop.sidebar.sec.favorites", "Favorites"),
+            SidebarSection::Folders => ("desktop.sidebar.sec.folders", "Organize"),
+            SidebarSection::Collections => ("desktop.sidebar.sec.collections", "Collections"),
+            SidebarSection::Tags => ("desktop.sidebar.sec.tags", "Tags"),
+            SidebarSection::Others => ("desktop.sidebar.sec.others", "Others"),
+        };
+        let palette = self.palette;
+        let arrow = disclosure(self.sidebar.expanded_sections.contains(&section));
+        let row = div()
+            .id(id)
+            .snapshot(id, Some("desktop.sidebar"))
+            .w_full()
+            .h(px(20.0))
+            .mt(px(4.0))
+            .flex_shrink(0.0)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.text_muted)
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(palette.bg_hover))
+            .child(label)
+            .child(icon_view(arrow, palette).size(px(12.0)))
+            .on_click(self.cx.listener(move |this, _, _, cx| {
+                this.state.sidebar.toggle_section(section);
+                this.state.sidebar.dismiss_popups();
+                cx.notify();
+            }));
+        match section {
+            SidebarSection::Favorites
+            | SidebarSection::Folders
+            | SidebarSection::Tags
+            | SidebarSection::Collections => {
+                self.hover_row(row, id).when(self.show_actions(id), |el| {
+                    el.child(div().flex_1()).child(
+                        self.action_button("add", TreeTarget::Section(section), true)
+                            .snapshot(format!("{id}.add"), Some(id)),
+                    )
+                })
+            }
+            _ => row,
+        }
+    }
+
+    fn document(
+        &self,
+        row_id: String,
+        doc: Option<&DesktopDocMeta>,
+        folder_id: Option<String>,
+        depth: usize,
+    ) -> ui::AnyElement {
+        let Some(doc) = doc else {
+            return div().into_any_element();
+        };
+        let icon = if doc.journal_date.is_some() {
+            JOURNAL_ICON_SVG
+        } else if doc.default_mode == DocMode::Edgeless {
+            EDGELESS_ICON_SVG
+        } else {
+            DOC_ICON_SVG
+        };
+        let doc_id = doc.id.clone();
+        let target = TreeTarget::Doc {
+            id: doc_id.clone(),
+            folder_id,
+        };
+        let row = self
+            .node(
+                &row_id,
+                NodeIcon::Svg(icon),
+                doc.title.clone(),
+                depth,
+                None,
+                matches!(self.active_route, DesktopRoute::Doc(id) if id == &doc_id),
+            )
+            .on_click(self.cx.listener(move |this, _, window, cx| {
+                this.state.open_doc_in_active_pane(&doc_id);
+                close_drawer(&mut this.state.sidebar, window);
+                cx.notify();
+            }));
+        self.actions(row, &row_id, target, false).into_any_element()
+    }
+
+    fn group(
+        &self,
+        row_id: String,
+        icon: NodeIcon,
+        label: String,
+        group: TreeGroup,
+        route: DesktopRoute,
+    ) -> ui::AnyElement {
+        let expanded = self.sidebar.expanded_groups.contains(&group);
+        let palette = self.palette;
+        let disclosure = div()
+            .id("disclosure")
+            .size(px(20.0))
+            .flex_shrink(0.0)
+            .child(self.node_icon(&row_id, icon, Some(expanded)))
+            .on_click(self.cx.listener(move |this, _, _, cx| {
+                if !this.state.sidebar.expanded_groups.remove(&group) {
+                    this.state.sidebar.expanded_groups.insert(group.clone());
+                }
+                this.state.sidebar.dismiss_popups();
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        let target = TreeTarget::Group(route.clone());
+        let row = row_shell(row_id.clone().into(), self.active_route == &route, palette)
+            .snapshot(row_id.clone(), Some("desktop.sidebar"))
+            .child(disclosure)
+            .child(title_label(label, palette))
+            .on_click(self.cx.listener(move |this, _, window, cx| {
+                this.state.navigate_active_pane(route.clone());
+                close_drawer(&mut this.state.sidebar, window);
+                cx.notify();
+            }));
+        let row = self.hover_row(row, &row_id);
+        self.actions(row, &row_id, target, false).into_any_element()
+    }
+
+    fn node(
+        &self,
+        id: &str,
+        icon: NodeIcon,
+        label: String,
+        depth: usize,
+        expanded: Option<bool>,
+        active: bool,
+    ) -> ui::Stateful<ui::Div> {
+        let palette = self.palette;
+        let row = row_shell(id.to_owned().into(), active, palette)
+            .snapshot(id, Some("desktop.sidebar"))
+            .pl(px(indent(depth)))
+            .child(self.node_icon(id, icon, expanded))
+            .when(!label.is_empty(), |el| {
+                el.child(title_label(label, palette))
+            });
+        self.hover_row(row, id)
+    }
+
+    fn node_icon(&self, id: &str, icon: NodeIcon, expanded: Option<bool>) -> ui::AnyElement {
+        let palette = self.palette;
+        match (icon, expanded, self.show_actions(id)) {
+            (_, Some(open), true) => icon_view(disclosure(open), palette).into_any_element(),
+            (NodeIcon::Svg(svg), _, _) => icon_view(svg, palette).into_any_element(),
+            (NodeIcon::Dot(color), _, _) => div()
+                .size(px(20.0))
+                .flex_shrink(0.0)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(10.0)).rounded(px(5.0)).bg(ui::rgb(color)))
+                .into_any_element(),
+        }
+    }
+
+    fn show_actions(&self, id: &str) -> bool {
+        self.sidebar.hovered_row.as_deref() == Some(id)
+    }
+
+    fn hover_row(&self, mut row: ui::Stateful<ui::Div>, id: &str) -> ui::Stateful<ui::Div> {
+        let row_id = ui::SharedString::from(id.to_owned());
+        row.interactivity()
+            .on_hover(self.cx.listener(move |this, hover, _, cx| {
+                let current = &mut this.state.sidebar.hovered_row;
+                if *hover && current.as_ref() != Some(&row_id) {
+                    *current = Some(row_id.clone());
+                    cx.notify();
+                } else if !*hover && current.as_ref() == Some(&row_id) {
+                    *current = None;
+                    cx.notify();
+                }
+            }));
+        row
+    }
+
+    fn actions(
+        &self,
+        row: ui::Stateful<ui::Div>,
+        id: &str,
+        target: TreeTarget,
+        add_child: bool,
+    ) -> ui::Stateful<ui::Div> {
+        let menu = target.clone();
+        row.on_mouse_down(
+            MouseButton::Right,
+            self.cx
+                .listener(move |this, event: &ui::MouseDownEvent, _, cx| {
+                    this.state.sidebar.dismiss_popups();
+                    this.state.sidebar.popup =
+                        Some(Popup::Tree(TreeMenu::new(menu.clone(), event.position)));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+        )
+        .when(self.show_actions(id), |el| {
+            el.when(add_child, |el| {
+                el.child(self.action_button("add", target.clone(), true))
+            })
+            .child(self.action_button("more", target, false))
+        })
+    }
+
+    fn action_button(
+        &self,
+        id: &'static str,
+        target: TreeTarget,
+        add: bool,
+    ) -> ui::Stateful<ui::Div> {
+        let palette = self.palette;
+        let disabled = add && self.readonly;
+        let icon = if add {
+            PLUS_ICON_SVG
+        } else {
+            ui_tokens::icons::MORE_HORIZONTAL.svg.as_bytes()
+        };
+        div()
+            .id(id)
+            .flex_shrink(0.0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(22.0))
+            .rounded(px(4.0))
+            .child(icon_view(icon, palette).size(px(14.0)))
+            .when(disabled, |el| el.opacity(0.3))
+            .when(!disabled, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(palette.bg_pill))
+                    .on_click(
+                        self.cx
+                            .listener(move |this, event: &ui::ClickEvent, window, cx| {
+                                this.state.sidebar.dismiss_popups();
+                                if add {
+                                    add_doc_or_folder(this, &target, event.position(), window, cx);
+                                } else {
+                                    this.state.sidebar.popup = Some(Popup::Tree(TreeMenu::new(
+                                        target.clone(),
+                                        event.position(),
+                                    )));
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                    )
+            })
+    }
+}
+
+fn indent(depth: usize) -> f32 {
+    6.0 + depth as f32 * 20.0
+}
+
+fn disclosure(open: bool) -> &'static [u8] {
+    if open {
+        CHEVRON_DOWN_SVG
+    } else {
+        CHEVRON_RIGHT_SVG
+    }
+}
+
+fn icon_view(icon: &'static [u8], palette: DesktopPalette) -> ui::Svg {
+    svg()
+        .data(icon)
+        .size(px(20.0))
+        .flex_shrink(0.0)
+        .text_color(palette.text_secondary)
+}
+
+fn title_label(label: String, palette: DesktopPalette) -> ui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(px(14.0))
+        .text_color(palette.text_primary)
+        .child(if label.is_empty() {
+            "Untitled".to_owned()
+        } else {
+            label
+        })
+}
+
+fn row_shell(id: ui::SharedString, active: bool, palette: DesktopPalette) -> ui::Stateful<ui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .h(px(30.0))
+        .flex_shrink(0.0)
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .overflow_hidden()
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.bg_hover))
+        .when(active, |el| el.bg(palette.bg_hover))
+}
+
+pub(crate) fn nav_row(
+    id: impl Into<ui::SharedString>,
+    icon: &'static [u8],
+    label: impl Into<String>,
+    active: bool,
+    palette: DesktopPalette,
+) -> ui::Stateful<ui::Div> {
+    row_shell(id.into(), active, palette)
+        .child(icon_view(icon, palette))
+        .child(title_label(label.into(), palette))
+}

@@ -886,11 +886,30 @@ mod tests {
                 assert!(read_body(&peer).starts_with(BODY));
             }
             hw.simulate_click(switch);
+            hw.request_frame();
+            platform.run_until_parked();
+            let local_workspace = app.update(|cx| {
+                window
+                    .update(cx, |shell, w, _| {
+                        assert_eq!(shell.state.store.active_workspace().id, SPACE);
+                        assert!(shell.state.sidebar.workspace_menu_open);
+                        let rect =
+                            w.frame_snapshot().elements["desktop.sidebar.workspace.ws-local-scratch"]
+                                .bounds;
+                        point(
+                            px(rect.x + rect.width / 2.0),
+                            px(rect.y + rect.height / 2.0),
+                        )
+                    })
+                    .unwrap()
+            });
+            hw.simulate_click(local_workspace);
+            hw.request_frame();
             platform.run_until_parked();
             app.update(|cx| {
                 window
                     .update(cx, |shell, _, _| {
-                        assert_ne!(shell.state.store.active_workspace().id, SPACE)
+                        assert_eq!(shell.state.store.active_workspace().id, "ws-local-scratch")
                     })
                     .unwrap()
             });

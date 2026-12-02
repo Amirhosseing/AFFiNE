@@ -1,0 +1,266 @@
+use std::rc::Rc;
+
+use ui::{
+    AnyWindowHandle, AppContext, Application, ApplicationHandle, Bounds, Context, HeadlessPlatform,
+    HeadlessWindow, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, Window, WindowBounds, WindowHandle,
+    WindowOptions, point, px, size,
+};
+use ui_tokens::ThemeMode;
+
+use crate::{DesktopAppState, DesktopShellView, doc_store::LocalUpdates, register_desktop_fonts};
+
+struct TestShell {
+    app: ApplicationHandle,
+    handle: WindowHandle<DesktopShellView>,
+    window: HeadlessWindow,
+    platform: Rc<HeadlessPlatform>,
+    storage: Rc<LocalUpdates>,
+}
+
+impl TestShell {
+    fn new() -> Self {
+        let storage = Rc::new(LocalUpdates::default());
+        let (state, sessions) =
+            DesktopAppState::open_local(&storage.0.borrow(), ThemeMode::Light, "2026-12-02", 123)
+                .expect("local workspace");
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            register_desktop_fonts(cx).expect("desktop fonts");
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(1280.0), px(800.0)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut view = DesktopShellView::new(state, cx);
+                        view.bind_local_workspaces(sessions, storage.clone(), 123, cx);
+                        view
+                    })
+                },
+            )
+            .expect("desktop window")
+        });
+        let window = platform.windows().remove(0);
+        let shell = Self {
+            app,
+            handle,
+            window,
+            platform,
+            storage,
+        };
+        shell.frame();
+        shell
+    }
+
+    fn frame(&self) {
+        self.window.request_frame();
+        self.platform.run_until_parked();
+    }
+
+    fn shell<T>(
+        &self,
+        f: impl FnOnce(&mut DesktopShellView, &mut Window, &mut Context<DesktopShellView>) -> T,
+    ) -> T {
+        self.app
+            .update(|cx| self.handle.update(cx, f).expect("desktop shell"))
+    }
+
+    fn center(&self, id: &str) -> Point<Pixels> {
+        self.shell(|_, window, _| {
+            let area = window.frame_snapshot().elements[id].bounds;
+            point(
+                px(area.x + area.width / 2.0),
+                px(area.y + area.height / 2.0),
+            )
+        })
+    }
+
+    fn click(&self, id: &str) {
+        self.window.simulate_click(self.center(id));
+        self.frame();
+    }
+
+    fn hover(&self, id: &str) {
+        self.window
+            .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: self.center(id),
+                pressed_button: None,
+                modifiers: Default::default(),
+            }));
+        self.frame();
+    }
+
+    fn right_click(&self, id: &str) {
+        let position = self.center(id);
+        self.hover(id);
+        self.window
+            .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button: MouseButton::Right,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }));
+        self.window
+            .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button: MouseButton::Right,
+                modifiers: Default::default(),
+                click_count: 1,
+            }));
+        self.frame();
+    }
+
+    fn key(&self, key: &'static str) {
+        self.app.update(|cx| {
+            AnyWindowHandle::from(self.handle)
+                .update(cx, |_, window, cx| {
+                    window.dispatch_keystroke(Keystroke::parse(key).expect("keystroke"), cx);
+                })
+                .expect("desktop window");
+        });
+        self.frame();
+    }
+
+    fn input<T>(&self, f: impl FnOnce(&mut PlatformInputHandler) -> T) -> T {
+        let mut window = self.window.clone();
+        let mut handler = window.take_input_handler().expect("sidebar name input");
+        let out = f(&mut handler);
+        window.set_input_handler(handler);
+        self.frame();
+        out
+    }
+
+    fn open_tag_input(&self) {
+        self.hover("desktop.sidebar.sec.tags");
+        self.click("desktop.sidebar.sec.tags.add");
+    }
+
+    fn name_is_open(&self) -> bool {
+        self.shell(|_, window, _| {
+            window
+                .frame_snapshot()
+                .elements
+                .contains_key("desktop.sidebar.rename")
+        })
+    }
+
+    fn reopen(&self) -> DesktopAppState {
+        self.shell(|view, _, _| view.save_local_workspaces());
+        DesktopAppState::open_local(
+            &self.storage.0.borrow(),
+            ThemeMode::Light,
+            "2026-12-02",
+            321,
+        )
+        .expect("cold reopen of the persisted workspace")
+        .0
+    }
+}
+
+#[test]
+fn sidebar_new_tag_saves_caret_insertions_and_clipboard_edits() {
+    let app = TestShell::new();
+    app.open_tag_input();
+    for key in [
+        "a", "b", "left", "shift-x", "ctrl-a", "ctrl-c", "ctrl-x", "ctrl-v", "enter",
+    ] {
+        app.key(key);
+    }
+    assert!(!app.name_is_open());
+    let reopened = app.reopen();
+    assert!(
+        reopened
+            .store
+            .tag_colors
+            .keys()
+            .any(|id| reopened.store.tag_label(id) == "aXb")
+    );
+}
+
+#[test]
+fn sidebar_new_tag_handles_ime_before_submitting() {
+    let app = TestShell::new();
+    app.open_tag_input();
+    app.key("a");
+    app.input(|handler| handler.replace_and_mark_text_in_range(None, "zhong", Some(5..5)));
+    app.key("escape");
+    assert!(app.name_is_open());
+    app.input(|handler| {
+        assert_eq!(handler.marked_text_range(), None);
+        assert_eq!(
+            handler.text_for_range(0..10, &mut None).as_deref(),
+            Some("a")
+        );
+        handler.replace_and_mark_text_in_range(None, "中文", Some(2..2));
+    });
+    app.key("enter");
+    assert!(app.name_is_open());
+    app.input(|handler| {
+        assert_eq!(handler.marked_text_range(), Some(1..3));
+        handler.replace_text_in_range(None, "中文");
+    });
+    app.key("enter");
+    assert!(!app.name_is_open());
+    let reopened = app.reopen();
+    assert!(
+        reopened
+            .store
+            .tag_colors
+            .keys()
+            .any(|id| reopened.store.tag_label(id) == "a中文")
+    );
+}
+
+#[test]
+fn sidebar_document_rename_accepts_platform_text_after_right_click() {
+    let app = TestShell::new();
+    let doc_id = app.shell(|view, _, _| view.state().store.favorite_docs()[0].id.clone());
+    app.right_click(&format!("desktop.sidebar.fav.{doc_id}"));
+    app.click("Rename");
+    app.input(|handler| handler.replace_text_in_range(None, "中文标题"));
+    app.key("enter");
+    assert!(!app.name_is_open());
+    assert_eq!(
+        app.reopen()
+            .store
+            .get_doc(&doc_id)
+            .expect("persisted document")
+            .meta
+            .title,
+        "中文标题",
+    );
+}
+
+#[test]
+fn sidebar_workspace_and_document_menus_close_on_a_topbar_click() {
+    let app = TestShell::new();
+    for (trigger, panel) in [
+        (
+            "desktop.sidebar.workspace_switcher",
+            "desktop.sidebar.workspace_menu",
+        ),
+        (
+            "desktop.sidebar.new_doc_options",
+            "desktop.sidebar.new_doc_menu",
+        ),
+    ] {
+        let is_open =
+            || app.shell(|_, window, _| window.frame_snapshot().elements.contains_key(panel));
+        app.click(trigger);
+        assert!(is_open());
+        app.click(trigger);
+        assert!(!is_open(), "pressing the trigger again closes its menu");
+        app.click(trigger);
+        assert!(is_open());
+        app.window.simulate_click(point(px(600.0), px(24.0)));
+        app.frame();
+        assert!(!is_open(), "clicking the top bar closes the menu");
+    }
+}

@@ -6,6 +6,7 @@ pub use root_doc::{
     CreatePageOutcome, PageIdSource, PageMetaEntry, RemoteRootApply, WorkspaceRootDoc,
     derive_page_id_for_op, rotate_doc_session_client_if_required,
 };
+pub use share_destinations::{CollectionFilter, NavigationEdit, WorkspaceCollection, WorkspaceTag};
 pub use tables::{
     DELETED_FLAG_KEY, DocCustomPropertyInfoRow, DocIntegrationRefRow, DocPropertiesRow,
     ExplorerIconRow, FavoriteRow, FolderRow, PinnedCollectionRow, SettingsRow,
@@ -121,6 +122,19 @@ impl WorkspaceDb {
     /// Apply a remote update to the root document without enqueuing it in `pending_updates`.
     pub fn apply_remote_root_update(&mut self, bytes: &[u8]) -> StoreResult<RemoteRootApply> {
         self.root.apply_remote_update(bytes)
+    }
+
+    /// Apply a tag or collection edit and record the root update for persistence.
+    pub fn edit_navigation(
+        &mut self,
+        edit: &NavigationEdit,
+        now_ms: i64,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let update = self.root.edit_workspace_navigation(edit, now_ms)?;
+        if let Some(bytes) = &update {
+            self.record_update(self.space_id.clone(), bytes.clone());
+        }
+        Ok(update)
     }
 
     /// Explicitly initialize `meta.pages = []` for a new local workspace and record the update.

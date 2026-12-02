@@ -89,6 +89,7 @@ impl DesktopDocStore {
     /// Make `writer` the single durable writer of its workspace.
     pub fn bind_writer(&mut self, writer: SessionWriter) {
         self.writer = Some(writer);
+        self.load_connected_navigation();
     }
 
     /// Detach the connected session. Later edits stay in memory only.
