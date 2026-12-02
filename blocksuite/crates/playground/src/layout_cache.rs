@@ -272,8 +272,8 @@ impl PlaygroundView {
         for source_id in referenced {
             if let Some(bytes) = self.state.blobs.get(&source_id) {
                 // Decoded once; a blob that is no image stays unavailable.
-                if !self.images.contains_key(&source_id)
-                    || self.blob_fetches.remove(&source_id).is_some()
+                if self.blob_fetches.remove(&source_id).is_some()
+                    || self.images.needs_decode(&source_id)
                 {
                     let slot = decode_image(bytes).map_or(ImageSlot::Unavailable, ImageSlot::Ready);
                     self.images.insert(source_id, slot);
@@ -290,10 +290,7 @@ impl PlaygroundView {
                     },
                 );
                 room.link.send(RoomCommand::FetchBlob(source_id));
-            } else if self.room.is_none()
-                && !matches!(self.images.get(&source_id), Some(ImageSlot::Unavailable))
-            {
-                self.images.insert(source_id, ImageSlot::Unavailable);
+            } else if self.room.is_none() && self.images.mark_missing(source_id) {
                 self.env_rev += 1;
             }
         }

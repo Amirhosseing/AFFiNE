@@ -129,7 +129,6 @@ impl DesktopDocStore {
             populate_note_and_surface_ids(entry, &snap);
             if let Some(root) = &snap.root
                 && let BlockContent::Page { title } = &root.content
-                && !title.plain.trim().is_empty()
                 && entry.meta.title != title.plain
             {
                 entry.meta.title = title.plain.clone();

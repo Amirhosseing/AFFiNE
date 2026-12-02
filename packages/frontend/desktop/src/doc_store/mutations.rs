@@ -5,7 +5,10 @@
 //! first and the store projects the session result.
 
 use affine_client::{ClientError, EditorDocMode, LinkGraph};
-use affine_store::directory::{CreateDocId, CreateDocRequest, DocId, DocMode};
+use affine_store::{
+    directory::{CreateDocId, CreateDocRequest, DocId, DocMode},
+    workspace_db::derive_page_id_for_op,
+};
 use blocksuite_playground_doc::{
     read::BlockContent,
     refs::{DocRefEdge, OutboundRefKind},
@@ -62,9 +65,29 @@ impl DesktopDocStore {
         journal_date: Option<String>,
         now_ms: i64,
     ) -> String {
-        let title = title.into();
+        self.create_doc_with_intent(title.into(), mode, journal_date, now_ms, None)
+    }
+
+    pub(crate) fn create_linked_doc(
+        &mut self,
+        title: String,
+        mode: DocMode,
+        now_ms: i64,
+        intent_id: &str,
+    ) -> String {
+        self.create_doc_with_intent(title, mode, None, now_ms, Some(intent_id))
+    }
+
+    fn create_doc_with_intent(
+        &mut self,
+        title: String,
+        mode: DocMode,
+        journal_date: Option<String>,
+        now_ms: i64,
+        intent_id: Option<&str>,
+    ) -> String {
         let Some((id, session, note_id, surface_id)) =
-            self.new_doc_session(&title, mode, journal_date.as_deref(), now_ms)
+            self.new_doc_session(&title, mode, journal_date.as_deref(), now_ms, intent_id)
         else {
             return String::new();
         };
@@ -128,6 +151,7 @@ impl DesktopDocStore {
         mode: DocMode,
         journal_date: Option<&str>,
         now_ms: i64,
+        intent_id: Option<&str>,
     ) -> Option<(String, PageDocSession, String, String)> {
         let client_id = try_random_client_id().ok()?;
         let editor_mode = match mode {
@@ -135,7 +159,7 @@ impl DesktopDocStore {
             DocMode::Edgeless => EditorDocMode::Edgeless,
         };
         let created = self.with_session(now_ms, |s| {
-            let (summary, pending) = s.create_document(title, editor_mode, None, now_ms)?;
+            let (summary, pending) = s.create_document(title, editor_mode, intent_id, now_ms)?;
             s.enqueue_pending_persist_updates(pending);
             let id = summary.id.as_str().to_owned();
             if let Some(date) = journal_date {
@@ -157,8 +181,12 @@ impl DesktopDocStore {
             }
             Some(Err(_)) => None,
             None => {
-                self.next_seq += 1;
-                let id = format!("doc-{}", self.next_seq);
+                let id = if let Some(intent) = intent_id {
+                    derive_page_id_for_op(&self.active_workspace().id, intent)
+                } else {
+                    self.next_seq += 1;
+                    format!("doc-{}", self.next_seq)
+                };
                 let (session, note_id, surface_id) =
                     build_basic_doc_session(&id, title, now_ms as u64, client_id)?;
                 Some((id, session, note_id, surface_id))

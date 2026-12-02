@@ -80,7 +80,7 @@ pub(crate) fn build_basic_doc_session(
         &format!("p-init-{doc_id}"),
         BlockSpec::Paragraph {
             paragraph_type: ParagraphType::Text,
-            text: format!("{title} — live collaborative Page & Edgeless document."),
+            text: String::new(),
         },
         Some(&note_id),
         None,

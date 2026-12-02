@@ -6,7 +6,7 @@ use blocksuite_playground_doc::{
     schema::{BlockSpec, ConnectorEndpointSpec, ListType, ParagraphType, SurfaceElementSpec},
     session::PageDocSession,
 };
-use y_octo::Any;
+use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
 use crate::doc_store::{
     DesktopCollection, DesktopDocMeta, DesktopDocStore, DesktopWorkspace, WorkspaceKind,
@@ -232,14 +232,44 @@ impl DesktopDocStore {
             "q-1",
             BlockSpec::Paragraph {
                 paragraph_type: ParagraphType::Quote,
-                text: "Reference: @Offline Sync Protocol v1 and @Release Spatial Board".into(),
+                text: String::new(),
             },
             Some("note-arch"),
             None,
             19,
         )?;
 
-        seed_surface_diagram(&mut s, "surface-arch", 20);
+        let text = |text: &str| TextDeltaOp::Insert {
+            insert: TextInsert::Text(text.into()),
+            format: None,
+        };
+        let reference = |page_id: &str| TextDeltaOp::Insert {
+            insert: TextInsert::Text(" ".into()),
+            format: Some(TextAttributes::from([(
+                "reference".into(),
+                Any::Object(Box::new(
+                    [
+                        ("type".into(), Any::String("LinkedPage".into())),
+                        ("pageId".into(), Any::String(page_id.into())),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )),
+            )])),
+        };
+        s.apply_text_delta(
+            "q-1",
+            "prop:text",
+            &[
+                text("Reference: "),
+                reference("doc-sync"),
+                text(" and "),
+                reference("doc-board"),
+            ],
+            20,
+        )?;
+
+        seed_surface_diagram(&mut s, "surface-arch", 21);
 
         self.register_seeded(
             DesktopDocMeta {

@@ -206,6 +206,7 @@ pub fn wasm_desktop_main(
     blocksuite_editor::theme::check_web_fonts()
         .map_err(|err| wasm_bindgen::JsError::new(&format!("{err:#}")))?;
 
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(now_ms));
     let options = WebDesktopMountOptions {
         theme: if dark {
             ThemeMode::Dark
@@ -215,7 +216,12 @@ pub fn wasm_desktop_main(
         initial_workspace_id: workspace_id,
         initial_doc_id: doc_id,
         split_view,
-        ..WebDesktopMountOptions::default()
+        today_date: format!(
+            "{:04}-{:02}-{:02}",
+            date.get_full_year(),
+            date.get_month() + 1,
+            date.get_date(),
+        ),
     };
     let now_ms = now_ms as i64;
     let stored = store

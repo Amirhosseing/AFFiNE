@@ -590,6 +590,16 @@ impl PlaygroundView {
             }
             self.switch_active_page(page_id, window, true, cx);
             true
+        } else if self.hide_chrome
+            && self
+                .doc_directory()
+                .doc_preview(&crate::directory::EditorDocId::new(page_id))
+                .is_some()
+            && let Some(open) = &mut self.on_active_doc_changed
+        {
+            open(page_id);
+            cx.notify();
+            true
         } else {
             self.show_timed_context_toast("Linked document not found in this workspace.", cx);
             cx.notify();

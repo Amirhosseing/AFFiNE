@@ -1,8 +1,9 @@
 //! Secondary desktop views: scrollable document list routes (`All Docs`, `Favorites`,
 //! `Journals`, `Folder`, `Collection`, `Tag`), `Trash` management, and right `DocInfo / Outline` panel.
 
+use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollEvent,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollEvent,
     StatefulInteractiveElement, Styled, div, px, svg,
 };
 use ui_tokens::FONT_SANS;
@@ -427,6 +428,60 @@ pub(crate) fn render_trash_view(
         )
 }
 
+const INSPECTOR_INSET: f32 = 14.0;
+const INSPECTOR_GAP: f32 = 12.0;
+const INSPECTOR_TAB_HEIGHT: f32 = 26.0;
+const INSPECTOR_TAB_INSET: f32 = 3.0;
+const OUTLINE_ROW_HEIGHT: f32 = 26.0;
+const OUTLINE_ROW_GAP: f32 = 8.0;
+
+struct OutlineList {
+    id: ui::SharedString,
+    rows: Vec<AnyElement>,
+}
+
+impl ui::RenderOnce for OutlineList {
+    fn render(self, window: &mut ui::Window, app: &mut ui::App) -> impl IntoElement {
+        let height = (f32::from(window.viewport_size().height)
+            - 2.0 * (INSPECTOR_INSET + INSPECTOR_TAB_INSET)
+            - INSPECTOR_TAB_HEIGHT
+            - INSPECTOR_GAP)
+            .max(0.0);
+        let content_height =
+            self.rows.len() as f32 * (OUTLINE_ROW_HEIGHT + OUTLINE_ROW_GAP) - OUTLINE_ROW_GAP;
+        let max_scroll = (content_height - height).max(0.0);
+        let scroll = window.use_keyed_state(self.id.clone(), app, |_, _| 0.0_f32);
+        let offset = scroll.read(app).clamp(0.0, max_scroll);
+        div()
+            .id(self.id)
+            .relative()
+            .h(px(height))
+            .w_full()
+            .overflow_hidden()
+            .on_scroll(move |event: &ScrollEvent, _, app| {
+                let (_, dy) = wheel_delta(event, height);
+                scroll.update(app, |offset, cx| {
+                    let mut axis = ScrollAxis::new(*offset, max_scroll);
+                    if axis.apply(dy) {
+                        *offset = axis.offset;
+                        cx.notify();
+                    }
+                });
+                app.stop_propagation();
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-offset))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(OUTLINE_ROW_GAP))
+                    .children(self.rows),
+            )
+    }
+}
+
 /// Render the right docked Document Info & Outline (TOC) inspector side panel.
 pub(crate) fn render_doc_inspector(
     tab: DocInspectorTab,
@@ -453,12 +508,31 @@ pub(crate) fn render_doc_inspector(
                         .child("No headings in this document."),
                 );
             } else {
+                let mut rows = Vec::with_capacity(headings.len());
                 for h in headings {
+                    let doc_id = id.to_owned();
+                    let workspace_id = store.active_workspace().id.clone();
+                    let block_id = h.block_id.clone();
                     let indent = (h.level.saturating_sub(1) as f32) * 12.0;
-                    body = body.child(
+                    rows.push(
                         div()
+                            .id(ui::SharedString::from(format!(
+                                "desktop.inspector.heading.{}",
+                                h.block_id
+                            )))
+                            .snapshot(
+                                format_args!("desktop.inspector.heading.{}", h.block_id),
+                                Some("desktop.inspector"),
+                            )
+                            .h(px(OUTLINE_ROW_HEIGHT))
+                            .flex_shrink(0.0)
+                            .flex()
+                            .items_center()
                             .pl(px(indent))
-                            .py(px(3.0))
+                            .truncate()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.bg_hover))
                             .text_size(px(12.5))
                             .font_weight(if h.level == 1 {
                                 FontWeight::MEDIUM
@@ -466,9 +540,41 @@ pub(crate) fn render_doc_inspector(
                                 FontWeight::NORMAL
                             })
                             .text_color(palette.text_primary)
-                            .child(h.text),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let pane = this.state.split.active();
+                                if pane.active_route().doc_id() != Some(doc_id.as_str())
+                                    || this.state.store.active_workspace().id != workspace_id
+                                {
+                                    return;
+                                }
+                                let origin = this
+                                    .editor_host()
+                                    .workspace_origins
+                                    .get(&workspace_id)
+                                    .cloned()
+                                    .unwrap_or_else(playground::default_block_link_origin);
+                                this.open_block_link(
+                                    playground::BlockLink {
+                                        origin,
+                                        workspace_id: workspace_id.clone(),
+                                        doc_id: doc_id.clone(),
+                                        block_id: block_id.clone(),
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(h.text)
+                            .into_any_element(),
                     );
                 }
+                body = body.child(ui::ViewElement::new(OutlineList {
+                    id: format!(
+                        "desktop.inspector.outline.{}.{id}",
+                        store.active_workspace().id
+                    )
+                    .into(),
+                    rows,
+                }));
             }
         }
         (DocInspectorTab::Info, Some(id)) => {
@@ -544,15 +650,15 @@ pub(crate) fn render_doc_inspector(
         .font_family(FONT_SANS)
         .flex()
         .flex_col()
-        .p(px(14.0))
-        .gap(px(12.0))
+        .p(px(INSPECTOR_INSET))
+        .gap(px(INSPECTOR_GAP))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .p(px(3.0))
+                .p(px(INSPECTOR_TAB_INSET))
                 .rounded(px(8.0))
                 .bg(palette.bg_pill)
                 .child(inspector_tab_btn(
@@ -586,7 +692,7 @@ fn inspector_tab_btn(
     div()
         .id(id)
         .flex_1()
-        .h(px(26.0))
+        .h(px(INSPECTOR_TAB_HEIGHT))
         .rounded(px(6.0))
         .bg(if active {
             palette.bg_elevated

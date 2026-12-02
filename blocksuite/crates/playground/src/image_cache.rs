@@ -97,6 +97,7 @@ fn web_download(_: &DownloadedBlob) -> bool {
 #[derive(Default)]
 pub(crate) struct ImageStore {
     slots: HashMap<String, ImageSlot>,
+    missing_bytes: BTreeSet<String>,
     access_gen: HashMap<String, u64>,
     gen_counter: u64,
     pending_dropped: HashMap<ImageId, Arc<RenderImage>>,
@@ -147,6 +148,7 @@ impl ImageStore {
     /// Insert or replace an image slot, queueing any superseded decoded [`RenderImage`]
     /// for cross-frame GPU atlas reclamation.
     pub(crate) fn insert(&mut self, source_id: String, slot: ImageSlot) {
+        self.missing_bytes.remove(&source_id);
         self.gen_counter = self.gen_counter.wrapping_add(1);
         self.access_gen.insert(source_id.clone(), self.gen_counter);
         let new_id = match &slot {
@@ -160,8 +162,23 @@ impl ImageStore {
         }
     }
 
+    /// Mark a source with no bytes yet, so an arrival can replace its error placeholder.
+    pub(crate) fn mark_missing(&mut self, source_id: String) -> bool {
+        if self.missing_bytes.contains(&source_id) {
+            return false;
+        }
+        self.insert(source_id.clone(), ImageSlot::Unavailable);
+        self.missing_bytes.insert(source_id);
+        true
+    }
+
+    pub(crate) fn needs_decode(&self, source_id: &str) -> bool {
+        !self.slots.contains_key(source_id) || self.missing_bytes.contains(source_id)
+    }
+
     /// Remove one image slot by `source_id`, queueing any decoded [`RenderImage`] for GPU reclamation.
     pub(crate) fn remove(&mut self, source_id: &str) {
+        self.missing_bytes.remove(source_id);
         self.access_gen.remove(source_id);
         if let Some(ImageSlot::Ready(old)) = self.slots.remove(source_id) {
             self.queue_retired(old);
@@ -181,6 +198,7 @@ impl ImageStore {
         for img in retired {
             self.queue_retired(img);
         }
+        self.missing_bytes.clear();
         self.access_gen.clear();
     }
 
