@@ -1701,6 +1701,19 @@ struct IosHostS3SmokeTest {
       requireS3(sqlite3_exec(rawDb, "PRAGMA wal_checkpoint(FULL);", nil, nil, nil) == SQLITE_OK, "0.27.5 seed WAL checkpoint")
     }
 
+    // Keep an unmigrated copy of the 0.27.5 seed for the fail-closed timeout check in step 2b.
+    let failClosedDocs = FileManager.default.temporaryDirectory
+      .appendingPathComponent("affine-ios-0275-fail-closed-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: failClosedDocs, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: failClosedDocs) }
+    try FileManager.default.copyItem(
+      at: tmpDocs.appendingPathComponent("workspaces", isDirectory: true),
+      to: failClosedDocs.appendingPathComponent("workspaces", isDirectory: true)
+    )
+    let failClosedDbFile = failClosedDocs
+      .appendingPathComponent("workspaces/workspace/local/ws-0275-drill.db")
+    let failClosedSeedBytes = try Data(contentsOf: failClosedDbFile)
+
     let probeHostWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
     probeHostWindow.rootViewController = UIViewController()
     probeHostWindow.makeKeyAndVisible()
@@ -1708,41 +1721,6 @@ struct IosHostS3SmokeTest {
 
     func reportWebViewStep(_ step: String) {
       smokeLog("iOS smoke [7/7]: \(step)")
-    }
-
-    // 1b) Deterministic fail-closed probe timeout test (0ms wall-clock via injected timeoutScheduler):
-    //     when LegacyLocalStorageProbe fails/times out, HostBootstrapCoordinator MUST fail closed
-    //     (`imported == false`, `canCreateDefaultWorkspace == false`, zero SQLite mounts or deletions)
-    //     and remain retryable on next launch.
-    do {
-      let failingProbe = LegacyLocalStorageProbe(
-        timeoutScheduler: { _, onTimeout in
-          onTimeout()
-          return {}
-        },
-        hostWindowProvider: { probeHostWindow }
-      )
-      let failClosedCoord = HostBootstrapCoordinator(documentsDirectory: tmpDocs, probe: failingProbe)
-      var sawTimeout = false
-      do {
-        _ = try await failClosedCoord.bootstrapFromLegacyStorage()
-      } catch let err as LegacyLocalStorageProbeError where err == .timedOut {
-        sawTimeout = true
-      }
-      requireS3(sawTimeout, "Deterministic probe timeout must throw LegacyLocalStorageProbeError.timedOut")
-      requireS3(
-        !failClosedCoord.imported
-          && !failClosedCoord.canCreateDefaultWorkspace
-          && failClosedCoord.mountedWorkspacesSnapshot().isEmpty
-          && failClosedCoord.allowlistedLocalIds.isEmpty
-          && failClosedCoord.lastSnapshot == nil
-          && FileManager.default.fileExists(atPath: dbFile.path),
-        "Timed-out LegacyLocalStorageProbe must fail closed with imported=false, canCreateDefaultWorkspace=false, zero mounts, and untouched legacy DB"
-      )
-      requireS3(
-        probeHostWindow.subviews.allSatisfy { !($0 is WKWebView) },
-        "LegacyLocalStorageProbe.finish() must detach hidden WKWebView from host window even on timeout"
-      )
     }
 
     reportWebViewStep("write the legacy localStorage fixture")
@@ -1795,6 +1773,43 @@ struct IosHostS3SmokeTest {
     )
     requireS3(editBytes != nil && !editBytes!.isEmpty, "in-place SQLite edit on seeded 0.27.5 block must emit CRDT update")
     requireS3(coordinator.checkpointAllPassive(), "PASSIVE WAL checkpoint must succeed")
+
+    // 2b) Deterministic fail-closed probe timeout test (0ms wall-clock via injected timeoutScheduler):
+    //     when LegacyLocalStorageProbe fails/times out, HostBootstrapCoordinator MUST fail closed
+    //     (`imported == false`, `canCreateDefaultWorkspace == false`, zero SQLite mounts or deletions)
+    //     and remain retryable on next launch. It runs after the real probe so that the first
+    //     `WKWebView` of the process completes the cold WebContent handshake without a teardown,
+    //     and it uses its own unmigrated Documents copy.
+    do {
+      let failingProbe = LegacyLocalStorageProbe(
+        timeoutScheduler: { _, onTimeout in
+          onTimeout()
+          return {}
+        },
+        hostWindowProvider: { probeHostWindow }
+      )
+      let failClosedCoord = HostBootstrapCoordinator(documentsDirectory: failClosedDocs, probe: failingProbe)
+      var sawTimeout = false
+      do {
+        _ = try await failClosedCoord.bootstrapFromLegacyStorage()
+      } catch let err as LegacyLocalStorageProbeError where err == .timedOut {
+        sawTimeout = true
+      }
+      requireS3(sawTimeout, "Deterministic probe timeout must throw LegacyLocalStorageProbeError.timedOut")
+      requireS3(
+        !failClosedCoord.imported
+          && !failClosedCoord.canCreateDefaultWorkspace
+          && failClosedCoord.mountedWorkspacesSnapshot().isEmpty
+          && failClosedCoord.allowlistedLocalIds.isEmpty
+          && failClosedCoord.lastSnapshot == nil
+          && (try? Data(contentsOf: failClosedDbFile)) == failClosedSeedBytes,
+        "Timed-out LegacyLocalStorageProbe must fail closed with imported=false, canCreateDefaultWorkspace=false, zero mounts, and untouched legacy DB"
+      )
+      requireS3(
+        probeHostWindow.subviews.allSatisfy { !($0 is WKWebView) },
+        "LegacyLocalStorageProbe.finish() must detach hidden WKWebView from host window even on timeout"
+      )
+    }
 
     // 3) Add a new local workspace & plan rollback write-back -> write back to real WKWebView.
     try coordinator.applyLocalWorkspaceAllowlist(["ws-0275-drill", "ws-0275-added"])
