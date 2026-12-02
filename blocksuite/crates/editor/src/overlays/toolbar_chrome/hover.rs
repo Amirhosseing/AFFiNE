@@ -7,12 +7,21 @@ use crate::{
     overlays::{OverlayScene, Overlays, TableAddDragKind, TableHoverState},
 };
 
-fn table_add_zone(
+struct TableAddZones {
+    left: f32,
+    right: f32,
+    bottom: f32,
+    vis_top: f32,
+    vis_bottom: f32,
+    right_fits: bool,
+    bottom_fits: bool,
+}
+
+fn table_add_zones(
     block: &FlowBlock,
     scroll_x: f32,
     scene: &OverlayScene<'_>,
-    pointer: (f32, f32),
-) -> Option<TableAddDragKind> {
+) -> Option<TableAddZones> {
     let (min_x, min_y, max_r, max_b) = block.body.table_cells.iter().fold(
         (f32::INFINITY, f32::INFINITY, 0.0_f32, 0.0_f32),
         |(lx, ty, mr, mb), c| {
@@ -38,36 +47,39 @@ fn table_add_zone(
     if table_screen_bottom < 0.0 || table_screen_top > viewport_height {
         return None;
     }
-    let vis_top = table_screen_top.max(0.0).ceil();
-    let vis_bottom = table_screen_bottom.min(viewport_height).floor();
-    let table_vis_h = (vis_bottom - vis_top).max(0.0);
-    let table_vis_w = (table_screen_right - table_screen_left).max(0.0);
+    Some(TableAddZones {
+        left: table_screen_left,
+        right: table_screen_right,
+        bottom: table_screen_bottom,
+        vis_top: table_screen_top.max(0.0).ceil(),
+        vis_bottom: table_screen_bottom.min(viewport_height).floor(),
+        right_fits: table_screen_right + 18.0 <= viewport_width,
+        bottom_fits: table_screen_bottom + 18.0 <= viewport_height,
+    })
+}
 
-    let (x, y) = pointer;
-    let near_right = (table_screen_right - 12.0..=table_screen_right + 20.0).contains(&x);
-    let near_bottom = (table_screen_bottom - 12.0..=table_screen_bottom + 20.0).contains(&y);
-    match (near_right, near_bottom) {
-        (true, true)
-            if table_screen_right + 18.0 <= viewport_width
-                && table_screen_bottom + 18.0 <= viewport_height =>
-        {
-            Some(TableAddDragKind::Both)
+impl TableAddZones {
+    fn at(&self, (x, y): (f32, f32)) -> Option<TableAddDragKind> {
+        let near_right = (self.right - 12.0..=self.right + 20.0).contains(&x);
+        let near_bottom = (self.bottom - 12.0..=self.bottom + 20.0).contains(&y);
+        match (near_right, near_bottom) {
+            (true, true) if self.right_fits && self.bottom_fits => Some(TableAddDragKind::Both),
+            (true, false)
+                if self.vis_bottom > self.vis_top
+                    && (self.vis_top..=self.vis_bottom).contains(&y)
+                    && self.right_fits =>
+            {
+                Some(TableAddDragKind::Column)
+            }
+            (false, true)
+                if self.right > self.left
+                    && (self.left..=self.right).contains(&x)
+                    && self.bottom_fits =>
+            {
+                Some(TableAddDragKind::Row)
+            }
+            _ => None,
         }
-        (true, false)
-            if (vis_top..=vis_bottom).contains(&y)
-                && table_vis_h > 0.0
-                && table_screen_right + 18.0 <= viewport_width =>
-        {
-            Some(TableAddDragKind::Column)
-        }
-        (false, true)
-            if (table_screen_left..=table_screen_right).contains(&x)
-                && table_vis_w > 0.0
-                && table_screen_bottom + 18.0 <= viewport_height =>
-        {
-            Some(TableAddDragKind::Row)
-        }
-        _ => None,
     }
 }
 
@@ -348,12 +360,13 @@ impl Overlays {
                             da.total_cmp(&dc)
                         })
                     });
-                let new_zone = table_add_zone(b, scroll_x, scene, pointer);
+                let zones = table_add_zones(b, scroll_x, scene);
+                let new_zone = zones.as_ref().and_then(|zones| zones.at(pointer));
                 let prev_zone = if self.table_hover.block_id.as_deref() == Some(b.block_id.as_str())
                 {
                     self.table_hover
                         .pointer
-                        .and_then(|prev| table_add_zone(b, scroll_x, scene, prev))
+                        .and_then(|prev| zones.as_ref()?.at(prev))
                 } else {
                     None
                 };
@@ -502,20 +515,38 @@ mod tests {
             topbar_height: 52.0,
         };
         let mut overlays = Overlays::default();
-        // Enter table cell r1/c1 center (screen x=200, y=180 -> cell y=28).
-        assert!(overlays.sync_hover_affordances(&scene, 200.0, 180.0, 100.0));
-        // Move inside the same cell center: zero redraws.
-        for dx in [1.0_f32, 5.0, 15.0] {
-            assert!(
-                !overlays.sync_hover_affordances(&scene, 200.0 + dx, 180.0, 110.0),
-                "moving inside cell center must not trigger redraw"
+        use TableAddDragKind::{Both, Column, Row};
+
+        let zones = table_add_zones(&layout.blocks[0], 0.0, &scene).expect("table bounds");
+        for (x, y, zone, redraw) in [
+            (200.0, 180.0, None, true),
+            (201.0, 180.0, None, false),
+            (215.0, 180.0, None, false),
+            (295.0, 180.0, Some(Column), true),
+            (298.0, 182.0, Some(Column), false),
+            (298.0, 270.0, Some(Both), true),
+            (296.0, 271.0, Some(Both), false),
+            (200.0, 270.0, Some(Row), true),
+            (205.0, 271.0, Some(Row), false),
+            (200.0, 250.0, None, true),
+            (205.0, 249.0, None, false),
+        ] {
+            assert_eq!(
+                zones.at((x, y - scene.topbar_height)),
+                zone,
+                "at ({x}, {y})"
+            );
+            assert_eq!(
+                overlays.sync_hover_affordances(&scene, x, y, 100.0),
+                redraw,
+                "at ({x}, {y})",
             );
         }
-        // Enter right edge add-column zone (table_screen_right = 300.0, near_right = 288..=320).
-        assert!(overlays.sync_hover_affordances(&scene, 295.0, 180.0, 120.0));
-        // Move within the same add-column zone in the same cell: zero redraws.
-        assert!(!overlays.sync_hover_affordances(&scene, 298.0, 182.0, 130.0));
-        // Move to corner add-both zone (table_screen_bottom = 220.0, near_bottom = 208..=240).
-        assert!(overlays.sync_hover_affordances(&scene, 298.0, 270.0, 140.0));
+        assert!(overlays.sync_hover_affordances(&scene, 700.0, 500.0, 120.0));
+        assert_eq!(overlays.table_hover.block_id, None);
+        assert_eq!(overlays.table_hover.row_id, None);
+        assert_eq!(overlays.table_hover.column_id, None);
+        assert_eq!(overlays.table_hover.pointer, None);
+        assert!(!overlays.sync_hover_affordances(&scene, 701.0, 500.0, 130.0));
     }
 }
