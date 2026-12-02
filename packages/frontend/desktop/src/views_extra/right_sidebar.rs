@@ -1,15 +1,16 @@
 use std::rc::Rc;
 
 use ui::{
-    App, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Stateful, StatefulInteractiveElement, Styled, Window, div, px, svg,
+    App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, px, svg,
 };
-use ui_tokens::{FONT_SANS, icons::BULLETED_LIST};
+use ui_tokens::{DARK_THEME, FONT_SANS, LIGHT_THEME, Rgba, ThemeMode, icons::BULLETED_LIST};
 
 use super::{button, created_at, display_time, max_width, tag_chip, update_tag, vertical_scroll};
 use crate::{
     CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, INFO_ICON_SVG,
-    doc_store::{DesktopDocMeta, DesktopDocStore},
+    doc_store::{DesktopDocMeta, DesktopDocStore, OutlineHeading},
     workbench::{DesktopShellView, DocInspectorTab},
 };
 
@@ -25,69 +26,12 @@ pub(crate) fn render_doc_inspector(
     let mut body = div().flex().flex_col().gap(px(10.0)).w_full();
     match (tab, doc_id) {
         (DocInspectorTab::Outline, Some(id)) => {
-            body = body.child(section_title("Table of Contents", palette));
-            let headings = store.outline_headings(id);
-            if headings.is_empty() {
-                body = body.child(div().text_color(palette.text_muted).child("No headings"));
-            } else {
-                let mut rows = Vec::with_capacity(headings.len());
-                for h in headings {
-                    let doc_id = id.to_owned();
-                    let workspace_id = store.active_workspace().id.clone();
-                    let block_id = h.block_id.clone();
-                    let indent = (h.level.saturating_sub(1) as f32) * 12.0;
-                    rows.push(
-                        div()
-                            .id(format!("desktop.inspector.heading.{block_id}"))
-                            .snapshot(
-                                format_args!("desktop.inspector.heading.{block_id}"),
-                                Some("desktop.inspector"),
-                            )
-                            .h(px(28.0))
-                            .flex_shrink(0.0)
-                            .flex()
-                            .items_center()
-                            .pl(px(indent))
-                            .truncate()
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(palette.bg_hover))
-                            .text_size(px(12.5))
-                            .font_weight(if h.level == 1 {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(palette.text_primary)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let pane = this.state.split.active();
-                                if pane.active_route().doc_id() != Some(doc_id.as_str())
-                                    || this.state.store.active_workspace().id != workspace_id
-                                {
-                                    return;
-                                }
-                                let origin = this
-                                    .editor_host()
-                                    .workspace_origins
-                                    .get(&workspace_id)
-                                    .cloned()
-                                    .unwrap_or_else(playground::default_block_link_origin);
-                                this.open_block_link(
-                                    playground::BlockLink {
-                                        origin,
-                                        workspace_id: workspace_id.clone(),
-                                        doc_id: doc_id.clone(),
-                                        block_id: block_id.clone(),
-                                    },
-                                    cx,
-                                );
-                            }))
-                            .child(h.text)
-                            .into_any_element(),
-                    );
-                }
-                body = body.children(rows);
-            }
+            body = body.child(ui::ViewElement::new(OutlinePanel {
+                shell: cx.entity(),
+                doc: id.to_owned(),
+                workspace: store.active_workspace().id.clone(),
+                palette,
+            }));
         }
         (DocInspectorTab::Info, Some(id)) => {
             body = body.child(ui::ViewElement::new(Properties {
@@ -211,6 +155,138 @@ fn section_title(label: &'static str, palette: DesktopPalette) -> Div {
         .child(label)
 }
 
+#[derive(Default)]
+struct OutlineCache {
+    workspace: String,
+    doc: String,
+    rev: Option<u64>,
+    headings: Rc<[OutlineHeading]>,
+}
+
+struct OutlinePanel {
+    shell: Entity<DesktopShellView>,
+    doc: String,
+    workspace: String,
+    palette: DesktopPalette,
+}
+
+impl RenderOnce for OutlinePanel {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        let palette = self.palette;
+        let cache = window.use_keyed_state(
+            ElementId::NamedInteger(
+                SharedString::new_static("inspector-outline-cache"),
+                ui::hash(&(&self.workspace, &self.doc)),
+            ),
+            app,
+            |_, _| OutlineCache::default(),
+        );
+        let doc_rev = self
+            .shell
+            .read(app)
+            .state
+            .store
+            .get_doc(&self.doc)
+            .map(|entry| entry.revision);
+        let headings = {
+            let cached = cache.read(app);
+            if doc_rev.is_some()
+                && cached.workspace == self.workspace
+                && cached.doc == self.doc
+                && cached.rev == doc_rev
+            {
+                Rc::clone(&cached.headings)
+            } else {
+                let shell = &self.shell;
+                let doc = &self.doc;
+                cache.update(app, |cache, cx| {
+                    let store = &shell.read(cx).state.store;
+                    store.sync_outline_headings(
+                        doc,
+                        &mut cache.workspace,
+                        &mut cache.doc,
+                        &mut cache.rev,
+                        &mut cache.headings,
+                    );
+                    Rc::clone(&cache.headings)
+                })
+            }
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .w_full()
+            .child(section_title("Table of Contents", palette));
+        if headings.is_empty() {
+            return body.child(div().text_color(palette.text_muted).child("No headings"));
+        }
+        let mut rows = Vec::with_capacity(headings.len());
+        for h in headings.iter() {
+            let shell = self.shell.clone();
+            let doc_id = self.doc.clone();
+            let workspace_id = self.workspace.clone();
+            let block_id = h.block_id.clone();
+            let indent = (h.level.saturating_sub(1) as f32) * 12.0;
+            rows.push(
+                div()
+                    .id(ElementId::NamedInteger(
+                        SharedString::new_static("inspector-heading"),
+                        ui::hash(&block_id),
+                    ))
+                    .snapshot(
+                        ui::snap_id!("desktop.inspector.heading.{block_id}"),
+                        Some("desktop.inspector"),
+                    )
+                    .h(px(28.0))
+                    .flex_shrink(0.0)
+                    .flex()
+                    .items_center()
+                    .pl(px(indent))
+                    .truncate()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.bg_hover))
+                    .text_size(px(12.5))
+                    .font_weight(if h.level == 1 {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(palette.text_primary)
+                    .on_click(move |_, _, app| {
+                        shell.update(app, |this, cx| {
+                            let pane = this.state.split.active();
+                            if pane.active_route().doc_id() != Some(doc_id.as_str())
+                                || this.state.store.active_workspace().id != workspace_id
+                            {
+                                return;
+                            }
+                            let origin = this
+                                .editor_host()
+                                .workspace_origins
+                                .get(&workspace_id)
+                                .cloned()
+                                .unwrap_or_else(playground::default_block_link_origin);
+                            this.open_block_link(
+                                playground::BlockLink {
+                                    origin,
+                                    workspace_id: workspace_id.clone(),
+                                    doc_id: doc_id.clone(),
+                                    block_id: block_id.clone(),
+                                },
+                                cx,
+                            );
+                        });
+                    })
+                    .child(h.text.clone())
+                    .into_any_element(),
+            );
+        }
+        body.children(rows)
+    }
+}
+
 struct Properties {
     shell: Entity<DesktopShellView>,
     doc: String,
@@ -232,7 +308,9 @@ impl RenderOnce for Properties {
             |_, _| Tags::default(),
         );
         let palette = self.palette;
-        let store = &self.shell.read(app).state.store;
+        let state_ref = self.shell.read(app);
+        let theme = state_ref.state.theme;
+        let store = &state_ref.state.store;
         let Some(entry) = store.get_doc(&self.doc) else {
             return div();
         };
@@ -262,11 +340,14 @@ impl RenderOnce for Properties {
             }
         };
         for tag in &meta.tags {
-            let chip = tag_chip(tag, store.tag_colors.get(tag).copied(), palette);
+            let chip = tag_chip(tag, resolve_tag_color(tag, store, theme), palette);
             tags = tags.child(if writable {
                 chip.child(
                     button(
-                        format!("desktop.inspector.tag.remove.{tag}"),
+                        ElementId::NamedInteger(
+                            SharedString::new_static("inspector-tag-remove"),
+                            ui::hash(&tag),
+                        ),
                         "×",
                         palette,
                         true,
@@ -319,15 +400,27 @@ impl RenderOnce for Properties {
             for (tag, _, _) in store.all_tags_with_counts() {
                 if !meta.tags.contains(&tag) {
                     has_options = true;
-                    options = options.child(
-                        button(
-                            format!("desktop.inspector.tag.option.{tag}"),
-                            tag.clone(),
-                            palette,
-                            true,
-                        )
-                        .on_click(change(tag, true)),
-                    );
+                    let color = resolve_tag_color(&tag, store, theme);
+                    let mut option = button(
+                        ElementId::NamedInteger(
+                            SharedString::new_static("inspector-tag-option"),
+                            ui::hash(&tag),
+                        ),
+                        "",
+                        palette,
+                        true,
+                    )
+                    .gap(px(5.0));
+                    if let Some(rgb) = color {
+                        option = option.child(
+                            div()
+                                .size(px(6.0))
+                                .flex_shrink(0.0)
+                                .rounded(px(3.0))
+                                .bg(ui::rgb(rgb & 0x00ff_ffff)),
+                        );
+                    }
+                    options = options.child(option.child(tag.clone()).on_click(change(tag, true)));
                 }
             }
             if !has_options {
@@ -383,7 +476,10 @@ impl Properties {
             let id = doc.id.clone();
             links = links.child(
                 div()
-                    .id(format!("desktop.inspector.link.{title}.{id}"))
+                    .id(ElementId::NamedInteger(
+                        SharedString::new_static("inspector-link"),
+                        ui::hash(&(title, id.as_str())),
+                    ))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -422,6 +518,29 @@ impl Properties {
         }
         links
     }
+}
+
+fn rgba_to_rgb_u32(rgba: Rgba) -> u32 {
+    (u32::from(rgba.r) << 16) | (u32::from(rgba.g) << 8) | u32::from(rgba.b)
+}
+
+fn theme_tag_color(rgb: u32, theme: ThemeMode) -> u32 {
+    if theme == ThemeMode::Dark {
+        for &(name, light_rgba) in LIGHT_THEME.colors {
+            if name.starts_with("--affine-tag-")
+                && rgba_to_rgb_u32(light_rgba) == rgb
+                && let Some(dark_rgba) = DARK_THEME.color(name)
+            {
+                return rgba_to_rgb_u32(dark_rgba);
+            }
+        }
+    }
+    rgb
+}
+
+fn resolve_tag_color(tag: &str, store: &DesktopDocStore, theme: ThemeMode) -> Option<u32> {
+    let rgb = store.tag_colors.get(tag).copied()?;
+    Some(theme_tag_color(rgb, theme))
 }
 
 fn property(label: &'static str, value: Div, palette: DesktopPalette) -> Div {
@@ -516,4 +635,159 @@ pub fn render_doc_info_dialog(
                     }),
                 )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use affine_store::workspace_db::{NavigationEdit, WorkspaceTag};
+    use ui::{
+        AppContext as _, Application, Bounds, HeadlessPlatform, PlatformInput, ScrollDelta,
+        ScrollEvent, WindowBounds, WindowOptions, point, px, size,
+    };
+
+    use super::*;
+    use crate::{DesktopAppState, register_desktop_fonts};
+
+    #[test]
+    fn resolve_tag_color_tracks_light_and_dark_theme_tokens() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        let now = 1_764_300_950;
+        let _ = store.directory.db_mut().edit_navigation(
+            &NavigationEdit::CreateTag(WorkspaceTag {
+                id: "tag-semantic".into(),
+                name: "Semantic".into(),
+                color: "var(--affine-tag-blue)".into(),
+            }),
+            now,
+        );
+        let _ = store.directory.db_mut().edit_navigation(
+            &NavigationEdit::CreateTag(WorkspaceTag {
+                id: "tag-custom".into(),
+                name: "Custom".into(),
+                color: "#336699".into(),
+            }),
+            now + 1,
+        );
+        store.load_navigation();
+
+        let light_blue = rgba_to_rgb_u32(
+            LIGHT_THEME
+                .color("--affine-tag-blue")
+                .expect("light tag blue"),
+        );
+        let dark_blue = rgba_to_rgb_u32(
+            DARK_THEME
+                .color("--affine-tag-blue")
+                .expect("dark tag blue"),
+        );
+        assert_ne!(light_blue, dark_blue);
+        assert_eq!(
+            resolve_tag_color("tag-semantic", &store, ThemeMode::Light),
+            Some(light_blue)
+        );
+        assert_eq!(
+            resolve_tag_color("tag-semantic", &store, ThemeMode::Dark),
+            Some(dark_blue)
+        );
+        assert_eq!(
+            resolve_tag_color("tag-custom", &store, ThemeMode::Light),
+            Some(0x336699)
+        );
+        assert_eq!(
+            resolve_tag_color("tag-custom", &store, ThemeMode::Dark),
+            Some(0x336699)
+        );
+        assert_eq!(resolve_tag_color("missing", &store, ThemeMode::Dark), None);
+
+        // Verify bare `--affine-tag-*` light RGB values map directly in O(1).
+        for token in ["--affine-tag-blue", "--affine-tag-red"] {
+            let light = rgba_to_rgb_u32(LIGHT_THEME.color(token).expect("light token"));
+            let dark = rgba_to_rgb_u32(DARK_THEME.color(token).expect("dark token"));
+            assert_eq!(theme_tag_color(light, ThemeMode::Light), light);
+            assert_eq!(theme_tag_color(light, ThemeMode::Dark), dark);
+        }
+        assert_eq!(theme_tag_color(0x336699, ThemeMode::Dark), 0x336699);
+        assert_eq!(theme_tag_color(0x1e96eb, ThemeMode::Dark), 0x1e96eb);
+    }
+
+    #[test]
+    fn inspector_outline_and_rail_preserve_snapshots_across_scroll_and_body_edits() {
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            register_desktop_fonts(cx).expect("fonts");
+            let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+            state.inspector_tab = Some(DocInspectorTab::Outline);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(1280.0), px(800.0)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+            )
+            .expect("window")
+        });
+        let win = platform.windows().into_iter().next().expect("window");
+        win.request_frame();
+        platform.run_until_parked();
+
+        app.update(|cx| {
+            handle
+                .update(cx, |_, window, _| {
+                    let elements = &window.frame_snapshot().elements;
+                    assert!(elements.contains_key("desktop.inspector"));
+                    assert!(elements.contains_key("desktop.inspector.heading.h1-1"));
+                    assert!(elements.contains_key("desktop.inspector.heading.h2-1"));
+                })
+                .expect("view")
+        });
+
+        // Scroll inspector outline and re-render.
+        win.dispatch_input(PlatformInput::Scroll(ScrollEvent {
+            position: point(px(1160.0), px(300.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
+            modifiers: ui::Modifiers::default(),
+            touch_phase: ui::TouchPhase::Moved,
+            source: ui::ScrollSource::Pointer,
+        }));
+        win.request_frame();
+        platform.run_until_parked();
+
+        // Pure body edit without touching headings.
+        app.update(|cx| {
+            handle
+                .update(cx, |shell, _, cx| {
+                    let doc_id = shell
+                        .state
+                        .split
+                        .active()
+                        .active_route()
+                        .doc_id()
+                        .expect("doc")
+                        .to_owned();
+                    let now = shell.state.logical_clock_ms + 10;
+                    shell
+                        .state
+                        .store
+                        .append_paragraph(&doc_id, "Body paragraph edit", now);
+                    cx.notify();
+                })
+                .expect("update")
+        });
+        win.request_frame();
+        platform.run_until_parked();
+
+        app.update(|cx| {
+            handle
+                .update(cx, |_, window, _| {
+                    let elements = &window.frame_snapshot().elements;
+                    assert!(elements.contains_key("desktop.inspector.heading.h1-1"));
+                    assert!(elements.contains_key("desktop.inspector.heading.h2-1"));
+                })
+                .expect("view")
+        });
+    }
 }
