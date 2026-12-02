@@ -9,6 +9,9 @@ mod preferences;
 mod search_input;
 mod topbar;
 
+#[cfg(test)]
+mod peek_lifecycle_tests;
+
 pub use local_workspace::{LocalDocStore, LocalWorkspaces, StoredDocs, StoredWorkspaces};
 
 use blocksuite_editor::inline_input::Utf16ImeBuffer;
@@ -32,7 +35,7 @@ use crate::{
     editor_host::{DesktopEditorHost, reference_modifiers},
     palette_for,
     pane_render::render_pane_content,
-    peek_view::{peek_body_size, render_peek_view_modal},
+    peek_view::{PeekFocus, peek_body_size, render_peek_view_modal},
     quick_search::{QUICK_SEARCH_HEIGHT, render_quick_search_modal},
     settings_modal::render_settings_modal,
     sidebar::render_sidebar,
@@ -59,6 +62,7 @@ pub struct DesktopShellView {
     #[cfg(target_arch = "wasm32")]
     was_split: bool,
     modal_return_focus: Option<FocusHandle>,
+    peek_focus: PeekFocus,
     search_input: Utf16ImeBuffer,
     resize: Option<ResizeDrag>,
     docked_sidebar_open: Option<bool>,
@@ -89,6 +93,7 @@ impl DesktopShellView {
             #[cfg(target_arch = "wasm32")]
             was_split: false,
             modal_return_focus: None,
+            peek_focus: PeekFocus::new(cx),
             search_input: Utf16ImeBuffer::default(),
             resize: None,
             docked_sidebar_open: None,
@@ -119,6 +124,28 @@ impl DesktopShellView {
             }
         } else {
             self.capture_modal_key(event, window, cx);
+            if key == "escape" && !window.default_prevented() && self.state.peek_view.is_open() {
+                let editor = self.editor_host.peek_entity().filter(|editor| {
+                    editor.read(cx).active_doc_id() == self.state.peek_view.doc_id.as_deref()
+                });
+                if self.peek_focus.editor_scope.contains_focused(window, cx)
+                    && editor
+                        .as_ref()
+                        .is_some_and(|editor| !editor.read(cx).editor_input_is_focused(window))
+                {
+                    return;
+                }
+                if !editor.is_some_and(|editor| {
+                    editor.update(cx, |view, cx| {
+                        view.dismiss_transient_on_escape(event, window, cx)
+                    })
+                }) {
+                    self.state.peek_view.close();
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }
         }
     }
 
@@ -194,6 +221,7 @@ impl DesktopShellView {
 
     /// Synchronize live CRDT edits across all mounted `Entity<PlaygroundView>` panes.
     pub fn sync_editors(&mut self, cx: &mut Context<Self>) {
+        self.editor_host.retain_openable_editors(&self.state, cx);
         self.editor_host.sync_all(&mut self.state.store, cx);
     }
 
@@ -220,12 +248,12 @@ impl DesktopShellView {
         {
             return false;
         }
-        self.editor_host.sync_all(store, cx);
         let previous = store.active_workspace_idx;
+        self.sync_editors(cx);
         self.state.switch_workspace(index);
-        let store = &mut self.state.store;
-        if store.active_workspace_idx != index
-            || store.ensure_doc_hydrated(&target.doc_id) != Ok(true)
+        if self.state.store.active_workspace_idx != index
+            || !self.state.is_openable_doc(&target.doc_id)
+            || self.state.store.ensure_doc_hydrated(&target.doc_id) != Ok(true)
         {
             self.state.switch_workspace(previous);
             return false;
@@ -246,6 +274,7 @@ impl DesktopShellView {
     /// Flush any mounted `Entity<PlaygroundView>` edits into `DesktopDocStore` and fan out
     /// to sibling panes/outline/topbar immediately when an observed editor changes.
     pub(crate) fn sync_editors_from_observer(&mut self, cx: &mut Context<Self>) {
+        self.editor_host.retain_openable_editors(&self.state, cx);
         if self.editor_host.sync_all(&mut self.state.store, cx) {
             cx.notify();
         }
@@ -275,10 +304,11 @@ impl Render for DesktopShellView {
         }
         // Sync all mounted editors BEFORE pruning closed panes so closing a split pane
         // never discards uncommitted Yjs V1 edits.
-        self.editor_host.sync_all(&mut self.state.store, cx);
+        self.sync_editors(cx);
         if !self.state.web_chrome {
             self.state.split.sync_app_tab();
         }
+        self.state.reconcile_doc_routes();
         self.save_local_workspaces_if_changed();
         #[cfg(target_arch = "wasm32")]
         {
@@ -296,10 +326,9 @@ impl Render for DesktopShellView {
         self.editor_host.begin_html_embed_frame();
 
         let quick_search_open = self.state.quick_search.open;
-        let peek_open = !quick_search_open && self.state.peek_view.doc_id.is_some();
-        let settings_open = !quick_search_open
-            && !peek_open
-            && matches!(self.state.modal, Some(DesktopModal::Settings));
+        let settings_open =
+            !quick_search_open && matches!(self.state.modal, Some(DesktopModal::Settings));
+        let peek_open = !quick_search_open && !settings_open && self.state.peek_view.is_open();
 
         if quick_search_open || peek_open || settings_open {
             self.header_overlay = None;
@@ -468,6 +497,9 @@ impl Render for DesktopShellView {
                         .bg(palette.border),
                 );
             }
+            if idx == self.state.split.active_pane {
+                pane_el = pane_el.track_focus(&self.peek_focus.active_pane_focus);
+            }
             panes_row = panes_row.child(pane_el);
         }
 
@@ -635,17 +667,23 @@ impl Render for DesktopShellView {
                 palette,
                 cx,
             ));
-        } else if peek_open && let Some(peek_doc_id) = self.state.peek_view.doc_id.clone() {
-            let (peek_w, peek_h) = peek_body_size(vp_w, vp_h);
-            let peek_entity = self.editor_host.ensure_peek_editor(
-                &peek_doc_id,
-                self.state.theme,
-                peek_w,
-                peek_h,
-                &mut self.state.store,
+        } else if peek_open {
+            let peek_entity = self.peek_focus.mount(
+                &mut self.state,
+                &mut self.editor_host,
+                peek_body_size(vp_w, vp_h),
+                window,
                 cx,
             );
-            root = root.child(render_peek_view_modal(peek_entity, palette, cx));
+            if peek_entity.is_none() {
+                window.focus(&self.focus_handle, cx);
+            }
+            root = root.child(render_peek_view_modal(
+                peek_entity,
+                self.peek_focus.editor_scope.clone(),
+                palette,
+                cx,
+            ));
         } else if settings_open {
             root = root.child(render_settings_modal(
                 self.state.theme_preference,
@@ -661,6 +699,18 @@ impl Render for DesktopShellView {
         if let Some(header_overlay) = render_header_overlay(self, (vp_w, vp_h), palette, cx) {
             root = root.child(header_overlay);
         }
+        if quick_search_open || settings_open || self.header_overlay.is_some() {
+            self.peek_focus.cover(&self.editor_host, window, cx);
+        } else if !peek_open {
+            self.peek_focus.leave(
+                &mut self.state,
+                &self.editor_host,
+                &self.focus_handle,
+                window,
+                cx,
+            );
+        }
+        self.peek_focus.last_active_pane = Some(self.state.split.active().id);
         self.editor_host.sync_html_embeds(panes_shielded, cx);
 
         root

@@ -1,7 +1,7 @@
 //! Multi-tab workbench panes, side-by-side Split View, and per-pane independent
 //! navigation history (`Alt/Cmd+[` and `Alt/Cmd+]`) backed by `affine_client::NavHistory`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use affine_client::{DirectKind, NavEntry, NavHistory, NavTarget, Origin, Scope};
 use blocksuite_editor::{block_flow::BlockFlow, edgeless::EdgelessCanvasState};
@@ -340,6 +340,68 @@ impl SplitLayout {
             .iter()
             .chain(self.app_tab_splits.values().flat_map(|split| &split.panes))
             .flat_map(PaneState::history_entries)
+    }
+
+    pub(crate) fn retain_doc_routes(&mut self, scope: &Scope, openable: impl Fn(&str) -> bool) {
+        for pane in self.panes.iter_mut().chain(
+            self.app_tab_splits
+                .values_mut()
+                .flat_map(|split| &mut split.panes),
+        ) {
+            for history in
+                std::iter::once(&mut pane.history).chain(pane.inactive_history.values_mut())
+            {
+                let invalid: BTreeSet<_> = history
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .target
+                            .doc_id()
+                            .filter(|id| !openable(id))
+                            .map(ToOwned::to_owned)
+                    })
+                    .collect();
+                for id in invalid {
+                    history.remove_target(scope, &NavTarget::Doc(id));
+                }
+            }
+            let active_removed = pane.active_route().doc_id().is_some_and(|id| !openable(id));
+            for tab in &mut pane.tabs {
+                if tab.route.doc_id().is_some_and(|id| !openable(id)) {
+                    tab.route = DesktopRoute::AllDocs;
+                    tab.mode = DocViewMode::Page;
+                    if let Some(history) = pane.inactive_history.get_mut(&tab.id)
+                        && history
+                            .current()
+                            .is_none_or(|entry| entry.target != NavTarget::AllDocs)
+                    {
+                        history.push(
+                            scope.clone(),
+                            NavTarget::AllDocs,
+                            Origin::Direct(DirectKind::AllDocs),
+                            None,
+                        );
+                    }
+                }
+            }
+            if active_removed {
+                if pane
+                    .history
+                    .current()
+                    .is_none_or(|entry| entry.target != NavTarget::AllDocs)
+                {
+                    pane.history.push(
+                        scope.clone(),
+                        NavTarget::AllDocs,
+                        Origin::Direct(DirectKind::AllDocs),
+                        None,
+                    );
+                }
+                pane.scroll_y = 0.0;
+                pane.edgeless.camera_initialized = false;
+            }
+        }
     }
 
     pub fn set_split_ratio(&mut self, ratio: f32) {

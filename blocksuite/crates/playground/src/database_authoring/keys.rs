@@ -19,17 +19,6 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if event.keystroke.key == "escape"
-            && matches!(
-                self.database_drag,
-                Some(super::DatabaseDragState::KanbanLane(_))
-            )
-        {
-            self.database_drag = None;
-            self.clear_database_hover(cx);
-            cx.notify();
-            return true;
-        }
         let Some(block_id) = self.active_database_authoring_block() else {
             return false;
         };
@@ -54,13 +43,6 @@ impl PlaygroundView {
             .as_ref()
             .is_some_and(|d| d.anchored.input.composing())
         {
-            if key == "escape" {
-                let _ = self.database_authoring_input_edit(window, cx, |a| {
-                    a.input.cancel_preedit();
-                    None
-                });
-                return true;
-            }
             return false;
         }
         if key == "enter"
@@ -97,7 +79,6 @@ impl PlaygroundView {
         }
         let mapped = match key {
             "enter" => Some(DatabaseAuthoringKey::Enter),
-            "escape" => Some(DatabaseAuthoringKey::Escape),
             "tab" if m.shift => Some(DatabaseAuthoringKey::ShiftTab),
             "tab" => Some(DatabaseAuthoringKey::Tab),
             _ => None,
@@ -105,9 +86,78 @@ impl PlaygroundView {
         let Some(auth_key) = mapped else {
             return false;
         };
-        if auth_key == DatabaseAuthoringKey::Escape
-            && self.flow.database_state.close_more_views(&block_id)
+        if self.database_input.as_ref().is_some_and(|d| {
+            matches!(
+                d.target,
+                DatabaseInlineTarget::LiveRichCell { .. }
+                    | DatabaseInlineTarget::RecordBody { .. }
+                    | DatabaseInlineTarget::RecordTitle { .. }
+            )
+        }) && auth_key == DatabaseAuthoringKey::Enter
         {
+            self.finish_inline_targets(
+                crate::overlays::InlineTargetEnd::CommitPreedit,
+                Some(window),
+                Some(cx),
+            );
+            return true;
+        }
+        if self
+            .flow
+            .database_state
+            .state_for(&block_id)
+            .authoring
+            .active_cell
+            .is_some_and(|cell| cell.col_type == "date")
+        {
+            return true;
+        }
+        let handled = self.dispatch_database_authoring_key(&block_id, auth_key, cx);
+        if handled {
+            self.sync_database_authoring_input(Some(window), cx);
+        }
+        handled
+    }
+
+    pub(crate) fn dismiss_database_transient_on_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.database_drag.take().is_some() {
+            let ids: Vec<_> = self
+                .flow
+                .database_state
+                .states()
+                .filter(|(_, state)| {
+                    let auth = &state.authoring;
+                    auth.column_resize.is_some()
+                        || auth.progress_preview.is_some()
+                        || auth.calendar_drag.is_some()
+                        || auth.calendar_resize_end.is_some()
+                        || auth.kanban_drag.is_some()
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                let auth = self.flow.database_state.authoring_mut(&id);
+                auth.column_resize = None;
+                auth.progress_preview = None;
+                auth.calendar_drag = None;
+                auth.calendar_resize_end = None;
+                auth.kanban_drag = None;
+            }
+            self.clear_database_hover(cx);
+            cx.notify();
+            return true;
+        }
+        if self.database_record_sheet.is_some() && !self.record_input_active() {
+            return self.close_database_record_sheet(cx);
+        }
+        let Some(block_id) = self.active_database_authoring_block() else {
+            return false;
+        };
+        if self.flow.database_state.close_more_views(&block_id) {
             cx.notify();
             return true;
         }
@@ -118,34 +168,31 @@ impl PlaygroundView {
                     | DatabaseInlineTarget::RecordBody { .. }
                     | DatabaseInlineTarget::RecordTitle { .. }
             )
-        }) && matches!(
-            auth_key,
-            DatabaseAuthoringKey::Enter | DatabaseAuthoringKey::Escape
-        ) {
-            let end = if auth_key == DatabaseAuthoringKey::Enter {
-                crate::overlays::InlineTargetEnd::CommitPreedit
-            } else {
-                crate::overlays::InlineTargetEnd::DiscardPreedit
-            };
-            self.finish_inline_targets(end, Some(window), Some(cx));
-            return true;
+        }) {
+            return self.finish_inline_targets(
+                crate::overlays::InlineTargetEnd::DiscardPreedit,
+                Some(window),
+                Some(cx),
+            );
         }
-        let auth = self.flow.database_state.state_for(&block_id).authoring;
-        if auth.active_cell.is_some_and(|cell| cell.col_type == "date")
-            && auth_key != DatabaseAuthoringKey::Escape
-        {
-            return true;
+        if self.database_navigation_ready(&block_id) {
+            return false;
         }
-        let clears_search = auth_key == DatabaseAuthoringKey::Escape
-            && auth.toolbar_panel == Some(database::ActiveToolbarPanel::Search);
-        let handled = self.dispatch_database_authoring_key(&block_id, auth_key, cx);
-        if handled && clears_search {
+        let clears_search = self
+            .flow
+            .database_state
+            .state_for(&block_id)
+            .authoring
+            .toolbar_panel
+            == Some(database::ActiveToolbarPanel::Search);
+        if !self.dispatch_database_authoring_key(&block_id, DatabaseAuthoringKey::Escape, cx) {
+            return false;
+        }
+        if clears_search {
             self.clear_database_search_hover(cx);
         }
-        if handled {
-            self.sync_database_authoring_input(Some(window), cx);
-        }
-        handled
+        self.sync_database_authoring_input(Some(window), cx);
+        true
     }
 
     pub(super) fn clear_database_search_hover(&mut self, cx: &mut Context<Self>) {

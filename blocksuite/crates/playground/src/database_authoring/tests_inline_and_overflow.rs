@@ -305,7 +305,8 @@ fn more_views_popover_toggles_escapes_and_switches_view() {
                 is_held: false,
                 prefer_character_input: false,
             };
-            assert!(v.database_authoring_key_down(&esc, w, cx));
+            v.editor_key_down(&esc, w, cx);
+            assert!(w.default_prevented());
             assert!(
                 !v.flow.database_state.state_for(&db_id).more_views_open,
                 "Escape must dismiss open More views popover"
@@ -344,7 +345,8 @@ fn more_views_popover_toggles_escapes_and_switches_view() {
                 is_held: false,
                 prefer_character_input: false,
             };
-            assert!(v.database_authoring_key_down(&esc, w, cx));
+            v.editor_key_down(&esc, w, cx);
+            assert!(w.default_prevented());
             let after = v.flow.database_state.state_for(&db_id);
             assert!(!after.more_views_open);
             assert!(after.authoring.toolbar_panel.is_none());

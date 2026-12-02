@@ -7,7 +7,7 @@ use ui::{EntityInputHandler, KeyDownEvent};
 use y_octo::{Any, TextAttributes, TextDeltaOp};
 
 use super::*;
-use crate::overlays::{LinkBar, LinkPopupAction, LinkPopupTarget, OverlayEvent};
+use crate::overlays::{LinkPopupAction, LinkPopupTarget, OverlayEvent};
 use crate::rich_text::TextBiIndex;
 
 #[cfg(test)]
@@ -592,62 +592,7 @@ impl PlaygroundView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pdf_viewer_key_down(e, cx) {
-            w.prevent_default();
-            cx.stop_propagation();
-            return;
-        }
-        if self.touch_selection_menu_open {
-            self.touch_selection_menu_open = false;
-            cx.notify();
-        }
-        if self.mode == crate::PlaygroundMode::Edgeless {
-            // A caption edited on the canvas owns every key; unhandled ones arrive as text.
-            if self.caption_editor.is_some() {
-                if self.caption_editor_key_down(e, w, cx) {
-                    w.prevent_default();
-                    cx.stop_propagation();
-                }
-                return;
-            }
-            if self.edgeless_key_down(e, w, cx) {
-                w.prevent_default();
-                cx.stop_propagation();
-                return;
-            }
-            if self.edgeless.authoring.editing_spatial_block().is_none() {
-                return;
-            }
-        }
-        if self.editor.preedit.is_some() || e.prefer_character_input {
-            return;
-        }
-        // An open link field or slash menu takes its keys before the document does.
-        if self.overlay_key_down(e, w, cx) {
-            w.prevent_default();
-            cx.stop_propagation();
-            return;
-        }
-        // A composition in the link or equation field keeps its keys from the document as well.
-        if self
-            .overlays
-            .active_text_field()
-            .is_some_and(LinkBar::composing)
-        {
-            return;
-        }
-        // Focused in-place table cell or caption editor intercepts keys before document commands.
-        if self.table_cell_key_down(e, w, cx) || self.caption_editor_key_down(e, w, cx) {
-            w.prevent_default();
-            cx.stop_propagation();
-            return;
-        }
-        if self.table_cell.is_some() || self.caption_editor.is_some() {
-            return;
-        }
-        if self.database_authoring_key_down(e, w, cx) {
-            w.prevent_default();
-            cx.stop_propagation();
+        if self.route_editor_key_before_document(e, w, cx) {
             return;
         }
         // Active whole-block selection intercepts navigation/edit/clipboard keys first.

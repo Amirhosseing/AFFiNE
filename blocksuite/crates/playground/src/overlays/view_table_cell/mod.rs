@@ -514,7 +514,7 @@ impl PlaygroundView {
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
         let cmd = m.secondary(cx);
-        if composing || e.prefer_character_input {
+        if composing || (e.prefer_character_input && key != "escape") {
             if key == "escape" {
                 let _ = self.table_cell_input(window, cx, |cell| {
                     cell.input.cancel_preedit();

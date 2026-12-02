@@ -5,6 +5,7 @@ mod clipboard_ops;
 mod commands;
 mod composition;
 mod edit_ops;
+mod escape;
 mod input_handler;
 mod markdown;
 mod navigation;

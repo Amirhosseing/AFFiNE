@@ -68,6 +68,7 @@ pub struct DesktopAppState {
     pub peek_view: PeekViewState,
     pub inspector_tab: Option<DocInspectorTab>,
     pub modal: Option<DesktopModal>,
+    doc_routes_revision: Option<u64>,
 }
 
 impl DesktopAppState {
@@ -214,6 +215,7 @@ impl DesktopAppState {
             peek_view: PeekViewState::default(),
             inspector_tab: None,
             modal: None,
+            doc_routes_revision: None,
         }
     }
 
@@ -237,8 +239,10 @@ impl DesktopAppState {
         });
         let previous = std::mem::replace(&mut self.split, next);
         self.parked_layouts.insert(old_id, previous);
+        self.doc_routes_revision = None;
         self.sidebar.scroll_y = 0.0;
         self.peek_view.close();
+        self.reconcile_doc_routes();
     }
 
     pub fn set_theme_preference(&mut self, pref: ThemePreference) {
@@ -277,27 +281,59 @@ impl DesktopAppState {
         };
     }
 
-    pub fn navigate_active_pane(&mut self, route: DesktopRoute) {
-        let scope = self.current_scope();
-        let mode = match &route {
-            DesktopRoute::Doc(id) => self.store.get_doc(id).map(|e| match e.meta.default_mode {
+    /// Whether this workspace contains a document that can be opened outside Trash.
+    pub fn is_openable_doc(&self, doc_id: &str) -> bool {
+        is_openable_doc(&self.store, doc_id)
+    }
+
+    fn openable_doc_mode(&self, doc_id: &str) -> Option<DocViewMode> {
+        if !self.is_openable_doc(doc_id) {
+            return None;
+        }
+        self.store
+            .get_doc(doc_id)
+            .map(|entry| match entry.meta.default_mode {
                 DocMode::Page => DocViewMode::Page,
                 DocMode::Edgeless => DocViewMode::Edgeless,
-            }),
-            _ => None,
+            })
+    }
+
+    pub(crate) fn reconcile_doc_routes(&mut self) {
+        if self
+            .peek_view
+            .doc_id
+            .as_deref()
+            .is_some_and(|id| !self.is_openable_doc(id))
+        {
+            self.peek_view.close();
+        }
+        let revision = self.store.derived.meta_rev;
+        if self.doc_routes_revision != Some(revision) {
+            let scope = self.current_scope();
+            self.split
+                .retain_doc_routes(&scope, |id| is_openable_doc(&self.store, id));
+            self.doc_routes_revision = Some(revision);
+        }
+    }
+
+    pub fn navigate_active_pane(&mut self, route: DesktopRoute) {
+        let mode = if let Some(doc_id) = route.doc_id() {
+            let Some(mode) = self.openable_doc_mode(doc_id) else {
+                return;
+            };
+            Some(mode)
+        } else {
+            None
         };
+        let scope = self.current_scope();
         self.split.active_mut().navigate(scope, route, mode);
     }
 
     pub fn open_doc_in_active_pane(&mut self, doc_id: &str) {
+        let Some(mode) = self.openable_doc_mode(doc_id) else {
+            return;
+        };
         let scope = self.current_scope();
-        let mode =
-            self.store
-                .get_doc(doc_id)
-                .map_or(DocViewMode::Page, |e| match e.meta.default_mode {
-                    DocMode::Page => DocViewMode::Page,
-                    DocMode::Edgeless => DocViewMode::Edgeless,
-                });
         let route = DesktopRoute::Doc(doc_id.to_string());
         if self.web_chrome || self.split.active_pane != 0 {
             self.split.active_mut().navigate(scope, route, Some(mode));
@@ -308,16 +344,9 @@ impl DesktopAppState {
     }
 
     pub fn open_doc_in_split(&mut self, doc_id: &str) {
-        let scope = self.current_scope();
-        let mode =
-            self.store
-                .get_doc(doc_id)
-                .map_or(DocViewMode::Page, |e| match e.meta.default_mode {
-                    DocMode::Page => DocViewMode::Page,
-                    DocMode::Edgeless => DocViewMode::Edgeless,
-                });
-        self.split
-            .open_in_split(scope, DesktopRoute::Doc(doc_id.to_string()), mode);
+        if let Some(mode) = self.openable_doc_mode(doc_id) {
+            self.open_doc_in_split_with_mode(doc_id.to_owned(), mode);
+        }
     }
 
     pub(crate) fn open_app_tab(&mut self, mode: DocViewMode) {
@@ -331,14 +360,14 @@ impl DesktopAppState {
         use affine_store::directory::{CreateDocId, CreateDocRequest, DocId};
         use blocksuite_playground_doc::{session::PageDocSession, try_random_client_id};
 
-        if self.store.is_readonly_sqlite() || !self.store.ensure_doc_hydrated(doc_id).ok()? {
+        if self.store.is_readonly_sqlite()
+            || !self.is_openable_doc(doc_id)
+            || !self.store.ensure_doc_hydrated(doc_id).ok()?
+        {
             return None;
         }
         let now = self.tick_ms();
-        let source = self
-            .store
-            .get_doc(doc_id)
-            .filter(|entry| !entry.meta.trashed)?;
+        let source = self.store.get_doc(doc_id)?;
         let client_id = try_random_client_id().ok()?;
         let id = format!("doc-{client_id:x}");
         let mut page = PageDocSession::new(&id, client_id).ok()?;
@@ -394,6 +423,9 @@ impl DesktopAppState {
     }
 
     pub(crate) fn open_doc_in_split_with_mode(&mut self, doc_id: String, mode: DocViewMode) {
+        if !self.is_openable_doc(&doc_id) {
+            return;
+        }
         let scope = self.current_scope();
         self.split
             .open_in_split(scope, DesktopRoute::Doc(doc_id), mode);
@@ -404,7 +436,8 @@ impl DesktopAppState {
             || !self
                 .store
                 .get_doc(doc_id)
-                .is_some_and(|doc| !doc.meta.trashed && doc.meta.title != title)
+                .is_some_and(|doc| doc.meta.title != title)
+            || !self.is_openable_doc(doc_id)
         {
             return false;
         }
@@ -413,6 +446,15 @@ impl DesktopAppState {
     }
 
     pub fn open_split_edgeless_for_active_doc(&mut self) {
+        if self
+            .split
+            .active()
+            .active_route()
+            .doc_id()
+            .is_some_and(|id| !self.is_openable_doc(id))
+        {
+            return;
+        }
         let scope = self.current_scope();
         self.split.split_active_doc_opposite_mode(scope);
     }
@@ -472,17 +514,17 @@ impl DesktopAppState {
             return false;
         }
         let now = self.tick_ms();
-        self.store.trash_doc(doc_id, now)
+        let changed = self.store.trash_doc(doc_id, now);
+        if changed {
+            self.reconcile_doc_routes();
+        }
+        changed
     }
 
     pub(crate) fn trash_header_doc(&mut self, doc_id: &str) {
-        if self.trash_doc(doc_id) {
-            let scope = self.current_scope();
-            for pane in &mut self.split.panes {
-                if pane.active_route().doc_id() == Some(doc_id) {
-                    pane.navigate(scope.clone(), DesktopRoute::Trash, None);
-                }
-            }
+        let active_doc = self.split.active().active_route().doc_id() == Some(doc_id);
+        if self.trash_doc(doc_id) && active_doc {
+            self.navigate_active_pane(DesktopRoute::Trash);
         }
     }
 
@@ -498,7 +540,11 @@ impl DesktopAppState {
         if self.store.is_readonly_sqlite() {
             return false;
         }
-        self.store.permanently_delete_doc(doc_id)
+        let changed = self.store.permanently_delete_doc(doc_id);
+        if changed {
+            self.reconcile_doc_routes();
+        }
+        changed
     }
 
     pub fn open_quick_search(&mut self) {
@@ -508,6 +554,9 @@ impl DesktopAppState {
     }
 
     pub fn open_peek_view(&mut self, target_doc_id: &str) {
+        if !self.is_openable_doc(target_doc_id) {
+            return;
+        }
         self.modal = None;
         self.quick_search.close();
         let source = self
@@ -522,12 +571,17 @@ impl DesktopAppState {
     pub fn apply_peek_action(&mut self, action: PeekAction) {
         let target = self.peek_view.doc_id.clone();
         self.peek_view.close();
-        if let Some(doc_id) = target {
+        if let Some(doc_id) = target.filter(|id| self.is_openable_doc(id)) {
             match action {
-                PeekAction::OpenInCurrentPane => self.open_doc_in_active_pane(&doc_id),
+                PeekAction::OpenInCurrentPane => {
+                    let pane = self.split.active_pane;
+                    self.open_doc_in_active_pane(&doc_id);
+                    self.split.focus_pane(pane);
+                }
                 PeekAction::OpenInSplitView => self.open_doc_in_split(&doc_id),
-                PeekAction::Close => {}
+                PeekAction::Close => return,
             }
+            self.peek_view.focus_pane = Some(self.split.active().id);
         }
     }
 
@@ -618,9 +672,15 @@ impl DesktopAppState {
     }
 }
 
+fn is_openable_doc(store: &DesktopDocStore, doc_id: &str) -> bool {
+    store
+        .get_doc(doc_id)
+        .is_some_and(|entry| !entry.meta.trashed)
+}
+
 /// First route of a workspace that has no layout yet.
 fn initial_route(store: &DesktopDocStore) -> DesktopRoute {
-    if store.get_doc("doc-arch").is_some() {
+    if is_openable_doc(store, "doc-arch") {
         DesktopRoute::Doc("doc-arch".into())
     } else if let Some(first) = store.visible_docs().first() {
         DesktopRoute::Doc(first.id.clone())

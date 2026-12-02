@@ -2,12 +2,16 @@
 
 use playground::PlaygroundView;
 use ui::{
-    App, AppContext, BoxShadow, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, StatefulInteractiveElement, Styled, Window, div, hsla, px, svg,
+    App, AppContext, BoxShadow, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, StatefulInteractiveElement, Styled, WeakFocusHandle, Window, div,
+    hsla, px, svg,
 };
 
 use crate::{
     CLOSE_ICON_SVG, DesktopFlexExt, DesktopPalette, SPLIT_ICON_SVG,
+    editor_host::DesktopEditorHost,
+    split_view::PaneId,
+    state::DesktopAppState,
     workbench::{DesktopShellView, backdrop},
 };
 
@@ -25,6 +29,7 @@ pub struct PeekViewState {
     pub doc_id: Option<String>,
     pub source_doc_id: Option<String>,
     pub scroll_y: f32,
+    pub(crate) focus_pane: Option<PaneId>,
 }
 
 impl PeekViewState {
@@ -36,13 +41,162 @@ impl PeekViewState {
         self.doc_id = Some(target_doc_id.into());
         self.source_doc_id = source_doc_id;
         self.scroll_y = 0.0;
+        self.focus_pane = None;
     }
 
     pub fn close(&mut self) {
         self.doc_id = None;
         self.source_doc_id = None;
         self.scroll_y = 0.0;
+        self.focus_pane = None;
     }
+}
+
+pub(crate) struct PeekFocus {
+    pub(crate) active_pane_focus: FocusHandle,
+    pub(crate) editor_scope: FocusHandle,
+    pub(crate) last_active_pane: Option<PaneId>,
+    session: Option<PeekFocusSession>,
+}
+
+struct PeekFocusSession {
+    workspace: String,
+    target: Option<String>,
+    source_pane: PaneId,
+    source_doc: Option<String>,
+    source_focus: Option<WeakFocusHandle>,
+}
+
+impl PeekFocus {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        Self {
+            active_pane_focus: cx.focus_handle(),
+            editor_scope: cx.focus_handle(),
+            last_active_pane: None,
+            session: None,
+        }
+    }
+
+    pub(crate) fn mount(
+        &mut self,
+        state: &mut DesktopAppState,
+        host: &mut DesktopEditorHost,
+        size: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<DesktopShellView>,
+    ) -> Option<Entity<PlaygroundView>> {
+        let doc_id = state.peek_view.doc_id.as_deref()?;
+        let workspace = &state.store.active_workspace().id;
+        let source = state.split.active();
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| &session.workspace != workspace)
+        {
+            let focused_pane = self
+                .last_active_pane
+                .filter(|_| self.active_pane_focus.contains_focused(window, cx));
+            self.session = Some(PeekFocusSession {
+                workspace: workspace.clone(),
+                target: None,
+                source_pane: source.id,
+                source_doc: source.active_route().doc_id().map(ToOwned::to_owned),
+                source_focus: window
+                    .focused(cx)
+                    .filter(|focus| {
+                        focused_pane == Some(source.id) && focus != &self.active_pane_focus
+                    })
+                    .map(|focus| focus.downgrade()),
+            });
+            cancel_composition(
+                host.pane_entity(focused_pane.unwrap_or(source.id)).as_ref(),
+                window,
+                cx,
+            );
+        }
+        let session = self.session.as_mut()?;
+        let changed = session.target.as_deref() != Some(doc_id);
+        if changed {
+            cancel_composition(host.peek_entity().as_ref(), window, cx);
+        }
+        let editor =
+            host.ensure_peek_editor(doc_id, state.theme, size.0, size.1, &mut state.store, cx)?;
+        if changed {
+            focus_editor(&editor, window, cx);
+            session.target = Some(doc_id.to_owned());
+        }
+        Some(editor)
+    }
+
+    pub(crate) fn cover(&mut self, host: &DesktopEditorHost, window: &mut Window, cx: &mut App) {
+        if self
+            .session
+            .as_mut()
+            .and_then(|session| session.target.take())
+            .is_some()
+        {
+            cancel_composition(host.peek_entity().as_ref(), window, cx);
+        }
+    }
+
+    pub(crate) fn leave(
+        &mut self,
+        state: &mut DesktopAppState,
+        host: &DesktopEditorHost,
+        shell_focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let destination = state.peek_view.focus_pane.take();
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        cancel_composition(host.peek_entity().as_ref(), window, cx);
+        let pane = state.split.panes.iter().find(|pane| {
+            if let Some(id) = destination {
+                pane.id == id
+            } else {
+                session.workspace == state.store.active_workspace().id
+                    && pane.id == session.source_pane
+                    && pane.active_route().doc_id() == session.source_doc.as_deref()
+            }
+        });
+        if let Some(pane) = pane
+            && let Some(doc_id) = pane.active_route().doc_id()
+            && state.is_openable_doc(doc_id)
+            && (destination.is_some() || !state.store.is_readonly_sqlite())
+            && let Some(editor) = host.rendered_pane_entity(pane.id)
+        {
+            if destination.is_none()
+                && state.split.active().id == pane.id
+                && let Some(focus) = session.source_focus.and_then(|focus| focus.upgrade())
+                && self.active_pane_focus.contains(&focus, window)
+            {
+                window.focus(&focus, cx);
+                editor.update(cx, |_, cx| cx.notify());
+            } else {
+                focus_editor(&editor, window, cx);
+            }
+        } else {
+            window.focus(shell_focus, cx);
+        }
+    }
+}
+
+fn cancel_composition(editor: Option<&Entity<PlaygroundView>>, window: &mut Window, cx: &mut App) {
+    if let Some(editor) = editor {
+        editor.update(cx, |view, cx| view.cancel_active_composition(window, cx));
+    }
+}
+
+fn focus_editor(editor: &Entity<PlaygroundView>, window: &mut Window, cx: &mut App) {
+    editor.update(cx, |view, cx| {
+        if let Some(selection) = view.document_selection().cloned() {
+            view.select_document_range(selection, window, cx);
+        } else {
+            view.focus_first_text_block(window, cx);
+        }
+    });
 }
 
 const EXPAND_FULL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M12 4h4v4m0-4-5 5M8 16H4v-4m0 4 5-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
@@ -83,11 +237,13 @@ fn peek_left(vw: f32, width: f32) -> f32 {
 
 pub(crate) fn render_peek_view_modal(
     peek_entity: Option<Entity<PlaygroundView>>,
+    editor_scope: FocusHandle,
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement {
     ui::ViewElement::new(PeekModal {
         editor: peek_entity,
+        editor_scope,
         palette,
         shell: cx.entity(),
     })
@@ -95,6 +251,7 @@ pub(crate) fn render_peek_view_modal(
 
 struct PeekModal {
     editor: Option<Entity<PlaygroundView>>,
+    editor_scope: FocusHandle,
     palette: DesktopPalette,
     shell: Entity<DesktopShellView>,
 }
@@ -114,6 +271,7 @@ impl RenderOnce for PeekModal {
 
         let body = if let Some(editor) = self.editor {
             div()
+                .track_focus(&self.editor_scope)
                 .w_full()
                 .h_full()
                 .capture_any_mouse_down(crate::editor_host::open_inline_reference(
@@ -189,11 +347,11 @@ impl RenderOnce for PeekModal {
                     scrim: hsla(0.0, 0.0, 0.0, 0.70),
                     ..palette
                 },
-                move |_, window, app| {
+                move |_, _, app| {
                     shell.update(app, |shell, cx| {
                         shell.sync_editors(cx);
                         shell.state.apply_peek_action(PeekAction::Close);
-                        shell.dismiss_modal(window, cx);
+                        cx.notify();
                     });
                 },
             ))
@@ -267,12 +425,12 @@ fn control(
         .flex()
         .items_center()
         .justify_center()
-        .on_click(move |_, window, app| {
+        .on_click(move |_, _, app| {
             app.stop_propagation();
             shell.update(app, |shell, cx| {
                 shell.sync_editors(cx);
                 shell.state.apply_peek_action(action);
-                shell.dismiss_modal(window, cx);
+                cx.notify();
             });
         })
         .child(

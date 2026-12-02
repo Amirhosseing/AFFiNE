@@ -1964,7 +1964,7 @@ mod tests {
 
         app.update(|cx| {
             win.update(cx, |v, w, cx| {
-                v.edgeless_key_down(
+                v.editor_key_down(
                     &ui::KeyDownEvent {
                         keystroke: ui::Keystroke::parse("escape").unwrap(),
                         is_held: false,

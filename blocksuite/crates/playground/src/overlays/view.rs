@@ -691,27 +691,13 @@ impl PlaygroundView {
         cx.notify();
     }
 
-    /// Offer a key to the open record sheet, link field, linked-doc menu, or slash menu before the document gets it.
+    /// Offer a key to the linked-doc menu and overlay controls.
     pub(crate) fn overlay_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // `Escape` in the record title ends the edit (see `database_authoring_key_down`), then
-        // closes the record sheet.
-        if self.database_record_sheet.is_some()
-            && event.keystroke.key.as_str() == "escape"
-            && !self.record_input_active()
-        {
-            self.close_database_record_sheet(cx);
-            return true;
-        }
-        if self.doc_panel_tab.is_some() && event.keystroke.key.as_str() == "escape" {
-            self.doc_panel_tab = None;
-            cx.notify();
-            return true;
-        }
         if self.handle_linked_doc_key_down(event, window, cx) {
             return true;
         }

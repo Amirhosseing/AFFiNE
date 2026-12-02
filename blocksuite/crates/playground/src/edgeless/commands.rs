@@ -209,6 +209,42 @@ impl PlaygroundView {
         }
     }
 
+    pub(crate) fn dismiss_edgeless_transient_on_escape(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.edgeless.authoring.custom_color_editing
+            && self.edgeless_element_color_picker.is_some()
+        {
+            return self.handle_edgeless_custom_color_key_down(event, "escape", cx);
+        }
+        if self.dismiss_edgeless_element_popovers() {
+            cx.notify();
+            return true;
+        }
+        if self.edgeless.authoring.inline_edit.is_some() {
+            self.edgeless_commit_inline_edit(window, cx);
+            return true;
+        }
+        if self.edgeless.authoring.shape_picker_open {
+            let now_ms = self.now_ms(cx);
+            self.edgeless.authoring.shape_picker_open = false;
+            self.edgeless.authoring.tool = EdgelessTool::Select;
+            if let Some(presence) = self.edgeless_shape_picker_presence.as_mut() {
+                presence.close(now_ms);
+            }
+            cx.notify();
+            return true;
+        }
+        if self.edgeless.authoring.gesture.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     /// Handle keyboard events in Edgeless mode. Returns `true` if consumed.
     pub(crate) fn edgeless_key_down(
         &mut self,
@@ -219,16 +255,6 @@ impl PlaygroundView {
         let m = e.keystroke.modifiers;
         let cmd = m.secondary(cx);
         let key = e.keystroke.key.as_str();
-
-        if key == "escape" && self.overlays.close_context_menu(self.now_ms(cx)) {
-            cx.notify();
-            return true;
-        }
-        if key == "escape" && self.doc_panel_tab.is_some() {
-            self.doc_panel_tab = None;
-            cx.notify();
-            return true;
-        }
 
         // Custom `#RRGGBB` input inside the element toolbar color picker.
         if self.edgeless.authoring.custom_color_editing
@@ -257,20 +283,10 @@ impl PlaygroundView {
         // 1. Active inline label editor (Shape / Connector / SurfaceText / Frame title).
         if let Some(ed) = self.edgeless.authoring.label_editor_mut() {
             if ed.composing() || e.prefer_character_input {
-                if key == "escape" {
-                    ed.cancel_preedit();
-                    window.notify_text_input_changed(&self.editor_focus);
-                    cx.notify();
-                    return true;
-                }
                 return false;
             }
             let word_mod = m.alt || (m.control && !m.platform);
             match key {
-                "escape" => {
-                    self.edgeless_commit_inline_edit(window, cx);
-                    return true;
-                }
                 "tab"
                     if matches!(ed.target, super::LabelTarget::Shape { .. })
                         && !ed.input.multiline =>
@@ -432,19 +448,7 @@ impl PlaygroundView {
             }
         }
 
-        // 2. Active inline spatial block edit (Note / EdgelessText): Escape closes open overlays
-        // first; a second Escape exits spatial block editing.
         if self.edgeless.authoring.editing_spatial_block().is_some() {
-            if key == "escape" && !self.editor.composing() {
-                if self.overlays.slash_menu().is_some()
-                    || self.overlays.linked_doc_menu().is_some()
-                    || self.overlays.active_text_field().is_some()
-                {
-                    return false;
-                }
-                self.edgeless_commit_inline_edit(window, cx);
-                return true;
-            }
             return false;
         }
 
@@ -472,17 +476,7 @@ impl PlaygroundView {
                 return true;
             }
             "escape" => {
-                if self.dismiss_edgeless_element_popovers() {
-                    cx.notify();
-                    return true;
-                }
-                let now_ms = self.now_ms(cx);
                 self.edgeless.authoring.tool = EdgelessTool::Select;
-                self.edgeless.authoring.shape_picker_open = false;
-                if let Some(p) = self.edgeless_shape_picker_presence.as_mut() {
-                    p.close(now_ms);
-                }
-                self.edgeless.authoring.gesture = None;
                 self.edgeless.authoring.hovered_note_slice = None;
                 self.edgeless.authoring.selection.clear();
                 cx.notify();

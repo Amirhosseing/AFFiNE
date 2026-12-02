@@ -46,6 +46,25 @@ pub(super) fn inline_cell_font(target: &DatabaseInlineTarget, cell_h: f32) -> (f
 }
 
 impl PlaygroundView {
+    /// Get the screen position and open state of a database's overflow view control.
+    pub fn database_view_overflow_control(
+        &self,
+        block_id: &str,
+        window: &Window,
+    ) -> Option<(Point<Pixels>, bool)> {
+        let hit = self
+            .flow
+            .database_hits(block_id)
+            .iter()
+            .find(|hit| matches!(hit.kind, database::DatabaseHitKind::ToggleMoreViews))?;
+        let rect = self.database_local_rect_to_screen(block_id, hit.rect, hit.scrolls_x, window)?;
+        let open = self.flow.database_state.state_for(block_id).more_views_open;
+        Some((
+            point(px(rect.x + rect.w / 2.0), px(rect.y + rect.h / 2.0)),
+            open,
+        ))
+    }
+
     /// Locate the screen-space center of the first database authoring hit matching `pred`.
     pub fn database_authoring_hit_screen_center<F>(
         &self,

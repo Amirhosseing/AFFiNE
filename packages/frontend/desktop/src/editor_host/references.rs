@@ -11,7 +11,9 @@ use ui::{
     App, Bounds, Context, Entity, MouseButton, MouseDownEvent, WeakEntity, Window, point, px,
 };
 
-use crate::{split_view::PaneId, workbench::DesktopShellView};
+use crate::{split_view::PaneId, state::DesktopAppState, workbench::DesktopShellView};
+
+use super::DesktopEditorHost;
 
 pub(crate) fn reference_modifiers<E>(
     shift: Rc<Cell<bool>>,
@@ -34,14 +36,10 @@ pub(crate) fn open_inline_reference(
         if event.button != MouseButton::Left || event.click_count != 1 || event.modifiers.alt {
             return;
         }
-        if let Some(doc_id) = inline_reference_at(editor.read(app), event, window)
-            && shell
-                .update(app, |shell, cx| {
-                    shell.open_editor_reference(pane_id, &doc_id, event.modifiers.shift, cx)
-                })
-                .ok()
-                == Some(true)
-        {
+        if let Some(doc_id) = inline_reference_at(editor.read(app), event, window) {
+            let _ = shell.update(app, |shell, cx| {
+                shell.open_editor_reference(pane_id, &doc_id, event.modifiers.shift, cx);
+            });
             window.prevent_default();
             app.stop_propagation();
         }
@@ -95,13 +93,15 @@ impl DesktopShellView {
         doc_id: &str,
         peek: bool,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if self.state.store.ensure_doc_hydrated(doc_id) != Ok(true) {
-            return false;
+    ) {
+        if !self.state.is_openable_doc(doc_id)
+            || self.state.store.ensure_doc_hydrated(doc_id) != Ok(true)
+        {
+            return;
         }
         if let Some(id) = pane_id {
             let Some(index) = self.state.split.panes.iter().position(|pane| pane.id == id) else {
-                return false;
+                return;
             };
             self.state.split.focus_pane(index);
         }
@@ -112,6 +112,31 @@ impl DesktopShellView {
             self.state.open_doc_in_active_pane(doc_id);
         }
         cx.notify();
-        true
+    }
+}
+
+impl DesktopEditorHost {
+    pub(crate) fn rendered_pane_entity(&self, id: PaneId) -> Option<Entity<PlaygroundView>> {
+        if !self.rendered_panes_this_frame.contains(&id) {
+            return None;
+        }
+        self.pane_entity(id)
+    }
+
+    pub(crate) fn retain_openable_editors(&mut self, state: &DesktopAppState, cx: &App) {
+        let workspace = &state.store.active_workspace().id;
+        self.pane_editors.retain(|_, mounted| {
+            let keep = &mounted.workspace_id != workspace || state.is_openable_doc(&mounted.doc_id);
+            if !keep {
+                mounted.entity.read(cx).clear_wasm_html_embeds();
+            }
+            keep
+        });
+        if self.peek_editor.as_ref().is_some_and(|mounted| {
+            &mounted.workspace_id != workspace || !state.is_openable_doc(&mounted.doc_id)
+        }) && let Some(mounted) = self.peek_editor.take()
+        {
+            mounted.entity.read(cx).clear_wasm_html_embeds();
+        }
     }
 }
