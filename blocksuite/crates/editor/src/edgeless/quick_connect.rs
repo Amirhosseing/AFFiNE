@@ -169,13 +169,29 @@ pub fn auto_complete_arrow_center(
     camera: EdgelessCamera,
     vp_origin: Point<Pixels>,
 ) -> (f32, f32) {
-    let (x, y) = dir.source_world_anchor(single.rect, single.rotate_deg);
-    let anchor = camera.world_to_screen(point(px(x), px(y)), vp_origin);
+    let (cx, cy) = single.rect.center();
+    let (ax, ay) = match dir {
+        QuickConnectDirection::North => (cx, single.rect.y),
+        QuickConnectDirection::East => (single.rect.right(), cy),
+        QuickConnectDirection::South => (cx, single.rect.bottom()),
+        QuickConnectDirection::West => (single.rect.x, cy),
+    };
     let (dx, dy) = dir.unit_vec();
-    let (dx, dy) = super::rotate_point_around(dx, dy, 0.0, 0.0, single.rotate_deg);
+    let ((wx, wy), (vx, vy)) = if single.rotate_deg.abs() < 1e-4 {
+        ((ax, ay), (dx, dy))
+    } else {
+        let (s, c) = single.rotate_deg.to_radians().sin_cos();
+        let ox = ax - cx;
+        let oy = ay - cy;
+        (
+            (cx + ox * c - oy * s, cy + ox * s + oy * c),
+            (dx * c - dy * s, dx * s + dy * c),
+        )
+    };
+    let anchor = camera.world_to_screen(point(px(wx), px(wy)), vp_origin);
     (
-        f32::from(anchor.x) + dx * AUTO_COMPLETE_OFFSET_PX,
-        f32::from(anchor.y) + dy * AUTO_COMPLETE_OFFSET_PX,
+        f32::from(anchor.x) + vx * AUTO_COMPLETE_OFFSET_PX,
+        f32::from(anchor.y) + vy * AUTO_COMPLETE_OFFSET_PX,
     )
 }
 
@@ -472,6 +488,52 @@ mod tests {
         for (dir, (ex, ey)) in cases {
             let r = cloned_shape_world_rect(src, dir);
             assert_eq!((r.x, r.y, r.w, r.h), (ex, ey, 120.0, 80.0));
+        }
+    }
+
+    #[test]
+    fn auto_complete_arrow_center_matches_rotated_world_anchor_across_angles() {
+        let camera = EdgelessCamera {
+            pan_x: 200.0,
+            pan_y: 150.0,
+            zoom: 1.5,
+        };
+        let vp_origin = point(px(12.0), px(28.0));
+        let mut item = SpatialItemInfo {
+            id: "s1".into(),
+            kind: SpatialItemKind::Shape,
+            shape_type: None,
+            surface_id: None,
+            rect: WorldRect::new(100.0, 120.0, 160.0, 90.0),
+            rotate_deg: 0.0,
+            index: "a0".into(),
+            scale: 1.0,
+            stroke_width: 2.0,
+            polyline: Vec::new(),
+            frame_children: Vec::new(),
+            group_children: Vec::new(),
+            parent_group_id: None,
+            title_pill_rect: None,
+            locked: false,
+            in_mindmap: false,
+        };
+        for deg in [0.0_f32, 37.5, -90.0, 180.0] {
+            item.rotate_deg = deg;
+            for dir in QuickConnectDirection::ALL {
+                let got = auto_complete_arrow_center(&item, dir, camera, vp_origin);
+                let (x, y) = dir.source_world_anchor(item.rect, deg);
+                let anchor = camera.world_to_screen(point(px(x), px(y)), vp_origin);
+                let (dx, dy) = dir.unit_vec();
+                let (rx, ry) = crate::edgeless::rotate_point_around(dx, dy, 0.0, 0.0, deg);
+                let want = (
+                    f32::from(anchor.x) + rx * AUTO_COMPLETE_OFFSET_PX,
+                    f32::from(anchor.y) + ry * AUTO_COMPLETE_OFFSET_PX,
+                );
+                assert!(
+                    (got.0 - want.0).abs() <= 1e-4 && (got.1 - want.1).abs() <= 1e-4,
+                    "deg={deg} dir={dir:?}: got={got:?} want={want:?}"
+                );
+            }
         }
     }
 }

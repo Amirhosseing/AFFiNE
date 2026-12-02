@@ -115,10 +115,6 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
             let ignore_alpha = slot == ElementColorSlot::Stroke && summary.is_highlighter_width;
             let selected = color_value_matches_swatch(current_val, swatch, theme, ignore_alpha);
             let wire_val = swatch.to_color_value();
-            let snap_id = SharedString::from(format!(
-                "chrome.edgeless_element_toolbar.color.{slot_tag}.{}",
-                swatch.key
-            ));
             let el_id = SharedString::from(format!("el-tb-swatch-{slot_tag}-{}", swatch.key));
             let swatch_bg = if is_transparent {
                 ui::Rgba {
@@ -155,7 +151,10 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
                         );
                     }))
                     .snapshot(
-                        snap_id,
+                        format_args!(
+                            "chrome.edgeless_element_toolbar.color.{slot_tag}.{}",
+                            swatch.key
+                        ),
                         Some("chrome.edgeless_element_toolbar.color_picker"),
                     )
                     .child(
@@ -299,7 +298,7 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
                     "chrome.edgeless_element_toolbar.custom_color_input",
                     Some("chrome.edgeless_element_toolbar.color_picker"),
                 )
-                .snapshot_text(display_hex.clone())
+                .snapshot_text(&display_hex)
                 .child(display_hex),
         )
         .child(

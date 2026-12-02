@@ -299,3 +299,126 @@ pub struct ElementToolbarSummary {
     pub note_auto_height: bool,
     pub note_scale: f32,
 }
+
+pub(super) fn find_mindmap_for_node(
+    snapshot: &blocksuite_playground_doc::read::PageSnapshot,
+    node_id: &str,
+) -> Option<MindmapToolbarSummary> {
+    use blocksuite_playground_doc::read::{BlockContent, SurfaceElementKind};
+    let root = snapshot.root.as_ref()?;
+    for node in root.walk() {
+        let BlockContent::Surface { elements, .. } = &node.content else {
+            continue;
+        };
+        for el in elements {
+            let SurfaceElementKind::Mindmap(mm) = &el.kind else {
+                continue;
+            };
+            if let Some(detail) = mm.nodes.get(node_id) {
+                return Some(MindmapToolbarSummary {
+                    mindmap_id: el.id.clone(),
+                    node_id: node_id.to_string(),
+                    layout_type: mm.layout_type,
+                    style: mm.style,
+                    is_root: detail
+                        .parent
+                        .as_deref()
+                        .is_none_or(|p| !mm.nodes.contains_key(p)),
+                    has_children: mm
+                        .nodes
+                        .values()
+                        .any(|d| d.parent.as_deref() == Some(node_id)),
+                    collapsed: detail.collapsed,
+                });
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn resolve_multi_targets<'a>(
+    snapshot: &'a blocksuite_playground_doc::read::PageSnapshot,
+    items: &[&SpatialItemInfo],
+) -> (
+    Vec<Option<&'a blocksuite_playground_doc::read::BlockNode>>,
+    Vec<Option<&'a blocksuite_playground_doc::read::SurfaceElement>>,
+) {
+    use blocksuite_playground_doc::read::{BlockContent, BlockNode};
+    let (mut blocks, mut surface_els) = (vec![None; items.len()], vec![None; items.len()]);
+    let (mut block_idx, mut surface_idx) = (
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+    );
+    for (i, item) in items.iter().enumerate() {
+        let map = if item.kind.is_block() {
+            &mut block_idx
+        } else {
+            &mut surface_idx
+        };
+        map.insert(item.id.as_str(), i);
+    }
+    let (mut rem_blocks, mut rem_surface) = (block_idx.len(), surface_idx.len());
+    for node in snapshot.root.iter().flat_map(BlockNode::walk) {
+        if rem_blocks > 0
+            && let Some(&i) = block_idx.get(node.id.as_str())
+            && blocks[i].is_none()
+        {
+            blocks[i] = Some(node);
+            rem_blocks -= 1;
+        }
+        if rem_surface > 0
+            && let BlockContent::Surface { elements, .. } = &node.content
+        {
+            for el in elements {
+                if let Some(&i) = surface_idx.get(el.id.as_str())
+                    && surface_els[i].is_none()
+                {
+                    surface_els[i] = Some(el);
+                    rem_surface -= 1;
+                    if rem_surface == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if rem_blocks == 0 && rem_surface == 0 {
+            return (blocks, surface_els);
+        }
+    }
+    if rem_blocks > 0 {
+        for node in snapshot.detached.iter().flat_map(BlockNode::walk) {
+            if let Some(&i) = block_idx.get(node.id.as_str())
+                && blocks[i].is_none()
+            {
+                blocks[i] = Some(node);
+                rem_blocks -= 1;
+                if rem_blocks == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    (blocks, surface_els)
+}
+
+pub(super) fn take_first_color_val(
+    got: &mut bool,
+    out_rgba: &mut Option<Hsla>,
+    out_val: &mut Option<ColorValue>,
+    theme: crate::theme::PlaygroundTheme,
+    val: &ColorValue,
+    override_val: Option<ColorValue>,
+    opaque_alpha: bool,
+) {
+    if *got {
+        return;
+    }
+    if let Some(mut c) = theme.resolve_color_value(val) {
+        if opaque_alpha && c.a > 0.0 {
+            c.a = 1.0;
+        }
+        *out_rgba = Some(c);
+    }
+    *out_val = Some(override_val.unwrap_or_else(|| val.clone()));
+    *got = true;
+}

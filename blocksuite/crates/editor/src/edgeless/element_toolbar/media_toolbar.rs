@@ -170,7 +170,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-caption",
                 "chrome.edgeless_element_toolbar.media_caption",
-                "Caption".to_string(),
+                "Caption",
                 56.0,
                 !sb.caption.is_empty(),
                 false,
@@ -229,7 +229,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-view",
                 "chrome.edgeless_element_toolbar.media_view",
-                view_label.to_string(),
+                view_label,
                 68.0,
                 sb.is_embed_view,
                 false,
@@ -243,7 +243,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-style",
                 "chrome.edgeless_element_toolbar.media_style",
-                "Style".to_string(),
+                "Style",
                 62.0,
                 open_sub == Some(ElementSubMenu::MediaStyle),
                 true,
@@ -257,7 +257,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-caption",
                 "chrome.edgeless_element_toolbar.media_caption",
-                "Caption".to_string(),
+                "Caption",
                 56.0,
                 !sb.caption.is_empty(),
                 false,
@@ -287,7 +287,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-open",
                 "chrome.edgeless_element_toolbar.media_open",
-                "Open".to_string(),
+                "Open",
                 64.0,
                 false,
                 false,
@@ -316,7 +316,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
                 bar = bar.child(text_action_btn(
                     "el-tb-media-view",
                     "chrome.edgeless_element_toolbar.media_view",
-                    view_label.to_string(),
+                    view_label,
                     68.0,
                     sb.is_embed_view,
                     false,
@@ -331,7 +331,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-style",
                 "chrome.edgeless_element_toolbar.media_style",
-                "Style".to_string(),
+                "Style",
                 62.0,
                 open_sub == Some(ElementSubMenu::MediaStyle),
                 true,
@@ -345,7 +345,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-caption",
                 "chrome.edgeless_element_toolbar.media_caption",
-                "Caption".to_string(),
+                "Caption",
                 56.0,
                 !sb.caption.is_empty(),
                 false,
@@ -362,7 +362,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-open",
                 "chrome.edgeless_element_toolbar.media_open",
-                "Open".to_string(),
+                "Open",
                 58.0,
                 false,
                 false,
@@ -390,7 +390,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-view",
                 "chrome.edgeless_element_toolbar.media_view",
-                view_label.to_string(),
+                view_label,
                 68.0,
                 sb.is_embed_view,
                 false,
@@ -404,7 +404,7 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-media-caption",
                 "chrome.edgeless_element_toolbar.media_caption",
-                "Caption".to_string(),
+                "Caption",
                 56.0,
                 !sb.caption.is_empty(),
                 false,
@@ -505,7 +505,7 @@ pub(super) fn build_media_style_menu<V: EdgelessElementToolbarHost>(
                     );
                 }))
                 .snapshot(
-                    SharedString::from(format!("chrome.edgeless_element_toolbar.sub.style_{key}")),
+                    format_args!("chrome.edgeless_element_toolbar.sub.style_{key}"),
                     Some("chrome.edgeless_element_toolbar.sub_menu"),
                 )
                 .snapshot_text(label)

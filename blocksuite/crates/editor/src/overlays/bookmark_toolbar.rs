@@ -340,7 +340,7 @@ impl Overlays {
                 rect,
                 1.0,
                 true,
-                "overlay.bookmark_toolbar",
+                format_args!("overlay.bookmark_toolbar"),
                 palette,
             )
             .child(

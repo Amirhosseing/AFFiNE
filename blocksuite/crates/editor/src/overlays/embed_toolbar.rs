@@ -388,7 +388,7 @@ impl Overlays {
             rect,
             1.0,
             true,
-            "overlay.embed_toolbar",
+            format_args!("overlay.embed_toolbar"),
             palette,
         )
         .child(

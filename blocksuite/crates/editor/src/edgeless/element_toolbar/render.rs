@@ -182,7 +182,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         .child(text_action_btn(
             "el-tb-unlock",
             "chrome.edgeless_element_toolbar.unlock",
-            "Click to unlock".to_string(),
+            "Click to unlock",
             118.0,
             false,
             false,
@@ -396,7 +396,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-release-group",
                 "chrome.edgeless_element_toolbar.release_from_group",
-                "Release".to_string(),
+                "Release",
                 64.0,
                 false,
                 false,
@@ -411,7 +411,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-wrap-frame",
                 "chrome.edgeless_element_toolbar.frame",
-                "Frame".to_string(),
+                "Frame",
                 52.0,
                 false,
                 false,
@@ -426,7 +426,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-group",
                 "chrome.edgeless_element_toolbar.group",
-                "Group".to_string(),
+                "Group",
                 52.0,
                 false,
                 false,
@@ -441,7 +441,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-align",
                 "chrome.edgeless_element_toolbar.align",
-                "Align".to_string(),
+                "Align",
                 58.0,
                 open_sub == Some(ElementSubMenu::Align),
                 true,

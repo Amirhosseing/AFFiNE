@@ -6,7 +6,10 @@ use ui::{
     canvas, div, point, prelude::*, px, size,
 };
 
-use crate::theme::{Palette, PlaygroundTheme};
+use crate::{
+    overlays::TOOLBAR_CHROME_BTN_RADIUS,
+    theme::{Palette, PlaygroundTheme},
+};
 
 use super::toolbar::{
     BRUSH_TOOL_SWATCH_SPECS, ChromeHoverTarget, EdgelessChromeMotionState, bind_chrome_button,
@@ -108,12 +111,11 @@ pub(super) fn build_brush_panel<V: EdgelessToolbarHost>(
         let display_color = color.opacity(swatch_alpha);
         let selected = active_color == token;
         let token_owned = token.to_string();
-        let snap_id = SharedString::from(format!("chrome.edgeless_toolbar.brush_color.{name}"));
         let mut btn = div()
             .id(SharedString::from(format!("brush-swatch-{name}")))
             .w(px(SWATCH))
             .h(px(SWATCH))
-            .rounded(px(4.0))
+            .rounded(px(TOOLBAR_CHROME_BTN_RADIUS))
             .flex()
             .items_center()
             .justify_center()
@@ -124,7 +126,10 @@ pub(super) fn build_brush_panel<V: EdgelessToolbarHost>(
                     0.16
                 }))
             })
-            .snapshot(snap_id, Some("chrome.edgeless_toolbar.brush_panel"))
+            .snapshot(
+                format_args!("chrome.edgeless_toolbar.brush_color.{name}"),
+                Some("chrome.edgeless_toolbar.brush_panel"),
+            )
             .child(
                 canvas(
                     |_, _, _| (),
@@ -176,15 +181,12 @@ pub(super) fn build_brush_panel<V: EdgelessToolbarHost>(
     for (idx, &w_val) in widths.iter().enumerate() {
         let selected = (active_width - w_val).abs() < 0.5;
         let dot_px = (4.0 + idx as f32 * 2.5).min(14.0);
-        let snap_id = SharedString::from(format!(
-            "chrome.edgeless_toolbar.brush_width.{}",
-            w_val as i32
-        ));
+        let width_px = w_val as i32;
         let mut btn = div()
-            .id(SharedString::from(format!("brush-width-{}", w_val as i32)))
+            .id(SharedString::from(format!("brush-width-{width_px}")))
             .w(px(SWATCH))
             .h(px(SWATCH))
-            .rounded(px(4.0))
+            .rounded(px(TOOLBAR_CHROME_BTN_RADIUS))
             .flex()
             .items_center()
             .justify_center()
@@ -195,8 +197,11 @@ pub(super) fn build_brush_panel<V: EdgelessToolbarHost>(
                     0.16
                 }))
             })
-            .snapshot(snap_id, Some("chrome.edgeless_toolbar.brush_panel"))
-            .snapshot_text(format!("{}px", w_val as i32))
+            .snapshot(
+                format_args!("chrome.edgeless_toolbar.brush_width.{width_px}"),
+                Some("chrome.edgeless_toolbar.brush_panel"),
+            )
+            .snapshot_text(format_args!("{width_px}px"))
             .child(
                 canvas(
                     |_, _, _| (),

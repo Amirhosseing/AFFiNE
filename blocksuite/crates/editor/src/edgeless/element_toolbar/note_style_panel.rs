@@ -124,10 +124,10 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
                     );
                 }))
                 .snapshot(
-                    SharedString::from(format!(
+                    format_args!(
                         "chrome.edgeless_element_toolbar.note_style.bg.{}",
                         swatch.key
-                    )),
+                    ),
                     Some("chrome.edgeless_element_toolbar.note_style_panel"),
                 )
                 .snapshot_text(swatch.key)
@@ -215,9 +215,7 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
                     );
                 }))
                 .snapshot(
-                    SharedString::from(format!(
-                        "chrome.edgeless_element_toolbar.note_style.shadow.{id}"
-                    )),
+                    format_args!("chrome.edgeless_element_toolbar.note_style.shadow.{id}"),
                     Some("chrome.edgeless_element_toolbar.note_style_panel"),
                 )
                 .snapshot_text(label)
@@ -263,9 +261,7 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
                     );
                 }))
                 .snapshot(
-                    SharedString::from(format!(
-                        "chrome.edgeless_element_toolbar.note_style.border.{id}"
-                    )),
+                    format_args!("chrome.edgeless_element_toolbar.note_style.border.{id}"),
                     Some("chrome.edgeless_element_toolbar.note_style_panel"),
                 )
                 .snapshot_text(label)
@@ -307,12 +303,10 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
                     );
                 }))
                 .snapshot(
-                    SharedString::from(format!(
-                        "chrome.edgeless_element_toolbar.note_style.border_size.{bs_i}"
-                    )),
+                    format_args!("chrome.edgeless_element_toolbar.note_style.border_size.{bs_i}"),
                     Some("chrome.edgeless_element_toolbar.note_style_panel"),
                 )
-                .snapshot_text(format!("{bs_i}px"))
+                .snapshot_text(format_args!("{bs_i}px"))
                 .child(format!("{bs_i}px")),
         );
     }
@@ -352,9 +346,7 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
                     );
                 }))
                 .snapshot(
-                    SharedString::from(format!(
-                        "chrome.edgeless_element_toolbar.note_style.radius.{rad_i}"
-                    )),
+                    format_args!("chrome.edgeless_element_toolbar.note_style.radius.{rad_i}"),
                     Some("chrome.edgeless_element_toolbar.note_style_panel"),
                 )
                 .snapshot_text(label)
@@ -501,10 +493,10 @@ pub(super) fn build_scale_dropdown<V: EdgelessElementToolbarHost>(
                     this.edgeless_element_action(action.clone(), window, cx);
                 }))
                 .snapshot(
-                    SharedString::from(format!("chrome.edgeless_element_toolbar.sub.scale_{pct}")),
+                    format_args!("chrome.edgeless_element_toolbar.sub.scale_{pct}"),
                     Some("chrome.edgeless_element_toolbar.sub_menu"),
                 )
-                .snapshot_text(label.clone())
+                .snapshot_text(&label)
                 .child(div().flex_1().child(label))
                 .child(if active { "\u{2713}" } else { "" }),
         );

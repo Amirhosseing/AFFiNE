@@ -519,7 +519,7 @@ impl Overlays {
                     rect,
                     1.0,
                     true,
-                    "overlay.callout_toolbar",
+                    format_args!("overlay.callout_toolbar"),
                     palette,
                 )
                 .child(

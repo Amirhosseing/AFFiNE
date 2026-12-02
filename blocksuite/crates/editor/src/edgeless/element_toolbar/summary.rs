@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use blocksuite_playground_doc::read::{
     BlockContent, ColorValue, ConnectorMode, EndpointStyle, NoteDisplayMode, PageSnapshot,
     ShapeStyle, ShapeType, StrokeStyle, SurfaceElementKind, TextAlign,
@@ -6,10 +8,11 @@ use blocksuite_playground_doc::read::{
 use crate::theme::{Palette, PlaygroundTheme};
 
 use super::{
-    EdgelessAuthoringState, ElementToolbarSummary, MindmapToolbarSummary, ShapePreset,
-    SpatialItemInfo, SpatialItemKind, SurfaceBlockToolbarSummary, WorldRect, json_to_color_value,
+    EdgelessAuthoringState, ElementToolbarSummary, ShapePreset, SpatialItemInfo, SpatialItemKind,
+    SurfaceBlockToolbarSummary, WorldRect, find_mindmap_for_node, json_to_color_value,
     note_border_radius, note_border_style, note_collapse, note_scale, note_shadow_type, parse_xywh,
-    prop_bool, prop_f32, resolve_edgeless_color, typography::ElementTypography,
+    prop_bool, prop_f32, resolve_edgeless_color, resolve_multi_targets, take_first_color_val,
+    typography::ElementTypography,
 };
 
 fn resolve_endpoint_world_point(
@@ -76,10 +79,21 @@ pub fn sync_selection_from_snapshot(
     if authoring.selection.is_empty() {
         return;
     }
+    let painted_ids: Option<HashSet<&str>> =
+        (authoring.selection.len() > 4 && authoring.painted_items.len() > 4).then(|| {
+            authoring
+                .painted_items
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect()
+        });
     let missing: Vec<String> = authoring
         .selection
         .iter()
-        .filter(|id| !authoring.painted_items.iter().any(|p| p.id == **id))
+        .filter(|id| match &painted_ids {
+            Some(set) => !set.contains(id.as_str()),
+            None => !authoring.painted_items.iter().any(|p| p.id == **id),
+        })
         .cloned()
         .collect();
     if missing.is_empty() {
@@ -209,40 +223,6 @@ fn shape_preset_from_read(shape_type: ShapeType, radius: f64) -> ShapePreset {
     }
 }
 
-fn find_mindmap_for_node(snapshot: &PageSnapshot, node_id: &str) -> Option<MindmapToolbarSummary> {
-    let root = snapshot.root.as_ref()?;
-    for node in root.walk() {
-        let BlockContent::Surface { elements, .. } = &node.content else {
-            continue;
-        };
-        for el in elements {
-            let SurfaceElementKind::Mindmap(mm) = &el.kind else {
-                continue;
-            };
-            if let Some(detail) = mm.nodes.get(node_id) {
-                let is_root = detail
-                    .parent
-                    .as_deref()
-                    .is_none_or(|p| !mm.nodes.contains_key(p));
-                let has_children = mm
-                    .nodes
-                    .values()
-                    .any(|d| d.parent.as_deref() == Some(node_id));
-                return Some(MindmapToolbarSummary {
-                    mindmap_id: el.id.clone(),
-                    node_id: node_id.to_string(),
-                    layout_type: mm.layout_type,
-                    style: mm.style,
-                    is_root,
-                    has_children,
-                    collapsed: detail.collapsed,
-                });
-            }
-        }
-    }
-    None
-}
-
 /// Inspect the current Edgeless selection and summarize which toolbar controls apply.
 pub fn summarize_element_toolbar(
     snapshot: &PageSnapshot,
@@ -254,14 +234,26 @@ pub fn summarize_element_toolbar(
     if authoring.selection.is_empty() {
         return None;
     }
-    let selected_items: Vec<_> = authoring
-        .painted_items
-        .iter()
-        .filter(|i| authoring.selection.contains(&i.id))
-        .collect();
-    if selected_items.is_empty() {
-        return None;
-    }
+    let single_slot;
+    let multi_items: Vec<&SpatialItemInfo>;
+    let selected_items: &[&SpatialItemInfo] = if authoring.selection.len() == 1 {
+        let item = authoring
+            .painted_items
+            .iter()
+            .find(|i| authoring.selection.contains(&i.id))?;
+        single_slot = [item];
+        &single_slot
+    } else {
+        multi_items = authoring
+            .painted_items
+            .iter()
+            .filter(|i| authoring.selection.contains(&i.id))
+            .collect();
+        if multi_items.is_empty() {
+            return None;
+        }
+        &multi_items
+    };
 
     let selected_count = selected_items.len();
     let mut is_locked = false;
@@ -292,7 +284,9 @@ pub fn summarize_element_toolbar(
     let has_shape_grip = single.is_some_and(|i| i.kind == SpatialItemKind::Shape);
     let has_frame_actions = single.is_some_and(|i| i.kind == SpatialItemKind::Frame);
     let has_group_actions = single.is_some_and(|i| i.kind == SpatialItemKind::Group);
-    let mindmap = single.and_then(|i| find_mindmap_for_node(snapshot, &i.id));
+    let mindmap = single
+        .filter(|i| i.in_mindmap)
+        .and_then(|i| find_mindmap_for_node(snapshot, &i.id));
     let mut typography = None;
     let mut can_copy_markdown = false;
     let mut surface_block: Option<SurfaceBlockToolbarSummary> = None;
@@ -319,19 +313,12 @@ pub fn summarize_element_toolbar(
     let mut has_non_note_fill = false;
     let mut is_shape_text = false;
 
-    let mut fill_color = theme
-        .css_color("--affine-palette-shape-yellow")
-        .unwrap_or(palette.brand);
-    let mut stroke_color = theme
-        .css_color("--affine-v2-edgeless-palette-black")
-        .unwrap_or(palette.text_primary);
-    let mut text_color = palette.text_primary;
-    let mut fill_color_value = ColorValue::Single("#fcd34d".into());
-    let mut stroke_color_value = ColorValue::Themed {
-        light: "#000000".into(),
-        dark: "#ffffff".into(),
-    };
-    let mut text_color_value = ColorValue::Single("#000000".into());
+    let mut fill_color = None;
+    let mut stroke_color = None;
+    let mut text_color = None;
+    let mut fill_color_value = None;
+    let mut stroke_color_value = None;
+    let mut text_color_value = None;
     let mut text_align = TextAlign::Center;
     let mut stroke_style = StrokeStyle::Solid;
     let mut stroke_width = 2.0;
@@ -342,26 +329,13 @@ pub fn summarize_element_toolbar(
     let mut front_endpoint = EndpointStyle::None;
     let mut rear_endpoint = EndpointStyle::Arrow;
     let mut note_in_page = false;
-    let mut note_shadow = "--affine-note-shadow-box".to_string();
+    let mut note_shadow: Option<String> = None;
     let mut note_border_style_val = StrokeStyle::None;
     let mut note_border_size_val = 4.0_f64;
     let mut note_border_radius_val = 8.0_f64;
     let mut note_auto_height = true;
     let mut note_scale_val = 1.0_f32;
-
-    let primary_page_note_id: Option<&str> = snapshot.root.as_ref().and_then(|root| {
-        let mut page_notes = root
-            .children
-            .iter()
-            .filter(|c| c.is_page_visible_note())
-            .map(|c| c.id.as_str());
-        let first = page_notes.next()?;
-        if page_notes.next().is_none() {
-            Some(first)
-        } else {
-            None
-        }
-    });
+    let mut primary_page_note_cache: Option<Option<&str>> = None;
 
     let mut got_fill = false;
     let mut got_stroke = false;
@@ -375,7 +349,10 @@ pub fn summarize_element_toolbar(
     let mut got_note_mode = false;
     let mut got_note_shadow = false;
 
-    for item in &selected_items {
+    let multi_targets =
+        (selected_count > 1).then(|| resolve_multi_targets(snapshot, selected_items));
+
+    for (idx, item) in selected_items.iter().enumerate() {
         if item.locked {
             is_locked = true;
         }
@@ -424,6 +401,17 @@ pub fn summarize_element_toolbar(
                 has_fill = true;
                 has_note_fill = true;
                 has_note_shadow = true;
+                let primary_page_note_id = *primary_page_note_cache.get_or_insert_with(|| {
+                    snapshot.root.as_ref().and_then(|root| {
+                        let mut page_notes = root
+                            .children
+                            .iter()
+                            .filter(|c| c.is_page_visible_note())
+                            .map(|c| c.id.as_str());
+                        let first = page_notes.next()?;
+                        page_notes.next().is_none().then_some(first)
+                    })
+                });
                 if primary_page_note_id == Some(item.id.as_str()) {
                     note_is_page_root = true;
                 } else {
@@ -441,7 +429,11 @@ pub fn summarize_element_toolbar(
             continue;
         };
         if item.kind.is_block() {
-            if let Some(node) = snapshot.block(&item.id) {
+            let block_node = match &multi_targets {
+                Some((blocks, _)) => blocks[idx],
+                None => snapshot.block(&item.id),
+            };
+            if let Some(node) = block_node {
                 if super::prop_bool(node, "prop:lockedBySelf", false) {
                     is_locked = true;
                 }
@@ -450,10 +442,10 @@ pub fn summarize_element_toolbar(
                     && let Some(bg) = node.props.get("prop:background")
                 {
                     if let Some(c) = resolve_edgeless_color(bg, theme) {
-                        fill_color = c;
+                        fill_color = Some(c);
                     }
                     if let Some(cv) = json_to_color_value(bg) {
-                        fill_color_value = cv;
+                        fill_color_value = Some(cv);
                     }
                     got_fill = true;
                 }
@@ -470,7 +462,7 @@ pub fn summarize_element_toolbar(
                         got_note_mode = true;
                     }
                     if !got_note_shadow {
-                        note_shadow = note_shadow_type(node).to_string();
+                        note_shadow = Some(note_shadow_type(node).to_string());
                         if let Some((bs, bw)) = note_border_style(node) {
                             note_border_style_val = match bs {
                                 ui::BorderStyle::Solid => StrokeStyle::Solid,
@@ -506,10 +498,10 @@ pub fn summarize_element_toolbar(
                     });
                     if !got_stroke && let Some(col) = node.props.get("prop:color") {
                         if let Some(c) = resolve_edgeless_color(col, theme) {
-                            stroke_color = c;
+                            stroke_color = Some(c);
                         }
                         if let Some(cv) = json_to_color_value(col) {
-                            stroke_color_value = cv;
+                            stroke_color_value = Some(cv);
                         }
                         got_stroke = true;
                     }
@@ -527,13 +519,16 @@ pub fn summarize_element_toolbar(
             }
             continue;
         }
-        for node in root.walk() {
-            let BlockContent::Surface { elements, .. } = &node.content else {
-                continue;
-            };
-            let Some(el) = elements.iter().find(|e| e.id == item.id) else {
-                continue;
-            };
+        let surface_el = match &multi_targets {
+            Some((_, els)) => els[idx],
+            None => root.walk().find_map(|node| {
+                let BlockContent::Surface { elements, .. } = &node.content else {
+                    return None;
+                };
+                elements.iter().find(|e| e.id == item.id)
+            }),
+        };
+        if let Some(el) = surface_el {
             if el.locked_by_self {
                 is_locked = true;
             }
@@ -552,31 +547,33 @@ pub fn summarize_element_toolbar(
                     } else if single.is_some() && mindmap.is_none() {
                         can_add_text = true;
                     }
-                    if !got_fill {
-                        if let Some(c) = theme.resolve_color_value(&s.fill_color) {
-                            fill_color = c;
-                        }
-                        fill_color_value = if s.filled {
-                            s.fill_color.clone()
-                        } else {
-                            ColorValue::Single("transparent".into())
-                        };
-                        got_fill = true;
-                    }
-                    if !got_stroke {
-                        if let Some(c) = theme.resolve_color_value(&s.stroke_color) {
-                            stroke_color = c;
-                        }
-                        stroke_color_value = s.stroke_color.clone();
-                        got_stroke = true;
-                    }
-                    if !got_text_color {
-                        if let Some(c) = theme.resolve_color_value(&s.color) {
-                            text_color = c;
-                        }
-                        text_color_value = s.color.clone();
-                        got_text_color = true;
-                    }
+                    take_first_color_val(
+                        &mut got_fill,
+                        &mut fill_color,
+                        &mut fill_color_value,
+                        theme,
+                        &s.fill_color,
+                        (!s.filled).then(|| ColorValue::Single("transparent".into())),
+                        false,
+                    );
+                    take_first_color_val(
+                        &mut got_stroke,
+                        &mut stroke_color,
+                        &mut stroke_color_value,
+                        theme,
+                        &s.stroke_color,
+                        None,
+                        false,
+                    );
+                    take_first_color_val(
+                        &mut got_text_color,
+                        &mut text_color,
+                        &mut text_color_value,
+                        theme,
+                        &s.color,
+                        None,
+                        false,
+                    );
                     if !got_text_align {
                         text_align = s.text_align;
                         got_text_align = true;
@@ -615,13 +612,15 @@ pub fn summarize_element_toolbar(
                     } else if single.is_some() {
                         can_add_text = true;
                     }
-                    if !got_stroke {
-                        if let Some(col) = theme.resolve_color_value(&c.stroke) {
-                            stroke_color = col;
-                        }
-                        stroke_color_value = c.stroke.clone();
-                        got_stroke = true;
-                    }
+                    take_first_color_val(
+                        &mut got_stroke,
+                        &mut stroke_color,
+                        &mut stroke_color_value,
+                        theme,
+                        &c.stroke,
+                        None,
+                        false,
+                    );
                     if !got_style {
                         stroke_style = c.stroke_style;
                         stroke_width = c.stroke_width;
@@ -648,16 +647,15 @@ pub fn summarize_element_toolbar(
                 }
                 SurfaceElementKind::Brush(s) | SurfaceElementKind::Highlighter(s) => {
                     let is_highlighter = matches!(el.kind, SurfaceElementKind::Highlighter(_));
-                    if !got_stroke {
-                        if let Some(mut col) = theme.resolve_color_value(&s.color) {
-                            if is_highlighter && col.a > 0.0 {
-                                col.a = 1.0;
-                            }
-                            stroke_color = col;
-                        }
-                        stroke_color_value = s.color.clone();
-                        got_stroke = true;
-                    }
+                    take_first_color_val(
+                        &mut got_stroke,
+                        &mut stroke_color,
+                        &mut stroke_color_value,
+                        theme,
+                        &s.color,
+                        None,
+                        is_highlighter,
+                    );
                     if !got_style {
                         stroke_width = s.line_width;
                         got_style = true;
@@ -668,13 +666,15 @@ pub fn summarize_element_toolbar(
                     typography.get_or_insert_with(|| {
                         ElementTypography::new(&t.font_family, &t.font_weight, &t.font_style)
                     });
-                    if !got_stroke {
-                        if let Some(col) = theme.resolve_color_value(&t.color) {
-                            stroke_color = col;
-                        }
-                        stroke_color_value = t.color.clone();
-                        got_stroke = true;
-                    }
+                    take_first_color_val(
+                        &mut got_stroke,
+                        &mut stroke_color,
+                        &mut stroke_color_value,
+                        theme,
+                        &t.color,
+                        None,
+                        false,
+                    );
                     if !got_font {
                         font_size = t.font_size;
                         got_font = true;
@@ -724,12 +724,23 @@ pub fn summarize_element_toolbar(
         is_shape_text,
         mindmap,
         surface_block,
-        fill_color,
-        stroke_color,
-        text_color,
-        fill_color_value,
-        stroke_color_value,
-        text_color_value,
+        fill_color: fill_color.unwrap_or_else(|| {
+            theme
+                .css_color("--affine-palette-shape-yellow")
+                .unwrap_or(palette.brand)
+        }),
+        stroke_color: stroke_color.unwrap_or_else(|| {
+            theme
+                .css_color("--affine-v2-edgeless-palette-black")
+                .unwrap_or(palette.text_primary)
+        }),
+        text_color: text_color.unwrap_or(palette.text_primary),
+        fill_color_value: fill_color_value.unwrap_or_else(|| ColorValue::Single("#fcd34d".into())),
+        stroke_color_value: stroke_color_value.unwrap_or_else(|| ColorValue::Themed {
+            light: "#000000".into(),
+            dark: "#ffffff".into(),
+        }),
+        text_color_value: text_color_value.unwrap_or_else(|| ColorValue::Single("#000000".into())),
         text_align,
         stroke_style,
         stroke_width,
@@ -741,11 +752,134 @@ pub fn summarize_element_toolbar(
         front_endpoint,
         rear_endpoint,
         note_in_page,
-        note_shadow,
+        note_shadow: note_shadow.unwrap_or_else(|| "--affine-note-shadow-box".to_string()),
         note_border_style: note_border_style_val,
         note_border_size: note_border_size_val,
         note_border_radius: note_border_radius_val,
         note_auto_height,
         note_scale: note_scale_val,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edgeless::{SpatialItemInfo, SpatialItemKind, WorldRect};
+    use blocksuite_playground_doc::read::{
+        BlockNode, RichText, SurfaceElement, SurfaceShape, VerticalAlign,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn dummy_item(id: &str, kind: SpatialItemKind, in_mindmap: bool) -> SpatialItemInfo {
+        SpatialItemInfo {
+            id: id.into(),
+            kind,
+            shape_type: None,
+            surface_id: Some("surf".into()),
+            rect: WorldRect::new(0.0, 0.0, 100.0, 50.0),
+            rotate_deg: 0.0,
+            index: "a0".into(),
+            scale: 1.0,
+            stroke_width: 2.0,
+            polyline: Vec::new(),
+            frame_children: Vec::new(),
+            group_children: Vec::new(),
+            parent_group_id: None,
+            title_pill_rect: None,
+            locked: false,
+            in_mindmap,
+        }
+    }
+
+    #[test]
+    fn summarize_multi_selection_resolves_blocks_and_surface_elements() {
+        let shape = SurfaceElement {
+            id: "s1".into(),
+            index: "a0".into(),
+            hidden: false,
+            locked_by_self: false,
+            seed: 1,
+            rotate: 0.0,
+            props: BTreeMap::new(),
+            kind: SurfaceElementKind::Shape(SurfaceShape {
+                shape_type: ShapeType::Rect,
+                radius: 0.2,
+                xywh: [0.0, 0.0, 80.0, 40.0],
+                filled: true,
+                fill_color: ColorValue::Single("#ff0000".into()),
+                stroke_color: ColorValue::Single("#000000".into()),
+                stroke_width: 3.0,
+                stroke_style: StrokeStyle::Dash,
+                shape_style: ShapeStyle::General,
+                roughness: 1.0,
+                text: RichText::default(),
+                text_display: true,
+                color: ColorValue::Single("#111111".into()),
+                font_family: "sans".into(),
+                font_size: 18.0,
+                font_weight: "400".into(),
+                font_style: "normal".into(),
+                text_align: TextAlign::Left,
+                text_vertical_align: VerticalAlign::Center,
+                padding: [0.0, 0.0],
+            }),
+        };
+        let note = BlockNode {
+            id: "n1".into(),
+            flavour: "affine:note".into(),
+            version: Some(1),
+            content: BlockContent::Note {
+                xywh: "[0,0,200,100]".into(),
+                display_mode: NoteDisplayMode::Both,
+                background: serde_json::Value::Null,
+                hidden: false,
+            },
+            props: BTreeMap::from([("prop:background".into(), serde_json::json!("#00ff00"))]),
+            children: Vec::new(),
+        };
+        let surface = BlockNode {
+            id: "surf".into(),
+            flavour: "affine:surface".into(),
+            version: Some(1),
+            content: BlockContent::Surface {
+                element_count: 1,
+                elements: vec![shape],
+            },
+            props: BTreeMap::new(),
+            children: Vec::new(),
+        };
+        let root = BlockNode {
+            id: "page".into(),
+            flavour: "affine:page".into(),
+            version: Some(1),
+            content: BlockContent::Page {
+                title: RichText::default(),
+            },
+            props: BTreeMap::new(),
+            children: vec![note, surface],
+        };
+        let snapshot = PageSnapshot {
+            doc_id: "d".into(),
+            root: Some(root),
+            detached: Vec::new(),
+        };
+        let mut authoring = EdgelessAuthoringState::default();
+        authoring.selection = BTreeSet::from(["s1".into(), "n1".into()]);
+        authoring.painted_items = vec![
+            dummy_item("s1", SpatialItemKind::Shape, false),
+            dummy_item("n1", SpatialItemKind::Note, false),
+        ]
+        .into();
+        let theme = PlaygroundTheme::Light;
+        let palette = Palette::new(theme);
+        let summary = summarize_element_toolbar(&snapshot, &authoring, theme, &palette, |_| false)
+            .expect("summary");
+        assert!(summary.has_fill && summary.has_stroke && summary.note_in_page);
+        assert_eq!(
+            summary.fill_color_value,
+            ColorValue::Single("#ff0000".into())
+        );
+        assert_eq!(summary.stroke_width, 3.0);
+        assert_eq!(summary.shape_preset, ShapePreset::RoundedRect);
+    }
 }

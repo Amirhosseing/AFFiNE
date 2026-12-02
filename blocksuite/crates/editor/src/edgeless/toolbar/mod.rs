@@ -167,55 +167,50 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
     let tools: [(&'static str, &'static str, &'static str, EdgelessTool); 9] = [
         (
             "edgeless-tool-select",
-            "chrome.edgeless_toolbar.select",
+            "select",
             "SelectIcon",
             EdgelessTool::Select,
         ),
-        (
-            "edgeless-tool-hand",
-            "chrome.edgeless_toolbar.hand",
-            "HandIcon",
-            EdgelessTool::Hand,
-        ),
+        ("edgeless-tool-hand", "hand", "HandIcon", EdgelessTool::Hand),
         (
             "edgeless-tool-note",
-            "chrome.edgeless_toolbar.note",
+            "note",
             "NoteShadowDuotoneIcon",
             EdgelessTool::Note,
         ),
         (
             "edgeless-tool-shape",
-            "chrome.edgeless_toolbar.shape",
+            "shape",
             "ShapeIcon",
             EdgelessTool::Shape(ShapePreset::Rect),
         ),
         (
             "edgeless-tool-connector",
-            "chrome.edgeless_toolbar.connector",
+            "connector",
             "ConnectorEIcon",
             EdgelessTool::Connector,
         ),
         (
             "edgeless-tool-brush",
-            "chrome.edgeless_toolbar.brush",
+            "brush",
             "PenIcon",
             EdgelessTool::Brush,
         ),
         (
             "edgeless-tool-highlighter",
-            "chrome.edgeless_toolbar.highlighter",
+            "highlighter",
             "BrushIcon",
             EdgelessTool::Highlighter,
         ),
         (
             "edgeless-tool-text",
-            "chrome.edgeless_toolbar.text",
+            "text",
             "AddTextIcon",
             EdgelessTool::Text,
         ),
         (
             "edgeless-tool-frame",
-            "chrome.edgeless_toolbar.frame",
+            "frame",
             "FrameIcon",
             EdgelessTool::Frame,
         ),
@@ -240,7 +235,7 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .snapshot("chrome.edgeless_toolbar", Some(EDGELESS_VIEWPORT_ID));
 
-    for (idx, (el_id, snap_id, icon_name, target_tool)) in tools.into_iter().enumerate() {
+    for (idx, (el_id, snap_suffix, icon_name, target_tool)) in tools.into_iter().enumerate() {
         let active = match (tool, target_tool) {
             (EdgelessTool::Shape(_), EdgelessTool::Shape(_)) => true,
             (a, b) => a == b,
@@ -257,7 +252,10 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .snapshot(snap_id, Some("chrome.edgeless_toolbar"))
+            .snapshot(
+                format_args!("chrome.edgeless_toolbar.{snap_suffix}"),
+                Some("chrome.edgeless_toolbar"),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -351,33 +349,23 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
             Option<&'static str>,
             ShapePreset,
         ); 5] = [
-            (
-                "shape-rect",
-                "chrome.edgeless_toolbar.shape.rect",
-                Some("SquareIcon"),
-                ShapePreset::Rect,
-            ),
-            (
-                "shape-ellipse",
-                "chrome.edgeless_toolbar.shape.ellipse",
-                None,
-                ShapePreset::Ellipse,
-            ),
+            ("shape-rect", "rect", Some("SquareIcon"), ShapePreset::Rect),
+            ("shape-ellipse", "ellipse", None, ShapePreset::Ellipse),
             (
                 "shape-diamond",
-                "chrome.edgeless_toolbar.shape.diamond",
+                "diamond",
                 Some("DiamondIcon"),
                 ShapePreset::Diamond,
             ),
             (
                 "shape-triangle",
-                "chrome.edgeless_toolbar.shape.triangle",
+                "triangle",
                 Some("TriangleIcon"),
                 ShapePreset::Triangle,
             ),
             (
                 "shape-rounded-rect",
-                "chrome.edgeless_toolbar.shape.rounded_rect",
+                "rounded_rect",
                 Some("RoundedRectangleIcon"),
                 ShapePreset::RoundedRect,
             ),
@@ -410,7 +398,7 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
         if !shadows.is_empty() {
             sub = sub.shadow(shadows.into());
         }
-        for (idx, (el_id, snap_id, icon_name, shape_kind)) in variants.into_iter().enumerate() {
+        for (idx, (el_id, snap_suffix, icon_name, shape_kind)) in variants.into_iter().enumerate() {
             let active = picker.active_shape == shape_kind;
             let icon_color = if active { palette.brand } else { palette.icon };
             let mut btn = div()
@@ -421,7 +409,10 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
                 .flex()
                 .items_center()
                 .justify_center()
-                .snapshot(snap_id, Some("chrome.edgeless_toolbar.shape_picker"))
+                .snapshot(
+                    format_args!("chrome.edgeless_toolbar.shape.{snap_suffix}"),
+                    Some("chrome.edgeless_toolbar.shape_picker"),
+                )
                 .child(
                     canvas(
                         |_, _, _| (),

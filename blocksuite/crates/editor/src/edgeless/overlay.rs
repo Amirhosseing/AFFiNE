@@ -63,7 +63,7 @@ pub fn build_edgeless_authoring_overlay(
                 .child(circle)
                 .cursor_pointer()
                 .snapshot(
-                    format!("edgeless.mindmap.toggle.{id}"),
+                    format_args!("edgeless.mindmap.toggle.{id}"),
                     Some(EDGELESS_VIEWPORT_ID),
                 )
                 .into_any_element(),
@@ -135,16 +135,18 @@ pub fn build_edgeless_authoring_overlay(
                 .into_any_element(),
             );
             if visible_box {
-                elements.push(
-                    div()
-                        .absolute()
-                        .left(px(x0))
-                        .top(px(y0))
-                        .w(px(w))
-                        .h(px(h))
-                        .snapshot("edgeless.selection_box", Some(EDGELESS_VIEWPORT_ID))
-                        .into_any_element(),
-                );
+                elements.extend(ui::harness::snapshot_children(|boxes| {
+                    boxes.push(
+                        div()
+                            .absolute()
+                            .left(px(x0))
+                            .top(px(y0))
+                            .w(px(w))
+                            .h(px(h))
+                            .snapshot("edgeless.selection_box", Some(EDGELESS_VIEWPORT_ID))
+                            .into_any_element(),
+                    );
+                }));
             }
         } else {
             let mut box_el = div()
@@ -267,33 +269,35 @@ pub fn build_edgeless_authoring_overlay(
 
             // Invisible 12px outer-corner rotation hit zones (replacing legacy top protruding knob).
             if single_rotatable.is_some() {
-                let rotate_zones = [
-                    ("edgeless.handle.rotate_nw", x0 - 12.0, y0 - 12.0),
-                    (HandleKind::Rotate.snapshot_id(), x1 + 12.0, y0 - 12.0),
-                    ("edgeless.handle.rotate_se", x1 + 12.0, y1 + 12.0),
-                    ("edgeless.handle.rotate_sw", x0 - 12.0, y1 + 12.0),
-                ];
-                for (snap_id, zx, zy) in rotate_zones {
-                    let (rzx, rzy) = rotate_point_around(zx, zy, mx, my, rot_deg);
-                    let rx = (rzx - 6.0).round();
-                    let ry = (rzy - 6.0).round();
-                    if rx >= 0.0
-                        && ry >= 0.0
-                        && rx + 12.0 <= viewport_width
-                        && ry + 12.0 <= viewport_height
-                    {
-                        elements.push(
-                            div()
-                                .absolute()
-                                .left(px(rx))
-                                .top(px(ry))
-                                .w(px(12.0))
-                                .h(px(12.0))
-                                .snapshot(snap_id, Some(EDGELESS_VIEWPORT_ID))
-                                .into_any_element(),
-                        );
+                elements.extend(ui::harness::snapshot_children(|zones| {
+                    let rotate_zones = [
+                        ("edgeless.handle.rotate_nw", x0 - 12.0, y0 - 12.0),
+                        (HandleKind::Rotate.snapshot_id(), x1 + 12.0, y0 - 12.0),
+                        ("edgeless.handle.rotate_se", x1 + 12.0, y1 + 12.0),
+                        ("edgeless.handle.rotate_sw", x0 - 12.0, y1 + 12.0),
+                    ];
+                    for (snap_id, zx, zy) in rotate_zones {
+                        let (rzx, rzy) = rotate_point_around(zx, zy, mx, my, rot_deg);
+                        let rx = (rzx - 6.0).round();
+                        let ry = (rzy - 6.0).round();
+                        if rx >= 0.0
+                            && ry >= 0.0
+                            && rx + 12.0 <= viewport_width
+                            && ry + 12.0 <= viewport_height
+                        {
+                            zones.push(
+                                div()
+                                    .absolute()
+                                    .left(px(rx))
+                                    .top(px(ry))
+                                    .w(px(12.0))
+                                    .h(px(12.0))
+                                    .snapshot(snap_id, Some(EDGELESS_VIEWPORT_ID))
+                                    .into_any_element(),
+                            );
+                        }
                     }
-                }
+                }));
             }
 
             // Four-way `auto-complete` quick-connect arrows around a single selected unlocked Shape
@@ -402,7 +406,7 @@ pub fn build_edgeless_authoring_overlay(
                     .text_size(px(11.0))
                     .text_color(palette.background)
                     .snapshot("edgeless.transform_hud", Some(EDGELESS_VIEWPORT_ID))
-                    .snapshot_text(label.clone())
+                    .snapshot_text(&label)
                     .child(label)
                     .into_any_element(),
             );

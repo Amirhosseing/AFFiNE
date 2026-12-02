@@ -69,31 +69,37 @@ pub fn build_zoom_controls<V: 'static>(
     };
     let icon_color = palette.icon;
 
-    let make_button =
-        |idx: usize, id: &'static str, snap_id: &'static str, label: String, width: f32| {
-            let target = ChromeHoverTarget::Zoom(idx);
-            let m_down = motion.clone();
-            let btn = div()
-                .id(id)
-                .w(px(width))
-                .h(px(btn_h))
-                .rounded(px(ZOOM_BTN_RADIUS))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(if touch_mode { 14.0 } else { 12.0 }))
-                .font_weight(ui::FontWeight::MEDIUM)
-                .text_color(palette.text_primary)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    cx.stop_propagation();
-                    m_down.update(cx, |s, cx| s.on_mouse_down(target, cx));
-                })
-                .snapshot(snap_id, Some("chrome.edgeless_zoom"))
-                .snapshot_text(label.clone())
-                .child(label);
-            bind_chrome_button(btn, target, &motion, cx, false, palette, theme)
-        };
+    let make_button = |idx: usize,
+                       id: &'static str,
+                       snap_suffix: &'static str,
+                       label: ui::SharedString,
+                       width: f32| {
+        let target = ChromeHoverTarget::Zoom(idx);
+        let m_down = motion.clone();
+        let btn = div()
+            .id(id)
+            .w(px(width))
+            .h(px(btn_h))
+            .rounded(px(ZOOM_BTN_RADIUS))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(if touch_mode { 14.0 } else { 12.0 }))
+            .font_weight(ui::FontWeight::MEDIUM)
+            .text_color(palette.text_primary)
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                m_down.update(cx, |s, cx| s.on_mouse_down(target, cx));
+            })
+            .snapshot(
+                format_args!("chrome.edgeless_zoom.{snap_suffix}"),
+                Some("chrome.edgeless_zoom"),
+            )
+            .snapshot_text(&label)
+            .child(label);
+        bind_chrome_button(btn, target, &motion, cx, false, palette, theme)
+    };
 
     let fit_target = ChromeHoverTarget::Zoom(0);
     let m_fit_down = motion.clone();
@@ -149,34 +155,16 @@ pub fn build_zoom_controls<V: 'static>(
         .snapshot("chrome.edgeless_zoom", Some(EDGELESS_VIEWPORT_ID))
         .child(fit_btn)
         .child(
-            make_button(
-                1,
-                "edgeless-zoom-out",
-                "chrome.edgeless_zoom.out",
-                "\u{2212}".into(),
-                w_step,
-            )
-            .on_click(cx.listener(on_out)),
+            make_button(1, "edgeless-zoom-out", "out", "\u{2212}".into(), w_step)
+                .on_click(cx.listener(on_out)),
         )
         .child(
-            make_button(
-                2,
-                "edgeless-zoom-reset",
-                "chrome.edgeless_zoom.reset",
-                pct_label,
-                w_reset,
-            )
-            .on_click(cx.listener(on_reset)),
+            make_button(2, "edgeless-zoom-reset", "reset", pct_label.into(), w_reset)
+                .on_click(cx.listener(on_reset)),
         )
         .child(
-            make_button(
-                3,
-                "edgeless-zoom-in",
-                "chrome.edgeless_zoom.in",
-                "+".into(),
-                w_step,
-            )
-            .on_click(cx.listener(on_in)),
+            make_button(3, "edgeless-zoom-in", "in", "+".into(), w_step)
+                .on_click(cx.listener(on_in)),
         );
 
     if !shadows.is_empty() {

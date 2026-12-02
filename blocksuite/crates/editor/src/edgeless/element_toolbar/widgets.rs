@@ -8,20 +8,24 @@ use ui::{
 };
 
 use crate::{
-    overlays::align_glyph,
+    overlays::{
+        TOOLBAR_CHROME_BTN, TOOLBAR_CHROME_BTN_RADIUS, TOOLBAR_CHROME_GAP, TOOLBAR_CHROME_HEIGHT,
+        TOOLBAR_CHROME_ICON, TOOLBAR_CHROME_PX, TOOLBAR_CHROME_RADIUS, TOOLBAR_SEP_SLOT,
+        align_glyph, chrome_border_color,
+    },
     theme::{IconPaint, Palette, PlaygroundTheme, TYPOGRAPHY},
 };
 
 use super::{EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot};
 
-pub(super) const BAR_HEIGHT: f32 = 36.0;
-pub(super) const BAR_PAD_X: f32 = 6.0;
-pub(super) const BAR_GAP: f32 = 8.0;
-pub(super) const BAR_RADIUS: f32 = 8.0;
-pub(super) const BTN_SIZE: f32 = 24.0;
-pub(super) const ICON_SIZE: f32 = 20.0;
-pub(super) const BTN_RADIUS: f32 = 4.0;
-pub(super) const SEP_W: f32 = 4.0;
+pub(super) const BAR_HEIGHT: f32 = TOOLBAR_CHROME_HEIGHT;
+pub(super) const BAR_PAD_X: f32 = TOOLBAR_CHROME_PX;
+pub(super) const BAR_GAP: f32 = TOOLBAR_CHROME_GAP;
+pub(super) const BAR_RADIUS: f32 = TOOLBAR_CHROME_RADIUS;
+pub(super) const BTN_SIZE: f32 = TOOLBAR_CHROME_BTN;
+pub(super) const ICON_SIZE: f32 = TOOLBAR_CHROME_ICON;
+pub(super) const BTN_RADIUS: f32 = TOOLBAR_CHROME_BTN_RADIUS;
+pub(super) const SEP_W: f32 = TOOLBAR_SEP_SLOT;
 
 struct ToolbarTooltipView {
     label: SharedString,
@@ -70,9 +74,7 @@ pub(super) fn toolbar_chrome_tokens(
     let panel_bg = theme
         .css_color("--affine-background-overlay-panel-color")
         .unwrap_or(palette.panel);
-    let border_col = theme
-        .css_color("--affine-v2-layer-insideBorder-border")
-        .unwrap_or(palette.border);
+    let border_col = chrome_border_color(palette);
     let shadows = {
         let s = theme.shadows("--affine-overlay-shadow");
         if s.is_empty() {
@@ -357,7 +359,7 @@ pub(super) fn swatch_btn<V: EdgelessElementToolbarHost>(
 pub(super) fn text_action_btn<V: EdgelessElementToolbarHost>(
     id: &'static str,
     snap_id: &'static str,
-    label: String,
+    label: impl Into<SharedString>,
     width: f32,
     active: bool,
     has_chevron: bool,
@@ -366,6 +368,7 @@ pub(super) fn text_action_btn<V: EdgelessElementToolbarHost>(
     action: EdgelessElementAction,
     cx: &mut Context<V>,
 ) -> ui::Stateful<ui::Div> {
+    let label = label.into();
     let hover_bg = palette.hover;
     let text_col = if active {
         palette.brand
@@ -398,7 +401,7 @@ pub(super) fn text_action_btn<V: EdgelessElementToolbarHost>(
             this.edgeless_element_action(action.clone(), window, cx);
         }))
         .snapshot(snap_id, Some("chrome.edgeless_element_toolbar"))
-        .snapshot_text(label.clone())
+        .snapshot_text(&label)
         .when(unlock, |btn| {
             btn.child(
                 canvas(

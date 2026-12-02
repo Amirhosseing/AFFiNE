@@ -134,7 +134,6 @@ impl PlaygroundView {
                 let col_id = c_hit.column_id.clone();
                 let col_w = c_hit.rect.w;
                 let is_dragging = active_drag.is_some();
-                let snap_id = SharedString::from(format!("overlay.table_col_resize.{col_id}"));
                 let guide_color = if is_dragging {
                     active_blue
                 } else {
@@ -185,7 +184,10 @@ impl PlaygroundView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .snapshot(snap_id, Some("root.canvas"))
+                                .snapshot(
+                                    format_args!("overlay.table_col_resize.{}", c_hit.column_id),
+                                    Some("root.canvas"),
+                                )
                                 .child(div().w(px(2.0)).h(px(table_vis_h)).bg(guide_color)),
                         ),
                 );
@@ -205,7 +207,7 @@ impl PlaygroundView {
         let bid_owned = active_block_id.to_string();
 
         let make_add_bar = |id: &'static str,
-                            snap: &'static str,
+                            snap_suffix: &'static str,
                             rect: FlowRect,
                             cursor: CursorStyle,
                             kind: TableAddDragKind,
@@ -267,7 +269,10 @@ impl PlaygroundView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .snapshot(snap, Some("root.canvas"))
+                        .snapshot(
+                            format_args!("overlay.table_hover.{snap_suffix}"),
+                            Some("root.canvas"),
+                        )
                         .snapshot_text("+")
                         .child("+"),
                 )
@@ -298,7 +303,7 @@ impl PlaygroundView {
         {
             layer = layer.child(make_add_bar(
                 "tbl-hover-add-col",
-                "overlay.table_hover.add_col",
+                "add_col",
                 FlowRect::new(table_screen_right + 2.0, vis_top, 16.0, table_vis_h),
                 CursorStyle::ResizeLeftRight,
                 TableAddDragKind::Column,
@@ -311,7 +316,7 @@ impl PlaygroundView {
         {
             layer = layer.child(make_add_bar(
                 "tbl-hover-add-row",
-                "overlay.table_hover.add_row",
+                "add_row",
                 FlowRect::new(
                     table_screen_left,
                     table_screen_bottom + 2.0,
@@ -329,7 +334,7 @@ impl PlaygroundView {
         {
             layer = layer.child(make_add_bar(
                 "tbl-hover-add-corner",
-                "overlay.table_hover.add_corner",
+                "add_corner",
                 FlowRect::new(
                     table_screen_right + 2.0,
                     table_screen_bottom + 2.0,
@@ -378,7 +383,7 @@ impl PlaygroundView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tip_fg)
                     .snapshot("overlay.table_hover.drag_tip", Some("root.canvas"))
-                    .snapshot_text(tip.clone())
+                    .snapshot_text(&tip)
                     .child(tip),
             );
         }
@@ -589,7 +594,7 @@ impl PlaygroundView {
                         cx.notify();
                     }))
                     .snapshot(
-                        SharedString::from(format!("overlay.table_toolbar.axis_menu.{snap}")),
+                        format_args!("overlay.table_toolbar.axis_menu.{snap}"),
                         Some("overlay.table_toolbar.axis_menu"),
                     )
                     .snapshot_text(label)
@@ -630,7 +635,10 @@ impl PlaygroundView {
                     cx.notify();
                 }
             }))
-            .snapshot("overlay.table_toolbar.axis_menu", Some("root.canvas"))
+            .snapshot(
+                format_args!("overlay.table_toolbar.axis_menu"),
+                Some("root.canvas"),
+            )
             .child(
                 div()
                     .px(px(8.0))
@@ -640,117 +648,148 @@ impl PlaygroundView {
                     .text_color(palette.text_secondary)
                     .child("Background color"),
             )
-            .child(self.table_axis_swatches(is_row, palette, cx))
+            .child(table_axis_swatches(is_row, palette, cx))
             .child(menu_horizontal_separator(palette))
-            .child(action_row(
-                "tbl-axis-insert-before",
-                "insert_before",
-                "PlusIcon",
-                if is_row {
-                    "Insert Above"
-                } else {
-                    "Insert Left"
-                },
-                false,
-                Box::new(move |this, win, cx| {
-                    if is_row {
-                        let _ = this.table_insert_row_before(win, cx);
-                    } else {
-                        let _ = this.table_insert_column_before(win, cx);
-                    }
-                }),
-            ))
-            .child(action_row(
-                "tbl-axis-insert-after",
-                "insert_after",
-                "PlusIcon",
-                if is_row {
-                    "Insert Below"
-                } else {
-                    "Insert Right"
-                },
-                false,
-                Box::new(move |this, win, cx| {
-                    if is_row {
-                        let _ = this.table_insert_row_after(win, cx);
-                    } else {
-                        let _ = this.table_insert_column_after(win, cx);
-                    }
-                }),
-            ))
-            .child(action_row(
-                "tbl-axis-earlier",
-                "move_earlier",
-                if is_row {
-                    "ArrowUpBigIcon"
-                } else {
-                    "MoveLeftIcon"
-                },
-                if is_row { "Move Up" } else { "Move Left" },
-                false,
-                Box::new(move |this, win, cx| {
-                    let _ = this.table_move_axis(is_row, true, win, cx);
-                }),
-            ))
-            .child(action_row(
-                "tbl-axis-later",
-                "move_later",
-                if is_row {
-                    "ArrowDownBigIcon"
-                } else {
-                    "MoveRightIcon"
-                },
-                if is_row { "Move Down" } else { "Move Right" },
-                false,
-                Box::new(move |this, win, cx| {
-                    let _ = this.table_move_axis(is_row, false, win, cx);
-                }),
-            ))
-            .child(action_row(
-                "tbl-axis-duplicate",
-                "duplicate",
-                "DuplicateIcon",
-                if is_row {
-                    "Duplicate row"
-                } else {
-                    "Duplicate column"
-                },
-                false,
-                Box::new(move |this, win, cx| this.duplicate_table_axis(is_row, win, cx)),
-            ))
-            .child(menu_horizontal_separator(palette))
-            .child(action_row(
-                "tbl-axis-clear",
-                "clear",
-                "MinusIcon",
-                if is_row {
-                    "Clear row contents"
-                } else {
-                    "Clear column contents"
-                },
-                false,
-                Box::new(move |this, win, cx| {
-                    let _ = this.table_clear_axis(is_row, win, cx);
-                }),
-            ))
-            .child(action_row(
-                "tbl-axis-delete",
-                "delete",
-                "DeleteIcon",
-                if is_row {
-                    "Delete Row"
-                } else {
-                    "Delete Column"
-                },
-                true,
-                Box::new(move |this, win, cx| {
-                    if is_row {
-                        let _ = this.table_delete_focused_row(win, cx);
-                    } else {
-                        let _ = this.table_delete_focused_column(win, cx);
-                    }
-                }),
-            ))
+            .children({
+                let pick = |r, c| if is_row { r } else { c };
+                let row = |op: usize, id, snap, icon, label, danger| {
+                    let cb = Box::new(
+                        move |t: &mut PlaygroundView,
+                              w: &mut Window,
+                              c: &mut ui::Context<PlaygroundView>| match (
+                            op, is_row,
+                        ) {
+                            (0, true) => _ = t.table_insert_row_before(w, c),
+                            (0, false) => _ = t.table_insert_column_before(w, c),
+                            (1, true) => _ = t.table_insert_row_after(w, c),
+                            (1, false) => _ = t.table_insert_column_after(w, c),
+                            (2, _) => _ = t.table_move_axis(is_row, true, w, c),
+                            (3, _) => _ = t.table_move_axis(is_row, false, w, c),
+                            (4, _) => t.duplicate_table_axis(is_row, w, c),
+                            (5, _) => _ = t.table_clear_axis(is_row, w, c),
+                            (6, true) => _ = t.table_delete_focused_row(w, c),
+                            (6, false) => _ = t.table_delete_focused_column(w, c),
+                            _ => {}
+                        },
+                    );
+                    action_row(id, snap, icon, label, danger, cb).into_any_element()
+                };
+                [
+                    row(
+                        0,
+                        "tbl-axis-insert-before",
+                        "insert_before",
+                        "PlusIcon",
+                        pick("Insert Above", "Insert Left"),
+                        false,
+                    ),
+                    row(
+                        1,
+                        "tbl-axis-insert-after",
+                        "insert_after",
+                        "PlusIcon",
+                        pick("Insert Below", "Insert Right"),
+                        false,
+                    ),
+                    row(
+                        2,
+                        "tbl-axis-earlier",
+                        "move_earlier",
+                        pick("ArrowUpBigIcon", "MoveLeftIcon"),
+                        pick("Move Up", "Move Left"),
+                        false,
+                    ),
+                    row(
+                        3,
+                        "tbl-axis-later",
+                        "move_later",
+                        pick("ArrowDownBigIcon", "MoveRightIcon"),
+                        pick("Move Down", "Move Right"),
+                        false,
+                    ),
+                    row(
+                        4,
+                        "tbl-axis-duplicate",
+                        "duplicate",
+                        "DuplicateIcon",
+                        pick("Duplicate row", "Duplicate column"),
+                        false,
+                    ),
+                    menu_horizontal_separator(palette).into_any_element(),
+                    row(
+                        5,
+                        "tbl-axis-clear",
+                        "clear",
+                        "MinusIcon",
+                        pick("Clear row contents", "Clear column contents"),
+                        false,
+                    ),
+                    row(
+                        6,
+                        "tbl-axis-delete",
+                        "delete",
+                        "DeleteIcon",
+                        pick("Delete Row", "Delete Column"),
+                        true,
+                    ),
+                ]
+            })
             .into_any_element()
     }
+}
+
+fn table_axis_swatches(
+    is_row: bool,
+    palette: &Palette,
+    cx: &ui::Context<PlaygroundView>,
+) -> ui::Div {
+    const SWATCHES: [(&str, &str, Option<&str>, u32); 6] = [
+        ("Default", "default", None, 0xffffff),
+        (
+            "Gray",
+            "gray",
+            Some("var(--affine-background-secondary-color)"),
+            0xefeff0,
+        ),
+        ("Blue", "blue", Some("var(--affine-tag-blue)"), 0xdbeafe),
+        ("Green", "green", Some("var(--affine-tag-green)"), 0xdcfce7),
+        (
+            "Yellow",
+            "yellow",
+            Some("var(--affine-tag-yellow)"),
+            0xfef9c3,
+        ),
+        ("Red", "red", Some("var(--affine-tag-red)"), 0xfee2e2),
+    ];
+    SWATCHES.into_iter().fold(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(6.0))
+            .py(px(4.0)),
+        |row, (name, slug, css_var, hex)| {
+            row.child(
+                div()
+                    .id(SharedString::from(format!("tbl-bg-{name}")))
+                    .flex_none()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(4.0))
+                    .bg(ui::rgb(hex))
+                    .border_1()
+                    .border_color(palette.border)
+                    .cursor_pointer()
+                    .on_mouse_down(ui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        let _ = this.table_set_axis_background(is_row, css_var, win, cx);
+                    }))
+                    .snapshot(
+                        format_args!("overlay.table_toolbar.axis_menu.bg_{slug}"),
+                        Some("overlay.table_toolbar.axis_menu"),
+                    )
+                    .snapshot_text(name),
+            )
+        },
+    )
 }

@@ -67,7 +67,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             .child(text_action_btn(
                 "el-tb-rename",
                 "chrome.edgeless_element_toolbar.rename",
-                "Rename".to_string(),
+                "Rename",
                 54.0,
                 false,
                 false,
@@ -79,7 +79,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             .child(text_action_btn(
                 "el-tb-insert-page",
                 "chrome.edgeless_element_toolbar.insert_page",
-                "To Page".to_string(),
+                "To Page",
                 64.0,
                 false,
                 false,
@@ -91,7 +91,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             .child(text_action_btn(
                 "el-tb-ungroup",
                 "chrome.edgeless_element_toolbar.ungroup",
-                "Ungroup".to_string(),
+                "Ungroup",
                 58.0,
                 false,
                 false,
@@ -108,7 +108,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             .child(text_action_btn(
                 "el-tb-insert-group-page",
                 "chrome.edgeless_element_toolbar.insert_page",
-                "To Page".to_string(),
+                "To Page",
                 64.0,
                 false,
                 false,
@@ -120,7 +120,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             .child(text_action_btn(
                 "el-tb-rename",
                 "chrome.edgeless_element_toolbar.rename",
-                "Rename".to_string(),
+                "Rename",
                 54.0,
                 false,
                 false,
@@ -132,7 +132,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             .child(text_action_btn(
                 "el-tb-ungroup",
                 "chrome.edgeless_element_toolbar.ungroup",
-                "Ungroup".to_string(),
+                "Ungroup",
                 58.0,
                 false,
                 false,
@@ -161,7 +161,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
         bar = bar.child(text_action_btn(
             "el-tb-mm-layout",
             "chrome.edgeless_element_toolbar.mindmap_layout",
-            "Layout".to_string(),
+            "Layout",
             62.0,
             open_sub == Some(ElementSubMenu::MindmapLayout),
             true,
@@ -175,7 +175,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             bar = bar.child(text_action_btn(
                 "el-tb-mm-fold",
                 "chrome.edgeless_element_toolbar.mindmap_collapse",
-                if mm.collapsed { "Expand" } else { "Fold" }.to_string(),
+                if mm.collapsed { "Expand" } else { "Fold" },
                 54.0,
                 mm.collapsed,
                 false,
@@ -345,7 +345,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
         bar = bar.child(text_action_btn(
             "el-tb-conn-caps",
             "chrome.edgeless_element_toolbar.connector_caps",
-            "Caps".to_string(),
+            "Caps",
             48.0,
             open_sub == Some(ElementSubMenu::ConnectorCaps),
             true,
@@ -384,11 +384,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
 
     if let Some(style) = &summary.typography {
         let [family_width, weight_width] = font_trigger_widths(compact);
-        for (menu, id, snapshot_id, label, tooltip, icon, width) in [
+        for (menu, id, label, tooltip, icon, width) in [
             (
                 ElementSubMenu::FontFamily,
                 "el-tb-font-family",
-                "chrome.edgeless_element_toolbar.font_family",
                 style.family,
                 "Font family",
                 "TextIcon",
@@ -397,7 +396,6 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             (
                 ElementSubMenu::FontWeight,
                 "el-tb-font-weight",
-                "chrome.edgeless_element_toolbar.font_weight",
                 style.weight,
                 "Font weight",
                 "BoldIcon",
@@ -407,10 +405,10 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
             let action = EdgelessElementAction::ToggleSubMenu(menu);
             let active = open_sub == Some(menu);
             sub_triggers.push((menu, cursor.place(width)));
-            bar = bar.child(if compact {
-                icon_action_btn(
+            bar = bar.child(match (compact, menu) {
+                (true, ElementSubMenu::FontFamily) => icon_action_btn(
                     id,
-                    snapshot_id,
+                    "chrome.edgeless_element_toolbar.font_family",
                     tooltip,
                     icon,
                     active,
@@ -418,12 +416,22 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                     palette,
                     action,
                     cx,
-                )
-            } else {
-                text_action_btn(
+                ),
+                (true, _) => icon_action_btn(
                     id,
-                    snapshot_id,
-                    label.to_string(),
+                    "chrome.edgeless_element_toolbar.font_weight",
+                    tooltip,
+                    icon,
+                    active,
+                    show_tooltips,
+                    palette,
+                    action,
+                    cx,
+                ),
+                (false, ElementSubMenu::FontFamily) => text_action_btn(
+                    id,
+                    "chrome.edgeless_element_toolbar.font_family",
+                    label,
                     width,
                     active,
                     true,
@@ -431,7 +439,19 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                     palette,
                     action,
                     cx,
-                )
+                ),
+                (false, _) => text_action_btn(
+                    id,
+                    "chrome.edgeless_element_toolbar.font_weight",
+                    label,
+                    width,
+                    active,
+                    true,
+                    show_tooltips,
+                    palette,
+                    action,
+                    cx,
+                ),
             });
         }
         cursor.place(BTN_SIZE);
@@ -486,7 +506,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
         bar = bar.child(text_action_btn(
             "el-tb-note-style",
             "chrome.edgeless_element_toolbar.note_style",
-            "Style".to_string(),
+            "Style",
             56.0,
             style_open,
             true,
@@ -521,7 +541,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
         bar = bar.child(text_action_btn(
             "el-tb-note-display",
             "chrome.edgeless_element_toolbar.note_display",
-            label.to_string(),
+            label,
             96.0,
             summary.note_in_page,
             false,

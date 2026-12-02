@@ -120,9 +120,9 @@ pub(super) fn build_font_menu<V: EdgelessElementToolbarHost>(
             };
         let icon = palette.icon;
         let hover = palette.hover;
-        let snap_id = SharedString::from(format!("chrome.edgeless_element_toolbar.{id}.{label}"));
+        let btn_id = SharedString::from(format!("el-tb-{id}-{label}"));
         div()
-            .id(snap_id.clone())
+            .id(btn_id)
             .w_full()
             .h(px(30.0))
             .px(px(8.0))
@@ -141,7 +141,10 @@ pub(super) fn build_font_menu<V: EdgelessElementToolbarHost>(
                 cx.stop_propagation();
                 this.edgeless_element_action(action.clone(), window, cx);
             }))
-            .snapshot(snap_id, Some("chrome.edgeless_element_toolbar.sub_menu"))
+            .snapshot(
+                format_args!("chrome.edgeless_element_toolbar.{id}.{label}"),
+                Some("chrome.edgeless_element_toolbar.sub_menu"),
+            )
             .snapshot_text(label)
             .child(div().flex_1().child(label))
             .when(active, |row| {

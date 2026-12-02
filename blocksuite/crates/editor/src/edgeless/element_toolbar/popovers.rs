@@ -170,7 +170,7 @@ fn build_icon_strip_menu<V: EdgelessElementToolbarHost>(
                 this.edgeless_element_action(action.clone(), window, cx);
             }))
             .snapshot(
-                SharedString::from(format!("chrome.edgeless_element_toolbar.sub.{id}")),
+                format_args!("chrome.edgeless_element_toolbar.sub.{id}"),
                 Some("chrome.edgeless_element_toolbar.sub_menu"),
             )
             .snapshot_text(label)
@@ -439,7 +439,7 @@ pub(super) fn build_sub_menu_pill<V: EdgelessElementToolbarHost>(
                         );
                     }))
                     .snapshot(
-                        SharedString::from(format!("chrome.edgeless_element_toolbar.sub.ta_{id}")),
+                        format_args!("chrome.edgeless_element_toolbar.sub.ta_{id}"),
                         Some("chrome.edgeless_element_toolbar.sub_menu"),
                     )
                     .snapshot_text(label)
@@ -624,7 +624,7 @@ fn build_text_chip_submenu<V: EdgelessElementToolbarHost>(
                     this.edgeless_element_action(action.clone(), window, cx);
                 }))
                 .snapshot(
-                    SharedString::from(format!("chrome.edgeless_element_toolbar.sub.{id}")),
+                    format_args!("chrome.edgeless_element_toolbar.sub.{id}"),
                     Some("chrome.edgeless_element_toolbar.sub_menu"),
                 )
                 .snapshot_text(label)

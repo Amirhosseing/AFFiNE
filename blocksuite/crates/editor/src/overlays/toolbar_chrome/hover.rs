@@ -3,9 +3,73 @@
 
 use super::{HOVER_ENTER_DELAY_MS, HOVER_LEAVE_DELAY_MS};
 use crate::{
-    block_flow::{FlowKind, FlowRect, FormFactor},
-    overlays::{OverlayScene, Overlays, TableHoverState},
+    block_flow::{FlowBlock, FlowKind, FlowRect, FormFactor},
+    overlays::{OverlayScene, Overlays, TableAddDragKind, TableHoverState},
 };
+
+fn table_add_zone(
+    block: &FlowBlock,
+    scroll_x: f32,
+    scene: &OverlayScene<'_>,
+    pointer: (f32, f32),
+) -> Option<TableAddDragKind> {
+    let (min_x, min_y, max_r, max_b) = block.body.table_cells.iter().fold(
+        (f32::INFINITY, f32::INFINITY, 0.0_f32, 0.0_f32),
+        |(lx, ty, mr, mb), c| {
+            (
+                lx.min(c.rect.x),
+                ty.min(c.rect.y),
+                mr.max(c.rect.right()),
+                mb.max(c.rect.bottom()),
+            )
+        },
+    );
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return None;
+    }
+    let viewport_width = scene.window.0;
+    let viewport_height = (scene.window.1 - scene.topbar_height).max(0.0);
+    let table_screen_left = (scene.geometry.column_x + block.x + min_x - scroll_x).round();
+    let table_screen_right = (scene.geometry.column_x + block.x + max_r - scroll_x)
+        .min(scene.geometry.column_x + block.x + block.body.width)
+        .round();
+    let table_screen_top = (block.y + min_y - scene.scroll_y).round();
+    let table_screen_bottom = (block.y + max_b - scene.scroll_y).round();
+    if table_screen_bottom < 0.0 || table_screen_top > viewport_height {
+        return None;
+    }
+    let vis_top = table_screen_top.max(0.0).ceil();
+    let vis_bottom = table_screen_bottom.min(viewport_height).floor();
+    let table_vis_h = (vis_bottom - vis_top).max(0.0);
+    let table_vis_w = (table_screen_right - table_screen_left).max(0.0);
+
+    let (x, y) = pointer;
+    let near_right = (table_screen_right - 12.0..=table_screen_right + 20.0).contains(&x);
+    let near_bottom = (table_screen_bottom - 12.0..=table_screen_bottom + 20.0).contains(&y);
+    match (near_right, near_bottom) {
+        (true, true)
+            if table_screen_right + 18.0 <= viewport_width
+                && table_screen_bottom + 18.0 <= viewport_height =>
+        {
+            Some(TableAddDragKind::Both)
+        }
+        (true, false)
+            if (vis_top..=vis_bottom).contains(&y)
+                && table_vis_h > 0.0
+                && table_screen_right + 18.0 <= viewport_width =>
+        {
+            Some(TableAddDragKind::Column)
+        }
+        (false, true)
+            if (table_screen_left..=table_screen_right).contains(&x)
+                && table_vis_w > 0.0
+                && table_screen_bottom + 18.0 <= viewport_height =>
+        {
+            Some(TableAddDragKind::Row)
+        }
+        _ => None,
+    }
+}
 
 /// Lifecycle phase of a scheduler-clock hover-triggered surface.
 #[derive(Clone, Debug, PartialEq)]
@@ -257,6 +321,7 @@ impl Overlays {
 
         if self.table_hover.add_drag.is_none() {
             let (wx, wy) = scene.screen_to_world(x, y);
+            let pointer = (x, y - scene.topbar_height);
             let hit_table = scene.layout.blocks.iter().find_map(|b| {
                 if b.body.kind != FlowKind::Table {
                     return None;
@@ -283,14 +348,24 @@ impl Overlays {
                             da.total_cmp(&dc)
                         })
                     });
+                let new_zone = table_add_zone(b, scroll_x, scene, pointer);
+                let prev_zone = if self.table_hover.block_id.as_deref() == Some(b.block_id.as_str())
+                {
+                    self.table_hover
+                        .pointer
+                        .and_then(|prev| table_add_zone(b, scroll_x, scene, prev))
+                } else {
+                    None
+                };
                 Some((
                     b.block_id.clone(),
                     cell.map(|c| c.row_id.clone()),
                     cell.map(|c| c.column_id.clone()),
+                    new_zone != prev_zone,
                 ))
             });
             match hit_table {
-                Some((bid, rid, cid)) => {
+                Some((bid, rid, cid, zone_changed)) => {
                     if self.table_hover.block_id.as_deref() != Some(bid.as_str()) {
                         self.table_hover.hover_since_ms = now_ms;
                         changed = true;
@@ -298,9 +373,8 @@ impl Overlays {
                     if self.table_hover.row_id != rid || self.table_hover.column_id != cid {
                         changed = true;
                     }
-                    let pointer = Some((x, y - scene.topbar_height));
-                    changed |= self.table_hover.pointer != pointer;
-                    self.table_hover.pointer = pointer;
+                    changed |= zone_changed;
+                    self.table_hover.pointer = Some(pointer);
                     self.table_hover.block_id = Some(bid);
                     self.table_hover.row_id = rid;
                     self.table_hover.column_id = cid;
@@ -313,5 +387,135 @@ impl Overlays {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeSet, rc::Rc};
+
+    use blocksuite_playground_doc::read::PageSnapshot;
+    use ui::{AppContext, Application, Direction, HeadlessPlatform, WindowOptions, point, px};
+
+    use super::*;
+    use crate::{
+        block_flow::{
+            BlockBody, FlowBlock, FlowKind, FlowLayout, FlowStats, FlowTextLayout, FormFactor,
+            InlineAlign, InlineBaseline, InlineStyle, PageGeometry, TableCellHit, layout_inline,
+        },
+        overlays::OverlayScene,
+        theme::FONT_SANS,
+    };
+
+    #[test]
+    fn table_hover_center_moves_do_not_trigger_redraw_and_edge_zone_transitions_do() {
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform).run_embedded(|_| {});
+        let win = app
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| ui::EmptyView))
+            })
+            .expect("open window");
+        let empty_text = app.update(|cx| {
+            win.update(cx, |_, window, _| {
+                let style = InlineStyle::new(FONT_SANS, 14.0, 400.0, ui::black());
+                FlowTextLayout::Plain(Rc::new(layout_inline(
+                    "",
+                    &style,
+                    200.0,
+                    20.0,
+                    InlineBaseline::At(15.0),
+                    InlineAlign::Left,
+                    window,
+                )))
+            })
+            .expect("window")
+        });
+        let mut body = BlockBody::test_paragraph(400.0, 120.0);
+        body.kind = FlowKind::Table;
+        body.table_cells = vec![
+            TableCellHit {
+                row_id: "r1".into(),
+                column_id: "c1".into(),
+                rect: FlowRect::new(0.0, 0.0, 200.0, 60.0),
+                text_origin: (8.0, 8.0),
+                text: empty_text.clone(),
+            },
+            TableCellHit {
+                row_id: "r2".into(),
+                column_id: "c1".into(),
+                rect: FlowRect::new(0.0, 60.0, 200.0, 60.0),
+                text_origin: (8.0, 68.0),
+                text: empty_text,
+            },
+        ];
+        let layout = FlowLayout {
+            blocks: vec![FlowBlock {
+                block_id: "tbl-1".into(),
+                is_title_block: false,
+                x: 0.0,
+                y: 100.0,
+                has_gutter_chevron: false,
+                body: Rc::new(body),
+            }],
+            width: 752.0,
+            height: 400.0,
+            direction: Direction::Ltr,
+            stats: FlowStats::default(),
+        };
+        let snapshot = PageSnapshot {
+            doc_id: "doc".into(),
+            root: None,
+            detached: Vec::new(),
+        };
+        let local_collapsed = BTreeSet::new();
+        let scene = OverlayScene {
+            snapshot: &snapshot,
+            layout: &layout,
+            geometry: PageGeometry {
+                viewport_width: 1280.0,
+                side_padding: 76.0,
+                column_x: 100.0,
+                column_width: 752.0,
+            },
+            window: (1280.0, 800.0),
+            pane_origin: point(px(0.0), px(0.0)),
+            bottom_inset: 0.0,
+            bottom_toolbar_inset: 0.0,
+            scroll_y: 0.0,
+            direction: Direction::Ltr,
+            form_factor: FormFactor::Desktop,
+            is_touch: false,
+            focused_code_block: None,
+            selected_image_block: None,
+            can_download_blobs: false,
+            selected_attachment_block: None,
+            selected_bookmark_block: None,
+            selected_embed_block: None,
+            selected_callout_block: None,
+            selected_latex_block: None,
+            selection: None,
+            screen_transform: None,
+            suppress_floating_format_buttons: false,
+            page_readonly: false,
+            local_collapsed: &local_collapsed,
+            topbar_height: 52.0,
+        };
+        let mut overlays = Overlays::default();
+        // Enter table cell r1/c1 center (screen x=200, y=180 -> cell y=28).
+        assert!(overlays.sync_hover_affordances(&scene, 200.0, 180.0, 100.0));
+        // Move inside the same cell center: zero redraws.
+        for dx in [1.0_f32, 5.0, 15.0] {
+            assert!(
+                !overlays.sync_hover_affordances(&scene, 200.0 + dx, 180.0, 110.0),
+                "moving inside cell center must not trigger redraw"
+            );
+        }
+        // Enter right edge add-column zone (table_screen_right = 300.0, near_right = 288..=320).
+        assert!(overlays.sync_hover_affordances(&scene, 295.0, 180.0, 120.0));
+        // Move within the same add-column zone in the same cell: zero redraws.
+        assert!(!overlays.sync_hover_affordances(&scene, 298.0, 182.0, 130.0));
+        // Move to corner add-both zone (table_screen_bottom = 220.0, near_bottom = 208..=240).
+        assert!(overlays.sync_hover_affordances(&scene, 298.0, 270.0, 140.0));
     }
 }

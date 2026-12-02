@@ -106,10 +106,10 @@ pub(super) fn build_line_width_panel<V: EdgelessElementToolbarHost>(
                     );
                 }))
                 .snapshot(
-                    SharedString::from(format!("chrome.edgeless_element_toolbar.sub.lw_{w_int}")),
+                    format_args!("chrome.edgeless_element_toolbar.sub.lw_{w_int}"),
                     Some("chrome.edgeless_element_toolbar.sub_menu"),
                 )
-                .snapshot_text(format!("{w_int}px"))
+                .snapshot_text(format_args!("{w_int}px"))
                 .child(
                     canvas(
                         |_, _, _| (),
@@ -258,10 +258,10 @@ pub(super) fn build_font_size_dropdown<V: EdgelessElementToolbarHost>(
                     );
                 }))
                 .snapshot(
-                    SharedString::from(format!("chrome.edgeless_element_toolbar.sub.fs_{fs_int}")),
+                    format_args!("chrome.edgeless_element_toolbar.sub.fs_{fs_int}"),
                     Some("chrome.edgeless_element_toolbar.sub_menu"),
                 )
-                .snapshot_text(label.clone())
+                .snapshot_text(&label)
                 .child(div().flex_1().child(label))
                 .child(if active { "\u{2713}" } else { "" }),
         );
@@ -377,7 +377,7 @@ pub(super) fn build_align_grid_popover<V: EdgelessElementToolbarHost>(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
                 .snapshot(
-                    SharedString::from(format!("chrome.edgeless_element_toolbar.sub.{id}")),
+                    format_args!("chrome.edgeless_element_toolbar.sub.{id}"),
                     Some("chrome.edgeless_element_toolbar.sub_menu"),
                 )
                 .snapshot_text(tip)

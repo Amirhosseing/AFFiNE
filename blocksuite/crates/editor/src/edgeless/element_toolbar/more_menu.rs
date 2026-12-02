@@ -310,7 +310,7 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
                     this.edgeless_element_action(action.clone(), window, cx);
                 }))
                 .snapshot(
-                    SharedString::from(format!("chrome.edgeless_element_toolbar.more.{}", item.id)),
+                    format_args!("chrome.edgeless_element_toolbar.more.{}", item.id),
                     Some("chrome.edgeless_element_toolbar.more_menu"),
                 )
                 .snapshot_text(item.label)

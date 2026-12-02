@@ -188,6 +188,30 @@ await test('fails on passive data segment hit', () => {
   ]);
 });
 
+await test('catches bare container IDs and Slice 9A ratchet prefixes', () => {
+  const wasm = buildWasm([
+    buildDataSection([
+      {
+        mode: 0,
+        offset: 0,
+        data: 'overlay.bookmark_toolbar\0overlay.table_hover.add_col\0chrome.edgeless_element_toolbar.opacity\0edgeless.handle.rotate_ne',
+      },
+    ]),
+  ]);
+
+  const result = scanWasmDataPrefixes(wasm);
+  assert.equal(result.ok, false);
+  assert.deepEqual(
+    result.hits.map(hit => hit.prefix),
+    [
+      'overlay.bookmark_toolbar',
+      'overlay.table_hover.',
+      'chrome.edgeless_element_toolbar.',
+      'edgeless.handle.rotate_',
+    ]
+  );
+});
+
 await test('ignores matching strings in custom sections', () => {
   const wasm = buildWasm([
     buildCustomSection(
