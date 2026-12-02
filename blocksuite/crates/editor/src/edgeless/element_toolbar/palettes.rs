@@ -112,27 +112,6 @@ pub const DEFAULT_PALETTES: [PaletteSwatch; 26] = [
     PaletteSwatch::themed("Black", "#000000", "#ffffff"),
 ];
 
-/// BlockSuite's short Fill palette: medium colors, adaptive black and white, and transparent.
-const SHAPE_COLOR_STRIP: [PaletteSwatch; 11] = [
-    DEFAULT_PALETTES[9],
-    DEFAULT_PALETTES[10],
-    DEFAULT_PALETTES[11],
-    DEFAULT_PALETTES[12],
-    DEFAULT_PALETTES[13],
-    DEFAULT_PALETTES[14],
-    DEFAULT_PALETTES[15],
-    DEFAULT_PALETTES[16],
-    DEFAULT_PALETTES[25],
-    DEFAULT_PALETTES[17],
-    DEFAULT_PALETTES[8],
-];
-
-const SHAPE_LIGHT_COLORS: &[PaletteSwatch] = DEFAULT_PALETTES.split_at(8).0;
-const SHAPE_HEAVY_COLORS: &[PaletteSwatch] = DEFAULT_PALETTES.split_at(18).1.split_at(7).0;
-
-pub(super) const SHAPE_COLOR_ROWS: [&[PaletteSwatch]; 3] =
-    [&SHAPE_COLOR_STRIP, SHAPE_LIGHT_COLORS, SHAPE_HEAVY_COLORS];
-
 /// BlockSuite `NoteBackgroundColorPalettes` (9 dual-theme note backgrounds including Transparent).
 pub const NOTE_BACKGROUND_PALETTES: [PaletteSwatch; 9] = [
     PaletteSwatch::themed("Red", "#fbb7b7", "#460606"),

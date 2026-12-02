@@ -217,13 +217,6 @@ pub trait EdgelessElementToolbarHost: 'static + Sized {
         window: &mut Window,
         cx: &mut Context<Self>,
     );
-
-    fn begin_element_toolbar_drag(
-        &mut self,
-        event: &ui::MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    );
 }
 
 /// Summary of a selected Mindmap node (or root) for Mindmap toolbar controls.
@@ -248,12 +241,12 @@ pub struct ElementToolbarSummary {
     pub can_frame_section: bool,
     pub can_group_section: bool,
     pub can_copy_markdown: bool,
-    pub has_shape_grip: bool,
     pub can_align: bool,
     pub can_distribute: bool,
     pub can_draw_connector: bool,
     pub has_fill: bool,
     pub has_stroke: bool,
+    pub stroke_is_text: bool,
     pub has_text_color: bool,
     pub has_text_align: bool,
     pub has_stroke_style: bool,

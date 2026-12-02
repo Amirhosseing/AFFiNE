@@ -3,14 +3,18 @@
 //! Connector / Text / Frame items.
 
 use blocksuite_playground_doc::read::{ColorValue, EndpointStyle, NoteDisplayMode, StrokeStyle};
-use ui::{Context, MouseDownEvent, Window};
+use ui::{AnyElement, Context, Pixels, Size, Window};
 use y_octo::{AHashMap, Any, SessionValue};
 
-use crate::{PlaygroundView, theme::PlaygroundTheme};
+use crate::{
+    PlaygroundView,
+    block_flow::{FlowRect, FormFactor},
+    theme::{Palette, PlaygroundTheme},
+};
 
 use super::{
-    DragItemInitial, EdgelessElementAction, EdgelessElementToolbarHost, EdgelessGesture,
-    ElementColorSlot, ShapePreset, SpatialItemKind, element_toolbar_color::apply_color_to_element,
+    DragItemInitial, EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot,
+    ShapePreset, SpatialItemKind, element_toolbar_color::apply_color_to_element,
     parse_custom_hex_color,
 };
 
@@ -114,39 +118,6 @@ impl EdgelessElementToolbarHost for PlaygroundView {
         }
         self.apply_edgeless_element_action(action, cx);
     }
-    fn begin_element_toolbar_drag(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_edgeless_write_readonly()
-            || !self
-                .edgeless
-                .authoring
-                .single_selected()
-                .is_some_and(|item| item.kind == SpatialItemKind::Shape && !item.locked)
-        {
-            return;
-        }
-        self.editor_focus.focus(window, cx);
-        self.dismiss_edgeless_element_popovers();
-        let (origin, _) = self.canvas_rect(window);
-        let world = self.edgeless.camera.screen_to_world(event.position, origin);
-        let start = (f32::from(world.x), f32::from(world.y));
-        let initial = self.collect_move_initials();
-        if !initial.is_empty() {
-            self.edgeless.authoring.gesture = Some(EdgelessGesture::DragSelection {
-                start_world: start,
-                current_world: start,
-                initial,
-                shift: event.modifiers.shift,
-                alt_clone: event.modifiers.alt,
-                pending_dblclick: None,
-            });
-            cx.notify();
-        }
-    }
 }
 
 impl PlaygroundView {
@@ -157,7 +128,36 @@ impl PlaygroundView {
         self.edgeless_shape_picker_presence = None;
     }
 
-    pub(super) fn sync_element_panel(&mut self, viewport: ui::Size<ui::Pixels>) {
+    pub(super) fn render_element_toolbar(
+        &mut self,
+        viewport: Size<Pixels>,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(AnyElement, Vec<FlowRect>)> {
+        self.sync_element_panel(viewport);
+        if self.edgeless_readonly
+            || self.form_factor == FormFactor::Phone
+            || self.edgeless.drag_pan_anchor.is_some()
+        {
+            return None;
+        }
+        super::build_edgeless_element_toolbar(
+            self.snapshot.as_ref()?,
+            &self.edgeless.authoring,
+            self.edgeless.camera,
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+            self.edgeless_element_color_picker(),
+            palette,
+            self.theme,
+            |source_id| self.can_download_blob(source_id),
+            window,
+            cx,
+        )
+    }
+
+    fn sync_element_panel(&mut self, viewport: ui::Size<ui::Pixels>) {
         let state = &self.edgeless.authoring;
         if state.open_sub_menu.is_none() && self.edgeless_element_color_picker.is_none() {
             self.edgeless.authoring.element_panel_anchor = None;
@@ -169,6 +169,7 @@ impl PlaygroundView {
             .is_none_or(|(camera, selection)| {
                 *camera != self.edgeless.camera || *selection != state.selection
             })
+            || self.edgeless.drag_pan_anchor.is_some()
             || state.gesture.is_some()
             || state.inline_edit.is_some()
             || state.selection_world_aabb().is_none_or(|bounds| {

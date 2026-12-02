@@ -15,9 +15,7 @@ use crate::{
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessElementAction,
     EdgelessElementToolbarHost, ElementColorSlot, ElementToolbarSummary,
-    color_value_matches_swatch, palette_for_slot,
-    palettes::SHAPE_COLOR_ROWS,
-    parse_custom_hex_color,
+    color_value_matches_swatch, palette_for_slot, parse_custom_hex_color,
     widgets::{isolate_floating_chrome, toolbar_chrome_tokens},
 };
 
@@ -35,31 +33,19 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
 ) -> (AnyElement, FlowRect) {
     let (panel_bg, border_col, shadows) = toolbar_chrome_tokens(palette, theme);
     let (swatches, cols) = palette_for_slot(slot, summary.is_note_fill, summary.is_shape_text);
-    let show_shape_strip = summary.has_shape_type
-        && !summary.is_note_fill
-        && matches!(slot, ElementColorSlot::Fill | ElementColorSlot::Stroke);
     let current_val = match slot {
         ElementColorSlot::Fill => &summary.fill_color_value,
         ElementColorSlot::Stroke => &summary.stroke_color_value,
         ElementColorSlot::Text => &summary.text_color_value,
     };
 
-    let (cell, gap) = if show_shape_strip {
-        (24.0, 2.0)
-    } else {
-        (26.0, 4.0)
-    };
+    let (cell, gap) = (24.0, 4.0);
     const PAD: f32 = 8.0;
     const CUSTOM_ROW_H: f32 = 26.0;
     const CUSTOM_ROW_GAP: f32 = 8.0;
 
-    let color_rows: Vec<&[super::PaletteSwatch]> = if show_shape_strip {
-        SHAPE_COLOR_ROWS.to_vec()
-    } else {
-        swatches.chunks(cols).collect()
-    };
-    let rows = color_rows.len();
-    let cols = color_rows.iter().map(|row| row.len()).max().unwrap_or(0);
+    let rows = swatches.len().div_ceil(cols);
+    let cols = cols.min(swatches.len());
     let grid_w = cols as f32 * cell + cols.saturating_sub(1) as f32 * gap;
     let grid_h = rows as f32 * cell + rows.saturating_sub(1) as f32 * gap;
     let sub_w = (grid_w + 2.0 * PAD + 2.0).max(176.0);
@@ -107,7 +93,7 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
     );
 
     let mut grid = div().flex().flex_col().gap(px(gap));
-    for row_chunk in color_rows {
+    for row_chunk in swatches.chunks(cols) {
         let mut row = div().flex().items_center().gap(px(gap));
         for &swatch in row_chunk {
             let color = swatch.resolve_hsla(theme);
@@ -116,16 +102,12 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
             let selected = color_value_matches_swatch(current_val, swatch, theme, ignore_alpha);
             let wire_val = swatch.to_color_value();
             let el_id = SharedString::from(format!("el-tb-swatch-{slot_tag}-{}", swatch.key));
-            let swatch_bg = if is_transparent {
-                ui::Rgba {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 1.0,
-                }
-                .into()
+            let swatch_bg = if is_transparent { panel_bg } else { color };
+            let dark_swatch = theme == PlaygroundTheme::Dark && color.l < 0.3;
+            let stroke = if dark_swatch {
+                palette.text_secondary
             } else {
-                color
+                border_col
             };
             row = row.child(
                 div()
@@ -187,21 +169,16 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
                                     ),
                                     Corners::all(px(dot * 0.5)),
                                     swatch_bg,
-                                    Edges::all(px(0.5)),
-                                    border_col,
+                                    Edges::all(px(if dark_swatch { 1.0 } else { 0.5 })),
+                                    stroke,
                                     BorderStyle::Solid,
                                 ));
                                 if is_transparent {
-                                    // Diagonal red slash across the transparent swatch circle.
-                                    for step in -4..=4 {
-                                        let off = step as f32 * 1.1;
-                                        window.paint_quad(ui::fill(
-                                            Bounds::new(
-                                                point(px(cx_b + off - 0.75), px(cy_b - off - 0.75)),
-                                                size(px(1.5), px(1.5)),
-                                            ),
-                                            slash_col,
-                                        ));
+                                    let mut slash = ui::PathBuilder::stroke(px(1.25));
+                                    slash.move_to(point(px(cx_b - 5.0), px(cy_b + 5.0)));
+                                    slash.line_to(point(px(cx_b + 5.0), px(cy_b - 5.0)));
+                                    if let Ok(path) = slash.build() {
+                                        window.paint_path(path, slash_col);
                                     }
                                 }
                             },

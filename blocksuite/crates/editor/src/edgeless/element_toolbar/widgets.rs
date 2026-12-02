@@ -96,8 +96,8 @@ pub(super) fn isolate_floating_chrome(el: ui::Div) -> ui::Div {
 }
 
 /// Full-height `0.5px` vertical separator inside a `4px` slot between action groups.
-pub(super) fn toolbar_separator(border_col: Hsla, wrapped: bool) -> ui::Div {
-    let h = if wrapped { BTN_SIZE } else { BAR_HEIGHT - 1.0 };
+pub(super) fn toolbar_separator(border_col: Hsla) -> ui::Div {
+    let h = BAR_HEIGHT - 1.0;
     div()
         .flex_none()
         .w(px(SEP_W))
@@ -108,55 +108,54 @@ pub(super) fn toolbar_separator(border_col: Hsla, wrapped: bool) -> ui::Div {
         .child(div().w(px(0.5)).h(px(h)).bg(border_col))
 }
 
-pub(super) fn shape_drag_handle<V: EdgelessElementToolbarHost>(
-    palette: &Palette,
-    cx: &mut Context<V>,
-) -> ui::Stateful<ui::Div> {
-    let dots = palette.icon;
-    let hover = palette.hover;
-    div()
-        .id("el-tb-shape-grip")
-        .flex_none()
-        .w(px(BTN_SIZE))
-        .h(px(BTN_SIZE))
-        .rounded(px(BTN_RADIUS))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_grab()
-        .hover(move |style| style.bg(hover))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                this.begin_element_toolbar_drag(event, window, cx);
-            }),
-        )
-        .snapshot(
-            "chrome.edgeless_element_toolbar.shape_grip",
-            Some("chrome.edgeless_element_toolbar"),
-        )
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    for row in 0..3 {
-                        for col in 0..2 {
-                            let dot = Bounds::new(
-                                point(
-                                    bounds.origin.x + px(col as f32 * 5.0),
-                                    bounds.origin.y + px(row as f32 * 5.0),
-                                ),
-                                size(px(3.0), px(3.0)),
-                            );
-                            window.paint_quad(ui::fill(dot, dots).corner_radii(px(1.5)));
-                        }
-                    }
-                },
-            )
-            .w(px(8.0))
-            .h(px(13.0)),
-        )
+pub(super) fn paint_group_action_icon(
+    action: &EdgelessElementAction,
+    bounds: Bounds<ui::Pixels>,
+    color: Hsla,
+    window: &mut ui::Window,
+) -> bool {
+    let rectangles: &[(f32, f32, f32, f32)] = match action {
+        EdgelessElementAction::Group => &[(3.5, 4.0, 17.0, 16.0)],
+        EdgelessElementAction::GroupSection => &[(8.0, 8.0, 6.0, 4.0), (10.0, 12.0, 6.0, 4.0)],
+        EdgelessElementAction::Ungroup => &[(4.0, 4.0, 9.0, 6.0), (11.0, 14.0, 9.0, 6.0)],
+        _ => return false,
+    };
+    let scale = bounds.size.width / 24.0;
+    let origin = bounds.origin;
+    let at = |x, y| point(origin.x + scale * x, origin.y + scale * y);
+    for &(x, y, w, h) in rectangles {
+        window.paint_quad(ui::quad(
+            Bounds::new(at(x, y), size(scale * w, scale * h)),
+            ui::Corners::all(scale * 1.5),
+            ui::transparent_black(),
+            ui::Edges::all(scale * 1.5),
+            color,
+            ui::BorderStyle::Solid,
+        ));
+    }
+    let mut lines = ui::PathBuilder::stroke(scale * 1.5);
+    match action {
+        EdgelessElementAction::Group => {
+            for x in [9.0, 15.0] {
+                lines.move_to(at(x, 4.0));
+                lines.line_to(at(x, 20.0));
+            }
+        }
+        EdgelessElementAction::GroupSection => {
+            for (x, dx) in [(4.0, 4.0), (20.0, -4.0)] {
+                for (y, dy) in [(4.0, 4.0), (20.0, -4.0)] {
+                    lines.move_to(at(x + dx, y));
+                    lines.line_to(at(x, y));
+                    lines.line_to(at(x, y + dy));
+                }
+            }
+        }
+        _ => return true,
+    }
+    if let Ok(path) = lines.build() {
+        window.paint_path(path, color);
+    }
+    true
 }
 
 /// Small downward chevron drawn inside dropdown trigger buttons (`EditorChevronDown`).
@@ -377,7 +376,13 @@ pub(super) fn text_action_btn<V: EdgelessElementToolbarHost>(
     };
     let chevron_col = if active { palette.brand } else { palette.icon };
     let tip = label.clone();
-    let unlock = action == EdgelessElementAction::ToggleLock;
+    let icon_action = action.clone();
+    let has_icon = matches!(
+        action,
+        EdgelessElementAction::ToggleLock
+            | EdgelessElementAction::Group
+            | EdgelessElementAction::Ungroup
+    );
     let icon_color = palette.icon;
     let mut btn = div()
         .id(id)
@@ -402,12 +407,14 @@ pub(super) fn text_action_btn<V: EdgelessElementToolbarHost>(
         }))
         .snapshot(snap_id, Some("chrome.edgeless_element_toolbar"))
         .snapshot_text(&label)
-        .when(unlock, |btn| {
+        .when(has_icon, |btn| {
             btn.child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        IconPaint::named("UnlockIcon").paint(bounds, icon_color, window, cx);
+                        if !paint_group_action_icon(&icon_action, bounds, icon_color, window) {
+                            IconPaint::named("UnlockIcon").paint(bounds, icon_color, window, cx);
+                        }
                     },
                 )
                 .w(px(ICON_SIZE))
@@ -511,6 +518,7 @@ pub(super) fn align_action_btn<V: EdgelessElementToolbarHost>(
 }
 
 pub(super) fn text_color_btn<V: EdgelessElementToolbarHost>(
+    slot: ElementColorSlot,
     active: bool,
     text_color: Hsla,
     show_tooltips: bool,
@@ -523,8 +531,16 @@ pub(super) fn text_color_btn<V: EdgelessElementToolbarHost>(
     } else {
         palette.text_primary
     };
+    let (id, snapshot_id) = if slot == ElementColorSlot::Stroke {
+        ("el-tb-stroke", "chrome.edgeless_element_toolbar.stroke")
+    } else {
+        (
+            "el-tb-text-color",
+            "chrome.edgeless_element_toolbar.text_color",
+        )
+    };
     let btn = div()
-        .id("el-tb-text-color")
+        .id(id)
         .flex_none()
         .w(px(BTN_SIZE))
         .h(px(BTN_SIZE))
@@ -541,18 +557,15 @@ pub(super) fn text_color_btn<V: EdgelessElementToolbarHost>(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             cx.stop_propagation();
             this.edgeless_element_action(
-                EdgelessElementAction::ToggleColorPicker(ElementColorSlot::Text),
+                EdgelessElementAction::ToggleColorPicker(slot),
                 window,
                 cx,
             );
         }))
-        .snapshot(
-            "chrome.edgeless_element_toolbar.text_color",
-            Some("chrome.edgeless_element_toolbar"),
-        )
+        .snapshot(snapshot_id, Some("chrome.edgeless_element_toolbar"))
         .snapshot_text("A")
         .child("A")
         .child(div().w(px(13.0)).h(px(2.5)).rounded(px(1.0)).bg(text_color));

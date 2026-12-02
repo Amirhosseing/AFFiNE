@@ -109,8 +109,6 @@ impl PlaygroundView {
         {
             super::sync_selection_from_snapshot(&mut self.edgeless.authoring, snap);
         }
-        self.sync_element_panel(vp_size);
-        let open_color_picker = self.edgeless_element_color_picker();
         let note_slicer = (toolbar_visible
             && !self.is_page_write_readonly()
             && self.edgeless.authoring.inline_edit.is_none()
@@ -142,25 +140,7 @@ impl PlaygroundView {
             )
         })
         .flatten();
-        let element_toolbar_built = (toolbar_visible
-            && !self.edgeless.authoring.selection.is_empty()
-            && self.form_factor != crate::block_flow::FormFactor::Phone)
-            .then(|| {
-                let snap = self.snapshot.as_ref()?;
-                super::build_edgeless_element_toolbar(
-                    snap,
-                    &self.edgeless.authoring,
-                    self.edgeless.camera,
-                    viewport_width,
-                    viewport_height,
-                    open_color_picker,
-                    palette,
-                    self.theme,
-                    |source_id| self.can_download_blob(source_id),
-                    cx,
-                )
-            })
-            .flatten();
+        let element_toolbar_built = self.render_element_toolbar(vp_size, palette, window, cx);
         let element_toolbar = if let Some((el, hitboxes)) = element_toolbar_built {
             self.edgeless.authoring.toolbar_hitboxes = hitboxes;
             Some(el)

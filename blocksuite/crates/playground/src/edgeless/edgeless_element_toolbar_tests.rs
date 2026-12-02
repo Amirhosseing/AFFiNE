@@ -1,5 +1,5 @@
 //! Focused tests for Edgeless Element Toolbar first-frame appearance after quick-connect / note
-//! slice / MindMap branch creation, viewport-clamped & wrapped toolbar geometry, and dark-mode
+//! slice / MindMap branch creation, viewport-clamped single-row toolbar geometry, and dark-mode
 //! default brush `{dark, light}` CRDT color serialization.
 
 use std::path::PathBuf;
@@ -409,7 +409,7 @@ fn dark_mode_default_brush_color_writes_theme_object_and_renders_bright_ink() {
 }
 
 #[test]
-fn narrow_390px_wrapped_element_toolbar_more_menu_anchors_to_more_button() {
+fn narrow_element_toolbar_keeps_more_on_the_same_row_and_anchors_its_menu() {
     use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType, SurfaceElementSpec};
     use ui::{point, px};
 
@@ -507,10 +507,10 @@ fn narrow_390px_wrapped_element_toolbar_more_menu_anchors_to_more_button() {
     let hw = platform.windows().into_iter().next().unwrap();
     hw.request_frame();
 
-    for (label, target_id, expect_wrapped) in [
-        ("Bookmark", "bm-narrow", true),
-        ("Shape", "shape-a", true),
-        ("Note", "note-main", false),
+    for (label, target_id) in [
+        ("Bookmark", "bm-narrow"),
+        ("Shape", "shape-a"),
+        ("Note", "note-main"),
     ] {
         app.update(|cx| {
             win.update(cx, |v, _, cx| {
@@ -557,12 +557,13 @@ fn narrow_390px_wrapped_element_toolbar_more_menu_anchors_to_more_button() {
             })
             .unwrap();
 
-        if expect_wrapped {
-            assert!(
-                more_btn.y > tb.y + 30.0,
-                "{label}: expected More button to wrap onto row 2 at 390px (tb={tb:?}, more_btn={more_btn:?})"
-            );
-        }
+        assert!((tb.height - 36.0).abs() <= 0.5, "{label}: {tb:?}");
+        assert!(
+            more_btn.y >= tb.y
+                && more_btn.y + more_btn.height <= tb.y + tb.height
+                && more_btn.x + more_btn.width <= tb.x + tb.width,
+            "{label}: More must stay in the toolbar row (toolbar={tb:?}, more={more_btn:?})"
+        );
         let expected_x = more_btn.x.clamp(10.0, 380.0 - more_menu.width);
         assert!(
             (more_menu.x - expected_x).abs() <= 1.5,
@@ -570,7 +571,7 @@ fn narrow_390px_wrapped_element_toolbar_more_menu_anchors_to_more_button() {
         );
         assert!(
             more_menu.y >= tb.y + tb.height - 0.5 || more_menu.y + more_menu.height <= tb.y + 0.5,
-            "{label}: More menu must not overlap wrapped toolbar rows (tb={tb:?}, more_menu={more_menu:?})"
+            "{label}: More menu must clear the toolbar row (tb={tb:?}, more_menu={more_menu:?})"
         );
         assert!(
             menu_in_hitbox,
@@ -662,75 +663,205 @@ fn element_toolbar_tracks_visible_selection_and_closes_panels_when_the_context_c
     }
 }
 
-#[test]
-fn shape_toolbar_grip_moves_the_selection_in_one_undo_step() {
-    use ui::{
-        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
-        px,
+#[cfg(test)]
+mod toolbar_regressions {
+    use super::start_edgeless_toolbar_view;
+    use crate::edgeless::{
+        EdgelessElementAction, ElementColorSlot, ElementSubMenu, find_surface_element,
     };
 
-    let (platform, app, win, hw) = start_edgeless_toolbar_view();
-    app.update(|cx| {
-        win.update(cx, |v, _, cx| {
-            v.edgeless_set_selection(["shape-a".into()], cx)
-        })
-    })
-    .unwrap();
-    hw.request_frame();
-    let read_bounds = |v: &crate::PlaygroundView| {
-        let (_, element) =
-            super::find_surface_element(v.page_snapshot().unwrap(), "shape-a").unwrap();
-        let blocksuite_playground_doc::read::SurfaceElementKind::Shape(shape) = &element.kind
-        else {
-            panic!("selected element must be a shape");
-        };
-        shape.xywh
-    };
-    let (start, before) = app
-        .update(|cx| {
-            win.update(cx, |v, w, _| {
-                let bounds =
-                    w.frame_snapshot().elements["chrome.edgeless_element_toolbar.shape_grip"]
-                        .bounds;
-                (
-                    point(
-                        px(bounds.x + bounds.width / 2.0),
-                        px(bounds.y + bounds.height / 2.0),
-                    ),
-                    read_bounds(v),
-                )
+    #[test]
+    fn shape_toolbar_starts_with_the_shape_action() {
+        let (_platform, app, win, hw) = start_edgeless_toolbar_view();
+        app.update(|cx| {
+            win.update(cx, |v, _, cx| {
+                v.edgeless_set_selection(["shape-a".into()], cx)
             })
         })
         .unwrap();
-    hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
-        button: MouseButton::Left,
-        position: start,
-        modifiers: Modifiers::default(),
-        click_count: 1,
-        first_mouse: false,
-    }));
-    let end = point(start.x + px(57.0), start.y + px(36.0));
-    hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
-        position: end,
-        pressed_button: Some(MouseButton::Left),
-        modifiers: Modifiers::default(),
-    }));
-    hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
-        button: MouseButton::Left,
-        position: end,
-        modifiers: Modifiers::default(),
-        click_count: 1,
-    }));
-    platform.run_until_parked();
-    app.update(|cx| {
-        win.update(cx, |v, _, cx| {
-            let after = read_bounds(v);
-            assert!(after[0] > before[0] && after[1] > before[1]);
-            assert_eq!(after[2..], before[2..]);
-            let undo = v.page_mut().unwrap().undo().unwrap().unwrap();
-            v.did_edgeless_doc_commit(undo, cx);
-            assert_eq!(read_bounds(v), before);
+        hw.request_frame();
+        app.update(|cx| {
+            win.update(cx, |_, w, _| {
+                let snap = w.frame_snapshot();
+                let bar = snap.elements["chrome.edgeless_element_toolbar"].bounds;
+                let shape = snap.elements["chrome.edgeless_element_toolbar.shape_type"].bounds;
+                assert!(
+                    !snap
+                        .elements
+                        .contains_key("chrome.edgeless_element_toolbar.shape_grip")
+                );
+                assert!((shape.x - bar.x - 6.5).abs() <= 1.0, "{shape:?} {bar:?}");
+            })
         })
-    })
-    .unwrap();
+        .unwrap();
+    }
+
+    #[test]
+    fn mixed_selection_keeps_shared_actions_and_more_lock_undoes_once() {
+        use ui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point, px};
+
+        let (platform, app, win, hw) = start_edgeless_toolbar_view();
+        app.update(|cx| {
+            win.update(cx, |v, _, cx| {
+                v.edgeless_set_selection(["shape-a", "note-main"].map(str::to_owned), cx);
+                v.apply_edgeless_element_action(
+                    EdgelessElementAction::ToggleSubMenu(ElementSubMenu::More),
+                    cx,
+                );
+            })
+        })
+        .unwrap();
+        hw.request_frame();
+        let click_at = app
+            .update(|cx| {
+                win.update(cx, |_, window, _| {
+                    let snap = window.frame_snapshot();
+                    let key = |suffix| format!("chrome.edgeless_element_toolbar.{suffix}");
+                    for action in [
+                        "group",
+                        "align",
+                        "lock",
+                        "more.lock",
+                        "more.copy",
+                        "more.duplicate",
+                        "more.delete",
+                        "more.bring_to_front",
+                    ] {
+                        assert!(snap.elements.contains_key(&key(action)), "missing {action}");
+                    }
+                    for action in ["shape_type", "fill", "note_style", "font_family"] {
+                        assert!(
+                            !snap.elements.contains_key(&key(action)),
+                            "unexpected {action}"
+                        );
+                    }
+                    let row = snap.elements[&key("more.lock")].bounds;
+                    point(px(row.x + 15.0), px(row.y + row.height * 0.5))
+                })
+            })
+            .unwrap();
+        hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: click_at,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }));
+        hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: click_at,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }));
+        platform.run_until_parked();
+        hw.request_frame();
+        app.update(|cx| {
+            win.update(cx, |v, w, cx| {
+                let selected = v.edgeless.authoring.single_selected().unwrap().id.clone();
+                let (_, group) =
+                    find_surface_element(v.snapshot.as_ref().unwrap(), &selected).unwrap();
+                assert!(group.locked_by_self);
+                assert!(
+                    w.frame_snapshot()
+                        .elements
+                        .contains_key("chrome.edgeless_element_toolbar.unlock")
+                );
+                let undo = v.page_mut().unwrap().undo().unwrap().unwrap();
+                v.did_edgeless_doc_commit(undo, cx);
+                let snapshot = v.snapshot.as_ref().unwrap();
+                assert!(find_surface_element(snapshot, &selected).is_none());
+                assert!(
+                    !find_surface_element(snapshot, "shape-a")
+                        .unwrap()
+                        .1
+                        .locked_by_self
+                );
+                assert!(snapshot.block("note-main").is_some());
+            })
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn canvas_pan_hides_toolbar_and_dismisses_panels_without_clearing_selection() {
+        use ui::{
+            KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+            MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
+        };
+
+        let (platform, app, win, hw) = start_edgeless_toolbar_view();
+        let toolbar = "chrome.edgeless_element_toolbar";
+        let frame = || {
+            platform.run_until_parked();
+            hw.request_frame();
+            app.update(|cx| win.update(cx, |_, w, _| w.frame_snapshot().clone()))
+                .unwrap()
+        };
+        let space = || Keystroke {
+            modifiers: Modifiers::default(),
+            key: "space".into(),
+            key_char: None,
+        };
+        for (button, action, panel) in [
+            (
+                MouseButton::Middle,
+                EdgelessElementAction::ToggleColorPicker(ElementColorSlot::Fill),
+                "color_picker",
+            ),
+            (
+                MouseButton::Left,
+                EdgelessElementAction::ToggleSubMenu(ElementSubMenu::More),
+                "more_menu",
+            ),
+        ] {
+            app.update(|cx| {
+                win.update(cx, |v, w, cx| {
+                    v.editor_focus.focus(w, cx);
+                    v.edgeless_set_selection(["shape-a".into()], cx);
+                    v.apply_edgeless_element_action(action, cx);
+                })
+            })
+            .unwrap();
+            let panel = format!("{toolbar}.{panel}");
+            assert!(frame().elements.contains_key(&panel));
+
+            if button == MouseButton::Left {
+                hw.dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: space(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }));
+            }
+            let start = point(px(90.0), px(490.0));
+            let end = point(px(120.0), px(502.0));
+            hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position: start,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }));
+            assert!(!frame().elements.contains_key(toolbar), "{button:?} down");
+            hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: end,
+                pressed_button: Some(button),
+                modifiers: Modifiers::default(),
+            }));
+            let during = frame();
+            assert!(!during.elements.contains_key(toolbar), "{button:?} drag");
+            assert!(!during.elements.contains_key(&panel));
+            hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position: end,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }));
+            if button == MouseButton::Left {
+                hw.dispatch_input(PlatformInput::KeyUp(KeyUpEvent { keystroke: space() }));
+            }
+            let after = frame();
+            assert!(after.elements.contains_key(toolbar), "{button:?} up");
+            assert!(!after.elements.contains_key(&panel));
+        }
+    }
 }

@@ -16,7 +16,7 @@ use crate::{
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessElementAction, EdgelessElementToolbarHost, ElementToolbarSummary,
     SurfaceBlockKind,
-    widgets::{isolate_floating_chrome, toolbar_chrome_tokens},
+    widgets::{isolate_floating_chrome, paint_group_action_icon, toolbar_chrome_tokens},
 };
 
 const MENU_MIN_W: f32 = 220.0;
@@ -94,16 +94,32 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
     if summary.can_group_section {
         selection_section.push(MoreMenuItem {
             id: "group_section",
-            label: "Create group",
-            icon: "SelectIcon",
+            label: "Group section",
+            icon: "",
             shortcut: None,
             action: EdgelessElementAction::GroupSection,
             destructive: false,
         });
     }
-    if !selection_section.is_empty() {
-        sections.push(selection_section);
+    if summary.has_group_actions || summary.has_frame_actions {
+        selection_section.push(MoreMenuItem {
+            id: "ungroup",
+            label: "Ungroup",
+            icon: "",
+            shortcut: None,
+            action: EdgelessElementAction::Ungroup,
+            destructive: false,
+        });
     }
+    selection_section.push(MoreMenuItem {
+        id: "lock",
+        label: "Lock",
+        icon: "LockIcon",
+        shortcut: None,
+        action: EdgelessElementAction::ToggleLock,
+        destructive: false,
+    });
+    sections.push(selection_section);
 
     if summary.has_frame_actions {
         sections.push(vec![MoreMenuItem {
@@ -318,7 +334,9 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, cx| {
-                            IconPaint::named(icon_name).paint(bounds, icon_col, window, cx);
+                            if !paint_group_action_icon(&item.action, bounds, icon_col, window) {
+                                IconPaint::named(icon_name).paint(bounds, icon_col, window, cx);
+                            }
                         },
                     )
                     .w(px(18.0))

@@ -16,7 +16,7 @@ use crate::{
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessElementAction, EdgelessElementToolbarHost, ElementSubMenu,
     SurfaceBlockKind, SurfaceBlockToolbarSummary, prop_f32,
-    render::ToolbarFlowCursor,
+    render::ToolbarRow,
     widgets::{
         BTN_SIZE, icon_action_btn, isolate_floating_chrome, text_action_btn, toolbar_chrome_tokens,
     },
@@ -114,206 +114,89 @@ pub(super) fn summarize_surface_block(
     })
 }
 
-/// Estimated widths for each button pushed by `append_media_toolbar_items`.
-pub(super) fn media_toolbar_item_widths(sb: &SurfaceBlockToolbarSummary) -> Vec<f32> {
-    match sb.kind {
-        SurfaceBlockKind::Image => {
-            let mut w = vec![56.0, BTN_SIZE, 54.0];
-            if sb.can_download {
-                w.push(BTN_SIZE);
-            }
-            w
-        }
-        SurfaceBlockKind::Attachment => {
-            let mut w = vec![68.0, 62.0, 56.0];
-            if sb.can_download {
-                w.push(BTN_SIZE);
-            }
-            w
-        }
-        SurfaceBlockKind::Bookmark => {
-            let mut w = vec![64.0, BTN_SIZE];
-            if sb.can_toggle_view {
-                w.push(68.0);
-            }
-            w.extend([62.0, 56.0]);
-            w
-        }
-        SurfaceBlockKind::EmbedLinkedDoc
-        | SurfaceBlockKind::EmbedSyncedDoc
-        | SurfaceBlockKind::ExternalEmbed => vec![58.0, BTN_SIZE, 68.0, 56.0],
-    }
-}
-
 /// Append dedicated media/embed controls to the Edgeless element toolbar, recording trigger rects
 /// for any dropdowns (`MediaStyle`, `MediaScale`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
-    mut bar: ui::Div,
+    row: &mut ToolbarRow,
     sb: &SurfaceBlockToolbarSummary,
     open_sub: Option<ElementSubMenu>,
     show_tooltips: bool,
     palette: &Palette,
-    cursor: &mut ToolbarFlowCursor,
-    trigger_rects: &mut Vec<(ElementSubMenu, FlowRect)>,
     cx: &mut Context<V>,
-) -> ui::Div {
-    let mut advance = |w: f32, menu: Option<ElementSubMenu>| {
-        let rect = cursor.place(w);
-        if let Some(m) = menu {
-            trigger_rects.push((m, rect));
-        }
-    };
-
+) {
     match sb.kind {
         SurfaceBlockKind::Image => {
-            bar = bar.child(text_action_btn(
-                "el-tb-media-caption",
-                "chrome.edgeless_element_toolbar.media_caption",
-                "Caption",
+            row.push(
                 56.0,
-                !sb.caption.is_empty(),
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaCaption,
-                cx,
-            ));
-            advance(56.0, None);
-
-            bar = bar.child(icon_action_btn(
-                "el-tb-media-rotate",
-                "chrome.edgeless_element_toolbar.media_rotate",
-                "Rotate 90°",
-                "RedoIcon",
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaRotateCw,
-                cx,
-            ));
-            advance(BTN_SIZE, None);
-
-            let pct = (sb.scale * 100.0).round() as i32;
-            bar = bar.child(text_action_btn(
-                "el-tb-media-scale",
-                "chrome.edgeless_element_toolbar.media_scale",
-                format!("{pct}%"),
-                54.0,
-                open_sub == Some(ElementSubMenu::MediaScale),
-                true,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MediaScale),
-                cx,
-            ));
-            advance(54.0, Some(ElementSubMenu::MediaScale));
-
-            if sb.can_download {
-                bar = bar.child(icon_action_btn(
-                    "el-tb-media-download",
-                    "chrome.edgeless_element_toolbar.media_download",
-                    "Download",
-                    "AttachmentIcon",
+                text_action_btn(
+                    "el-tb-media-caption",
+                    "chrome.edgeless_element_toolbar.media_caption",
+                    "Caption",
+                    56.0,
+                    !sb.caption.is_empty(),
                     false,
                     show_tooltips,
                     palette,
-                    EdgelessElementAction::MediaDownload,
+                    EdgelessElementAction::MediaCaption,
                     cx,
-                ));
-                advance(BTN_SIZE, None);
+                ),
+            );
+
+            row.push(
+                BTN_SIZE,
+                icon_action_btn(
+                    "el-tb-media-rotate",
+                    "chrome.edgeless_element_toolbar.media_rotate",
+                    "Rotate 90°",
+                    "RedoIcon",
+                    false,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::MediaRotateCw,
+                    cx,
+                ),
+            );
+
+            let pct = (sb.scale * 100.0).round() as i32;
+            row.submenu(
+                ElementSubMenu::MediaScale,
+                54.0,
+                text_action_btn(
+                    "el-tb-media-scale",
+                    "chrome.edgeless_element_toolbar.media_scale",
+                    format!("{pct}%"),
+                    54.0,
+                    open_sub == Some(ElementSubMenu::MediaScale),
+                    true,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MediaScale),
+                    cx,
+                ),
+            );
+
+            if sb.can_download {
+                row.push(
+                    BTN_SIZE,
+                    icon_action_btn(
+                        "el-tb-media-download",
+                        "chrome.edgeless_element_toolbar.media_download",
+                        "Download",
+                        "AttachmentIcon",
+                        false,
+                        show_tooltips,
+                        palette,
+                        EdgelessElementAction::MediaDownload,
+                        cx,
+                    ),
+                );
             }
         }
         SurfaceBlockKind::Attachment => {
             let view_label = if sb.is_embed_view { "Embed" } else { "Card" };
-            bar = bar.child(text_action_btn(
-                "el-tb-media-view",
-                "chrome.edgeless_element_toolbar.media_view",
-                view_label,
+            row.push(
                 68.0,
-                sb.is_embed_view,
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaToggleView,
-                cx,
-            ));
-            advance(68.0, None);
-
-            bar = bar.child(text_action_btn(
-                "el-tb-media-style",
-                "chrome.edgeless_element_toolbar.media_style",
-                "Style",
-                62.0,
-                open_sub == Some(ElementSubMenu::MediaStyle),
-                true,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MediaStyle),
-                cx,
-            ));
-            advance(62.0, Some(ElementSubMenu::MediaStyle));
-
-            bar = bar.child(text_action_btn(
-                "el-tb-media-caption",
-                "chrome.edgeless_element_toolbar.media_caption",
-                "Caption",
-                56.0,
-                !sb.caption.is_empty(),
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaCaption,
-                cx,
-            ));
-            advance(56.0, None);
-
-            if sb.can_download {
-                bar = bar.child(icon_action_btn(
-                    "el-tb-media-download",
-                    "chrome.edgeless_element_toolbar.media_download",
-                    "Download",
-                    "AttachmentIcon",
-                    false,
-                    show_tooltips,
-                    palette,
-                    EdgelessElementAction::MediaDownload,
-                    cx,
-                ));
-                advance(BTN_SIZE, None);
-            }
-        }
-        SurfaceBlockKind::Bookmark => {
-            bar = bar.child(text_action_btn(
-                "el-tb-media-open",
-                "chrome.edgeless_element_toolbar.media_open",
-                "Open",
-                64.0,
-                false,
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaOpenLink,
-                cx,
-            ));
-            advance(64.0, None);
-
-            bar = bar.child(icon_action_btn(
-                "el-tb-media-copy-link",
-                "chrome.edgeless_element_toolbar.media_copy_link",
-                "Copy link",
-                "LinkIcon",
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaCopyLink,
-                cx,
-            ));
-            advance(BTN_SIZE, None);
-
-            if sb.can_toggle_view {
-                let view_label = if sb.is_embed_view { "Embed" } else { "Card" };
-                bar = bar.child(text_action_btn(
+                text_action_btn(
                     "el-tb-media-view",
                     "chrome.edgeless_element_toolbar.media_view",
                     view_label,
@@ -324,99 +207,211 @@ pub(super) fn append_media_toolbar_items<V: EdgelessElementToolbarHost>(
                     palette,
                     EdgelessElementAction::MediaToggleView,
                     cx,
-                ));
-                advance(68.0, None);
+                ),
+            );
+
+            row.submenu(
+                ElementSubMenu::MediaStyle,
+                62.0,
+                text_action_btn(
+                    "el-tb-media-style",
+                    "chrome.edgeless_element_toolbar.media_style",
+                    "Style",
+                    62.0,
+                    open_sub == Some(ElementSubMenu::MediaStyle),
+                    true,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MediaStyle),
+                    cx,
+                ),
+            );
+
+            row.push(
+                56.0,
+                text_action_btn(
+                    "el-tb-media-caption",
+                    "chrome.edgeless_element_toolbar.media_caption",
+                    "Caption",
+                    56.0,
+                    !sb.caption.is_empty(),
+                    false,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::MediaCaption,
+                    cx,
+                ),
+            );
+
+            if sb.can_download {
+                row.push(
+                    BTN_SIZE,
+                    icon_action_btn(
+                        "el-tb-media-download",
+                        "chrome.edgeless_element_toolbar.media_download",
+                        "Download",
+                        "AttachmentIcon",
+                        false,
+                        show_tooltips,
+                        palette,
+                        EdgelessElementAction::MediaDownload,
+                        cx,
+                    ),
+                );
+            }
+        }
+        SurfaceBlockKind::Bookmark => {
+            row.push(
+                64.0,
+                text_action_btn(
+                    "el-tb-media-open",
+                    "chrome.edgeless_element_toolbar.media_open",
+                    "Open",
+                    64.0,
+                    false,
+                    false,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::MediaOpenLink,
+                    cx,
+                ),
+            );
+
+            row.push(
+                BTN_SIZE,
+                icon_action_btn(
+                    "el-tb-media-copy-link",
+                    "chrome.edgeless_element_toolbar.media_copy_link",
+                    "Copy link",
+                    "LinkIcon",
+                    false,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::MediaCopyLink,
+                    cx,
+                ),
+            );
+
+            if sb.can_toggle_view {
+                let view_label = if sb.is_embed_view { "Embed" } else { "Card" };
+                row.push(
+                    68.0,
+                    text_action_btn(
+                        "el-tb-media-view",
+                        "chrome.edgeless_element_toolbar.media_view",
+                        view_label,
+                        68.0,
+                        sb.is_embed_view,
+                        false,
+                        show_tooltips,
+                        palette,
+                        EdgelessElementAction::MediaToggleView,
+                        cx,
+                    ),
+                );
             }
 
-            bar = bar.child(text_action_btn(
-                "el-tb-media-style",
-                "chrome.edgeless_element_toolbar.media_style",
-                "Style",
+            row.submenu(
+                ElementSubMenu::MediaStyle,
                 62.0,
-                open_sub == Some(ElementSubMenu::MediaStyle),
-                true,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MediaStyle),
-                cx,
-            ));
-            advance(62.0, Some(ElementSubMenu::MediaStyle));
+                text_action_btn(
+                    "el-tb-media-style",
+                    "chrome.edgeless_element_toolbar.media_style",
+                    "Style",
+                    62.0,
+                    open_sub == Some(ElementSubMenu::MediaStyle),
+                    true,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::ToggleSubMenu(ElementSubMenu::MediaStyle),
+                    cx,
+                ),
+            );
 
-            bar = bar.child(text_action_btn(
-                "el-tb-media-caption",
-                "chrome.edgeless_element_toolbar.media_caption",
-                "Caption",
+            row.push(
                 56.0,
-                !sb.caption.is_empty(),
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaCaption,
-                cx,
-            ));
-            advance(56.0, None);
+                text_action_btn(
+                    "el-tb-media-caption",
+                    "chrome.edgeless_element_toolbar.media_caption",
+                    "Caption",
+                    56.0,
+                    !sb.caption.is_empty(),
+                    false,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::MediaCaption,
+                    cx,
+                ),
+            );
         }
         SurfaceBlockKind::EmbedLinkedDoc
         | SurfaceBlockKind::EmbedSyncedDoc
         | SurfaceBlockKind::ExternalEmbed => {
-            bar = bar.child(text_action_btn(
-                "el-tb-media-open",
-                "chrome.edgeless_element_toolbar.media_open",
-                "Open",
+            row.push(
                 58.0,
-                false,
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaOpenLink,
-                cx,
-            ));
-            advance(58.0, None);
+                text_action_btn(
+                    "el-tb-media-open",
+                    "chrome.edgeless_element_toolbar.media_open",
+                    "Open",
+                    58.0,
+                    false,
+                    false,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::MediaOpenLink,
+                    cx,
+                ),
+            );
 
-            bar = bar.child(icon_action_btn(
-                "el-tb-media-copy-link",
-                "chrome.edgeless_element_toolbar.media_copy_link",
-                "Copy link",
-                "LinkIcon",
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaCopyLink,
-                cx,
-            ));
-            advance(BTN_SIZE, None);
+            row.push(
+                BTN_SIZE,
+                icon_action_btn(
+                    "el-tb-media-copy-link",
+                    "chrome.edgeless_element_toolbar.media_copy_link",
+                    "Copy link",
+                    "LinkIcon",
+                    false,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::MediaCopyLink,
+                    cx,
+                ),
+            );
 
             let view_label = if sb.is_embed_view { "Embed" } else { "Card" };
-            bar = bar.child(text_action_btn(
-                "el-tb-media-view",
-                "chrome.edgeless_element_toolbar.media_view",
-                view_label,
+            row.push(
                 68.0,
-                sb.is_embed_view,
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaToggleView,
-                cx,
-            ));
-            advance(68.0, None);
+                text_action_btn(
+                    "el-tb-media-view",
+                    "chrome.edgeless_element_toolbar.media_view",
+                    view_label,
+                    68.0,
+                    sb.is_embed_view,
+                    false,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::MediaToggleView,
+                    cx,
+                ),
+            );
 
-            bar = bar.child(text_action_btn(
-                "el-tb-media-caption",
-                "chrome.edgeless_element_toolbar.media_caption",
-                "Caption",
+            row.push(
                 56.0,
-                !sb.caption.is_empty(),
-                false,
-                show_tooltips,
-                palette,
-                EdgelessElementAction::MediaCaption,
-                cx,
-            ));
-            advance(56.0, None);
+                text_action_btn(
+                    "el-tb-media-caption",
+                    "chrome.edgeless_element_toolbar.media_caption",
+                    "Caption",
+                    56.0,
+                    !sb.caption.is_empty(),
+                    false,
+                    show_tooltips,
+                    palette,
+                    EdgelessElementAction::MediaCaption,
+                    cx,
+                ),
+            );
         }
     }
-    bar
 }
 
 #[allow(clippy::too_many_arguments)]

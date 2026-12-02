@@ -256,6 +256,10 @@ pub fn summarize_element_toolbar(
     };
 
     let selected_count = selected_items.len();
+    let selection_kind = selected_items[0].kind;
+    let mixed_kinds = selected_items
+        .iter()
+        .any(|item| item.kind != selection_kind);
     let mut is_locked = false;
     let non_frame_count = selected_items
         .iter()
@@ -267,9 +271,23 @@ pub fn summarize_element_toolbar(
             !item.in_mindmap && item.parent_group_id == selected_items[0].parent_group_id
         });
     let can_wrap_frame = selected_count >= 2;
-    let can_group = non_frame_count >= 2;
-    let can_align = selected_count >= 2;
-    let can_distribute = selected_count >= 3;
+    let alignable_count = selected_items
+        .iter()
+        .filter(|item| {
+            !matches!(
+                item.kind,
+                SpatialItemKind::Connector | SpatialItemKind::Group
+            )
+        })
+        .count();
+    let can_align = alignable_count >= 2 && selected_items.iter().all(|item| !item.in_mindmap);
+    let can_group = selected_count >= 2
+        && can_group_section
+        && selection_kind != SpatialItemKind::Group
+        && selected_items
+            .iter()
+            .any(|item| item.kind != SpatialItemKind::Connector);
+    let can_distribute = can_align && alignable_count >= 3;
     let single = (selected_count == 1).then_some(selected_items[0]);
     let can_release_from_group = single.is_some_and(|i| i.parent_group_id.is_some());
     let can_draw_connector = single.is_some_and(|i| {
@@ -281,7 +299,6 @@ pub fn summarize_element_toolbar(
                 | SpatialItemKind::Group
         )
     });
-    let has_shape_grip = single.is_some_and(|i| i.kind == SpatialItemKind::Shape);
     let has_frame_actions = single.is_some_and(|i| i.kind == SpatialItemKind::Frame);
     let has_group_actions = single.is_some_and(|i| i.kind == SpatialItemKind::Group);
     let mindmap = single
@@ -353,8 +370,14 @@ pub fn summarize_element_toolbar(
         (selected_count > 1).then(|| resolve_multi_targets(snapshot, selected_items));
 
     for (idx, item) in selected_items.iter().enumerate() {
-        if item.locked {
-            is_locked = true;
+        is_locked |= item.locked;
+        if mixed_kinds {
+            if let Some((blocks, elements)) = &multi_targets {
+                is_locked |= blocks[idx]
+                    .is_some_and(|node| prop_bool(node, "prop:lockedBySelf", false))
+                    || elements[idx].is_some_and(|el| el.locked_by_self);
+            }
+            continue;
         }
         match item.kind {
             SpatialItemKind::Shape => {
@@ -697,12 +720,12 @@ pub fn summarize_element_toolbar(
         can_frame_section,
         can_group_section: can_group_section && mindmap.is_none(),
         can_copy_markdown,
-        has_shape_grip,
         can_align,
         can_distribute,
         can_draw_connector,
         has_fill,
         has_stroke,
+        stroke_is_text: selection_kind == SpatialItemKind::EdgelessText,
         has_text_color,
         has_text_align,
         has_stroke_style,
@@ -792,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn summarize_multi_selection_resolves_blocks_and_surface_elements() {
+    fn mixed_selection_resolves_targets_and_exposes_shared_actions() {
         let shape = SurfaceElement {
             id: "s1".into(),
             index: "a0".into(),
@@ -874,12 +897,21 @@ mod tests {
         let palette = Palette::new(theme);
         let summary = summarize_element_toolbar(&snapshot, &authoring, theme, &palette, |_| false)
             .expect("summary");
-        assert!(summary.has_fill && summary.has_stroke && summary.note_in_page);
+        assert!(summary.can_align && summary.can_group);
+        assert!(!summary.has_fill && !summary.has_stroke && !summary.has_note_shadow);
+        let items: Vec<_> = authoring.painted_items.iter().collect();
+        let (blocks, surface_elements) = resolve_multi_targets(&snapshot, &items);
+        assert_eq!(blocks[1].map(|note| note.id.as_str()), Some("n1"));
         assert_eq!(
-            summary.fill_color_value,
-            ColorValue::Single("#ff0000".into())
+            surface_elements[0].map(|shape| shape.id.as_str()),
+            Some("s1")
         );
-        assert_eq!(summary.stroke_width, 3.0);
-        assert_eq!(summary.shape_preset, ShapePreset::RoundedRect);
+
+        authoring.selection.retain(|id| id == "s1");
+        let shape = summarize_element_toolbar(&snapshot, &authoring, theme, &palette, |_| false)
+            .expect("shape summary");
+        assert_eq!(shape.fill_color_value, ColorValue::Single("#ff0000".into()));
+        assert_eq!(shape.stroke_width, 3.0);
+        assert_eq!(shape.shape_preset, ShapePreset::RoundedRect);
     }
 }
