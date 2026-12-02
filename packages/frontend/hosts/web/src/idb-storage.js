@@ -1352,6 +1352,76 @@ export function createIdbWorkspaceStorage(options) {
   }
 
   /**
+   * Reads non-empty frames for documents with a positive timestamp.
+   *
+   * @returns {Promise<Map<string, Uint8Array[]>>}
+   */
+  async function getAllDocsRaw() {
+    const conn = await openIfExists();
+    const docs = new Map();
+    if (!conn) return docs;
+
+    const tx = conn.transaction(['clocks', 'snapshots', 'updates'], 'readonly');
+    const [clocks, snapshots, updates] = await Promise.all([
+      requestToPromise(tx.objectStore('clocks').getAll()),
+      requestToPromise(tx.objectStore('snapshots').getAll()),
+      requestToPromise(tx.objectStore('updates').getAll()),
+      transactionDone(tx),
+    ]);
+
+    /** @param {string} docId @param {ArrayBuffer | ArrayBufferView | null} bin */
+    function appendFrame(docId, bin) {
+      if (!bin?.byteLength) return;
+      const frame =
+        bin instanceof Uint8Array
+          ? bin
+          : ArrayBuffer.isView(bin)
+            ? new Uint8Array(bin.buffer, bin.byteOffset, bin.byteLength)
+            : new Uint8Array(bin);
+      const frames = docs.get(docId);
+      if (frames) frames.push(frame);
+      else docs.set(docId, [frame]);
+    }
+
+    const positiveDocs = new Set();
+    /** @param {string} docId @param {number} ms */
+    function noteTime(docId, ms) {
+      noteClock(docId, ms);
+      if (typeof docId === 'string' && Number.isFinite(ms) && ms > 0) {
+        positiveDocs.add(docId);
+      }
+    }
+
+    for (const clock of clocks) {
+      noteTime(clock.docId, toDate(clock.timestamp).getTime());
+    }
+    for (const snapshot of snapshots) {
+      noteTime(snapshot.docId, toDate(snapshot.updatedAt).getTime());
+      appendFrame(snapshot.docId, snapshot.bin);
+    }
+    const updatesByDoc = new Map();
+    for (const update of updates) {
+      const ms = toDate(update.createdAt).getTime();
+      noteTime(update.docId, ms);
+      if (!update.bin?.byteLength) continue;
+      const frames = updatesByDoc.get(update.docId);
+      const entry = { ms, bin: update.bin };
+      if (frames) frames.push(entry);
+      else updatesByDoc.set(update.docId, [entry]);
+    }
+    // Both reads start in primary key order. A stable sort keeps that order
+    // when a numeric key and a Date key have the same time in milliseconds.
+    for (const [docId, frames] of updatesByDoc) {
+      frames.sort((a, b) => a.ms - b.ms);
+      for (const { bin } of frames) appendFrame(docId, bin);
+    }
+    for (const docId of docs.keys()) {
+      if (!positiveDocs.has(docId)) docs.delete(docId);
+    }
+    return docs;
+  }
+
+  /**
    * Reads a document snapshot + pending updates from same-origin IDB v3.
    * When multiple CRDT frames exist, requires a `mergeUpdates` callback (never
    * raw-concatenates Yjs/y-octo V1 frames). When `opts.compact` is true,
@@ -1902,6 +1972,7 @@ export function createIdbWorkspaceStorage(options) {
     retryPausedWrites,
     getDoc,
     getDocRaw,
+    getAllDocsRaw,
     compactDocWithMerged,
     deleteDoc,
     getDocTimestamps,

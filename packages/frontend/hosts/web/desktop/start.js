@@ -51,16 +51,7 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
       });
       storages.set(id, storage);
       await storage.open();
-      const docs = new Map();
-      for (const docId of Object.keys(await storage.getDocTimestamps())) {
-        const raw = await storage.getDocRaw(docId);
-        if (!raw) continue;
-        docs.set(docId, [
-          ...(raw.snapshot ? [raw.snapshot] : []),
-          ...raw.updates,
-        ]);
-      }
-      frames.set(id, docs);
+      frames.set(id, await storage.getAllDocsRaw());
     }
   } catch (error) {
     console.error('AFFiNE Desktop keeps this session in memory only', error);
@@ -130,6 +121,9 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     docIds: workspaceId => [...(frames.get(workspaceId)?.keys() ?? [])],
     docFrames: (workspaceId, docId) =>
       frames.get(workspaceId)?.get(docId) ?? [],
+    releaseInitialFrames() {
+      frames.clear();
+    },
     pushUpdate(workspaceId, docId, bin) {
       enqueue(workspaceId, { docId, bin });
     },
@@ -188,14 +182,18 @@ export async function startDesktop(
   // `navigator.locks`, two seeds merge to the content of one seed.
   const mount = async () => {
     const store = await openStore(wasm.web_desktop_workspace_ids());
-    wasm.wasm_desktop_main(
-      dark,
-      split === 'true' || split === '1',
-      params.get('workspace') || undefined,
-      params.get('doc') || undefined,
-      store ?? undefined,
-      Date.now()
-    );
+    try {
+      wasm.wasm_desktop_main(
+        dark,
+        split === 'true' || split === '1',
+        params.get('workspace') || undefined,
+        params.get('doc') || undefined,
+        store ?? undefined,
+        Date.now()
+      );
+    } finally {
+      store?.releaseInitialFrames?.();
+    }
     await store?.seeded;
     return store;
   };

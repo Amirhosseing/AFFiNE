@@ -146,6 +146,49 @@ async function storedFrames(indexedDB, docId) {
   return store.docFrames('ws', docId).map(bin => [...bin]);
 }
 
+void test('desktop startup releases all initial frames after mount or mount failure and keeps writing', async t => {
+  for (const fails of [false, true]) {
+    await t.test(fails ? 'mount fails' : 'mount succeeds', async () => {
+      const indexedDB = createMemoryIdbFactory();
+      const { store: seed } = await openTestStore(indexedDB);
+      seed.pushUpdate('ws', 'page', Uint8Array.of(1));
+      seed.pushUpdate('ws', 'other', Uint8Array.of(2));
+      await seed.flush();
+
+      const failure = new Error('mount failed');
+      let store;
+      const wasm = {
+        default() {},
+        web_desktop_workspace_ids: () => ['ws'],
+        wasm_desktop_main(_dark, _split, _workspace, _doc, mountedStore) {
+          store = mountedStore;
+          assert.deepEqual(store.docIds('ws').sort(), ['other', 'page']);
+          assert.deepEqual(store.docFrames('ws', 'page'), [Uint8Array.of(1)]);
+          if (fails) throw failure;
+        },
+      };
+      const startup = startDesktop(wasm, [], '', false, {}, ids =>
+        openDesktopStore(ids, { indexedDB })
+      );
+      if (fails) await assert.rejects(startup, failure);
+      else assert.equal(await startup, store);
+      assert.deepEqual(store.docIds('ws'), []);
+      assert.deepEqual(store.docFrames('ws', 'page'), []);
+      assert.deepEqual(store.docFrames('ws', 'other'), []);
+
+      store.pushUpdate('ws', 'page', Uint8Array.of(3));
+      store.deleteDoc('ws', 'other');
+      await store.flush();
+      const { store: reopened } = await openTestStore(indexedDB);
+      assert.deepEqual(reopened.docIds('ws'), ['page']);
+      assert.deepEqual(reopened.docFrames('ws', 'page'), [
+        Uint8Array.of(1),
+        Uint8Array.of(3),
+      ]);
+    });
+  }
+});
+
 void test('the desktop store applies the updates and deletions of a document in call order', async () => {
   for (const [name, steps, frames] of [
     [

@@ -1529,6 +1529,112 @@ void test('getDocTimestamps gives each document the newest of its clock, snapsho
   );
 });
 
+void test('getAllDocsRaw selects documents by time, reads ordered frames in one transaction, and remembers clocks', async t => {
+  const options = {
+    flavour: 'local',
+    type: 'workspace',
+    id: 'ws-all-raw',
+    indexedDB: createIdbTestFactory(),
+    BroadcastChannelImpl: createBroadcastBus(),
+    now: () => 1,
+  };
+  const reader = createIdbWorkspaceStorage(options);
+  const writer = createIdbWorkspaceStorage(options);
+  t.after(() => {
+    reader.close();
+    writer.close();
+  });
+  const db = await reader.open();
+  await writer.open();
+  const stores = ['clocks', 'snapshots', 'updates'];
+  const tx = db.transaction(stores, 'readwrite');
+  const seeded = new Promise((resolve, reject) => {
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+  });
+  const clocks = tx.objectStore('clocks');
+  clocks.put({ docId: 'deleted', timestamp: new Date(100) });
+  clocks.put({ docId: 'positive-clock', timestamp: new Date(5) });
+  const snapshots = tx.objectStore('snapshots');
+  snapshots.put({ docId: 'root', updatedAt: 1, bin: Uint8Array.of(1) });
+  snapshots.put({ docId: 'empty', updatedAt: 1, bin: new Uint8Array() });
+  for (const [docId, updatedAt, bin] of [
+    ['negative-snapshot', -1, Uint8Array.of(7)],
+    ['zero-snapshot', 0, Uint8Array.of(7)],
+    ['positive-clock', 0, Uint8Array.of(7)],
+    ['positive-update', 0, Uint8Array.of(7)],
+    ['positive-empty-update', -1, Uint8Array.of(7)],
+    ['positive-empty-snapshot', 5, new Uint8Array()],
+    ['invalid-snapshot', Infinity, Uint8Array.of(7)],
+  ]) {
+    snapshots.put({ docId, updatedAt, bin });
+  }
+  const updates = tx.objectStore('updates');
+  for (const [docId, createdAt, bin] of [
+    ['root', 30, Uint8Array.of(5)],
+    ['root', 20, Uint8Array.of(3)],
+    ['child', 1, Uint8Array.of(6).buffer],
+    ['root', new Date(10), Uint8Array.of(2)],
+    ['root', 15, new Uint8Array()],
+    ['root', new Date(20), Uint8Array.of(4)],
+    ['empty', 10, new Uint8Array()],
+    ['zero-update', 0, Uint8Array.of(8)],
+    ['positive-clock', 0, Uint8Array.of(8)],
+    ['positive-update', 5, Uint8Array.of(8)],
+    ['positive-empty-update', 5, new Uint8Array()],
+    ['positive-empty-snapshot', 0, Uint8Array.of(8)],
+  ]) {
+    updates.put({ docId, createdAt, bin });
+  }
+  tx.commit?.();
+  await seeded;
+
+  const transactions = t.mock.method(db, 'transaction');
+  const docs = await reader.getAllDocsRaw();
+  assert.deepEqual(
+    transactions.mock.calls.map(call => call.arguments),
+    [[stores, 'readonly']]
+  );
+  transactions.mock.restore();
+  assert.deepEqual(
+    docs,
+    new Map([
+      ['root', [1, 2, 3, 4, 5].map(byte => Uint8Array.of(byte))],
+      ['child', [Uint8Array.of(6)]],
+      ['positive-clock', [Uint8Array.of(7), Uint8Array.of(8)]],
+      ['positive-update', [Uint8Array.of(7), Uint8Array.of(8)]],
+      ['positive-empty-update', [Uint8Array.of(7)]],
+      ['positive-empty-snapshot', [Uint8Array.of(8)]],
+    ])
+  );
+  assert.equal(await reader.getDocRaw('deleted'), null);
+
+  const cleanup = db.transaction('clocks', 'readwrite');
+  const removed = new Promise((resolve, reject) => {
+    cleanup.oncomplete = resolve;
+    cleanup.onabort = () => reject(cleanup.error);
+  });
+  cleanup.objectStore('clocks').delete('deleted');
+  cleanup.commit?.();
+  await removed;
+
+  const legacyDocs = new Map();
+  for (const docId of Object.keys(await reader.getDocTimestamps())) {
+    const raw = await reader.getDocRaw(docId);
+    if (!raw) continue;
+    const frames = [raw.snapshot, ...raw.updates]
+      .filter(bin => bin?.byteLength > 0)
+      .map(bin => new Uint8Array(bin));
+    if (frames.length) legacyDocs.set(docId, frames);
+  }
+  assert.deepEqual(docs, legacyDocs);
+
+  await writer.writeDocOpsNow([{ docId: 'deleted', bin: Uint8Array.of(7) }]);
+  assert.deepEqual((await reader.getDocRaw('deleted')).updateTimes, [
+    new Date(101),
+  ]);
+});
+
 void test('writeDocOpsNow writes each update after the stored times of its document and the times the storage read or wrote', async () => {
   const idb = createMemoryIdbFactory();
   const BroadcastChannelImpl = createBroadcastBus();
