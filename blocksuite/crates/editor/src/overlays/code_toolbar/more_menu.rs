@@ -185,6 +185,7 @@ impl Overlays {
                 .items_center()
                 .gap(px(8.0))
                 .text_size(px(13.0))
+                .whitespace_nowrap()
                 .text_color(palette.text_primary)
                 .child(icon(glyph, 16.0, palette.icon))
                 .child(label)
@@ -272,7 +273,7 @@ impl Overlays {
             .child(make_row(
                 "copy_block_link",
                 "LinkIcon",
-                "Copy link",
+                "Copy link to block",
                 None,
                 CodeMoreActionKind::CopyLink {
                     generation,

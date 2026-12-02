@@ -5,13 +5,17 @@
 mod actions;
 mod memo;
 
+#[cfg(test)]
+mod active_note_tests;
+
 use blocksuite_editor::clipboard::sanitize::sanitize_url;
-use ui::{Context, Window, point, px};
+use ui::{Bounds, Context, Window, point, px};
 use y_octo::{Any, TextDeltaOp, TextInsert};
 
 use crate::{
     FormFactor, PlaygroundMode, PlaygroundView,
     block_flow::{FlowBlock, FlowLayout, FlowRect, FlowTextLayout},
+    edgeless::NOTE_CARD_PADDING,
     rich_text::DecorationKind,
 };
 
@@ -439,13 +443,35 @@ impl PlaygroundView {
         window: &Window,
         known: Option<&LinkPopupTarget>,
     ) -> Option<(LinkPopupTarget, FlowRect, bool)> {
-        if self.mode != PlaygroundMode::Page {
+        let (origin, canvas_size) = self.canvas_rect(window);
+        let position = point(px(x), px(y));
+        if !Bounds::new(origin, canvas_size).contains(&position) {
             return None;
         }
-        let layout = self.flow_layout()?;
-        let (_, canvas_size) = self.canvas_rect(window);
-        let geom = self.current_page_geometry(f32::from(canvas_size.width));
-        let (wx, wy) = self.window_to_page_world(point(px(x), px(y)), geom.column_x);
+        let (_, layout, transform) = self.active_overlay_target()?;
+        let (wx, wy) = if let Some(transform) = transform {
+            let note_id = self.active_link_note_id()?;
+            let note = self
+                .edgeless
+                .authoring
+                .painted_items
+                .iter()
+                .find(|item| item.id == note_id)?;
+            let (wx, wy) = transform.screen_to_local(x, y);
+            let content = FlowRect::new(
+                0.0,
+                0.0,
+                note.rect.w / note.scale - 2.0 * NOTE_CARD_PADDING,
+                note.rect.h / note.scale - 2.0 * NOTE_CARD_PADDING,
+            );
+            if !content.contains(wx, wy) {
+                return None;
+            }
+            (wx, wy)
+        } else {
+            let geom = self.current_page_geometry(f32::from(canvas_size.width));
+            self.window_to_page_world(position, geom.column_x)
+        };
         for block in &layout.blocks {
             if !block.rect().contains(wx, wy) {
                 continue;
@@ -457,6 +483,11 @@ impl PlaygroundView {
         None
     }
 
+    fn active_link_note_id(&self) -> Option<&str> {
+        let (id, is_note) = self.edgeless.authoring.editing_spatial_block()?;
+        is_note.then_some(id)
+    }
+
     /// Sync desktop hover-triggered link/reference popup on pointer move (non-focus-stealing).
     pub(crate) fn sync_link_popup_for_hover(
         &mut self,
@@ -466,7 +497,13 @@ impl PlaygroundView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mode != PlaygroundMode::Page || self.form_factor != FormFactor::Desktop || pressed {
+        if self.form_factor != FormFactor::Desktop || pressed {
+            return;
+        }
+        let mode = self.mode;
+        if mode == PlaygroundMode::Edgeless && self.active_link_note_id().is_none() {
+            self.link_hover_pending = None;
+            self.link_hover_timer = None;
             return;
         }
         if self.overlays.slash_menu().is_some()
@@ -553,14 +590,39 @@ impl PlaygroundView {
         };
         self.link_hover_state().transition = next;
         // Replacing the task cancels the previous one, so only the latest transition fires.
+        let note_id = self.active_link_note_id().map(str::to_owned);
         self.link_hover_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(delay_ms as u64))
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
+                let transition = this.link_hover_state().transition.take();
+                if this.mode != mode || this.active_link_note_id() != note_id.as_deref() {
+                    return;
+                }
                 let now_ms = this.now_ms(cx);
-                match this.link_hover_state().transition.take() {
+                match transition {
                     Some(LinkHoverTransition::Enter(target, anchor)) => {
+                        let (target, anchor) = if note_id.is_some() {
+                            // The camera or viewport can move while the pointer stays still.
+                            let p = window.mouse_position();
+                            let key = this.link_read_key();
+                            let known = this
+                                .link_hover_pending
+                                .as_ref()
+                                .and_then(|state| kept(&state.hover, key.as_ref()));
+                            let Some((current, anchor, _)) =
+                                this.link_popup_target_at(p.x.into(), p.y.into(), window, known)
+                            else {
+                                return;
+                            };
+                            if current != target {
+                                return;
+                            }
+                            (current, anchor)
+                        } else {
+                            (target, anchor)
+                        };
                         this.overlays.open_link_popup(target, anchor, true, now_ms);
                     }
                     Some(LinkHoverTransition::Leave)
@@ -732,8 +794,7 @@ mod tests {
 
     /// `p-two`: two links to one URL. `p-emoji`: a link after a surrogate pair. `p-wrap`: one
     /// link over several lines. `p-ref`: a reference to the page `target`.
-    fn open_links() -> (Session, u64) {
-        let session = open(1280, 800, PlaygroundTheme::Light);
+    pub(super) fn link_document() -> (DocState, u64) {
         let mut state = DocState::new("link-hover-reuse", 94).unwrap();
         state
             .workspace
@@ -776,6 +837,12 @@ mod tests {
                 Any::Object(Box::new(reference)),
             );
         }
+        (state, wrapped_len)
+    }
+
+    pub(super) fn open_links() -> (Session, u64) {
+        let session = open(1280, 800, PlaygroundTheme::Light);
+        let (state, wrapped_len) = link_document();
         session.view(|v, cx| v.set_document(state, cx));
         let _ = session.settle();
         (session, wrapped_len)
