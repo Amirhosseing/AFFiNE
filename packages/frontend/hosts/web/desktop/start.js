@@ -25,8 +25,8 @@ async function fetchFont(url) {
  * The updates and deletions of each workspace go to IndexedDB in call order.
  * The changes queued in one task go in one transaction per workspace that
  * issues every request at once (`writeDocOpsNow`), so a `flush()` from a
- * `pagehide` handler completes while the page unloads. The storage writes a
- * failed transaction again.
+ * `pagehide` handler can commit while the page unloads. A flush also retries
+ * writes that paused after a quota failure.
  *
  * @param {string[]} workspaceIds
  * @param {{ indexedDB?: IDBFactory, location?: Location, history?: History }} [env]
@@ -34,6 +34,8 @@ async function fetchFont(url) {
 export async function openDesktopStore(workspaceIds, env = globalThis) {
   const indexedDB = env.indexedDB;
   if (!indexedDB || typeof indexedDB.open !== 'function') return null;
+  /** @type {() => void} */
+  let markSeeded = () => {};
   /** @type {Map<string, ReturnType<typeof createIdbWorkspaceStorage>>} */
   const storages = new Map();
   /** @type {Map<string, Map<string, Uint8Array[]>>} */
@@ -45,6 +47,7 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
         type: 'workspace',
         id,
         indexedDB,
+        onDocWriteFailure: () => markSeeded(),
       });
       storages.set(id, storage);
       await storage.open();
@@ -73,8 +76,6 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
   const inFlight = new Set();
   /** Workspaces that the store held no document of and that no write committed to yet. */
   const unseeded = new Set(workspaceIds.filter(id => !frames.get(id)?.size));
-  /** @type {() => void} */
-  let markSeeded = () => {};
   /** @type {Promise<void>} */
   const seeded = unseeded.size
     ? new Promise(resolve => {
@@ -83,12 +84,18 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     : Promise.resolve();
 
   const writeFailed = error => {
-    console.error('AFFiNE Desktop could not save a change', error);
+    if (error?.name !== 'QuotaExceededError') {
+      console.error('AFFiNE Desktop could not save a change', error);
+    }
     markSeeded();
   };
 
   const enqueue = (workspaceId, op) => {
-    if (!queued.size) queueMicrotask(flush);
+    if (!queued.size) {
+      queueMicrotask(() => {
+        if (queued.size) void flush();
+      });
+    }
     const ops = queued.get(workspaceId) ?? [];
     ops.push(op);
     queued.set(workspaceId, ops);
@@ -97,19 +104,22 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
   const flush = () => {
     const writes = queued;
     queued = new Map();
-    for (const [id, ops] of writes) {
+    for (const id of new Set([...writes.keys(), ...storages.keys()])) {
+      const storage = storages.get(id);
+      const ops = writes.get(id);
+      let write;
       try {
-        const written = storages
-          .get(id)
-          .writeDocOpsNow(ops)
-          .finally(() => inFlight.delete(written));
-        inFlight.add(written);
-        void written.then(() => {
-          if (unseeded.delete(id) && !unseeded.size) markSeeded();
-        }, writeFailed);
+        write = ops ? storage.writeDocOpsNow(ops) : storage.retryPausedWrites();
       } catch (error) {
         writeFailed(error);
+        continue;
       }
+      if (!write) continue;
+      const written = write.finally(() => inFlight.delete(written));
+      inFlight.add(written);
+      void written.then(() => {
+        if (unseeded.delete(id) && !unseeded.size) markSeeded();
+      }, writeFailed);
     }
     const flushed = Promise.all(inFlight).then(() => {});
     void flushed.catch(() => {});
@@ -143,7 +153,7 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     },
     /**
      * Resolves when a write to each workspace that the store held no
-     * document of has committed, or when the desktop runs in memory only.
+     * document of has committed, or after the first failed write.
      */
     seeded,
     /** Starts every queued write now. Resolves after every started write commits. */
@@ -173,8 +183,8 @@ export async function startDesktop(
   const dark = theme === 'dark' || (theme !== 'light' && prefersDark);
   const split = params.get('split');
   // Tabs of one origin read the stores and seed the empty workspaces one at a
-  // time: a tab holds the lock until its seeded workspaces are written, so a
-  // tab that opens meanwhile reads the seeded content. Without
+  // time: a tab holds the lock until its seed writes commit or a write fails.
+  // Later tabs can read any seed that committed. Without
   // `navigator.locks`, two seeds merge to the content of one seed.
   const mount = async () => {
     const store = await openStore(wasm.web_desktop_workspace_ids());

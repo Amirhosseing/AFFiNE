@@ -8,6 +8,7 @@ import {
   openDesktopStore,
   startDesktop,
 } from '../desktop/start.js';
+import { openWorkspaceIdb } from '../src/idb-storage.js';
 import { createBroadcastBus, createMemoryIdbFactory } from './memory-idb.mjs';
 
 globalThis.BroadcastChannel = createBroadcastBus();
@@ -222,6 +223,116 @@ void test('the desktop store flush resolves after a failed transaction is writte
     assert.equal(errors.length, 1, name);
   }
 });
+
+for (const recovery of ['transient', 'flush', 'pagehide', 'new write']) {
+  void test(`the first desktop write failure releases the start lock before recovery by ${recovery}`, async t => {
+    const idb = globalThis.indexedDB ?? createMemoryIdbFactory();
+    const workspace = `ws-start-${recovery}`;
+    const quota = new DOMException('Storage is full', 'QuotaExceededError');
+    const transient = recovery === 'transient';
+    const releaseRead = Promise.withResolvers();
+    const retryRead = Promise.withResolvers();
+    const warnings = t.mock.method(console, 'warn', () => {});
+    const errors = t.mock.method(console, 'error', () => {});
+    let writes = 0;
+    let locked = false;
+    let firstFlush;
+    const locks = {
+      async request(name, mount) {
+        assert.equal(name, DESKTOP_START_LOCK);
+        locked = true;
+        try {
+          return await mount();
+        } finally {
+          locked = false;
+        }
+      },
+    };
+    const wasm = {
+      default() {},
+      web_desktop_workspace_ids: () => [workspace],
+      wasm_desktop_main(_dark, _split, _workspace, _doc, store) {
+        store.pushUpdate(workspace, 'root', Uint8Array.of(1));
+        firstFlush = store.flush();
+      },
+    };
+    const db = await openWorkspaceIdb(
+      { flavour: 'local', type: 'workspace', id: workspace },
+      { indexedDB: idb }
+    );
+    t.after(() => db.close());
+    const transaction = db.transaction.bind(db);
+    t.mock.method(db, 'transaction', (stores, mode) => {
+      if (mode === 'readwrite' && ++writes === 1 && transient) {
+        throw new DOMException('Write failed', 'AbortError');
+      }
+      const tx = transaction(stores, mode);
+      if (mode === 'readwrite' && writes === 1) {
+        tx.commit = () => {
+          Object.defineProperty(tx, 'error', { value: quota, writable: true });
+          tx.abort(quota);
+        };
+      }
+      if (mode === 'readonly' && writes === 1 && transient) {
+        Object.defineProperty(tx, 'oncomplete', {
+          set(complete) {
+            Object.defineProperty(tx, 'oncomplete', {
+              value: async event => {
+                retryRead.resolve();
+                await releaseRead.promise;
+                complete(event);
+              },
+            });
+          },
+        });
+      }
+      return tx;
+    });
+    const openStore = ids =>
+      openDesktopStore(ids, {
+        indexedDB: {
+          open() {
+            const req = { result: db };
+            queueMicrotask(() => req.onsuccess());
+            return req;
+          },
+        },
+      });
+    const store = await startDesktop(wasm, [], '', false, {}, openStore, locks);
+    assert.equal(locked, false);
+    assert.equal(writes, 1);
+    if (transient) {
+      await retryRead.promise;
+      releaseRead.resolve();
+      await firstFlush;
+      assert.equal(errors.mock.callCount(), 1);
+    } else {
+      await assert.rejects(firstFlush, quota);
+      assert.equal(warnings.mock.callCount(), 1);
+      assert.equal(errors.mock.callCount(), 0);
+      if (recovery === 'pagehide') {
+        const win = new EventTarget();
+        win.document = new EventTarget();
+        flushDesktopOnHide({ flush_web_desktop() {} }, store, win);
+        win.dispatchEvent(new Event('pagehide'));
+        assert.equal(
+          writes,
+          2,
+          'pagehide starts the transaction synchronously'
+        );
+      } else if (recovery === 'new write') {
+        store.pushUpdate(workspace, 'root', Uint8Array.of(2));
+      }
+      await store.flush();
+    }
+    assert.equal(writes, 2);
+    const cold = await openDesktopStore([workspace], { indexedDB: idb });
+    assert.deepEqual(
+      cold.docFrames(workspace, 'root').map(bin => [...bin]),
+      recovery === 'new write' ? [[1], [2]] : [[1]]
+    );
+  });
+}
 
 void test('the desktop store is seeded once a write to each workspace that it held no document of commits', async () => {
   const idb = createMemoryIdbFactory();

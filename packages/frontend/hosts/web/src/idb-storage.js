@@ -506,6 +506,7 @@ function bytesEqual(a, b) {
  *   now?: () => number,
  *   mergeUpdates?: (updates: Uint8Array[]) => Uint8Array | Promise<Uint8Array>,
  *   readonlyMode?: boolean,
+ *   onDocWriteFailure?: (error: Error) => void,
  * }} options
  */
 export function createIdbWorkspaceStorage(options) {
@@ -551,15 +552,16 @@ export function createIdbWorkspaceStorage(options) {
    * `writeDocOpsNow` transactions from the oldest one that has not settled,
    * in issue order.
    * @typedef {{ resolve: () => void, reject: (error: Error) => void }} WriteResult
-   * @typedef {{ ops: DocOp[], state: 'pending' | 'committed' | 'failed', results: WriteResult[] }} DocWrite
+   * @typedef {{ ops: DocOp[], state: 'queued' | 'pending' | 'committed' | 'failed', results: WriteResult[] }} DocWrite
    * @type {DocWrite[]}
    */
   const docWrites = [];
   /** Timer of the next attempt of the failed writes, or `null`. */
   let retryTimer = null;
-  /** @type {'idle' | 'waiting' | 'due' | 'reading' | 'ready'} */
+  /** @type {'idle' | 'waiting' | 'due' | 'reading' | 'ready' | 'paused'} */
   let retryState = 'idle';
   let delayRetry = false;
+  let warnedAboutQuota = false;
 
   /** @param {MessageEvent} event */
   function handleChannelMessage(event) {
@@ -692,6 +694,7 @@ export function createIdbWorkspaceStorage(options) {
     }
     retryState = 'idle';
     delayRetry = false;
+    warnedAboutQuota = false;
     const error = versionError || new Error('IndexedDB storage was closed');
     for (const write of docWrites.splice(0)) {
       for (const { reject } of write.results) reject(error);
@@ -865,12 +868,13 @@ export function createIdbWorkspaceStorage(options) {
    * supersedes older failed ops for that document. A failed delete retries
    * with the updates that committed after it. After a second failure in a
    * row the object waits `WRITE_RETRY_MS` before each new attempt. It
-   * stops after `close()` or a version change.
+   * stops after `close()` or a version change. When the quota is exceeded,
+   * it keeps the ops and waits for a new write or an explicit retry.
    *
    * @param {DocOp[]} ops
    * @returns {Promise<void>} Resolves when the ops commit or a later delete
-   * supersedes them. Rejects if the connection closes before it can confirm
-   * the write.
+   * supersedes them. Rejects if storage runs out of space or the connection
+   * closes before it can confirm the write.
    */
   function writeDocOpsNow(ops) {
     if (readonlyMode) {
@@ -880,8 +884,19 @@ export function createIdbWorkspaceStorage(options) {
       throw new Error('IndexedDB storage is not open');
     }
     return new Promise((resolve, reject) => {
-      issueDocWrite(ops, [{ resolve, reject }]);
+      const results = [{ resolve, reject }];
+      if (retryState === 'paused') {
+        docWrites.push({ ops, state: 'queued', results });
+        settleDocWrites();
+      } else {
+        issueDocWrite(ops, results);
+      }
     });
+  }
+
+  /** Starts a paused replay even if the caller has no new ops. */
+  function retryPausedWrites() {
+    return retryState === 'paused' ? writeDocOpsNow([]) : null;
   }
 
   /** @param {DocOp[]} ops @param {WriteResult[]} results */
@@ -917,7 +932,30 @@ export function createIdbWorkspaceStorage(options) {
       error => {
         if (gen !== openGen) return;
         write.state = 'failed';
-        console.error('IndexedDB write failed and is written again', error);
+        options.onDocWriteFailure?.(error);
+        if (error?.name === 'QuotaExceededError') {
+          if (retryTimer !== null) {
+            clearTimer(retryTimer);
+            retryTimer = null;
+          }
+          retryState = 'paused';
+          if (!warnedAboutQuota) {
+            warnedAboutQuota = true;
+            console.warn(
+              'IndexedDB could not save the changes because storage is full',
+              error
+            );
+          }
+          for (const failed of docWrites) {
+            if (failed.state !== 'failed') continue;
+            for (const { reject } of failed.results.splice(0)) reject(error);
+          }
+        } else {
+          console.error('IndexedDB write failed and is written again', error);
+          if (retryState === 'paused') {
+            for (const { reject } of write.results.splice(0)) reject(error);
+          }
+        }
         settleDocWrites();
       }
     );
@@ -1033,12 +1071,21 @@ export function createIdbWorkspaceStorage(options) {
       }
       retryState = 'idle';
       delayRetry = false;
+      warnedAboutQuota = false;
       return;
     }
     if (
       retryState === 'waiting' ||
       docWrites.some(write => write.state === 'pending')
     ) {
+      return;
+    }
+    if (retryState === 'paused') {
+      if (docWrites.some(write => write.state === 'queued')) {
+        retryState = 'idle';
+        delayRetry = false;
+        rewrite();
+      }
       return;
     }
     if (retryState === 'ready') {
@@ -1051,7 +1098,7 @@ export function createIdbWorkspaceStorage(options) {
     if (retryState === 'idle' && delayRetry) {
       retryState = 'waiting';
       retryTimer = setTimer(() => {
-        if (gen !== openGen) return;
+        if (gen !== openGen || retryState !== 'waiting') return;
         retryTimer = null;
         retryState = 'due';
         settleDocWrites();
@@ -1067,13 +1114,13 @@ export function createIdbWorkspaceStorage(options) {
     );
     void readStoredTimes(docIds).then(
       () => {
-        if (gen !== openGen) return;
+        if (gen !== openGen || retryState !== 'reading') return;
         // A write that arrived during the read can fail with a stale clock.
         retryState = docWrites.at(-1) === newest ? 'ready' : 'due';
         settleDocWrites();
       },
       () => {
-        if (gen !== openGen) return;
+        if (gen !== openGen || retryState !== 'reading') return;
         retryState = 'idle';
         delayRetry = true;
         settleDocWrites();
@@ -1083,13 +1130,21 @@ export function createIdbWorkspaceStorage(options) {
 
   /** Writes the failed ops again, with the updates after each failed delete. */
   function rewrite() {
+    const superseded = new Set(
+      docWrites
+        .filter(write => write.state === 'queued')
+        .flatMap(write =>
+          write.ops.filter(op => 'delete' in op).map(op => op.docId)
+        )
+    );
     const deleted = new Set();
     const ops = [];
     const results = [];
     for (const write of docWrites.splice(0)) {
-      if (write.state === 'failed') {
+      if (write.state !== 'committed') {
         results.push(...write.results);
         for (const op of write.ops) {
+          if (write.state === 'failed' && superseded.has(op.docId)) continue;
           if ('delete' in op) deleted.add(op.docId);
           ops.push(op);
         }
@@ -1844,6 +1899,7 @@ export function createIdbWorkspaceStorage(options) {
     pushDocUpdate,
     pushDocUpdatesBatch,
     writeDocOpsNow,
+    retryPausedWrites,
     getDoc,
     getDocRaw,
     compactDocWithMerged,
