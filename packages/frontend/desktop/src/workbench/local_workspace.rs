@@ -10,9 +10,10 @@
 //! changes, and whenever the host asks with [`LocalWorkspaces::save`].
 
 use std::{
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, btree_map::Entry},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -23,7 +24,8 @@ use affine_store::{
 };
 use anyhow::{Context as _, Result, anyhow};
 use blocksuite_playground_doc::{session::PageDocSession, try_random_client_id};
-use ui::Context;
+use playground::PlaygroundView;
+use ui::{Context, Entity, EntityId, Subscription};
 use ui_tokens::ThemeMode;
 
 use super::{DesktopAppState, DesktopShellView};
@@ -47,6 +49,9 @@ const TABLES: [WorkspaceDbTableName; 3] = [
     WorkspaceDbTableName::DocCustomPropertyInfo,
 ];
 
+/// Blob payloads keyed by source ID within one workspace.
+pub type StoredBlobs = BTreeMap<String, Arc<Vec<u8>>>;
+
 /// Host document store of the local workspaces.
 pub trait LocalDocStore {
     /// Append a CRDT update to document `doc_id` of workspace `workspace_id`. The store keeps
@@ -56,11 +61,42 @@ pub trait LocalDocStore {
     fn delete_doc(&self, workspace_id: &str, doc_id: &str);
     /// Remember the active workspace and the document that its active pane shows.
     fn set_route(&self, workspace_id: &str, doc_id: Option<&str>);
+
+    /// Read the media already stored for this workspace.
+    fn load_blobs(&self, _workspace_id: &str) -> StoredBlobs {
+        StoredBlobs::new()
+    }
+
+    /// Save a blob or queue it in a host that confirms writes asynchronously.
+    /// A host that queues writes keeps them until they commit and saves document
+    /// changes for that workspace only after the blob writes commit.
+    fn put_blob(&self, _workspace_id: &str, _blob_id: &str, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Ask a host with asynchronous writes to retry its pending blob writes.
+    fn retry_blob_writes(&self) {}
 }
 
 struct LocalSession {
     session: Arc<Mutex<WorkspaceSession>>,
     pending: PendingUpdates,
+    blobs: RefCell<LocalBlobs>,
+    deferred: RefCell<Vec<DocWrites>>,
+}
+
+struct DocWrites {
+    updates: Vec<PendingDocUpdate>,
+    deleted: Vec<String>,
+}
+
+struct LocalBlobs {
+    // The host may still have this data in its write queue.
+    submitted: StoredBlobs,
+    pending: StoredBlobs,
+    paused: bool,
+    // The editor host can give a newly mounted editor an older shared buffer.
+    replaced: BTreeMap<String, Vec<Weak<Vec<u8>>>>,
 }
 
 /// The sessions of the local workspaces and the store that keeps them.
@@ -71,28 +107,89 @@ pub struct LocalWorkspaces {
 }
 
 impl LocalWorkspaces {
-    /// Write the queued updates and deletions of every workspace to the store. Updates of a
-    /// workspace whose queued edits fail to merge stay queued for the next save.
+    /// Flush queued changes now, including writes that paused after a failure.
     pub fn save(&self) {
+        self.save_queued(true);
+        if !self.sessions.is_empty() {
+            self.store.retry_blob_writes();
+        }
+    }
+
+    fn save_queued(&self, flush: bool) {
         let now_ms = (self.now_ms)();
         for (workspace_id, local) in &self.sessions {
-            let (updates, deleted) = {
+            let writes = {
                 let mut session = local.session.lock().unwrap_or_else(|e| e.into_inner());
                 if merge_pending_updates(&local.pending, &mut session, now_ms).is_err() {
                     continue;
                 }
-                (
-                    session.drain_persist_updates(),
-                    session.drain_pending_deleted_docs(),
-                )
+                DocWrites {
+                    updates: session.drain_persist_updates(),
+                    deleted: session.drain_pending_deleted_docs(),
+                }
             };
-            for update in updates {
-                self.store
-                    .push_update(workspace_id, &update.doc_id, update.update);
+            let mut deferred = local.deferred.borrow_mut();
+            let has_new_docs = !writes.updates.is_empty() || !writes.deleted.is_empty();
+            if has_new_docs {
+                deferred.push(writes);
             }
-            for doc_id in &deleted {
-                self.store.delete_doc(workspace_id, doc_id);
+
+            let mut blobs = local.blobs.borrow_mut();
+            if blobs.paused && !flush && !has_new_docs {
+                continue;
             }
+            blobs.paused = !self.submit_blobs(workspace_id, &mut blobs);
+            if blobs.paused {
+                continue;
+            }
+            drop(blobs);
+
+            for writes in deferred.drain(..) {
+                for update in writes.updates {
+                    self.store
+                        .push_update(workspace_id, &update.doc_id, update.update);
+                }
+                for doc_id in &writes.deleted {
+                    self.store.delete_doc(workspace_id, doc_id);
+                }
+            }
+        }
+    }
+
+    fn submit_blobs(&self, workspace_id: &str, blobs: &mut LocalBlobs) -> bool {
+        let mut failed = StoredBlobs::new();
+        for (id, bytes) in std::mem::take(&mut blobs.pending) {
+            if blobs.submitted.get(&id) == Some(&bytes) {
+                continue;
+            }
+            if self.store.put_blob(workspace_id, &id, &bytes).is_ok() {
+                blobs.submitted.insert(id, bytes);
+            } else {
+                failed.insert(id, bytes);
+            }
+        }
+        blobs.pending = failed;
+        blobs.pending.is_empty()
+    }
+
+    fn record_blob(&self, workspace_id: &str, blob_id: String, bytes: Arc<Vec<u8>>) {
+        if let Some(local) = self.sessions.get(workspace_id) {
+            let mut blobs = local.blobs.borrow_mut();
+            if let Some(previous) = blobs
+                .pending
+                .get(&blob_id)
+                .or_else(|| blobs.submitted.get(&blob_id))
+            {
+                if previous == &bytes {
+                    return;
+                }
+                let previous = Arc::downgrade(previous);
+                let replaced = blobs.replaced.entry(blob_id.clone()).or_default();
+                replaced.retain(|bytes| bytes.strong_count() > 0);
+                replaced.push(previous);
+            }
+            blobs.pending.insert(blob_id, bytes);
+            blobs.paused = false;
         }
     }
 
@@ -116,6 +213,10 @@ pub(super) struct LocalBinding {
     bound: Option<String>,
     saved: Option<SavedView>,
     _timer: ui::Task<()>,
+    _shell_observer: Subscription,
+    editors: BTreeMap<EntityId, Subscription>,
+    after_render: Box<dyn Fn()>,
+    syncing_media: bool,
 }
 
 /// Merge the stored frames of one document into one update.
@@ -319,20 +420,46 @@ impl DesktopShellView {
         now_ms: i64,
         cx: &mut Context<Self>,
     ) -> Rc<LocalWorkspaces> {
+        let blobs = sessions
+            .iter()
+            .filter(|_| !self.state.store.is_readonly_sqlite())
+            .map(|(id, _)| (id.clone(), store.load_blobs(id)))
+            .collect();
+        self.bind_local_workspaces_with_blobs(sessions, store, blobs, now_ms, cx)
+    }
+
+    pub(crate) fn bind_local_workspaces_with_blobs(
+        &mut self,
+        sessions: Vec<(String, WorkspaceSession)>,
+        store: Rc<dyn LocalDocStore>,
+        mut initial_blobs: BTreeMap<String, StoredBlobs>,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Rc<LocalWorkspaces> {
         let clock = cx.background_executor().clone();
         let start = clock.now();
+        let readonly = self.state.store.is_readonly_sqlite();
         let workspaces = Rc::new(LocalWorkspaces {
-            store,
             sessions: sessions
                 .into_iter()
+                .filter(|_| !readonly)
                 .map(|(id, session)| {
+                    let submitted = initial_blobs.remove(&id).unwrap_or_default();
                     let local = LocalSession {
                         session: Arc::new(Mutex::new(session)),
                         pending: PendingUpdates::default(),
+                        blobs: RefCell::new(LocalBlobs {
+                            submitted,
+                            pending: StoredBlobs::new(),
+                            paused: false,
+                            replaced: BTreeMap::new(),
+                        }),
+                        deferred: RefCell::default(),
                     };
                     (id, local)
                 })
                 .collect(),
+            store,
             now_ms: {
                 let clock = clock.clone();
                 Box::new(move || {
@@ -342,15 +469,41 @@ impl DesktopShellView {
                 })
             },
         });
+        if readonly {
+            return workspaces;
+        }
+        let shell = cx.entity();
+        let weak_shell = shell.downgrade();
+        let executor = cx.foreground_executor().clone();
+        let app = cx.to_async();
+        let scheduled = Rc::new(Cell::new(false));
+        let after_render = Box::new(move || {
+            if scheduled.replace(true) {
+                return;
+            }
+            let scheduled = scheduled.clone();
+            let shell = weak_shell.clone();
+            let mut app = app.clone();
+            executor
+                .spawn(async move {
+                    scheduled.set(false);
+                    let _ = shell.update(&mut app, |shell, cx| shell.observe_local_editors(cx));
+                })
+                .detach();
+        });
         self.local = Some(LocalBinding {
             workspaces: workspaces.clone(),
             bound: None,
             saved: None,
+            _shell_observer: cx.observe(&shell, |shell, _, cx| shell.observe_local_editors(cx)),
+            editors: BTreeMap::new(),
+            after_render,
+            syncing_media: false,
             _timer: cx.spawn(async move |view, cx| {
                 loop {
                     clock.timer(Self::LOCAL_SAVE_INTERVAL).await;
                     if view
-                        .update(cx, |view, _| view.save_local_workspaces())
+                        .update(cx, |view, cx| view.save_mounted_local_media(cx, false))
                         .is_err()
                     {
                         break;
@@ -358,13 +511,137 @@ impl DesktopShellView {
                 }
             }),
         });
+        self.observe_local_editors(cx);
         self.save_local_workspaces();
         workspaces
+    }
+
+    pub(crate) fn save_mounted_local_media(&mut self, cx: &mut Context<Self>, flush: bool) {
+        self.observe_local_editors(cx);
+        self.save_local_workspaces_with(flush);
+    }
+
+    fn mounted_local_editors(&self) -> Vec<Entity<PlaygroundView>> {
+        self.state
+            .split
+            .panes
+            .iter()
+            .filter_map(|pane| self.editor_host.pane_entity(pane.id))
+            .chain(self.editor_host.peek_entity())
+            .collect()
+    }
+
+    fn observe_local_editors(&mut self, cx: &mut Context<Self>) {
+        let editors = self.mounted_local_editors();
+        let Some(local) = &mut self.local else {
+            return;
+        };
+        local
+            .editors
+            .retain(|id, _| editors.iter().any(|editor| editor.entity_id() == *id));
+        let mut mounted = Vec::new();
+        for editor in editors {
+            if let Entry::Vacant(entry) = local.editors.entry(editor.entity_id()) {
+                entry.insert(cx.observe(&editor, |shell, editor, cx| {
+                    shell.sync_local_media_from(&editor, false, cx);
+                }));
+                mounted.push(editor);
+            }
+        }
+        for editor in mounted {
+            self.sync_local_media_from(&editor, true, cx);
+        }
+    }
+
+    fn sync_local_media_from(
+        &mut self,
+        source: &Entity<PlaygroundView>,
+        mounted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(local) = self.local.as_ref().filter(|local| !local.syncing_media) else {
+            return;
+        };
+        let doc = source.read(cx).document();
+        let workspace_id = doc.workspace.room();
+        let Some(session) = local.workspaces.sessions.get(workspace_id) else {
+            return;
+        };
+        let (changes, corrections) = {
+            let blobs = session.blobs.borrow();
+            let mut changes = StoredBlobs::new();
+            let mut corrections = StoredBlobs::new();
+            for (id, bytes) in &doc.blobs {
+                let current = blobs.pending.get(id).or_else(|| blobs.submitted.get(id));
+                if current == Some(bytes) {
+                    continue;
+                }
+                if blobs.replaced.get(id).is_some_and(|older| {
+                    older
+                        .iter()
+                        .any(|old| old.upgrade().is_some_and(|old| Arc::ptr_eq(&old, bytes)))
+                }) {
+                    if let Some(current) = current {
+                        corrections.insert(id.clone(), current.clone());
+                    }
+                } else {
+                    changes.insert(id.clone(), bytes.clone());
+                }
+            }
+            if mounted {
+                corrections.extend(blobs.submitted.clone());
+                corrections.extend(blobs.pending.clone());
+                corrections.extend(changes.clone());
+            }
+            (changes, corrections)
+        };
+        if changes.is_empty() && corrections.is_empty() {
+            return;
+        }
+        let workspace_id = workspace_id.to_owned();
+        for (id, bytes) in &changes {
+            local
+                .workspaces
+                .record_blob(&workspace_id, id.clone(), bytes.clone());
+        }
+
+        let editors = self.mounted_local_editors();
+        if let Some(local) = &mut self.local {
+            local.syncing_media = true;
+        }
+        for editor in editors {
+            let doc = editor.read(cx).document();
+            if doc.workspace.room() != workspace_id {
+                continue;
+            }
+            let bytes = if editor == *source {
+                &corrections
+            } else {
+                &changes
+            };
+            let changed: Vec<_> = bytes
+                .iter()
+                .filter(|(id, bytes)| doc.blobs.get(*id) != Some(*bytes))
+                .map(|(id, bytes)| (id.clone(), bytes.clone()))
+                .collect();
+            if !changed.is_empty() {
+                editor.update(cx, |editor, cx| {
+                    editor.edit_document(cx, |doc| doc.blobs.extend(changed));
+                });
+            }
+        }
+        if let Some(local) = &mut self.local {
+            local.syncing_media = false;
+        }
     }
 
     /// Bind the session of the active workspace as its writer, write every queued update
     /// and deletion to the store, and remember the open document.
     pub(crate) fn save_local_workspaces(&mut self) {
+        self.save_local_workspaces_with(false);
+    }
+
+    fn save_local_workspaces_with(&mut self, flush: bool) {
         let Some(local) = &mut self.local else {
             return;
         };
@@ -377,7 +654,11 @@ impl DesktopShellView {
             }
             local.bound = Some(active.clone());
         }
-        local.workspaces.save();
+        if flush {
+            local.workspaces.save();
+        } else {
+            local.workspaces.save_queued(false);
+        }
         let doc = self.state.split.active().active_route().doc_id();
         let view = (active, store.derived.meta_rev, doc.map(str::to_owned));
         if local
@@ -396,6 +677,8 @@ impl DesktopShellView {
         let Some(local) = &self.local else {
             return;
         };
+        // This method runs before the shell mounts the editors for the new frame.
+        (local.after_render)();
         let store = &self.state.store;
         let doc = self.state.split.active().active_route().doc_id();
         let unchanged = local.saved.as_ref().is_some_and(|(id, rev, saved_doc)| {
@@ -427,10 +710,17 @@ mod tests {
     struct MemoryStore {
         workspaces: RefCell<StoredWorkspaces>,
         route: RefCell<Option<(String, Option<String>)>>,
+        blobs: RefCell<BTreeMap<String, StoredBlobs>>,
+        fail_blob: std::cell::Cell<bool>,
+        blob_attempts: std::cell::Cell<usize>,
+        writes: RefCell<Vec<(&'static str, String)>>,
     }
 
     impl LocalDocStore for MemoryStore {
         fn push_update(&self, workspace_id: &str, doc_id: &str, update: Vec<u8>) {
+            self.writes
+                .borrow_mut()
+                .push(("doc", workspace_id.to_owned()));
             let mut workspaces = self.workspaces.borrow_mut();
             let docs = workspaces.entry(workspace_id.to_owned()).or_default();
             docs.entry(doc_id.to_owned()).or_default().push(update);
@@ -440,6 +730,30 @@ mod tests {
             if let Some(docs) = self.workspaces.borrow_mut().get_mut(workspace_id) {
                 docs.remove(doc_id);
             }
+        }
+
+        fn load_blobs(&self, workspace_id: &str) -> StoredBlobs {
+            self.blobs
+                .borrow()
+                .get(workspace_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        fn put_blob(&self, workspace_id: &str, blob_id: &str, bytes: &[u8]) -> Result<()> {
+            self.blob_attempts.set(self.blob_attempts.get() + 1);
+            if self.fail_blob.get() && workspace_id == SHOWCASE_WORKSPACE_ID {
+                anyhow::bail!("blob write failed");
+            }
+            self.writes
+                .borrow_mut()
+                .push(("blob", workspace_id.to_owned()));
+            self.blobs
+                .borrow_mut()
+                .entry(workspace_id.to_owned())
+                .or_default()
+                .insert(blob_id.to_owned(), Arc::new(bytes.to_vec()));
+            Ok(())
         }
 
         fn set_route(&self, workspace_id: &str, doc_id: Option<&str>) {
@@ -587,6 +901,410 @@ mod tests {
         let store = &reopened.store;
         assert_eq!(doc_ids(store.visible_docs()), vec![scratch.clone()]);
         assert_eq!(store.get_doc(&scratch).unwrap().meta.title, "Scratch Note");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    const MEDIA_PNG: &[u8; 196] =
+        b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\
+        \x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\
+        \x89\x00\x00\x00\x72\x74\x45\x58\x74\x43\x6f\x6d\x6d\x65\x6e\x74\
+        \x00\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\
+        \x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\
+        \x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\
+        \x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\
+        \x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\
+        \x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\
+        \x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x78\x9b\x17\x97\xf8\x00\
+        \x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\x90\x9c\x76\xe7\x3f\x00\
+        \x04\xe2\x02\x8b\xdb\xa5\xf9\x31\x00\x00\x00\x00\x49\x45\x4e\x44\
+        \xae\x42\x60\x82";
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn peek_image_waits_for_flush_after_a_failed_write_and_reopens_with_workspace_local_bytes() {
+        use playground::overlays::{SharedNoteBlockItem, SharedNoteBlockKind};
+
+        use crate::editor_host::tests::open_test_shell;
+
+        const DOC: &str = "doc-arch";
+        const IMAGE: &str = "share-image-live";
+        let local = Rc::new(MemoryStore::default());
+        assert_eq!(image::load_from_memory(MEDIA_PNG).unwrap().width(), 1);
+        let (source, scratch) = {
+            let (mut state, sessions) = open(&local);
+            state.open_doc_in_split(DOC);
+            let (platform, app, window, headless) = open_test_shell(state, 1280, 800);
+            let (bound, scratch) = app.update(|cx| {
+                window
+                    .update(cx, |shell, _, cx| {
+                        let bound =
+                            shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                        shell.state.switch_workspace(1);
+                        shell.save_local_workspaces();
+                        let scratch = shell.state.create_new_doc(DocMode::Page);
+                        shell.state.switch_workspace(0);
+                        shell.state.open_peek_view(DOC);
+                        shell.save_local_workspaces();
+                        cx.notify();
+                        (bound, scratch)
+                    })
+                    .unwrap()
+            });
+            headless.request_frame();
+            platform.run_until_parked();
+
+            local.fail_blob.set(true);
+            let source = app.update(|cx| {
+                window
+                    .update(cx, |shell, window, cx| {
+                        let peek = shell.editor_host().peek_entity().unwrap();
+                        let source = peek.update(cx, |view, cx| {
+                            let items = [SharedNoteBlockItem {
+                                queue_id: "image".into(),
+                                share_id: "image".into(),
+                                spec: SharedNoteBlockKind::Image {
+                                    caption: String::new(),
+                                    bytes: MEDIA_PNG.to_vec(),
+                                },
+                            }];
+                            assert_eq!(
+                                view.append_shared_blocks_preserving_selection(
+                                    &items,
+                                    NOW_MS.cast_unsigned(),
+                                    window,
+                                    cx,
+                                ),
+                                ["image"]
+                            );
+                            let snapshot = view.page_snapshot().unwrap();
+                            let BlockContent::Image { source_id, .. } =
+                                &snapshot.block(IMAGE).unwrap().content
+                            else {
+                                panic!("expected an image");
+                            };
+                            source_id.clone()
+                        });
+                        shell.sync_editors(cx);
+                        for pane in &shell.state.split.panes {
+                            let editor = shell.editor_host().pane_entity(pane.id).unwrap();
+                            assert_eq!(
+                                editor.read(cx).document().blobs[&source].as_slice(),
+                                MEDIA_PNG
+                            );
+                        }
+                        source
+                    })
+                    .unwrap()
+            });
+            bound.record_blob(SCRATCH, source.clone(), Arc::new(vec![7]));
+            platform.advance_clock(DesktopShellView::LOCAL_SAVE_INTERVAL);
+            platform.run_until_parked();
+            assert_eq!(
+                local.blob_attempts.get(),
+                2,
+                "one attempt in each workspace"
+            );
+            for _ in 0..4 {
+                platform.advance_clock(DesktopShellView::LOCAL_SAVE_INTERVAL);
+                platform.run_until_parked();
+            }
+            assert_eq!(local.blob_attempts.get(), 2, "no attempts on idle ticks");
+            assert!(local.load_blobs(SHOWCASE_WORKSPACE_ID).is_empty());
+            let (first, _) = open(&local);
+            assert!(
+                first
+                    .store
+                    .get_doc(DOC)
+                    .unwrap()
+                    .snapshot
+                    .block(IMAGE)
+                    .is_none()
+            );
+
+            local.writes.borrow_mut().clear();
+            local.fail_blob.set(false);
+            bound.record_blob(SCRATCH, source.clone(), Arc::new(vec![8]));
+            app.update(|cx| {
+                window
+                    .update(cx, |shell, _, cx| shell.save_mounted_local_media(cx, true))
+                    .unwrap();
+            });
+            let writes = local.writes.borrow();
+            let showcase: Vec<_> = writes
+                .iter()
+                .filter(|(_, workspace)| workspace == SHOWCASE_WORKSPACE_ID)
+                .map(|(kind, _)| *kind)
+                .collect();
+            let Some(("blob", docs)) = showcase.split_first().map(|(first, docs)| (*first, docs))
+            else {
+                panic!("the blob must commit first: {showcase:?}");
+            };
+            assert!(!docs.is_empty());
+            assert!(docs.iter().all(|kind| *kind == "doc"));
+            (source, scratch)
+        };
+
+        let (state, sessions) = open(&local);
+        let (platform, app, window, headless) = open_test_shell(state, 1280, 800);
+        app.update(|cx| {
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                })
+                .unwrap();
+        });
+        let pump = || {
+            headless.request_frame();
+            platform.run_until_parked();
+        };
+        pump();
+        app.update(|cx| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let editor = shell
+                        .editor_host()
+                        .pane_entity(shell.state.split.active().id)
+                        .unwrap();
+                    let view = editor.read(cx);
+                    let snapshot = view.page_snapshot().unwrap();
+                    let BlockContent::Image { source_id, .. } =
+                        &snapshot.block(IMAGE).unwrap().content
+                    else {
+                        panic!("expected the saved image");
+                    };
+                    assert_eq!(source_id, &source);
+                    assert_eq!(view.document().blobs[&source].as_slice(), MEDIA_PNG);
+
+                    shell.state.switch_workspace(1);
+                    shell.state.open_doc_in_active_pane(&scratch);
+                    cx.notify();
+                })
+                .unwrap();
+        });
+        pump();
+        app.update(|cx| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let editor = shell
+                        .editor_host()
+                        .pane_entity(shell.state.split.active().id)
+                        .unwrap();
+                    assert_eq!(editor.read(cx).document().blobs[&source].as_slice(), [8]);
+                })
+                .unwrap();
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn same_source_replacement_updates_both_panes_and_survives_cold_reopen() {
+        use crate::editor_host::tests::open_test_shell;
+
+        const DOC: &str = "doc-arch";
+        const SOURCE: &str = "peer-media";
+        const OLD: &[u8] = &[1, 2, 3];
+        const FIRST: &[u8] = &[4, 5, 6];
+        const LAST: &[u8] = &[3, 2, 1];
+        const GAP: Duration = Duration::from_millis(12);
+
+        for (first, second) in [(0, 1), (1, 0)] {
+            let local = Rc::new(MemoryStore::default());
+            local.put_blob(SHOWCASE_WORKSPACE_ID, SOURCE, OLD).unwrap();
+            {
+                let (state, sessions) = open(&local);
+                let (platform, app, window, headless) = open_test_shell(state, 1280, 800);
+                let frame = || {
+                    headless.request_frame();
+                    platform.run_until_parked();
+                };
+                app.update(|cx| {
+                    window
+                        .update(cx, |shell, _, cx| {
+                            shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                        })
+                        .unwrap();
+                });
+                frame();
+                app.update(|cx| {
+                    window
+                        .update(cx, |shell, _, cx| {
+                            shell.state.open_doc_in_split(DOC);
+                            cx.notify();
+                        })
+                        .unwrap();
+                });
+                frame();
+
+                for (index, bytes) in [(first, FIRST), (second, LAST)] {
+                    app.update(|cx| {
+                        window
+                            .update(cx, |shell, _, cx| {
+                                let pane = &shell.state.split.panes[index];
+                                let editor = shell.editor_host.pane_entity(pane.id).unwrap();
+                                editor.update(cx, |editor, cx| {
+                                    editor.edit_document(cx, |doc| {
+                                        doc.blobs.insert(SOURCE.into(), Arc::new(bytes.to_vec()));
+                                    });
+                                });
+                                shell.sync_editors(cx);
+                            })
+                            .unwrap();
+                    });
+                    frame();
+                    assert_eq!(
+                        local.load_blobs(SHOWCASE_WORKSPACE_ID)[SOURCE].as_slice(),
+                        OLD
+                    );
+                    if index == first {
+                        platform.advance_clock(GAP);
+                    }
+                }
+                platform.advance_clock(DesktopShellView::LOCAL_SAVE_INTERVAL - GAP);
+                platform.run_until_parked();
+                assert_eq!(
+                    local.load_blobs(SHOWCASE_WORKSPACE_ID)[SOURCE].as_slice(),
+                    LAST,
+                    "persisted after {first} then {second}"
+                );
+                assert_eq!(local.blob_attempts.get(), 2, "one seed and one timer write");
+                app.update(|cx| {
+                    window
+                        .update(cx, |shell, window, cx| {
+                            for editor in shell.mounted_local_editors() {
+                                assert_eq!(
+                                    editor.read(cx).document().blobs[SOURCE].as_slice(),
+                                    LAST
+                                );
+                            }
+                            window.remove_window();
+                        })
+                        .unwrap();
+                });
+            }
+
+            let (mut state, sessions) = open(&local);
+            state.open_doc_in_split(DOC);
+            let (platform, app, window, headless) = open_test_shell(state, 1280, 800);
+            app.update(|cx| {
+                window
+                    .update(cx, |shell, _, cx| {
+                        shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                    })
+                    .unwrap();
+            });
+            headless.request_frame();
+            platform.run_until_parked();
+            app.update(|cx| {
+                window
+                    .update(cx, |shell, _, cx| {
+                        let editors = shell.mounted_local_editors();
+                        assert_eq!(editors.len(), 2);
+                        for editor in editors {
+                            assert_eq!(editor.read(cx).document().blobs[SOURCE].as_slice(), LAST);
+                        }
+                    })
+                    .unwrap();
+            });
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn read_only_sqlite_workspace_never_binds_a_local_writer() {
+        let path = std::env::temp_dir().join(format!(
+            "affine-desktop-readonly-blobs-{}.affine",
+            std::process::id()
+        ));
+        {
+            let storage =
+                affine_store::sqlite::SqliteDocStorage::new(path.to_string_lossy().into_owned());
+            storage.connect().await.unwrap();
+            storage.set_space_id(SHOWCASE_WORKSPACE_ID).await.unwrap();
+            let state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+            let root = MergedWorkspace::encode(&state.store).unwrap().root;
+            storage
+                .push_update(SHOWCASE_WORKSPACE_ID, &root, NOW_MS)
+                .await
+                .unwrap();
+        }
+        let original = std::fs::read(&path).unwrap();
+        let (store, _) = DesktopDocStore::open_sqlite_file(&path).unwrap();
+        assert!(store.is_readonly_sqlite());
+        let state =
+            DesktopAppState::from_doc_store_in_memory(store, ThemeMode::Light, "2026-12-01");
+        let local = Rc::new(MemoryStore::default());
+        let (_, sessions) = open(&local);
+        let app =
+            Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut shell = DesktopShellView::new(state, cx);
+                let bound = shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                bound.record_blob(
+                    SHOWCASE_WORKSPACE_ID,
+                    "image".into(),
+                    Arc::new(MEDIA_PNG.to_vec()),
+                );
+                bound.save();
+                shell
+            });
+        });
+        drop(app);
+        assert!(local.workspaces.borrow().is_empty());
+        assert!(local.blobs.borrow().is_empty());
+        assert!(local.route.borrow().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cold_url_restores_live_docs_and_replaces_trashed_or_missing_docs() {
+        use crate::{split_view::DesktopRoute, wasm_entry::WebDesktopMountOptions};
+
+        let local = Rc::new(MemoryStore::default());
+        let app =
+            Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
+        let (state, sessions) = open(&local);
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut shell = DesktopShellView::new(state, cx);
+                let bound = shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                for id in ["doc-arch", "doc-sync"] {
+                    assert!(shell.state.store.trash_doc(id, NOW_MS + 1));
+                }
+                bound.save();
+                shell
+            });
+        });
+        let stored = local.workspaces.borrow();
+        for (workspace, doc, expected) in [
+            (SHOWCASE_WORKSPACE_ID, "doc-sync", None),
+            (SHOWCASE_WORKSPACE_ID, "doc-arch", None),
+            (SHOWCASE_WORKSPACE_ID, "missing", None),
+            (SHOWCASE_WORKSPACE_ID, "doc-board", Some("doc-board")),
+            (SCRATCH, "doc-board", None),
+        ] {
+            let options = WebDesktopMountOptions {
+                initial_workspace_id: Some(workspace.into()),
+                initial_doc_id: Some(doc.into()),
+                split_view: true,
+                ..Default::default()
+            };
+            let (state, _) = options.build_state(Some(&stored), NOW_MS + 2).unwrap();
+            if workspace == SCRATCH {
+                assert_eq!(state.split.active().active_route(), &DesktopRoute::AllDocs);
+            }
+            for pane in &state.split.panes {
+                let active_doc = pane.active_route().doc_id();
+                if let Some(expected) = expected {
+                    assert_eq!(active_doc, Some(expected));
+                } else if workspace == SHOWCASE_WORKSPACE_ID {
+                    let active_doc = active_doc.unwrap();
+                    assert!(!state.store.get_doc(active_doc).unwrap().meta.trashed);
+                    assert!(!pane.can_go_back());
+                }
+            }
+        }
     }
 
     #[test]

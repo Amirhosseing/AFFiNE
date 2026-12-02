@@ -1849,28 +1849,28 @@ export function createIdbWorkspaceStorage(options) {
    * @param {{ key: string, mime: string, data: Uint8Array }} blob
    */
   async function setBlob(blob) {
-    const conn = await open();
+    const conn = db ?? (await open());
     const tx = conn.transaction(['blobs', 'blobData'], 'readwrite');
-    const done = transactionDone(tx);
-    await requestToPromise(
-      tx.objectStore('blobs').put({
-        key: blob.key,
-        mime: blob.mime,
-        size: blob.data.byteLength,
-        createdAt: new Date(now()),
-        deletedAt: null,
-      })
-    );
-    await requestToPromise(
-      tx.objectStore('blobData').put({
-        key: blob.key,
-        data: blob.data,
-      })
-    );
+    const metadata = tx.objectStore('blobs').put({
+      key: blob.key,
+      mime: blob.mime,
+      size: blob.data.byteLength,
+      createdAt: new Date(now()),
+      deletedAt: null,
+    });
+    const payload = tx.objectStore('blobData').put({
+      key: blob.key,
+      data: blob.data,
+    });
+    const written = Promise.all([
+      transactionDone(tx),
+      requestToPromise(metadata),
+      requestToPromise(payload),
+    ]);
     if (typeof tx.commit === 'function') {
       tx.commit();
     }
-    await done;
+    await written;
   }
 
   /**

@@ -9,7 +9,10 @@ import {
   openDesktopStore,
   startDesktop,
 } from '../desktop/start.js';
-import { openWorkspaceIdb } from '../src/idb-storage.js';
+import {
+  createIdbWorkspaceStorage,
+  openWorkspaceIdb,
+} from '../src/idb-storage.js';
 import { createBroadcastBus, createMemoryIdbFactory } from './memory-idb.mjs';
 
 globalThis.BroadcastChannel = createBroadcastBus();
@@ -329,6 +332,55 @@ void test('a second flush resolves after the writes that an earlier flush starte
   await first;
 });
 
+void test('desktop flush waits for a document batch queued during a media save', async t => {
+  const indexedDB = createMemoryIdbFactory();
+  const db = await openWorkspaceIdb(
+    { flavour: 'local', type: 'workspace', id: 'ws' },
+    { indexedDB }
+  );
+  t.after(() => db.close());
+  const transaction = db.transaction.bind(db);
+  const commits = [Promise.withResolvers(), Promise.withResolvers()];
+  let docBatches = 0;
+  t.mock.method(db, 'transaction', (stores, mode) => {
+    const tx = transaction(stores, mode);
+    if (mode === 'readwrite' && !stores.includes('blobData')) {
+      const gate = commits[docBatches++];
+      const commit = tx.commit.bind(tx);
+      tx.commit = () => gate.resolve(commit);
+    }
+    return tx;
+  });
+  const store = await openDesktopStore(['ws'], {
+    indexedDB: {
+      open() {
+        const req = { result: db };
+        queueMicrotask(() => req.onsuccess());
+        return req;
+      },
+    },
+  });
+  store.putBlob('ws', 'media', Uint8Array.of(9));
+  store.pushUpdate('ws', 'a', Uint8Array.of(1));
+  const commitA = await commits[0].promise;
+  store.pushUpdate('ws', 'b', Uint8Array.of(2));
+  let done = false;
+  const flushed = store.flush().then(() => {
+    done = true;
+  });
+  commitA();
+  const commitB = await commits[1].promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(done, false);
+  commitB();
+  await flushed;
+
+  const { store: cold } = await openTestStore(indexedDB);
+  assert.deepEqual(cold.docFrames('ws', 'a'), [Uint8Array.of(1)]);
+  assert.deepEqual(cold.docFrames('ws', 'b'), [Uint8Array.of(2)]);
+  assert.deepEqual(cold.blobBytes('ws', 'media'), Uint8Array.of(9));
+});
+
 void test('the desktop store flush resolves after a failed transaction is written again in call order', async t => {
   const errors = [];
   t.mock.method(console, 'error', (...args) => errors.push(args[0]));
@@ -500,4 +552,267 @@ void test('the desktop store is seeded once a write to each workspace that it he
   const failed = await openDesktopStore(['new'], { indexedDB: idb });
   failed.reportError('the stored documents do not decode');
   assert.equal(await state(failed), true, 'the desktop runs in memory only');
+});
+
+const mediaPng = Uint8Array.from(
+  Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAcnRFWHRDb21tZW50AHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHibF5f4AAAADUlEQVR4nGOQnHbnPwAE4gKL26X5MQAAAABJRU5ErkJggg==',
+    'base64'
+  )
+);
+
+for (const recovery of ['pagehide', 'new write']) {
+  void test(`desktop pauses a quota-blocked workspace and saves concurrent writes after recovery by ${recovery}`, async t => {
+    const indexedDB = createMemoryIdbFactory();
+    const ids = ['ws-a', 'ws-b'];
+    const db = await openWorkspaceIdb(
+      { flavour: 'local', type: 'workspace', id: 'ws-a' },
+      { indexedDB }
+    );
+    t.after(() => db.close());
+    const transaction = db.transaction.bind(db);
+    const quota = new DOMException('Storage is full', 'QuotaExceededError');
+    let full = true;
+    let finishDocs;
+    let holdDocs = true;
+    const writes = [];
+    t.mock.method(db, 'transaction', (stores, mode) => {
+      const tx = transaction(stores, mode);
+      if (mode !== 'readwrite') return tx;
+      const blob = stores.includes('blobData');
+      writes.push(blob ? 'blob' : 'doc');
+      if (blob && full) tx.commit = () => tx.abort(quota);
+      if (!blob && holdDocs) {
+        holdDocs = false;
+        finishDocs = tx.commit.bind(tx);
+        tx.commit = () => {};
+      }
+      return tx;
+    });
+    const store = await openDesktopStore(ids, {
+      indexedDB: {
+        open(name, version) {
+          if (!name.endsWith(':ws-a')) return indexedDB.open(name, version);
+          const req = { result: db };
+          queueMicrotask(() => req.onsuccess());
+          return req;
+        },
+      },
+    });
+    const turn = () => new Promise(resolve => setImmediate(resolve));
+    const source = 'media';
+    const first = Uint8Array.of(4, 5);
+    const second = Uint8Array.of(6, 7, 8);
+
+    store.putBlob('ws-a', source, first);
+    store.pushUpdate('ws-a', 'page', Uint8Array.of(1));
+    await assert.rejects(store.flush(), quota);
+    for (let tick = 0; tick < 4; tick++) {
+      await turn();
+    }
+    assert.deepEqual(writes, ['blob']);
+
+    store.pushUpdate('ws-b', 'page', Uint8Array.of(9));
+    await turn();
+    const paused = await openDesktopStore(ids, { indexedDB });
+    assert.deepEqual(paused.docFrames('ws-b', 'page'), [Uint8Array.of(9)]);
+    assert.deepEqual(paused.docIds('ws-a'), []);
+    assert.deepEqual(paused.blobIds('ws-a'), []);
+    assert.deepEqual(writes, ['blob']);
+
+    full = false;
+    if (recovery === 'pagehide') {
+      const win = new EventTarget();
+      win.document = new EventTarget();
+      flushDesktopOnHide({ flush_web_desktop() {} }, store, win);
+      win.dispatchEvent(new Event('pagehide'));
+    } else {
+      store.pushUpdate('ws-a', 'page', Uint8Array.of(2));
+    }
+    await turn();
+    assert.deepEqual(writes, ['blob', 'blob', 'doc']);
+
+    store.putBlob('ws-a', source, second);
+    store.pushUpdate('ws-a', 'page', Uint8Array.of(3));
+    await turn();
+    assert.deepEqual(writes, ['blob', 'blob', 'doc']);
+    finishDocs();
+    await turn();
+
+    assert.deepEqual(writes, ['blob', 'blob', 'doc', 'blob', 'doc']);
+    const cold = await openDesktopStore(ids, { indexedDB });
+    assert.deepEqual(cold.blobBytes('ws-a', source), second);
+    assert.deepEqual(
+      cold.docFrames('ws-a', 'page'),
+      (recovery === 'new write' ? [1, 2, 3] : [1, 3]).map(n => Uint8Array.of(n))
+    );
+  });
+}
+
+void test('desktop commits each workspace blob before its document and restores the latest bytes at cold mount', async t => {
+  const indexedDB = createMemoryIdbFactory();
+  const ids = ['ws-a', 'ws-b', 'ws-empty'];
+  const openStore = workspaceIds =>
+    openDesktopStore(workspaceIds, { indexedDB });
+  const db = await openWorkspaceIdb(
+    { flavour: 'local', type: 'workspace', id: 'ws-a' },
+    { indexedDB }
+  );
+  const errors = t.mock.method(console, 'error', () => {});
+  const transaction = db.transaction.bind(db);
+  const failure = new Error('blob transaction aborted');
+  const env = {
+    indexedDB: {
+      open(name, version) {
+        if (!name.endsWith(':ws-a')) return indexedDB.open(name, version);
+        const req = { result: db };
+        queueMicrotask(() => req.onsuccess());
+        return req;
+      },
+    },
+  };
+  let fail = true;
+  t.mock.method(db, 'transaction', (stores, mode) => {
+    const tx = transaction(stores, mode);
+    if (fail && mode === 'readwrite' && stores.includes('blobData')) {
+      fail = false;
+      tx.commit = () => tx.abort(failure);
+    }
+    return tx;
+  });
+  const store = await openDesktopStore(ids, env);
+  const source = 'same-source';
+  const otherBytes = Uint8Array.of(7, 8);
+  assert.equal(mediaPng.length, 196);
+
+  store.putBlob('ws-a', source, mediaPng);
+  store.pushUpdate('ws-a', 'page', Uint8Array.of(1));
+  store.putBlob('ws-b', source, otherBytes);
+  store.pushUpdate('ws-b', 'page', Uint8Array.of(2));
+  await assert.rejects(store.flush(), failure);
+  const beforeRetry = await openStore(ids);
+  assert.deepEqual(beforeRetry.blobIds('ws-a'), []);
+  assert.deepEqual(beforeRetry.docIds('ws-a'), []);
+
+  const win = new EventTarget();
+  win.document = new EventTarget();
+  flushDesktopOnHide({ flush_web_desktop() {} }, store, win);
+  win.dispatchEvent(new Event('pagehide'));
+  await store.flush();
+  assert.equal(errors.mock.callCount(), 1);
+
+  for (const [id, bytes] of [
+    ['ws-a', mediaPng],
+    ['ws-b', otherBytes],
+  ]) {
+    const storage = createIdbWorkspaceStorage({
+      flavour: 'local',
+      type: 'workspace',
+      id,
+      indexedDB,
+    });
+    try {
+      assert.deepEqual((await storage.getBlob(source))?.data, bytes);
+    } finally {
+      storage.close();
+    }
+  }
+
+  const changed = mediaPng.slice(0, 12);
+  store.putBlob('ws-a', source, changed);
+  const writing = store.flush();
+  store.putBlob('ws-a', source, mediaPng);
+  await writing;
+
+  let mountedStore;
+  const wasm = {
+    default() {},
+    web_desktop_workspace_ids: () => ids,
+    wasm_desktop_main(_dark, _split, workspace, doc, cold) {
+      mountedStore = cold;
+      assert.equal(workspace, 'ws-a');
+      assert.equal(doc, 'page');
+      assert.deepEqual(cold.docFrames('ws-a', 'page'), [Uint8Array.of(1)]);
+      assert.deepEqual(cold.blobIds('ws-a'), [source]);
+      assert.deepEqual(cold.blobBytes('ws-a', source), mediaPng);
+      assert.deepEqual(cold.blobBytes('ws-b', source), otherBytes);
+      assert.deepEqual(cold.blobIds('ws-empty'), []);
+      cold.pushUpdate('ws-empty', 'root', Uint8Array.of(3));
+    },
+  };
+  assert.equal(
+    await startDesktop(
+      wasm,
+      [],
+      '?workspace=ws-a&doc=page',
+      false,
+      {},
+      openStore
+    ),
+    mountedStore
+  );
+  assert.deepEqual(mountedStore.blobIds('ws-a'), []);
+});
+
+void test('a failed IDB blob request leaves no committed data and can be retried', async () => {
+  const indexedDB = createMemoryIdbFactory();
+  const storage = createIdbWorkspaceStorage({
+    flavour: 'local',
+    type: 'workspace',
+    id: 'ws',
+    indexedDB,
+  });
+  const failure = new Error('blob request failed');
+  const blob = { key: 'image', mime: 'image/png', data: mediaPng };
+  try {
+    await storage.open();
+    indexedDB.failNextWriteTransaction(failure);
+    await assert.rejects(storage.setBlob(blob), failure);
+    assert.equal(await storage.getBlob(blob.key), null);
+    await storage.setBlob(blob);
+    assert.deepEqual((await storage.getBlob(blob.key))?.data, mediaPng);
+  } finally {
+    storage.close();
+  }
+});
+
+void test('desktop replaces the stale cold URL with the route selected by Wasm', async () => {
+  const indexedDB = createMemoryIdbFactory();
+  const initial = await openDesktopStore(['ws'], { indexedDB });
+  initial.pushUpdate('ws', 'trashed-page', Uint8Array.of(1));
+  await initial.flush();
+
+  for (const doc of ['visible-page', undefined]) {
+    const location = {
+      href: 'https://example.com/desktop/?theme=dark&workspace=ws&doc=trashed-page',
+    };
+    const history = {
+      state: { keep: true },
+      replaceState(state, _title, url) {
+        assert.equal(state, this.state);
+        location.href = url.href;
+      },
+    };
+    const wasm = {
+      default() {},
+      web_desktop_workspace_ids: () => ['ws'],
+      wasm_desktop_main(_dark, _split, workspace, requested, cold) {
+        assert.equal(requested, 'trashed-page');
+        assert.deepEqual(cold.docFrames(workspace, requested), [
+          Uint8Array.of(1),
+        ]);
+        cold.setRoute(workspace, doc);
+      },
+    };
+    await startDesktop(
+      wasm,
+      [],
+      new URL(location.href).search,
+      false,
+      {},
+      ids => openDesktopStore(ids, { indexedDB, location, history })
+    );
+    assert.equal(new URL(location.href).searchParams.get('theme'), 'dark');
+    assert.equal(new URL(location.href).searchParams.get('doc'), doc ?? null);
+  }
 });

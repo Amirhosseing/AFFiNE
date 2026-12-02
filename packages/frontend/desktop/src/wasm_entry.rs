@@ -8,7 +8,7 @@ use affine_store::directory::DocMode;
 use ui_tokens::ThemeMode;
 
 use crate::{
-    split_view::DesktopRoute,
+    split_view::{DesktopRoute, DocViewMode, SplitLayout},
     state::ThemePreference,
     workbench::{DesktopAppState, StoredWorkspaces},
 };
@@ -68,8 +68,30 @@ impl WebDesktopMountOptions {
         {
             state.switch_workspace(index);
         }
+        let pane = state.split.active();
+        if pane
+            .active_route()
+            .doc_id()
+            .is_some_and(|id| state.store.get_doc(id).is_none_or(|doc| doc.meta.trashed))
+            && let Some(entry) = pane.history.current()
+        {
+            let (route, mode) = state.store.visible_docs().first().map_or(
+                (DesktopRoute::AllDocs, DocViewMode::Page),
+                |doc| {
+                    let mode = match doc.default_mode {
+                        DocMode::Page => DocViewMode::Page,
+                        DocMode::Edgeless => DocViewMode::Edgeless,
+                    };
+                    (DesktopRoute::Doc(doc.id.clone()), mode)
+                },
+            );
+            state.split = SplitLayout::single(entry.scope.clone(), route, mode);
+        }
         if let Some(doc_id) = &self.initial_doc_id
-            && state.store.get_doc(doc_id).is_some()
+            && state
+                .store
+                .get_doc(doc_id)
+                .is_some_and(|doc| !doc.meta.trashed)
         {
             state.navigate_active_pane(DesktopRoute::Doc(doc_id.clone()));
         }
@@ -90,11 +112,11 @@ pub fn register_web_desktop_font(bytes: Vec<u8>) -> Result<(), wasm_bindgen::JsE
 
 #[cfg(target_arch = "wasm32")]
 mod web_store {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, sync::Arc};
 
     use wasm_bindgen::prelude::wasm_bindgen;
 
-    use crate::workbench::{LocalDocStore, LocalWorkspaces, StoredWorkspaces};
+    use crate::workbench::{LocalDocStore, StoredWorkspaces};
 
     #[wasm_bindgen]
     extern "C" {
@@ -118,6 +140,22 @@ mod web_store {
         #[wasm_bindgen(method, js_name = deleteDoc)]
         fn delete_doc(this: &WebDesktopStore, workspace_id: &str, doc_id: &str);
 
+        #[wasm_bindgen(method, js_name = blobIds)]
+        fn blob_ids(this: &WebDesktopStore, workspace_id: &str) -> Vec<String>;
+
+        #[wasm_bindgen(method, js_name = blobBytes)]
+        fn blob_bytes(
+            this: &WebDesktopStore,
+            workspace_id: &str,
+            blob_id: &str,
+        ) -> js_sys::Uint8Array;
+
+        #[wasm_bindgen(method, js_name = putBlob)]
+        fn put_blob(this: &WebDesktopStore, workspace_id: &str, blob_id: &str, bytes: Vec<u8>);
+
+        #[wasm_bindgen(method, js_name = retryBlobWrites)]
+        fn retry_blob_writes(this: &WebDesktopStore);
+
         #[wasm_bindgen(method, js_name = setRoute)]
         fn set_route(this: &WebDesktopStore, workspace_id: &str, doc_id: Option<String>);
 
@@ -126,12 +164,12 @@ mod web_store {
     }
 
     thread_local! {
-        static BOUND: RefCell<Option<Rc<LocalWorkspaces>>> = const { RefCell::new(None) };
+        static BOUND: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     }
 
-    /// Keep `workspaces` for [`flush_web_desktop`].
-    pub fn keep_bound(workspaces: Rc<LocalWorkspaces>) {
-        BOUND.with(|bound| *bound.borrow_mut() = Some(workspaces));
+    /// Keep the callback for [`flush_web_desktop`].
+    pub fn keep_bound(flush: impl Fn() + 'static) {
+        BOUND.with(|bound| *bound.borrow_mut() = Some(Box::new(flush)));
     }
 
     /// Write every queued change of the Web Desktop workspaces to the host store now. The
@@ -139,8 +177,8 @@ mod web_store {
     #[wasm_bindgen]
     pub fn flush_web_desktop() {
         BOUND.with(|bound| {
-            if let Some(workspaces) = &*bound.borrow() {
-                workspaces.save();
+            if let Some(flush) = &*bound.borrow() {
+                flush();
             }
         });
     }
@@ -176,6 +214,28 @@ mod web_store {
 
         fn delete_doc(&self, workspace_id: &str, doc_id: &str) {
             WebDesktopStore::delete_doc(self, workspace_id, doc_id);
+        }
+
+        fn load_blobs(
+            &self,
+            workspace_id: &str,
+        ) -> std::collections::BTreeMap<String, Arc<Vec<u8>>> {
+            self.blob_ids(workspace_id)
+                .into_iter()
+                .map(|id| {
+                    let bytes = self.blob_bytes(workspace_id, &id).to_vec();
+                    (id, Arc::new(bytes))
+                })
+                .collect()
+        }
+
+        fn put_blob(&self, workspace_id: &str, blob_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            WebDesktopStore::put_blob(self, workspace_id, blob_id, bytes.to_vec());
+            Ok(())
+        }
+
+        fn retry_blob_writes(&self) {
+            WebDesktopStore::retry_blob_writes(self);
         }
 
         fn set_route(&self, workspace_id: &str, doc_id: Option<&str>) {
@@ -248,6 +308,7 @@ pub fn wasm_desktop_main(
     now_ms: f64,
     host: Option<WebDesktopHost>,
 ) -> Result<(), wasm_bindgen::JsError> {
+    use crate::workbench::LocalDocStore;
     use ui::AppContext as _;
     use wasm_bindgen::{JsCast as _, closure::Closure};
 
@@ -289,7 +350,17 @@ pub fn wasm_desktop_main(
         .as_ref()
         .map(|store| store.stored_workspaces(&web_desktop_workspace_ids()));
     let (state, local) = match options.build_state(stored.as_ref(), now_ms) {
-        Ok((state, sessions)) => (state, store.map(|store| (sessions, store))),
+        Ok((state, sessions)) => {
+            let local = store.map(|store| {
+                // Read the startup bytes before JavaScript releases them. Graphics start later.
+                let initial_blobs = sessions
+                    .iter()
+                    .map(|(id, _)| (id.clone(), store.load_blobs(id)))
+                    .collect();
+                (sessions, store, initial_blobs)
+            });
+            (state, local)
+        }
         Err(err) => {
             if let Some(store) = &store {
                 store.report_error(&format!("{err:#}"));
@@ -321,13 +392,26 @@ pub fn wasm_desktop_main(
                     host.watch_system_theme(&callback.into_js_value().unchecked_into());
                 }
                 shell.use_web_chrome(host);
-                if let Some((sessions, store)) = local {
-                    web_store::keep_bound(shell.bind_local_workspaces(
+                if let Some((sessions, store, initial_blobs)) = local {
+                    let workspaces = shell.bind_local_workspaces_with_blobs(
                         sessions,
                         std::rc::Rc::new(store),
+                        initial_blobs,
                         now_ms,
                         cx,
-                    ));
+                    );
+                    let shell = cx.weak_entity();
+                    let app = cx.to_async();
+                    web_store::keep_bound(move || {
+                        app.update(|app| {
+                            if shell
+                                .update(app, |shell, cx| shell.save_mounted_local_media(cx, true))
+                                .is_err()
+                            {
+                                workspaces.save();
+                            }
+                        });
+                    });
                 }
                 shell
             })
