@@ -1,6 +1,6 @@
 use blocksuite_playground_doc::{
     DocError, DocResult,
-    read::{BlockNode, TextAlign as BlockAlign},
+    read::{BlockContent, BlockNode, TextAlign as BlockAlign},
     schema::{BlockSpec, ListType, ParagraphType},
     session::{PageDocSession, SelectionSnapshot},
 };
@@ -196,6 +196,15 @@ impl PlaygroundView {
                 cx,
             ),
             DocEdit::SetCalloutIcon { block_id, unicode } => {
+                if !matches!(
+                    self.snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.block(&block_id))
+                        .map(|block| &block.content),
+                    Some(BlockContent::Callout { .. })
+                ) {
+                    return Ok(());
+                }
                 let before = self.selection_snapshot();
                 let page = self.page_mut()?;
                 page.stop_capturing()?;

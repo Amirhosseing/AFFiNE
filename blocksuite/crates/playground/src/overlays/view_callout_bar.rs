@@ -85,11 +85,7 @@ impl PlaygroundView {
                 true
             }
             OverlayEvent::OpenBookmarkUrl(url) => {
-                if let Some(clean) = sanitize_url(url).filter(|u| !u.starts_with('#')) {
-                    self.last_opened_link_url = Some(clean.clone());
-                    cx.open_url(&clean);
-                    cx.notify();
-                }
+                self.open_editor_url(url.clone(), cx);
                 true
             }
             OverlayEvent::CalloutAction {
@@ -121,6 +117,14 @@ impl PlaygroundView {
                 }
                 self.overlays.toggle_callout_icon_picker(block_id.clone());
                 cx.notify();
+                true
+            }
+            OverlayEvent::CalloutAction {
+                block_id,
+                action: CalloutAction::SetIcon(_),
+            } if !self.overlays.callout_icon_picker_is_open_for(block_id)
+                && self.editor.block_selection.as_slice() != [block_id.as_str()] =>
+            {
                 true
             }
             OverlayEvent::ToggleBlockSubmenu(
@@ -189,11 +193,7 @@ impl PlaygroundView {
             .unwrap_or_default();
         match action {
             BookmarkToolbarAction::Open => {
-                if let Some(clean) = sanitize_url(&url).filter(|u| !u.starts_with('#')) {
-                    self.last_opened_link_url = Some(clean.clone());
-                    cx.open_url(&clean);
-                    cx.notify();
-                }
+                self.open_editor_url(url, cx);
             }
             BookmarkToolbarAction::Copy => {
                 if !url.is_empty() {
@@ -447,12 +447,14 @@ mod tests {
         session::PageDocSession,
     };
     use ui::{
-        Modifiers, Pixels, PlatformInput, PlatformWindow, Point, ScrollDelta, ScrollEvent,
-        ScrollSource, TouchEvent, TouchId, TouchPhase, point, px,
+        AppContext, Application, Bounds, Context, Entity, HeadlessPlatform, KeyDownEvent,
+        Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+        PlatformInput, PlatformWindow, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent,
+        TouchId, TouchPhase, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
     };
 
     use crate::{
-        HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme,
+        BlockLink, HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme, PlaygroundView,
         block_flow::FormFactor,
         overlays::{
             ActiveSelection, OverlayEvent,
@@ -467,7 +469,12 @@ mod tests {
 
     fn callout_page(width: u32, height: u32, options: PlaygroundOptions) -> Session {
         let session = open_with_options(width, height, options);
-        let mut state = DocState::new("callout", 94).unwrap();
+        session.view(|view, cx| view.set_document(callout_document("callout"), cx));
+        session
+    }
+
+    fn callout_document(room: &str) -> DocState {
+        let mut state = DocState::new(room, 94).unwrap();
         state
             .workspace
             .create_page(HOME_PAGE_ID, "Field notes", 1)
@@ -507,8 +514,7 @@ mod tests {
         ] {
             page.add_block(id, spec, parent, None, 2).unwrap();
         }
-        session.view(|view, cx| view.set_document(state, cx));
-        session
+        state
     }
 
     fn icon(session: &Session) -> String {
@@ -520,6 +526,253 @@ mod tests {
             };
             icon.clone()
         })
+    }
+
+    #[test]
+    fn callout_icon_press_writes_only_in_the_document_that_opened_the_picker() {
+        for switch_workspace in [false, true] {
+            let session = callout_page(900, 620, PlaygroundOptions::default());
+            session.click(&session.settle(), TRIGGER);
+            session.type_text("rocket");
+            let frame = session.frame();
+            let tile = element(&frame, "overlay.callout_icon_picker.item.8").bounds;
+            let position = point(
+                px(tile.x + tile.width * 0.5),
+                px(tile.y + tile.height * 0.5),
+            );
+            let modifiers = Modifiers::default();
+            session
+                .headless
+                .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }));
+            session
+                .headless
+                .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            if switch_workspace {
+                session.view(|view, cx| view.set_document(callout_document("other-workspace"), cx));
+            }
+            let before = session.written();
+            session
+                .headless
+                .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }));
+            assert!(!session.frame().elements.contains_key(PICKER));
+            if switch_workspace {
+                assert_eq!(icon(&session), "💡");
+                assert_eq!(session.written(), before);
+            } else {
+                assert_eq!(icon(&session), "🚀");
+                session.undo();
+                assert_eq!(icon(&session), "💡");
+                session
+                    .headless
+                    .dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke {
+                            modifiers: Modifiers {
+                                platform: true,
+                                control: true,
+                                shift: true,
+                                ..Default::default()
+                            },
+                            key: "z".into(),
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    }));
+                assert_eq!(icon(&session), "🚀");
+            }
+        }
+    }
+
+    #[test]
+    fn callout_picker_escape_cancels_preedit_before_closing() {
+        let session = callout_page(900, 620, PlaygroundOptions::default());
+        session.click(&session.settle(), TRIGGER);
+        session.type_text("ro");
+        let mut headless = session.headless.clone();
+        let mut input = headless.take_input_handler().expect("search input");
+        input.replace_and_mark_text_in_range(None, "cket", Some(0..4));
+        assert_eq!(input.marked_text_range(), Some(2..6));
+        headless.set_input_handler(input);
+        assert_eq!(
+            element(&session.frame(), SEARCH).text.as_deref(),
+            Some("rocket")
+        );
+
+        session.key("escape");
+        assert_eq!(
+            element(&session.frame(), SEARCH).text.as_deref(),
+            Some("ro")
+        );
+        let mut input = headless.take_input_handler().expect("search input");
+        assert_eq!(input.marked_text_range(), None);
+        headless.set_input_handler(input);
+
+        session.key("escape");
+        assert!(!session.frame().elements.contains_key(PICKER));
+        assert_eq!(icon(&session), "💡");
+    }
+
+    #[test]
+    fn callout_picker_second_trigger_click_and_outside_click_close_in_offset_panes() {
+        struct Host {
+            editor: Entity<PlaygroundView>,
+            x: f32,
+            y: f32,
+        }
+
+        impl ui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().relative().size_full().child(
+                    div()
+                        .absolute()
+                        .left(px(self.x))
+                        .top(px(self.y))
+                        .w(px(800.0))
+                        .h(px(620.0))
+                        .child(self.editor.clone()),
+                )
+            }
+        }
+
+        for (x, y) in [(0.0, 0.0), (850.0, 0.0), (0.0, 84.0), (850.0, 84.0)] {
+            let platform = HeadlessPlatform::new(1700, 740, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|cx| {
+                crate::register_bundled_fonts(cx).unwrap();
+            });
+            let window = app.update(|cx| {
+                let editor = cx.new(|cx| {
+                    let mut editor = PlaygroundView::with_options(
+                        PlaygroundOptions {
+                            hide_chrome: true,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                    editor.set_embedded_bounds(800.0, 620.0);
+                    editor.set_document(callout_document("room"), cx);
+                    editor
+                });
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(1700.0), px(740.0)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Host { editor, x, y }),
+                )
+                .unwrap()
+            });
+            let headless = platform.windows().pop().unwrap();
+            let frame = || {
+                headless.request_frame();
+                platform.run_until_parked();
+                app.update(|cx| {
+                    window
+                        .update(cx, |host, window, cx| {
+                            assert_eq!(host.editor.read(cx).pane_origin(), point(px(x), px(y)));
+                            window.frame_snapshot().clone()
+                        })
+                        .unwrap()
+                })
+            };
+            headless.request_frame();
+            let bounds = element(&frame(), TRIGGER).bounds;
+            let trigger = point(
+                px(bounds.x + bounds.width * 0.5),
+                px(bounds.y + bounds.height * 0.5),
+            );
+            headless.simulate_click(trigger);
+            assert!(frame().elements.contains_key(PICKER), "open at ({x}, {y})");
+            headless.simulate_click(trigger);
+            assert!(
+                !frame().elements.contains_key(PICKER),
+                "toggle at ({x}, {y})"
+            );
+            headless.simulate_click(trigger);
+            assert!(
+                frame().elements.contains_key(PICKER),
+                "reopen at ({x}, {y})"
+            );
+            headless.simulate_click(point(px(if x == 0.0 { 900.0 } else { 10.0 }), px(y + 20.0)));
+            assert!(
+                !frame().elements.contains_key(PICKER),
+                "outside at ({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
+    fn bookmark_toolbar_open_routes_block_links_and_rejects_unsafe_urls() {
+        use crate::overlays::BookmarkToolbarAction;
+        use std::{cell::RefCell, rc::Rc};
+
+        let session = open_with_options(900, 620, PlaygroundOptions::default());
+        let origin = "https://team.example:8443";
+        let link = BlockLink::url(origin, "docs", "destination", "block");
+        let mut state = callout_document("docs");
+        let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+        for (id, url) in [
+            ("bookmark", link.as_str()),
+            ("unsafe", "javascript:alert(1)"),
+        ] {
+            page.add_block(
+                id,
+                BlockSpec::Bookmark {
+                    url: url.into(),
+                    title: None,
+                    description: None,
+                },
+                Some("note"),
+                None,
+                3,
+            )
+            .unwrap();
+        }
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        session.view(|view, cx| {
+            view.set_document(state, cx);
+            view.set_block_link_origin(Some(origin));
+            let opened = opened.clone();
+            view.set_block_link_handler(move |target, raw, _| {
+                opened.borrow_mut().push((target, raw.to_owned()));
+            });
+        });
+        session.overlay(OverlayEvent::SelectBlock("bookmark".into()));
+        session.click(&session.settle(), "overlay.bookmark_toolbar.open");
+        session.overlay(OverlayEvent::BookmarkToolbarAction {
+            block_id: "unsafe".into(),
+            action: BookmarkToolbarAction::Open,
+        });
+        assert_eq!(
+            *opened.borrow(),
+            [(
+                BlockLink {
+                    origin: origin.into(),
+                    workspace_id: "docs".into(),
+                    doc_id: "destination".into(),
+                    block_id: "block".into(),
+                },
+                link.clone()
+            )]
+        );
+        session.view(|view, _| assert_eq!(view.last_opened_link_url(), Some(link.as_str())));
     }
 
     #[test]

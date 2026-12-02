@@ -1,6 +1,9 @@
 //! Place links on the canvas as surface-parented cards.
 
-use crate::PlaygroundView;
+use crate::{
+    BlockLink, PlaygroundView,
+    block_link::{percent_encode, workspace_doc_url},
+};
 use blocksuite_playground_doc::schema::BlockSpec;
 use serde_json::{Map, Value};
 use ui::{Context, Window};
@@ -25,19 +28,6 @@ fn decode_component(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn encode_component(raw: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for b in raw.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
 fn reference_params(query: &str) -> Option<Map<String, Value>> {
     let mut params = Map::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
@@ -49,7 +39,7 @@ fn reference_params(query: &str) -> Option<Map<String, Value>> {
                 .entry(key)
                 .or_insert_with(|| Value::Array(Vec::new()));
             ids.as_array_mut()?
-                .extend(value.split(',').map(Value::from));
+                .extend(value.split(',').filter(|s| !s.is_empty()).map(Value::from));
         } else {
             params.insert(key, Value::String(value));
         }
@@ -58,11 +48,17 @@ fn reference_params(query: &str) -> Option<Map<String, Value>> {
 }
 
 pub(crate) fn linked_card_url(room: &str, doc: &str, params: Option<&Value>) -> String {
-    let mut url = format!(
-        "https://app.affine.pro/workspace/{}/{}",
-        encode_component(room),
-        encode_component(doc)
-    );
+    linked_card_url_for_origin(None, room, doc, params)
+}
+
+fn linked_card_url_for_origin(
+    origin: Option<&str>,
+    room: &str,
+    doc: &str,
+    params: Option<&Value>,
+) -> String {
+    let origin = BlockLink::workspace_origin(origin);
+    let mut url = workspace_doc_url(&origin, room, doc);
     let mut delimiter = '?';
     for (key, value) in params.and_then(Value::as_object).into_iter().flatten() {
         let value = match value {
@@ -75,30 +71,48 @@ pub(crate) fn linked_card_url(room: &str, doc: &str, params: Option<&Value>) -> 
             _ => continue,
         };
         url.push(delimiter);
-        url.push_str(&encode_component(key));
+        url.push_str(&percent_encode(key));
         url.push('=');
-        url.push_str(&encode_component(&value));
+        url.push_str(&percent_encode(&value));
         delimiter = '&';
     }
     url
 }
 
-pub(super) fn canvas_url_card(raw: &str, workspace: &str) -> Option<CanvasUrlCard> {
+fn split_url(raw: &str) -> Option<(&str, &str, &str, &str)> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let rest = rest.split('#').next()?;
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let path_start = address.find('/').unwrap_or(address.len());
+    let (authority, path) = address.split_at(path_start);
+    (!authority.is_empty()).then_some((scheme, authority, path, query))
+}
+
+pub(super) fn canvas_url_card(
+    raw: &str,
+    origin: Option<&str>,
+    workspace: &str,
+) -> Option<CanvasUrlCard> {
     let url = crate::clipboard::sanitize::sanitize_url(raw)?;
     if url.chars().any(char::is_whitespace) {
         return None;
     }
-    let (scheme, rest) = url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let path = rest.split('#').next()?;
-    let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    let parts = path.trim_end_matches('/').split('/').collect::<Vec<_>>();
-    if let [host, "workspace", room, doc] = parts.as_slice()
-        && !host.is_empty()
-        && (scheme == "affine" || host.eq_ignore_ascii_case("app.affine.pro"))
-        && decode_component(room).as_deref() == Some(workspace)
-        && !doc.is_empty()
+    let (scheme, authority, path, query) = split_url(&url)?;
+    let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    if let Some(path) = path.trim_end_matches('/').strip_prefix("/workspace/")
+        && let Some((room, doc)) = path.split_once('/')
+        && !doc.contains('/')
+        && !path.contains('\\')
+        && !authority.contains(['@', '\\'])
+        && (scheme.eq_ignore_ascii_case("affine")
+            || is_http
+                && BlockLink::server_origin(&url)
+                    .is_some_and(|candidate| candidate == BlockLink::workspace_origin(origin)))
+        && let Some(room) = decode_component(room)
+        && room == workspace
         && let Some(page_id) = decode_component(doc)
+        && !matches!(page_id.as_str(), "." | "..")
+        && !matches!(room.as_str(), "." | "..")
         && let Some(params) = reference_params(query)
     {
         return Some(CanvasUrlCard {
@@ -110,19 +124,136 @@ pub(super) fn canvas_url_card(raw: &str, workspace: &str) -> Option<CanvasUrlCar
             params,
         });
     }
-    (matches!(scheme.as_str(), "https" | "http") && !parts.first()?.is_empty()).then_some(
-        CanvasUrlCard {
-            block: BlockSpec::Bookmark {
-                url,
-                title: None,
-                description: None,
-            },
-            params: Map::new(),
+    is_http.then_some(CanvasUrlCard {
+        block: BlockSpec::Bookmark {
+            url,
+            title: None,
+            description: None,
         },
-    )
+        params: Map::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn self_hosted_canvas_links_round_trip_reference_params() {
+        let origin = Some("https://team.example:8443/");
+        let room = "team /研";
+        let url = "https://TEAM.example:8443/workspace/team%20%2F%E7%A0%94/doc%20id?blockIds=a,,b&mode=edgeless&elementIds=e&elementIds=f,";
+        let card = canvas_url_card(url, origin, room).unwrap();
+        let BlockSpec::EmbedLinkedDoc { page_id, .. } = card.block else {
+            panic!("expected a linked document");
+        };
+        assert_eq!(page_id, "doc id");
+        let params = Value::Object(card.params);
+        assert_eq!(
+            params,
+            json!({"blockIds": ["a", "b"], "elementIds": ["e", "f"], "mode": "edgeless"})
+        );
+
+        let copied = linked_card_url_for_origin(origin, room, &page_id, Some(&params));
+        assert_eq!(
+            copied,
+            "https://team.example:8443/workspace/team%20%2F%E7%A0%94/doc%20id?blockIds=a%2Cb&mode=edgeless&elementIds=e%2Cf"
+        );
+        let pasted = canvas_url_card(&copied, origin, room).unwrap();
+        assert!(
+            matches!(pasted.block, BlockSpec::EmbedLinkedDoc { page_id: id, .. } if id == page_id)
+        );
+        assert_eq!(Value::Object(pasted.params), params);
+    }
+
+    #[test]
+    fn canvas_url_card_checks_origin_and_workspace() {
+        for (origin, raw, linked) in [
+            (None, "https://app.affine.pro:443/workspace/w/d", true),
+            (Some(" "), "https://app.affine.pro/workspace/w/d", true),
+            (
+                None,
+                "http://app.affine.pro/workspace/w/d?mode=edgeless&elementIds=e1",
+                false,
+            ),
+            (None, "https://app.affine.pro:8443/workspace/w/d", false),
+            (None, "https://app.affine.pro/workspace/other/d", false),
+            (None, "https://external.example/workspace/w/d", false),
+            (None, "affine://desktop/workspace/w/d", true),
+            (
+                Some("http://[::1]:8080"),
+                "http://[::1]:8080/workspace/w/d",
+                true,
+            ),
+            (
+                Some("http://[::1]:8080"),
+                "http://[0:0:0:0:0:0:0:1]:8080/workspace/w/d",
+                true,
+            ),
+            (
+                Some("https://team.example:8443"),
+                "https://user@team.example:8443/workspace/w/d",
+                false,
+            ),
+            (
+                Some("http://team.example"),
+                "http://team.example:80/workspace/w/d",
+                true,
+            ),
+            (
+                Some("http://localhost:8080"),
+                "http://localhost:8080/workspace/w/d?mode=page&blockIds=b1",
+                true,
+            ),
+            (
+                Some("http://localhost:8080"),
+                "https://localhost:8080/workspace/w/d",
+                false,
+            ),
+            (
+                Some("https://team.example:8443"),
+                "https://team.example/workspace/w/d",
+                false,
+            ),
+        ] {
+            let card = canvas_url_card(raw, origin, "w").unwrap();
+            match card.block {
+                BlockSpec::EmbedLinkedDoc { page_id, .. } => {
+                    assert!(linked, "{raw}");
+                    assert_eq!(page_id, "d", "{raw}");
+                }
+                BlockSpec::Bookmark { url, .. } => {
+                    assert!(!linked, "{raw}");
+                    assert_eq!(url, raw);
+                }
+                _ => panic!("unexpected card for {raw}"),
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_url_card_filters_empty_reference_ids() {
+        let url = "https://team.example/workspace/w/d?blockIds=&elementIds=";
+        let card = canvas_url_card(url, Some("https://team.example"), "w").unwrap();
+        assert!(matches!(card.block, BlockSpec::EmbedLinkedDoc { .. }));
+        assert_eq!(
+            Value::Object(card.params),
+            json!({"blockIds": [], "elementIds": []})
+        );
+    }
 }
 
 impl PlaygroundView {
+    pub(crate) fn canvas_linked_card_url(&self, doc: &str, params: Option<&Value>) -> String {
+        linked_card_url_for_origin(
+            self.block_link_origin.as_deref(),
+            self.state.workspace.room(),
+            doc,
+            params,
+        )
+    }
+
     pub(super) fn paste_canvas_url(
         &mut self,
         card: CanvasUrlCard,

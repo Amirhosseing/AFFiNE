@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use crate::PlaygroundView;
 
 /// Percent-encode every byte outside the RFC 3986 unreserved set.
-fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -106,7 +106,7 @@ pub(crate) enum ParsedBlockLink {
     },
 }
 
-fn workspace_doc_url(origin: &str, workspace_id: &str, doc_id: &str) -> String {
+pub(crate) fn workspace_doc_url(origin: &str, workspace_id: &str, doc_id: &str) -> String {
     format!(
         "{}/workspace/{}/{}",
         origin.trim_end_matches('/'),
@@ -118,6 +118,12 @@ fn workspace_doc_url(origin: &str, workspace_id: &str, doc_id: &str) -> String {
 impl BlockLink {
     pub fn server_origin(base_url: &str) -> Option<String> {
         HttpUrl::parse(base_url).map(|url| url.origin)
+    }
+
+    pub(crate) fn workspace_origin(origin: Option<&str>) -> String {
+        origin
+            .and_then(Self::server_origin)
+            .unwrap_or_else(default_block_link_origin)
     }
 
     pub(crate) fn url(origin: &str, workspace_id: &str, doc_id: &str, block_id: &str) -> String {
@@ -240,8 +246,13 @@ impl PlaygroundView {
         self.open_block_link = Some(Box::new(handler));
     }
 
-    /// Open a link that the editor has validated for navigation.
+    /// Validate and open an editor link.
     pub(crate) fn open_editor_url(&mut self, url: String, cx: &mut ui::Context<Self>) {
+        let Some(url) =
+            crate::clipboard::sanitize::sanitize_url(&url).filter(|url| !url.starts_with('#'))
+        else {
+            return;
+        };
         if let Some(open) = &self.open_block_link
             && let Some(ParsedBlockLink::Page(target)) = BlockLink::parse(&url)
         {

@@ -3,7 +3,7 @@ use std::{ops::Range, rc::Rc};
 use ui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
     FocusHandle, IntoElement, KeyDownEvent, MouseButton, Pixels, Point, ShapedLine, SharedString,
-    TextRun, UTF16Selection, Window, canvas, div, prelude::*, px,
+    UTF16Selection, Window, canvas, div, prelude::*, px,
 };
 
 use crate::{
@@ -32,9 +32,8 @@ const SCROLL_GUTTER: f32 = 6.0;
 const ICON_SIZE: f32 = 16.0;
 const SEARCH_FONT: f32 = 13.0;
 const SEARCH_CARET_HEIGHT: f32 = 16.0;
-type Dispatch = Rc<dyn Fn(&OverlayEvent, &mut Window, &mut App)>;
 
-pub(super) struct PickerPanel {
+pub(super) struct PickerPanel<V: OverlayHost> {
     pub rect: FlowRect,
     toolbar: FlowRect,
     trigger: FlowRect,
@@ -47,11 +46,12 @@ pub(super) struct PickerPanel {
     grid_height: f32,
     compact: bool,
     pad: f32,
-    dispatch: Dispatch,
+    view: ui::WeakEntity<V>,
+    doc_id: String,
 }
 
-impl PickerPanel {
-    pub(super) fn new<V: OverlayHost>(
+impl<V: OverlayHost> PickerPanel<V> {
+    pub(super) fn new(
         toolbar: FlowRect,
         block_world: FlowRect,
         block_id: String,
@@ -120,8 +120,8 @@ impl PickerPanel {
             .min((viewport.bottom() - POPOVER_EDGE_MARGIN - rect.h).floor());
         Self {
             rect,
-            toolbar,
-            trigger,
+            toolbar: toolbar.translated(scene.pane_origin.x.into(), scene.pane_origin.y.into()),
+            trigger: trigger.translated(scene.pane_origin.x.into(), scene.pane_origin.y.into()),
             block_id,
             current_icon,
             palette,
@@ -131,9 +131,8 @@ impl PickerPanel {
             grid_height,
             compact,
             pad,
-            dispatch: Rc::new(cx.listener(|view, event: &OverlayEvent, window, cx| {
-                view.dispatch_overlay(event.clone(), window, cx);
-            })),
+            view: cx.weak_entity(),
+            doc_id: scene.snapshot.doc_id.clone(),
         }
     }
 
@@ -198,7 +197,10 @@ impl PickerState {
             return false;
         }
 
-        if secondary && key == "v" {
+        if key == "escape" && self.field.composing() {
+            self.field.cancel_preedit();
+            self.changed(cx);
+        } else if secondary && key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.field.replace(None, &text);
                 self.changed(cx);
@@ -227,41 +229,59 @@ impl PickerState {
     }
 }
 
-impl PickerPanel {
+impl<V: OverlayHost> PickerPanel<V> {
     fn render(&self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(
-            SharedString::from(format!("callout-picker-{}", self.block_id)),
-            cx,
-            |window, cx| {
-                let previous_focus = window.focused(cx);
-                let focus = cx.focus_handle();
-                let handle = window.window_handle();
-                cx.on_release(move |state: &mut PickerState, cx| {
-                    let focus = state.focus.clone();
-                    let previous = state.previous_focus.clone();
-                    cx.defer(move |cx| {
-                        let _ = handle.update(cx, |_, window, cx| {
-                            if focus.is_focused(window) {
-                                if let Some(previous) = previous {
-                                    previous.focus(window, cx);
-                                } else {
-                                    window.blur(cx);
-                                }
-                            }
-                        });
-                    });
-                })
-                .detach();
-                focus.focus(window, cx);
-                PickerState {
-                    field: LinkBar::default(),
-                    search_hit_test: None,
-                    scroll_y: 0.0,
-                    focus,
-                    previous_focus,
-                }
+        let view = self.view.clone();
+        let doc_id = self.doc_id.clone();
+        let block_id = self.block_id.clone();
+        let source = view
+            .read_with(cx, |view, _| view.block_url(&doc_id, &block_id))
+            .ok();
+        let picker_id = SharedString::from(format!(
+            "callout-picker-{}",
+            source.as_deref().unwrap_or_default()
+        ));
+        let dispatch = Rc::new(
+            move |event: &OverlayEvent, window: &mut Window, cx: &mut App| {
+                let _ = view.update(cx, |view, cx| {
+                    if source
+                        .as_ref()
+                        .is_some_and(|source| view.block_url(&doc_id, &block_id) == *source)
+                    {
+                        view.dispatch_overlay(event.clone(), window, cx);
+                    }
+                });
             },
         );
+        let state = window.use_keyed_state(picker_id.clone(), cx, |window, cx| {
+            let previous_focus = window.focused(cx);
+            let focus = cx.focus_handle();
+            let handle = window.window_handle();
+            cx.on_release(move |state: &mut PickerState, cx| {
+                let focus = state.focus.clone();
+                let previous = state.previous_focus.clone();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if focus.is_focused(window) {
+                            if let Some(previous) = previous {
+                                previous.focus(window, cx);
+                            } else {
+                                window.blur(cx);
+                            }
+                        }
+                    });
+                });
+            })
+            .detach();
+            focus.focus(window, cx);
+            PickerState {
+                field: LinkBar::default(),
+                search_hit_test: None,
+                scroll_y: 0.0,
+                focus,
+                previous_focus,
+            }
+        });
         let search = state.read(cx);
         let focus = state.read(cx).focus.clone();
         let focused = focus.is_focused(window);
@@ -270,9 +290,8 @@ impl PickerPanel {
         let mut emoji_font = ui::font(FONT_SANS);
         emoji_font.fallbacks = Some(crate::default_font_fallbacks());
         let shown: SharedString = search.field.text().into();
-        let first = matching_emoji(&shown)
-            .next()
-            .map(|(_, emoji)| self.select(emoji));
+        let matches: Vec<_> = matching_emoji(&shown).collect();
+        let first = matches.first().map(|&(_, emoji)| self.select(emoji));
         let remove = !self.current_icon.is_empty();
         let reset = self.current_icon != DEFAULT_ICON;
         let action_count = usize::from(remove) + usize::from(reset);
@@ -285,7 +304,7 @@ impl PickerPanel {
         let text_room =
             (input_width - 2.0 * (SEARCH_PAD + POPOVER_BORDER) - ICON_SIZE - GAP).max(0.0);
         let input_height = self.field_height - 2.0 * POPOVER_BORDER;
-        let inner = paint_single_line_input_inner_sized(
+        let input_layout = paint_single_line_input_inner_sized(
             &search.field,
             &shown,
             SingleLineInputSpec {
@@ -300,19 +319,8 @@ impl PickerPanel {
             &palette,
             window,
         );
-        let line = window.text_system().shape_line(
-            shown.clone(),
-            px(SEARCH_FONT),
-            &[TextRun {
-                len: shown.len(),
-                font: emoji_font.clone(),
-                color: palette.text_primary,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }],
-            None,
-        );
+        let inner = input_layout.inner;
+        let line = input_layout.line;
         let (selection, reversed) = search.field.shown_selection();
         let caret = if reversed {
             selection.start
@@ -391,7 +399,7 @@ impl PickerPanel {
             );
 
         let step = self.tile + GAP;
-        let count = matching_emoji(&shown).count();
+        let count = matches.len();
         let content_height = (count.div_ceil(self.columns) as f32 * step - GAP).max(0.0);
         let max_scroll = (content_height - self.grid_height).max(0.0);
         let offset = search.scroll_y.min(max_scroll);
@@ -402,7 +410,7 @@ impl PickerPanel {
             .flex_none()
             .h(px(self.grid_height))
             .overflow_hidden();
-        for (slot, (index, emoji)) in matching_emoji(&shown).enumerate() {
+        for (slot, (index, emoji)) in matches.into_iter().enumerate() {
             let y = (slot / self.columns) as f32 * step - offset;
             if y + self.tile <= 0.0 || y >= self.grid_height {
                 continue;
@@ -410,7 +418,7 @@ impl PickerPanel {
             let x = (slot % self.columns) as f32 * step;
             let selected = self.current_icon == emoji;
             let event = self.select(emoji);
-            let item_dispatch = self.dispatch.clone();
+            let item_dispatch = dispatch.clone();
             let item_state = state.clone();
             let mut item = place(FlowRect::new(x, y, self.tile, self.tile))
                 .id(("callout-emoji", index))
@@ -474,7 +482,7 @@ impl PickerPanel {
         }
 
         let footer_button = |label: &'static str, symbol, snapshot| {
-            let dispatch = self.dispatch.clone();
+            let dispatch = dispatch.clone();
             let state = state.clone();
             let event = self.select(symbol);
             div()
@@ -535,13 +543,13 @@ impl PickerPanel {
         };
 
         let keys = state.clone();
-        let key_dispatch = self.dispatch.clone();
-        let outside_dispatch = self.dispatch.clone();
+        let key_dispatch = dispatch.clone();
+        let outside_dispatch = dispatch;
         let toolbar = self.toolbar;
         let trigger = self.trigger;
         let panel = self.rect;
         place(panel)
-            .id("callout-icon-picker")
+            .id(picker_id)
             .track_focus(&focus)
             .block_mouse_except_scroll()
             .on_scroll(move |event, window, cx| {
@@ -567,7 +575,9 @@ impl PickerPanel {
             })
             .on_key_down(move |event, window, cx| {
                 let event_to_send = match event.keystroke.key.as_str() {
-                    "escape" => Some(&OverlayEvent::CloseCalloutIconPicker),
+                    "escape" if !keys.read(cx).field.composing() => {
+                        Some(&OverlayEvent::CloseCalloutIconPicker)
+                    }
                     "enter" if !keys.read(cx).field.composing() => first.as_ref(),
                     _ => None,
                 };
@@ -601,7 +611,7 @@ impl PickerPanel {
     }
 }
 
-impl Element for PickerPanel {
+impl<V: OverlayHost> Element for PickerPanel<V> {
     type RequestLayoutState = ui::AnyElement;
     type PrepaintState = ();
 
@@ -766,7 +776,7 @@ impl EntityInputHandler for PickerState {
 
 #[cfg(test)]
 mod tests {
-    use ui::{Application, HeadlessPlatform, WindowOptions, point, size};
+    use ui::{Application, HeadlessPlatform, TextRun, WindowOptions, point, size};
 
     use super::*;
 

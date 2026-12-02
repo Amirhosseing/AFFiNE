@@ -4,7 +4,7 @@
 //! active caret edge, paints selection highlights, IME preedit underline/selection, placeholder,
 //! and caret.
 
-use ui::{FontWeight, Hsla, SharedString, TextRun, Window, div, prelude::*, px};
+use ui::{FontWeight, Hsla, ShapedLine, SharedString, TextRun, Window, div, prelude::*, px};
 
 use crate::theme::{FONT_SANS, Palette, TYPOGRAPHY};
 
@@ -31,6 +31,19 @@ pub(super) fn single_line_scroll_x(text_width: f32, caret_x: f32, text_room: f32
     }
 }
 
+pub(super) struct SingleLineInput {
+    pub(super) inner: ui::Div,
+    pub(super) line: ShapedLine,
+}
+
+impl IntoElement for SingleLineInput {
+    type Element = ui::Div;
+
+    fn into_element(self) -> Self::Element {
+        self.inner
+    }
+}
+
 /// Paint the scrollable inner viewport of a single-line [`LinkBar`] input at default `font_xs`.
 pub(super) fn paint_single_line_input_inner(
     bar: &LinkBar,
@@ -40,6 +53,7 @@ pub(super) fn paint_single_line_input_inner(
     window: &mut Window,
 ) -> ui::Div {
     paint_single_line_input_inner_sized(bar, shown, spec, TYPOGRAPHY.font_xs_px, palette, window)
+        .inner
 }
 
 /// Paint the scrollable inner viewport of a single-line [`LinkBar`] input at an explicit `font_size`.
@@ -50,7 +64,7 @@ pub(super) fn paint_single_line_input_inner_sized(
     font_size: f32,
     palette: &Palette,
     window: &mut Window,
-) -> ui::Div {
+) -> SingleLineInput {
     let (selection, reversed) = bar.shown_selection();
     let marked = bar.marked_range();
     let mut font = ui::font(FONT_SANS);
@@ -148,7 +162,7 @@ pub(super) fn paint_single_line_input_inner_sized(
                 .bg(palette.text_primary),
         );
     }
-    inner
+    SingleLineInput { inner, line }
 }
 
 #[cfg(test)]

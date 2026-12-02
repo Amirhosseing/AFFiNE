@@ -537,3 +537,87 @@ fn legacy_label_format_binds_selection_across_peer_prepend_and_v1_reopen() {
         }
     }
 }
+
+#[test]
+fn double_click_on_canvas_linked_card_routes_to_self_hosted_block() {
+    use blocksuite_playground_doc::read::BlockContent;
+    use std::{cell::RefCell, rc::Rc};
+    use ui::{
+        ClipboardItem, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    };
+
+    let (platform, app, win, hw) = start_edgeless_toolbar_view();
+    let origin = "https://team.example:8443";
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let (item_id, target, url) = app
+        .update(|cx| {
+            win.update(cx, |view, window, cx| {
+                view.set_block_link_origin(Some(origin));
+                let opened = opened.clone();
+                view.set_block_link_handler(move |target, url, _| {
+                    opened.borrow_mut().push((target, url.to_owned()));
+                });
+                let target = crate::BlockLink {
+                    origin: origin.into(),
+                    workspace_id: view.state.workspace.room().into(),
+                    doc_id: "destination".into(),
+                    block_id: "heading".into(),
+                };
+                let url = crate::BlockLink::url(
+                    origin,
+                    &target.workspace_id,
+                    &target.doc_id,
+                    &target.block_id,
+                );
+                view.paste(ClipboardItem::new_string(url.clone()), window, cx);
+                let id = view.edgeless.authoring.selection.iter().next().unwrap();
+                assert!(matches!(
+                    &view.page_snapshot().unwrap().block(id).unwrap().content,
+                    BlockContent::EmbedLinkedDoc { page_id, .. } if page_id == &target.doc_id
+                ));
+                (id.to_string(), target, url)
+            })
+        })
+        .unwrap();
+
+    hw.request_frame();
+    let position = app
+        .update(|cx| {
+            win.update(cx, |view, window, _| {
+                let card = view
+                    .edgeless
+                    .authoring
+                    .painted_items
+                    .iter()
+                    .find(|item| item.id == item_id)
+                    .unwrap();
+                let (x, y) = card.rect.center();
+                let (origin, _) = view.canvas_rect(window);
+                view.edgeless
+                    .camera
+                    .world_to_screen(point(px(x), px(y)), origin)
+            })
+        })
+        .unwrap();
+    let modifiers = Modifiers::default();
+    hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+        position,
+        pressed_button: None,
+        modifiers,
+    }));
+    hw.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers,
+        click_count: 2,
+        first_mouse: false,
+    }));
+    hw.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+        button: MouseButton::Left,
+        position,
+        modifiers,
+        click_count: 2,
+    }));
+    platform.run_until_parked();
+    assert_eq!(*opened.borrow(), [(target, url)]);
+}

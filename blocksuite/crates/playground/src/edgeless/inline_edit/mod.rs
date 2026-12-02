@@ -555,11 +555,7 @@ impl PlaygroundView {
                         return self.download_media_block(item_id, cx);
                     }
                     Some(BlockContent::EmbedLinkedDoc { page_id, .. }) if params.is_some() => {
-                        OverlayEvent::OpenBookmarkUrl(super::linked_card_url(
-                            self.state.workspace.room(),
-                            page_id,
-                            params,
-                        ))
+                        OverlayEvent::OpenBookmarkUrl(self.canvas_linked_card_url(page_id, params))
                     }
                     Some(
                         BlockContent::EmbedLinkedDoc { page_id, .. }

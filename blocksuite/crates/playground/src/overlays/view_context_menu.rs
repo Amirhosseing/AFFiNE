@@ -122,8 +122,9 @@ impl PlaygroundView {
             return false;
         };
         self.context_menu_target = resolved.target;
+        let pane = self.pane_origin();
         self.overlays.open_context_menu(
-            (x, y),
+            (x - f32::from(pane.x), y - f32::from(pane.y)),
             resolved.can_copy,
             resolved.can_cut,
             resolved.can_paste,
@@ -448,11 +449,7 @@ impl PlaygroundView {
                     sanitize_external_link_url(url)
                 }
                 BlockContent::EmbedLinkedDoc { page_id, .. } if !page_id.is_empty() => {
-                    Some(crate::edgeless::linked_card_url(
-                        self.state.workspace.room(),
-                        page_id,
-                        block.props.get("prop:params"),
-                    ))
+                    Some(self.canvas_linked_card_url(page_id, block.props.get("prop:params")))
                 }
                 _ => None,
             };
@@ -628,10 +625,7 @@ impl PlaygroundView {
             ContextMenuAction::Cut => self.run_selection_cut(menu_target, window, cx),
             ContextMenuAction::Paste => self.run_selection_paste(menu_target, window, cx),
             ContextMenuAction::OpenLink(url) => {
-                if let Some(clean) = sanitize_external_link_url(&url) {
-                    self.last_opened_link_url = Some(clean.clone());
-                    cx.open_url(&clean);
-                }
+                self.open_editor_url(url, cx);
             }
             ContextMenuAction::CopyLink(url) => {
                 if let Some(clean) = sanitize_external_link_url(&url) {
@@ -819,6 +813,237 @@ mod tests {
         let hw = platform.windows().into_iter().next().unwrap();
         hw.request_frame();
         (platform, app, win, hw)
+    }
+
+    #[test]
+    fn context_menu_hits_text_and_anchors_locally_in_an_offset_pane() {
+        use ui::{Context, Entity, Window, div, prelude::*};
+
+        struct Host(Entity<PlaygroundView>);
+
+        impl ui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().relative().size_full().child(
+                    div()
+                        .absolute()
+                        .left(px(850.0))
+                        .top(px(84.0))
+                        .w(px(800.0))
+                        .h(px(620.0))
+                        .child(self.0.clone()),
+                )
+            }
+        }
+
+        let platform = HeadlessPlatform::new(1700, 740, 1.0);
+        let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        let win = app.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(1700.0), px(740.0)),
+                    ))),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    let editor = cx.new(|cx| {
+                        let mut editor = PlaygroundView::with_options(
+                            PlaygroundOptions {
+                                hide_chrome: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                        editor.set_embedded_bounds(800.0, 620.0);
+                        editor
+                    });
+                    cx.new(|_| Host(editor))
+                },
+            )
+            .unwrap()
+        });
+        let hw = platform.windows().pop().unwrap();
+        hw.request_frame();
+        hw.request_frame();
+
+        let position = app.update(|cx| {
+            win.update(cx, |host, window, cx| {
+                let view = host.0.read(cx);
+                assert_eq!(view.pane_origin(), point(px(850.0), px(84.0)));
+                let layout = view.flow_layout().unwrap();
+                let block = layout.block("showcase-intro").unwrap();
+                let text = block.body.text.as_ref().unwrap();
+                let crate::block_flow::FlowTextLayout::Rich(rich) = &text.layout else {
+                    panic!("expected rich layout");
+                };
+                let link = rich
+                    .inline_decorations()
+                    .iter()
+                    .find(|decoration| {
+                        matches!(decoration.kind, crate::rich_text::DecorationKind::Link(_))
+                    })
+                    .unwrap();
+                let geometry = view.current_page_geometry(800.0);
+                let center = link.bounds.center();
+                let position = view.canvas_origin()
+                    + point(
+                        px(geometry.column_x + block.x + text.x) + center.x,
+                        px(block.y + text.y - view.scroll_y) + center.y,
+                    );
+                assert!(window.viewport_size().width > position.x);
+                position
+            })
+            .unwrap()
+        });
+
+        hw.dispatch_input(ui::PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        }));
+        hw.dispatch_input(ui::PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        }));
+        platform.advance_clock(Duration::from_millis(160));
+        hw.request_frame();
+
+        app.update(|cx| {
+            win.update(cx, |host, window, cx| {
+                let view = host.0.read(cx);
+                let menu = view.overlays.context_menu().unwrap();
+                assert_eq!(menu.link_url.as_deref(), Some("https://affine.pro"));
+                assert_eq!(
+                    view.document_selection().unwrap().focus.block_id,
+                    "showcase-intro",
+                );
+                let local = position - view.pane_origin();
+                assert_eq!(menu.anchor, (f32::from(local.x), f32::from(local.y)));
+                let rect = menu.rect.expect("rendered context menu");
+                assert_eq!(
+                    (rect.x, rect.y),
+                    (f32::from(local.x).round(), f32::from(local.y).round())
+                );
+                let drawn = window.frame_snapshot().elements["overlay.context_menu"].bounds;
+                assert_eq!((drawn.x, drawn.y), (850.0 + rect.x, 84.0 + rect.y));
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn context_menu_opens_canvas_and_cross_workspace_block_links_through_the_host() {
+        use std::{cell::RefCell, rc::Rc};
+        use ui::EntityInputHandler;
+
+        let (_, app, win, hw) = open_view(
+            1280,
+            800,
+            PlaygroundOptions {
+                mode: PlaygroundMode::Edgeless,
+                ..Default::default()
+            },
+        );
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let origin = "https://team.example:8443";
+        let (room, canvas_url) = app.update(|cx| {
+            win.update(cx, |v, w, cx| {
+                v.set_block_link_origin(Some(origin));
+                let opened = opened.clone();
+                v.set_block_link_handler(move |target, url, _| {
+                    opened.borrow_mut().push((target, url.to_owned()));
+                });
+                let room = v.state.workspace.room().to_owned();
+                let url = crate::BlockLink::url(origin, &room, "doc", "b1");
+                v.paste(ui::ClipboardItem::new_string(url.clone()), w, cx);
+                (room, url)
+            })
+            .unwrap()
+        });
+
+        hw.request_frame();
+        let other_url = crate::BlockLink::url(origin, "other-workspace", "other-doc", "b2");
+        app.update(|cx| {
+            win.update(cx, |v, w, cx| {
+                let (x, y) = v
+                    .edgeless
+                    .authoring
+                    .single_selected()
+                    .unwrap()
+                    .rect
+                    .center();
+                let (origin, _) = v.canvas_rect(w);
+                let position = v
+                    .edgeless
+                    .camera
+                    .world_to_screen(point(px(x), px(y)), origin);
+                v.edgeless_right_mouse_down(
+                    &MouseDownEvent {
+                        button: MouseButton::Right,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    w,
+                    cx,
+                );
+                let open = v
+                    .overlays
+                    .context_menu()
+                    .unwrap()
+                    .entries()
+                    .into_iter()
+                    .find_map(|(enabled, action)| {
+                        (enabled && matches!(action, ContextMenuAction::OpenLink(_)))
+                            .then_some(action)
+                    })
+                    .unwrap();
+                assert_eq!(open, ContextMenuAction::OpenLink(canvas_url.clone()));
+                v.dispatch_overlay(OverlayEvent::ContextMenuAction(open), w, cx);
+                assert_eq!(v.last_opened_link_url(), Some(canvas_url.as_str()));
+
+                v.set_mode(PlaygroundMode::Page, w, cx);
+                for url in [other_url.as_str(), "https://external.example/read"] {
+                    v.dispatch_overlay(
+                        OverlayEvent::ContextMenuAction(ContextMenuAction::OpenLink(url.into())),
+                        w,
+                        cx,
+                    );
+                    assert_eq!(v.last_opened_link_url(), Some(url));
+                }
+            })
+            .unwrap();
+        });
+        assert_eq!(
+            *opened.borrow(),
+            [
+                (
+                    crate::BlockLink {
+                        origin: origin.into(),
+                        workspace_id: room,
+                        doc_id: "doc".into(),
+                        block_id: "b1".into(),
+                    },
+                    canvas_url,
+                ),
+                (
+                    crate::BlockLink {
+                        origin: origin.into(),
+                        workspace_id: "other-workspace".into(),
+                        doc_id: "other-doc".into(),
+                        block_id: "b2".into(),
+                    },
+                    other_url,
+                ),
+            ],
+        );
     }
 
     #[test]
