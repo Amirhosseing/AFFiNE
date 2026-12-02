@@ -10,50 +10,56 @@ use crate::{
     schema::json_to_session_value,
 };
 
-use super::{PageCommit, PageDocSession, any_to_session_value, ensure_database_block_exists};
+use super::{
+    PageCommit, PageDocSession, any_to_session_value, ensure_database_block_exists,
+    keyed_entries::{
+        array_items, column_field_matches, entry_field, entry_key, take_keyed_entry,
+        upsert_keyed_field,
+    },
+};
 
 const MIN_VIEW_COLUMN_WIDTH: f64 = 65.0;
 
-fn find_view_target_in_tx(
+fn find_view(
+    page: &PageDocSession,
+    block_id: &str,
+    view_id: &str,
+) -> DocResult<Option<(TypeTarget, u64, SessionReadValue)>> {
+    let views = TypeTarget::Path(TypePath::root("blocks").key(block_id).key("prop:views"));
+    for (index, item) in page.inner().read_array(&views)?.into_iter().enumerate() {
+        if entry_key(page, &item, "id")?.as_deref() == Some(view_id) {
+            return Ok(Some((views, index as u64, item)));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn find_view_target_in_tx(
     page: &mut PageDocSession,
     block_id: &str,
     view_id: &str,
 ) -> DocResult<Option<TypeTarget>> {
-    let views_target = TypeTarget::Path(TypePath::root("blocks").key(block_id).key("prop:views"));
-    let views = page.inner().read_array(&views_target)?;
-    for (idx, item) in views.into_iter().enumerate() {
-        match item {
-            SessionReadValue::Map(map_id) => {
-                let target = TypeTarget::Identity(map_id);
-                if matches!(
-                    page.inner().get_map_value(&target, "id")?,
-                    Some(SessionReadValue::Any(Any::String(ref id))) if id == view_id
-                ) {
-                    return Ok(Some(target));
-                }
+    let Some((views, index, item)) = find_view(page, block_id, view_id)? else {
+        return Ok(None);
+    };
+    match item {
+        SessionReadValue::Map(id) => Ok(Some(TypeTarget::Identity(id))),
+        SessionReadValue::Any(Any::Object(obj)) => {
+            let upgraded = SessionValue::Map(
+                obj.into_iter()
+                    .map(|(k, v)| (k, any_to_session_value(v)))
+                    .collect(),
+            );
+            page.inner_mut().array_remove(&views, index, 1)?;
+            page.inner_mut()
+                .array_insert(&views, index, vec![upgraded])?;
+            match page.inner().read_array_at(&views, index)? {
+                Some(SessionReadValue::Map(id)) => Ok(Some(TypeTarget::Identity(id))),
+                _ => Ok(None),
             }
-            SessionReadValue::Any(Any::Object(obj)) => {
-                if matches!(obj.get("id"), Some(Any::String(id)) if id == view_id) {
-                    // Upgrade legacy atomic Any::Object view to a shared Y.Map.
-                    let upgraded = SessionValue::Map(
-                        obj.into_iter()
-                            .map(|(k, v)| (k, any_to_session_value(v)))
-                            .collect(),
-                    );
-                    page.inner_mut()
-                        .array_remove(&views_target, idx as u64, 1)?;
-                    page.inner_mut()
-                        .array_insert(&views_target, idx as u64, vec![upgraded])?;
-                    let refreshed = page.inner().read_array(&views_target)?;
-                    if let Some(SessionReadValue::Map(new_id)) = refreshed.into_iter().nth(idx) {
-                        return Ok(Some(TypeTarget::Identity(new_id)));
-                    }
-                }
-            }
-            _ => {}
         }
+        _ => unreachable!("Only map entries have a view ID"),
     }
-    Ok(None)
 }
 
 fn view_column_to_session_value(col: &DatabaseViewColumn) -> SessionValue {
@@ -106,7 +112,71 @@ fn group_by_to_json(group_by: &DatabaseGroupBy) -> JsonValue {
     JsonValue::Object(obj)
 }
 
+/// The `columns` list of a view as a `Y.Array`. A missing or atomic list becomes one first.
+fn view_columns_array(page: &mut PageDocSession, view: &TypeTarget) -> DocResult<TypeTarget> {
+    let columns = match page.inner().get_map_value(view, "columns")? {
+        Some(SessionReadValue::Array(id)) => return Ok(TypeTarget::Identity(id)),
+        Some(SessionReadValue::Any(Any::Array(values))) => {
+            values.into_iter().map(SessionValue::Any).collect()
+        }
+        _ => Vec::new(),
+    };
+    page.inner_mut()
+        .map_set(view, "columns".to_string(), SessionValue::Array(columns))?;
+    match page.inner().get_map_value(view, "columns")? {
+        Some(SessionReadValue::Array(id)) => Ok(TypeTarget::Identity(id)),
+        _ => Err(DocError::InvalidState(
+            "Database view columns are not an array".into(),
+        )),
+    }
+}
+
 impl PageDocSession {
+    fn set_view_column_field(
+        &mut self,
+        (block_id, view_id, column_id): (&str, &str, &str),
+        field: &str,
+        value: Any,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        ensure_database_block_exists(self, block_id)?;
+        let Some((_, _, view)) = find_view(self, block_id, view_id)? else {
+            return Ok(None);
+        };
+        let mut found = false;
+        let mut matches = true;
+        if let Some(columns) = entry_field(self, &view, "columns")?
+            && let Some(columns) = array_items(self, columns)?
+        {
+            for entry in columns {
+                if entry_key(self, &entry, "id")?.as_deref() != Some(column_id) {
+                    continue;
+                }
+                found = true;
+                let current = entry_field(self, &entry, field)?;
+                if !column_field_matches(current.as_ref(), field, &value) {
+                    matches = false;
+                    break;
+                }
+            }
+        }
+        if matches && (found || column_field_matches(None, field, &value)) {
+            return Ok(None);
+        }
+        self.structural_edit(now_ms, move |page| {
+            let Some(view) = find_view_target_in_tx(page, block_id, view_id)? else {
+                return Ok(());
+            };
+            let columns = view_columns_array(page, &view)?;
+            upsert_keyed_field(
+                page,
+                &columns,
+                ("id", column_id),
+                (field, SessionValue::Any(value)),
+            )
+        })
+    }
+
     /// Write a supported footer statistic into one view column in one undo step.
     pub fn set_database_view_column_stat(
         &mut self,
@@ -134,86 +204,12 @@ impl PageDocSession {
             | "range" => calc,
             _ => return Ok(None),
         };
-        ensure_database_block_exists(self, block_id)?;
-        let (block_id, view_id, column_id, calc) = (
-            block_id.to_string(),
-            view_id.to_string(),
-            column_id.to_string(),
-            calc.to_string(),
-        );
-        self.structural_edit(now_ms, move |page| {
-            let Some(view) = find_view_target_in_tx(page, &block_id, &view_id)? else {
-                return Ok(());
-            };
-            let array = match page.inner().get_map_value(&view, "columns")? {
-                Some(SessionReadValue::Array(id)) => TypeTarget::Identity(id),
-                current => {
-                    let columns = match current {
-                        Some(SessionReadValue::Any(Any::Array(values))) => {
-                            values.into_iter().map(any_to_session_value).collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    page.inner_mut().map_set(
-                        &view,
-                        "columns".to_string(),
-                        SessionValue::Array(columns),
-                    )?;
-                    let Some(SessionReadValue::Array(id)) =
-                        page.inner().get_map_value(&view, "columns")?
-                    else {
-                        return Ok(());
-                    };
-                    TypeTarget::Identity(id)
-                }
-            };
-            let value = Any::String(calc);
-            for (index, item) in page.inner().read_array(&array)?.into_iter().enumerate() {
-                match item {
-                    SessionReadValue::Map(id) => {
-                        let column = TypeTarget::Identity(id);
-                        if matches!(
-                            page.inner().get_map_value(&column, "id")?,
-                            Some(SessionReadValue::Any(Any::String(ref id))) if id == &column_id
-                        ) {
-                            let current = page.inner().get_map_value(&column, "statCalcType")?;
-                            if !matches!(current, Some(SessionReadValue::Any(curr)) if curr == value)
-                            {
-                                page.inner_mut().map_set(
-                                    &column,
-                                    "statCalcType".to_string(),
-                                    SessionValue::Any(value),
-                                )?;
-                            }
-                            return Ok(());
-                        }
-                    }
-                    SessionReadValue::Any(Any::Object(mut column))
-                        if matches!(column.get("id"), Some(Any::String(id)) if id == &column_id) =>
-                    {
-                        if column.get("statCalcType") != Some(&value) {
-                            column.insert("statCalcType".to_string(), value);
-                            page.inner_mut().array_remove(&array, index as u64, 1)?;
-                            page.inner_mut().array_insert(
-                                &array,
-                                index as u64,
-                                vec![any_to_session_value(Any::Object(column))],
-                            )?;
-                        }
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-            }
-            page.inner_mut().array_push(
-                &array,
-                vec![SessionValue::Map(vec![
-                    ("id".to_string(), SessionValue::Any(Any::String(column_id))),
-                    ("statCalcType".to_string(), SessionValue::Any(value)),
-                ])],
-            )?;
-            Ok(())
-        })
+        self.set_view_column_field(
+            (block_id, view_id, column_id),
+            "statCalcType",
+            Any::String(calc.to_string()),
+            now_ms,
+        )
     }
 
     /// Persist one column's width (`>= 65.0`) into `prop:views[view_id].columns` in one tracked
@@ -226,94 +222,17 @@ impl PageDocSession {
         width: f64,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        ensure_database_block_exists(self, block_id)?;
         let clamped_w = if width.is_finite() {
             width.max(MIN_VIEW_COLUMN_WIDTH).round()
         } else {
             180.0
         };
-        let block_id = block_id.to_string();
-        let view_id = view_id.to_string();
-        let column_id = column_id.to_string();
-        self.structural_edit(now_ms, move |page| {
-            let Some(view_target) = find_view_target_in_tx(page, &block_id, &view_id)? else {
-                return Ok(());
-            };
-            match page.inner().get_map_value(&view_target, "columns")? {
-                Some(SessionReadValue::Array(arr_id)) => {
-                    let arr_target = TypeTarget::Identity(arr_id);
-                    let items = page.inner().read_array(&arr_target)?;
-                    for (idx, item) in items.into_iter().enumerate() {
-                        match item {
-                            SessionReadValue::Map(col_map_id) => {
-                                let col_target = TypeTarget::Identity(col_map_id);
-                                if matches!(
-                                    page.inner().get_map_value(&col_target, "id")?,
-                                    Some(SessionReadValue::Any(Any::String(ref id))) if id == &column_id
-                                ) {
-                                    page.inner_mut().map_set(
-                                        &col_target,
-                                        "width".to_string(),
-                                        SessionValue::Any(Any::Float64(clamped_w.into())),
-                                    )?;
-                                    return Ok(());
-                                }
-                            }
-                            SessionReadValue::Any(Any::Object(mut obj)) => {
-                                if matches!(obj.get("id"), Some(Any::String(id)) if id == &column_id)
-                                {
-                                    obj.insert("width".to_string(), Any::Float64(clamped_w.into()));
-                                    let upgraded = SessionValue::Map(
-                                        obj.into_iter()
-                                            .map(|(k, v)| (k, any_to_session_value(v)))
-                                            .collect(),
-                                    );
-                                    page.inner_mut()
-                                        .array_remove(&arr_target, idx as u64, 1)?;
-                                    page.inner_mut().array_insert(
-                                        &arr_target,
-                                        idx as u64,
-                                        vec![upgraded],
-                                    )?;
-                                    return Ok(());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    page.inner_mut().array_push(
-                        &arr_target,
-                        vec![SessionValue::Map(vec![
-                            (
-                                "id".to_string(),
-                                SessionValue::Any(Any::String(column_id)),
-                            ),
-                            (
-                                "width".to_string(),
-                                SessionValue::Any(Any::Float64(clamped_w.into())),
-                            ),
-                        ])],
-                    )?;
-                }
-                _ => {
-                    page.inner_mut().map_set(
-                        &view_target,
-                        "columns".to_string(),
-                        SessionValue::Array(vec![SessionValue::Map(vec![
-                            (
-                                "id".to_string(),
-                                SessionValue::Any(Any::String(column_id)),
-                            ),
-                            (
-                                "width".to_string(),
-                                SessionValue::Any(Any::Float64(clamped_w.into())),
-                            ),
-                        ])]),
-                    )?;
-                }
-            }
-            Ok(())
-        })
+        self.set_view_column_field(
+            (block_id, view_id, column_id),
+            "width",
+            Any::Float64(clamped_w.into()),
+            now_ms,
+        )
     }
 
     /// Set `hide: hidden` on one column inside `prop:views[view_id].columns` in one tracked undo
@@ -326,92 +245,18 @@ impl PageDocSession {
         hidden: bool,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        ensure_database_block_exists(self, block_id)?;
-        let block_id = block_id.to_string();
-        let view_id = view_id.to_string();
-        let column_id = column_id.to_string();
-        self.structural_edit(now_ms, move |page| {
-            let Some(view_target) = find_view_target_in_tx(page, &block_id, &view_id)? else {
-                return Ok(());
-            };
-            let hide_val = SessionValue::Any(if hidden { Any::True } else { Any::False });
-            match page.inner().get_map_value(&view_target, "columns")? {
-                Some(SessionReadValue::Array(arr_id)) => {
-                    let arr_target = TypeTarget::Identity(arr_id);
-                    let items = page.inner().read_array(&arr_target)?;
-                    for (idx, item) in items.into_iter().enumerate() {
-                        match item {
-                            SessionReadValue::Map(col_map_id) => {
-                                let col_target = TypeTarget::Identity(col_map_id);
-                                if matches!(
-                                    page.inner().get_map_value(&col_target, "id")?,
-                                    Some(SessionReadValue::Any(Any::String(ref id))) if id == &column_id
-                                ) {
-                                    page.inner_mut().map_set(
-                                        &col_target,
-                                        "hide".to_string(),
-                                        hide_val,
-                                    )?;
-                                    return Ok(());
-                                }
-                            }
-                            SessionReadValue::Any(Any::Object(mut obj)) => {
-                                if matches!(obj.get("id"), Some(Any::String(id)) if id == &column_id)
-                                {
-                                    obj.insert(
-                                        "hide".to_string(),
-                                        if hidden { Any::True } else { Any::False },
-                                    );
-                                    let upgraded = SessionValue::Map(
-                                        obj.into_iter()
-                                            .map(|(k, v)| (k, any_to_session_value(v)))
-                                            .collect(),
-                                    );
-                                    page.inner_mut()
-                                        .array_remove(&arr_target, idx as u64, 1)?;
-                                    page.inner_mut().array_insert(
-                                        &arr_target,
-                                        idx as u64,
-                                        vec![upgraded],
-                                    )?;
-                                    return Ok(());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    page.inner_mut().array_push(
-                        &arr_target,
-                        vec![SessionValue::Map(vec![
-                            (
-                                "id".to_string(),
-                                SessionValue::Any(Any::String(column_id)),
-                            ),
-                            ("hide".to_string(), hide_val),
-                        ])],
-                    )?;
-                }
-                _ => {
-                    page.inner_mut().map_set(
-                        &view_target,
-                        "columns".to_string(),
-                        SessionValue::Array(vec![SessionValue::Map(vec![
-                            (
-                                "id".to_string(),
-                                SessionValue::Any(Any::String(column_id)),
-                            ),
-                            ("hide".to_string(), hide_val),
-                        ])]),
-                    )?;
-                }
-            }
-            Ok(())
-        })
+        self.set_view_column_field(
+            (block_id, view_id, column_id),
+            "hide",
+            if hidden { Any::True } else { Any::False },
+            now_ms,
+        )
     }
 
     /// Reorder one column inside `prop:views[view_id].columns` to `to_index` in one tracked undo
-    /// step. Any schema columns not yet listed in `view.columns` are materialized in their current
-    /// display order first so reordering is deterministic.
+    /// step. Schema columns not yet listed in `view.columns` get an entry first, in their display
+    /// order, so reordering is deterministic. Only the moved entry is removed and inserted, so
+    /// concurrent edits to the other column entries merge.
     pub fn reorder_database_view_column(
         &mut self,
         block_id: &str,
@@ -429,11 +274,13 @@ impl PageDocSession {
             return Ok(None);
         };
 
-        // Materialize complete column list in current display order.
-        let mut ordered: Vec<DatabaseViewColumn> = view.columns.clone();
+        // Complete column list in current display order.
+        let mut ordered: Vec<String> = view.columns.iter().map(|c| c.id.clone()).collect();
+        let mut missing = Vec::new();
         for schema_col in &db.columns {
-            if !ordered.iter().any(|c| c.id == schema_col.id) {
-                ordered.push(DatabaseViewColumn {
+            if !ordered.contains(&schema_col.id) {
+                ordered.push(schema_col.id.clone());
+                missing.push(view_column_to_session_value(&DatabaseViewColumn {
                     id: schema_col.id.clone(),
                     width: Some(match schema_col.column_type.as_str() {
                         "title" => 220.0,
@@ -442,10 +289,10 @@ impl PageDocSession {
                     }),
                     hide: None,
                     stat_calc_type: None,
-                });
+                }));
             }
         }
-        let Some(from_idx) = ordered.iter().position(|c| c.id == column_id) else {
+        let Some(from_idx) = ordered.iter().position(|c| c == column_id) else {
             return Ok(None);
         };
         let target_idx = to_index.min(ordered.len().saturating_sub(1));
@@ -454,20 +301,29 @@ impl PageDocSession {
         }
         let moved = ordered.remove(from_idx);
         ordered.insert(target_idx, moved);
+        let next_id = ordered.get(target_idx + 1).cloned();
 
-        let serialized: Vec<SessionValue> =
-            ordered.iter().map(view_column_to_session_value).collect();
-        let block_id = block_id.to_string();
-        let view_id = view_id.to_string();
         self.structural_edit(now_ms, move |page| {
-            let Some(view_target) = find_view_target_in_tx(page, &block_id, &view_id)? else {
+            let Some(view) = find_view_target_in_tx(page, block_id, view_id)? else {
                 return Ok(());
             };
-            page.inner_mut().map_set(
-                &view_target,
-                "columns".to_string(),
-                SessionValue::Array(serialized),
-            )?;
+            let columns = view_columns_array(page, &view)?;
+            if !missing.is_empty() {
+                page.inner_mut().array_push(&columns, missing)?;
+            }
+            let Some(moved) = take_keyed_entry(page, &columns, ("id", column_id))? else {
+                return Ok(());
+            };
+            let mut stored = Vec::new();
+            for item in page.inner().read_array(&columns)? {
+                stored.push(entry_key(page, &item, "id")?);
+            }
+            // Insert before the first entry of the column that follows in the new order.
+            let to = next_id
+                .and_then(|next| stored.iter().position(|k| k.as_deref() == Some(&next)))
+                .unwrap_or(stored.len());
+            page.inner_mut()
+                .array_insert(&columns, to as u64, vec![moved])?;
             Ok(())
         })
     }
@@ -609,120 +465,37 @@ impl PageDocSession {
             return Ok(None);
         }
 
-        let snap = self.read_page_snapshot()?;
-        let Some(BlockContent::Database(db)) = snap.block(block_id).map(|b| &b.content) else {
-            return Err(DocError::BlockNotFound(block_id.to_string()));
-        };
-        let Some(view) = db.views.iter().find(|v| v.id == view_id) else {
-            return Ok(None);
-        };
-
-        let mut final_keys: Vec<String> = Vec::with_capacity(ordered_group_keys.len() + 2);
-        for key in ordered_group_keys {
-            if !final_keys.iter().any(|k| k == key) {
-                final_keys.push(key.clone());
-            }
-        }
-        for gp in &view.group_properties {
-            if !final_keys.iter().any(|k| k == &gp.key) {
-                final_keys.push(gp.key.clone());
-            }
-        }
-        if !final_keys.iter().any(|k| k == target_group_key) {
-            final_keys.push(target_group_key.to_string());
-        }
-
-        let props_json: Vec<JsonValue> = final_keys
-            .iter()
-            .map(|key| {
-                let existing = view.group_properties.iter().find(|p| &p.key == key);
-                let hide = existing.is_some_and(|p| p.hide);
-                let sort_ids: Vec<String> = if key == target_group_key {
-                    next_target_row_ids.to_vec()
-                } else if cross_group && origin_group_key == Some(key.as_str()) {
-                    existing
-                        .map(|p| {
-                            p.manually_card_sort
-                                .iter()
-                                .filter(|id| id.as_str() != row_id)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    existing
-                        .map(|p| p.manually_card_sort.clone())
-                        .unwrap_or_default()
-                };
-                json!({
-                    "key": key,
-                    "hide": hide,
-                    "manuallyCardSort": sort_ids,
-                })
-            })
-            .collect();
-
-        let block_id = block_id.to_string();
-        let view_id = view_id.to_string();
-        let row_id = row_id.to_string();
-        let orig_key_owned = origin_group_key.map(str::to_string);
-        let target_key_owned = target_group_key.to_string();
-        let next_target_owned = next_target_row_ids.to_vec();
         self.structural_edit(now_ms, move |page| {
-            let Some(view_target) = find_view_target_in_tx(page, &block_id, &view_id)? else {
+            let Some(view_target) = find_view_target_in_tx(page, block_id, view_id)? else {
                 return Ok(());
             };
-            match page
-                .inner()
-                .get_map_value(&view_target, "groupProperties")?
+            let arr = super::group_props::group_properties_array(page, &view_target)?;
+            if cross_group
+                && let Some(orig_key) = origin_group_key
+                && let Some(orig_sort) =
+                    super::group_props::read_group_card_sort_in_array_tx(page, &arr, orig_key)?
+                && orig_sort.iter().any(|id| id == row_id)
             {
-                Some(SessionReadValue::Array(arr_id)) => {
-                    let arr_target = TypeTarget::Identity(arr_id);
-                    if cross_group
-                        && let Some(ref orig_key) = orig_key_owned
-                        && let Some(orig_sort) =
-                            super::group_props::read_group_card_sort_in_array_tx(
-                                page,
-                                &arr_target,
-                                orig_key,
-                            )?
-                        && orig_sort.iter().any(|id| id == &row_id)
-                    {
-                        let cleaned: Vec<String> =
-                            orig_sort.into_iter().filter(|id| id != &row_id).collect();
-                        super::group_props::upsert_group_card_sort_in_array_tx(
-                            page,
-                            &arr_target,
-                            &final_keys,
-                            orig_key,
-                            &cleaned,
-                            false,
-                        )?;
-                    }
-                    super::group_props::upsert_group_card_sort_in_array_tx(
-                        page,
-                        &arr_target,
-                        &final_keys,
-                        &target_key_owned,
-                        &next_target_owned,
-                        true,
-                    )?;
-                }
-                _ => {
-                    page.inner_mut().map_set(
-                        &view_target,
-                        "groupProperties".to_string(),
-                        json_to_session_value(&JsonValue::Array(props_json)),
-                    )?;
-                }
+                let cleaned: Vec<String> =
+                    orig_sort.into_iter().filter(|id| id != row_id).collect();
+                super::group_props::upsert_group_card_sort_in_array_tx(
+                    page, &arr, orig_key, &cleaned, None,
+                )?;
             }
+            super::group_props::upsert_group_card_sort_in_array_tx(
+                page,
+                &arr,
+                target_group_key,
+                next_target_row_ids,
+                Some(ordered_group_keys),
+            )?;
             match group_update {
                 super::DatabaseRowGroupUpdate::None => {}
                 super::DatabaseRowGroupUpdate::SetCell { column_id, value } => {
                     super::write_cell_in_tx(
                         page,
-                        &block_id,
-                        &row_id,
+                        block_id,
+                        row_id,
                         &column_id,
                         value.into_session_value(),
                     )?;
@@ -734,8 +507,8 @@ impl PageDocSession {
                 } => {
                     super::select_options::move_multi_select_group_in_tx(
                         page,
-                        &block_id,
-                        &row_id,
+                        block_id,
+                        row_id,
                         &column_id,
                         remove.as_deref(),
                         add.as_deref(),
@@ -751,10 +524,17 @@ impl PageDocSession {
     pub fn add_database_view(
         &mut self,
         block_id: &str,
-        view_json: JsonValue,
+        mut view_json: JsonValue,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
         ensure_database_block_exists(self, block_id)?;
+        if let Some(view) = view_json.as_object_mut()
+            && (view.get("mode").and_then(JsonValue::as_str) == Some("kanban")
+                || view.get("groupBy").is_some_and(JsonValue::is_object))
+        {
+            view.entry("groupProperties")
+                .or_insert_with(|| JsonValue::Array(Vec::new()));
+        }
         let block_id = block_id.to_string();
         self.structural_edit(now_ms, move |page| {
             let views_target =
@@ -767,5 +547,418 @@ impl PageDocSession {
             )?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use y_octo::{Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
+
+    use crate::{
+        read::{BlockContent, DatabaseViewColumn},
+        schema::{BlockSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec},
+        session::PageDocSession,
+    };
+
+    fn seed_table(client_id: u64) -> PageDocSession {
+        let mut page = PageDocSession::new("page-cols", client_id).unwrap();
+        page.add_block(
+            "p1",
+            BlockSpec::Page {
+                title: "Cols".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block("n1", BlockSpec::Note { xywh: None }, Some("p1"), None, 2)
+            .unwrap();
+        page.add_block(
+            "db",
+            BlockSpec::Database(DatabaseSpec {
+                title: "Table".into(),
+                columns: vec![
+                    DatabaseColumnSpec {
+                        id: "c-progress".into(),
+                        column_type: "number".into(),
+                        name: "Progress".into(),
+                        data: json!({}),
+                    },
+                    DatabaseColumnSpec {
+                        id: "c-other".into(),
+                        column_type: "number".into(),
+                        name: "Other".into(),
+                        data: json!({}),
+                    },
+                ],
+                views: vec![DatabaseViewSpec {
+                    id: "v-table".into(),
+                    name: "Table".into(),
+                    mode: "table".into(),
+                    raw: json!({ "columns": [] }),
+                }],
+                cells: Default::default(),
+            }),
+            Some("n1"),
+            None,
+            3,
+        )
+        .unwrap();
+        page.stop_capturing().unwrap();
+        page
+    }
+
+    fn view_columns(page: &PageDocSession) -> Vec<DatabaseViewColumn> {
+        let snapshot = page.read_page_snapshot().unwrap();
+        let BlockContent::Database(data) = &snapshot.block("db").unwrap().content else {
+            panic!("expected a database");
+        };
+        data.views[0].columns.clone()
+    }
+
+    fn stored_columns(page: &PageDocSession) -> TypeTarget {
+        let views = TypeTarget::Path(TypePath::root("blocks").key("db").key("prop:views"));
+        let Some(SessionReadValue::Map(view)) = page.inner().read_array_at(&views, 0).unwrap()
+        else {
+            panic!("expected a view map");
+        };
+        let Some(SessionReadValue::Array(columns)) = page
+            .inner()
+            .get_map_value(&TypeTarget::Identity(view), "columns")
+            .unwrap()
+        else {
+            panic!("expected a column array");
+        };
+        TypeTarget::Identity(columns)
+    }
+
+    fn stored_column_count(page: &PageDocSession) -> usize {
+        page.inner()
+            .read_array(&stored_columns(page))
+            .unwrap()
+            .len()
+    }
+
+    fn sync(a: &mut PageDocSession, b: &mut PageDocSession) {
+        let a_sv = a.encode_state_vector_v1().unwrap();
+        let b_sv = b.encode_state_vector_v1().unwrap();
+        let to_b = a.encode_diff_v1(&b_sv).unwrap();
+        let to_a = b.encode_diff_v1(&a_sv).unwrap();
+        a.apply_remote_update_v1(&to_a).unwrap();
+        b.apply_remote_update_v1(&to_b).unwrap();
+    }
+
+    fn seed_column(atomic: bool, width: Option<i32>, hide: Option<bool>) -> PageDocSession {
+        let mut page = seed_table(5);
+        let arr = stored_columns(&page);
+        let mut fields = vec![
+            ("id".into(), Any::String("c-progress".into())),
+            ("statCalcType".into(), Any::String("average".into())),
+        ];
+        if let Some(width) = width {
+            fields.push(("width".into(), Any::Integer(width)));
+        }
+        if let Some(hide) = hide {
+            fields.push(("hide".into(), if hide { Any::True } else { Any::False }));
+        }
+        let entry = if atomic {
+            SessionValue::Any(Any::Object(Box::new(fields.into_iter().collect())))
+        } else {
+            SessionValue::Map(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (key, SessionValue::Any(value)))
+                    .collect(),
+            )
+        };
+        page.structural_edit(4, |page| {
+            page.inner_mut().array_push(&arr, vec![entry])?;
+            Ok(())
+        })
+        .unwrap();
+        page
+    }
+
+    fn replica(page: &PageDocSession, client_id: u64) -> PageDocSession {
+        let mut replica = PageDocSession::new("page-cols", client_id).unwrap();
+        replica
+            .apply_remote_update_v1(&page.encode_update_v1().unwrap())
+            .unwrap();
+        replica
+    }
+
+    #[test]
+    fn unchanged_atomic_column_fields_leave_no_update_or_undo_step() {
+        let seed = seed_column(true, Some(310), None);
+        for noop_id in [10, 20] {
+            let mut noop = replica(&seed, noop_id);
+            let mut peer = replica(&seed, 30 - noop_id);
+            let update = noop.encode_update_v1().unwrap();
+            let revision = noop.revision();
+            for commit in [
+                noop.set_database_view_column_stat("db", "v-table", "c-progress", "average", 6),
+                noop.set_database_view_column_width("db", "v-table", "c-progress", 310.0, 7),
+                noop.set_database_view_column_hidden("db", "v-table", "c-progress", false, 8),
+            ] {
+                assert!(commit.unwrap().is_none());
+            }
+            assert_eq!(noop.encode_update_v1().unwrap(), update);
+            assert_eq!(noop.revision(), revision);
+            assert!(!noop.can_undo());
+            assert_eq!(
+                noop.inner().read_array(&stored_columns(&noop)).unwrap(),
+                seed.inner().read_array(&stored_columns(&seed)).unwrap()
+            );
+
+            peer.set_database_view_column_stat("db", "v-table", "c-progress", "sum", 9)
+                .unwrap()
+                .unwrap();
+            sync(&mut noop, &mut peer);
+            let reopened = replica(&peer, 99);
+            for page in [&noop, &peer, &reopened] {
+                assert_eq!(stored_column_count(page), 1);
+                let mut expected = column(310.0, None);
+                expected.stat_calc_type = Some("sum".into());
+                assert_eq!(view_columns(page), [expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn column_visibility_updates_a_duplicate_when_the_first_entry_is_visible() {
+        let mut page = seed_column(true, Some(310), None);
+        let arr = stored_columns(&page);
+        page.structural_edit(5, |page| {
+            page.inner_mut().array_push(
+                &arr,
+                vec![SessionValue::Map(vec![
+                    (
+                        "id".into(),
+                        SessionValue::Any(Any::String("c-progress".into())),
+                    ),
+                    ("hide".into(), SessionValue::Any(Any::True)),
+                ])],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let first = page.inner().read_array_at(&arr, 0).unwrap();
+        assert_eq!(view_columns(&page), [column(310.0, Some(true))]);
+        page.set_database_view_column_hidden("db", "v-table", "c-progress", false, 6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(view_columns(&page), [column(310.0, Some(false))]);
+        assert_eq!(page.inner().read_array_at(&arr, 0).unwrap(), first);
+    }
+
+    #[test]
+    fn concurrent_resize_and_visibility_keep_fields_without_conflicting_copies() {
+        for (atomic, initial_width, initial_hide) in [
+            (false, Some(310), Some(true)),
+            (false, Some(310), None),
+            (true, None, None),
+        ] {
+            let seed = seed_column(atomic, initial_width, initial_hide);
+            let hidden = !initial_hide.unwrap_or(false);
+            for resize_id in [10, 20] {
+                let mut resize = replica(&seed, resize_id);
+                let mut visibility = replica(&seed, 30 - resize_id);
+                resize
+                    .set_database_view_column_width("db", "v-table", "c-progress", 420.0, 6)
+                    .unwrap()
+                    .unwrap();
+                visibility
+                    .set_database_view_column_hidden("db", "v-table", "c-progress", hidden, 6)
+                    .unwrap()
+                    .unwrap();
+                sync(&mut resize, &mut visibility);
+                let reopened = replica(&resize, 99);
+                for page in [&resize, &visibility, &reopened] {
+                    assert_eq!(view_columns(page), [column(420.0, Some(hidden))]);
+                    assert_eq!(stored_column_count(page), if atomic { 2 } else { 1 });
+                }
+            }
+        }
+    }
+
+    fn width_and_stat_peers(stat_id: u64, width_id: u64) -> (PageDocSession, PageDocSession) {
+        let mut stat = seed_table(stat_id);
+        let mut width = PageDocSession::new("page-cols", width_id).unwrap();
+        width
+            .apply_remote_update_v1(&stat.encode_update_v1().unwrap())
+            .unwrap();
+        stat.set_database_view_column_stat("db", "v-table", "c-progress", "average", 10)
+            .unwrap()
+            .unwrap();
+        width
+            .set_database_view_column_width("db", "v-table", "c-progress", 310.0, 11)
+            .unwrap()
+            .unwrap();
+        (stat, width)
+    }
+
+    fn column(width: f64, hide: Option<bool>) -> DatabaseViewColumn {
+        DatabaseViewColumn {
+            id: "c-progress".into(),
+            width: Some(width),
+            hide,
+            stat_calc_type: Some("average".into()),
+        }
+    }
+
+    #[test]
+    fn concurrent_column_width_and_visibility_edits_keep_both_values() {
+        for (stat_id, width_id) in [(10, 20), (20, 10)] {
+            for stat_resizes in [false, true] {
+                let (mut stat, mut width) = width_and_stat_peers(stat_id, width_id);
+                sync(&mut stat, &mut width);
+                for page in [&stat, &width] {
+                    assert_eq!(stored_column_count(page), 2);
+                    assert_eq!(view_columns(page), vec![column(310.0, None)]);
+                }
+
+                let (resize, visibility) = if stat_resizes {
+                    (&mut stat, &mut width)
+                } else {
+                    (&mut width, &mut stat)
+                };
+                resize
+                    .set_database_view_column_width("db", "v-table", "c-progress", 420.0, 20)
+                    .unwrap()
+                    .unwrap();
+                visibility
+                    .set_database_view_column_hidden("db", "v-table", "c-progress", true, 20)
+                    .unwrap()
+                    .unwrap();
+                sync(resize, visibility);
+                for page in [&*resize, &*visibility] {
+                    assert_eq!(stored_column_count(page), 2);
+                    assert_eq!(view_columns(page), vec![column(420.0, Some(true))]);
+                }
+                let mut reopened = PageDocSession::new("page-cols", 30).unwrap();
+                reopened
+                    .apply_remote_update_v1(&resize.encode_update_v1().unwrap())
+                    .unwrap();
+                assert_eq!(view_columns(&reopened), vec![column(420.0, Some(true))]);
+
+                assert!(
+                    visibility
+                        .set_database_view_column_hidden("db", "v-table", "c-progress", true, 21)
+                        .unwrap()
+                        .is_none()
+                );
+                visibility
+                    .set_database_view_column_hidden("db", "v-table", "c-progress", false, 22)
+                    .unwrap()
+                    .unwrap();
+                sync(resize, visibility);
+                for page in [&*resize, &*visibility] {
+                    assert_eq!(stored_column_count(page), 2);
+                    assert_eq!(view_columns(page), vec![column(420.0, Some(false))]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_visibility_edit_keeps_late_width_update_to_a_duplicate() {
+        for (stat_id, width_id) in [(10, 20), (20, 10)] {
+            let (mut stat, mut width) = width_and_stat_peers(stat_id, width_id);
+            let update = width
+                .encode_diff_v1(&stat.encode_state_vector_v1().unwrap())
+                .unwrap();
+            stat.apply_remote_update_v1(&update).unwrap();
+            assert_eq!(view_columns(&stat), vec![column(310.0, None)]);
+            assert_eq!(stored_column_count(&width), 1);
+
+            stat.set_database_view_column_hidden("db", "v-table", "c-progress", true, 20)
+                .unwrap()
+                .unwrap();
+            width
+                .set_database_view_column_width("db", "v-table", "c-progress", 420.0, 20)
+                .unwrap()
+                .unwrap();
+            sync(&mut stat, &mut width);
+            for page in [&stat, &width] {
+                assert_eq!(stored_column_count(page), 2);
+                assert_eq!(view_columns(page), vec![column(420.0, Some(true))]);
+            }
+        }
+    }
+
+    #[test]
+    fn column_visibility_and_reorder_keep_valid_width_and_extension_fields() {
+        for invalid in [
+            Any::Integer(0),
+            Any::Integer(-1),
+            Any::String("auto".into()),
+        ] {
+            let mut page = seed_table(10);
+            let arr = stored_columns(&page);
+            let id = Any::String("c-progress".into());
+            page.structural_edit(10, |page| {
+                page.inner_mut().array_push(
+                    &arr,
+                    vec![
+                        SessionValue::Any(Any::Object(Box::new(
+                            [
+                                ("id".into(), id.clone()),
+                                ("width".into(), invalid),
+                                ("statCalcType".into(), Any::String(String::new())),
+                                ("hide".into(), Any::False),
+                                ("extension".into(), Any::False),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        ))),
+                        SessionValue::Map(vec![
+                            ("id".into(), SessionValue::Any(id)),
+                            ("width".into(), SessionValue::Any(Any::Integer(310))),
+                            (
+                                "statCalcType".into(),
+                                SessionValue::Any(Any::String("average".into())),
+                            ),
+                            ("hide".into(), SessionValue::Any(Any::True)),
+                            ("extension".into(), SessionValue::Any(Any::True)),
+                        ]),
+                        SessionValue::Map(vec![(
+                            "id".into(),
+                            SessionValue::Any(Any::String("c-other".into())),
+                        )]),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            let other = page.inner().read_array_at(&arr, 2).unwrap();
+            assert_eq!(view_columns(&page)[0], column(310.0, Some(true)));
+
+            page.set_database_view_column_hidden("db", "v-table", "c-progress", true, 20)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored_column_count(&page), 3);
+            assert_eq!(view_columns(&page)[0], column(310.0, Some(true)));
+            assert_eq!(page.inner().read_array_at(&arr, 2).unwrap(), other);
+
+            page.reorder_database_view_column("db", "v-table", "c-progress", 1, 21)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored_column_count(&page), 2);
+            assert_eq!(view_columns(&page)[1], column(310.0, Some(true)));
+            assert_eq!(page.inner().read_array_at(&arr, 0).unwrap(), other);
+            let Some(SessionReadValue::Map(moved)) = page.inner().read_array_at(&arr, 1).unwrap()
+            else {
+                panic!("expected moved column");
+            };
+            assert_eq!(
+                page.inner()
+                    .get_map_value(&TypeTarget::Identity(moved), "extension")
+                    .unwrap(),
+                Some(SessionReadValue::Any(Any::False))
+            );
+        }
     }
 }

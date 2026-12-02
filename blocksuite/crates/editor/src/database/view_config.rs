@@ -3,8 +3,7 @@
 use blocksuite_playground_doc::{DocResult, read::DatabaseView, session::PageDocSession};
 
 /// Persist the footer statistic `calc` (`"none"`, `"count-all"`, `"sum"`, ...) of `column_id`
-/// in view `view.id`. It rewrites one entry of `view.columns` and keeps the width and the
-/// visibility of every column.
+/// in view `view.id`. The document checks the live entries before it starts a transaction.
 pub fn set_database_view_stat_calc(
     page: &mut PageDocSession,
     block_id: &str,
@@ -13,15 +12,6 @@ pub fn set_database_view_stat_calc(
     calc: &str,
     now_ms: u64,
 ) -> DocResult<bool> {
-    let current = view
-        .columns
-        .iter()
-        .find(|c| c.id == column_id)
-        .and_then(|c| c.stat_calc_type.as_deref())
-        .unwrap_or("none");
-    if current == "none" && calc == "none" {
-        return Ok(false);
-    }
     page.set_database_view_column_stat(block_id, &view.id, column_id, calc, now_ms)
         .map(|commit| commit.is_some())
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 
 use serde_json::Value as JsonValue;
 use y_octo::{Any, SessionReadValue, TypeTarget};
@@ -198,6 +198,12 @@ pub struct DatabaseViewColumn {
     pub stat_calc_type: Option<String>,
 }
 
+impl DatabaseViewColumn {
+    pub(crate) fn valid_width(width: f64) -> bool {
+        width.is_finite() && width > 0.0
+    }
+}
+
 /// Group-by configuration inside a Table or Kanban view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseGroupBy {
@@ -256,6 +262,12 @@ pub struct DatabaseView {
     pub ui: Option<JsonValue>,
     /// Any additional unknown fields preserved losslessly.
     pub extra: BTreeMap<String, JsonValue>,
+}
+
+impl DatabaseView {
+    pub(crate) fn nonempty_text(text: &str) -> bool {
+        !text.is_empty()
+    }
 }
 
 /// One row entry of an `affine:database` block, derived from its child block (`affine:paragraph` / `affine:list`).
@@ -542,30 +554,48 @@ fn parse_views(value: Option<&JsonValue>) -> Vec<DatabaseView> {
                     .and_then(JsonValue::as_str)
                     .unwrap_or("table"),
             );
-            let columns = obj
-                .get("columns")
-                .and_then(JsonValue::as_array)
-                .map(|cols| {
-                    cols.iter()
-                        .filter_map(|c| {
-                            let cobj = c.as_object()?;
-                            let cid = cobj.get("id")?.as_str()?.to_string();
-                            Some(DatabaseViewColumn {
-                                id: cid,
-                                width: cobj
-                                    .get("width")
-                                    .and_then(JsonValue::as_f64)
-                                    .filter(|w| w.is_finite() && *w > 0.0),
-                                hide: cobj.get("hide").and_then(JsonValue::as_bool),
-                                stat_calc_type: cobj
-                                    .get("statCalcType")
-                                    .and_then(JsonValue::as_str)
-                                    .map(str::to_string),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            // Merge concurrent entries in the order of their first occurrence.
+            let entries = obj.get("columns").and_then(JsonValue::as_array);
+            let count = entries.map_or(0, Vec::len);
+            let mut columns: Vec<DatabaseViewColumn> = Vec::with_capacity(count);
+            let mut column_indices: HashMap<&str, usize> = HashMap::with_capacity(count);
+            for cobj in entries
+                .into_iter()
+                .flatten()
+                .filter_map(JsonValue::as_object)
+            {
+                let Some(cid) = cobj.get("id").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let width = cobj
+                    .get("width")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|width| DatabaseViewColumn::valid_width(*width));
+                let hide = cobj.get("hide").and_then(JsonValue::as_bool);
+                let stat_calc_type = cobj
+                    .get("statCalcType")
+                    .and_then(JsonValue::as_str)
+                    .filter(|text| DatabaseView::nonempty_text(text));
+                match column_indices.entry(cid) {
+                    Entry::Occupied(entry) => {
+                        let existing = &mut columns[*entry.get()];
+                        existing.width = existing.width.or(width);
+                        existing.hide = existing.hide.max(hide);
+                        if existing.stat_calc_type.is_none() {
+                            existing.stat_calc_type = stat_calc_type.map(str::to_string);
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(columns.len());
+                        columns.push(DatabaseViewColumn {
+                            id: cid.to_string(),
+                            width,
+                            hide,
+                            stat_calc_type: stat_calc_type.map(str::to_string),
+                        });
+                    }
+                }
+            }
             let filter = obj.get("filter").cloned();
             let sort = obj.get("sort").cloned();
             let group_by = obj
@@ -607,6 +637,8 @@ fn parse_views(value: Option<&JsonValue>) -> Vec<DatabaseView> {
                 .and_then(JsonValue::as_array)
                 .map(|props| {
                     let mut merged: Vec<DatabaseGroupProperty> = Vec::with_capacity(props.len());
+                    let mut group_indices: HashMap<&str, usize> =
+                        HashMap::with_capacity(props.len());
                     for p in props {
                         let Some(pobj) = p.as_object() else { continue };
                         let Some(key) = pobj.get("key").and_then(JsonValue::as_str) else {
@@ -621,11 +653,14 @@ fn parse_views(value: Option<&JsonValue>) -> Vec<DatabaseView> {
                             .and_then(JsonValue::as_array)
                             .map(|arr| {
                                 arr.iter()
-                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .filter_map(JsonValue::as_str)
+                                    .filter(|text| DatabaseView::nonempty_text(text))
+                                    .map(str::to_string)
                                     .collect()
                             })
                             .unwrap_or_default();
-                        if let Some(existing) = merged.iter_mut().find(|g| g.key == key) {
+                        if let Some(&index) = group_indices.get(key) {
+                            let existing = &mut merged[index];
                             existing.hide |= hide;
                             if existing.manually_card_sort.is_empty()
                                 && !manually_card_sort.is_empty()
@@ -633,6 +668,7 @@ fn parse_views(value: Option<&JsonValue>) -> Vec<DatabaseView> {
                                 existing.manually_card_sort = manually_card_sort;
                             }
                         } else {
+                            group_indices.insert(key, merged.len());
                             merged.push(DatabaseGroupProperty {
                                 key: key.to_string(),
                                 hide,

@@ -622,15 +622,17 @@ pub(super) fn handle_add_view(
             .take(2)
             .collect();
         view_json["date"] = serde_json::json!({"startColumnId": dates.first().map(|c| &c.id), "endColumnId": dates.get(1).map(|c| &c.id)});
-    } else if mode.as_str() == "kanban"
-        && let Some(col) = data
+    } else if mode.as_str() == "kanban" {
+        view_json["groupProperties"] = serde_json::json!([]);
+        if let Some(col) = data
             .columns
             .iter()
             .find(|c| matches!(c.column_type.as_str(), "select" | "multi-select"))
             .or_else(|| data.columns.first())
-    {
-        view_json["groupBy"] =
-            serde_json::json!({"type":"groupBy", "columnId":col.id,"name":col.column_type});
+        {
+            view_json["groupBy"] =
+                serde_json::json!({"type":"groupBy", "columnId":col.id,"name":col.column_type});
+        }
     }
     let commit = page.add_database_view(block_id, view_json, now_ms)?;
     if commit.is_some() {

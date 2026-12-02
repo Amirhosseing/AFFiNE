@@ -5,6 +5,7 @@ mod cell_text;
 mod coerce;
 mod columns;
 mod group_props;
+mod keyed_entries;
 mod row_mutations;
 mod select_options;
 mod views;

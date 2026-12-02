@@ -116,6 +116,23 @@ impl DatabaseDragState {
     }
 }
 
+fn manual_group_keys(
+    data: &DatabaseData,
+    group_by: &DatabaseGroupBy,
+    buckets: &[database::DatabaseGroupBucket],
+) -> Vec<String> {
+    let mut keys: Vec<_> = buckets.iter().map(|bucket| bucket.key.clone()).collect();
+    let is_date = group_by.name.starts_with("date")
+        || data
+            .columns
+            .iter()
+            .any(|column| column.id == group_by.column_id && column.column_type == "date");
+    if !is_date && group_by.sort.as_deref() == Some("desc") {
+        keys.reverse();
+    }
+    keys
+}
+
 impl PlaygroundView {
     pub(super) fn commit_grouped_database_row_move(
         &mut self,
@@ -135,7 +152,7 @@ impl PlaygroundView {
         else {
             return (None, false);
         };
-        let ordered_group_keys: Vec<String> = full_buckets.iter().map(|b| b.key.clone()).collect();
+        let ordered_group_keys = manual_group_keys(db_data, &group_by, &full_buckets);
         let current_target_row_ids: Vec<String> = full_buckets
             .iter()
             .find(|b| b.key == target_bucket_key)
@@ -475,5 +492,133 @@ impl PlaygroundView {
         }
         cx.notify();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::{
+        read::BlockContent,
+        schema::{BlockSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec},
+        session::PageDocSession,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn card_drag_keeps_all_partially_stored_lane_positions_in_both_directions() {
+        for descending in [false, true] {
+            let mut page = PageDocSession::new("lanes", 5).unwrap();
+            page.add_block(
+                "p",
+                BlockSpec::Page {
+                    title: "Lanes".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            page.add_block("n", BlockSpec::Note { xywh: None }, Some("p"), None, 2)
+                .unwrap();
+            let options =
+                ["todo", "doing", "done"].map(|id| json!({"id": id, "value": id, "color": "gray"}));
+            page.add_block(
+                "db",
+                BlockSpec::Database(DatabaseSpec {
+                    columns: vec![DatabaseColumnSpec {
+                        id: "status".into(),
+                        column_type: "select".into(),
+                        name: "Status".into(),
+                        data: json!({"options": options}),
+                    }],
+                    views: vec![DatabaseViewSpec {
+                        id: "board".into(),
+                        name: "Board".into(),
+                        mode: "kanban".into(),
+                        raw: json!({
+                            "groupBy": {"type": "groupBy", "columnId": "status",
+                                        "name": "select", "sort": if descending { "desc" } else { "asc" }},
+                            "groupProperties": [{"key": "todo", "hide": false, "manuallyCardSort": []}],
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+                Some("n"),
+                None,
+                3,
+            ).unwrap();
+            for (tick, row) in ["a", "b"].into_iter().enumerate() {
+                page.add_database_row_with_cells(
+                    "db",
+                    row,
+                    "Card",
+                    vec![("status".into(), DatabaseCellSpec::Text("doing".into()))],
+                    4 + tick as u64,
+                )
+                .unwrap();
+            }
+            let read = |page: &PageDocSession| {
+                let snapshot = page.read_page_snapshot().unwrap();
+                let BlockContent::Database(db) = &snapshot.block("db").unwrap().content else {
+                    panic!("expected a database");
+                };
+                let (group_by, visible, full) = database::resolve_grouped_view_buckets(
+                    &db.views[0],
+                    db,
+                    0,
+                    &|_| 0,
+                    &Default::default(),
+                )
+                .unwrap();
+                (manual_group_keys(db, &group_by, &full), visible)
+            };
+            let display_keys = |buckets: &[database::DatabaseGroupBucket]| {
+                buckets
+                    .iter()
+                    .map(|bucket| bucket.key.clone())
+                    .collect::<Vec<_>>()
+            };
+            let row_ids = |buckets: &[database::DatabaseGroupBucket]| {
+                buckets
+                    .iter()
+                    .find(|lane| lane.key == "doing")
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|row| row.row_id.clone())
+                    .collect::<Vec<_>>()
+            };
+
+            let (manual_keys, before) = read(&page);
+            let ascending = ["todo", "Ungroups", "doing", "done"];
+            let mut expected = ascending;
+            if descending {
+                expected.reverse();
+            }
+            assert_eq!(display_keys(&before), expected);
+            assert_eq!(manual_keys, ascending);
+            let current = row_ids(&before);
+            assert_eq!(current, ["a", "b"]);
+            let next = [current[1].clone(), current[0].clone()];
+            page.move_database_grouped_card(
+                "db",
+                "board",
+                "a",
+                &manual_keys,
+                Some("doing"),
+                "doing",
+                &current,
+                &next,
+                DatabaseRowGroupUpdate::None,
+                6,
+            )
+            .unwrap()
+            .unwrap();
+            let (_, after) = read(&page);
+            assert_eq!(display_keys(&after), expected);
+            assert_eq!(row_ids(&after), next);
+        }
     }
 }
