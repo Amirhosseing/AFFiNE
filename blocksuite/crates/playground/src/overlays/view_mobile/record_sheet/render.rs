@@ -136,9 +136,7 @@ impl PlaygroundView {
                     }
                     if visible_in_snap {
                         el = el.snapshot(
-                            SharedString::from(format!(
-                                "overlay.database_record_sheet.checkbox.{idx}"
-                            )),
+                            ui::snap_id!("overlay.database_record_sheet.checkbox.{idx}"),
                             Some("overlay.database_record_sheet"),
                         );
                     }
@@ -188,9 +186,7 @@ impl PlaygroundView {
                     if visible_in_snap {
                         el = el
                             .snapshot(
-                                SharedString::from(format!(
-                                    "overlay.database_record_sheet.progress.{idx}"
-                                )),
+                                ui::snap_id!("overlay.database_record_sheet.progress.{idx}"),
                                 Some("overlay.database_record_sheet"),
                             )
                             .snapshot_text(label.clone());
@@ -271,9 +267,7 @@ impl PlaygroundView {
                     if visible_in_snap {
                         el = el
                             .snapshot(
-                                SharedString::from(format!(
-                                    "overlay.database_record_sheet.url.{idx}"
-                                )),
+                                ui::snap_id!("overlay.database_record_sheet.url.{idx}"),
                                 Some("overlay.database_record_sheet"),
                             )
                             .snapshot_text(raw.clone());
@@ -295,9 +289,7 @@ impl PlaygroundView {
                     if visible_in_snap {
                         el = el
                             .snapshot(
-                                SharedString::from(format!(
-                                    "overlay.database_record_sheet.field.{idx}"
-                                )),
+                                ui::snap_id!("overlay.database_record_sheet.field.{idx}"),
                                 Some("overlay.database_record_sheet"),
                             )
                             .snapshot_text(raw.clone());
@@ -495,7 +487,7 @@ impl PlaygroundView {
                     );
                 }
                 body_content = body_content.child(note.snapshot(
-                    format_args!("overlay.database_record_sheet.note.{index}"),
+                    ui::snap_id!("overlay.database_record_sheet.note.{index}"),
                     Some("overlay.database_record_sheet"),
                 ));
             }

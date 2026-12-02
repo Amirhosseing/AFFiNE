@@ -43,7 +43,7 @@ pub(super) fn render_turn_into_dropdown<V: OverlayHost>(
         placed.rect,
         progress,
         interactive,
-        "overlay.format_toolbar.turn_into_menu",
+        ui::snap_id!("overlay.format_toolbar.turn_into_menu"),
         "overlay.format_toolbar",
         palette,
     );
@@ -51,7 +51,7 @@ pub(super) fn render_turn_into_dropdown<V: OverlayHost>(
         let selected = current_id == Some(item.id);
         let row = toolbar_menu_row(
             format!("fmt-turn-{}", item.id),
-            format_args!("overlay.format_toolbar.turn_into.{}", item.id),
+            ui::snap_id!("overlay.format_toolbar.turn_into.{}", item.id),
             "overlay.format_toolbar.turn_into_menu",
             item.title,
             icon(item.icon, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
@@ -113,7 +113,7 @@ pub(super) fn render_align_dropdown<V: OverlayHost>(
         placed.rect,
         progress,
         interactive,
-        "overlay.format_toolbar.align_menu",
+        ui::snap_id!("overlay.format_toolbar.align_menu"),
         "overlay.format_toolbar",
         palette,
     );
@@ -121,7 +121,7 @@ pub(super) fn render_align_dropdown<V: OverlayHost>(
         let selected = current_align == Some(align);
         let row = toolbar_menu_row(
             format!("fmt-{id}"),
-            format_args!("overlay.format_toolbar.{id}"),
+            ui::snap_id!("overlay.format_toolbar.{id}"),
             "overlay.format_toolbar.align_menu",
             label,
             align_glyph(align, palette.icon).into_any_element(),
@@ -177,7 +177,7 @@ pub(super) fn render_highlight_dropdown<V: OverlayHost>(
         placed.rect,
         progress,
         interactive,
-        "overlay.format_toolbar.highlight_menu",
+        ui::snap_id!("overlay.format_toolbar.highlight_menu"),
         "overlay.format_toolbar",
         palette,
     );
@@ -242,7 +242,7 @@ pub(super) fn render_highlight_dropdown<V: OverlayHost>(
             };
             let row = toolbar_menu_row(
                 format!("fmt-hl-{section_id}-{}", color.id()),
-                format_args!(
+                ui::snap_id!(
                     "overlay.format_toolbar.highlight.{section_id}.{}",
                     color.id()
                 ),
@@ -287,7 +287,7 @@ pub(super) fn render_more_dropdown<V: OverlayHost>(
         placed.rect,
         progress,
         interactive,
-        "overlay.format_toolbar.more_menu",
+        ui::snap_id!("overlay.format_toolbar.more_menu"),
         "overlay.format_toolbar",
         palette,
     );
@@ -302,7 +302,7 @@ pub(super) fn render_more_dropdown<V: OverlayHost>(
     ] {
         panel = panel.child(toolbar_menu_row(
             format!("fmt-more-{id}"),
-            format_args!("overlay.format_toolbar.more.{id}"),
+            ui::snap_id!("overlay.format_toolbar.more.{id}"),
             "overlay.format_toolbar.more_menu",
             label,
             icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
@@ -317,7 +317,7 @@ pub(super) fn render_more_dropdown<V: OverlayHost>(
     panel = panel.child(menu_horizontal_separator(palette));
     panel = panel.child(toolbar_menu_row(
         "fmt-more-delete",
-        "overlay.format_toolbar.more.delete",
+        ui::snap_id!("overlay.format_toolbar.more.delete"),
         "overlay.format_toolbar.more_menu",
         "Delete",
         icon("DeleteIcon", TOOLBAR_MENU_ICON, palette.icon).into_any_element(),

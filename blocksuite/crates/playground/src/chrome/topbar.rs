@@ -224,7 +224,7 @@ impl PlaygroundView {
             );
         }
         for presence in &presences[..shown] {
-            let id = SharedString::from(format!("chrome.presence.{}", presence.client_id));
+            let id = ui::snap_id!("chrome.presence.{}", presence.client_id);
             let name = SharedString::from(presence.name.clone());
             let badge = if compact {
                 let initial: String = presence

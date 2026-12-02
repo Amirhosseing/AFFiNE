@@ -234,7 +234,7 @@ impl Overlays {
                     .justify_center()
                     .gap(px(1.0))
                     .snapshot(
-                        format_args!("overlay.format_toolbar.{}", action.id()),
+                        ui::snap_id!("overlay.format_toolbar.{}", action.id()),
                         Some("overlay.format_toolbar"),
                     )
                     .snapshot_focused(active)
@@ -331,7 +331,7 @@ impl Overlays {
                 };
                 g_inline.push(toolbar_icon_button(
                     action.id(),
-                    format_args!("overlay.format_toolbar.{}", action.id()),
+                    ui::snap_id!("overlay.format_toolbar.{}", action.id()),
                     "overlay.format_toolbar",
                     action.label(),
                     FlowRect::new(bx, btn_y, btn, btn),
@@ -378,7 +378,7 @@ impl Overlays {
                 if can_create_table {
                     g_conv.push(toolbar_icon_button(
                         FormatAction::CreateTable.id(),
-                        "overlay.format_toolbar.create_table",
+                        ui::snap_id!("overlay.format_toolbar.create_table"),
                         "overlay.format_toolbar",
                         FormatAction::CreateTable.label(),
                         FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -393,7 +393,7 @@ impl Overlays {
                 }
                 g_conv.push(toolbar_icon_button(
                     FormatAction::CreateLinkedDoc.id(),
-                    "overlay.format_toolbar.create_linked_doc",
+                    ui::snap_id!("overlay.format_toolbar.create_linked_doc"),
                     "overlay.format_toolbar",
                     FormatAction::CreateLinkedDoc.label(),
                     FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -419,7 +419,7 @@ impl Overlays {
                         more_active,
                         toolbar_icon_button(
                             FormatAction::More.id(),
-                            "overlay.format_toolbar.more",
+                            ui::snap_id!("overlay.format_toolbar.more"),
                             "overlay.format_toolbar",
                             FormatAction::More.label(),
                             FlowRect::new(cursor_x, btn_y, btn, btn),

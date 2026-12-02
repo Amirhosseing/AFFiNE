@@ -326,7 +326,7 @@ impl Overlays {
         };
         groups.push(vec![toolbar_icon_button(
             "embed-tb-caption",
-            "overlay.embed_toolbar.caption",
+            ui::snap_id!("overlay.embed_toolbar.caption"),
             "overlay.embed_toolbar",
             "Caption",
             FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -352,7 +352,7 @@ impl Overlays {
             more_open,
             toolbar_icon_button(
                 "embed-tb-more",
-                "overlay.embed_toolbar.more",
+                ui::snap_id!("overlay.embed_toolbar.more"),
                 "overlay.embed_toolbar",
                 "More",
                 FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -388,7 +388,7 @@ impl Overlays {
             rect,
             1.0,
             true,
-            format_args!("overlay.embed_toolbar"),
+            ui::snap_id!("overlay.embed_toolbar"),
             palette,
         )
         .child(
@@ -447,14 +447,14 @@ impl Overlays {
                 menu_placed.rect,
                 1.0,
                 true,
-                "overlay.embed_toolbar.view_menu",
+                ui::snap_id!("overlay.embed_toolbar.view_menu"),
                 "overlay.embed_toolbar",
                 palette,
             );
             for (suffix, label, selected, action) in rows {
                 panel = panel.child(toolbar_menu_row(
                     format!("embed-view-{suffix}"),
-                    format_args!("overlay.embed_toolbar.view.{suffix}"),
+                    ui::snap_id!("overlay.embed_toolbar.view.{suffix}"),
                     "overlay.embed_toolbar.view_menu",
                     label,
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -502,14 +502,14 @@ impl Overlays {
                 menu_placed.rect,
                 1.0,
                 true,
-                "overlay.embed_toolbar.style_menu",
+                ui::snap_id!("overlay.embed_toolbar.style_menu"),
                 "overlay.embed_toolbar",
                 palette,
             );
             for (suffix, label, style) in rows {
                 panel = panel.child(toolbar_menu_row(
                     format!("embed-style-{suffix}"),
-                    format_args!("overlay.embed_toolbar.style.{suffix}"),
+                    ui::snap_id!("overlay.embed_toolbar.style.{suffix}"),
                     "overlay.embed_toolbar.style_menu",
                     label,
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -551,7 +551,7 @@ impl Overlays {
                 menu_placed.rect,
                 1.0,
                 true,
-                "overlay.embed_toolbar.more_menu",
+                ui::snap_id!("overlay.embed_toolbar.more_menu"),
                 "overlay.embed_toolbar",
                 palette,
             );
@@ -566,7 +566,7 @@ impl Overlays {
             ] {
                 panel = panel.child(toolbar_menu_row(
                     format!("embed-more-{suffix}"),
-                    format_args!("overlay.embed_toolbar.more.{suffix}"),
+                    ui::snap_id!("overlay.embed_toolbar.more.{suffix}"),
                     "overlay.embed_toolbar.more_menu",
                     label,
                     icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
@@ -584,7 +584,7 @@ impl Overlays {
             panel = panel.child(menu_horizontal_separator(palette));
             panel = panel.child(toolbar_menu_row(
                 "embed-more-delete",
-                "overlay.embed_toolbar.more.delete",
+                ui::snap_id!("overlay.embed_toolbar.more.delete"),
                 "overlay.embed_toolbar.more_menu",
                 "Delete",
                 icon("DeleteIcon", TOOLBAR_MENU_ICON, palette.icon).into_any_element(),

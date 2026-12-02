@@ -327,7 +327,7 @@ impl PlaygroundView {
                     cx.notify();
                 }))
                 .snapshot(
-                    SharedString::from(format!("overlay.doc_panel.tab.{id}")),
+                    ui::snap_id!("overlay.doc_panel.tab.{id}"),
                     Some("overlay.doc_panel"),
                 )
                 .snapshot_focused(is_active)
@@ -375,8 +375,7 @@ impl PlaygroundView {
                         let indent = f32::from(h.level.saturating_sub(1)) * 12.0;
                         let target_id = h.block_id.clone();
                         let label = SharedString::from(h.text.clone());
-                        let snap_id =
-                            SharedString::from(format!("overlay.doc_panel.heading.{}", h.block_id));
+                        let snap_id = ui::snap_id!("overlay.doc_panel.heading.{}", h.block_id);
                         list_inner = list_inner.child(
                             div()
                                 .id(SharedString::from(format!("toc-{}", h.block_id)))
@@ -441,10 +440,8 @@ impl PlaygroundView {
                     ("Headings", stats.headings.to_string()),
                     ("References", stats.linked_docs.len().to_string()),
                 ] {
-                    let snap_id = SharedString::from(format!(
-                        "overlay.doc_panel.stat.{}",
-                        key.to_ascii_lowercase()
-                    ));
+                    let snap_id =
+                        ui::snap_id!("overlay.doc_panel.stat.{}", key.to_ascii_lowercase());
                     body = body.child(
                         div()
                             .h(px(28.0))

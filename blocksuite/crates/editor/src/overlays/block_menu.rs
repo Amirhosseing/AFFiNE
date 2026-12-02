@@ -176,7 +176,7 @@ pub(super) fn render_block_menu<V: OverlayHost>(
 
     let make_row = |idx: usize,
                     id: &'static str,
-                    snap_id: &'static str,
+                    snap_id: ui::SnapshotId,
                     label: &'static str,
                     icon_name: &'static str,
                     icon_turn: f32,
@@ -348,7 +348,7 @@ pub(super) fn render_block_menu<V: OverlayHost>(
         .child(make_row(
             0,
             "blk-move-up",
-            "overlay.block_menu.move_up",
+            ui::snap_id!("overlay.block_menu.move_up"),
             "Move Up",
             "ToggleDownIcon",
             std::f32::consts::PI,
@@ -360,7 +360,7 @@ pub(super) fn render_block_menu<V: OverlayHost>(
         .child(make_row(
             1,
             "blk-move-down",
-            "overlay.block_menu.move_down",
+            ui::snap_id!("overlay.block_menu.move_down"),
             "Move Down",
             "ToggleDownIcon",
             0.0,
@@ -372,7 +372,7 @@ pub(super) fn render_block_menu<V: OverlayHost>(
         .child(make_row(
             2,
             "blk-duplicate",
-            "overlay.block_menu.duplicate",
+            ui::snap_id!("overlay.block_menu.duplicate"),
             "Duplicate",
             "DuplicateIcon",
             0.0,
@@ -384,7 +384,7 @@ pub(super) fn render_block_menu<V: OverlayHost>(
         .child(make_row(
             3,
             "blk-copy",
-            "overlay.block_menu.copy",
+            ui::snap_id!("overlay.block_menu.copy"),
             "Copy",
             "CopyIcon",
             0.0,
@@ -397,7 +397,7 @@ pub(super) fn render_block_menu<V: OverlayHost>(
         .child(make_row(
             4,
             "blk-delete",
-            "overlay.block_menu.delete",
+            ui::snap_id!("overlay.block_menu.delete"),
             "Delete",
             "DeleteIcon",
             0.0,
@@ -450,7 +450,7 @@ pub(super) fn render_block_menu<V: OverlayHost>(
                     }
                 }))
                 .snapshot(
-                    SharedString::from(format!("overlay.block_menu.turn_into.{}", item.id)),
+                    ui::snap_id!("overlay.block_menu.turn_into.{}", item.id),
                     Some("overlay.block_menu.turn_into_menu"),
                 )
                 .snapshot_text(item.title)

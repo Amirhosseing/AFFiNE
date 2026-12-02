@@ -18,7 +18,7 @@ pub use icons::{ChromeIcon, chrome_icon, duotone_text_badge};
 
 use ui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, SharedString, Stateful, div, prelude::*, px,
+    MouseMoveEvent, ParentElement, SharedString, SnapshotId, Stateful, div, prelude::*, px,
 };
 
 use crate::{
@@ -371,7 +371,7 @@ pub fn append_toolbar_groups<P: ParentElement>(
 #[allow(clippy::too_many_arguments)]
 pub fn toolbar_icon_button<V: OverlayHost>(
     id: impl Into<SharedString>,
-    snap_id: impl Into<SharedString>,
+    snap_id: SnapshotId,
     snap_parent: &'static str,
     tooltip: &'static str,
     anchor_screen: FlowRect,
@@ -512,7 +512,7 @@ impl Overlays {
 #[allow(clippy::too_many_arguments)]
 pub fn toolbar_menu_row<V: OverlayHost>(
     id: impl Into<SharedString>,
-    snap_id: impl Into<SharedString>,
+    snap_id: SnapshotId,
     snap_parent: &'static str,
     label: impl Into<SharedString>,
     leading: AnyElement,

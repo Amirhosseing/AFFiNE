@@ -2,12 +2,13 @@
 // @ts-check
 
 /**
- * Verifies that production `playground_bg.wasm` contains zero harness snapshot
- * ID prefixes in WebAssembly Section 11 (Data).
+ * Verifies that production Wasm bundles (`playground_bg.wasm`,
+ * `affine_desktop_bg.wasm`) contain zero harness snapshot ID prefixes in
+ * WebAssembly Section 11 (Data).
  *
  * Modes:
  *   node scripts/check-snapshot-prefixes.mjs --source-only
- *   node scripts/check-snapshot-prefixes.mjs <path/to/playground_bg.wasm>
+ *   node scripts/check-snapshot-prefixes.mjs <path/to/bundle_bg.wasm>...
  */
 
 import { createHash } from 'node:crypto';
@@ -40,7 +41,7 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'overlay.embed_toolbar',
   'overlay.format_toolbar.',
   'overlay.image_toolbar.',
-  'overlay.link_popup.',
+  'overlay.link_popup',
   'overlay.callout_toolbar',
   'overlay.callout_icon_picker.',
   'overlay.table_toolbar.axis_menu',
@@ -55,6 +56,14 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'edgeless.mindmap.toggle.',
   'edgeless.handle.rotate_',
   'edgeless.selection_box',
+  'edgeless.remote_cursor.',
+  'edgeless.remote_selection.',
+  'chrome.presence.',
+  'overlay.context_menu.',
+  'overlay.block_menu.',
+  'overlay.image_lightbox.',
+  'overlay.doc_panel.',
+  'overlay.database_record_sheet.',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);
@@ -549,13 +558,12 @@ export function scanWasmDataPrefixes(bytes, prefixes = ZERO_IN_PRODUCTION) {
  * @param {string[]} argv
  */
 function main(argv) {
-  if (argv.length !== 1) {
+  if (argv.length === 0 || (argv.includes('--source-only') && argv.length !== 1)) {
     throw new Error(
-      'Usage: node scripts/check-snapshot-prefixes.mjs --source-only | <path/to/playground_bg.wasm>'
+      'Usage: node scripts/check-snapshot-prefixes.mjs --source-only | <path/to/bundle_bg.wasm>...'
     );
   }
 
-  const arg = argv[0];
   const sourceResult = verifySourcePrefixes();
   if (!sourceResult.ok) {
     throw new Error(
@@ -563,32 +571,36 @@ function main(argv) {
     );
   }
 
-  if (arg === '--source-only') {
+  if (argv[0] === '--source-only') {
     console.log(
       `Snapshot prefix source liveness check passed (${ZERO_IN_PRODUCTION.length}/${ZERO_IN_PRODUCTION.length} prefixes found across ${sourceResult.scannedFiles} Rust files).`
     );
     return;
   }
 
-  const wasmPath = resolve(arg);
-  const wasmBytes = readFileSync(wasmPath);
-  const scan = scanWasmDataPrefixes(wasmBytes);
-
-  if (!scan.ok) {
-    const lines = [
-      `Forbidden snapshot prefixes found in Wasm Section 11 (Data): ${wasmPath}`,
-      `SHA-256: ${scan.sha256}`,
-      ...scan.hits.map(
-        hit =>
-          `  - ${hit.prefix}: count=${hit.count}, first_segment=${hit.firstSegment}, first_offset=${hit.firstOffset}`
-      ),
-    ];
-    throw new Error(lines.join('\n'));
+  /** @type {string[]} */
+  const failures = [];
+  for (const arg of argv) {
+    const wasmPath = resolve(arg);
+    const scan = scanWasmDataPrefixes(readFileSync(wasmPath));
+    if (!scan.ok) {
+      failures.push(
+        `Forbidden snapshot prefixes found in Wasm Section 11 (Data): ${wasmPath}`,
+        `SHA-256: ${scan.sha256}`,
+        ...scan.hits.map(
+          hit =>
+            `  - ${hit.prefix}: count=${hit.count}, first_segment=${hit.firstSegment}, first_offset=${hit.firstOffset}`
+        )
+      );
+      continue;
+    }
+    console.log(
+      `Wasm Section 11 snapshot prefix gate passed for ${wasmPath} (${ZERO_IN_PRODUCTION.length}/${ZERO_IN_PRODUCTION.length} prefixes at 0, ${scan.segmentCount} segments, ${scan.totalDataBytes} data bytes, sha256=${scan.sha256}).`
+    );
   }
-
-  console.log(
-    `Wasm Section 11 snapshot prefix gate passed (${ZERO_IN_PRODUCTION.length}/${ZERO_IN_PRODUCTION.length} prefixes at 0, ${scan.segmentCount} segments, ${scan.totalDataBytes} data bytes, sha256=${scan.sha256}).`
-  );
+  if (failures.length > 0) {
+    throw new Error(failures.join('\n'));
+  }
 }
 
 const isMain =

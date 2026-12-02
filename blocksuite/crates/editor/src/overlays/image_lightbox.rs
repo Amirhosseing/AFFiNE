@@ -5,7 +5,7 @@
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
     AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PinchEvent, ScrollDelta, ScrollEvent, SharedString, div, img, prelude::*, px,
+    MouseUpEvent, PinchEvent, ScrollDelta, ScrollEvent, div, img, prelude::*, px,
 };
 
 use crate::{
@@ -177,7 +177,7 @@ impl Overlays {
         let pct_label = format!("{}%", (zoom * 100.0).round() as i32);
 
         let make_ctrl = |id: &'static str,
-                         snap_suffix: &'static str,
+                         snap_id: ui::SnapshotId,
                          label: String,
                          ev: OverlayEvent,
                          cx: &mut Context<V>| {
@@ -194,10 +194,7 @@ impl Overlays {
                 .text_size(px(TYPOGRAPHY.font_xs_px))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
-                .snapshot(
-                    SharedString::from(format!("overlay.image_lightbox.{snap_suffix}")),
-                    Some("overlay.image_lightbox"),
-                )
+                .snapshot(snap_id, Some("overlay.image_lightbox"))
                 .snapshot_text(label.clone())
                 .child(label);
             if interactive {
@@ -224,21 +221,21 @@ impl Overlays {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(make_ctrl(
                 "lightbox-zoom-out",
-                "zoom_out",
+                ui::snap_id!("overlay.image_lightbox.zoom_out"),
                 "\u{2212}".into(),
                 OverlayEvent::ImageLightboxZoom(-0.25),
                 cx,
             ))
             .child(make_ctrl(
                 "lightbox-zoom-reset",
-                "zoom_reset",
+                ui::snap_id!("overlay.image_lightbox.zoom_reset"),
                 pct_label,
                 OverlayEvent::ImageLightboxZoom(0.0),
                 cx,
             ))
             .child(make_ctrl(
                 "lightbox-zoom-in",
-                "zoom_in",
+                ui::snap_id!("overlay.image_lightbox.zoom_in"),
                 "+".into(),
                 OverlayEvent::ImageLightboxZoom(0.25),
                 cx,

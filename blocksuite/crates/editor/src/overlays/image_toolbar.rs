@@ -230,7 +230,7 @@ impl Overlays {
                     if fully_visible {
                         el = el
                             .snapshot(
-                                format_args!("overlay.image_toolbar.{id_suffix}"),
+                                ui::snap_id!("overlay.image_toolbar.{id_suffix}"),
                                 Some("overlay.image_toolbar"),
                             )
                             .snapshot_focused(active);
@@ -406,7 +406,7 @@ impl Overlays {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(emit(cx, move |_: &ClickEvent| event.clone()))
                 .snapshot(
-                    format_args!("overlay.image_toolbar.{id_suffix}"),
+                    ui::snap_id!("overlay.image_toolbar.{id_suffix}"),
                     Some("overlay.image_toolbar"),
                 )
                 .snapshot_focused(active)
@@ -527,7 +527,7 @@ impl Overlays {
                 placed.rect,
                 1.0,
                 true,
-                "overlay.image_toolbar.more_menu",
+                ui::snap_id!("overlay.image_toolbar.more_menu"),
                 "overlay.image_toolbar",
                 palette,
             );
@@ -542,7 +542,7 @@ impl Overlays {
             ] {
                 panel = panel.child(toolbar_menu_row(
                     format!("img-more-{suffix}"),
-                    format_args!("overlay.image_toolbar.{suffix}"),
+                    ui::snap_id!("overlay.image_toolbar.{suffix}"),
                     "overlay.image_toolbar.more_menu",
                     label,
                     icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
@@ -561,7 +561,7 @@ impl Overlays {
                 panel = panel.child(menu_horizontal_separator(palette));
                 panel = panel.child(toolbar_menu_row(
                     "img-more-card-view",
-                    "overlay.image_toolbar.card_view",
+                    ui::snap_id!("overlay.image_toolbar.card_view"),
                     "overlay.image_toolbar.more_menu",
                     "Turn into card view",
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -579,7 +579,7 @@ impl Overlays {
             panel = panel.child(menu_horizontal_separator(palette));
             panel = panel.child(toolbar_menu_row(
                 "img-more-delete",
-                "overlay.image_toolbar.delete",
+                ui::snap_id!("overlay.image_toolbar.delete"),
                 "overlay.image_toolbar.more_menu",
                 "Delete",
                 icon("DeleteIcon", TOOLBAR_MENU_ICON, palette.icon).into_any_element(),

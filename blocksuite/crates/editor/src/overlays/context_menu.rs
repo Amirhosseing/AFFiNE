@@ -215,7 +215,7 @@ pub(super) fn render_context_menu<V: OverlayHost>(
     let selected_idx = menu.selected;
     let make_row = |idx: usize,
                     id: &'static str,
-                    snap_id: &'static str,
+                    snap_id: ui::SnapshotId,
                     label: &'static str,
                     shortcut: Option<&'static str>,
                     icon_name: Option<&'static str>,
@@ -313,7 +313,7 @@ pub(super) fn render_context_menu<V: OverlayHost>(
         .child(make_row(
             0,
             "ctx-copy",
-            "overlay.context_menu.copy",
+            ui::snap_id!("overlay.context_menu.copy"),
             "Copy",
             Some("Ctrl/Cmd+C"),
             Some("CopyIcon"),
@@ -324,7 +324,7 @@ pub(super) fn render_context_menu<V: OverlayHost>(
         .child(make_row(
             1,
             "ctx-cut",
-            "overlay.context_menu.cut",
+            ui::snap_id!("overlay.context_menu.cut"),
             "Cut",
             Some("Ctrl/Cmd+X"),
             None,
@@ -335,7 +335,7 @@ pub(super) fn render_context_menu<V: OverlayHost>(
         .child(make_row(
             2,
             "ctx-paste",
-            "overlay.context_menu.paste",
+            ui::snap_id!("overlay.context_menu.paste"),
             "Paste",
             Some("Ctrl/Cmd+V"),
             None,
@@ -350,7 +350,7 @@ pub(super) fn render_context_menu<V: OverlayHost>(
             .child(make_row(
                 3,
                 "ctx-open-link",
-                "overlay.context_menu.open_link",
+                ui::snap_id!("overlay.context_menu.open_link"),
                 "Open Link",
                 None,
                 Some("LinkIcon"),
@@ -361,7 +361,7 @@ pub(super) fn render_context_menu<V: OverlayHost>(
             .child(make_row(
                 4,
                 "ctx-copy-link",
-                "overlay.context_menu.copy_link",
+                ui::snap_id!("overlay.context_menu.copy_link"),
                 "Copy Link",
                 None,
                 Some("CopyIcon"),

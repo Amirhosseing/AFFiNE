@@ -293,7 +293,7 @@ impl Overlays {
 
         let cap_btn = toolbar_icon_button(
             "bm-tb-caption",
-            "overlay.bookmark_toolbar.caption",
+            ui::snap_id!("overlay.bookmark_toolbar.caption"),
             "overlay.bookmark_toolbar",
             "Caption",
             FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -319,7 +319,7 @@ impl Overlays {
             more_open,
             toolbar_icon_button(
                 "bm-tb-more",
-                "overlay.bookmark_toolbar.more",
+                ui::snap_id!("overlay.bookmark_toolbar.more"),
                 "overlay.bookmark_toolbar",
                 "More",
                 FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -340,7 +340,7 @@ impl Overlays {
                 rect,
                 1.0,
                 true,
-                format_args!("overlay.bookmark_toolbar"),
+                ui::snap_id!("overlay.bookmark_toolbar"),
                 palette,
             )
             .child(
@@ -399,7 +399,7 @@ impl Overlays {
                 menu_placed.rect,
                 1.0,
                 true,
-                "overlay.bookmark_toolbar.view_menu",
+                ui::snap_id!("overlay.bookmark_toolbar.view_menu"),
                 "overlay.bookmark_toolbar",
                 palette,
             );
@@ -415,7 +415,7 @@ impl Overlays {
                 };
                 panel = panel.child(toolbar_menu_row(
                     format!("bm-view-{suffix}"),
-                    format_args!("overlay.bookmark_toolbar.{suffix}"),
+                    ui::snap_id!("overlay.bookmark_toolbar.{suffix}"),
                     "overlay.bookmark_toolbar.view_menu",
                     label,
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -460,14 +460,14 @@ impl Overlays {
                 menu_placed.rect,
                 1.0,
                 true,
-                "overlay.bookmark_toolbar.style_menu",
+                ui::snap_id!("overlay.bookmark_toolbar.style_menu"),
                 "overlay.bookmark_toolbar",
                 palette,
             );
             for (suffix, label, style) in rows {
                 panel = panel.child(toolbar_menu_row(
                     format!("bm-style-{suffix}"),
-                    format_args!("overlay.bookmark_toolbar.style.{suffix}"),
+                    ui::snap_id!("overlay.bookmark_toolbar.style.{suffix}"),
                     "overlay.bookmark_toolbar.style_menu",
                     label,
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -509,7 +509,7 @@ impl Overlays {
                 menu_placed.rect,
                 1.0,
                 true,
-                "overlay.bookmark_toolbar.more_menu",
+                ui::snap_id!("overlay.bookmark_toolbar.more_menu"),
                 "overlay.bookmark_toolbar",
                 palette,
             );
@@ -524,7 +524,7 @@ impl Overlays {
             ] {
                 panel = panel.child(toolbar_menu_row(
                     format!("bm-more-{suffix}"),
-                    format_args!("overlay.bookmark_toolbar.{suffix}"),
+                    ui::snap_id!("overlay.bookmark_toolbar.{suffix}"),
                     "overlay.bookmark_toolbar.more_menu",
                     label,
                     icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
@@ -542,7 +542,7 @@ impl Overlays {
             panel = panel.child(menu_horizontal_separator(palette));
             panel = panel.child(toolbar_menu_row(
                 "bm-more-delete",
-                "overlay.bookmark_toolbar.delete",
+                ui::snap_id!("overlay.bookmark_toolbar.delete"),
                 "overlay.bookmark_toolbar.more_menu",
                 "Delete",
                 icon("DeleteIcon", TOOLBAR_MENU_ICON, palette.icon).into_any_element(),

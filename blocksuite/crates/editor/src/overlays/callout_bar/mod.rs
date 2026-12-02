@@ -308,7 +308,7 @@ impl Overlays {
                         if fully_visible {
                             el = el
                                 .snapshot(
-                                    format_args!("overlay.callout_toolbar.bg.{name}"),
+                                    ui::snap_id!("overlay.callout_toolbar.bg.{name}"),
                                     Some("overlay.callout_toolbar"),
                                 )
                                 .snapshot_focused(selected)
@@ -498,7 +498,7 @@ impl Overlays {
                 more_open,
                 toolbar_icon_button(
                     "callout-tb-more",
-                    "overlay.callout_toolbar.more",
+                    ui::snap_id!("overlay.callout_toolbar.more"),
                     "overlay.callout_toolbar",
                     "More",
                     FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -519,7 +519,7 @@ impl Overlays {
                     rect,
                     1.0,
                     true,
-                    format_args!("overlay.callout_toolbar"),
+                    ui::snap_id!("overlay.callout_toolbar"),
                     palette,
                 )
                 .child(
@@ -559,7 +559,7 @@ impl Overlays {
                     placed.rect,
                     1.0,
                     true,
-                    "overlay.callout_toolbar.color_menu",
+                    ui::snap_id!("overlay.callout_toolbar.color_menu"),
                     "overlay.callout_toolbar",
                     palette,
                 )
@@ -592,7 +592,7 @@ impl Overlays {
                     };
                     panel = panel.child(toolbar_menu_row(
                         format!("callout-bg-{name}"),
-                        format_args!("overlay.callout_toolbar.bg.{name}"),
+                        ui::snap_id!("overlay.callout_toolbar.bg.{name}"),
                         "overlay.callout_toolbar.color_menu",
                         SharedString::from(label),
                         duotone_text_badge(palette.text_primary, fill, border),
@@ -633,13 +633,13 @@ impl Overlays {
                     placed.rect,
                     1.0,
                     true,
-                    "overlay.callout_toolbar.more_menu",
+                    ui::snap_id!("overlay.callout_toolbar.more_menu"),
                     "overlay.callout_toolbar",
                     palette,
                 )
                 .child(toolbar_menu_row(
                     "callout-tb-delete",
-                    "overlay.callout_toolbar.delete",
+                    ui::snap_id!("overlay.callout_toolbar.delete"),
                     "overlay.callout_toolbar.more_menu",
                     "Delete",
                     icon("DeleteIcon", TOOLBAR_MENU_ICON, palette.icon).into_any_element(),

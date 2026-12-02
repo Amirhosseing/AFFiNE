@@ -366,7 +366,7 @@ impl Overlays {
         if scene.page_readonly {
             groups.push(vec![toolbar_icon_button(
                 "link-popup-copy",
-                "overlay.link_popup.copy",
+                ui::snap_id!("overlay.link_popup.copy"),
                 "overlay.link_popup",
                 "Copy link",
                 FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -380,7 +380,7 @@ impl Overlays {
         } else {
             let mut g_actions = vec![toolbar_icon_button(
                 "link-popup-copy",
-                "overlay.link_popup.copy",
+                ui::snap_id!("overlay.link_popup.copy"),
                 "overlay.link_popup",
                 "Copy link",
                 FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -395,7 +395,7 @@ impl Overlays {
             if is_ref {
                 g_actions.push(toolbar_icon_button(
                     "link-popup-alias",
-                    "overlay.link_popup.alias",
+                    ui::snap_id!("overlay.link_popup.alias"),
                     "overlay.link_popup",
                     "Edit Alias",
                     FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -409,7 +409,7 @@ impl Overlays {
             } else {
                 g_actions.push(toolbar_icon_button(
                     "link-popup-edit",
-                    "overlay.link_popup.edit",
+                    ui::snap_id!("overlay.link_popup.edit"),
                     "overlay.link_popup",
                     "Edit Description",
                     FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -474,7 +474,7 @@ impl Overlays {
                 more_open,
                 toolbar_icon_button(
                     "link-popup-more",
-                    "overlay.link_popup.more",
+                    ui::snap_id!("overlay.link_popup.more"),
                     "overlay.link_popup",
                     "More",
                     FlowRect::new(cursor_x, btn_y, btn, btn),
@@ -531,7 +531,7 @@ impl Overlays {
                 menu_placed.rect,
                 progress,
                 interactive,
-                "overlay.link_popup.view_menu",
+                ui::snap_id!("overlay.link_popup.view_menu"),
                 "overlay.link_popup",
                 palette,
             );
@@ -542,7 +542,7 @@ impl Overlays {
                 };
                 panel = panel.child(toolbar_menu_row(
                     format!("link-popup-view-{suffix}"),
-                    format_args!("overlay.link_popup.{suffix}"),
+                    ui::snap_id!("overlay.link_popup.{suffix}"),
                     "overlay.link_popup.view_menu",
                     label,
                     chrome_icon(ChromeIcon::Bookmark, TOOLBAR_MENU_ICON, palette.icon),
@@ -580,13 +580,13 @@ impl Overlays {
                 menu_placed.rect,
                 progress,
                 interactive,
-                "overlay.link_popup.more_menu",
+                ui::snap_id!("overlay.link_popup.more_menu"),
                 "overlay.link_popup",
                 palette,
             )
             .child(toolbar_menu_row(
                 "link-popup-unlink",
-                "overlay.link_popup.unlink",
+                ui::snap_id!("overlay.link_popup.unlink"),
                 "overlay.link_popup.more_menu",
                 unlink_label,
                 if is_ref {
@@ -625,7 +625,7 @@ impl Overlays {
             placed_rect,
             progress,
             interactive,
-            "overlay.link_popup",
+            ui::snap_id!("overlay.link_popup"),
             palette,
         )
         .child(self.toolbar_bounds.measure("link", view_open || more_open))

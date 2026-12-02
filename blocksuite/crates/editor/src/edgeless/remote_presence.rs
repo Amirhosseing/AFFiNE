@@ -2,8 +2,8 @@
 //! real-time mouse arrow cursor, colored name pill, and `3px` colored selection outlines.
 
 use ui::{
-    AnyElement, BorderStyle, Bounds, Corners, Edges, FontWeight, Hsla, PathBuilder, SharedString,
-    canvas, div, point, prelude::*, px,
+    AnyElement, BorderStyle, Bounds, Corners, Edges, FontWeight, Hsla, PathBuilder, canvas, div,
+    point, prelude::*, px,
 };
 
 use crate::theme::TYPOGRAPHY;
@@ -52,10 +52,7 @@ pub fn build_remote_presence_overlay(
                 continue;
             }
             let peer_color = peer.color;
-            let snap_id = SharedString::from(format!(
-                "edgeless.remote_selection.{}.{}",
-                peer.client_id, sel_id
-            ));
+            let snap_id = ui::snap_id!("edgeless.remote_selection.{}.{}", peer.client_id, sel_id);
             let fully_inside =
                 x >= 0.0 && y >= 0.0 && x + w <= viewport_width && y + h <= viewport_height;
             let mut outline = div()
@@ -123,7 +120,7 @@ pub fn build_remote_presence_overlay(
             } else {
                 peer.name.clone()
             };
-            let snap_id = SharedString::from(format!("edgeless.remote_cursor.{}", peer.client_id));
+            let snap_id = ui::snap_id!("edgeless.remote_cursor.{}", peer.client_id);
             let fully_inside = cx >= 0.0
                 && cy >= 0.0
                 && cx + 96.0 <= viewport_width
