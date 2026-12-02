@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use blocksuite_playground_doc::read::{BlockContent, BlockNode, NoteDisplayMode, PageSnapshot};
@@ -128,6 +128,88 @@ pub struct EdgelessCanvasState {
     note_database_rev: Option<(String, u64)>,
     /// Number of block bodies laid out during the most recent Edgeless frame.
     pub last_frame_relayouts: u64,
+    /// Notes and synced-doc embeds that can carry a header, indexed per page snapshot.
+    pub note_headers: NoteHeaderIndexCache,
+}
+
+/// A root Note that can carry a header: its position in `root.children` and its id hash.
+#[derive(Clone, Copy)]
+pub struct NoteHeaderEntry {
+    pub child_index: usize,
+    pub id_hash: u64,
+}
+
+/// A surface `embed-synced-doc` block: the page it shows and its id hash.
+pub struct EmbedHeaderEntry {
+    pub target_page_id: String,
+    pub id_hash: u64,
+}
+
+/// Header index of one page snapshot. `sync` rebuilds it only when the document epoch, the
+/// page, the document revision, or the snapshot allocation changes. The held `Weak` keeps the
+/// allocation alive, so a later snapshot can never reuse the address of the indexed one.
+#[derive(Default)]
+pub struct NoteHeaderIndexCache {
+    source: Option<(u64, String, u64, Weak<PageSnapshot>)>,
+    notes: HashMap<String, NoteHeaderEntry>,
+    surface_embeds: HashMap<String, EmbedHeaderEntry>,
+}
+
+impl NoteHeaderIndexCache {
+    pub fn sync(&mut self, doc_epoch: u64, page_id: &str, doc_rev: u64, snap: &Rc<PageSnapshot>) {
+        if let Some((epoch, page, rev, weak)) = &self.source
+            && (*epoch, page.as_str(), *rev) == (doc_epoch, page_id, doc_rev)
+            && std::ptr::eq(weak.as_ptr(), Rc::as_ptr(snap))
+        {
+            return;
+        }
+        self.notes.clear();
+        self.surface_embeds.clear();
+        for (child_index, node) in snap.root.iter().flat_map(|r| r.children.iter().enumerate()) {
+            match &node.content {
+                BlockContent::Note { .. } => {
+                    let id_hash = fnv1a_64(&node.id);
+                    let entry = NoteHeaderEntry {
+                        child_index,
+                        id_hash,
+                    };
+                    self.notes.insert(node.id.clone(), entry);
+                }
+                BlockContent::Surface { .. } => {
+                    for child in &node.children {
+                        if let BlockContent::EmbedSyncedDoc { page_id, .. } = &child.content {
+                            let entry = EmbedHeaderEntry {
+                                target_page_id: page_id.clone(),
+                                id_hash: fnv1a_64(&child.id),
+                            };
+                            self.surface_embeds.insert(child.id.clone(), entry);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.source = Some((doc_epoch, page_id.to_owned(), doc_rev, Rc::downgrade(snap)));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.surface_embeds.is_empty()
+    }
+
+    pub fn note(&self, id: &str) -> Option<NoteHeaderEntry> {
+        self.notes.get(id).copied()
+    }
+
+    pub fn surface_embed(&self, id: &str) -> Option<&EmbedHeaderEntry> {
+        self.surface_embeds.get(id)
+    }
+}
+
+/// 64-bit FNV-1a hash, stable across runs and targets.
+fn fnv1a_64(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 pub(super) fn is_spatial_surface_block(node: &BlockNode) -> bool {
@@ -818,5 +900,68 @@ mod tests {
         assert_eq!(bounds.y, 100.0);
         assert_eq!(bounds.right(), 760.0);
         assert_eq!(bounds.bottom(), 440.0);
+    }
+
+    #[test]
+    fn note_header_index_rebuilds_only_for_a_new_epoch_page_revision_or_snapshot() {
+        let snap_with = |note_id: &str| {
+            let note = BlockNode {
+                id: note_id.into(),
+                flavour: "affine:note".into(),
+                version: Some(1),
+                props: BTreeMap::new(),
+                content: BlockContent::Note {
+                    display_mode: NoteDisplayMode::Both,
+                    xywh: "[0,0,100,100]".into(),
+                    background: JsonValue::Null,
+                    hidden: false,
+                },
+                children: Vec::new(),
+            };
+            Rc::new(PageSnapshot {
+                doc_id: "doc".into(),
+                root: Some(BlockNode {
+                    id: "root".into(),
+                    flavour: "affine:page".into(),
+                    version: Some(2),
+                    props: BTreeMap::new(),
+                    content: BlockContent::Page {
+                        title: blocksuite_playground_doc::read::RichText::default(),
+                    },
+                    children: vec![note],
+                }),
+                detached: Vec::new(),
+            })
+        };
+        let first = snap_with("a");
+        let other = snap_with("b");
+        // (epoch, page, revision, snapshot, indexed note, index kept)
+        let steps: [(u64, &str, u64, &Rc<PageSnapshot>, &str, bool); 6] = [
+            (0, "p", 1, &first, "a", false),
+            (0, "p", 1, &first, "a", true),
+            // Another allocation under the same epoch, page, and revision rebuilds it.
+            (0, "p", 1, &other, "b", false),
+            (1, "p", 1, &other, "b", false),
+            (1, "q", 1, &other, "b", false),
+            (1, "q", 2, &other, "b", false),
+        ];
+        let mut cache = NoteHeaderIndexCache::default();
+        let marker = NoteHeaderEntry {
+            child_index: usize::MAX,
+            id_hash: 0,
+        };
+        for (step, (epoch, page, rev, snap, note, kept)) in steps.into_iter().enumerate() {
+            cache.notes.insert("marker".into(), marker);
+            cache.sync(epoch, page, rev, snap);
+            assert_eq!(cache.note("marker").is_some(), kept, "step {step}");
+            let entry = cache
+                .note(note)
+                .unwrap_or_else(|| panic!("step {step}: {note}"));
+            assert_eq!(entry.child_index, 0, "step {step}");
+            assert_eq!(entry.id_hash, fnv1a_64(note), "step {step}");
+            assert!(cache.surface_embed(note).is_none(), "step {step}");
+        }
+        assert_eq!(fnv1a_64(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64("a"), 0xaf63_dc4c_8601_ec8c);
     }
 }

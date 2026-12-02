@@ -363,16 +363,90 @@ for view_dir in "$EDITOR_DIR" "$PLAYGROUND_DIR" "$DESKTOP_DIR" "$MOBILE_DIR"; do
   if grep -rn 'is_headless' "$view_dir/src" 2>/dev/null; then
     fail "is_headless branches are forbidden in $view_dir/src"
   fi
-  TESTER_CFG_HITS=$(
-    grep -rnE '#\[cfg\((any\(test|feature\s*=\s*"harness")' "$view_dir/src" 2>/dev/null \
-      | grep -Ev "^$view_dir/src/(bin/|rich_text/mod\.rs:)" \
-      || true
-  )
-  if [ -n "$TESTER_CFG_HITS" ]; then
-    echo "$TESTER_CFG_HITS" >&2
-    fail "Inline harness/test cfg branches are forbidden in shipping $view_dir/src modules"
-  fi
 done
+VIEW_DIRS="$EDITOR_DIR $PLAYGROUND_DIR $DESKTOP_DIR $MOBILE_DIR" python3 - <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+# A tester branch is a `#[cfg(...)]` attribute or a `cfg!(...)` macro whose predicate names the
+# `harness` feature, an `any(...)` that admits `test` beside other builds, or (for `cfg!`, which is
+# a value in shipping code) any `test` predicate. A `#[cfg(...)]` on a `mod name;` line only
+# selects which files compile, so `any(..., test)` stays allowed there.
+CFG_START = re.compile(r"#\[cfg\(|\bcfg!\(")
+HARNESS = re.compile(r'feature\s*=\s*"harness"')
+TEST = re.compile(r"\btest\b")
+MOD_DECL = re.compile(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;")
+
+def strip_test_mods_and_comments(src: str) -> str:
+    """Blank `#[cfg(test)] mod <name> { ... }` blocks and `//` comments, keeping line numbers."""
+    lines = src.splitlines()
+    out = []
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if s == "#[cfg(test)]" and i + 1 < len(lines) and re.match(r"^(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", lines[i + 1].strip()):
+            out.append("")
+            i += 1
+            depth = 0
+            started = False
+            while i < len(lines):
+                line = lines[i]
+                started |= "{" in line
+                depth += line.count("{") - line.count("}")
+                out.append("")
+                i += 1
+                if started and depth <= 0:
+                    break
+            continue
+        out.append(re.sub(r"//.*", "", lines[i]))
+        i += 1
+    return "\n".join(out)
+
+def predicate(text: str, open_at: int) -> tuple[str, int]:
+    depth = 0
+    for j in range(open_at, len(text)):
+        if text[j] == "(":
+            depth += 1
+        elif text[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return " ".join(text[open_at + 1 : j].split()), j
+    return " ".join(text[open_at + 1 :].split()), len(text)
+
+def is_tester(pred: str, is_macro: bool) -> bool:
+    if HARNESS.search(pred):
+        return True
+    if is_macro:
+        return bool(TEST.search(pred))
+    return pred.startswith("any(") and bool(TEST.search(pred))
+
+hits = []
+for view_dir in os.environ["VIEW_DIRS"].split():
+    src_dir = Path(view_dir) / "src"
+    if not src_dir.is_dir():
+        continue
+    for path in sorted(src_dir.rglob("*.rs")):
+        rel = path.relative_to(src_dir).as_posix()
+        if rel.startswith("bin/") or rel == "rich_text/mod.rs":
+            continue
+        text = strip_test_mods_and_comments(path.read_text(encoding="utf-8"))
+        for m in CFG_START.finditer(text):
+            is_macro = m.group(0).startswith("cfg!")
+            pred, end = predicate(text, m.end() - 1)
+            if not is_tester(pred, is_macro):
+                continue
+            if not is_macro and MOD_DECL.match(text, end + 2):
+                continue
+            line = text.count("\n", 0, m.start()) + 1
+            hits.append(f"{path}:{line}: {m.group(0)}{pred})")
+
+if hits:
+    print("\n".join(hits), file=sys.stderr)
+    print("ERROR: Inline harness/test cfg branches are forbidden in shipping view modules", file=sys.stderr)
+    sys.exit(1)
+PY
 
 echo "==> Checking TOPBAR_HEIGHT single-source check in blocksuite/crates/playground/src"
 PLAYGROUND_DIR="$PLAYGROUND_DIR" python3 - <<'PY'

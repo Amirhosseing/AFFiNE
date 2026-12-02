@@ -1,6 +1,6 @@
 //! Note header interactions, collapse and expand mutations, lock guards, and Page navigation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use blocksuite_playground_doc::read::{BlockContent, BlockNode, PageSnapshot, SurfaceElementKind};
 use ui::{Context, Window};
@@ -19,6 +19,8 @@ enum NoteCollapseMode {
     ExpandForEdit,
 }
 
+/// Reads the lock of a Note from the current snapshot: its own `lockedBySelf` flag or the flag
+/// of any Group above it, across every Surface in the tree. A Group cycle ends the walk.
 fn snapshot_note_is_locked(snap: &PageSnapshot, note_id: &str) -> bool {
     let Some(root) = snap.root.as_ref() else {
         return false;
@@ -42,16 +44,14 @@ fn snapshot_note_is_locked(snap: &PageSnapshot, note_id: &str) -> bool {
             }
         }
     }
+    let mut visited = HashSet::new();
     let mut cur = note_id;
-    for _ in 0..16 {
-        let Some(&(gid, locked)) = parent_group.get(cur) else {
-            break;
-        };
+    while let Some(&(gid, locked)) = parent_group.get(cur) {
         if locked {
             return true;
         }
-        if gid == cur {
-            break;
+        if !visited.insert(gid) {
+            return false;
         }
         cur = gid;
     }
@@ -61,16 +61,12 @@ fn snapshot_note_is_locked(snap: &PageSnapshot, note_id: &str) -> bool {
 impl PlaygroundView {
     pub(crate) const PAGE_NOTE_HEADER_HEIGHT: f32 = TITLE_ONLY_COLLAPSED_HEIGHT as f32;
 
+    /// Lock state at write time. A collaborator can lock or unlock the Note or a parent Group
+    /// after the last paint, so this reads the current snapshot and never the painted items.
     pub(crate) fn is_note_locked(&self, note_id: &str) -> bool {
-        self.edgeless
-            .authoring
-            .painted_items
-            .iter()
-            .any(|i| i.id == note_id && i.locked)
-            || self
-                .snapshot
-                .as_deref()
-                .is_some_and(|snap| snapshot_note_is_locked(snap, note_id))
+        self.snapshot
+            .as_deref()
+            .is_some_and(|snap| snapshot_note_is_locked(snap, note_id))
     }
 
     pub(crate) fn handle_edgeless_header_bar_mouse_down(
@@ -351,5 +347,169 @@ impl PlaygroundView {
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| "Untitled".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::{
+        read::PageSnapshot,
+        schema::{BlockSpec, SurfaceElementSpec},
+        session::PageDocSession,
+    };
+    use ui::{AppContext, HeadlessPlatform};
+    use y_octo::{Any, SessionValue};
+
+    use super::note_collapse;
+    use crate::{
+        HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundView, room_client::DocState,
+    };
+
+    /// Lock owners of the test Note: the Note, its Group in `surf`, and the Group in `surf2`
+    /// that holds that Group.
+    #[derive(Clone, Copy, Debug)]
+    enum Lock {
+        Note,
+        InnerGroup,
+        OuterGroup,
+    }
+
+    fn set_lock(page: &mut PageDocSession, lock: Lock, on: bool, now: u64) {
+        let value = SessionValue::Any(if on { Any::True } else { Any::False });
+        match lock {
+            Lock::Note => page.set_block_prop("note", "prop:lockedBySelf", value, now),
+            Lock::InnerGroup => {
+                page.set_surface_element_field("surf", "g-inner", "lockedBySelf", value, now)
+            }
+            Lock::OuterGroup => {
+                page.set_surface_element_field("surf2", "g-outer", "lockedBySelf", value, now)
+            }
+        }
+        .unwrap();
+    }
+
+    /// A Note inside `g-inner` (Surface `surf`), inside `g-outer` (Surface `surf2`). With
+    /// `cycle`, `g-inner` also lists `g-outer` as a child.
+    fn build_doc(locked: Option<Lock>, cycle: bool) -> DocState {
+        let mut state = DocState::new("w", 903).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Locks", 1)
+            .unwrap();
+        let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        let title = "Locks".into();
+        page.add_block("root", BlockSpec::Page { title }, None, None, 1)
+            .unwrap();
+        for surface in ["surf", "surf2"] {
+            page.add_block(surface, BlockSpec::Surface, Some("root"), None, 2)
+                .unwrap();
+        }
+        let xywh = Some("[100,100,400,240]".into());
+        page.add_block("note", BlockSpec::Note { xywh }, Some("root"), None, 3)
+            .unwrap();
+        let mut inner_children = vec!["note".to_string()];
+        if cycle {
+            inner_children.push("g-outer".into());
+        }
+        let groups = [
+            ("surf", "g-inner", "a0", inner_children),
+            ("surf2", "g-outer", "a1", vec!["g-inner".to_string()]),
+        ];
+        for (surface, id, index, children) in groups {
+            let title = id.to_string();
+            let spec = SurfaceElementSpec::Group {
+                seed: 1,
+                title,
+                children,
+            };
+            page.add_surface_element(surface, id, index, spec, 4)
+                .unwrap();
+        }
+        if let Some(lock) = locked {
+            set_lock(page, lock, true, 5);
+        }
+        state
+    }
+
+    fn note_is_collapsed(snap: &PageSnapshot) -> bool {
+        note_collapse(snap.block("note").unwrap())
+    }
+
+    #[test]
+    fn note_fold_reads_current_note_and_group_locks_across_surfaces_and_cycles() {
+        // (lock at paint, lock change after paint, Group cycle, fold applies)
+        let cases = [
+            (None, Some((Lock::Note, true)), false, false),
+            (None, Some((Lock::InnerGroup, true)), false, false),
+            (None, Some((Lock::OuterGroup, true)), false, false),
+            (None, Some((Lock::OuterGroup, true)), true, false),
+            (Some(Lock::Note), Some((Lock::Note, false)), false, true),
+            (
+                Some(Lock::OuterGroup),
+                Some((Lock::OuterGroup, false)),
+                false,
+                true,
+            ),
+            (None, None, true, true),
+        ];
+        for (case, (painted_lock, change, cycle, folds)) in cases.into_iter().enumerate() {
+            let platform = HeadlessPlatform::new(1280, 800, 1.0);
+            let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
+                crate::register_bundled_fonts(cx).unwrap();
+            });
+            let state = build_doc(painted_lock, cycle);
+            let win = app
+                .update(|cx| {
+                    cx.open_window(ui::WindowOptions::default(), |_w, cx| {
+                        cx.new(|cx| {
+                            let options = PlaygroundOptions {
+                                mode: PlaygroundMode::Edgeless,
+                                ..Default::default()
+                            };
+                            let mut view = PlaygroundView::with_options(options, cx);
+                            view.set_document(state, cx);
+                            view
+                        })
+                    })
+                })
+                .unwrap();
+            platform.windows()[0].request_frame();
+            app.update(|cx| {
+                win.update(cx, |v, _, cx| {
+                    let painted_locked = |v: &PlaygroundView| {
+                        let items = &v.edgeless.authoring.painted_items;
+                        items.iter().find(|i| i.id == "note").map(|i| i.locked)
+                    };
+                    assert_eq!(
+                        painted_locked(v),
+                        Some(painted_lock.is_some()),
+                        "case {case}"
+                    );
+                    if let Some((lock, on)) = change {
+                        let commit = v
+                            .page_mut()
+                            .unwrap()
+                            .structural_edit(50, |p| {
+                                set_lock(p, lock, on, 50);
+                                Ok(())
+                            })
+                            .unwrap()
+                            .unwrap();
+                        v.did_edgeless_doc_commit(commit, cx);
+                    }
+                    // The paint is stale: no frame ran after the lock change.
+                    assert_eq!(
+                        painted_locked(v),
+                        Some(painted_lock.is_some()),
+                        "case {case}"
+                    );
+                    let applied = v.toggle_note_header_collapse("note", None, cx);
+                    assert_eq!(applied, folds, "case {case}");
+                    let snap = v.snapshot.clone().unwrap();
+                    assert_eq!(note_is_collapsed(&snap), folds, "case {case}");
+                })
+            })
+            .unwrap();
+        }
     }
 }
