@@ -22,15 +22,8 @@ use crate::{
 const SIDEBAR_WIDTH: f32 = 216.0;
 const MODAL_ID: &str = "desktop.settings.modal";
 
-struct NewDocMode(DocMode);
-impl ui::Global for NewDocMode {}
-
-pub(crate) fn new_doc_default_mode(app: &App) -> DocMode {
-    if app.has_global::<NewDocMode>() {
-        app.global::<NewDocMode>().0
-    } else {
-        DocMode::Page
-    }
+pub(crate) fn new_doc_default_mode(state: &crate::DesktopAppState) -> DocMode {
+    state.default_doc_mode
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -496,8 +489,8 @@ impl SettingsModal {
                             ("desktop.settings.mode.page", "Page", PageMode),
                             ("desktop.settings.mode.edgeless", "Edgeless", Edgeless),
                         ],
-                        new_doc_default_mode(app),
-                        |_, mode, app| app.set_global(NewDocMode(mode)),
+                        new_doc_default_mode(self.shell.read(app).state()),
+                        |state, mode| state.default_doc_mode = mode,
                     ),
                     stacked,
                     palette,
@@ -582,7 +575,7 @@ impl SettingsModal {
             ("desktop.settings.theme.dark", "Dark", Dark),
             ("desktop.settings.theme.system", "System", System),
         ];
-        let scheme = self.picker(scheme, self.pref, |state, pref, _| {
+        let scheme = self.picker(scheme, self.pref, |state, pref| {
             state.set_theme_preference(pref)
         });
         let mut sections = vec![control_section(
@@ -599,7 +592,7 @@ impl SettingsModal {
                 ("desktop.settings.sidebar.show", "Show", true),
                 ("desktop.settings.sidebar.hide", "Hide", false),
             ];
-            let visibility = self.picker(visibility, show_sidebar, |state, visible, _| {
+            let visibility = self.picker(visibility, show_sidebar, |state, visible| {
                 state.sidebar.open = visible;
             });
             sections.push(control_section(
@@ -618,7 +611,7 @@ impl SettingsModal {
         &self,
         choices: impl IntoIterator<Item = (&'static str, &'static str, T)>,
         selected: T,
-        apply: impl Fn(&mut crate::DesktopAppState, T, &mut App) + Copy + 'static,
+        apply: impl Fn(&mut crate::DesktopAppState, T) + Copy + 'static,
     ) -> Div {
         let palette = self.palette;
         segmented(
@@ -626,7 +619,9 @@ impl SettingsModal {
                 let shell = self.shell.downgrade();
                 segment(id, label, selected == value, palette).on_click(move |_, _, app| {
                     let _ = shell.update(app, |view, cx| {
-                        apply(&mut view.state, value, cx);
+                        let before = (view.state.default_doc_mode, view.state.theme_preference);
+                        apply(&mut view.state, value);
+                        view.save_preferences(before);
                         cx.notify();
                     });
                 })
@@ -940,14 +935,16 @@ mod tests {
                     }
                 }
                 app.click(Page::Editor.id());
-                app.shell(|_, _, cx| assert_eq!(new_doc_default_mode(cx), DocMode::Page));
+                app.shell(|view, _, _| {
+                    assert_eq!(new_doc_default_mode(view.state()), DocMode::Page)
+                });
                 for (id, mode) in [
                     ("desktop.settings.mode.edgeless", DocMode::Edgeless),
                     ("desktop.settings.mode.page", DocMode::Page),
                     ("desktop.settings.mode.edgeless", DocMode::Edgeless),
                 ] {
                     app.click(id);
-                    app.shell(|_, _, cx| assert_eq!(new_doc_default_mode(cx), mode));
+                    app.shell(|view, _, _| assert_eq!(new_doc_default_mode(view.state()), mode));
                 }
                 if let Some(dir) = &evidence
                     && width != 720
@@ -986,7 +983,7 @@ mod tests {
                 app.click("desktop.settings.close");
                 app.shell(|view, window, cx| {
                     assert_eq!(view.state.modal, None);
-                    assert_eq!(new_doc_default_mode(cx), DocMode::Edgeless);
+                    assert_eq!(new_doc_default_mode(view.state()), DocMode::Edgeless);
                     view.open_settings(window, cx);
                 });
                 app.window.request_frame();

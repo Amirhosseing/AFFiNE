@@ -70,10 +70,19 @@ pub(crate) fn peek_body_size(vw: f32, vh: f32) -> (f32, f32) {
     (width.round(), body_height)
 }
 
+fn peek_left(vw: f32, width: f32) -> f32 {
+    let center = (vw - width) * 0.5;
+    if vw < 640.0 {
+        center.round()
+    } else {
+        center
+            .min((vw - width - CONTROL_SIZE - 2.0 * CONTROL_GAP).max(0.0))
+            .round()
+    }
+}
+
 pub(crate) fn render_peek_view_modal(
     peek_entity: Option<Entity<PlaygroundView>>,
-    _width: f32,
-    _height: f32,
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement {
@@ -99,15 +108,21 @@ impl RenderOnce for PeekModal {
         let (width, body_height) = peek_body_size(vw, vh);
         let height = peek_modal_height(vh);
         let header_height = height - body_height;
-        let rail_width = CONTROL_SIZE + CONTROL_GAP;
-        let left = ((vw - width) * 0.5).min((vw - width - rail_width - CONTROL_GAP).max(0.0));
-        let left = if compact { (vw - width) * 0.5 } else { left };
-        let left = left.round();
+        let left = peek_left(vw, width);
         let top = ((vh - height) * 0.5).round();
         let palette = self.palette;
 
         let body = if let Some(editor) = self.editor {
-            editor.into_any_element()
+            div()
+                .w_full()
+                .h_full()
+                .capture_any_mouse_down(crate::editor_host::open_inline_reference(
+                    editor.clone(),
+                    None,
+                    self.shell.downgrade(),
+                ))
+                .child(editor)
+                .into_any_element()
         } else {
             div()
                 .flex()

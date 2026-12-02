@@ -1,3 +1,4 @@
+use affine_store::directory::DocMode;
 use blocksuite_playground_doc::read::BlockContent;
 use playground::editor_session::{DocPoint, DocumentSelection};
 use ui::{
@@ -261,7 +262,11 @@ fn resizing_clamps_at_limits_and_pointer_down_activates_either_split_pane() {
         app.drag("desktop.sidebar.resize", target);
         assert_eq!(app.bounds("desktop.sidebar").size.width, px(expected));
     }
-    app.key("ctrl-\\");
+    app.shell(|view, _, cx| {
+        view.state.open_doc_in_split("doc-sync");
+        cx.notify();
+    });
+    app.window.request_frame();
     for (target, expected) in [(1000.0, 580.0), (1420.0, 765.0)] {
         app.drag("desktop.split.resize", target);
         assert!((f32::from(app.bounds("desktop.pane.0").size.width) - expected).abs() < 0.5);
@@ -356,5 +361,60 @@ fn narrow_workbench_drawer_and_centered_modals_fit_the_viewport() {
         app.window.request_frame();
         app.shell(|view, _, _| assert!(!view.state.sidebar.open));
         assert_eq!(app.bounds("desktop.workbench"), workbench);
+    }
+}
+
+#[test]
+fn workbench_shortcuts_and_sidebar_use_the_selected_default_mode() {
+    let app = Workbench::new(1280, 800);
+    let original = app.shell(|view, _, _| {
+        (
+            view.state.theme,
+            view.state.split.active().active_route().clone(),
+            view.state.store.visible_docs().len(),
+        )
+    });
+    for key in ["cmd-shift-l", "cmd-shift-n", "cmd-j", "cmd-\\"] {
+        app.key(key);
+        app.shell(|view, _, _| {
+            assert_eq!(view.state.theme, original.0, "{key}");
+            assert_eq!(
+                view.state.split.active().active_route(),
+                &original.1,
+                "{key}"
+            );
+            assert_eq!(view.state.store.visible_docs().len(), original.2, "{key}");
+            assert!(!view.state.split.is_split(), "{key}");
+        });
+    }
+    app.shell(|view, window, cx| view.open_settings(window, cx));
+    app.window.request_frame();
+    app.click("desktop.settings.editor");
+    app.click("desktop.settings.mode.edgeless");
+    app.click("desktop.settings.close");
+
+    for (key, button, mode) in [
+        (Some("cmd-n"), "", DocMode::Edgeless),
+        (Some("ctrl-n"), "", DocMode::Edgeless),
+        (None, "desktop.sidebar.new_page", DocMode::Edgeless),
+        (None, "desktop.sidebar.menu_new_page", DocMode::Page),
+    ] {
+        let before = app.shell(|view, _, _| view.state.store.visible_docs().len());
+        if let Some(key) = key {
+            app.key(key);
+        } else {
+            if mode == DocMode::Page {
+                app.click("desktop.sidebar.new_doc_options");
+            }
+            app.click(button);
+        }
+        app.shell(|view, _, _| {
+            let doc = view.state.split.active().active_route().doc_id().unwrap();
+            assert_eq!(view.state.store.visible_docs().len(), before + 1);
+            assert_eq!(
+                view.state.store.get_doc(doc).unwrap().meta.default_mode,
+                mode
+            );
+        });
     }
 }

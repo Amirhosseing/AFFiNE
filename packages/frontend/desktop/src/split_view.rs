@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use affine_client::{DirectKind, NavHistory, NavTarget, Origin, Scope};
+use affine_client::{DirectKind, NavEntry, NavHistory, NavTarget, Origin, Scope};
 use blocksuite_editor::{block_flow::BlockFlow, edgeless::EdgelessCanvasState};
 
 /// Unique identifier for a workbench pane.
@@ -174,7 +174,19 @@ impl PaneState {
             .iter()
             .position(|t| t.route == route && t.mode == mode)
         {
+            let already_active = self.active_tab == pos;
             self.select_tab(pos);
+            let target = route.to_nav_target();
+            if self
+                .history
+                .current()
+                .is_none_or(|entry| entry.target != target)
+            {
+                self.history
+                    .push(scope, target, Origin::Direct(DirectKind::AllDocs), None);
+            } else if already_active {
+                self.history.touch_current_visit();
+            }
             return;
         }
         self.push_tab(scope, route, mode);
@@ -204,9 +216,17 @@ impl PaneState {
             self.inactive_history
                 .insert(self.active_tab().id, old_history);
             self.active_tab = idx;
+            self.history.touch_current_visit();
             self.scroll_y = 0.0;
             self.edgeless.camera_initialized = false;
         }
+    }
+
+    pub(crate) fn history_entries(&self) -> impl Iterator<Item = &NavEntry> {
+        self.history
+            .entries()
+            .iter()
+            .chain(self.inactive_history.values().flat_map(NavHistory::entries))
     }
 
     /// Close tab at `idx`; keeps at least one tab open (returns `true` if closed).
@@ -309,9 +329,17 @@ impl SplitLayout {
     }
 
     pub fn focus_pane(&mut self, idx: usize) {
-        if idx < self.panes.len() {
+        if idx < self.panes.len() && idx != self.active_pane {
             self.active_pane = idx;
+            self.panes[idx].history.touch_current_visit();
         }
+    }
+
+    pub(crate) fn history_entries(&self) -> impl Iterator<Item = &NavEntry> {
+        self.panes
+            .iter()
+            .chain(self.app_tab_splits.values().flat_map(|split| &split.panes))
+            .flat_map(PaneState::history_entries)
     }
 
     pub fn set_split_ratio(&mut self, ratio: f32) {

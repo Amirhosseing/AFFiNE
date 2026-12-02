@@ -558,6 +558,7 @@ mod tests {
         assert_eq!(stats1.pending_writebacks, 0);
         assert!(store1.get_doc("doc-1").is_some());
         assert!(store1.get_doc("doc-2").is_none());
+        assert_readonly_editor(store1);
 
         // 3. External writer opens the same file in WAL mode and writes doc-2 WITHOUT checkpointing.
         ws_db
@@ -646,6 +647,28 @@ mod tests {
             ext_writer.close().await;
         });
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    fn assert_readonly_editor(store: DesktopDocStore) {
+        use ui_tokens::ThemeMode;
+
+        let state =
+            crate::DesktopAppState::from_doc_store_in_memory(store, ThemeMode::Light, "2026-12-02");
+        let (platform, app, handle, window) =
+            crate::editor_host::tests::open_test_shell(state, 1280, 800);
+        window.request_frame();
+        platform.run_until_parked();
+        app.update(|app| {
+            handle
+                .update(app, |shell, _, cx| {
+                    assert!(shell.state.store.is_readonly_sqlite());
+                    let pane = shell.state.split.active();
+                    let editor = shell.editor_host().pane_entity(pane.id).unwrap();
+                    assert!(editor.read(cx).page_readonly());
+                    assert!(editor.read(cx).edgeless_readonly());
+                })
+                .unwrap();
+        });
     }
 
     #[cfg(unix)]

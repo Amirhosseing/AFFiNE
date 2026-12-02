@@ -1,39 +1,33 @@
 //! Per-pane content renderer: mounts real interactive `Entity<PlaygroundView>` for
 //! live Page / Edgeless editing, and scrollable list/Trash views for secondary routes.
 
-use ui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div,
-    px,
-};
+use ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 use ui_tokens::ThemeMode;
 
 use crate::{
     DesktopFlexExt, DesktopPalette,
     doc_store::DesktopDocStore,
-    editor_host::DesktopEditorHost,
-    split_view::{DesktopRoute, PaneState},
-    views_extra::{render_doc_list_view, render_journals, render_trash_view},
+    editor_host::{DesktopEditorHost, open_inline_reference},
+    split_view::{DesktopRoute, DocViewMode, PaneState},
+    views_extra::{render_doc_list_view, render_journals, render_outline_rail, render_trash_view},
     workbench::DesktopShellView,
 };
 
-/// Crisp topbar status badge displayed when the active workspace is opened from a read-only SQLite file.
-pub(crate) fn render_readonly_sqlite_badge(palette: DesktopPalette) -> AnyElement {
+pub(crate) fn render_readonly_sqlite_badge(
+    id: ui::SharedString,
+    palette: DesktopPalette,
+) -> AnyElement {
     div()
-        .id("desktop.topbar.readonly_sqlite_badge")
-        .snapshot(
-            "desktop.topbar.readonly_sqlite_badge",
-            Some("desktop.workbench.topbar"),
-        )
+        .id(id.clone())
+        .snapshot(id, Some("desktop.workbench.topbar"))
+        .flex_shrink(0.0)
+        .rounded(px(4.0))
         .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border)
-        .text_size(px(11.0))
-        .font_weight(FontWeight::MEDIUM)
+        .py(px(2.0))
+        .bg(palette.bg_pill)
+        .text_size(px(12.0))
         .text_color(palette.text_secondary)
-        .child("Read-only SQLite")
+        .child("Read-only")
         .into_any_element()
 }
 
@@ -50,6 +44,7 @@ pub(crate) fn render_pane_content(
     origin_y: f32,
     pane_width: f32,
     pane_height: f32,
+    show_outline_rail: bool,
     cx: &mut Context<DesktopShellView>,
 ) -> AnyElement {
     let scroll_y = pane.scroll_y;
@@ -85,6 +80,11 @@ pub(crate) fn render_pane_content(
                     .into_any_element();
             };
 
+            let outline_rail = (show_outline_rail
+                && pane_width >= 640.0
+                && pane.active_mode() == DocViewMode::Page)
+                .then(|| render_outline_rail(pane.id, &doc_id, store, pane_height, palette, cx))
+                .flatten();
             div()
                 .relative()
                 .flex()
@@ -93,7 +93,18 @@ pub(crate) fn render_pane_content(
                 .h(px(pane_height))
                 .overflow_hidden()
                 .bg(palette.bg_canvas)
-                .child(entity)
+                .child(
+                    div()
+                        .w_full()
+                        .h_full()
+                        .capture_any_mouse_down(open_inline_reference(
+                            entity.clone(),
+                            Some(pane.id),
+                            cx.weak_entity(),
+                        ))
+                        .child(entity),
+                )
+                .children(outline_rail)
                 .into_any_element()
         }
         DesktopRoute::AllDocs => render_doc_list_view(

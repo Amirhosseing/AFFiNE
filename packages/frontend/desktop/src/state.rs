@@ -38,15 +38,9 @@ pub enum ThemePreference {
 }
 
 impl ThemePreference {
-    pub const fn resolve(self, system_dark: bool) -> ThemeMode {
+    pub const fn resolve(self, system_theme: ThemeMode) -> ThemeMode {
         match self {
-            Self::System => {
-                if system_dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                }
-            }
+            Self::System => system_theme,
             Self::Light => ThemeMode::Light,
             Self::Dark => ThemeMode::Dark,
         }
@@ -57,7 +51,8 @@ impl ThemePreference {
 pub struct DesktopAppState {
     pub theme: ThemeMode,
     pub theme_preference: ThemePreference,
-    pub system_dark: bool,
+    pub system_theme: ThemeMode,
+    pub default_doc_mode: DocMode,
     pub today_date: String,
     pub logical_clock_ms: i64,
     pub store: DesktopDocStore,
@@ -204,7 +199,8 @@ impl DesktopAppState {
         Self {
             theme,
             theme_preference,
-            system_dark: theme == ThemeMode::Dark,
+            system_theme: theme,
+            default_doc_mode: DocMode::Page,
             today_date: today_date.to_string(),
             logical_clock_ms: 1_764_301_000,
             store,
@@ -247,7 +243,14 @@ impl DesktopAppState {
 
     pub fn set_theme_preference(&mut self, pref: ThemePreference) {
         self.theme_preference = pref;
-        self.theme = pref.resolve(self.system_dark);
+        self.theme = pref.resolve(self.system_theme);
+    }
+
+    pub fn set_system_theme(&mut self, system_theme: ThemeMode) {
+        self.system_theme = system_theme;
+        if self.theme_preference == ThemePreference::System {
+            self.theme = system_theme;
+        }
     }
 
     fn current_scope(&self) -> Scope {
@@ -791,7 +794,7 @@ mod tests {
     #[test]
     fn theme_preference_three_states_and_large_workspace_search() {
         let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-11-28");
-        state.system_dark = true;
+        state.set_system_theme(ThemeMode::Dark);
         state.set_theme_preference(ThemePreference::System);
         assert_eq!(state.theme, ThemeMode::Dark);
         state.set_theme_preference(ThemePreference::Light);

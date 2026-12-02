@@ -31,15 +31,15 @@ void test('both desktop URLs load the desktop host and Wasm module from the same
 });
 
 void test('the desktop registers fonts in order, then, under the start lock, opens its store, mounts the selected theme, panes, and document, and waits until the seeded workspaces are written', async t => {
-  for (const [query, prefersDark, dark, split, workspace, doc] of [
-    ['', false, false, false, undefined, undefined],
-    ['', true, true, false, undefined, undefined],
-    ['?theme=light&split=1', true, false, true, undefined, undefined],
-    ['?theme=dark&split=true', false, true, true, undefined, undefined],
+  for (const [query, prefersDark, preference, split, workspace, doc] of [
+    ['', false, 'system', false, undefined, undefined],
+    ['', true, 'system', false, undefined, undefined],
+    ['?theme=light&split=1', true, 'light', true, undefined, undefined],
+    ['?theme=dark&split=true', false, 'dark', true, undefined, undefined],
     [
       '?theme=system&split=false&workspace=ws-b&doc=doc-arch',
       true,
-      true,
+      'system',
       false,
       'ws-b',
       'doc-arch',
@@ -73,7 +73,9 @@ void test('the desktop registers fonts in order, then, under the start lock, ope
         register_web_desktop_font: bytes => calls.push(['font', ...bytes]),
         web_desktop_workspace_ids: () => ['ws-a', 'ws-b'],
         wasm_desktop_main: (...args) => {
-          assert.equal(typeof args.pop(), 'function');
+          const host = args.pop();
+          assert.equal(typeof host.onSplitClosed, 'function');
+          assert.equal(host.themePreference, preference);
           calls.push(['mount', ...args]);
         },
       };
@@ -102,12 +104,78 @@ void test('the desktop registers fonts in order, then, under the start lock, ope
         ['preview', 2],
         ['lock', DESKTOP_START_LOCK],
         ['store', 'ws-a', 'ws-b'],
-        ['mount', dark, split, workspace, doc, store, 42],
+        ['mount', prefersDark, split, workspace, doc, store, 42],
         'seeded',
         'unlock',
       ]);
     });
   }
+});
+
+void test('desktop restores saved preferences after a cold mount and forwards live system changes', async () => {
+  const media = new EventTarget();
+  media.matches = false;
+  const stored = new Map();
+  const changes = [];
+  const env = {
+    localStorage: {
+      getItem: key => stored.get(key) ?? null,
+      setItem: (key, value) => stored.set(key, value),
+    },
+    matchMedia(query) {
+      assert.equal(query, '(prefers-color-scheme: dark)');
+      return media;
+    },
+  };
+  const mount = async search => {
+    let mounted;
+    const wasm = {
+      default() {},
+      web_desktop_workspace_ids: () => [],
+      wasm_desktop_main(
+        systemDark,
+        _split,
+        _workspace,
+        _doc,
+        _store,
+        _now,
+        host
+      ) {
+        mounted = { host, systemDark };
+      },
+    };
+    await startDesktop(
+      wasm,
+      [],
+      search,
+      false,
+      {},
+      async () => null,
+      null,
+      env
+    );
+    return mounted;
+  };
+
+  const first = await mount('');
+  assert.equal(first.host.defaultDocMode, 'page');
+  assert.equal(first.host.themePreference, 'system');
+  assert.equal(first.systemDark, false);
+  first.host.savePreferences(undefined, 'light');
+  first.host.savePreferences('edgeless', undefined);
+
+  media.matches = true;
+  const second = await mount('?theme=dark');
+  assert.equal(second.host.defaultDocMode, 'edgeless');
+  assert.equal(second.host.themePreference, 'light');
+  assert.equal(second.systemDark, true);
+  second.host.watchSystemTheme(dark => changes.push(dark));
+  for (const matches of [false, true]) {
+    const event = new Event('change');
+    event.matches = matches;
+    media.dispatchEvent(event);
+  }
+  assert.deepEqual(changes, [false, true]);
 });
 
 void test('closing the final split removes only split from the desktop URL', () => {

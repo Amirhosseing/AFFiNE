@@ -83,9 +83,13 @@ impl DesktopShellView {
             QuickCommandId::NewPage => !self.state.create_new_doc(DocMode::Page).is_empty(),
             QuickCommandId::NewEdgeless => !self.state.create_new_doc(DocMode::Edgeless).is_empty(),
             QuickCommandId::OpenTodayJournal => !self.state.open_today_journal().is_empty(),
-            QuickCommandId::ToggleTheme
-            | QuickCommandId::ToggleSidebar
-            | QuickCommandId::SplitView => {
+            QuickCommandId::ToggleTheme => {
+                let before = (self.state.default_doc_mode, self.state.theme_preference);
+                self.state.toggle_theme();
+                self.save_preferences(before);
+                false
+            }
+            QuickCommandId::ToggleSidebar | QuickCommandId::SplitView => {
                 self.state.execute_quick_command(command);
                 command == QuickCommandId::SplitView
             }
@@ -156,13 +160,13 @@ impl DesktopShellView {
         if !(modifiers.platform || modifiers.control) || modifiers.alt {
             return;
         }
-        let command = match (key, modifiers.shift) {
-            ("n", false) => QuickCommandId::NewPage,
-            ("n", true) => QuickCommandId::NewEdgeless,
-            ("l", true) => QuickCommandId::ToggleTheme,
-            ("j", false) => QuickCommandId::OpenTodayJournal,
-            ("/", false) => QuickCommandId::ToggleSidebar,
-            ("\\", false) => QuickCommandId::SplitView,
+        match (key, modifiers.shift) {
+            ("n", false) => {
+                self.editor_host.sync_all(&mut self.state.store, cx);
+                self.state
+                    .create_new_doc(crate::settings_modal::new_doc_default_mode(&self.state));
+            }
+            ("/", false) => self.state.sidebar.toggle_open(),
             ("k", false) => {
                 self.open_search(window, cx);
                 window.prevent_default();
@@ -182,9 +186,7 @@ impl DesktopShellView {
                 return;
             }
             _ => return,
-        };
-        self.editor_host.sync_all(&mut self.state.store, cx);
-        self.state.execute_quick_command(command);
+        }
         window.prevent_default();
         cx.stop_propagation();
         cx.notify();

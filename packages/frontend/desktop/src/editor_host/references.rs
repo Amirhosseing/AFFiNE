@@ -1,0 +1,117 @@
+//! Document references in desktop editors.
+
+use std::{cell::Cell, rc::Rc};
+
+use blocksuite_editor::{
+    block_flow::{FlowTextLayout, page_geometry_with_full_width},
+    rich_text::DecorationKind,
+};
+use playground::{PlaygroundMode, PlaygroundView};
+use ui::{
+    App, Bounds, Context, Entity, MouseButton, MouseDownEvent, WeakEntity, Window, point, px,
+};
+
+use crate::{split_view::PaneId, workbench::DesktopShellView};
+
+pub(crate) fn reference_modifiers<E>(
+    shift: Rc<Cell<bool>>,
+) -> impl Fn(&E, &mut ui::Window, &mut ui::App) {
+    move |_, window, app| {
+        if window.modifiers().shift {
+            shift.set(true);
+            let shift = shift.clone();
+            app.defer(move |_| shift.set(false));
+        }
+    }
+}
+
+pub(crate) fn open_inline_reference(
+    editor: Entity<PlaygroundView>,
+    pane_id: Option<PaneId>,
+    shell: WeakEntity<DesktopShellView>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) {
+    move |event, window, app| {
+        if event.button != MouseButton::Left || event.click_count != 1 || event.modifiers.alt {
+            return;
+        }
+        if let Some(doc_id) = inline_reference_at(editor.read(app), event, window)
+            && shell
+                .update(app, |shell, cx| {
+                    shell.open_editor_reference(pane_id, &doc_id, event.modifiers.shift, cx)
+                })
+                .ok()
+                == Some(true)
+        {
+            window.prevent_default();
+            app.stop_propagation();
+        }
+    }
+}
+
+fn inline_reference_at(
+    editor: &PlaygroundView,
+    event: &MouseDownEvent,
+    window: &Window,
+) -> Option<String> {
+    if editor.mode() != PlaygroundMode::Page {
+        return None;
+    }
+    let (origin, size) = editor.canvas_rect(window);
+    if !Bounds::new(origin, size).contains(&event.position) {
+        return None;
+    }
+    let layout = editor.flow_layout()?;
+    let geom =
+        page_geometry_with_full_width(size.width.into(), editor.is_current_page_full_width());
+    let x = f32::from(event.position.x - origin.x) - geom.column_x;
+    let y = f32::from(event.position.y - origin.y) + editor.scroll_offset();
+    for block in &layout.blocks {
+        if !block.rect().contains(x, y) {
+            continue;
+        }
+        let Some(text) = &block.body.text else {
+            continue;
+        };
+        let FlowTextLayout::Rich(rich) = &text.layout else {
+            continue;
+        };
+        let position = point(px(x - block.x - text.x), px(y - block.y - text.y));
+        for decoration in rich.inline_decorations() {
+            if let DecorationKind::ReferenceChip(reference) = &decoration.kind
+                && !reference.page_id.is_empty()
+                && decoration.bounds.contains(&position)
+            {
+                return Some(reference.page_id.clone());
+            }
+        }
+    }
+    None
+}
+
+impl DesktopShellView {
+    pub(super) fn open_editor_reference(
+        &mut self,
+        pane_id: Option<PaneId>,
+        doc_id: &str,
+        peek: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.store.ensure_doc_hydrated(doc_id) != Ok(true) {
+            return false;
+        }
+        if let Some(id) = pane_id {
+            let Some(index) = self.state.split.panes.iter().position(|pane| pane.id == id) else {
+                return false;
+            };
+            self.state.split.focus_pane(index);
+        }
+        if peek {
+            self.state.open_peek_view(doc_id);
+        } else {
+            self.state.peek_view.close();
+            self.state.open_doc_in_active_pane(doc_id);
+        }
+        cx.notify();
+        true
+    }
+}

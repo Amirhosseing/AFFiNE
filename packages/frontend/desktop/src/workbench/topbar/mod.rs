@@ -250,13 +250,6 @@ pub(super) fn render_detail_header(
     let Some(entry) = route.doc_id().and_then(|id| shell.state.store.get_doc(id)) else {
         return header
             .child(div().truncate().child(shell.state.route_title(route)))
-            .children(
-                shell
-                    .state
-                    .store
-                    .is_readonly_sqlite()
-                    .then(|| crate::pane_render::render_readonly_sqlite_badge(palette)),
-            )
             .child(div().flex_1())
             .children(close_split);
     };
@@ -347,22 +340,10 @@ pub(super) fn render_detail_header(
     }
     header = header.child(title);
     if readonly {
-        header = header.child(
-            div()
-                .id(id("readonly_sqlite_badge"))
-                .snapshot(
-                    id("readonly_sqlite_badge"),
-                    Some("desktop.workbench.topbar"),
-                )
-                .flex_shrink(0.0)
-                .rounded(px(4.0))
-                .px(px(8.0))
-                .py(px(2.0))
-                .bg(palette.bg_pill)
-                .text_size(px(12.0))
-                .text_color(palette.text_secondary)
-                .child("Read-only"),
-        );
+        header = header.child(crate::pane_render::render_readonly_sqlite_badge(
+            id("readonly_sqlite_badge"),
+            palette,
+        ));
     }
     if let Some(date) = &entry.meta.journal_date {
         header = header.child(

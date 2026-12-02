@@ -6,6 +6,9 @@
 //! Yjs V1 state-vector diffs (`encode_diff_v1`).
 
 mod directory;
+mod references;
+
+pub(crate) use references::{open_inline_reference, reference_modifiers};
 
 use std::{
     cell::{Cell, RefCell},
@@ -55,6 +58,7 @@ struct MountedEditor {
 /// Manages mounted interactive `Entity<PlaygroundView>` instances across split panes and `PeekView`.
 #[derive(Default)]
 pub struct DesktopEditorHost {
+    pub(crate) reference_shift: Rc<Cell<bool>>,
     pub(crate) workspace_origins: HashMap<String, String>,
     pane_editors: HashMap<PaneId, MountedEditor>,
     workspace_blobs: HashMap<String, WorkspaceBlobs>,
@@ -345,7 +349,8 @@ impl DesktopEditorHost {
             .map_or(&[][..], |blobs| blobs.entries.as_slice());
         let shell = cx.weak_entity();
         let last_synced_mode = Rc::new(Cell::new(pg_mode));
-        let pending_open_doc: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let pending_open_doc = Rc::new(RefCell::new(None::<(String, bool)>));
+        let reference_shift = self.reference_shift.clone();
         let entity = cx.new(|cx| {
             PlaygroundView::with_options(
                 PlaygroundOptions {
@@ -366,7 +371,8 @@ impl DesktopEditorHost {
             view.set_embedded_bounds(width, height);
             view.set_doc_directory(Box::new(directory.clone()));
             view.set_on_active_doc_changed(Box::new(move |target_doc| {
-                *pending_open_cb.borrow_mut() = Some(target_doc.to_string());
+                *pending_open_cb.borrow_mut() =
+                    Some((target_doc.to_string(), reference_shift.get()));
             }));
             view.set_block_link_handler(move |target, url, app| {
                 let shell = shell.clone();
@@ -386,18 +392,9 @@ impl DesktopEditorHost {
         let last_mode_obs = last_synced_mode.clone();
         let observed_workspace = workspace_id.clone();
         let subscription = cx.observe(&entity, move |this: &mut DesktopShellView, view, cx| {
-            if let Some(target_doc) = pending_open_doc.borrow_mut().take() {
-                if observed_workspace == this.state.store.active_workspace().id
-                    && this.state.store.ensure_doc_hydrated(&target_doc) == Ok(true)
-                {
-                    if let Some(pid) = pane_id
-                        && let Some(idx) = this.state.split.panes.iter().position(|p| p.id == pid)
-                    {
-                        this.state.split.focus_pane(idx);
-                    }
-                    this.state.peek_view.close();
-                    this.state.open_doc_in_active_pane(&target_doc);
-                    cx.notify();
+            if let Some((target_doc, peek)) = pending_open_doc.borrow_mut().take() {
+                if observed_workspace == this.state.store.active_workspace().id {
+                    this.open_editor_reference(pane_id, &target_doc, peek, cx);
                 }
             }
             let view_mode = view.read(cx).mode();
@@ -566,13 +563,10 @@ impl DesktopEditorHost {
     }
 
     /// Ensure an interactive `Entity<PlaygroundView>` is mounted for the centered `PeekView`.
-    #[allow(clippy::too_many_arguments)]
     pub fn ensure_peek_editor(
         &mut self,
         doc_id: &str,
         theme: ThemeMode,
-        _origin_x: f32,
-        _origin_y: f32,
         width: f32,
         height: f32,
         store: &mut DesktopDocStore,
@@ -682,7 +676,7 @@ impl DesktopEditorHost {
 mod workspace_data;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![cfg(not(target_family = "wasm"))]
     use std::{cell::RefCell, rc::Rc};
 
@@ -695,7 +689,7 @@ mod tests {
 
     use crate::{DesktopAppState, DesktopShellView, register_desktop_fonts};
 
-    pub(super) fn open_test_shell(
+    pub(crate) fn open_test_shell(
         state: DesktopAppState,
         width: u32,
         height: u32,

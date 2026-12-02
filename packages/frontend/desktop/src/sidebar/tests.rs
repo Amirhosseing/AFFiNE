@@ -20,11 +20,16 @@ struct TestShell {
 
 impl TestShell {
     fn new() -> Self {
+        Self::at_width(1280, false)
+    }
+
+    fn at_width(width: u32, web_chrome: bool) -> Self {
         let storage = Rc::new(LocalUpdates::default());
-        let (state, sessions) =
+        let (mut state, sessions) =
             DesktopAppState::open_local(&storage.0.borrow(), ThemeMode::Light, "2026-12-02", 123)
                 .expect("local workspace");
-        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        state.web_chrome = web_chrome;
+        let platform = HeadlessPlatform::new(width, 800, 1.0);
         let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
         let handle = app.update(|cx| {
             register_desktop_fonts(cx).expect("desktop fonts");
@@ -32,7 +37,7 @@ impl TestShell {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         point(px(0.0), px(0.0)),
-                        size(px(1280.0), px(800.0)),
+                        size(px(width as f32), px(800.0)),
                     ))),
                     ..WindowOptions::default()
                 },
@@ -239,28 +244,64 @@ fn sidebar_document_rename_accepts_platform_text_after_right_click() {
 }
 
 #[test]
-fn sidebar_workspace_and_document_menus_close_on_a_topbar_click() {
-    let app = TestShell::new();
-    for (trigger, panel) in [
-        (
-            "desktop.sidebar.workspace_switcher",
-            "desktop.sidebar.workspace_menu",
-        ),
-        (
-            "desktop.sidebar.new_doc_options",
-            "desktop.sidebar.new_doc_menu",
-        ),
-    ] {
-        let is_open =
-            || app.shell(|_, window, _| window.frame_snapshot().elements.contains_key(panel));
-        app.click(trigger);
-        assert!(is_open());
-        app.click(trigger);
-        assert!(!is_open(), "pressing the trigger again closes its menu");
-        app.click(trigger);
-        assert!(is_open());
-        app.window.simulate_click(point(px(600.0), px(24.0)));
-        app.frame();
-        assert!(!is_open(), "clicking the top bar closes the menu");
+fn web_sidebar_starts_at_the_top_and_has_one_collapse_control() {
+    let app = TestShell::at_width(1280, true);
+    app.shell(|_, window, _| {
+        let frame = window.frame_snapshot();
+        assert_eq!(frame.elements["desktop.sidebar"].bounds.y, 0.0);
+        assert!(
+            frame.elements["desktop.sidebar.workspace_switcher"]
+                .bounds
+                .y
+                < 52.0
+        );
+        assert!(!frame.elements.contains_key("desktop.sidebar.collapse"));
+        assert!(!frame.elements.contains_key("desktop.topbar.sidebar_toggle"));
+    });
+    app.click("desktop.sidebar.switch");
+    app.shell(|shell, _, _| assert!(!shell.state.sidebar.open));
+    app.click("desktop.topbar.sidebar_toggle");
+    app.shell(|shell, _, _| assert!(shell.state.sidebar.open));
+}
+
+#[test]
+fn sidebar_menus_anchor_below_their_triggers_and_dismiss_in_each_layout() {
+    for (width, web_chrome) in [(1280, false), (1280, true), (390, true)] {
+        let app = TestShell::at_width(width, web_chrome);
+        for (trigger, panel) in [
+            (
+                "desktop.sidebar.workspace_switcher",
+                "desktop.sidebar.workspace_menu",
+            ),
+            (
+                "desktop.sidebar.new_doc_options",
+                "desktop.sidebar.new_doc_menu",
+            ),
+        ] {
+            if !app.shell(|view, _, _| view.state.sidebar.open) {
+                app.click("desktop.topbar.sidebar_toggle");
+            }
+            let bounds = |id: &str| {
+                app.shell(|_, window, _| window.frame_snapshot().elements.get(id).map(|e| e.bounds))
+            };
+            app.click(trigger);
+            let trigger_bounds = bounds(trigger).unwrap();
+            assert_eq!(
+                bounds(panel).unwrap().y,
+                trigger_bounds.y + trigger_bounds.height + 4.0,
+                "{width}px, web={web_chrome}, {panel}"
+            );
+            app.click(trigger);
+            assert!(
+                bounds(panel).is_none(),
+                "pressing the trigger again closes its menu"
+            );
+            app.click(trigger);
+            assert!(bounds(panel).is_some());
+            app.window
+                .simulate_click(point(px(width as f32 - 8.0), px(24.0)));
+            app.frame();
+            assert!(bounds(panel).is_none(), "clicking outside closes the menu");
+        }
     }
 }

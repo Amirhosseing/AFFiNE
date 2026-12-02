@@ -5,6 +5,7 @@
 mod connected_workspace;
 mod interaction;
 mod local_workspace;
+mod preferences;
 mod search_input;
 mod topbar;
 
@@ -17,7 +18,6 @@ pub(crate) use search_input::search_input_handler;
 use topbar::{
     APP_TABS_HEIGHT, HEADER_HEIGHT, HeaderOverlay, HeaderPosition, SPLIT_BREAKPOINT, ThreePaneDrag,
     TitleEdit, render_app_tabs, render_detail_header, render_header_overlay, render_split_dividers,
-    sidebar_switch,
 };
 use ui::{
     Context, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, Render,
@@ -29,16 +29,16 @@ pub use crate::state::{DesktopAppState, DesktopModal, DocInspectorTab};
 
 use crate::{
     DesktopFlexExt,
-    editor_host::DesktopEditorHost,
+    editor_host::{DesktopEditorHost, reference_modifiers},
     palette_for,
     pane_render::render_pane_content,
-    peek_view::render_peek_view_modal,
+    peek_view::{peek_body_size, render_peek_view_modal},
     quick_search::{QUICK_SEARCH_HEIGHT, render_quick_search_modal},
     settings_modal::render_settings_modal,
     sidebar::render_sidebar,
     sidebar_tree::SidebarRowIndex,
     split_view::DocViewMode,
-    views_extra::render_doc_inspector,
+    views_extra::{WORKBENCH_SIDEBAR_WIDTH, render_doc_inspector},
 };
 
 /// Interactive GPU UI root view for AFFiNE Web Desktop & Electron shell.
@@ -55,7 +55,7 @@ pub struct DesktopShellView {
     title_edit: Option<TitleEdit>,
     three_pane_drag: Option<ThreePaneDrag>,
     #[cfg(target_arch = "wasm32")]
-    web_split_closed: Option<js_sys::Function>,
+    web_host: Option<crate::wasm_entry::WebDesktopHost>,
     #[cfg(target_arch = "wasm32")]
     was_split: bool,
     modal_return_focus: Option<FocusHandle>,
@@ -85,7 +85,7 @@ impl DesktopShellView {
             title_edit: None,
             three_pane_drag: None,
             #[cfg(target_arch = "wasm32")]
-            web_split_closed: None,
+            web_host: None,
             #[cfg(target_arch = "wasm32")]
             was_split: false,
             modal_return_focus: None,
@@ -93,13 +93,6 @@ impl DesktopShellView {
             resize: None,
             docked_sidebar_open: None,
         }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn use_web_chrome(&mut self, on_split_closed: Option<js_sys::Function>) {
-        self.state.web_chrome = true;
-        self.was_split = self.state.split.is_split();
-        self.web_split_closed = on_split_closed;
     }
 
     fn capture_header_key(
@@ -292,9 +285,9 @@ impl Render for DesktopShellView {
             let split = self.state.split.is_split();
             if self.was_split
                 && !split
-                && let Some(notify) = &self.web_split_closed
+                && let Some(host) = &self.web_host
             {
-                let _ = notify.call0(&wasm_bindgen::JsValue::UNDEFINED);
+                host.on_split_closed();
             }
             self.was_split = split;
         }
@@ -360,7 +353,7 @@ impl Render for DesktopShellView {
         };
         let inspector_w =
             if self.state.inspector_tab.is_some() && vp_w - sidebar_w >= 640.0 && !compact {
-                250.0
+                WORKBENCH_SIDEBAR_WIDTH
             } else {
                 0.0
             };
@@ -420,6 +413,7 @@ impl Render for DesktopShellView {
                 pane_origin_y,
                 pane_w,
                 pane_body_h,
+                self.state.inspector_tab.is_none(),
                 cx,
             );
             if idx == self.state.split.active_pane
@@ -492,6 +486,12 @@ impl Render for DesktopShellView {
             .id("desktop.shell.root")
             .snapshot("desktop.shell.root", None)
             .track_focus(&self.focus_handle)
+            .capture_any_mouse_down(reference_modifiers(
+                self.editor_host.reference_shift.clone(),
+            ))
+            .capture_any_mouse_up(reference_modifiers(
+                self.editor_host.reference_shift.clone(),
+            ))
             .capture_key_down(cx.listener(Self::capture_header_key))
             .on_key_down(cx.listener(Self::workbench_key))
             .relative()
@@ -507,18 +507,7 @@ impl Render for DesktopShellView {
         }
         let mut body = div().w_full().flex_1().min_h_0().flex().items_stretch();
         if sidebar_w > 0.0 {
-            let sidebar_header_h = if self.state.web_chrome {
-                HEADER_HEIGHT
-            } else {
-                0.0
-            };
-            let panel = self.render_sidebar_panel(
-                &active_route,
-                sidebar_w,
-                body_h - sidebar_header_h,
-                palette,
-                cx,
-            );
+            let panel = self.render_sidebar_panel(&active_route, sidebar_w, body_h, palette, cx);
             let sidebar = div()
                 .w(px(sidebar_w))
                 .h_full()
@@ -526,15 +515,6 @@ impl Render for DesktopShellView {
                 .flex()
                 .flex_col()
                 .bg(palette.bg_sidebar)
-                .children(self.state.web_chrome.then(|| {
-                    div()
-                        .h(px(sidebar_header_h))
-                        .flex_shrink(0.0)
-                        .flex()
-                        .items_center()
-                        .px(px(8.0))
-                        .child(sidebar_switch("desktop.sidebar.collapse", palette, cx))
-                }))
                 .child(div().flex_1().min_h_0().w_full().child(panel));
             body = body.child(sidebar);
         }
@@ -596,6 +576,7 @@ impl Render for DesktopShellView {
                             .absolute()
                             .top_0()
                             .right(px(0.0))
+                            .w(px(WORKBENCH_SIDEBAR_WIDTH.min(vp_w)))
                             .h_full()
                             .occlude()
                             .child(render_doc_inspector(
@@ -655,27 +636,16 @@ impl Render for DesktopShellView {
                 cx,
             ));
         } else if peek_open && let Some(peek_doc_id) = self.state.peek_view.doc_id.clone() {
-            let width = (vp_w - 32.0).clamp(0.0, 780.0);
-            let height = (vp_h - 32.0).clamp(0.0, 580.0);
-            let peek_ox = (vp_w - width) * 0.5 + 18.0;
-            let peek_oy = (vp_h - height) * 0.5 + 70.0;
+            let (peek_w, peek_h) = peek_body_size(vp_w, vp_h);
             let peek_entity = self.editor_host.ensure_peek_editor(
                 &peek_doc_id,
                 self.state.theme,
-                peek_ox,
-                peek_oy,
-                (width - 36.0).max(0.0),
-                (height - 136.0).max(0.0),
+                peek_w,
+                peek_h,
                 &mut self.state.store,
                 cx,
             );
-            root = root.child(render_peek_view_modal(
-                peek_entity,
-                width,
-                height,
-                palette,
-                cx,
-            ));
+            root = root.child(render_peek_view_modal(peek_entity, palette, cx));
         } else if settings_open {
             root = root.child(render_settings_modal(
                 self.state.theme_preference,

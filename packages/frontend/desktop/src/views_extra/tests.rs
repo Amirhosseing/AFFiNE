@@ -174,6 +174,15 @@ fn explorer_overview_links_return_from_collection_and_tag_details() {
 #[test]
 fn trash_confirmation_blocks_shortcuts_and_escape_leaves_the_trash_unchanged() {
     let app = Shell::new(1280);
+    app.window
+        .dispatch_input(PlatformInput::Scroll(ui::ScrollEvent {
+            position: point(px(120.0), px(500.0)),
+            delta: ui::ScrollDelta::Pixels(point(px(0.0), px(-1000.0))),
+            modifiers: ui::Modifiers::default(),
+            touch_phase: ui::TouchPhase::Moved,
+            source: ui::ScrollSource::Pointer,
+        }));
+    app.window.request_frame();
     app.click("desktop.sidebar.trash");
     assert_eq!(app.route(), DesktopRoute::Trash);
     let id = app.update(|shell, _, _| shell.state.store.trashed_docs()[0].id.clone());

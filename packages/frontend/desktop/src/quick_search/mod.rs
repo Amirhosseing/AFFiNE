@@ -44,9 +44,12 @@ impl QuickCommandId {
 
     pub const fn shortcut(self) -> &'static str {
         match self {
-            Self::NewPage => "⌘N",
             Self::ToggleSidebar => "⌘/",
-            Self::NewEdgeless | Self::ToggleTheme | Self::OpenTodayJournal | Self::SplitView => "",
+            Self::NewPage
+            | Self::NewEdgeless
+            | Self::ToggleTheme
+            | Self::OpenTodayJournal
+            | Self::SplitView => "",
         }
     }
 }
@@ -134,9 +137,7 @@ impl QuickSearchState {
                 .is_none_or(|entry| entry.scope == scope)
         });
         let mut visits: Vec<_> = split
-            .panes
-            .iter()
-            .flat_map(|pane| pane.history.entries())
+            .history_entries()
             .filter(|entry| entry.scope == scope)
             .filter_map(|entry| Some((entry.visit_seq(), entry.target.doc_id()?)))
             .collect();
@@ -329,6 +330,91 @@ mod tests {
 
     use super::*;
 
+    fn recent_titles(store: &DesktopDocStore, split: &SplitLayout) -> Vec<String> {
+        QuickSearchState::default()
+            .items_with_split(store, split)
+            .into_iter()
+            .map_while(|item| match item {
+                QuickSearchItem::Doc {
+                    title,
+                    recent: true,
+                    ..
+                } => Some(title),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recent_prioritizes_the_restored_pane_visit() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        let scope = test_scope(&store);
+        let routes: Vec<_> = "ABCDEFGHIJKLXYZ"
+            .chars()
+            .map(|name| {
+                DesktopRoute::Doc(store.create_doc(name.to_string(), DocMode::Page, None, 0))
+            })
+            .collect();
+        let mut split = SplitLayout::single(scope.clone(), routes[0].clone(), DocViewMode::Page);
+        for route in &routes[1..12] {
+            split
+                .active_mut()
+                .navigate(scope.clone(), route.clone(), None);
+        }
+        split.open_in_split(scope.clone(), routes[12].clone(), DocViewMode::Page);
+        split
+            .active_mut()
+            .navigate(scope.clone(), routes[13].clone(), None);
+        split.focus_pane(0);
+        split.active_mut().navigate(scope, routes[14].clone(), None);
+
+        assert_eq!(&recent_titles(&store, &split)[..3], ["Z", "L", "Y"]);
+    }
+
+    #[test]
+    fn recent_tracks_reopened_tabs_in_visit_order() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        let scope = test_scope(&store);
+        let [board, sync, journal] = ["白板", "同步", "日记"]
+            .map(|name| DesktopRoute::Doc(store.create_doc(name, DocMode::Page, None, 0)));
+        let mut split = SplitLayout::single(scope.clone(), board.clone(), DocViewMode::Page);
+        for route in [&sync, &journal, &board, &sync, &journal, &board, &journal] {
+            split
+                .active_mut()
+                .open_tab(scope.clone(), route.clone(), DocViewMode::Page);
+        }
+
+        assert_eq!(split.active().tabs.len(), 3);
+        assert_eq!(recent_titles(&store, &split), ["日记", "白板", "同步"]);
+    }
+
+    #[test]
+    fn recent_includes_background_app_tab_splits() {
+        let store = DesktopDocStore::seed_showcase("2026-12-02");
+        let scope = test_scope(&store);
+        let doc = |id: &str| DesktopRoute::Doc(id.to_owned());
+        let mut split = SplitLayout::single(scope.clone(), doc("doc-arch"), DocViewMode::Page);
+        split.open_in_split(scope.clone(), doc("doc-sync"), DocViewMode::Page);
+        split.focus_pane(0);
+        split
+            .active_mut()
+            .open_tab(scope, doc("doc-board"), DocViewMode::Edgeless);
+        split.sync_app_tab();
+
+        assert!(!split.is_split());
+        let wanted = ["doc-board", "doc-arch", "doc-sync"]
+            .map(|id| store.get_doc(id).unwrap().meta.title.clone());
+        assert_eq!(recent_titles(&store, &split), wanted);
+    }
+
+    fn test_scope(store: &DesktopDocStore) -> Scope {
+        Scope::new(
+            "local-user",
+            "https://app.affine.pro",
+            &store.active_workspace().id,
+        )
+    }
+
     #[test]
     fn recent_orders_visits_and_revisits_across_panes() {
         for (left, right, expected, after_back) in [
@@ -366,26 +452,15 @@ mod tests {
             split.open_in_split(scope.clone(), route(right[0]), DocViewMode::Page);
             split.active_mut().navigate(scope, route(right[1]), None);
 
-            let recent = |split: &SplitLayout| {
-                QuickSearchState::default()
-                    .items_with_split(&store, split)
-                    .into_iter()
-                    .take_while(|item| matches!(item, QuickSearchItem::Doc { recent: true, .. }))
-                    .map(|item| match item {
-                        QuickSearchItem::Doc { title, .. } => title,
-                        QuickSearchItem::Command(_) => unreachable!(),
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(recent(&split), expected);
+            assert_eq!(recent_titles(&store, &split), expected);
             if let Some(expected) = after_back {
                 assert!(split.active_mut().go_back());
                 split.focus_pane(0);
-                assert_eq!(recent(&split), expected);
+                assert_eq!(recent_titles(&store, &split), expected);
                 split.focus_pane(1);
                 assert!(split.active_mut().go_forward());
                 split.focus_pane(0);
-                assert_eq!(recent(&split), ["同步", "日记", "白板"]);
+                assert_eq!(recent_titles(&store, &split), ["同步", "日记", "白板"]);
             }
         }
     }

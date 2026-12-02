@@ -195,6 +195,13 @@ impl NavHistory {
         self.cursor.and_then(|idx| self.entries.get(idx))
     }
 
+    /// Record a visit without changing the navigation stack.
+    pub fn touch_current_visit(&mut self) {
+        if let Some(cursor) = self.cursor {
+            self.visit_at(cursor);
+        }
+    }
+
     pub fn entries(&self) -> &[NavEntry] {
         &self.entries
     }
@@ -468,6 +475,10 @@ mod tests {
 
         history.push(scope.clone(), NavTarget::Home, origin, None);
         assert!(history.back().unwrap().visit_seq() > other.current().unwrap().visit_seq());
+        let last_visit = history.current().unwrap().visit_seq();
+        history.touch_current_visit();
+        assert!(history.current().unwrap().visit_seq() > last_visit);
+        assert!(history.can_forward());
         assert_eq!(history.entry_by_seq(seq), Some(&first));
         assert_eq!(history.encode_current_web_state_json().unwrap(), json);
         assert!(!json.contains("visitSeq"));

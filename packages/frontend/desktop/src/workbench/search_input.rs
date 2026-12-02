@@ -138,21 +138,24 @@ impl DesktopShellView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         let command = modifiers.platform || modifiers.control;
+        if key == "escape" {
+            if self.search_input.composing() {
+                self.search_input.cancel_preedit();
+                self.search_input_changed(window, cx);
+            } else {
+                self.dismiss_modal(window, cx);
+            }
+            return true;
+        }
         if !self.quick_search_focus.is_focused(window) {
             window.focus(&self.quick_search_focus, cx);
             return true;
         }
         if self.search_input.composing() {
-            if key == "escape" {
-                self.search_input.cancel_preedit();
-                self.search_input_changed(window, cx);
-                return true;
-            }
             return false;
         }
 
         match key {
-            "escape" => self.dismiss_modal(window, cx),
             "up" | "down" => {
                 let qs = &mut self.state.quick_search;
                 let items = qs.items_with_split(&self.state.store, &self.state.split);
@@ -793,9 +796,16 @@ mod tests {
             let app = TestShell::new(390, 844);
             app.click("desktop.topbar.sidebar_toggle");
 
-            for cancel in ["escape", "backdrop"] {
+            for cancel in ["escape", "unfocused escape", "backdrop"] {
                 app.click("desktop.sidebar.quick_search");
-                if cancel == "escape" {
+                if cancel == "unfocused escape" {
+                    app.shell(|shell, window, cx| {
+                        window.focus(&shell.focus_handle, cx);
+                        assert!(!shell.quick_search_focus.is_focused(window));
+                    });
+                    app.frame();
+                }
+                if cancel.ends_with("escape") {
                     app.key("escape");
                 } else {
                     app.window.simulate_click(point(px(8.0), px(80.0)));

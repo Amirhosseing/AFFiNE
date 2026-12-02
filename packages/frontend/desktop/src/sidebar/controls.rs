@@ -43,10 +43,9 @@ pub(super) fn workspace_header(
     .min_w_0()
     .snapshot("desktop.sidebar.workspace_switcher", None)
     .when_some(trigger_bounds.clone(), |el, bounds| {
-        el.relative().child(trigger_hit_area(bounds))
-    })
-    .when(store.is_readonly_sqlite(), |el| {
-        el.child(caption("Read-only", palette))
+        el.relative()
+            .child(trigger_hit_area(bounds))
+            .child(dropdown(workspace_list(store, palette, trigger_bounds, cx)))
     })
     .on_click(cx.listener(|this, _, _, cx| {
         this.state.sidebar.popup = None;
@@ -68,13 +67,6 @@ pub(super) fn workspace_header(
                 }),
             ),
         )
-        .when(sidebar.workspace_menu_open, |el| {
-            el.child(deferred(
-                anchored()
-                    .position(point(px(8.0), px(44.0)))
-                    .child(workspace_list(store, palette, trigger_bounds, cx)),
-            ))
-        })
 }
 
 fn workspace_card(
@@ -211,7 +203,10 @@ pub(super) fn quick_actions(
                 !readonly,
                 |el| {
                     el.on_click(cx.listener(|this, _, window, cx| {
-                        this.state.create_new_doc(DocMode::Page);
+                        this.state
+                            .create_new_doc(crate::settings_modal::new_doc_default_mode(
+                                &this.state,
+                            ));
                         close_drawer(&mut this.state.sidebar, window);
                         cx.notify();
                     }))
@@ -235,44 +230,11 @@ pub(super) fn quick_actions(
                     this.state.sidebar.popup = open.then_some(Popup::NewDoc);
                     cx.notify();
                 }))
+            })
+            .when(menu_open, |el| {
+                el.child(dropdown(new_doc_menu(palette, trigger_bounds, cx)))
             }),
-        )
-        .when(menu_open, |el| {
-            let mut menu = popup_panel(
-                "desktop.sidebar.new_doc_menu",
-                164.0,
-                palette,
-                trigger_bounds,
-                cx,
-            );
-            for (id, icon, label, mode) in [
-                (
-                    "desktop.sidebar.menu_new_page",
-                    DOC_ICON_SVG,
-                    "New Page",
-                    DocMode::Page,
-                ),
-                (
-                    "desktop.sidebar.new_edgeless",
-                    EDGELESS_ICON_SVG,
-                    "New Edgeless",
-                    DocMode::Edgeless,
-                ),
-            ] {
-                menu = menu.child(
-                    nav_row(id, icon, label, false, palette)
-                        .snapshot(id, Some("desktop.sidebar.new_doc_menu"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.state.create_new_doc(mode);
-                            close_drawer(&mut this.state.sidebar, window);
-                            cx.notify();
-                        })),
-                );
-            }
-            el.child(deferred(
-                anchored().position(point(px(84.0), px(82.0))).child(menu),
-            ))
-        });
+        );
     div()
         .h(px(36.0))
         .flex_shrink(0.0)
@@ -299,6 +261,50 @@ pub(super) fn quick_actions(
             })),
         )
         .child(add)
+}
+
+fn new_doc_menu(
+    palette: DesktopPalette,
+    trigger_bounds: Option<PopupTriggerBounds>,
+    cx: &Context<DesktopShellView>,
+) -> Stateful<ui::Div> {
+    let id = "desktop.sidebar.new_doc_menu";
+    popup_panel(id, 164.0, palette, trigger_bounds, cx).children(
+        [
+            (
+                "desktop.sidebar.menu_new_page",
+                DOC_ICON_SVG,
+                "New Page",
+                DocMode::Page,
+            ),
+            (
+                "desktop.sidebar.new_edgeless",
+                EDGELESS_ICON_SVG,
+                "New Edgeless",
+                DocMode::Edgeless,
+            ),
+        ]
+        .into_iter()
+        .map(|(action, icon, label, mode)| {
+            nav_row(action, icon, label, false, palette)
+                .snapshot(action, Some(id))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.state.sidebar.dismiss_popups();
+                    this.state.create_new_doc(mode);
+                    close_drawer(&mut this.state.sidebar, window);
+                    cx.notify();
+                }))
+        }),
+    )
+}
+
+fn dropdown(panel: impl IntoElement) -> impl IntoElement {
+    div()
+        .absolute()
+        .top(ui::relative(1.0))
+        .left(px(0.0))
+        .mt(px(4.0))
+        .child(deferred(anchored().child(panel)))
 }
 
 fn button(
@@ -346,6 +352,7 @@ pub(super) fn popup_panel(
         .id(id)
         .snapshot(id, Some("desktop.sidebar"))
         .occlude()
+        .on_click(|_, _, app| app.stop_propagation())
         .w(px(width))
         .flex()
         .flex_col()

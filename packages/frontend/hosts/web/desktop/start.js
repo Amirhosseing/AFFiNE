@@ -155,6 +155,43 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
   };
 }
 
+const DOC_MODE_KEY = 'affine:desktop:default-doc-mode';
+const THEME_KEY = 'affine:desktop:theme-preference';
+
+function desktopHost(env, params, media) {
+  const read = key => {
+    try {
+      return env.localStorage?.getItem(key);
+    } catch {
+      return null;
+    }
+  };
+  const theme = read(THEME_KEY);
+  const queryTheme = params.get('theme');
+  return {
+    defaultDocMode: read(DOC_MODE_KEY) === 'edgeless' ? 'edgeless' : 'page',
+    themePreference: ['light', 'dark', 'system'].includes(theme)
+      ? theme
+      : queryTheme === 'light' || queryTheme === 'dark'
+        ? queryTheme
+        : 'system',
+    savePreferences(mode, preference) {
+      try {
+        if (mode !== undefined) env.localStorage?.setItem(DOC_MODE_KEY, mode);
+        if (preference !== undefined) {
+          env.localStorage?.setItem(THEME_KEY, preference);
+        }
+      } catch {
+        // The mounted desktop keeps its settings when browser storage is unavailable.
+      }
+    },
+    onSplitClosed: () => clearDesktopSplit(env),
+    watchSystemTheme(callback) {
+      media?.addEventListener('change', event => callback(event.matches));
+    },
+  };
+}
+
 export async function startDesktop(
   wasm,
   fontUrls = defaultFonts,
@@ -162,7 +199,8 @@ export async function startDesktop(
   prefersDark,
   preview,
   openStore = openDesktopStore,
-  locks = globalThis.navigator?.locks
+  locks = globalThis.navigator?.locks,
+  env = globalThis
 ) {
   const [, fonts] = await Promise.all([
     wasm.default(),
@@ -173,8 +211,6 @@ export async function startDesktop(
     preview.registerFont(bytes);
   }
   const params = new URLSearchParams(search);
-  const theme = params.get('theme');
-  const dark = theme === 'dark' || (theme !== 'light' && prefersDark);
   const split = params.get('split');
   // Tabs of one origin read the stores and seed the empty workspaces one at a
   // time: a tab holds the lock until its seed writes commit or a write fails.
@@ -182,15 +218,16 @@ export async function startDesktop(
   // `navigator.locks`, two seeds merge to the content of one seed.
   const mount = async () => {
     const store = await openStore(wasm.web_desktop_workspace_ids());
+    const media = env.matchMedia?.('(prefers-color-scheme: dark)');
     try {
       wasm.wasm_desktop_main(
-        dark,
+        media?.matches ?? prefersDark,
         split === 'true' || split === '1',
         params.get('workspace') || undefined,
         params.get('doc') || undefined,
         store ?? undefined,
         Date.now(),
-        () => clearDesktopSplit(globalThis)
+        desktopHost(env, params, media)
       );
     } finally {
       store?.releaseInitialFrames?.();
