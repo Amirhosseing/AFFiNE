@@ -32,14 +32,11 @@ pub const MAX_SEAT_LIMIT: i32 = 100_000;
 /// Maximum ECMAScript safe integer (`2^53 - 1 = 9_007_199_254_740_991`).
 pub const MAX_SAFE_INT: i64 = (1_i64 << 53) - 1;
 
-/// Public key for the bundled non-commercial default self-hosted license.
-pub const COMMUNITY_DEFAULT_PUBLIC_KEY: &str = "\
------BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEq3h5nA0kv+Jw1YQmQP+/G0r51oAV
-y7eHpKl0eg1/KbtBUZMmOtyo3/dKGl7mPAl/3BdLTcepmArQdirXALJ5Iw==
------END PUBLIC KEY-----";
+/// Public key for the bundled non-commercial default self-hosted license,
+/// populated at compile time from `AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY`.
+pub const COMMUNITY_DEFAULT_PUBLIC_KEY: Option<&'static str> = option_env!("AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY");
 
-/// Pre-signed bundled default self-hosted license (10 seats / 100 GiB / 100 MiB blob / 30d history / 10 copilot actions).
+/// Pre-signed bundled default self-hosted license (10 seats / 100 GiB / 100 MiB blob / 30d history / BYOK).
 pub const DEFAULT_SELFHOST_LICENSE_BYTES: &[u8] = include_bytes!("../assets/default-selfhost-10s-100g.license.json");
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -183,19 +180,20 @@ impl Default for Keyring {
 }
 
 impl Keyring {
-  /// Builds the default keyring with `community-default-v1` and, when set at
-  /// compile time, `pro-v1` from `option_env!("AFFINE_PRO_PUBLIC_KEY")`.
+  /// Builds the default keyring from compile-time `AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY`
+  /// and `AFFINE_PRO_PUBLIC_KEY` environment variables when present.
   pub fn new() -> Self {
+    Self::from_keys(COMMUNITY_DEFAULT_PUBLIC_KEY, option_env!("AFFINE_PRO_PUBLIC_KEY"))
+  }
+
+  /// Builds a keyring from explicit optional `community-default-v1` and `pro-v1` PEM public keys.
+  pub fn from_keys(community_public_key_pem: Option<&str>, pro_public_key_pem: Option<&str>) -> Self {
     let mut keys = BTreeMap::new();
-    keys.insert(
-      COMMUNITY_DEFAULT_KID.to_owned(),
-      COMMUNITY_DEFAULT_PUBLIC_KEY.to_owned(),
-    );
-    if let Some(pro_pem) = option_env!("AFFINE_PRO_PUBLIC_KEY") {
-      let trimmed = pro_pem.trim();
-      if !trimmed.is_empty() {
-        keys.insert(PRO_KID.to_owned(), trimmed.to_owned());
-      }
+    if let Some(community_pem) = community_public_key_pem.map(str::trim).filter(|k| !k.is_empty()) {
+      keys.insert(COMMUNITY_DEFAULT_KID.to_owned(), community_pem.to_owned());
+    }
+    if let Some(pro_pem) = pro_public_key_pem.map(str::trim).filter(|k| !k.is_empty()) {
+      keys.insert(PRO_KID.to_owned(), pro_pem.to_owned());
     }
     Self { keys }
   }
@@ -245,9 +243,6 @@ pub fn verify_license_v2(
   if claims.kid != COMMUNITY_DEFAULT_KID && claims.kid != PRO_KID {
     return Err(LicenseV2Error::UnknownKeyId(claims.kid.clone()));
   }
-  let public_key_pem = keyring
-    .get(&claims.kid)
-    .ok_or_else(|| LicenseV2Error::UnknownKeyId(claims.kid.clone()))?;
 
   // Hard privilege separation for community-default-v1.
   if claims.kid == COMMUNITY_DEFAULT_KID {
@@ -255,7 +250,6 @@ pub fn verify_license_v2(
       && claims.scope.workspace_id.is_none()
       && claims.tier == "selfhost_default"
       && !claims.rights.commercial
-      && !claims.rights.copilot_byok
       && !claims.rights.unlimited_copilot;
     if !allowed {
       return Err(LicenseV2Error::InvalidClaims(
@@ -263,6 +257,10 @@ pub fn verify_license_v2(
       ));
     }
   }
+
+  let public_key_pem = keyring
+    .get(&claims.kid)
+    .ok_or_else(|| LicenseV2Error::UnknownKeyId(claims.kid.clone()))?;
 
   let tier = match claims.tier.as_str() {
     "selfhost_default" => LicenseTier::SelfhostDefault,
@@ -439,13 +437,16 @@ fn parse_rfc3339(field: &str, value: &str) -> Result<DateTime<Utc>, LicenseV2Err
 pub fn default_selfhost_access_grant() -> AccessGrant {
   static BUNDLED_DEFAULT: OnceLock<AccessGrant> = OnceLock::new();
   BUNDLED_DEFAULT
-    .get_or_init(|| {
-      let baseline_epoch = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-        .expect("static RFC3339 baseline epoch")
-        .with_timezone(&Utc);
-      default_selfhost_access_grant_from(DEFAULT_SELFHOST_LICENSE_BYTES, &Keyring::new(), baseline_epoch)
-    })
+    .get_or_init(|| bundled_default_grant_with_key(DEFAULT_SELFHOST_LICENSE_BYTES, COMMUNITY_DEFAULT_PUBLIC_KEY))
     .clone()
+}
+
+pub fn bundled_default_grant_with_key(payload: &[u8], community_public_key_pem: Option<&str>) -> AccessGrant {
+  let baseline_epoch = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+    .expect("static RFC3339 baseline epoch")
+    .with_timezone(&Utc);
+  let keyring = Keyring::from_keys(community_public_key_pem, None);
+  default_selfhost_access_grant_from(payload, &keyring, baseline_epoch)
 }
 
 pub fn default_selfhost_access_grant_from(payload: &[u8], keyring: &Keyring, now: DateTime<Utc>) -> AccessGrant {
@@ -1052,26 +1053,94 @@ mod tests {
 
   #[test]
   fn bundled_default_license_verifies_and_matches_contract() {
-    let keyring = Keyring::new();
-    let verified = verify_license_v2(DEFAULT_SELFHOST_LICENSE_BYTES, &keyring, None, fixed_now())
-      .expect("bundled default license must verify against COMMUNITY_DEFAULT_PUBLIC_KEY");
-    assert_eq!(verified.tier, LicenseTier::SelfhostDefault);
-    let grant = verified.into_access_grant();
-    assert_eq!(grant.tier, LicenseTier::SelfhostDefault);
-    assert_eq!(grant.billing_subject, BillingSubject::Owner);
-    assert_eq!(grant.seat_quantity, Some(10));
-    assert_eq!(grant.limits.seat_limit, 10);
-    assert_eq!(grant.limits.blob_limit_bytes, 104_857_600);
-    assert_eq!(grant.limits.storage_quota_bytes, 107_374_182_400);
-    assert_eq!(grant.limits.history_period_seconds, 2_592_000);
-    assert_eq!(grant.limits.copilot_action_limit, Some(10));
-    assert!(!grant.rights.commercial);
-    assert!(!grant.rights.copilot_byok);
-    assert!(!grant.rights.unlimited_copilot);
-    assert!(grant.diagnostics.is_empty());
+    let (test_signing_key, test_pub) = test_pro_keypair(0x33);
+    let test_claims = LicenseClaimsV2 {
+      format_version: 2,
+      kid: COMMUNITY_DEFAULT_KID.to_owned(),
+      license_id: "affine-community-default-10s-100g-v1".to_owned(),
+      audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
+      scope: LicenseScopeV2 {
+        kind: "instance_default".to_owned(),
+        workspace_id: None,
+      },
+      tier: "selfhost_default".to_owned(),
+      limits: LicenseLimitsV2 {
+        blob_limit_bytes: 104_857_600,
+        storage_quota_bytes: 107_374_182_400,
+        seat_limit: 10,
+        seat_quota_bytes: None,
+        history_period_seconds: 2_592_000,
+        copilot_action_limit: None,
+      },
+      rights: LicenseRightsV2 {
+        commercial: false,
+        copilot_byok: true,
+        unlimited_copilot: false,
+      },
+      recurring: None,
+      issued_at: "2026-01-01T00:00:00Z".to_owned(),
+      not_before: "2026-01-01T00:00:00Z".to_owned(),
+      expires_at: None,
+    };
+    let test_signed = sign_claims(&test_claims, &test_signing_key);
+    let expected_grant = AccessGrant {
+      tier: LicenseTier::SelfhostDefault,
+      billing_subject: BillingSubject::Owner,
+      seat_quantity: Some(10),
+      expires_at: None,
+      limits: Limits {
+        blob_limit_bytes: 104_857_600,
+        storage_quota_bytes: 107_374_182_400,
+        seat_limit: 10,
+        seat_quota_bytes: None,
+        history_period_seconds: 2_592_000,
+        copilot_action_limit: None,
+      },
+      rights: Rights {
+        commercial: false,
+        copilot_byok: true,
+        unlimited_copilot: false,
+      },
+      diagnostics: Vec::new(),
+    };
+    assert_eq!(
+      bundled_default_grant_with_key(&test_signed, Some(&test_pub)),
+      expected_grant
+    );
 
-    let default_grant = default_selfhost_access_grant();
-    assert_eq!(default_grant, grant);
+    for missing in [None, Some(""), Some("   ")] {
+      let missing_grant = bundled_default_grant_with_key(DEFAULT_SELFHOST_LICENSE_BYTES, missing);
+      assert_eq!(missing_grant.tier, LicenseTier::SelfhostDefault);
+      assert_eq!(missing_grant.seat_quantity, Some(0));
+      assert_eq!(missing_grant.limits.seat_limit, 0);
+      assert_eq!(missing_grant.limits.storage_quota_bytes, 0);
+      assert_eq!(missing_grant.limits.copilot_action_limit, Some(0));
+      assert!(!missing_grant.rights.commercial);
+      assert!(!missing_grant.rights.copilot_byok);
+      assert!(!missing_grant.rights.unlimited_copilot);
+      assert_eq!(missing_grant.diagnostics.len(), 1);
+    }
+
+    let keyring = Keyring::new();
+    if COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+      let verified = verify_license_v2(DEFAULT_SELFHOST_LICENSE_BYTES, &keyring, None, fixed_now())
+        .expect("bundled default license must verify against COMMUNITY_DEFAULT_PUBLIC_KEY");
+      assert_eq!(verified.tier, LicenseTier::SelfhostDefault);
+      let grant = verified.into_access_grant();
+      assert_eq!(grant, expected_grant);
+      assert_eq!(default_selfhost_access_grant(), expected_grant);
+    } else {
+      assert!(matches!(
+        verify_license_v2(DEFAULT_SELFHOST_LICENSE_BYTES, &keyring, None, fixed_now()),
+        Err(LicenseV2Error::UnknownKeyId(ref kid)) if kid == COMMUNITY_DEFAULT_KID
+      ));
+      let fail_closed = default_selfhost_access_grant();
+      assert_eq!(fail_closed.limits.seat_limit, 0);
+      assert_eq!(fail_closed.limits.storage_quota_bytes, 0);
+      assert_eq!(fail_closed.limits.copilot_action_limit, Some(0));
+      assert!(!fail_closed.rights.copilot_byok);
+      assert_eq!(fail_closed.diagnostics.len(), 1);
+    }
   }
 
   #[test]
@@ -1162,7 +1231,7 @@ mod tests {
     let mut byok = LicenseClaimsV2 {
       format_version: 2,
       kid: COMMUNITY_DEFAULT_KID.to_owned(),
-      license_id: "fake-byok".to_owned(),
+      license_id: "selfhost-byok".to_owned(),
       audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
       scope: LicenseScopeV2 {
         kind: "instance_default".to_owned(),
@@ -1175,7 +1244,7 @@ mod tests {
         seat_limit: 10,
         seat_quota_bytes: None,
         history_period_seconds: 0,
-        copilot_action_limit: Some(10),
+        copilot_action_limit: None,
       },
       rights: LicenseRightsV2 {
         commercial: false,
@@ -1188,12 +1257,10 @@ mod tests {
       expires_at: None,
     };
     let byok_raw = sign_claims(&byok, &signing_key);
-    assert!(matches!(
-      verify_license_v2(&byok_raw, &keyring, None, fixed_now()),
-      Err(LicenseV2Error::InvalidClaims(_))
-    ));
+    let verified_byok = verify_license_v2(&byok_raw, &keyring, None, fixed_now()).unwrap();
+    assert!(verified_byok.claims.rights.copilot_byok);
+    assert!(!verified_byok.claims.rights.commercial);
 
-    byok.rights.copilot_byok = false;
     byok.rights.unlimited_copilot = true;
     let unlimited_raw = sign_claims(&byok, &signing_key);
     assert!(matches!(

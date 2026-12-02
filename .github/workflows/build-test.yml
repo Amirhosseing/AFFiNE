@@ -797,6 +797,7 @@ jobs:
         MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEObwJiTmbui7rkWfPJ7Lozvuy2Rcl
         otcrb0V6dlS2ijKEShm7ZttTwQn08xzesdjX/AxpoR5X9yfoHkauIBuuMQ==
         -----END PUBLIC KEY-----
+      AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY: ${{ secrets.AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
       CARGO_PROFILE_RELEASE_DEBUG: '1'
       CARGO_PROFILE_RELEASE_LTO: 'thin'
@@ -1275,6 +1276,8 @@ jobs:
         run: cargo nextest run --workspace --exclude affine_server_native --features use-as-lib --no-fail-fast
 
       - name: Run server-native Rust tests with PostgreSQL and Redis
+        env:
+          AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY: ${{ secrets.AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY }}
         run: cargo nextest run -p affine_server_native --no-fail-fast --test-threads=1
 
       - name: Run native storage cleanup integration tests
@@ -1283,6 +1286,7 @@ jobs:
       - name: Run entitlement invalidation and receipt fencing integration tests
         env:
           AFFINE_W0A_REQUIRE_SERVICES: '1'
+          AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY: ${{ secrets.AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY }}
         run: >-
           cargo test -p affine_server_native --
           runtime::backend_runtime::invalidation::tests

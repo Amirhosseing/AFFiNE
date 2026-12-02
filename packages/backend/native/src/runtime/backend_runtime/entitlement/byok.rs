@@ -86,20 +86,22 @@ impl BackendRuntime {
     } else {
       None
     };
+    let selfhost_allowed = deployment != Deployment::SelfHosted || workspace.rights.copilot_byok;
     let evaluate = |execution| {
-      evaluate_byok_access(
-        ByokAccessContext {
-          deployment: match deployment {
-            Deployment::Cloud => CoreDeployment::Cloud,
-            Deployment::SelfHosted => CoreDeployment::SelfHosted,
+      selfhost_allowed
+        && evaluate_byok_access(
+          ByokAccessContext {
+            deployment: match deployment {
+              Deployment::Cloud => CoreDeployment::Cloud,
+              Deployment::SelfHosted => CoreDeployment::SelfHosted,
+            },
+            execution,
           },
-          execution,
-        },
-        Some(workspace.rights),
-        Some(owner.rights),
-        actor,
-      )
-      .allowed
+          Some(workspace.rights),
+          Some(owner.rights),
+          actor,
+        )
+        .allowed
     };
     let result = RuntimeByokEntitlement {
       server: evaluate(ByokExecution::Server),

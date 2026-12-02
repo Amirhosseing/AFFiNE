@@ -20,23 +20,19 @@ pub mod workspace;
 
 use std::sync::Arc;
 
-use async_graphql::{
-  Context, EmptySubscription, InputValueError, InputValueResult, MergedObject, Object, Result, Scalar, ScalarType,
-  Schema, Upload, Value,
-};
-use serde::{Deserialize, Serialize};
-use server_domain::users::CurrentUserView;
-use server_types::DomainError;
-
-use crate::AppState;
-use crate::legacy_compat::errors::{domain_error_to_graphql, envelope_to_graphql};
-use crate::rest::version_guard::VersionGuardError;
-
 pub use admin::{
   CredentialsRequirementType, FeatureType, PasswordLimitsType, ServerConfigType, ServerDeploymentType, ServerFeature,
   UpdateAppConfigInput,
 };
+use async_graphql::{
+  Context, EmptySubscription, InputValueError, InputValueResult, MergedObject, Object, Result, Scalar, ScalarType,
+  Schema, Upload, Value,
+};
+pub use async_graphql::{Value as GraphqlConstValue, parser as graphql_parser};
 pub use blob::{BlobUploadInit, BlobUploadMethod, BlobUploadedPart, ListedBlob};
+use serde::{Deserialize, Serialize};
+use server_domain::users::CurrentUserView;
+use server_types::DomainError;
 pub use user::{
   DeleteAccount, LimitedUserType, PublicUserType, RemoveAvatar, UpdateUserInput, UpdateUserSettingsInput,
   UserOrLimitedUser, UserSettingsType, UserType, WorkspaceUserType,
@@ -46,7 +42,11 @@ pub use workspace::{
   UpdateWorkspaceInput, WorkspaceInviteLinkExpireTime, WorkspaceMemberStatus, WorkspacePermissions, WorkspaceType,
 };
 
-pub use async_graphql::{Value as GraphqlConstValue, parser as graphql_parser};
+use crate::{
+  AppState,
+  legacy_compat::errors::{domain_error_to_graphql, envelope_to_graphql},
+  rest::version_guard::VersionGuardError,
+};
 pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
 
 /// `v0.27.5` `JSON` scalar.
@@ -90,7 +90,8 @@ impl ScalarType for JsonObjectScalar {
   }
 }
 
-/// Request-scoped authenticated principal injected into GraphQL execution context.
+/// Request-scoped authenticated principal injected into GraphQL execution
+/// context.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedUser {
   pub user_id: String,
@@ -115,13 +116,15 @@ pub(crate) fn graphql_request_id(state: &AppState) -> String {
 
 /// Request-scoped cookie version rejection stored when a GraphQL request's
 /// cookie session failed `client.versionControl` so `@Public()` queries see
-/// anonymous `None` while protected resolvers return `403 UNSUPPORTED_CLIENT_VERSION`.
+/// anonymous `None` while protected resolvers return `403
+/// UNSUPPORTED_CLIENT_VERSION`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RejectedCookieVersion(pub VersionGuardError);
 
 /// Request-scoped principal resolution failure (e.g. Bearer version rejection
 /// or invalid access token) enforced per root GraphQL field so `async-graphql`
-/// attaches exact field `path` and preserves nullable vs non-null `data` semantics.
+/// attaches exact field `path` and preserves nullable vs non-null `data`
+/// semantics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RejectedGraphqlAuth(pub crate::legacy_compat::errors::LegacyErrorEnvelope);
 
@@ -134,9 +137,9 @@ pub(crate) struct ResolvedGraphqlPrincipal {
 
 /// Request-scoped lazy principal resolver for GraphQL HTTP requests.
 /// Runs `resolve_request_principal_with_policy` at most once and only when
-/// at least one non-introspection root `Query`/`Mutation` field actually executes,
-/// so syntax/validation errors, `{ __typename }`, and `@skip(if: true)` queries
-/// never trigger DB writes or session revocations.
+/// at least one non-introspection root `Query`/`Mutation` field actually
+/// executes, so syntax/validation errors, `{ __typename }`, and `@skip(if:
+/// true)` queries never trigger DB writes or session revocations.
 #[derive(Clone)]
 pub(crate) struct LazyGraphqlPrincipal {
   state: crate::RouterState,
@@ -599,7 +602,8 @@ pub fn build_schema(state: Arc<AppState>) -> AppSchema {
 }
 
 /// Exports SDL from `AppSchema` while escaping unescaped inner double quotes in
-/// `@deprecated(reason: "...")` emitted by `async-graphql 7.0.17` `Schema::sdl()`.
+/// `@deprecated(reason: "...")` emitted by `async-graphql 7.0.17`
+/// `Schema::sdl()`.
 pub fn export_valid_sdl(schema: &AppSchema) -> String {
   let raw = schema.sdl();
   const MARKER: &str = "@deprecated(reason: \"";
@@ -689,7 +693,8 @@ mod tests {
       );
       let schema = build_schema(state);
 
-      // 1. Anonymous currentUser -> null; anonymous workspace -> AUTHENTICATION_REQUIRED (401)
+      // 1. Anonymous currentUser -> null; anonymous workspace ->
+      //    AUTHENTICATION_REQUIRED (401)
       let cur_resp = schema.execute(Request::new("{ currentUser { id } }")).await;
       assert!(cur_resp.errors.is_empty());
       assert_eq!(
@@ -697,15 +702,14 @@ mod tests {
         serde_json::json!({ "currentUser": null })
       );
 
-      let anon_ws = schema
-        .execute(Request::new("{ workspace(id: \"ws-1\") { id } }"))
-        .await;
+      let anon_ws = schema.execute(Request::new("{ workspace(id: \"ws-1\") { id } }")).await;
       assert_eq!(anon_ws.errors.len(), 1);
       let ext = anon_ws.errors[0].extensions.as_ref().expect("extensions");
       assert_eq!(ext.get("status"), Some(&Value::from(401)));
       assert_eq!(ext.get("type"), Some(&Value::from("AUTHENTICATION_REQUIRED")));
 
-      // 2. Authenticated without workspace authorization (or wrong workspace_id) -> ACTION_FORBIDDEN (403)
+      // 2. Authenticated without workspace authorization (or wrong
+      //    workspace_id) -> ACTION_FORBIDDEN (403)
       let unauthz_ws = schema
         .execute(
           Request::new("{ workspace(id: \"ws-1\") { id } }").data(AuthenticatedUser {
@@ -738,11 +742,14 @@ mod tests {
       assert_eq!(ext.get("status"), Some(&Value::from(403)));
       assert_eq!(ext.get("type"), Some(&Value::from("ACTION_FORBIDDEN")));
 
-      // 3. Authenticated + authorized workspace usage -> returns exact WorkspaceQuotaType
+      // 3. Authenticated + authorized workspace usage -> returns exact
+      //    WorkspaceQuotaType
       let ok_resp = schema
         .execute(
           Request::new(
-            "{ currentUser { id } workspace(id: \"ws-1\") { id quota { name blobLimit storageQuota usedStorageQuota historyPeriod memberLimit memberCount overcapacityMemberCount humanReadable { name blobLimit storageQuota storageQuotaUsed historyPeriod memberLimit memberCount overcapacityMemberCount } } } }",
+            "{ currentUser { id } workspace(id: \"ws-1\") { id quota { name blobLimit storageQuota usedStorageQuota \
+             historyPeriod memberLimit memberCount overcapacityMemberCount humanReadable { name blobLimit \
+             storageQuota storageQuotaUsed historyPeriod memberLimit memberCount overcapacityMemberCount } } } }",
           )
           .data(AuthenticatedUser {
             user_id: "user-1".into(),
@@ -760,18 +767,30 @@ mod tests {
       assert_eq!(data["currentUser"]["id"], "user-1");
       assert_eq!(data["workspace"]["id"], "ws-1");
       let q = &data["workspace"]["quota"];
+      let has_community_key = server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty());
       assert_eq!(q["name"], "Pro");
-      assert_eq!(q["blobLimit"], 104_857_600);
-      assert_eq!(q["storageQuota"], 107_374_182_400_i64);
       assert_eq!(q["usedStorageQuota"], 104_857_600);
-      assert_eq!(q["historyPeriod"], 2_592_000);
-      assert_eq!(q["memberLimit"], 10);
       assert_eq!(q["memberCount"], 3);
-      assert_eq!(q["overcapacityMemberCount"], 0);
-      assert_eq!(q["humanReadable"]["blobLimit"], "100 MB");
-      assert_eq!(q["humanReadable"]["storageQuota"], "100 GB");
       assert_eq!(q["humanReadable"]["storageQuotaUsed"], "100 MB");
-      assert_eq!(q["humanReadable"]["historyPeriod"], "30 days");
+      if has_community_key {
+        assert_eq!(q["blobLimit"], 104_857_600);
+        assert_eq!(q["storageQuota"], 107_374_182_400_i64);
+        assert_eq!(q["historyPeriod"], 2_592_000);
+        assert_eq!(q["memberLimit"], 10);
+        assert_eq!(q["overcapacityMemberCount"], 0);
+        assert_eq!(q["humanReadable"]["blobLimit"], "100 MB");
+        assert_eq!(q["humanReadable"]["storageQuota"], "100 GB");
+        assert_eq!(q["humanReadable"]["historyPeriod"], "30 days");
+      } else {
+        assert_eq!(q["blobLimit"], 0);
+        assert_eq!(q["storageQuota"], 0);
+        assert_eq!(q["historyPeriod"], 0);
+        assert_eq!(q["memberLimit"], 0);
+        assert_eq!(q["overcapacityMemberCount"], 3);
+        assert_eq!(q["humanReadable"]["blobLimit"], "0 B");
+        assert_eq!(q["humanReadable"]["storageQuota"], "0 B");
+        assert_eq!(q["humanReadable"]["historyPeriod"], "0 days");
+      }
 
       // 4. Lazy field-level SafeInt validation:
       let name_only_resp = schema
@@ -983,8 +1002,8 @@ mod tests {
           .await
           .expect("insert workspace");
         sqlx::query(
-          "INSERT INTO workspace_members(id, workspace_id, user_id, role, source, state) \
-           VALUES ($1, $2, $3, 'owner', 'legacy', 'active')",
+          "INSERT INTO workspace_members(id, workspace_id, user_id, role, source, state) VALUES ($1, $2, $3, 'owner', \
+           'legacy', 'active')",
         )
         .bind(format!("perm_{}", uuid::Uuid::new_v4().simple()))
         .bind(ws_id)
@@ -1071,6 +1090,56 @@ mod tests {
       }
     }
 
+    struct TenSeatTestQuotaGate;
+    #[async_trait::async_trait]
+    impl server_spi::QuotaGate for TenSeatTestQuotaGate {
+      async fn resolve_workspace_grant(
+        &self,
+        _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        _workspace_id: &str,
+        _now: chrono::DateTime<chrono::Utc>,
+      ) -> std::result::Result<server_types::AccessGrant, server_types::DomainError> {
+        Ok(server_types::AccessGrant {
+          tier: server_types::LicenseTier::SelfhostDefault,
+          billing_subject: server_types::BillingSubject::Workspace,
+          seat_quantity: None,
+          expires_at: None,
+          limits: server_types::Limits {
+            blob_limit_bytes: 104_857_600,
+            storage_quota_bytes: 107_374_182_400,
+            seat_limit: 10,
+            seat_quota_bytes: None,
+            history_period_seconds: 2_592_000,
+            copilot_action_limit: None,
+          },
+          rights: server_types::Rights {
+            commercial: false,
+            copilot_byok: true,
+            unlimited_copilot: false,
+          },
+          diagnostics: Vec::new(),
+        })
+      }
+
+      async fn check_seat_admission(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        workspace_id: &str,
+        current_active_seats: i32,
+        adding_seats: i32,
+        now: chrono::DateTime<chrono::Utc>,
+      ) -> std::result::Result<server_types::AccessGrant, server_types::DomainError> {
+        let grant = self.resolve_workspace_grant(tx, workspace_id, now).await?;
+        if current_active_seats.saturating_add(adding_seats) > grant.limits.seat_limit {
+          return Err(server_types::DomainError::QuotaExceeded {
+            kind: "seat_limit",
+            message: "seat limit exceeded".into(),
+          });
+        }
+        Ok(grant)
+      }
+    }
+
     struct CountingRateLimitExtension {
       base: CommunityExtension,
       policy: Arc<dyn server_spi::RateLimitPolicy>,
@@ -1080,7 +1149,11 @@ mod tests {
         self.base.edition_name()
       }
       fn quota_gate(&self) -> Arc<dyn server_spi::QuotaGate> {
-        self.base.quota_gate()
+        if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+          self.base.quota_gate()
+        } else {
+          Arc::new(TenSeatTestQuotaGate)
+        }
       }
       fn session_policy(&self) -> Arc<dyn server_spi::SessionPolicyHook> {
         self.base.session_policy()
@@ -1555,9 +1628,9 @@ mod tests {
       .map(|(k, v)| (k.clone(), v.iter().map(|m| canonicalize_sdl_member(m)).collect()))
       .collect();
 
-    // 1. Every top-level definition and signature from the pre-split baseline must
-    //    remain intact (or match the canonicalized v0.27.5 oracle signature if updated
-    //    to align defaults/types with the oracle).
+    // 1. Every top-level definition and signature from the pre-split baseline
+    //    must remain intact (or match the canonicalized v0.27.5 oracle
+    //    signature if updated to align defaults/types with the oracle).
     for (def_key, base_members) in &baseline_defs {
       let actual_members = actual_defs
         .get(def_key)
@@ -1573,7 +1646,8 @@ mod tests {
           oracle_canonical.is_some_and(|os| os.contains(&canon)) && canonical_actual.contains(&canon);
         assert!(
           matches_oracle,
-          "pre-split GraphQL signature changed or dropped in `{def_key}`: `{base_sig}` (canon=`{canon}`, in_oracle={}, in_actual={}, actual_sample={:?})",
+          "pre-split GraphQL signature changed or dropped in `{def_key}`: `{base_sig}` (canon=`{canon}`, \
+           in_oracle={}, in_actual={}, actual_sample={:?})",
           oracle_canonical.is_some_and(|os| os.contains(&canon)),
           canonical_actual.contains(&canon),
           actual_members
@@ -1584,8 +1658,9 @@ mod tests {
       }
     }
 
-    // 2. Any top-level definition or member added beyond the pre-split baseline must
-    //    exactly match a canonicalized signature in the frozen v0.27.5 oracle schema.
+    // 2. Any top-level definition or member added beyond the pre-split baseline
+    //    must exactly match a canonicalized signature in the frozen v0.27.5
+    //    oracle schema.
     for (def_key, actual_members) in &actual_defs {
       if let Some(base_members) = baseline_defs.get(def_key) {
         let oracle_canonical = canonical_oracle_defs.get(def_key);
@@ -1613,8 +1688,9 @@ mod tests {
       }
     }
 
-    // 3. Ensure every merged sub-root preserves the exact root type names (`Query` / `Mutation`)
-    //    and never leaks internal sub-root wrapper names into the schema.
+    // 3. Ensure every merged sub-root preserves the exact root type names
+    //    (`Query` / `Mutation`) and never leaks internal sub-root wrapper names
+    //    into the schema.
     assert!(sdl.contains("schema {\n\tquery: Query\n\tmutation: Mutation\n}"));
     for internal_name in [
       "CoreQuery",

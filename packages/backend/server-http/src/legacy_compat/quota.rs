@@ -348,9 +348,28 @@ mod tests {
 
   #[test]
   fn selfhost_tiers_match_v0275_quota_service_golden_output() {
-    // 1. Default 10-seat / 100 GiB bundled self-host license -> legacy name "Pro"
-    let default_grant = server_types::license::default_selfhost_access_grant();
-    let default_quota = workspace_quota_from_grant(&default_grant, 104_857_600, 3);
+    // 1. Default 10-seat / 100 GiB self-host license -> legacy name "Pro"
+    let verified_default_grant = AccessGrant {
+      tier: LicenseTier::SelfhostDefault,
+      billing_subject: server_types::BillingSubject::Owner,
+      seat_quantity: Some(10),
+      expires_at: None,
+      limits: Limits {
+        blob_limit_bytes: 104_857_600,
+        storage_quota_bytes: 107_374_182_400,
+        seat_limit: 10,
+        seat_quota_bytes: None,
+        history_period_seconds: 2_592_000,
+        copilot_action_limit: None,
+      },
+      rights: Rights {
+        commercial: false,
+        copilot_byok: true,
+        unlimited_copilot: false,
+      },
+      diagnostics: vec![],
+    };
+    let default_quota = workspace_quota_from_grant(&verified_default_grant, 104_857_600, 3);
     assert_eq!(default_quota.name, "Pro");
     assert_eq!(default_quota.blob_limit, 104_857_600);
     assert_eq!(default_quota.storage_quota, 107_374_182_400);
@@ -372,6 +391,15 @@ mod tests {
         overcapacity_member_count: "0".into(),
       }
     );
+    let bundled_grant = server_types::license::default_selfhost_access_grant();
+    let bundled_quota = workspace_quota_from_grant(&bundled_grant, 104_857_600, 3);
+    if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+      assert_eq!(bundled_quota, default_quota);
+    } else {
+      assert_eq!(bundled_quota.member_limit, 0);
+      assert_eq!(bundled_quota.storage_quota, 0);
+      assert_eq!(bundled_quota.overcapacity_member_count, 3);
+    }
 
     // 2. SelfhostTeam with overcapacity members -> legacy name "Team"
     let team_grant = AccessGrant {

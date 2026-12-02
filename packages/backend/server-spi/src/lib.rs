@@ -633,16 +633,58 @@ mod tests {
   #[tokio::test]
   async fn community_copilot_policy_checks_byok_and_readonly() {
     let policy = CommunityCopilotPolicySpi;
-    let default_grant = server_types::license::default_selfhost_access_grant();
-    assert_eq!(default_grant.tier, LicenseTier::SelfhostDefault);
-    assert_eq!(default_grant.limits.seat_limit, 10);
-    assert_eq!(default_grant.limits.storage_quota_bytes, 107_374_182_400);
+    let active_default = AccessGrant {
+      tier: LicenseTier::SelfhostDefault,
+      billing_subject: BillingSubject::Owner,
+      seat_quantity: Some(10),
+      expires_at: None,
+      limits: Limits {
+        blob_limit_bytes: 104_857_600,
+        storage_quota_bytes: 107_374_182_400,
+        seat_limit: 10,
+        seat_quota_bytes: None,
+        history_period_seconds: 2_592_000,
+        copilot_action_limit: None,
+      },
+      rights: Rights {
+        commercial: false,
+        copilot_byok: true,
+        unlimited_copilot: false,
+      },
+      diagnostics: Vec::new(),
+    };
+    assert!(policy.check_copilot_allowed(&active_default, false).await.is_ok());
+    assert!(policy.check_copilot_allowed(&active_default, true).await.is_ok());
 
-    assert!(policy.check_copilot_allowed(&default_grant, false).await.is_ok());
+    let no_byok = AccessGrant {
+      rights: Rights {
+        copilot_byok: false,
+        ..active_default.rights
+      },
+      ..active_default.clone()
+    };
     assert!(matches!(
-      policy.check_copilot_allowed(&default_grant, true).await,
+      policy.check_copilot_allowed(&no_byok, true).await,
       Err(DomainError::Forbidden(_))
     ));
+
+    let default_grant = server_types::license::default_selfhost_access_grant();
+    assert_eq!(default_grant.tier, LicenseTier::SelfhostDefault);
+    if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+      assert_eq!(default_grant.limits.seat_limit, 10);
+      assert_eq!(default_grant.limits.storage_quota_bytes, 107_374_182_400);
+      assert!(policy.check_copilot_allowed(&default_grant, true).await.is_ok());
+    } else {
+      assert_eq!(default_grant.limits.seat_limit, 0);
+      assert!(matches!(
+        policy.check_copilot_allowed(&default_grant, false).await,
+        Err(DomainError::QuotaExceeded { kind: "copilot", .. })
+      ));
+      assert!(matches!(
+        policy.check_copilot_allowed(&default_grant, true).await,
+        Err(DomainError::Forbidden(_))
+      ));
+    }
 
     let readonly = AccessGrant {
       tier: LicenseTier::SelfhostDefault,

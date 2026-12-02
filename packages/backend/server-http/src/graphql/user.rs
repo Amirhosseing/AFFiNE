@@ -1,7 +1,6 @@
 //! User profile, avatar, and user lookup GraphQL resolvers.
 
-use std::io::Read as _;
-use std::sync::Arc;
+use std::{io::Read as _, sync::Arc};
 
 use async_graphql::{Context, ID, InputObject, Object, Result, SimpleObject, Union, Upload};
 use chrono::{DateTime, Utc};
@@ -9,9 +8,13 @@ use server_domain::users::{CurrentUserView, UpdateProfileInput};
 use server_types::DomainError;
 
 use super::{FeatureType, current_authenticated_user, require_authenticated_user};
-use crate::AppState;
-use crate::legacy_compat::errors::domain_error_to_graphql;
-use crate::legacy_compat::quota::{SafeInt, UserQuotaType, UserQuotaUsageType, user_quota_from_grant};
+use crate::{
+  AppState,
+  legacy_compat::{
+    errors::domain_error_to_graphql,
+    quota::{SafeInt, UserQuotaType, UserQuotaUsageType, user_quota_from_grant},
+  },
+};
 
 const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
 
@@ -457,7 +460,8 @@ pub(crate) async fn publish_user_updated_realtime(state: &AppState, user_id: &st
   }
   let doc_rows = match state.db.acquire_tiered(server_db::WorkloadTier::InteractiveRead).await {
     Ok(mut conn) => sqlx::query_as::<_, (String, String)>(
-      "SELECT workspace_id, doc_id FROM doc_grants WHERE principal_type = 'user' AND principal_id = $1 ORDER BY workspace_id ASC, doc_id ASC",
+      "SELECT workspace_id, doc_id FROM doc_grants WHERE principal_type = 'user' AND principal_id = $1 ORDER BY \
+       workspace_id ASC, doc_id ASC",
     )
     .bind(user_id)
     .fetch_all(&mut *conn)
@@ -527,9 +531,10 @@ fn image_format_not_supported_error(format_name: &str) -> async_graphql::Error {
 fn transcode_avatar_to_webp(bytes: &[u8]) -> std::result::Result<Vec<u8>, async_graphql::Error> {
   use std::io::Cursor;
 
-  use image::imageops::FilterType;
-  use image::metadata::Orientation;
-  use image::{GenericImageView as _, ImageDecoder as _, ImageFormat, ImageReader, Limits};
+  use image::{
+    GenericImageView as _, ImageDecoder as _, ImageFormat, ImageReader, Limits, imageops::FilterType,
+    metadata::Orientation,
+  };
 
   const MAX_AVATAR_DIMENSION: u32 = 16_384;
   const MAX_AVATAR_PIXELS: u64 = 40_000_000;
@@ -557,7 +562,8 @@ fn transcode_avatar_to_webp(bytes: &[u8]) -> std::result::Result<Vec<u8>, async_
     return Err(image_format_not_supported_error(format_label));
   }
 
-  // Animated WebP: validate via WebPDecoder and preserve animation directly when within bounds.
+  // Animated WebP: validate via WebPDecoder and preserve animation directly
+  // when within bounds.
   if format == ImageFormat::WebP
     && let Ok(mut webp_dec) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
     && webp_dec.set_limits(limits.clone()).is_ok()
@@ -566,7 +572,8 @@ fn transcode_avatar_to_webp(bytes: &[u8]) -> std::result::Result<Vec<u8>, async_
     if width <= 512 && height <= 512 {
       return Ok(bytes.to_vec());
     }
-    // Oversized animated WebP: fall back to decoding the first frame and resizing.
+    // Oversized animated WebP: fall back to decoding the first frame and
+    // resizing.
     use image::AnimationDecoder as _;
     let first_frame = webp_dec
       .into_frames()
@@ -604,7 +611,8 @@ fn transcode_avatar_to_webp(bytes: &[u8]) -> std::result::Result<Vec<u8>, async_
     .write_to(&mut out, ImageFormat::WebP)
     .map_err(|e| domain_error_to_graphql(&DomainError::Internal(format!("encode webp avatar: {e}"))))?;
   let encoded = out.into_inner();
-  // If original upload was already a compact lossy WebP within 512x512, keep the smaller payload.
+  // If original upload was already a compact lossy WebP within 512x512, keep
+  // the smaller payload.
   if format == ImageFormat::WebP
     && w <= 512
     && h <= 512
@@ -1170,13 +1178,15 @@ mod tests {
     handles[0].abort();
     let _ = (&mut handles[0]).await;
 
-    // The 5th acquisition must still fail because the blocking closure holds the permit.
+    // The 5th acquisition must still fail because the blocking closure holds
+    // the permit.
     assert!(
       sem.try_acquire().is_err(),
       "5th permit must not be granted while blocking closure is still running"
     );
 
-    // Release all 4 blocking closures and verify the 5th acquisition now succeeds.
+    // Release all 4 blocking closures and verify the 5th acquisition now
+    // succeeds.
     tokio::task::spawn_blocking(move || release.wait()).await.unwrap();
     for h in handles.into_iter().skip(1) {
       h.await.unwrap();
@@ -1191,13 +1201,14 @@ mod tests {
 
   #[test]
   fn deleted_workspace_object_cleanup_serializes_with_same_id_recreate_upload() {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{
+      Mutex,
+      atomic::{AtomicBool, Ordering},
+    };
 
     use async_trait::async_trait;
     use server_blob::{BlobService, BlobStorageBackend, LocalFsBlobStorage, ObjectMetadata, StorageError};
-    use server_db::phase_a_compat::sessions::PhaseASessionRepository;
-    use server_db::{DbConfig, ServerDb};
+    use server_db::{DbConfig, ServerDb, phase_a_compat::sessions::PhaseASessionRepository};
     use server_domain::{
       app_config::AppConfigService,
       auth::{AuthConfig, AuthService},
@@ -1310,7 +1321,72 @@ mod tests {
         put_entered_tx: Mutex::new(Some(put_entered_tx)),
         put_release_rx: Mutex::new(Some(put_release_rx)),
       });
-      let extension: Arc<dyn server_spi::ServerExtension> = Arc::new(CommunityExtension::new());
+      struct CleanupTestQuotaGate;
+      #[async_trait]
+      impl server_spi::QuotaGate for CleanupTestQuotaGate {
+        async fn resolve_workspace_grant(
+          &self,
+          _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+          _workspace_id: &str,
+          _now: chrono::DateTime<chrono::Utc>,
+        ) -> std::result::Result<server_types::AccessGrant, server_types::DomainError> {
+          Ok(server_types::AccessGrant {
+            tier: server_types::LicenseTier::SelfhostDefault,
+            billing_subject: server_types::BillingSubject::Workspace,
+            seat_quantity: None,
+            expires_at: None,
+            limits: server_types::Limits {
+              blob_limit_bytes: 104_857_600,
+              storage_quota_bytes: 107_374_182_400,
+              seat_limit: 10,
+              seat_quota_bytes: None,
+              history_period_seconds: 2_592_000,
+              copilot_action_limit: None,
+            },
+            rights: server_types::Rights {
+              commercial: false,
+              copilot_byok: true,
+              unlimited_copilot: false,
+            },
+            diagnostics: Vec::new(),
+          })
+        }
+
+        async fn check_seat_admission(
+          &self,
+          tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+          workspace_id: &str,
+          _current_active_seats: i32,
+          _adding_seats: i32,
+          now: chrono::DateTime<chrono::Utc>,
+        ) -> std::result::Result<server_types::AccessGrant, server_types::DomainError> {
+          self.resolve_workspace_grant(tx, workspace_id, now).await
+        }
+      }
+      struct CleanupTestExtension(CommunityExtension);
+      impl server_spi::ServerExtension for CleanupTestExtension {
+        fn edition_name(&self) -> &'static str {
+          self.0.edition_name()
+        }
+        fn quota_gate(&self) -> Arc<dyn server_spi::QuotaGate> {
+          if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+            self.0.quota_gate()
+          } else {
+            Arc::new(CleanupTestQuotaGate)
+          }
+        }
+        fn session_policy(&self) -> Arc<dyn server_spi::SessionPolicyHook> {
+          self.0.session_policy()
+        }
+        fn copilot_policy(&self) -> Arc<dyn server_spi::CopilotPolicySpi> {
+          self.0.copilot_policy()
+        }
+        fn rate_limit_policy(&self) -> Arc<dyn server_spi::RateLimitPolicy> {
+          self.0.rate_limit_policy()
+        }
+      }
+
+      let extension: Arc<dyn server_spi::ServerExtension> = Arc::new(CleanupTestExtension(CommunityExtension::new()));
       let noop = Arc::new(NoopEventPublisher::default());
       let invalidation: Arc<dyn InvalidationPublisher> = noop.clone();
       let event_bus: Arc<dyn EventBusPublisher> = noop;
@@ -1381,8 +1457,9 @@ mod tests {
         },
       );
 
-      // 1. Seed old object for deleted workspace `ws_same`, start cleanup, and pause inside DELETE
-      //    after `SELECT EXISTS(SELECT 1 FROM workspaces)` confirmed absence.
+      // 1. Seed old object for deleted workspace `ws_same`, start cleanup, and
+      //    pause inside DELETE after `SELECT EXISTS(SELECT 1 FROM workspaces)`
+      //    confirmed absence.
       let ws_same = format!("ws-same-{}", uuid::Uuid::new_v4().simple());
       let object_key = format!("{ws_same}/k1");
       pause_storage
@@ -1408,8 +1485,9 @@ mod tests {
 
       entered_rx.await.expect("cleanup entered delete");
 
-      // While cleanup holds the exclusive `storage-workspace:<ws>` session lock, recreating the
-      // same-ID workspace is fenced by `guard_workspace_storage_lifecycle_insert()` (SQLSTATE 40001).
+      // While cleanup holds the exclusive `storage-workspace:<ws>` session
+      // lock, recreating the same-ID workspace is fenced by
+      // `guard_workspace_storage_lifecycle_insert()` (SQLSTATE 40001).
       let recreate_while_locked = sqlx::query("INSERT INTO workspaces (id) VALUES ($1)")
         .bind(&ws_same)
         .execute(db.pool())
@@ -1418,13 +1496,15 @@ mod tests {
       let db_err = recreate_while_locked.as_database_error().expect("pg database error");
       assert_eq!(db_err.code().as_deref(), Some("40001"));
 
-      // Release old DELETE: old bytes are deleted and the exclusive session lock is released.
+      // Release old DELETE: old bytes are deleted and the exclusive session
+      // lock is released.
       let _ = release_tx.send(());
       cleanup_handle.await.unwrap();
 
-      // 2. Recreate same-ID workspace and pause inside `put_blob` while holding the shared
-      //    `storage-workspace:<ws>` lock; start a stale cleanup concurrently and verify it waits
-      //    for the upload to finish and then skips deleting the recreated workspace's object.
+      // 2. Recreate same-ID workspace and pause inside `put_blob` while holding
+      //    the shared `storage-workspace:<ws>` lock; start a stale cleanup
+      //    concurrently and verify it waits for the upload to finish and then
+      //    skips deleting the recreated workspace's object.
       sqlx::query("INSERT INTO workspaces (id) VALUES ($1)")
         .bind(&ws_same)
         .execute(db.pool())

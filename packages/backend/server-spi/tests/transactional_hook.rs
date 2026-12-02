@@ -263,18 +263,26 @@ fn community_quota_gate_enforces_seats_and_arbitrates_commercial_licenses() {
     let ext = CommunityExtension::new();
     let gate = ext.quota_gate();
     let mut tx = pool.begin().await.expect("begin quota tx");
-    let grant = gate
-      .check_seat_admission(&mut tx, "ws-1", 9, 1, Utc::now())
-      .await
-      .expect("10th seat allowed");
-    assert_eq!(grant.limits.seat_limit, 10);
-    assert_eq!(grant.limits.storage_quota_bytes, 107_374_182_400);
+    if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+      let grant = gate
+        .check_seat_admission(&mut tx, "ws-1", 9, 1, Utc::now())
+        .await
+        .expect("10th seat allowed");
+      assert_eq!(grant.limits.seat_limit, 10);
+      assert_eq!(grant.limits.storage_quota_bytes, 107_374_182_400);
 
-    let err = gate
-      .check_seat_admission(&mut tx, "ws-1", 10, 1, Utc::now())
-      .await
-      .expect_err("11th seat must be rejected");
-    assert!(matches!(err, DomainError::QuotaExceeded { kind: "seat_limit", .. }));
+      let err = gate
+        .check_seat_admission(&mut tx, "ws-1", 10, 1, Utc::now())
+        .await
+        .expect_err("11th seat must be rejected");
+      assert!(matches!(err, DomainError::QuotaExceeded { kind: "seat_limit", .. }));
+    } else {
+      let err = gate
+        .check_seat_admission(&mut tx, "ws-1", 0, 1, Utc::now())
+        .await
+        .expect_err("missing community public key must fail closed on seat admission");
+      assert!(matches!(err, DomainError::QuotaExceeded { kind: "seat_limit", .. }));
+    }
     tx.rollback().await.expect("rollback quota tx");
 
     // 2. Commercial pro-v1 instance_default acceptance, workspace > instance_default priority,

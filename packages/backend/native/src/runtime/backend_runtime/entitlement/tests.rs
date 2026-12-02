@@ -869,13 +869,119 @@ async fn authoritative_byok_and_mixed_owner_storage_use_current_facts() {
     redis: cloud_config.redis.clone(),
     payment: cloud_config.payment.clone(),
   });
+  let has_community_key = crate::license_v2::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty());
   let access = runtime.get_byok_entitlement_v1(workspace.clone(), None).await.unwrap();
-  assert!(access.server && access.local);
+  assert_eq!(access.server, has_community_key);
+  assert_eq!(access.local, has_community_key);
   let access = runtime
+    .get_byok_entitlement_v1(workspace.clone(), Some(owner.clone()))
+    .await
+    .unwrap();
+  assert_eq!(access.server, has_community_key);
+  assert_eq!(access.local, has_community_key);
+  let mut tx = pool.begin().await.unwrap();
+  let selfhost_now = load_decision_time(&mut tx, "test").await.unwrap();
+  let selfhost_ws_grant = resolve_workspace_entitlement(&mut tx, Deployment::SelfHosted, &workspace, selfhost_now)
+    .await
+    .unwrap();
+  let selfhost_user_grant = resolve_user_entitlement(&mut tx, Deployment::SelfHosted, &owner, &workspace, selfhost_now)
+    .await
+    .unwrap();
+  tx.commit().await.unwrap();
+  if has_community_key {
+    assert_eq!(selfhost_ws_grant.limits.seat_limit, 10);
+    assert_eq!(selfhost_ws_grant.limits.storage_quota, 107_374_182_400);
+    assert_eq!(selfhost_ws_grant.limits.copilot_action_limit, None);
+    assert!(selfhost_ws_grant.rights.copilot_byok);
+    assert!(selfhost_ws_grant.diagnostics.is_empty());
+    assert_eq!(selfhost_user_grant.limits.seat_limit, 10);
+    assert_eq!(selfhost_user_grant.limits.storage_quota, 107_374_182_400);
+    assert_eq!(selfhost_user_grant.limits.copilot_action_limit, None);
+    assert!(selfhost_user_grant.rights.copilot_byok);
+    assert!(
+      !selfhost_user_grant
+        .diagnostics
+        .iter()
+        .any(|d| matches!(d, affine_core::access_control::AccessDiagnostic::InvalidLicense(_)))
+    );
+  } else {
+    assert_eq!(selfhost_ws_grant.limits.seat_limit, 0);
+    assert_eq!(selfhost_ws_grant.limits.storage_quota, 0);
+    assert_eq!(selfhost_ws_grant.limits.copilot_action_limit, Some(0));
+    assert!(!selfhost_ws_grant.rights.copilot_byok);
+    assert!(!selfhost_ws_grant.diagnostics.is_empty());
+    assert_eq!(selfhost_user_grant.limits.seat_limit, 0);
+    assert_eq!(selfhost_user_grant.limits.storage_quota, 0);
+    assert_eq!(selfhost_user_grant.limits.copilot_action_limit, Some(0));
+    assert!(!selfhost_user_grant.rights.copilot_byok);
+    assert!(
+      selfhost_user_grant
+        .diagnostics
+        .iter()
+        .any(|d| matches!(d, affine_core::access_control::AccessDiagnostic::InvalidLicense(_)))
+    );
+  }
+  assert!(!selfhost_user_grant.rights.commercial);
+  assert!(!selfhost_user_grant.rights.unlimited_copilot);
+
+  let no_byok_payload = {
+    use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+    use p256::{
+      ecdsa::{Signature, SigningKey, signature::Signer},
+      pkcs8::DecodePrivateKey,
+    };
+    let claims = crate::license_v2::LicenseClaimsV2 {
+      format_version: 2,
+      kid: "pro-v1".into(),
+      license_id: format!("lic-no-byok:{workspace}"),
+      audience: "affine-selfhost".into(),
+      scope: crate::license_v2::LicenseScopeV2 {
+        kind: "workspace".into(),
+        workspace_id: Some(workspace.clone()),
+      },
+      tier: "selfhost_team".into(),
+      limits: crate::license_v2::LicenseLimitsV2 {
+        blob_limit_bytes: 524_288_000,
+        storage_quota_bytes: 1_099_511_627_776,
+        seat_limit: 25,
+        seat_quota_bytes: Some(107_374_182_400),
+        history_period_seconds: 31_536_000,
+        copilot_action_limit: None,
+      },
+      rights: crate::license_v2::LicenseRightsV2 {
+        commercial: true,
+        copilot_byok: false,
+        unlimited_copilot: false,
+      },
+      recurring: Some("yearly".into()),
+      issued_at: (selfhost_now - chrono::Duration::days(1)).to_rfc3339(),
+      not_before: (selfhost_now - chrono::Duration::days(1)).to_rfc3339(),
+      expires_at: Some((selfhost_now + chrono::Duration::days(30)).to_rfc3339()),
+    };
+    let signing_key = SigningKey::from_pkcs8_pem(crate::entitlement::tests::TEST_PRIVATE_KEY).unwrap();
+    let sig: Signature = signing_key.sign(&serde_json::to_vec(&claims).unwrap());
+    serde_json::to_vec(&crate::license_v2::LicenseEnvelopeV2 {
+      claims,
+      signature: BASE64.encode(sig.to_der()),
+    })
+    .unwrap()
+  };
+  sqlx::query(
+    "INSERT INTO entitlements(id,target_type,target_id,source,subject_id,plan,status,quantity,signed_payload) \
+     VALUES($1,'workspace',$2,'selfhost_license',$3,'selfhost_team','active',25,$4)",
+  )
+  .bind(uuid::Uuid::new_v4().to_string())
+  .bind(&workspace)
+  .bind(format!("lic-no-byok:{workspace}"))
+  .bind(&no_byok_payload)
+  .execute(&pool)
+  .await
+  .unwrap();
+  let denied = runtime
     .get_byok_entitlement_v1(workspace.clone(), Some(owner))
     .await
     .unwrap();
-  assert!(access.server && access.local);
+  assert!(!denied.server && !denied.local);
   sqlx::query("DELETE FROM workspace_members WHERE workspace_id=$1 AND role='owner'")
     .bind(&workspace)
     .execute(&pool)

@@ -7,7 +7,7 @@ use super::{
   apply_transitions, load_decision_time, lock_sources, lock_targets, normalize_license, publish_changes,
   transition_before, upsert,
 };
-use crate::license_v2::{VerifiedAnyLicense, verify_any_license};
+use crate::license_v2::{VerifiedAnyLicense, verify_workspace_commercial_license};
 
 pub(super) struct RuntimeLicenseInstallInput {
   pub(super) workspace_id: String,
@@ -100,21 +100,16 @@ pub(super) async fn lock_license(
 }
 
 pub(super) fn verify(payload: &[u8], workspace_id: &str, now: DateTime<Utc>) -> Result<VerifiedAnyLicense> {
-  verify_any_license(payload, AFFINE_PRO_PUBLIC_KEY, Some(workspace_id), now)
-    .and_then(|verified| {
-      verified.ensure_workspace_commercial()?;
-      Ok(verified)
-    })
-    .map_err(|e| {
-      Error::new(
-        if e.is_server_config_error() {
-          Status::GenericFailure
-        } else {
-          Status::InvalidArg
-        },
-        format!("license_{}", e.code()),
-      )
-    })
+  verify_workspace_commercial_license(payload, AFFINE_PRO_PUBLIC_KEY, workspace_id, now).map_err(|e| {
+    Error::new(
+      if e.is_server_config_error() {
+        Status::GenericFailure
+      } else {
+        Status::InvalidArg
+      },
+      format!("license_{}", e.code()),
+    )
+  })
 }
 
 async fn revoke_workspace_entitlements(

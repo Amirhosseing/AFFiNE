@@ -103,6 +103,7 @@ jobs:
     env:
       # One installed toolchain for packages/backend/ and tools/parity-harness alike.
       RUSTUP_TOOLCHAIN: '1.98.1'
+      AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY: ${{ secrets.AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -513,6 +514,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: '1.98.1'
       CARGO_ENCODED_RUSTFLAGS: ''
+      AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY: ${{ secrets.AFFINE_COMMUNITY_DEFAULT_PUBLIC_KEY }}
       DATABASE_URL: postgresql://affine:affine@127.0.0.1:5432/affine
       REDIS_URL: redis://127.0.0.1:6379/0
       AFFINE_E2E_RUST_SERVER: '1'
