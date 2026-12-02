@@ -15,7 +15,17 @@ use crate::{
     overlays::InlineTargetEnd,
 };
 
-use super::{NOTE_CARD_PADDING, point_in_rotated_rect, rotate_point_around};
+use super::{NOTE_CARD_PADDING, WorldRect, point_in_rotated_rect, rotate_point_around};
+
+fn dilated_active_note_rect(rect: WorldRect, scale: f32, extra_padding: f32) -> WorldRect {
+    let pad = extra_padding * scale;
+    WorldRect::new(
+        rect.x - pad,
+        rect.y - pad,
+        rect.w + pad * 2.0,
+        rect.h + pad * 2.0,
+    )
+}
 
 impl PlaygroundView {
     /// Dismiss every Active Note overlay state (table cell and table hover drags, database
@@ -76,7 +86,20 @@ impl PlaygroundView {
         else {
             return false;
         };
+        let now_ms = self.now_ms(cx);
         if !point_in_rotated_rect(wx, wy, info.rect, info.rotate_deg) {
+            if is_note {
+                let expanded = dilated_active_note_rect(
+                    info.rect,
+                    info.scale,
+                    Self::ACTIVE_NOTE_EXTRA_PADDING,
+                );
+                if point_in_rotated_rect(wx, wy, expanded, info.rotate_deg) {
+                    self.overlays.pointer_pressed(now_ms);
+                    cx.notify();
+                    return true;
+                }
+            }
             return false;
         }
 
@@ -85,13 +108,16 @@ impl PlaygroundView {
         let pad = if is_note { NOTE_CARD_PADDING } else { 0.0 };
         let flow_x = (lx - info.rect.x) / info.scale - pad;
         let flow_y = (ly - info.rect.y) / info.scale - pad;
-        let now_ms = self.now_ms(cx);
 
         if is_note {
             self.sync_active_note_flow(&editing_id, window);
         }
         let Some(layout) = self.edgeless.cached_block_layout(&editing_id, is_note) else {
-            return false;
+            if is_note {
+                self.overlays.pointer_pressed(now_ms);
+                cx.notify();
+            }
+            return is_note;
         };
 
         // 1. Database block inside Active Note: dispatch authoring/view clicks without exiting Note.

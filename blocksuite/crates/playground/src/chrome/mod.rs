@@ -1,5 +1,6 @@
 mod active_note;
 mod active_note_controls;
+mod note_header;
 mod topbar;
 
 pub(crate) use active_note::ActiveNoteFlowCache;
@@ -371,6 +372,10 @@ impl PlaygroundView {
         if self.active_note_touch_table_bar(viewport_width) {
             toolbar = None;
         }
+        let note_headers =
+            self.render_edgeless_note_headers(palette, viewport_width, viewport_height, cx);
+        let caption_elements =
+            self.edgeless_caption_elements(window, palette, self.caret_blink_alpha(now_ms));
         let doc_dir: &dyn crate::directory::WorkspaceDocDirectory = self
             .custom_doc_directory
             .as_deref()
@@ -402,8 +407,12 @@ impl PlaygroundView {
             prepared,
             &input,
             window,
-            zoom_controls,
-            toolbar,
+            note_headers,
+            toolbar.is_none(),
+            caption_elements
+                .into_iter()
+                .chain([zoom_controls])
+                .chain(toolbar),
         );
         let needs_text_input = !self.has_non_text_modal_open()
             && (self.edgeless.authoring.inline_edit.is_some()
@@ -423,14 +432,12 @@ impl PlaygroundView {
         });
         let active_note_controls =
             self.render_active_note_controls(palette, viewport_width, viewport_height, window, cx);
-        let caption_elements =
-            self.edgeless_caption_elements(window, palette, self.caret_blink_alpha(now_ms));
-
         div()
             .relative()
             .flex_1()
             .w_full()
             .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .when_some(self.edgeless.authoring.hover_cursor, |el, c| el.cursor(c))
@@ -472,7 +479,6 @@ impl PlaygroundView {
             .child(layer)
             .children(input_overlay)
             .children(active_note_controls)
-            .children(caption_elements)
             .into_any_element()
     }
 }
