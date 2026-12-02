@@ -206,10 +206,9 @@ impl PlaygroundView {
     }
 
     /// Whether the edited Note shows the touch table bar of the Page in place of the desktop
-    /// table controls and the canvas toolbar: a writable table cell is focused on a touch host
-    /// or in a viewport narrower than 600 px.
+    /// table controls and the canvas toolbar when a writable table cell is focused.
     pub(crate) fn active_note_touch_table_bar(&self, viewport_width: f32) -> bool {
-        (self.is_touch_host() || viewport_width < 600.0)
+        self.uses_touch_table_bar(viewport_width)
             && self.table_cell.is_some()
             && !self.table_is_readonly()
             && self.database_record_sheet.is_none()

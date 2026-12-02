@@ -33,8 +33,7 @@ impl PlaygroundView {
         if self.table_is_readonly() || self.database_record_sheet.is_some() {
             return None;
         }
-        let touch = self.is_touch_host() || viewport_width < 600.0;
-        if touch {
+        if self.uses_touch_table_bar(viewport_width) {
             let cell = self.table_cell.as_ref()?;
             let (_, by, hit) =
                 Self::find_table_cell_hit(layout, &cell.block_id, &cell.row_id, &cell.column_id)?;
@@ -553,7 +552,7 @@ impl PlaygroundView {
     ) -> AnyElement {
         let is_row = axis == TableAxisMenu::Row;
         let menu_w = TOOLBAR_MENU_MIN_W.max(196.0);
-        let menu_h = 264.0 + TOOLBAR_MENU_ROW_H;
+        let menu_h = 292.0 + TOOLBAR_MENU_ROW_H;
         let left = x.clamp(8.0, (viewport_w - menu_w - 8.0).max(8.0)).round();
         let top = y.clamp(8.0, (viewport_h - menu_h - 8.0).max(8.0)).round();
         let hover = palette.hover;
@@ -743,32 +742,37 @@ fn table_axis_swatches(
     palette: &Palette,
     cx: &ui::Context<PlaygroundView>,
 ) -> ui::Div {
-    const SWATCHES: [(&str, &str, Option<&str>, u32); 6] = [
-        ("Default", "default", None, 0xffffff),
-        (
-            "Gray",
-            "gray",
-            Some("var(--affine-background-secondary-color)"),
-            0xefeff0,
-        ),
-        ("Blue", "blue", Some("var(--affine-tag-blue)"), 0xdbeafe),
-        ("Green", "green", Some("var(--affine-tag-green)"), 0xdcfce7),
-        (
-            "Yellow",
-            "yellow",
-            Some("var(--affine-tag-yellow)"),
-            0xfef9c3,
-        ),
-        ("Red", "red", Some("var(--affine-tag-red)"), 0xfee2e2),
+    const SWATCHES: [(&str, &str); 9] = [
+        ("Default", "default"),
+        ("Blue", "blue"),
+        ("Green", "green"),
+        ("Grey", "grey"),
+        ("Orange", "orange"),
+        ("Purple", "purple"),
+        ("Red", "red"),
+        ("Teal", "teal"),
+        ("Yellow", "yellow"),
     ];
-    SWATCHES.into_iter().fold(
+    let swatches = SWATCHES.into_iter().filter_map(|(name, slug)| {
+        let key = format!("var(--affine-v2-table-headerBackground-{slug})");
+        let value = (slug != "default").then_some(key);
+        let fill = match value.as_deref() {
+            Some(key) => palette.theme.css_color(key)?,
+            None => palette
+                .theme
+                .css_var("--affine-v2-layer-background-primary")?,
+        };
+        Some((name, slug, fill, value))
+    });
+    swatches.fold(
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(4.0))
             .px(px(6.0))
             .py(px(4.0)),
-        |row, (name, slug, css_var, hex)| {
+        |row, (name, slug, fill, value)| {
             row.child(
                 div()
                     .id(SharedString::from(format!("tbl-bg-{name}")))
@@ -776,13 +780,13 @@ fn table_axis_swatches(
                     .w(px(24.0))
                     .h(px(24.0))
                     .rounded(px(4.0))
-                    .bg(ui::rgb(hex))
+                    .bg(fill)
                     .border_1()
                     .border_color(palette.border)
                     .cursor_pointer()
                     .on_mouse_down(ui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, win, cx| {
-                        let _ = this.table_set_axis_background(is_row, css_var, win, cx);
+                        let _ = this.table_set_axis_background(is_row, value.as_deref(), win, cx);
                     }))
                     .snapshot(
                         format_args!("overlay.table_toolbar.axis_menu.bg_{slug}"),

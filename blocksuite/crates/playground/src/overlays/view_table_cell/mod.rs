@@ -7,6 +7,9 @@ mod structure;
 mod toolbar;
 mod touch_bar;
 
+#[cfg(test)]
+mod controls_tests;
+
 pub(crate) use pointer::TablePaintFrame;
 
 use std::rc::Rc;
@@ -32,6 +35,10 @@ pub(crate) enum InlineTargetEnd {
 }
 
 impl PlaygroundView {
+    pub(crate) fn uses_touch_table_bar(&self, viewport_width: f32) -> bool {
+        self.is_touch_host() || (!self.hide_chrome && viewport_width < 600.0)
+    }
+
     /// Active in-place table cell editor, if a cell is currently focused.
     pub fn active_table_cell(&self) -> Option<&InlineTableCell> {
         self.table_cell.as_ref()

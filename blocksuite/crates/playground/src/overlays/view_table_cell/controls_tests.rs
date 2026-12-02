@@ -1,0 +1,203 @@
+use std::path::PathBuf;
+
+use blocksuite_playground_doc::{read::TableData, schema::BlockSpec};
+
+use crate::{
+    FormFactor, HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme,
+    overlays::tests::{Session, open_with_options},
+    room_client::DocState,
+};
+
+fn open_table(width: u32, height: u32, options: PlaygroundOptions) -> Session {
+    let session = open_with_options(width, height, options);
+    let mut state = DocState::new("table-controls", 42).unwrap();
+    state
+        .workspace
+        .create_page(HOME_PAGE_ID, "Simple table", 1)
+        .unwrap();
+    let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+    for (id, spec, parent) in [
+        (
+            "root",
+            BlockSpec::Page {
+                title: "Simple table".into(),
+            },
+            None,
+        ),
+        ("note", BlockSpec::Note { xywh: None }, Some("root")),
+        (
+            "table",
+            BlockSpec::Table {
+                rows: vec![
+                    vec!["Item".into(), "Status".into()],
+                    vec!["Draft".into(), "Ready".into()],
+                ],
+            },
+            Some("note"),
+        ),
+    ] {
+        page.add_block(id, spec, parent, None, 2).unwrap();
+    }
+    session.view(|view, cx| view.set_document(state, cx));
+    session.settle();
+    session
+}
+
+fn save_evidence(session: &Session, filename: &str) {
+    let Some(dir) = std::env::var_os("TABLE_EVIDENCE_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    session.app.update(|cx| {
+        session
+            .window
+            .update(cx, |_, window, _| {
+                window
+                    .render_to_image()
+                    .unwrap()
+                    .save(dir.join(filename))
+                    .unwrap();
+            })
+            .unwrap();
+    });
+}
+
+/// Coordinates inside a cell, with an inset from its right and bottom edges.
+fn cell_point(session: &Session, index: usize, right: f32, bottom: f32) -> (f32, f32) {
+    session.view(|view, _| {
+        let layout = view.flow_layout().unwrap();
+        let block = layout.block("table").unwrap();
+        let rect = block.body.table_cells[index].rect;
+        let geometry = view.current_page_geometry(view.window_size.0);
+        (
+            geometry.column_x + block.x + rect.right() - right,
+            view.topbar_height() + block.y + rect.bottom() - bottom - view.scroll_y,
+        )
+    })
+}
+
+#[test]
+fn table_controls_follow_host_and_embedding_in_narrow_viewports() {
+    for (width, height, hide_chrome, form_factor, touch) in [
+        (580, 800, true, FormFactor::Desktop, false),
+        (560, 800, true, FormFactor::Desktop, false),
+        (390, 844, false, FormFactor::Desktop, true),
+        (390, 844, true, FormFactor::Phone, true),
+    ] {
+        let session = open_table(
+            width,
+            height,
+            PlaygroundOptions {
+                hide_chrome,
+                form_factor,
+                ..Default::default()
+            },
+        );
+        let (x, y) = cell_point(&session, 0, 60.0, 18.0);
+        session.press(x, y, 1);
+        session.release(x, y);
+        assert!(session.view(|view, _| view.active_table_cell().is_some()));
+
+        let (x, y) = cell_point(&session, 2, 60.0, 2.0);
+        session.pointer(x, y, false);
+        let frame = session.settle();
+        if width == 580 {
+            save_evidence(&session, "narrow-desktop.png");
+        }
+        assert_eq!(
+            frame.elements.contains_key("overlay.table_toolbar"),
+            touch,
+            "{width}x{height}, {form_factor:?}, hide_chrome={hide_chrome}"
+        );
+        for id in [
+            "overlay.table_hover.row_pill",
+            "overlay.table_hover.col_pill",
+            "overlay.table_col_resize.col-0",
+            "overlay.table_hover.add_row",
+        ] {
+            assert_eq!(
+                frame.elements.contains_key(id),
+                !touch,
+                "{width}x{height}: {id}"
+            );
+        }
+        let (x, y) = cell_point(&session, 1, 2.0, 18.0);
+        session.pointer(x, y, false);
+        assert_eq!(
+            session
+                .settle()
+                .elements
+                .contains_key("overlay.table_hover.add_col"),
+            !touch,
+            "{width}x{height}: add column"
+        );
+    }
+}
+
+fn table_data(session: &Session) -> TableData {
+    session.view(|view, _| {
+        view.page()
+            .unwrap()
+            .read_table_block("table")
+            .unwrap()
+            .unwrap()
+    })
+}
+
+#[test]
+fn table_axis_swatches_write_v2_keys_and_clear_in_one_undo_step() {
+    for (theme, suffix) in [
+        (PlaygroundTheme::Light, "light"),
+        (PlaygroundTheme::Dark, "dark"),
+    ] {
+        let session = open_table(
+            580,
+            800,
+            PlaygroundOptions {
+                theme,
+                hide_chrome: true,
+                form_factor: FormFactor::Desktop,
+                ..Default::default()
+            },
+        );
+        let set_color = |pill: &str, slug: &str| {
+            let (x, y) = cell_point(&session, 0, 60.0, 18.0);
+            session.pointer(x, y, false);
+            session.click(&session.settle(), &format!("overlay.table_hover.{pill}"));
+            let menu = session.settle();
+            if pill == "row_pill" && slug == "blue" {
+                save_evidence(&session, &format!("palette-{suffix}.png"));
+            }
+            session.click(&menu, &format!("overlay.table_toolbar.axis_menu.bg_{slug}"));
+            session.settle();
+        };
+        let before = table_data(&session);
+        for (pill, is_row) in [("row_pill", true), ("col_pill", false)] {
+            let color = || {
+                let table = table_data(&session);
+                if is_row {
+                    table.rows[0].background_color.clone()
+                } else {
+                    table.columns[0].background_color.clone()
+                }
+            };
+            for slug in [
+                "blue", "green", "grey", "orange", "purple", "red", "teal", "yellow",
+            ] {
+                set_color(pill, slug);
+                let key = format!("var(--affine-v2-table-headerBackground-{slug})");
+                assert_eq!(color().as_deref(), Some(key.as_str()), "{theme:?} {pill}");
+                if is_row && slug == "blue" {
+                    save_evidence(&session, &format!("colored-header-{suffix}.png"));
+                }
+                set_color(pill, "default");
+                assert_eq!(color(), None);
+                session.undo();
+                assert_eq!(color().as_deref(), Some(key.as_str()));
+                session.undo();
+                assert_eq!(table_data(&session), before);
+            }
+        }
+    }
+}
