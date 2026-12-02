@@ -11,15 +11,13 @@
 //! blobs over HTTP from the relay's blob endpoint (a bare HTTP/1.1 `GET` natively, `fetch`
 //! on the Web).
 
+mod blob_map;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(target_family = "wasm")]
 mod web;
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use blocksuite_playground_doc::{
     DocResult,
@@ -31,6 +29,7 @@ use blocksuite_playground_doc::{
     },
 };
 
+pub use blob_map::BlobMap;
 #[cfg(not(target_family = "wasm"))]
 pub use native::connect;
 #[cfg(target_family = "wasm")]
@@ -49,7 +48,7 @@ pub struct DocState {
     pub workspace: WorkspaceSession,
     pub awareness: RoomAwareness,
     /// Blob bytes by `sourceId`.
-    pub blobs: HashMap<String, Arc<Vec<u8>>>,
+    pub blobs: BlobMap,
 }
 
 impl DocState {
@@ -58,7 +57,7 @@ impl DocState {
         Ok(Self {
             workspace: WorkspaceSession::new(room, client_id)?,
             awareness: RoomAwareness::new(client_id)?,
-            blobs: HashMap::new(),
+            blobs: BlobMap::default(),
         })
     }
 }

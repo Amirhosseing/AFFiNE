@@ -12,6 +12,7 @@ mod topbar;
 #[cfg(test)]
 mod peek_lifecycle_tests;
 
+pub(crate) use local_workspace::StoredBlobs;
 pub use local_workspace::{LocalDocStore, LocalWorkspaces, StoredDocs, StoredWorkspaces};
 
 use blocksuite_editor::inline_input::Utf16ImeBuffer;
@@ -221,8 +222,14 @@ impl DesktopShellView {
 
     /// Synchronize live CRDT edits across all mounted `Entity<PlaygroundView>` panes.
     pub fn sync_editors(&mut self, cx: &mut Context<Self>) {
+        self.sync_mounted_editors(cx);
+    }
+
+    fn sync_mounted_editors(&mut self, cx: &mut Context<Self>) -> bool {
+        // Collect media before a closed pane or deleted page can lose its editor.
+        let media_changed = self.editor_host.sync_blobs(&self.state.store, cx);
         self.editor_host.retain_openable_editors(&self.state, cx);
-        self.editor_host.sync_all(&mut self.state.store, cx);
+        self.editor_host.sync_documents(&mut self.state.store, cx) | media_changed
     }
 
     pub(crate) fn open_block_link(
@@ -274,8 +281,7 @@ impl DesktopShellView {
     /// Flush any mounted `Entity<PlaygroundView>` edits into `DesktopDocStore` and fan out
     /// to sibling panes/outline/topbar immediately when an observed editor changes.
     pub(crate) fn sync_editors_from_observer(&mut self, cx: &mut Context<Self>) {
-        self.editor_host.retain_openable_editors(&self.state, cx);
-        if self.editor_host.sync_all(&mut self.state.store, cx) {
+        if self.sync_mounted_editors(cx) {
             cx.notify();
         }
     }

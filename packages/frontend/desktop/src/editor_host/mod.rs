@@ -5,6 +5,7 @@
 //! keeps multiple panes viewing the same `doc_id` bidirectionally synchronized via incremental
 //! Yjs V1 state-vector diffs (`encode_diff_v1`).
 
+mod blobs;
 mod directory;
 mod references;
 
@@ -12,8 +13,8 @@ pub(crate) use references::{open_inline_reference, reference_modifiers};
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
-    rc::Rc,
+    collections::HashMap,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -29,23 +30,17 @@ use crate::{
     doc_store::DesktopDocStore,
     playground_theme_for,
     split_view::{DocViewMode, PaneId},
-    workbench::DesktopShellView,
+    workbench::{DesktopShellView, LocalWorkspaces},
 };
 
-use self::directory::DesktopDirectory;
-
-type BlobEntry = (String, Arc<Vec<u8>>);
-
-#[derive(Default)]
-struct WorkspaceBlobs {
-    sources: HashSet<String>,
-    entries: Vec<BlobEntry>,
-}
+use self::{blobs::WorkspaceBlobs, directory::DesktopDirectory};
 
 struct MountedEditor {
     workspace_id: String,
     doc_id: String,
     blob_cursor: usize,
+    seen_blob_seq: u64,
+    resync_all_blobs: bool,
     last_synced_store_rev: u64,
     last_synced_store_sv: Vec<u8>,
     last_seen_view_rev: u64,
@@ -62,6 +57,7 @@ pub struct DesktopEditorHost {
     pub(crate) workspace_origins: HashMap<String, String>,
     pane_editors: HashMap<PaneId, MountedEditor>,
     workspace_blobs: HashMap<String, WorkspaceBlobs>,
+    local_workspaces: Weak<LocalWorkspaces>,
     directories: HashMap<String, DesktopDirectory>,
     peek_editor: Option<MountedEditor>,
     rendered_panes_this_frame: Vec<PaneId>,
@@ -81,7 +77,7 @@ fn load_doc_into_playground(
     doc_id: &str,
     workspace_id: &str,
     source_session: &PageDocSession,
-    initial_blobs: Option<&[BlobEntry]>,
+    initial_blobs: Option<HashMap<String, Arc<Vec<u8>>>>,
     cx: &mut Context<PlaygroundView>,
 ) -> (u64, Vec<u8>) {
     let update = source_session.encode_update_v1().unwrap_or_default();
@@ -103,7 +99,7 @@ fn load_doc_into_playground(
             }
             doc_state.workspace = ws;
             if let Some(blobs) = initial_blobs {
-                doc_state.blobs = blobs.iter().cloned().collect();
+                doc_state.blobs.replace_synced(blobs);
             }
         }
     });
@@ -123,11 +119,10 @@ fn apply_update_to_playground(
     view: &mut PlaygroundView,
     doc_id: &str,
     update: &[u8],
-    blobs: &[BlobEntry],
     cx: &mut Context<PlaygroundView>,
 ) -> (u64, Vec<u8>) {
     let has_update = !update.is_empty() && update != [0, 0];
-    if !has_update && blobs.is_empty() {
+    if !has_update {
         return view
             .document()
             .workspace
@@ -140,8 +135,7 @@ fn apply_update_to_playground(
             });
     }
     view.edit_document(cx, |doc_state| {
-        doc_state.blobs.extend(blobs.iter().cloned());
-        if has_update && let Ok(page) = doc_state.workspace.ensure_page(doc_id) {
+        if let Ok(page) = doc_state.workspace.ensure_page(doc_id) {
             let _ = page.apply_remote_update_v1(update);
             if page.inner().client_required()
                 && let Ok(cid) = try_random_client_id()
@@ -177,13 +171,20 @@ impl DesktopEditorHost {
         store: &mut DesktopDocStore,
         cx: &mut Context<DesktopShellView>,
     ) -> bool {
+        let media_changed = self.sync_blobs(store, cx);
+        self.sync_documents(store, cx) | media_changed
+    }
+
+    pub(crate) fn sync_documents(
+        &mut self,
+        store: &mut DesktopDocStore,
+        cx: &mut Context<DesktopShellView>,
+    ) -> bool {
         if self.syncing {
             return false;
         }
         self.syncing = true;
         let mut changed = false;
-        self.workspace_blobs
-            .retain(|id, _| store.workspaces.iter().any(|workspace| &workspace.id == id));
 
         let workspace_id = &store.active_workspace().id;
         let directory = if let Some(directory) = self.directories.get_mut(workspace_id) {
@@ -207,43 +208,10 @@ impl DesktopEditorHost {
             .values_mut()
             .chain(self.peek_editor.iter_mut())
         {
-            if !store
-                .workspaces
-                .iter()
-                .any(|workspace| workspace.id == mounted.workspace_id)
-            {
-                mounted.blob_cursor = 0;
-                continue;
-            }
-            let doc = mounted.entity.read(cx).document();
-            // Each mounted view starts with the workspace prefix. Only scan its map when
-            // an upload or paste has added a source since the last broadcast.
-            if doc.blobs.len() > mounted.blob_cursor {
-                let workspace_blobs =
-                    if let Some(blobs) = self.workspace_blobs.get_mut(&mounted.workspace_id) {
-                        blobs
-                    } else {
-                        self.workspace_blobs
-                            .entry(mounted.workspace_id.clone())
-                            .or_default()
-                    };
-                for (source, bytes) in &doc.blobs {
-                    if !workspace_blobs.sources.contains(source) {
-                        workspace_blobs.sources.insert(source.clone());
-                        workspace_blobs
-                            .entries
-                            .push((source.clone(), bytes.clone()));
-                    }
-                }
-                // Stop at the first blob from another pane that this editor needs.
-                mounted.blob_cursor += workspace_blobs.entries[mounted.blob_cursor..]
-                    .iter()
-                    .take_while(|(source, _)| doc.blobs.contains_key(source))
-                    .count();
-            }
             if &mounted.workspace_id != workspace_id {
                 continue;
             }
+            let doc = mounted.entity.read(cx).document();
             let prev_sv = &mounted.last_seen_view_sv;
             let (view_rev, next_sv, maybe_update) = doc.workspace.page(&mounted.doc_id).map_or(
                 (mounted.last_seen_view_rev, None, None),
@@ -282,19 +250,14 @@ impl DesktopEditorHost {
 
         directory.refresh(store);
 
-        // 3. Install the new blobs before refreshing any updated block that refers to them.
+        // 3. Fan out the store changes to the mounted editors.
         let workspace_id = &store.active_workspace().id;
-        let workspace_blobs = self
-            .workspace_blobs
-            .get(workspace_id)
-            .map_or(&[][..], |blobs| blobs.entries.as_slice());
         for mounted in self
             .pane_editors
             .values_mut()
             .chain(self.peek_editor.iter_mut())
             .filter(|mounted| &mounted.workspace_id == workspace_id)
         {
-            let blobs = &workspace_blobs[mounted.blob_cursor..];
             let entry = store
                 .get_doc(&mounted.doc_id)
                 .filter(|entry| entry.revision > mounted.last_synced_store_rev);
@@ -308,26 +271,16 @@ impl DesktopEditorHost {
                         .ok()
                 }
             });
-            if update.is_some() || !blobs.is_empty() {
+            if let (Some(entry), Some(update)) = (entry, update) {
                 let (new_view_rev, new_view_sv) = mounted.entity.update(cx, |view, cx| {
-                    apply_update_to_playground(
-                        view,
-                        &mounted.doc_id,
-                        update.as_deref().unwrap_or_default(),
-                        blobs,
-                        cx,
-                    )
+                    apply_update_to_playground(view, &mounted.doc_id, &update, cx)
                 });
-                mounted.blob_cursor = workspace_blobs.len();
                 mounted.last_seen_view_rev = new_view_rev;
                 mounted.last_seen_view_sv = new_view_sv;
-                if let (Some(entry), Some(update)) = (entry, update) {
-                    mounted.last_synced_store_rev = entry.revision;
-                    mounted.last_synced_store_sv =
-                        entry.session.encode_state_vector_v1().unwrap_or_default();
-                    changed |= !update.is_empty() && update.as_slice() != [0, 0];
-                }
-                changed |= !blobs.is_empty();
+                mounted.last_synced_store_rev = entry.revision;
+                mounted.last_synced_store_sv =
+                    entry.session.encode_state_vector_v1().unwrap_or_default();
+                changed |= !update.is_empty() && update.as_slice() != [0, 0];
             }
         }
 
@@ -357,10 +310,12 @@ impl DesktopEditorHost {
             .or_insert_with(|| DesktopDirectory::new(workspace_id.clone()));
         directory.refresh(store);
         let origin = self.workspace_origins.get(workspace_id).map(String::as_str);
-        let blobs = self
-            .workspace_blobs
-            .get(workspace_id)
-            .map_or(&[][..], |blobs| blobs.entries.as_slice());
+        let blobs = self.workspace_blobs.get(workspace_id);
+        let initial_blobs = blobs
+            .into_iter()
+            .flat_map(|blobs| blobs.entries.values())
+            .cloned()
+            .collect();
         let shell = cx.weak_entity();
         let last_synced_mode = Rc::new(Cell::new(pg_mode));
         let pending_open_doc = Rc::new(RefCell::new(None::<(String, bool)>));
@@ -401,7 +356,14 @@ impl DesktopEditorHost {
                     }
                 });
             });
-            load_doc_into_playground(view, doc_id, workspace_id, &entry.session, Some(blobs), cx)
+            load_doc_into_playground(
+                view,
+                doc_id,
+                workspace_id,
+                &entry.session,
+                Some(initial_blobs),
+                cx,
+            )
         });
         let last_mode_obs = last_synced_mode.clone();
         let observed_workspace = workspace_id.clone();
@@ -432,7 +394,9 @@ impl DesktopEditorHost {
         Some(MountedEditor {
             workspace_id: workspace_id.clone(),
             doc_id: doc_id.to_string(),
-            blob_cursor: blobs.len(),
+            blob_cursor: blobs.map_or(0, |blobs| blobs.revision),
+            seen_blob_seq: 0,
+            resync_all_blobs: false,
             last_synced_store_rev: entry.revision,
             last_synced_store_sv: entry.session.encode_state_vector_v1().unwrap_or_default(),
             last_seen_view_rev: view_rev,
@@ -495,7 +459,6 @@ impl DesktopEditorHost {
                     view,
                     doc_id,
                     &update.unwrap_or_default(),
-                    &[],
                     cx,
                 ))
             } else {
@@ -999,6 +962,59 @@ pub(crate) mod tests {
             reopened.close().await;
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn memory_workspace_replacement_reaches_mounted_peer_and_new_peek() {
+        use crate::split_view::DocViewMode;
+        use std::sync::Arc;
+
+        let state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-01");
+        let (_, app, wh, _) = open_test_shell(state, 1280, 680);
+        app.update(|cx| {
+            wh.update(cx, |shell, _, cx| {
+                let store = &mut shell.state_mut().store;
+                let mut host = super::DesktopEditorHost::new();
+                let mut pane = |host: &mut super::DesktopEditorHost, id| {
+                    host.ensure_pane_editor(
+                        id,
+                        "doc-arch",
+                        DocViewMode::Page,
+                        ThemeMode::Light,
+                        0.0,
+                        0.0,
+                        640.0,
+                        680.0,
+                        store,
+                        cx,
+                    )
+                    .unwrap()
+                };
+                let source = pane(&mut host, 0);
+                let peer = pane(&mut host, 1);
+                for byte in [1, 2] {
+                    let bytes = Arc::new(vec![byte]);
+                    source.update(cx, |view, cx| {
+                        view.edit_document(cx, |doc| {
+                            doc.blobs.insert("upload".into(), bytes.clone());
+                        });
+                    });
+                    assert!(host.sync_all(store, cx));
+                    assert!(Arc::ptr_eq(
+                        &peer.read(cx).document().blobs["upload"],
+                        &bytes
+                    ));
+                    assert!(!host.sync_all(store, cx));
+                }
+                let peek = host
+                    .ensure_peek_editor("doc-arch", ThemeMode::Light, 640.0, 680.0, store, cx)
+                    .unwrap();
+                assert_eq!(peek.read(cx).document().blobs["upload"].as_slice(), [2]);
+                let cache = &host.workspace_blobs[&store.active_workspace().id];
+                assert_eq!(cache.entries.len(), 1);
+            })
+            .unwrap();
+        });
     }
 
     #[test]
