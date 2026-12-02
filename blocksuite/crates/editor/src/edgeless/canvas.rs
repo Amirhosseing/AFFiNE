@@ -151,6 +151,7 @@ pub struct EmbedHeaderEntry {
 #[derive(Default)]
 pub struct NoteHeaderIndexCache {
     source: Option<(u64, String, u64, Weak<PageSnapshot>)>,
+    first_page_note: Option<usize>,
     notes: HashMap<String, NoteHeaderEntry>,
     surface_embeds: HashMap<String, EmbedHeaderEntry>,
 }
@@ -163,15 +164,18 @@ impl NoteHeaderIndexCache {
         {
             return;
         }
+        self.first_page_note = None;
         self.notes.clear();
         self.surface_embeds.clear();
         for (child_index, node) in snap.root.iter().flat_map(|r| r.children.iter().enumerate()) {
             match &node.content {
                 BlockContent::Note { .. } => {
-                    let id_hash = fnv1a_64(&node.id);
+                    if !node.is_edgeless_only() {
+                        self.first_page_note.get_or_insert(child_index);
+                    }
                     let entry = NoteHeaderEntry {
                         child_index,
-                        id_hash,
+                        id_hash: fnv1a_64(&node.id),
                     };
                     self.notes.insert(node.id.clone(), entry);
                 }
@@ -194,6 +198,10 @@ impl NoteHeaderIndexCache {
 
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty() && self.surface_embeds.is_empty()
+    }
+
+    pub fn first_page_note(&self) -> Option<usize> {
+        self.first_page_note
     }
 
     pub fn note(&self, id: &str) -> Option<NoteHeaderEntry> {
@@ -902,39 +910,80 @@ mod tests {
         assert_eq!(bounds.bottom(), 440.0);
     }
 
+    fn note_header_snapshot(
+        notes: impl IntoIterator<Item = (String, NoteDisplayMode)>,
+    ) -> Rc<PageSnapshot> {
+        Rc::new(PageSnapshot {
+            doc_id: "doc".into(),
+            root: Some(BlockNode {
+                id: "root".into(),
+                flavour: "affine:page".into(),
+                version: Some(2),
+                props: BTreeMap::new(),
+                content: BlockContent::Page {
+                    title: blocksuite_playground_doc::read::RichText::default(),
+                },
+                children: notes
+                    .into_iter()
+                    .map(|(id, display_mode)| BlockNode {
+                        id,
+                        flavour: "affine:note".into(),
+                        version: Some(1),
+                        props: BTreeMap::new(),
+                        content: BlockContent::Note {
+                            display_mode,
+                            xywh: "[0,0,100,100]".into(),
+                            background: JsonValue::Null,
+                            hidden: false,
+                        },
+                        children: Vec::new(),
+                    })
+                    .collect(),
+            }),
+            detached: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn note_header_index_matches_linear_page_note_lookup_after_display_mode_changes() {
+        use NoteDisplayMode::{Both, DocOnly, EdgelessOnly};
+
+        let mut cache = NoteHeaderIndexCache::default();
+        for (rev, (early, late, expected)) in [
+            (EdgelessOnly, EdgelessOnly, None),
+            (EdgelessOnly, Both, Some(999)),
+            (DocOnly, Both, Some(400)),
+            (EdgelessOnly, Both, Some(999)),
+            (EdgelessOnly, EdgelessOnly, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let snap = note_header_snapshot((0..1_000).map(|i| {
+                let mode = match i {
+                    400 => early,
+                    999 => late,
+                    _ => EdgelessOnly,
+                };
+                (i.to_string(), mode)
+            }));
+            let linear = snap.root.as_ref().and_then(|root| {
+                root.children.iter().position(|node| {
+                    matches!(node.content, BlockContent::Note { .. }) && !node.is_edgeless_only()
+                })
+            });
+            assert_eq!(linear, expected);
+            for _ in 0..2 {
+                cache.sync(0, "p", rev as u64, &snap);
+                assert_eq!(cache.first_page_note(), linear);
+            }
+        }
+    }
+
     #[test]
     fn note_header_index_rebuilds_only_for_a_new_epoch_page_revision_or_snapshot() {
-        let snap_with = |note_id: &str| {
-            let note = BlockNode {
-                id: note_id.into(),
-                flavour: "affine:note".into(),
-                version: Some(1),
-                props: BTreeMap::new(),
-                content: BlockContent::Note {
-                    display_mode: NoteDisplayMode::Both,
-                    xywh: "[0,0,100,100]".into(),
-                    background: JsonValue::Null,
-                    hidden: false,
-                },
-                children: Vec::new(),
-            };
-            Rc::new(PageSnapshot {
-                doc_id: "doc".into(),
-                root: Some(BlockNode {
-                    id: "root".into(),
-                    flavour: "affine:page".into(),
-                    version: Some(2),
-                    props: BTreeMap::new(),
-                    content: BlockContent::Page {
-                        title: blocksuite_playground_doc::read::RichText::default(),
-                    },
-                    children: vec![note],
-                }),
-                detached: Vec::new(),
-            })
-        };
-        let first = snap_with("a");
-        let other = snap_with("b");
+        let first = note_header_snapshot([("a".into(), NoteDisplayMode::Both)]);
+        let other = note_header_snapshot([("b".into(), NoteDisplayMode::Both)]);
         // (epoch, page, revision, snapshot, indexed note, index kept)
         let steps: [(u64, &str, u64, &Rc<PageSnapshot>, &str, bool); 6] = [
             (0, "p", 1, &first, "a", false),

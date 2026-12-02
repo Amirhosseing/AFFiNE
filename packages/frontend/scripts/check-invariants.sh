@@ -364,83 +364,125 @@ for view_dir in "$EDITOR_DIR" "$PLAYGROUND_DIR" "$DESKTOP_DIR" "$MOBILE_DIR"; do
     fail "is_headless branches are forbidden in $view_dir/src"
   fi
 done
-VIEW_DIRS="$EDITOR_DIR $PLAYGROUND_DIR $DESKTOP_DIR $MOBILE_DIR" python3 - <<'PY'
-import os
+python3 - "$EDITOR_DIR" "$PLAYGROUND_DIR" "$DESKTOP_DIR" "$MOBILE_DIR" <<'PY'
+from __future__ import annotations
 import re
 import sys
 from pathlib import Path
 
-# A tester branch is a `#[cfg(...)]` attribute or a `cfg!(...)` macro whose predicate names the
-# `harness` feature, an `any(...)` that admits `test` beside other builds, or (for `cfg!`, which is
-# a value in shipping code) any `test` predicate. A `#[cfg(...)]` on a `mod name;` line only
-# selects which files compile, so `any(..., test)` stays allowed there.
-CFG_START = re.compile(r"#\[cfg\(|\bcfg!\(")
-HARNESS = re.compile(r'feature\s*=\s*"harness"')
+CFG_START = re.compile(r"#\s*(?P<inner>!\s*)?\[\s*cfg\s*\(|\bcfg\s*!\s*\(")
+HARNESS = re.compile(r'\bfeature\s*=\s*"harness"')
 TEST = re.compile(r"\btest\b")
-MOD_DECL = re.compile(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;")
+MOD_ITEM = re.compile(r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?\w+\s*([{;])")
+ATTR_START = re.compile(r"\s*#\s*\[")
+ATTR_END = re.compile(r"\s*\]")
+LEXEME = re.compile(
+    r'//[^\n]*|/\*|(?<!\w)(?:br|cr|r)(?P<hashes>\#*)"'
+    r'|"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^'\\\n])'"
+)
+BLOCK_COMMENT = re.compile(r"/\*|\*/")
+MASK = re.compile(r"[^\n]")
 
-def strip_test_mods_and_comments(src: str) -> str:
-    """Blank `#[cfg(test)] mod <name> { ... }` blocks and `//` comments, keeping line numbers."""
-    lines = src.splitlines()
-    out = []
-    i = 0
-    while i < len(lines):
-        s = lines[i].strip()
-        if s == "#[cfg(test)]" and i + 1 < len(lines) and re.match(r"^(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", lines[i + 1].strip()):
-            out.append("")
-            i += 1
-            depth = 0
-            started = False
-            while i < len(lines):
-                line = lines[i]
-                started |= "{" in line
-                depth += line.count("{") - line.count("}")
-                out.append("")
-                i += 1
-                if started and depth <= 0:
+def rust_code(src: str) -> str:
+    """Mask comments and literals without changing source offsets."""
+    parts = []
+    pos = 0
+    while token := LEXEME.search(src, pos):
+        start, end = token.span()
+        parts.append(src[pos:start])
+        text = token.group()
+        replacement = ""
+        if text == "/*":
+            depth = 1
+            for delimiter in BLOCK_COMMENT.finditer(src, end):
+                depth += 1 if delimiter.group() == "/*" else -1
+                if depth == 0:
+                    end = delimiter.end()
                     break
-            continue
-        out.append(re.sub(r"//.*", "", lines[i]))
-        i += 1
-    return "\n".join(out)
+            else:
+                end = len(src)
+        elif not text.startswith("//"):
+            # Keep the feature name so cfg checks can still see it.
+            hashes = token.group("hashes")
+            if hashes is not None:
+                close = '"' + hashes
+                close_at = src.find(close, end)
+                if close_at != -1 and src[end:close_at] == "harness" and text.startswith("r"):
+                    replacement = '"harness"'
+                end = len(src) if close_at == -1 else close_at + len(close)
+            elif text == '"harness"':
+                replacement = text
+            if not replacement:
+                replacement = "_"
+        parts.append(replacement + MASK.sub(" ", src[start + len(replacement):end]))
+        pos = end
+    parts.append(src[pos:])
+    return "".join(parts)
 
-def predicate(text: str, open_at: int) -> tuple[str, int]:
+def matching_delimiter(code: str, start: int, opening: str, closing: str) -> int:
     depth = 0
-    for j in range(open_at, len(text)):
-        if text[j] == "(":
+    for i in range(start, len(code)):
+        if code[i] == opening:
             depth += 1
-        elif text[j] == ")":
+        elif code[i] == closing:
             depth -= 1
             if depth == 0:
-                return " ".join(text[open_at + 1 : j].split()), j
-    return " ".join(text[open_at + 1 :].split()), len(text)
+                return i
+    return len(code)
 
-def is_tester(pred: str, is_macro: bool) -> bool:
-    if HARNESS.search(pred):
-        return True
-    if is_macro:
-        return bool(TEST.search(pred))
-    return pred.startswith("any(") and bool(TEST.search(pred))
+def module_item(code: str, after_attr: int) -> re.Match | None:
+    while attr := ATTR_START.match(code, after_attr):
+        after_attr = matching_delimiter(code, attr.end() - 1, "[", "]") + 1
+    return MOD_ITEM.match(code, after_attr)
+
+def tester_branches(src: str, *, playground_lib: bool):
+    code = rust_code(src)
+    pos = 0
+    while match := CFG_START.search(code, pos):
+        pos = match.end()
+        end = matching_delimiter(code, pos - 1, "(", ")")
+        pred = " ".join(code[pos:end].split())
+        is_macro = match.group().startswith("cfg")
+        if HARNESS.search(pred):
+            yield match.start(), end + 1
+            continue
+        if not TEST.search(pred):
+            continue
+        attr_end = None if is_macro or match.group("inner") else ATTR_END.match(code, end + 1)
+        mod = module_item(code, attr_end.end()) if attr_end else None
+        if not is_macro and pred.removesuffix(",").rstrip() == "test":
+            if mod and mod.group(1) == "{":
+                pos = matching_delimiter(code, mod.end() - 1, "{", "}") + 1
+            continue
+        # The same PDF module serves Wasm and native unit tests. Scan its source as usual.
+        if (playground_lib and mod and attr_end and mod.start() == attr_end.end()
+                and src[pos:end] == 'any(target_family = "wasm", test)'
+                and code[mod.start():mod.end()].strip() == "mod wasm_pdf_state;"):
+            continue
+        if is_macro or re.match(r"any\s*\(", pred) or (mod and mod.group(1) == ";"):
+            yield match.start(), end + 1
+
+src_dirs = [Path(view_dir) / "src" for view_dir in sys.argv[1:]]
+for src_dir in src_dirs:
+    if not src_dir.is_dir():
+        sys.exit(f"ERROR: Missing required view source directory: {src_dir}")
 
 hits = []
-for view_dir in os.environ["VIEW_DIRS"].split():
-    src_dir = Path(view_dir) / "src"
-    if not src_dir.is_dir():
-        continue
+for src_dir in src_dirs:
     for path in sorted(src_dir.rglob("*.rs")):
         rel = path.relative_to(src_dir).as_posix()
-        if rel.startswith("bin/") or rel == "rich_text/mod.rs":
+        if rel.startswith("bin/"):
             continue
-        text = strip_test_mods_and_comments(path.read_text(encoding="utf-8"))
-        for m in CFG_START.finditer(text):
-            is_macro = m.group(0).startswith("cfg!")
-            pred, end = predicate(text, m.end() - 1)
-            if not is_tester(pred, is_macro):
+        src = path.read_text(encoding="utf-8")
+        playground_lib = src_dir == src_dirs[1] and rel == "lib.rs"
+        for start, end in tester_branches(src, playground_lib=playground_lib):
+            # The harness imports this fixture from the editor.
+            if (src_dir == src_dirs[0] and rel == "rich_text/mod.rs"
+                    and src.startswith('#[cfg(feature = "harness")]\npub fn sample_paragraph(', start)):
                 continue
-            if not is_macro and MOD_DECL.match(text, end + 2):
-                continue
-            line = text.count("\n", 0, m.start()) + 1
-            hits.append(f"{path}:{line}: {m.group(0)}{pred})")
+            line = src.count("\n", 0, start) + 1
+            hits.append(f"{path}:{line}: {' '.join(src[start:end].split())}")
 
 if hits:
     print("\n".join(hits), file=sys.stderr)

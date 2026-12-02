@@ -338,7 +338,7 @@ impl PlaygroundView {
         let Some(root) = snap.root.as_ref().filter(|_| !index.is_empty()) else {
             return Vec::new();
         };
-        let page_note = Self::page_note_with_header(root);
+        let page_note = index.first_page_note().and_then(|i| root.children.get(i));
         let doc_title = snap.title();
         let active_edit_id = this
             .edgeless
