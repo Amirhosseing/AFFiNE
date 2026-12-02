@@ -26,6 +26,7 @@ jobs:
       web-build: ${{ steps.base.outputs.force_all == 'true' && 'true' || steps.filter.outputs.web-build }}
       backend: ${{ steps.base.outputs.force_all == 'true' && 'true' || steps.filter.outputs.backend }}
       native-ui: ${{ steps.base.outputs.force_all == 'true' && 'true' || steps.filter.outputs.native-ui }}
+      web-host-only: ${{ steps.web-host-only.outputs.web_host_only }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -58,18 +59,43 @@ jobs:
               fi
               ;;
             darksky/np/mobile-*)
+              if ! git rev-parse --verify origin/darksky/np/mobile >/dev/null 2>&1; then
+                git fetch --no-tags --depth=50 origin darksky/np/mobile:refs/remotes/origin/darksky/np/mobile >/dev/null 2>&1 || true
+              fi
               if git rev-parse --verify origin/darksky/np/mobile >/dev/null 2>&1; then
-                sha=$(git merge-base origin/darksky/np/mobile HEAD)
+                sha=$(git merge-base origin/darksky/np/mobile HEAD 2>/dev/null || true)
+              elif git rev-parse --verify origin/darksky/native-playground >/dev/null 2>&1; then
+                sha=$(git merge-base origin/darksky/native-playground HEAD 2>/dev/null || true)
               else
-                sha=$(git merge-base origin/darksky/native-playground HEAD)
+                sha=$(git merge-base origin/canary HEAD 2>/dev/null || true)
               fi
               ;;
             *)
-              sha=$(git merge-base origin/darksky/native-playground HEAD)
+              if git rev-parse --verify origin/darksky/native-playground >/dev/null 2>&1; then
+                sha=$(git merge-base origin/darksky/native-playground HEAD 2>/dev/null || true)
+              else
+                sha=$(git merge-base origin/canary HEAD 2>/dev/null || true)
+              fi
               ;;
           esac
+          if [ -z "$sha" ]; then
+            force_all=true
+            sha=$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "force_all=$force_all" >> "$GITHUB_OUTPUT"
+
+      - name: Classify web-host-only changes
+        id: web-host-only
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+          FORCE_ALL: ${{ steps.base.outputs.force_all }}
+        run: |
+          node scripts/ci/classify-web-host-only.mjs \
+            --base "$BASE" \
+            --force-all "$FORCE_ALL" \
+            --ref "$GITHUB_REF" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Detect changed paths
         id: filter
@@ -687,7 +713,7 @@ jobs:
   macos-headless:
     name: macOS Metal + CoreText Headless
     needs: changes
-    if: needs.changes.outputs.native-ui == 'true'
+    if: needs.changes.outputs.native-ui == 'true' && needs.changes.outputs.web-host-only != 'true'
     runs-on: macos-15
     defaults:
       run:
