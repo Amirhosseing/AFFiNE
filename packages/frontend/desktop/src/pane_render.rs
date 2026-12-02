@@ -12,7 +12,7 @@ use crate::{
     doc_store::DesktopDocStore,
     editor_host::DesktopEditorHost,
     split_view::{DesktopRoute, PaneState},
-    views_extra::{render_doc_list_view, render_trash_view},
+    views_extra::{render_doc_list_view, render_journals, render_trash_view},
     workbench::DesktopShellView,
 };
 
@@ -116,28 +116,23 @@ pub(crate) fn render_pane_content(
             cx,
         )
         .into_any_element(),
-        DesktopRoute::Journals => render_doc_list_view(
-            pane_idx,
-            "Journals",
-            "Daily journal notes organized by date.",
-            store.journal_docs(),
-            scroll_y,
-            palette,
-            cx,
-        )
-        .into_any_element(),
+        DesktopRoute::Journals => render_journals(pane_idx, palette, cx).into_any_element(),
         DesktopRoute::Folder(folder_id) => {
             let name = store
                 .folder_rows
                 .iter()
                 .find(|r| r.id == folder_id)
-                .map(|r| r.data.as_str())
-                .unwrap_or("Folder");
+                .map(|r| r.data.as_str());
+            let docs = if name.is_some() {
+                store.docs_in_folder(&folder_id)
+            } else {
+                store.visible_docs()
+            };
             render_doc_list_view(
                 pane_idx,
-                name,
+                name.unwrap_or("All Docs"),
                 "Documents organized inside this folder.",
-                store.docs_in_folder(&folder_id),
+                docs,
                 scroll_y,
                 palette,
                 cx,

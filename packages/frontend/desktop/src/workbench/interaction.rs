@@ -6,6 +6,7 @@ use ui::{
 
 use crate::{
     CLOSE_ICON_SVG, DesktopFlexExt, DesktopModal, DesktopPalette, quick_search::QuickCommandId,
+    views_extra::capture_trash_confirm_key,
 };
 
 use super::DesktopShellView;
@@ -106,6 +107,9 @@ impl DesktopShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if capture_trash_confirm_key(self, event, window, cx) {
+            return;
+        }
         if self.state.quick_search.open {
             if self.handle_search_key(event, window, cx) {
                 window.prevent_default();
@@ -134,7 +138,7 @@ impl DesktopShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.quick_search.open {
+        if capture_trash_confirm_key(self, event, window, cx) || self.state.quick_search.open {
             return;
         }
         let key = event.keystroke.key.as_str();

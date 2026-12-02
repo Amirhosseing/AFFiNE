@@ -1,0 +1,556 @@
+use std::collections::{BTreeSet, HashMap};
+
+use ui::{
+    AnyElement, App, Context, Div, Entity, EntityId, FontWeight, Global, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, div, px, svg,
+};
+use ui_tokens::FONT_SANS;
+
+use super::{
+    PaneLocation, button, button_with_fill, display_time, max_width, selection_icon,
+    vertical_scroll,
+};
+use crate::{
+    DesktopPalette, TRASH_ICON_SVG, doc_store::DesktopDocStore, state::DesktopAppState,
+    workbench::DesktopShellView,
+};
+
+pub(crate) fn render_trash_view(
+    pane_idx: usize,
+    _store: &DesktopDocStore,
+    _scroll_y: f32,
+    palette: DesktopPalette,
+    cx: &mut Context<DesktopShellView>,
+) -> impl IntoElement {
+    ui::ViewElement::new(TrashView {
+        pane_idx,
+        palette,
+        shell: cx.entity(),
+    })
+}
+
+#[derive(Default)]
+struct TrashSelection {
+    selected: BTreeSet<String>,
+    pending: Option<DeleteRequest>,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct TrashConfirmations(HashMap<EntityId, (PaneLocation, WeakEntity<TrashSelection>)>);
+
+impl Global for TrashConfirmations {}
+
+impl TrashConfirmations {
+    fn owns(&self, shell: EntityId, selection: &Entity<TrashSelection>) -> bool {
+        self.0
+            .get(&shell)
+            .is_some_and(|(_, owner)| owner == selection)
+    }
+}
+
+pub(crate) fn capture_trash_confirm_key(
+    shell: &DesktopShellView,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<DesktopShellView>,
+) -> bool {
+    if !cx.has_global::<TrashConfirmations>() {
+        return false;
+    }
+    let shell_id = cx.entity_id();
+    let Some((location, owner)) = cx.global::<TrashConfirmations>().0.get(&shell_id) else {
+        return false;
+    };
+    let active = (location.pane_index(shell) == Some(shell.state.split.active_pane))
+        .then(|| owner.upgrade())
+        .flatten()
+        .filter(|selection| selection.read(cx).pending.is_some());
+    let Some(selection) = active else {
+        cx.global_mut::<TrashConfirmations>().0.remove(&shell_id);
+        return false;
+    };
+    if event.keystroke.key == "escape" {
+        selection.update(cx, |state, cx| {
+            state.dismiss();
+            cx.notify();
+        });
+        cx.global_mut::<TrashConfirmations>().0.remove(&shell_id);
+        cx.notify();
+    }
+    window.prevent_default();
+    cx.stop_propagation();
+    true
+}
+
+struct DeleteRequest {
+    ids: Vec<String>,
+    empty_trash: bool,
+}
+
+impl TrashSelection {
+    fn dismiss(&mut self) {
+        self.pending = None;
+    }
+
+    fn confirm(&mut self, state: &mut DesktopAppState) {
+        let Some(request) = self.pending.take() else {
+            return;
+        };
+        self.failed = false;
+        for id in request.ids {
+            if state.permanently_delete_doc(&id) {
+                self.selected.remove(&id);
+            } else {
+                self.failed = true;
+            }
+        }
+    }
+}
+
+struct TrashView {
+    pane_idx: usize,
+    palette: DesktopPalette,
+    shell: Entity<DesktopShellView>,
+}
+
+type TrashAction = fn(&mut TrashSelection, &mut DesktopAppState, Vec<String>);
+
+#[derive(Clone)]
+struct TrashControls {
+    shell: Entity<DesktopShellView>,
+    location: PaneLocation,
+    selection: Entity<TrashSelection>,
+}
+
+impl TrashControls {
+    fn action(
+        &self,
+        ids: Vec<String>,
+        action: TrashAction,
+    ) -> impl Fn(&ui::ClickEvent, &mut Window, &mut App) + 'static {
+        let this = self.clone();
+        move |_, _, app| {
+            this.shell.update(app, |shell, cx| {
+                let Some(pane_index) = this.location.pane_index(shell) else {
+                    return;
+                };
+                if shell.state.store.is_readonly_sqlite() {
+                    return;
+                }
+                let pending = this.selection.update(cx, |selection, cx| {
+                    action(selection, &mut shell.state, ids.clone());
+                    cx.notify();
+                    selection.pending.is_some()
+                });
+                let shell_id = cx.entity_id();
+                if pending {
+                    shell.state.split.focus_pane(pane_index);
+                    let confirmations = &mut cx.default_global::<TrashConfirmations>().0;
+                    confirmations.retain(|_, (_, selection)| selection.upgrade().is_some());
+                    confirmations.insert(
+                        shell_id,
+                        (this.location.clone(), this.selection.downgrade()),
+                    );
+                } else if cx.has_global::<TrashConfirmations>()
+                    && cx
+                        .global::<TrashConfirmations>()
+                        .owns(shell_id, &this.selection)
+                {
+                    cx.global_mut::<TrashConfirmations>().0.remove(&shell_id);
+                }
+                cx.notify();
+            });
+        }
+    }
+}
+
+impl RenderOnce for TrashView {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        let Some(location) = PaneLocation::read(self.shell.read(app), self.pane_idx) else {
+            return div().into_any_element();
+        };
+        let selection = window.use_keyed_state(location.key("desktop.trash.state"), app, |_, _| {
+            TrashSelection::default()
+        });
+        let controls = TrashControls {
+            shell: self.shell.clone(),
+            location,
+            selection,
+        };
+        let palette = self.palette;
+        let store = &self.shell.read(app).state.store;
+        let docs = store.trashed_docs();
+        let writable = !store.is_readonly_sqlite();
+        let state = controls.selection.read(app);
+        let all: Vec<_> = docs.iter().map(|doc| doc.id.clone()).collect();
+        let selected: Vec<_> = all
+            .iter()
+            .filter(|id| state.selected.contains(*id))
+            .cloned()
+            .collect();
+        let has_rows = !all.is_empty();
+        let all_selected = has_rows && all.len() == selected.len();
+        let has_selection = !selected.is_empty();
+        let mut heading = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                svg()
+                    .data(TRASH_ICON_SVG)
+                    .size(px(20.0))
+                    .text_color(palette.text_secondary),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Trash"),
+            );
+
+        if has_rows {
+            let select_all = button(
+                "desktop.trash.select_all",
+                if all_selected { "Clear" } else { "Select all" },
+                palette,
+                writable,
+            );
+            let empty = button("desktop.trash.empty", "Empty Trash", palette, writable)
+                .snapshot("desktop.trash.empty", Some("desktop.trash.view"))
+                .text_color(palette.danger);
+            heading = if writable {
+                heading
+                    .child(select_all.on_click(controls.action(
+                        all.clone(),
+                        |selection, _, ids| {
+                            if ids.iter().all(|id| selection.selected.contains(id)) {
+                                selection.selected.clear();
+                            } else {
+                                selection.selected = ids.into_iter().collect();
+                            }
+                        },
+                    )))
+                    .child(empty.on_click(controls.action(all, |selection, _, ids| {
+                        selection.pending = Some(DeleteRequest {
+                            ids,
+                            empty_trash: true,
+                        });
+                    })))
+            } else {
+                heading.child(select_all).child(empty)
+            };
+        }
+
+        let mut root = div()
+            .id("desktop.trash.view")
+            .snapshot("desktop.trash.view", Some("desktop.workbench"))
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .px(px(24.0))
+            .pt(px(16.0))
+            .gap(px(12.0))
+            .font_family(FONT_SANS)
+            .text_color(palette.text_primary)
+            .child(heading);
+        if has_selection {
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(format!("{} selected", selected.len()))
+                    .child(restore_button(
+                        "desktop.trash.restore_selected".into(),
+                        selected.clone(),
+                        palette,
+                        writable,
+                        &controls,
+                    ))
+                    .child(delete_button(
+                        "desktop.trash.delete_selected".into(),
+                        selected,
+                        palette,
+                        writable,
+                        &controls,
+                    )),
+            );
+        }
+        if state.failed {
+            root = root.child(
+                div()
+                    .text_color(palette.danger)
+                    .child("Some documents could not be deleted."),
+            );
+        }
+
+        let mut rows = div().flex().flex_col().w_full();
+        if !has_rows {
+            rows = rows.child(
+                div()
+                    .py(px(64.0))
+                    .flex()
+                    .justify_center()
+                    .text_color(palette.text_muted)
+                    .child("Trash is empty."),
+            );
+        }
+        for doc in docs {
+            let checked = state.selected.contains(&doc.id);
+            let select = button(
+                format!("desktop.trash.select.{}", doc.id),
+                "",
+                palette,
+                writable,
+            )
+            .child(selection_icon(checked, palette));
+            let select = if writable {
+                select.on_click(controls.action(vec![doc.id.clone()], |selection, _, ids| {
+                    if let Some(id) = ids.into_iter().next()
+                        && !selection.selected.remove(&id)
+                    {
+                        selection.selected.insert(id);
+                    }
+                }))
+            } else {
+                select
+            };
+            rows = rows.child(
+                div()
+                    .id(format!("desktop.trash.row.{}", doc.id))
+                    .snapshot(
+                        format_args!("desktop.trash.row.{}", doc.id),
+                        Some("desktop.workbench"),
+                    )
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .hover(move |style| style.bg(palette.bg_hover))
+                    .child(select)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(100.0))
+                            .truncate()
+                            .child(doc.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(palette.text_muted)
+                            .child(display_time(Some(doc.updated_at_ms))),
+                    )
+                    .child(restore_button(
+                        format!("desktop.trash.restore.{}", doc.id),
+                        vec![doc.id.clone()],
+                        palette,
+                        writable,
+                        &controls,
+                    ))
+                    .child(delete_button(
+                        format!("desktop.trash.delete.{}", doc.id),
+                        vec![doc.id.clone()],
+                        palette,
+                        writable,
+                        &controls,
+                    )),
+            );
+        }
+        let request = state
+            .pending
+            .as_ref()
+            .map(|request| (request.ids.len(), request.empty_trash));
+        root = root.child(vertical_scroll(
+            controls.location.key("desktop.trash.scroll"),
+            rows,
+        ));
+        if let Some((count, empty_trash)) = request
+            && self.pane_idx == self.shell.read(app).state.split.active_pane
+            && app.has_global::<TrashConfirmations>()
+            && app
+                .global::<TrashConfirmations>()
+                .owns(self.shell.entity_id(), &controls.selection)
+        {
+            root = root.child(confirmation(
+                window.viewport_size(),
+                &controls,
+                palette,
+                count,
+                empty_trash,
+                writable,
+            ));
+        }
+        root.into_any_element()
+    }
+}
+
+fn restore_button(
+    id: String,
+    ids: Vec<String>,
+    palette: DesktopPalette,
+    writable: bool,
+    controls: &TrashControls,
+) -> ui::Stateful<Div> {
+    let button = button(id, "Restore", palette, writable);
+    if !writable {
+        return button;
+    }
+    button.on_click(controls.action(ids, |selection, state, ids| {
+        for id in ids {
+            if state.restore_doc(&id) {
+                selection.selected.remove(&id);
+            }
+        }
+    }))
+}
+
+fn delete_button(
+    id: String,
+    ids: Vec<String>,
+    palette: DesktopPalette,
+    writable: bool,
+    controls: &TrashControls,
+) -> ui::Stateful<Div> {
+    let button = button(id.clone(), "Delete permanently", palette, writable)
+        .snapshot(id, Some("desktop.trash.view"))
+        .text_color(palette.danger);
+    if !writable {
+        return button;
+    }
+    button.on_click(controls.action(ids, |selection, _, ids| {
+        selection.pending = Some(DeleteRequest {
+            ids,
+            empty_trash: false,
+        });
+    }))
+}
+
+fn confirmation(
+    viewport: ui::Size<ui::Pixels>,
+    controls: &TrashControls,
+    palette: DesktopPalette,
+    count: usize,
+    empty_trash: bool,
+    writable: bool,
+) -> AnyElement {
+    let cancel = |controls: &TrashControls| {
+        let selection = controls.selection.clone();
+        let shell_id = controls.shell.entity_id();
+        move |_: &ui::ClickEvent, _: &mut Window, app: &mut App| {
+            app.default_global::<TrashConfirmations>()
+                .0
+                .remove(&shell_id);
+            selection.update(app, |selection, cx| {
+                selection.dismiss();
+                cx.notify();
+            });
+        }
+    };
+    let confirm = button_with_fill(
+        "desktop.trash.confirm.delete",
+        "Delete permanently",
+        palette,
+        writable,
+        Some(palette.danger),
+    )
+    .snapshot(
+        "desktop.trash.confirm.delete",
+        Some("desktop.trash.confirm"),
+    );
+    let confirm = if writable {
+        confirm
+            .on_click(controls.action(Vec::new(), |selection, state, _| selection.confirm(state)))
+    } else {
+        confirm
+    };
+    let dialog = div()
+        .w(viewport.width).h(viewport.height).relative().flex().items_center().justify_center().p(px(16.0))
+        .font_family(FONT_SANS).text_color(palette.text_primary)
+        .child(
+            div().id("desktop.trash.confirm.backdrop").absolute().inset_0().occlude()
+                .bg(palette.scrim).on_click(cancel(controls)),
+        )
+        .child(
+            max_width(div().id("desktop.trash.confirm").occlude(), px(440.0))
+                .snapshot("desktop.trash.confirm", Some("desktop.shell.root"))
+                .relative().flex().flex_col().gap(px(16.0)).w_full()
+                .p(px(24.0)).rounded(px(12.0)).bg(palette.bg_elevated)
+                .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD)
+                    .child(if empty_trash { "Empty Trash?" } else { "Delete permanently?" }))
+                .child(div().text_size(px(14.0)).text_color(palette.text_secondary)
+                    .child(if count == 1 {
+                        "This document will be permanently deleted. This action cannot be undone.".to_string()
+                    } else {
+                        format!("These {count} documents will be permanently deleted. This action cannot be undone.")
+                    }))
+                .child(div().flex().flex_wrap().gap(px(8.0)).child(div().flex_1())
+                    .child(button("desktop.trash.confirm.cancel", "Cancel", palette, true)
+                        .snapshot("desktop.trash.confirm.cancel", Some("desktop.trash.confirm"))
+                        .on_click(cancel(controls)))
+                    .child(confirm)),
+        );
+    ui::deferred(
+        ui::anchored()
+            .position(ui::point(px(0.0), px(0.0)))
+            .child(dialog),
+    )
+    .priority(1)
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permanent_delete_removes_only_confirmed_documents() {
+        for confirm in [false, true] {
+            let mut state =
+                DesktopAppState::seed_showcase(ui_tokens::ThemeMode::Light, "2026-12-02");
+            let id = state.store.trashed_docs()[0].id.clone();
+            let active_id = state.store.visible_docs()[0].id.clone();
+            let mut selection = TrashSelection {
+                pending: Some(DeleteRequest {
+                    ids: vec![id.clone()],
+                    empty_trash: false,
+                }),
+                ..TrashSelection::default()
+            };
+            let before = state
+                .store
+                .directory
+                .db()
+                .root()
+                .encode_update_v1()
+                .unwrap();
+            assert!(state.store.get_doc(&id).is_some());
+
+            if confirm {
+                selection.confirm(&mut state);
+            } else {
+                selection.dismiss();
+            }
+
+            let after = state
+                .store
+                .directory
+                .db()
+                .root()
+                .encode_update_v1()
+                .unwrap();
+            assert_eq!(before == after, !confirm);
+            assert_eq!(state.store.get_doc(&id).is_none(), confirm);
+            assert!(state.store.get_doc(&active_id).is_some());
+            assert!(selection.pending.is_none());
+        }
+    }
+}
