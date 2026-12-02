@@ -4,7 +4,7 @@
 use blocksuite_editor::database::{
     self, CalendarDragState, ColumnResizePreview, DatabaseAuthoringHitKind, ProgressScrubPreview,
 };
-use ui::{Context, MouseButton, MouseMoveEvent, Window};
+use ui::{Context, MouseButton, MouseMoveEvent, Window, point, px};
 
 use super::{DatabaseDragState, snapshot_database};
 use crate::PlaygroundView;
@@ -231,6 +231,9 @@ impl PlaygroundView {
             drag @ DatabaseDragState::KanbanMoveCard { .. } => {
                 self.update_kanban_card_drag(drag, pos_x, pos_y, window, cx)
             }
+            DatabaseDragState::KanbanLane(drag) => {
+                self.update_kanban_lane_drag(drag, pos_x, pos_y, window, cx)
+            }
             drag @ DatabaseDragState::TableRowReorder { .. } => {
                 self.update_table_row_drag(drag, pos_x, pos_y, window, cx)
             }
@@ -272,6 +275,7 @@ impl PlaygroundView {
             drag @ DatabaseDragState::KanbanMoveCard { .. } => {
                 self.commit_kanban_card_drag(drag, now_ms, window, cx)
             }
+            DatabaseDragState::KanbanLane(drag) => self.commit_kanban_lane_drag(drag, now_ms, cx),
             drag @ DatabaseDragState::TableRowReorder { .. } => {
                 self.commit_table_row_drag(drag, now_ms, cx)
             }
@@ -282,5 +286,137 @@ impl PlaygroundView {
                 self.commit_table_column_drag(drag, now_ms, window, cx)
             }
         }
+    }
+
+    /// Hit-test any open screen-space database popover at `(screen_x, screen_y)`.
+    /// Returns `true` when the popover consumed the pointer event.
+    pub(crate) fn try_click_database_popover(
+        &mut self,
+        screen_x: f32,
+        screen_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, layout, _)) = self.active_overlay_target() else {
+            return false;
+        };
+        let Some((block_id, overlay)) = self.database_popover_overlay(&layout, window) else {
+            return false;
+        };
+        let Some(target) = overlay.target_at(screen_x, screen_y) else {
+            return false;
+        };
+        let input = match target {
+            database::PopoverTarget::Input => true,
+            database::PopoverTarget::Item(i) => matches!(
+                overlay.hits[i].kind,
+                database::DatabaseAuthoringHitKind::ColumnMenuRenameInput
+            ),
+            database::PopoverTarget::Background => false,
+        };
+        if input
+            && let Some(off) = self.database_inline_character_index_for_point(
+                point(px(screen_x), px(screen_y)),
+                window,
+            )
+        {
+            let _ = self.database_authoring_input_edit(window, cx, |a| {
+                a.input.select(off..off);
+                None
+            });
+            self.editor_focus.focus(window, cx);
+            return true;
+        }
+
+        let database::PopoverTarget::Item(index) = target else {
+            // Click landed on non-button background inside the popover: keep popover open.
+            self.editor_focus.focus(window, cx);
+            return true;
+        };
+
+        let hit = &overlay.hits[index];
+        if let database::DatabaseAuthoringHitKind::SwitchView { view_id } = &hit.kind {
+            self.set_database_active_view(&block_id, view_id, cx);
+            self.editor_focus.focus(window, cx);
+            return true;
+        }
+        if let database::DatabaseAuthoringHitKind::OpenRowPeek { row_id } = &hit.kind {
+            self.flow
+                .database_state
+                .authoring_mut(&block_id)
+                .dismiss_popovers();
+            self.open_database_record_sheet(&block_id, row_id, cx);
+            self.clear_database_hover(cx);
+            return true;
+        }
+
+        let snap = self.snapshot.clone();
+        let Some(db_data) = snap
+            .as_deref()
+            .and_then(|s| snapshot_database(s, &block_id))
+        else {
+            return true;
+        };
+        let keep_capturing = matches!(
+            hit.kind,
+            database::DatabaseAuthoringHitKind::KanbanLaneMenuAddCard { .. }
+                | database::DatabaseAuthoringHitKind::RowMenuInsertAbove { .. }
+                | database::DatabaseAuthoringHitKind::RowMenuInsertBelow { .. }
+        );
+        let before_sel = keep_capturing.then(|| self.selection_snapshot()).flatten();
+        let now_ms = self.now_ms(cx) as u64;
+        let offset_at = self.utc_offset_resolver();
+        let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
+        let outcome = {
+            let Some(page) = self
+                .page_id
+                .as_deref()
+                .and_then(|id| self.state.workspace.page_mut(id))
+            else {
+                return true;
+            };
+            let _ = page.stop_capturing();
+            let res = database::handle_authoring_hit(
+                page,
+                &mut self.flow.database_state,
+                &block_id,
+                &db_data,
+                hit,
+                screen_x,
+                &offset_at,
+                now_ms,
+            );
+            if keep_capturing {
+                if let (Ok(r), Some(before)) = (&res, before_sel)
+                    && r.doc_mutated
+                {
+                    let _ = page.set_undo_selection_snapshot(before);
+                }
+            } else {
+                let _ = page.stop_capturing();
+            }
+            res
+        };
+        if let Ok(res) = outcome
+            && res.handled
+        {
+            if matches!(
+                hit.kind,
+                DatabaseAuthoringHitKind::View(database::DatabaseViewAction::ClearSearch)
+            ) {
+                self.clear_database_search_hover(cx);
+            }
+            if self.database_block_has_popover(&block_id) {
+                self.overlays.hide_hover();
+            }
+            self.editor_focus.focus(window, cx);
+            if res.doc_mutated {
+                self.sync_after_database_mutation(before_sv, cx);
+            } else {
+                cx.notify();
+            }
+            self.sync_database_authoring_input(Some(window), cx);
+        }
+        true
     }
 }

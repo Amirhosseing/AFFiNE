@@ -62,6 +62,15 @@ impl PlaygroundView {
         None
     }
 
+    pub(super) fn finish_record_sheet_field_edit(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_record_date_picker(cx);
+        self.finish_record_edit(window, cx);
+    }
+
     pub(super) fn record_field_press(
         &mut self,
         column: &str,
@@ -94,7 +103,7 @@ impl PlaygroundView {
         ) {
             return;
         }
-        self.finish_record_edit(Some(window), cx);
+        self.finish_record_sheet_field_edit(Some(window), cx);
         let kind = if col.column_type == "progress" {
             Hit::SetProgress {
                 row_id: row,
@@ -147,7 +156,7 @@ impl PlaygroundView {
         else {
             return;
         };
-        self.finish_record_edit(Some(window), cx);
+        self.finish_record_sheet_field_edit(Some(window), cx);
         self.update_database_authoring(
             &block,
             |auth| {
@@ -206,7 +215,7 @@ impl PlaygroundView {
             .as_ref()
             .is_some_and(|s| s.note_editing.as_ref().is_some_and(|n| n.id() == note.id()))
         {
-            self.finish_record_edit(Some(window), cx);
+            self.finish_record_sheet_field_edit(Some(window), cx);
             if let Some(sheet) = self.database_record_sheet.as_mut() {
                 sheet.note_editing = Some(note);
             }

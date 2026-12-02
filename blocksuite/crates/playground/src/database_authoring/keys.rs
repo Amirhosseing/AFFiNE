@@ -19,6 +19,17 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if event.keystroke.key == "escape"
+            && matches!(
+                self.database_drag,
+                Some(super::DatabaseDragState::KanbanLane(_))
+            )
+        {
+            self.database_drag = None;
+            self.clear_database_hover(cx);
+            cx.notify();
+            return true;
+        }
         let Some(block_id) = self.active_database_authoring_block() else {
             return false;
         };
@@ -119,11 +130,27 @@ impl PlaygroundView {
             self.finish_inline_targets(end, Some(window), Some(cx));
             return true;
         }
+        let auth = self.flow.database_state.state_for(&block_id).authoring;
+        if auth.active_cell.is_some_and(|cell| cell.col_type == "date")
+            && auth_key != DatabaseAuthoringKey::Escape
+        {
+            return true;
+        }
+        let clears_search = auth_key == DatabaseAuthoringKey::Escape
+            && auth.toolbar_panel == Some(database::ActiveToolbarPanel::Search);
         let handled = self.dispatch_database_authoring_key(&block_id, auth_key, cx);
+        if handled && clears_search {
+            self.clear_database_search_hover(cx);
+        }
         if handled {
             self.sync_database_authoring_input(Some(window), cx);
         }
         handled
+    }
+
+    pub(super) fn clear_database_search_hover(&mut self, cx: &mut Context<Self>) {
+        self.database_hover.last_pointer = None;
+        self.clear_database_hover(cx);
     }
 
     fn dispatch_database_authoring_key(

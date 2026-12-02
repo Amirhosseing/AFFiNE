@@ -127,10 +127,10 @@ fn format_field_entry(
                 format_database_number(n, fmt, dec)
             })
             .unwrap_or_else(|| "-".to_string()),
-        ("date", Some(v)) => v
-            .as_i64()
+        ("date", value) => value
+            .and_then(DatabaseCellValue::as_i64)
             .map(|ts| format_database_date(ts, offset_at(ts)))
-            .unwrap_or_else(|| "-".to_string()),
+            .unwrap_or_else(|| "Empty".to_string()),
         ("created-time" | "last-edited-time", Some(v)) => v
             .as_i64()
             .map(|ts| format_database_created_time(ts, offset_at(ts)))
@@ -322,8 +322,33 @@ impl PlaygroundView {
         cx.notify();
     }
 
-    /// Close the `"Record"` detail sheet if open, writing a title edit in progress first.
+    fn dismiss_record_date_picker(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(sheet) = &self.database_record_sheet else {
+            return false;
+        };
+        let active = self
+            .flow
+            .database_state
+            .state_for(&sheet.block_id)
+            .authoring
+            .active_cell;
+        if !active.is_some_and(|cell| cell.row_id == sheet.row_id && cell.col_type == "date") {
+            return false;
+        }
+        let authoring = self.flow.database_state.authoring_mut(&sheet.block_id);
+        authoring.active_cell = None;
+        authoring.date_picker_month = None;
+        cx.notify();
+        true
+    }
+
+    /// Dismiss the topmost part of the record peek, starting with its date picker.
     pub fn close_database_record_sheet(&mut self, cx: &mut Context<Self>) -> bool {
+        self.dismiss_record_date_picker(cx) || self.close_record_sheet_panel(cx)
+    }
+
+    fn close_record_sheet_panel(&mut self, cx: &mut Context<Self>) -> bool {
+        self.dismiss_record_date_picker(cx);
         self.finish_record_edit(None, cx);
         if self.database_record_sheet.take().is_some() {
             cx.notify();

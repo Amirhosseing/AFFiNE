@@ -21,7 +21,19 @@ const LANE_WIDTH: f32 = 260.0;
 const LANE_GAP: f32 = 12.0;
 const LANE_PAD: f32 = 4.0;
 const CARD_GAP: f32 = 12.0;
+const LANE_HEADER_HEIGHT: f32 = 36.0;
 const PAD_X: f32 = 8.0;
+
+impl DatabaseAuthoringHit {
+    /// The title bar of a Kanban lane, in the same coordinates as its drop target.
+    pub fn kanban_lane_header(&self) -> Option<FlowRect> {
+        matches!(
+            self.kind,
+            DatabaseAuthoringHitKind::KanbanLaneDropTarget { .. }
+        )
+        .then(|| FlowRect::new(self.rect.x, self.rect.y, self.rect.w, LANE_HEADER_HEIGHT))
+    }
+}
 
 #[allow(clippy::type_complexity)]
 pub(super) fn render_kanban_view(
@@ -237,7 +249,7 @@ pub(super) fn render_kanban_view(
                 scrolls_x: true,
             });
         }
-        cy += 30.0;
+        cy = top_y + LANE_HEADER_HEIGHT;
 
         // Cards inside this lane.
         let card_w = LANE_WIDTH - 2.0 * LANE_PAD;

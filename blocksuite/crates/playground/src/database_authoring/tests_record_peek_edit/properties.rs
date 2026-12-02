@@ -366,8 +366,23 @@ fn record_date_field_opens_the_month_picker_above_the_peek_and_writes_a_pick() {
         })
     };
 
-    // 1. A press on the `Date` value opens the month grid, painted above the peek.
+    let shown_date = |timestamp| {
+        f.update(|v, w, _| {
+            assert!(v.database_input.is_none());
+            let date = blocksuite_editor::database::format_database_date(
+                timestamp,
+                v.utc_offset_resolver()(timestamp),
+            );
+            w.frame_snapshot().elements.values().any(|el| {
+                el.id.starts_with("overlay.database_record_sheet.field.")
+                    && el.text.as_deref() == Some(&date)
+            })
+        })
+    };
+    assert!(shown_date(original));
+    // A press on the Date value opens the month grid above the peek.
     open_picker();
+    assert!(shown_date(original));
     let grid = days();
     assert_eq!(grid.len(), 42, "a 7 × 6 day grid");
     let peek = f.snapshot_bounds("overlay.database_record_sheet").unwrap();
@@ -386,6 +401,19 @@ fn record_date_field_opens_the_month_picker_above_the_peek_and_writes_a_pick() {
     assert_eq!(local_day, day);
     assert!(f.sheet_open());
     assert!(days().is_empty(), "a pick closes the picker");
+    assert!(
+        shown_date(picked),
+        "the new date is visible as soon as the picker closes"
+    );
+    let state_vector = || f.update(|v, _, _| v.page().unwrap().encode_state_vector_v1().unwrap());
+    let after_pick = state_vector();
+    open_picker();
+    assert!(shown_date(picked));
+    f.key("escape");
+    assert!(days().is_empty());
+    assert!(f.sheet_open());
+    assert!(shown_date(picked));
+    assert_eq!(state_vector(), after_pick);
     f.undo_once();
     assert_eq!(due(), Some(original));
 
@@ -396,4 +424,5 @@ fn record_date_field_opens_the_month_picker_above_the_peek_and_writes_a_pick() {
     assert!(days().is_empty());
     assert!(f.sheet_open(), "the peek stays open");
     assert_eq!(due(), Some(original));
+    assert!(shown_date(original));
 }

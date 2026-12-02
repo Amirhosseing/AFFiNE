@@ -3,9 +3,9 @@
 //! `table-view-manager.ts:185`) while keeping subsequent reorders scoped to a single group's
 //! `Y.Map` so concurrent moves in different lanes merge cleanly.
 
-use y_octo::{Any, SessionReadValue, SessionValue, TypeTarget};
+use y_octo::{Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
 
-use crate::{DocResult, session::PageDocSession};
+use crate::{DocError, DocResult, session::PageDocSession};
 
 use super::any_to_session_value;
 
@@ -305,4 +305,150 @@ pub(super) fn upsert_group_card_sort_in_array_tx(
         )?;
     }
     Ok(())
+}
+
+fn group_property_copy(page: &PageDocSession, value: SessionReadValue) -> DocResult<SessionValue> {
+    match value {
+        SessionReadValue::Any(any) => Ok(any_to_session_value(any)),
+        SessionReadValue::Map(id) => page
+            .inner()
+            .read_map(&TypeTarget::Identity(id))?
+            .into_iter()
+            .map(|(key, value)| Ok((key, group_property_copy(page, value)?)))
+            .collect::<DocResult<_>>()
+            .map(SessionValue::Map),
+        SessionReadValue::Array(id) => page
+            .inner()
+            .read_array(&TypeTarget::Identity(id))?
+            .into_iter()
+            .map(|value| group_property_copy(page, value))
+            .collect::<DocResult<_>>()
+            .map(SessionValue::Array),
+        SessionReadValue::Text(id) => Ok(SessionValue::Text(
+            page.inner().read_text_delta(&TypeTarget::Identity(id))?,
+        )),
+        _ => Err(DocError::InvalidState(
+            "Unsupported value in Kanban lane properties".into(),
+        )),
+    }
+}
+
+fn reorder_group_properties(
+    page: &PageDocSession,
+    current: Option<SessionReadValue>,
+    keys: &[&str],
+) -> DocResult<SessionValue> {
+    let items = match current {
+        Some(SessionReadValue::Array(id)) => page.inner().read_array(&TypeTarget::Identity(id))?,
+        Some(SessionReadValue::Any(Any::Array(items))) => {
+            items.into_iter().map(SessionReadValue::Any).collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut original = Vec::with_capacity(items.len());
+    let mut by_key = std::collections::BTreeMap::new();
+    for item in items {
+        let value = group_property_copy(page, item)?;
+        let key = match &value {
+            SessionValue::Map(fields) => fields.iter().find_map(|(field, value)| match value {
+                SessionValue::Any(Any::String(key)) if field == "key" => Some(key),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if let Some(key) = key.filter(|key| keys.contains(&key.as_str())) {
+            by_key.insert(key.clone(), value);
+            original.push(None);
+        } else {
+            original.push(Some(value));
+        }
+    }
+    let mut ordered = keys.iter().map(|key| {
+        by_key.remove(*key).unwrap_or_else(|| {
+            SessionValue::Map(vec![
+                ("key".into(), SessionValue::Any(Any::String((*key).into()))),
+                ("hide".into(), SessionValue::Any(Any::False)),
+                ("manuallyCardSort".into(), SessionValue::Array(Vec::new())),
+            ])
+        })
+    });
+    // Keep entries outside the current lanes.
+    let mut props: Vec<_> = original
+        .into_iter()
+        .filter_map(|entry| entry.or_else(|| ordered.next()))
+        .collect();
+    props.extend(ordered);
+    Ok(SessionValue::Array(props))
+}
+
+impl PageDocSession {
+    /// Move one Kanban lane in the view's manual order. The caller supplies current lane keys
+    /// so that lanes without stored properties get the same defaults as the web view.
+    /// The target tuple contains the lane key and whether to insert after it.
+    pub fn move_database_kanban_lane(
+        &mut self,
+        block_id: &str,
+        view_id: &str,
+        ordered_keys: &[String],
+        source: &str,
+        (target, after): (&str, bool),
+        now_ms: u64,
+    ) -> DocResult<super::PageCommit> {
+        if source == target || source == "Ungroups" || target == "Ungroups" {
+            return Ok(None);
+        }
+        let mut keys: Vec<_> = ordered_keys.iter().map(String::as_str).collect();
+        let Some(from) = keys.iter().position(|key| *key == source) else {
+            return Ok(None);
+        };
+        keys.remove(from);
+        let Some(over) = keys.iter().position(|key| *key == target) else {
+            return Ok(None);
+        };
+        let to = over + usize::from(after);
+        if from == to {
+            return Ok(None);
+        }
+        keys.insert(to, source);
+
+        self.structural_edit(now_ms, move |page| {
+            let views = TypeTarget::Path(TypePath::root("blocks").key(block_id).key("prop:views"));
+            for (index, value) in page.inner().read_array(&views)?.into_iter().enumerate() {
+                match value {
+                    SessionReadValue::Map(id) => {
+                        let map = TypeTarget::Identity(id);
+                        if !matches!(
+                            page.inner().get_map_value(&map, "id")?,
+                            Some(SessionReadValue::Any(Any::String(id))) if id == view_id
+                        ) || !matches!(
+                            page.inner().get_map_value(&map, "mode")?,
+                            Some(SessionReadValue::Any(Any::String(mode))) if mode == "kanban"
+                        ) {
+                            continue;
+                        }
+                        let current = page.inner().get_map_value(&map, "groupProperties")?;
+                        let reordered = reorder_group_properties(page, current, &keys)?;
+                        page.inner_mut().map_set(&map, "groupProperties".into(), reordered)?;
+                    }
+                    SessionReadValue::Any(Any::Object(mut fields))
+                        if matches!(fields.get("id"), Some(Any::String(id)) if id == view_id)
+                            && matches!(fields.get("mode"), Some(Any::String(mode)) if mode == "kanban") =>
+                    {
+                        let current = fields.remove("groupProperties").map(SessionReadValue::Any);
+                        let reordered = reorder_group_properties(page, current, &keys)?;
+                        let mut fields: Vec<_> = fields.into_iter()
+                            .map(|(key, value)| (key, any_to_session_value(value))).collect();
+                        fields.push(("groupProperties".into(), reordered));
+                        page.inner_mut().array_remove(&views, index as u64, 1)?;
+                        page.inner_mut().array_insert(
+                            &views, index as u64, vec![SessionValue::Map(fields)],
+                        )?;
+                    }
+                    _ => continue,
+                }
+                break;
+            }
+            Ok(())
+        })
+    }
 }

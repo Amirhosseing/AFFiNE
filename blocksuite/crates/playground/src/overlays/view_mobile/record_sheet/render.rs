@@ -116,7 +116,7 @@ impl PlaygroundView {
                                 MouseButton::Left,
                                 cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
-                                    this.finish_record_edit(Some(window), cx);
+                                    this.finish_record_sheet_field_edit(Some(window), cx);
                                 }),
                             )
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -331,6 +331,7 @@ impl PlaygroundView {
                 MouseButton::Left,
                 cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    this.dismiss_record_date_picker(cx);
                     this.press_record_title(event.position, window, cx);
                 }),
             );
@@ -401,7 +402,7 @@ impl PlaygroundView {
                     MouseButton::Left,
                     cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        this.finish_record_edit(Some(window), cx);
+                        this.finish_record_sheet_field_edit(Some(window), cx);
                     }),
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -523,7 +524,7 @@ impl PlaygroundView {
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.close_database_record_sheet(cx);
+                this.close_record_sheet_panel(cx);
             }))
             .snapshot(
                 "overlay.database_record_sheet.close",
@@ -590,7 +591,7 @@ impl PlaygroundView {
                             MouseButton::Left,
                             cx.listener(move |this, _: &ui::MouseDownEvent, w, cx| {
                                 cx.stop_propagation();
-                                this.finish_record_edit(Some(w), cx);
+                                this.finish_record_sheet_field_edit(Some(w), cx);
                                 this.open_database_record_sheet(&block, &row, cx);
                             }),
                         );
@@ -666,7 +667,7 @@ impl PlaygroundView {
                 MouseButton::Left,
                 cx.listener(|this, _: &ui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.finish_record_edit(Some(window), cx);
+                    this.finish_record_sheet_field_edit(Some(window), cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &ui::MouseMoveEvent, w, cx| {
@@ -685,7 +686,7 @@ impl PlaygroundView {
                             s.grabber_drag_start_y = None;
                         }
                     } else if f32::from(event.position.y) - y0 >= 56.0 {
-                        this.close_database_record_sheet(cx);
+                        this.close_record_sheet_panel(cx);
                     }
                 }
             }))
@@ -702,7 +703,7 @@ impl PlaygroundView {
                         .and_then(|s| s.grabber_drag_start_y.take())
                         && f32::from(event.position.y) - y0 >= 56.0
                     {
-                        this.close_database_record_sheet(cx);
+                        this.close_record_sheet_panel(cx);
                     }
                 }),
             )

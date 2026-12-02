@@ -406,6 +406,9 @@ impl PlaygroundView {
                 ));
             }
             if let Some(ed) = &a.active_cell {
+                if ed.col_type == "date" {
+                    return None;
+                }
                 if matches!(ed.col_type.as_str(), "select" | "multi-select") {
                     return Some((
                         DatabaseInlineTarget::SelectFilter {

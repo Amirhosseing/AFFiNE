@@ -17,62 +17,22 @@ use super::{
 
 #[test]
 fn scalar_cell_paints_inside_topbar_offset_edgeless_note_db_unclipped_and_calendar_hover_plus() {
-    // 1. Page `ScalarCell` (`col-start` date cell) must paint its glyph ink strictly inside the
+    // 1. Page `ScalarCell` (`col-est` number cell) must paint its glyph ink strictly inside the
     //    `page.database_cell_focus` ring under `TOPBAR_HEIGHT = 54px` (not 54px above it).
-    let db_id = "showcase-database";
-    let state = crate::showcase::seed_showcase_doc().expect("showcase doc");
-    let (platform, app, win, headless) = open_authoring_window(
-        1280,
-        760,
-        PlaygroundOptions {
-            theme: PlaygroundTheme::Light,
-            ..Default::default()
-        },
-        state,
-    );
+    let f = super::tests_view_controls::Fixture::open(PlaygroundTheme::Light);
+    f.click(|kind| {
+        matches!(
+            kind,
+            DatabaseAuthoringHitKind::EditCell { row_id, column_id, .. }
+                if row_id == "r1" && column_id == "col-est"
+        )
+    });
+    let (platform, app, win, headless) = (f.platform, f.app, f.win, f.hw);
     let tick = || {
         platform.run_until_parked();
         headless.request_frame();
         platform.run_until_parked();
     };
-
-    // Scroll to the bottom of the page via real ScrollEvent so `showcase-database` is fully visible.
-    headless.dispatch_input(PlatformInput::Scroll(ScrollEvent {
-        position: point(px(640.0), px(380.0)),
-        delta: ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))),
-        modifiers: Modifiers::default(),
-        touch_phase: TouchPhase::Moved,
-        source: ScrollSource::Pointer,
-    }));
-    tick();
-
-    let start_click = app.update(|cx| {
-        win.update(cx, |v, w, _| {
-            let db_bounds = w
-                .frame_snapshot()
-                .elements
-                .get("page.block.showcase-database")
-                .expect("showcase-database visible")
-                .bounds;
-            let hit = v
-                .database_authoring_hits(db_id)
-                .iter()
-                .find_map(|h| match &h.kind {
-                    DatabaseAuthoringHitKind::EditCell {
-                        row_id, column_id, ..
-                    } if row_id == "showcase-db-row-1" && column_id == "col-start" => Some(h.rect),
-                    _ => None,
-                })
-                .expect("col-start EditCell hit");
-            point(
-                px(db_bounds.x + hit.x + 20.0),
-                px(db_bounds.y + hit.y + 12.0),
-            )
-        })
-        .unwrap()
-    });
-    headless.simulate_click(start_click);
-    tick();
 
     let (focus_bounds, img) = app.update(|cx| {
         win.update(cx, |_, window, _| {

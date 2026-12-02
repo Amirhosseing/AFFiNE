@@ -30,6 +30,11 @@ pub(crate) enum DatabaseSettleKind {
         from_rect: FlowRect,
         to_rect: FlowRect,
     },
+    KanbanLane {
+        block_id: String,
+        key: String,
+        from_rect: FlowRect,
+    },
     CalendarEvent {
         title: String,
         from_rect: FlowRect,
@@ -84,6 +89,18 @@ impl DatabaseDropSettle {
                         lerp(from_rect.h, dst.h),
                     ),
                     lerp(-3.0, 0.0),
+                )
+            }
+            DatabaseSettleKind::KanbanLane { from_rect, .. } => {
+                let dst = override_to.unwrap_or(*from_rect);
+                (
+                    FlowRect::new(
+                        lerp(from_rect.x, dst.x),
+                        lerp(from_rect.y, dst.y),
+                        dst.w,
+                        dst.h,
+                    ),
+                    0.0,
                 )
             }
             DatabaseSettleKind::CalendarEvent {

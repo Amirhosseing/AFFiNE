@@ -124,6 +124,17 @@ fn paint_glowing_drop_line(
     el.into_any_element()
 }
 
+fn kanban_lane_header_mask(rect: FlowRect, color: Hsla) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(rect.x))
+        .top(px(rect.y))
+        .w(px(rect.w))
+        .h(px(rect.h))
+        .bg(color)
+        .into_any_element()
+}
+
 impl PlaygroundView {
     fn floating_database_region(
         &self,
@@ -160,6 +171,35 @@ impl PlaygroundView {
             .size_full()
             .into_any_element(),
         )
+    }
+
+    fn paint_kanban_lane_ghost(
+        &self,
+        block_id: &str,
+        header: FlowRect,
+        rect: FlowRect,
+        id: &'static str,
+    ) -> AnyElement {
+        let palette = self.theme.palette();
+        div()
+            .absolute()
+            .size_full()
+            .opacity(0.82)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(rect.x))
+                    .top(px(rect.y))
+                    .w(px(rect.w))
+                    .h(px(rect.h))
+                    .rounded(px(6.0))
+                    .bg(palette.background_secondary)
+                    .border_1()
+                    .border_color(palette.border)
+                    .snapshot(id, None),
+            )
+            .children(self.floating_database_region(block_id, header, rect, 0.0))
+            .into_any_element()
     }
 
     fn paint_calendar_range_outline(
@@ -209,11 +249,43 @@ impl PlaygroundView {
         let now_ms = self.now_ms(cx);
 
         // 1. Paint-only hover overlay for Table / Kanban / Calendar (zero relayout).
+        out.extend(self.paint_database_picker_date(&palette, window));
         out.extend(self.database_hover_overlay_elements(&palette, window));
 
         // 2. Active drag visuals.
         if let Some(drag) = self.database_drag.clone() {
             match drag {
+                DatabaseDragState::KanbanLane(drag) if drag.promoted => {
+                    if let Some(line) = self.kanban_lane_drop_line(&drag, window) {
+                        out.push(paint_glowing_drop_line(
+                            line.x,
+                            line.y,
+                            line.w,
+                            line.h,
+                            palette.brand,
+                            Some("overlay.kanban_lane_drop_indicator"),
+                        ));
+                    }
+                    if let Some(source) = self.kanban_lane_header(&drag.block_id, &drag.key) {
+                        if let Some(rect) = self.database_clipped_local_rect_to_screen(
+                            &drag.block_id,
+                            source,
+                            true,
+                            window,
+                        ) {
+                            out.push(kanban_lane_header_mask(
+                                rect,
+                                palette.background.opacity(0.55),
+                            ));
+                        }
+                        out.push(self.paint_kanban_lane_ghost(
+                            &drag.block_id,
+                            source,
+                            drag.ghost,
+                            "overlay.kanban_lane_drag_ghost",
+                        ));
+                    }
+                }
                 DatabaseDragState::ColumnResize {
                     block_id,
                     column_id,
@@ -540,6 +612,25 @@ impl PlaygroundView {
                             rect,
                             angle_deg,
                         ));
+                    }
+                    DatabaseSettleKind::KanbanLane { block_id, key, .. } => {
+                        if let Some(header) = self.kanban_lane_header(block_id, key)
+                            && let Some(dst) =
+                                self.database_local_rect_to_screen(block_id, header, true, window)
+                        {
+                            if let Some(visible) = self.database_clipped_local_rect_to_screen(
+                                block_id, header, true, window,
+                            ) {
+                                out.push(kanban_lane_header_mask(visible, palette.background));
+                            }
+                            let (rect, _) = settle.current_rect_and_angle_to(now_ms, Some(dst));
+                            out.push(self.paint_kanban_lane_ghost(
+                                block_id,
+                                header,
+                                rect,
+                                "overlay.kanban_lane_drop_settle",
+                            ));
+                        }
                     }
                     DatabaseSettleKind::CalendarEvent { title, .. } => {
                         let (rect, _) = settle.current_rect_and_angle_to(now_ms, None);

@@ -69,6 +69,7 @@ pub(crate) enum DatabaseDragState {
         promoted: bool,
         pending_click: Option<(database::DatabaseAuthoringHit, f32)>,
     },
+    KanbanLane(super::kanban_lane_drag::KanbanLaneDrag),
     TableRowReorder {
         block_id: String,
         row_id: String,
@@ -108,6 +109,7 @@ impl DatabaseDragState {
             | Self::CalendarResize { .. } => CursorStyle::ResizeLeftRight,
             Self::CalendarReschedule { .. }
             | Self::KanbanMoveCard { .. }
+            | Self::KanbanLane(_)
             | Self::TableRowReorder { .. }
             | Self::TableColumnReorder { .. } => CursorStyle::ClosedHand,
         }
@@ -238,7 +240,7 @@ impl PlaygroundView {
     }
 
     #[allow(clippy::type_complexity)]
-    fn resolve_grouped_buckets(
+    pub(super) fn resolve_grouped_buckets(
         &self,
         block_id: &str,
         db_data: &DatabaseData,

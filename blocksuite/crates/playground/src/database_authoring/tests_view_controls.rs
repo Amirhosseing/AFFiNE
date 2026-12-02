@@ -369,10 +369,32 @@ fn date_picker_pages_months_picks_and_clears_with_reopen_and_single_undo() {
     let time_of_day = original.rem_euclid(DAY_MS);
     assert_eq!(time_of_day, 34_200_000, "r3 starts at 09:30");
 
-    // 1. Clicking a `Date` cell opens the month grid of its value.
-    f.click(edit_cell("r3", "col-start"));
     let db = f.db.clone();
+    let date_ink = || {
+        let cell = f.hit_rect(edit_cell("r3", "col-start"));
+        f.update(|v, w, _| {
+            let rect = v.database_local_rect_to_screen(&db, cell, true, w).unwrap();
+            let frame = w.render_to_image().unwrap();
+            image::imageops::crop_imm(
+                &frame,
+                rect.x as u32 + 8,
+                rect.y as u32 + 4,
+                rect.w as u32 - 16,
+                rect.h as u32 - 8,
+            )
+            .to_image()
+            .pixels()
+            .map(|p| p[0] < 150 && p[1] < 150 && p[2] < 150)
+            .collect::<Vec<_>>()
+        })
+    };
+    let original_ink = date_ink();
+    assert!(original_ink.iter().any(|ink| *ink));
+
+    // A Date cell opens the month grid of its value.
+    f.click(edit_cell("r3", "col-start"));
     let picks = f.update(|v, w, _| {
+        assert!(v.database_input.is_none(), "the picker owns Date editing");
         let layout = v.flow_layout().unwrap();
         let (_, overlay) = v.database_popover_overlay(&layout, w).expect("date picker");
         overlay
@@ -422,12 +444,23 @@ fn date_picker_pages_months_picks_and_clears_with_reopen_and_single_undo() {
         picked,
         "V1 reopen keeps the pick"
     );
+    let picked_ink = date_ink();
+    assert!(picked_ink.iter().any(|ink| *ink));
+    assert_ne!(picked_ink, original_ink);
+    let state_vector = || f.update(|v, _, _| v.page().unwrap().encode_state_vector_v1().unwrap());
+    let after_pick = state_vector();
+    f.click(edit_cell("r3", "col-start"));
+    f.key("escape", Modifiers::default());
+    assert_eq!(state_vector(), after_pick);
+    assert_eq!(date_ink(), picked_ink);
     f.undo();
     assert_eq!(
         start_of(&f.db(), "r3"),
         Some(original),
         "one undo restores the day"
     );
+
+    assert_eq!(date_ink(), original_ink);
 
     // 3. `Clear` empties the cell; one undo restores it.
     f.click(edit_cell("r3", "col-start"));

@@ -1,6 +1,7 @@
 //! Desktop interactive mouse, drag, keyboard, and IME wiring between [`PlaygroundView`]
 //! and `blocksuite_editor::database` authoring controllers.
 
+mod date_cell;
 mod dnd;
 mod dnd_grouped;
 mod dnd_table;
@@ -9,6 +10,7 @@ mod hover;
 mod hover_ops;
 mod inline;
 mod inline_splice;
+mod kanban_lane_drag;
 mod keys;
 mod paint;
 mod paint_dnd;
@@ -354,6 +356,18 @@ impl PlaygroundView {
             return true;
         }
 
+        if hit.is_none()
+            && self.database_drag.is_none()
+            && code_scroll.is_none_or(|cs| cs.area.contains(local_x, local_y))
+            && let Some(w) = window.as_deref_mut()
+            && self.arm_kanban_lane_drag(block_id, local_x + scroll_x, local_y, pos_x, w)
+        {
+            self.editor_focus.focus(w, cx);
+            self.clear_database_hover(cx);
+            cx.notify();
+            return true;
+        }
+
         let Some(hit) = hit else {
             let click_x = local_x + scroll_x;
             self.maybe_arm_kanban_card_drag(
@@ -635,6 +649,12 @@ impl PlaygroundView {
                 }
                 if let Some(w) = window.as_deref_mut() {
                     self.editor_focus.focus(w, cx);
+                    if matches!(
+                        &hit.kind,
+                        DatabaseAuthoringHitKind::EditCell { col_type, .. } if col_type == "date"
+                    ) {
+                        self.clear_body_selection(w, cx);
+                    }
                 }
                 if res.doc_mutated {
                     self.sync_after_database_mutation(before_sv, cx);
