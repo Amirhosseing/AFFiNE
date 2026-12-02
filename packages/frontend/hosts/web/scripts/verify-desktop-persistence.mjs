@@ -21,6 +21,8 @@
  *      store that the first tab seeded. In both cases a third tab that opens after them
  *      shows the sidebar (document, collection, and tag counts) and the page of one seed.
  *
+ * Use `--cpu-rate` to slow the browser tab that creates and reloads the documents.
+ *
  * Writes `first-load.png`, `before-reload.png`, `after-reload.png`,
  * `scratch-first-reload.png`, `scratch-second-reload.png`, `no-indexeddb.png`,
  * `two-tabs-<locks|no-locks>-first.png`, and `two-tabs-<locks|no-locks>-third.png` to
@@ -47,6 +49,7 @@ import {
   openPageTarget,
   SWIFTSHADER_OPTIONS,
 } from './chromium-harness.mjs';
+import { inspectV1 } from './yjs-v1-inspect.mjs';
 
 const WEB_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const REPO_ROOT = resolve(WEB_ROOT, '../../../..');
@@ -57,6 +60,16 @@ const PREVIEW_BRIDGE = join(
 const FONTS_DIR = join(REPO_ROOT, 'packages/ui/tokens/fonts');
 const WIDTH = 1280;
 const HEIGHT = 800;
+/** @type {Record<string, [number, number]>} */
+const CLICKS = JSON.parse(`{
+  "desktop.sidebar.new_page": [206, 64],
+  "desktop.sidebar.new_doc_options": [230, 64],
+  "desktop.sidebar.new_edgeless": [252, 130],
+  "desktop.topbar.title": [345, 26]
+}`);
+const MAIN_WORKSPACE = 'ws-affine-desktop';
+const SCRATCH_WORKSPACE = 'ws-local-scratch';
+const DOC_PROPERTIES = 'db$docProperties';
 const TITLE = 'Persisted Title';
 const BODY = 'Body survives reload';
 const SCRATCH_TITLE = 'Scratch Title';
@@ -70,14 +83,21 @@ const MIME_TYPES = {
 };
 
 function parseArgs(argv) {
-  const args = { pkg: '', out: '' };
+  const args = { pkg: '', out: '', cpuRate: 1 };
   for (let i = 2; i < argv.length; i += 1) {
     if (argv[i] === '--pkg') args.pkg = resolve(argv[++i]);
     else if (argv[i] === '--out') args.out = resolve(argv[++i]);
+    else if (argv[i] === '--cpu-rate') args.cpuRate = Number(argv[++i]);
+    else throw new Error(`Unknown option ${argv[i]}`);
   }
-  if (!args.pkg || !args.out) {
+  if (
+    !args.pkg ||
+    !args.out ||
+    !Number.isFinite(args.cpuRate) ||
+    args.cpuRate < 1
+  ) {
     throw new Error(
-      'Usage: verify-desktop-persistence.mjs --pkg <dir> --out <dir>'
+      'Usage: verify-desktop-persistence.mjs --pkg <dir> --out <dir> [--cpu-rate <rate>]'
     );
   }
   return args;
@@ -259,7 +279,6 @@ async function connect(debugPort) {
       y,
       button: 'none',
     });
-    await sleep(100);
     for (const type of ['mousePressed', 'mouseReleased']) {
       await send('Input.dispatchMouseEvent', {
         type,
@@ -270,7 +289,6 @@ async function connect(debugPort) {
         clickCount: 1,
       });
     }
-    await sleep(400);
   };
   const key = async (key, code, keyCode) => {
     for (const type of ['rawKeyDown', 'keyUp']) {
@@ -282,7 +300,6 @@ async function connect(debugPort) {
         nativeVirtualKeyCode: keyCode,
       });
     }
-    await sleep(30);
   };
   await send('Page.enable');
   await send('Runtime.enable');
@@ -326,19 +343,6 @@ async function settledFrame(page) {
   );
 }
 
-/** Center of the accent-filled `New Page` button: the sidebar rows that the accent fills. */
-function newPageButton(img) {
-  const accent = (r, g, b) => b > 200 && r < 90 && g > 110 && g < 190;
-  const rows = [];
-  for (let y = 0; y < 400; y += 1) {
-    const fill = matching(img, [0, y, 260, y + 1], accent);
-    if (fill.length > 80) rows.push(...fill);
-  }
-  assert.ok(rows.length > 200, 'the sidebar shows the New Page button');
-  const [x0, y0, x1, y1] = bounds(rows);
-  return { center: [(x0 + x1) >> 1, (y0 + y1) >> 1], box: [x0, y0, x1, y1] };
-}
-
 /** End of the first line of large dark text right of the sidebar: the page title. */
 function titleEnd(img, sidebarRight) {
   let band = null;
@@ -357,39 +361,142 @@ function titleEnd(img, sidebarRight) {
     isDark
   );
   const [, y0, x1, y1] = bounds(ink);
-  return [x1 + 3, (y0 + y1) >> 1];
+  return [x1 - 2, (y0 + y1) >> 1];
 }
 
-/** Which of `needles` the stored updates of workspace `workspaceId` contain. */
-async function storedText(page, workspaceId, needles) {
-  return page.evaluate(`(async () => {
-    const db = await new Promise((ok, fail) => {
-      const req = indexedDB.open('local:workspace:' + ${JSON.stringify(workspaceId)});
+/** Waits for an observable browser state. */
+async function waitFor(description, read) {
+  const deadline = performance.now() + 15000;
+  do {
+    const result = await read();
+    if (result) return result;
+    await sleep(50);
+  } while (performance.now() < deadline);
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+/** Reads snapshots and updates together in one read-only transaction. */
+async function readStore(page, workspaceId, docId) {
+  const rows = await page.evaluate(`(async () => {
+    const read = req => new Promise((ok, fail) => {
       req.onsuccess = () => ok(req.result);
       req.onerror = () => fail(req.error);
     });
-    const rows = await new Promise((ok, fail) => {
-      const req = db.transaction('updates').objectStore('updates').getAll();
-      req.onsuccess = () => ok(req.result);
-      req.onerror = () => fail(req.error);
-    });
-    db.close();
-    const text = rows.map(r => new TextDecoder().decode(r.bin)).join('\\n');
-    return { rows: rows.length, docs: new Set(rows.map(r => r.docId)).size, found: ${JSON.stringify(needles)}.filter(n => text.includes(n)) };
+    const open = indexedDB.open(${JSON.stringify('local:workspace:' + workspaceId)});
+    open.onupgradeneeded = () => open.transaction.abort();
+    const db = await read(open);
+    try {
+      const tx = db.transaction(['snapshots', 'updates'], 'readonly');
+      const id = ${JSON.stringify(docId ?? null)};
+      const snapshots = tx.objectStore('snapshots');
+      const updates = tx.objectStore('updates');
+      return await Promise.all(id === null
+        ? [read(snapshots.getAllKeys()), read(updates.getAllKeys())]
+        : [read(snapshots.get(id)), read(updates.index('docId').getAll(id))])
+        .then(([snapshot, pending]) => id === null
+          ? [...new Set([...snapshot, ...pending.map(key => key[0])])]
+          : [snapshot, ...pending].filter(row => row?.bin?.byteLength)
+              .map(row => Array.from(new Uint8Array(row.bin))));
+    } finally {
+      db.close();
+    }
   })()`);
+  return docId === undefined
+    ? rows
+    : inspectV1(rows.map(row => Uint8Array.from(row)));
 }
 
-/** Creates a page with the New Page button of `frame` and types its title and body. */
-async function createPage(page, frame, title, body) {
-  const button = newPageButton(frame.img);
-  const width = button.box[2] - button.box[0];
-  await page.click(button.center);
-  const created = await settledFrame(page);
-  await page.click(titleEnd(created.img, button.box[2] + width + 12));
-  for (let i = 0; i < 24; i += 1) await page.key('Backspace', 'Backspace', 8);
+async function routeDoc(page, workspaceId, previous) {
+  return waitFor('the new document route', async () => {
+    const query = new URLSearchParams(await page.evaluate('location.search'));
+    const id = query.get('doc');
+    return query.get('workspace') === workspaceId && id && id !== previous
+      ? id
+      : null;
+  });
+}
+
+async function documentText(page, workspaceId, docId) {
+  const doc = await readStore(page, workspaceId, docId);
+  const blocks = [...doc.map('blocks').values()].filter(
+    block => block instanceof Map
+  );
+  return {
+    title: blocks
+      .find(block => block.get('sys:flavour') === 'affine:page')
+      ?.get('prop:title'),
+    paragraphs: blocks
+      .filter(block => block.get('sys:flavour') === 'affine:paragraph')
+      .map(block => block.get('prop:text'))
+      .filter(text => text !== ''),
+  };
+}
+
+const IME_STATE = `(() => {
+  const input = document.activeElement;
+  return input instanceof HTMLTextAreaElement
+    ? { value: input.value, start: input.selectionStart, end: input.selectionEnd }
+    : null;
+})()`;
+
+function hasTitleBorder(img) {
+  const [x, y] = CLICKS['desktop.topbar.title'];
+  const accent = (r, g, b) => b > 185 && g - r > 30 && b - g > 20;
+  for (let row = y - 16; row <= y + 16; row++) {
+    if (matching(img, [x, row, x + 150, row + 1], accent).length > 100)
+      return true;
+  }
+  return false;
+}
+
+async function renamePage(page, title) {
+  const initial = await page.evaluate(IME_STATE);
+  await page.click(CLICKS['desktop.topbar.title']);
+  await waitFor('the focused topbar title', async () => {
+    if (!hasTitleBorder(decodePng(await page.shot()))) return false;
+    const input = await page.evaluate(IME_STATE);
+    // The newly created page has an empty title. The mirror must show that field.
+    return input?.value === '' && input.start === 0 && input.end === 0;
+  });
+  assert.notEqual(
+    initial?.value,
+    title,
+    'the textarea does not already hold the target title'
+  );
   await page.send('Input.insertText', { text: title });
+  await waitFor(
+    'the typed topbar title',
+    async () => (await page.evaluate(IME_STATE))?.value === title
+  );
   await page.key('Enter', 'Enter', 13);
+  await waitFor(
+    'the closed topbar title input',
+    async () => !hasTitleBorder(decodePng(await page.shot()))
+  );
+}
+
+async function createPage(page, workspaceId, title, body) {
+  const previous = new URLSearchParams(
+    await page.evaluate('location.search')
+  ).get('doc');
+  await page.click(CLICKS['desktop.sidebar.new_page']);
+  const docId = await routeDoc(page, workspaceId, previous);
+  await settledFrame(page);
+  await renamePage(page, title);
+  const frame = await settledFrame(page);
+  await page.click(titleEnd(frame.img, SIDEBAR[2]));
+  await waitFor(
+    'the editor title input',
+    async () => (await page.evaluate(IME_STATE))?.value === title
+  );
+  await page.key('End', 'End', 35);
+  await page.key('Enter', 'Enter', 13);
+  await waitFor(
+    'the empty paragraph input',
+    async () => (await page.evaluate(IME_STATE))?.value === ''
+  );
   await page.send('Input.insertText', { text: body });
+  return docId;
 }
 
 async function main() {
@@ -418,6 +525,9 @@ async function main() {
     const debugPort = await harness.launchChromium(SWIFTSHADER_OPTIONS);
 
     page = await connect(debugPort);
+    if (args.cpuRate !== 1) {
+      await page.send('Emulation.setCPUThrottlingRate', { rate: args.cpuRate });
+    }
     await checkPersistence(page, url, save);
     page.ws.close();
 
@@ -509,37 +619,67 @@ async function checkPersistence(page, url, save) {
     await page.load('Page.navigate', { url });
     const first = await settledFrame(page);
     save('first-load.png', first.png);
-    const seeded = await storedText(page, 'ws-affine-desktop', []);
-    assert.ok(seeded.rows > 0, 'the first load writes the seeded workspace');
+    const seeded = await waitFor(
+      'the seeded workspace in IndexedDB',
+      async () => {
+        const docs = await readStore(page, MAIN_WORKSPACE);
+        return docs.length > 0 && docs;
+      }
+    );
+    const seedId = await routeDoc(page, MAIN_WORKSPACE);
+    await page.click(CLICKS['desktop.sidebar.new_doc_options']);
+    const menuPoint = CLICKS['desktop.sidebar.new_edgeless'];
+    const menuBox = [
+      menuPoint[0] - 18,
+      menuPoint[1] - 8,
+      menuPoint[0] + 100,
+      menuPoint[1] + 8,
+    ];
+    await waitFor(
+      'the new document menu',
+      async () =>
+        differentPixelRatio(first.img, decodePng(await page.shot()), menuBox) >
+        0.02
+    );
+    await page.click(menuPoint);
+    const boardId = await routeDoc(page, MAIN_WORKSPACE, seedId);
+    await waitFor('the new board in IndexedDB', async () =>
+      (await readStore(page, MAIN_WORKSPACE)).includes(boardId)
+    );
+    const boardMode = (await readStore(page, MAIN_WORKSPACE, DOC_PROPERTIES))
+      .map(boardId)
+      .get('primaryMode');
+    assert.equal(
+      boardMode,
+      'edgeless',
+      'the first new document has primaryMode edgeless'
+    );
+    assert.match(
+      (await documentText(page, MAIN_WORKSPACE, boardId)).title,
+      /^Untitled Board \d+$/,
+      'IndexedDB holds the title of the new board'
+    );
 
-    const button = newPageButton(first.img);
-    const width = button.box[2] - button.box[0];
-    await page.click([button.box[2] + 6 + (width >> 1), button.center[1]]);
-    await createPage(page, await settledFrame(page), TITLE, BODY);
-    await sleep(1500);
+    const docId = await createPage(page, MAIN_WORKSPACE, TITLE, BODY);
+    assert.ok(
+      !seeded.includes(boardId) && !seeded.includes(docId),
+      'both documents are new'
+    );
     const before = await settledFrame(page);
     save('before-reload.png', before.png);
     const route = await page.evaluate('location.search');
-    assert.match(
-      route,
-      /[?&]workspace=ws-affine-desktop&doc=/,
-      'the URL names the open document'
-    );
-    assert.doesNotMatch(route, /doc=doc-arch/, 'the new page is open');
-    assert.equal(
-      (await storedText(page, 'ws-affine-desktop', [])).docs,
-      seeded.docs + 2,
-      'IndexedDB holds the new board and page'
-    );
-    assert.deepEqual(
-      (await storedText(page, 'ws-affine-desktop', [TITLE, BODY])).found,
-      [TITLE, BODY],
-      'IndexedDB holds the typed title and body'
-    );
 
     await page.load('Page.reload');
     const after = await settledFrame(page);
     save('after-reload.png', after.png);
+    assert.deepEqual(
+      await documentText(page, MAIN_WORKSPACE, docId),
+      {
+        title: TITLE,
+        paragraphs: [BODY],
+      },
+      'IndexedDB holds the title and paragraph of the open page'
+    );
     assert.equal(await page.evaluate('location.search'), route);
     const changed = differentPixelRatio(before.img, after.img);
     const fromSeed = differentPixelRatio(first.img, after.img);
@@ -563,14 +703,22 @@ async function checkPersistence(page, url, save) {
     await page.load('Page.navigate', {
       url: url + '&workspace=ws-local-scratch',
     });
-    await createPage(page, await settledFrame(page), SCRATCH_TITLE, LAST_WORDS);
+    await settledFrame(page);
+    const scratchId = await createPage(
+      page,
+      SCRATCH_WORKSPACE,
+      SCRATCH_TITLE,
+      LAST_WORDS
+    );
     await page.load('Page.reload');
     const scratchAfterFlush = await settledFrame(page);
     assert.deepEqual(
-      (await storedText(page, 'ws-local-scratch', [SCRATCH_TITLE, LAST_WORDS]))
-        .found,
-      [SCRATCH_TITLE, LAST_WORDS],
-      'text typed right before a reload reaches IndexedDB'
+      await documentText(page, SCRATCH_WORKSPACE, scratchId),
+      {
+        title: SCRATCH_TITLE,
+        paragraphs: [LAST_WORDS],
+      },
+      'the pagehide flush keeps the scratch title and paragraph'
     );
     save('scratch-first-reload.png', scratchAfterFlush.png);
     const scratchRoute = await page.evaluate('location.search');
