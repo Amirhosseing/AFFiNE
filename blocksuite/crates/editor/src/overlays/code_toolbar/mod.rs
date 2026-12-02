@@ -5,10 +5,7 @@ mod more_menu;
 mod touch;
 
 use blocksuite_playground_doc::read::BlockContent;
-use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString, div, prelude::*,
-    px,
-};
+use ui::{AnyElement, Context, FontWeight, Hsla, MouseButton, div, prelude::*, px};
 
 use crate::{
     block_flow::{
@@ -23,6 +20,8 @@ use super::{
     POPOVER_EDGE_MARGIN, POPOVER_GAP, Placement, Presence, TOOLBAR_PADDING, TOOLBAR_RADIUS,
     display_code_language, emit, icon, place, place_popover, place_touch_docked_toolbar,
 };
+
+use more_menu::CodeToolbarTarget;
 
 /// Delay before the code toolbar begins fading out after the pointer leaves the code block.
 pub const CODE_TOOLBAR_LEAVE_DELAY_MS: f64 = 250.0;
@@ -80,6 +79,7 @@ pub enum CodeMoreActionKind {
 /// Open state of the code block `⋮` More menu popover (`overlay.code_more_menu`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeMoreMenuState {
+    pub open_seq: u64,
     pub block_id: String,
     pub anchor_screen: FlowRect,
     pub presence: Presence,
@@ -133,7 +133,9 @@ impl Overlays {
             Some(prev) => prev.presence.reopened(now_ms),
             None => Presence::opening(now_ms),
         };
+        self.code_menu_open_seq = self.code_menu_open_seq.wrapping_add(1);
         self.code_more_menu = Some(CodeMoreMenuState {
+            open_seq: self.code_menu_open_seq,
             block_id,
             anchor_screen,
             presence,
@@ -281,11 +283,13 @@ impl Overlays {
         let shadow_1 = palette.theme.shadows("--affine-shadow-1");
         let hover_overlay = palette.hover;
 
+        let target = CodeToolbarTarget::new(self, scene, &block.block_id);
+
         // Left group: language-list-button + optional [Code | Preview] segmented switcher.
         let lang_display = display_code_language(code_lang);
         let lang_ev = OverlayEvent::OpenCodeLangPicker(block.block_id.clone());
         let mut lang_btn = div()
-            .id(SharedString::from(format!("code-lang-{}", block.block_id)))
+            .id("language")
             .flex_none()
             .h(px(CODE_TOOLBAR_H))
             .px(px(4.0))
@@ -305,7 +309,7 @@ impl Overlays {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_overlay))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(emit(cx, move |_: &ClickEvent| lang_ev.clone()));
+                    .on_click(target.on_click(cx, lang_ev));
             }
         }
         if bar_visible {
@@ -333,10 +337,7 @@ impl Overlays {
                 |label: &'static str, suffix: &'static str, active: bool, cx: &mut Context<V>| {
                     let ev = OverlayEvent::ToggleCodePreview(block.block_id.clone());
                     let mut el = div()
-                        .id(SharedString::from(format!(
-                            "code-seg-{suffix}-{}",
-                            block.block_id
-                        )))
+                        .id(suffix)
                         .h(px(20.0))
                         .px(px(6.0))
                         .rounded(px(3.0))
@@ -361,7 +362,7 @@ impl Overlays {
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_overlay))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(emit(cx, move |_: &ClickEvent| ev.clone()));
+                            .on_click(target.on_click(cx, ev));
                     }
                     if bar_visible {
                         el = el
@@ -399,7 +400,7 @@ impl Overlays {
             icon("CopyIcon", 16.0, palette.icon)
         };
         let mut copy_btn = div()
-            .id(SharedString::from(format!("copy-{}", block.block_id)))
+            .id("copy")
             .flex_none()
             .w(px(CODE_ICON_BTN))
             .h(px(CODE_ICON_BTN))
@@ -415,7 +416,7 @@ impl Overlays {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_filled))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(emit(cx, move |_: &ClickEvent| copy_ev.clone()));
+                .on_click(target.on_click(cx, copy_ev));
         }
         if bar_visible {
             copy_btn = copy_btn
@@ -428,18 +429,14 @@ impl Overlays {
         }
         right_group = right_group.child(copy_btn);
 
-        let make_icon_btn = |id_prefix: &'static str,
-                             snap_suffix: &'static str,
+        let make_icon_btn = |suffix: &'static str,
                              icon_name: &'static str,
                              label: &'static str,
                              focused: bool,
                              ev: OverlayEvent,
                              cx: &mut Context<V>| {
             let mut el = div()
-                .id(SharedString::from(format!(
-                    "{id_prefix}-{}",
-                    block.block_id
-                )))
+                .id(suffix)
                 .flex_none()
                 .w(px(CODE_ICON_BTN))
                 .h(px(CODE_ICON_BTN))
@@ -455,12 +452,12 @@ impl Overlays {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_filled))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(emit(cx, move |_: &ClickEvent| ev.clone()));
+                    .on_click(target.on_click(cx, ev));
             }
             if bar_visible {
                 el = el
                     .snapshot(
-                        format_args!("{}.{snap_suffix}", block.snapshot_id()),
+                        format_args!("{}.{suffix}", block.snapshot_id()),
                         Some(PAGE_SURFACE_ID),
                     )
                     .snapshot_focused(focused)
@@ -478,7 +475,6 @@ impl Overlays {
             };
             let fold_label = if code_collapsed { "Expand" } else { "Collapse" };
             right_group = right_group.child(make_icon_btn(
-                "fold",
                 "collapse",
                 fold_icon,
                 fold_label,
@@ -489,7 +485,6 @@ impl Overlays {
 
             // 3. Caption (28x28, CaptionIcon, no brand active tint)
             right_group = right_group.child(make_icon_btn(
-                "code-cap",
                 "caption_btn",
                 "CaptionIcon",
                 "Caption",
@@ -513,7 +508,6 @@ impl Overlays {
             .code_more_menu()
             .is_some_and(|m| m.block_id == block.block_id);
         right_group = right_group.child(make_icon_btn(
-            "code-more",
             "more",
             "MoreVerticalIcon",
             "More",
@@ -526,10 +520,7 @@ impl Overlays {
         ));
 
         let mut bar = place(viewport.to_local(&bar_rect))
-            .id(SharedString::from(format!(
-                "code-toolbar-{}",
-                block.block_id
-            )))
+            .id(target.element_id("code-toolbar"))
             .flex()
             .items_center()
             .gap(px(4.0))

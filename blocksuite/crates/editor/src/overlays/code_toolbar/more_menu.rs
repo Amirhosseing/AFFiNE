@@ -2,8 +2,8 @@
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
-    AnyElement, App, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Window, div,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, Context, ElementId, MouseButton, MouseDownEvent, SharedString,
+    Window, div, prelude::*, px,
 };
 
 use crate::{
@@ -20,9 +20,10 @@ use super::{
 /// Document identity from the frame that created the listener.
 #[derive(Clone)]
 pub(super) struct CodeToolbarTarget {
-    pub(super) block_id: SharedString,
+    block_id: SharedString,
     doc_id: SharedString,
     generation: u64,
+    menu_open_seq: Option<u64>,
 }
 
 impl CodeToolbarTarget {
@@ -31,7 +32,16 @@ impl CodeToolbarTarget {
             block_id: block_id.to_owned().into(),
             doc_id: scene.snapshot.doc_id.clone().into(),
             generation: overlays.reset_generation,
+            menu_open_seq: None,
         }
+    }
+
+    pub(super) fn element_id(&self, name: &'static str) -> ElementId {
+        (
+            ElementId::from((name, self.generation)),
+            self.block_id.clone(),
+        )
+            .into()
     }
 
     pub(super) fn on_click<V: OverlayHost>(
@@ -41,11 +51,20 @@ impl CodeToolbarTarget {
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let target = self.clone();
         cx.listener(move |view, _: &ClickEvent, window, cx| {
-            if view.code_toolbar_target_is_current(
-                target.generation,
-                &target.doc_id,
-                &target.block_id,
-            ) {
+            let current = match target.menu_open_seq {
+                Some(open_seq) => view.code_menu_target_is_current(
+                    target.generation,
+                    &target.doc_id,
+                    &target.block_id,
+                    open_seq,
+                ),
+                None => view.code_toolbar_target_is_current(
+                    target.generation,
+                    &target.doc_id,
+                    &target.block_id,
+                ),
+            };
+            if current {
                 view.dispatch_overlay(event.clone(), window, cx);
             }
         })
@@ -98,6 +117,7 @@ impl Overlays {
         };
 
         let block_id = menu.block_id.clone();
+        let open_seq = menu.open_seq;
         let node = scene.snapshot.block(&block_id)?;
         let (code_wrap, code_line_number) = match &node.content {
             BlockContent::Code { wrap, .. } => (
@@ -141,7 +161,8 @@ impl Overlays {
         );
         menu.rect = Some(placed.rect);
 
-        let target = CodeToolbarTarget::new(self, scene, &block_id);
+        let mut target = CodeToolbarTarget::new(self, scene, &block_id);
+        target.menu_open_seq = Some(open_seq);
         let hover_bg = palette.hover;
         let err_bg = palette.error_background;
         let err_fg = palette.error;
@@ -156,7 +177,7 @@ impl Overlays {
                 action,
             };
             let mut row = div()
-                .id(suffix)
+                .id((suffix, open_seq))
                 .h(px(row_h))
                 .px(px(8.0))
                 .rounded(px(4.0))
@@ -195,7 +216,7 @@ impl Overlays {
         };
 
         let mut root = place(placed.rect)
-            .id("code-more-menu")
+            .id(("code-more-menu", target.generation))
             .flex()
             .flex_col()
             .p(px(pad))

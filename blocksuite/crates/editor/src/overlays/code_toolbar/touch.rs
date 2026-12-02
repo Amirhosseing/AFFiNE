@@ -3,8 +3,7 @@
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
-    AnyElement, ClickEvent, Context, ElementId, FontWeight, MouseButton, MouseDownEvent,
-    ScrollEvent, div, prelude::*, px,
+    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, ScrollEvent, div, prelude::*, px,
 };
 
 use crate::{
@@ -18,7 +17,7 @@ use super::{
     place_touch_docked_toolbar,
 };
 
-use super::more_menu::CodeToolbarTarget;
+use super::CodeToolbarTarget;
 
 type TouchItem<'a> = (f32, Box<dyn FnOnce(bool) -> AnyElement + 'a>);
 
@@ -154,7 +153,7 @@ impl Overlays {
             let lang_padding = if compact { 3.0 } else { 6.0 };
             let chevron_size = if compact { 12.0 } else { 16.0 };
             let lang_ev = OverlayEvent::OpenCodeLangPicker(block_id.to_string());
-            let click_handler = emit(cx, move |_: &ClickEvent| lang_ev.clone());
+            let click_handler = target.on_click(cx, lang_ev);
             let text_col = palette.text_primary;
             let chevron = icon("ArrowDownSmallIcon", chevron_size, palette.icon);
             items.push((
@@ -195,7 +194,7 @@ impl Overlays {
             let preview_w = 64.0_f32;
             let preview_label = if in_preview { "Code" } else { "Preview" };
             let preview_ev = OverlayEvent::ToggleCodePreview(block_id.to_string());
-            let click_handler = emit(cx, move |_: &ClickEvent| preview_ev.clone());
+            let click_handler = target.on_click(cx, preview_ev);
             let text_col = if in_preview {
                 palette.brand
             } else {
@@ -336,10 +335,7 @@ impl Overlays {
 
         let strip = Self::build_touch_scroll_strip(avail_w, btn, gap, scroll_x, palette, items);
         let mut root = place(rect)
-            .id((
-                ElementId::from("code-touch-toolbar"),
-                target.block_id.clone(),
-            ))
+            .id(target.element_id("code-touch-toolbar"))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(|_: &MouseDownEvent, _, _| {})

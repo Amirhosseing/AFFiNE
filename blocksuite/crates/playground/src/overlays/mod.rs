@@ -103,6 +103,19 @@ impl OverlayHost for crate::PlaygroundView {
             })
     }
 
+    fn code_menu_target_is_current(
+        &self,
+        generation: u64,
+        doc_id: &str,
+        block_id: &str,
+        open_seq: u64,
+    ) -> bool {
+        self.overlays
+            .code_more_menu()
+            .is_some_and(|menu| menu.open_seq == open_seq && menu.block_id == block_id)
+            && self.code_toolbar_target_is_current(generation, doc_id, block_id)
+    }
+
     fn code_menu_source(
         &self,
         generation: u64,
@@ -3369,116 +3382,171 @@ mod tests {
         );
     }
 
+    fn code_gesture_document(room: &str, text: &str) -> crate::DocState {
+        let mut state = crate::DocState::new(room, 501).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Code", 1)
+            .unwrap();
+        let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+        page.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "Code".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block(
+            "note",
+            BlockSpec::Note { xywh: None },
+            Some("root"),
+            None,
+            2,
+        )
+        .unwrap();
+        page.add_block(
+            "code",
+            BlockSpec::Code {
+                language: Some("rust".into()),
+                text: text.into(),
+                caption: String::new(),
+            },
+            Some("note"),
+            None,
+            3,
+        )
+        .unwrap();
+        state
+    }
+
+    fn code_gesture_page_bytes(state: &crate::DocState) -> Vec<u8> {
+        state
+            .workspace
+            .page(HOME_PAGE_ID)
+            .unwrap()
+            .encode_update_v1()
+            .unwrap()
+    }
+
     #[test]
-    fn code_menu_actions_ignore_mouse_release_after_workspace_switch() {
-        fn document(room: &str, text: &str) -> crate::DocState {
-            let mut state = crate::DocState::new(room, 501).unwrap();
-            state
-                .workspace
-                .create_page(HOME_PAGE_ID, "Code", 1)
-                .unwrap();
-            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
-            page.add_block(
-                "root",
-                BlockSpec::Page {
-                    title: "Code".into(),
-                },
-                None,
-                None,
-                1,
-            )
-            .unwrap();
-            page.add_block(
-                "note",
-                BlockSpec::Note { xywh: None },
-                Some("root"),
-                None,
-                2,
-            )
-            .unwrap();
-            page.add_block(
-                "code",
-                BlockSpec::Code {
-                    language: Some("rust".into()),
-                    text: text.into(),
-                    caption: String::new(),
-                },
-                Some("note"),
-                None,
-                3,
-            )
-            .unwrap();
-            state
-        }
+    fn code_menu_actions_ignore_release_after_dismissal_reopen_or_workspace_switch() {
+        for scenario in ["escape", "reopen", "switch", "switch and reopen"] {
+            for action in [
+                "delete",
+                "duplicate",
+                "wrap",
+                "line_number",
+                "copy_markdown",
+                "copy_block_link",
+            ] {
+                let session = open(1280, 800, PlaygroundTheme::Light);
+                session.view(|view, cx| {
+                    view.set_document(code_gesture_document("workspace-a", "first"), cx);
+                });
+                let open_menu = || {
+                    session.overlay(OverlayEvent::ToggleCodeMoreMenu {
+                        block_id: "code".into(),
+                        anchor: FlowRect::new(400.0, 200.0, 28.0, 28.0),
+                    });
+                    session.settle()
+                };
+                let id = format!("overlay.code_more_menu.{action}");
+                let frame = open_menu();
+                let row = element(&frame, &id).bounds;
+                let (x, y) = (row.x + row.width * 0.5, row.y + row.height * 0.5);
+                let original = session.view(|view, _| code_gesture_page_bytes(view.document()));
+                session.app.update(|cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string("previous clipboard".into()));
+                });
+                session.press(x, y, 1);
 
-        let encode = |state: &crate::DocState| {
-            state
-                .workspace
-                .page(HOME_PAGE_ID)
-                .unwrap()
-                .encode_update_v1()
-                .unwrap()
-        };
-        let session = open(1280, 800, PlaygroundTheme::Light);
-        let mut changed = Vec::new();
-        for action in [
-            "delete",
-            "duplicate",
-            "wrap",
-            "line_number",
-            "copy_markdown",
-            "copy_block_link",
-        ] {
-            session.view(|view, cx| view.set_document(document("workspace-a", "first"), cx));
-            session.overlay(OverlayEvent::ToggleCodeMoreMenu {
-                block_id: "code".into(),
-                anchor: FlowRect::new(400.0, 200.0, 28.0, 28.0),
-            });
-            let frame = session.settle();
-            let row = element(&frame, &format!("overlay.code_more_menu.{action}")).bounds;
-            let position = point(px(row.x + row.width * 0.5), px(row.y + row.height * 0.5));
-            session.app.update(|cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string("previous clipboard".into()));
-            });
-            let original = session.view(|view, _| encode(view.document()));
-            session
-                .headless
-                .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }));
-            let replacement = document("workspace-b", "second");
-            let expected = encode(&replacement);
-            session.view(|view, cx| {
-                assert_eq!(encode(view.document()), original);
-                view.set_document(replacement, cx);
-            });
-            session
-                .headless
-                .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                }));
+                let expected = if scenario.starts_with("switch") {
+                    let replacement = code_gesture_document("workspace-b", "second");
+                    let bytes = code_gesture_page_bytes(&replacement);
+                    session.view(|view, cx| {
+                        assert_eq!(code_gesture_page_bytes(view.document()), original);
+                        view.set_document(replacement, cx);
+                    });
+                    bytes
+                } else {
+                    session.key("escape");
+                    session.view(|view, _| assert!(view.overlays.code_more_menu().is_none()));
+                    original
+                };
+                if scenario.ends_with("reopen") {
+                    let reopened = open_menu();
+                    assert_eq!(element(&reopened, &id).bounds, row);
+                }
+                session.release(x, y);
 
-            assert_eq!(
-                session
-                    .app
-                    .update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
-                Some("previous clipboard".into()),
-                "{action} must leave the clipboard alone after a workspace switch",
-            );
-            if session.view(|view, _| encode(view.document())) != expected {
-                changed.push(action);
+                assert_eq!(
+                    session
+                        .app
+                        .update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                    Some("previous clipboard".into()),
+                    "{scenario}: {action} changed the clipboard",
+                );
+                assert!(
+                    session.view(|view, _| code_gesture_page_bytes(view.document())) == expected,
+                    "{scenario}: {action} changed the page",
+                );
             }
         }
-        assert!(
-            changed.is_empty(),
-            "stale actions changed the replacement: {changed:?}"
+    }
+
+    #[test]
+    fn desktop_code_copy_ignores_release_after_rebuilding_toolbar_for_another_workspace() {
+        let session = open(1280, 800, PlaygroundTheme::Light);
+        let show_toolbar = || {
+            let frame = session.frame();
+            let block = element(&frame, "page.block.code").bounds;
+            session.pointer(
+                block.x + block.width * 0.5,
+                block.y + block.height * 0.5,
+                false,
+            );
+            session.settle()
+        };
+        session.view(|view, cx| {
+            view.set_document(code_gesture_document("workspace-a", "first"), cx);
+        });
+        let frame = show_toolbar();
+        let id = "page.block.code.copy";
+        let copy = element(&frame, id).bounds;
+        let (x, y) = (copy.x + copy.width * 0.5, copy.y + copy.height * 0.5);
+        let original = session.view(|view, _| code_gesture_page_bytes(view.document()));
+        session.app.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("previous clipboard".into()));
+        });
+        session.press(x, y, 1);
+
+        let replacement = code_gesture_document("workspace-b", "second");
+        let expected = code_gesture_page_bytes(&replacement);
+        session.view(|view, cx| {
+            assert_eq!(code_gesture_page_bytes(view.document()), original);
+            view.set_document(replacement, cx);
+        });
+        let rebuilt = show_toolbar();
+        assert_eq!(element(&rebuilt, id).bounds, copy);
+        session.release(x, y);
+
+        assert_eq!(
+            session
+                .app
+                .update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("previous clipboard".into()),
+        );
+        assert!(session.view(|view, _| code_gesture_page_bytes(view.document())) == expected);
+
+        session.click(&rebuilt, id);
+        assert_eq!(
+            session
+                .app
+                .update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("second".into()),
         );
     }
 }

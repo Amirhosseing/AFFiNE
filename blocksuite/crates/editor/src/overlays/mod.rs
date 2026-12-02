@@ -157,6 +157,15 @@ pub trait OverlayHost: 'static + Sized {
     fn code_toolbar_target_is_current(&self, generation: u64, doc_id: &str, block_id: &str)
     -> bool;
 
+    /// Check that a rendered action belongs to the current opening of the code menu.
+    fn code_menu_target_is_current(
+        &self,
+        generation: u64,
+        doc_id: &str,
+        block_id: &str,
+        open_seq: u64,
+    ) -> bool;
+
     /// The current `(language, text)` for the open code menu in this overlay generation.
     fn code_menu_source(
         &self,
@@ -393,6 +402,7 @@ pub struct Overlays {
     pub(super) code_toolbar_hover: Option<CodeToolbarHover>,
     pub(super) code_toolbar_rect: Option<FlowRect>,
     pub(super) code_more_menu: Option<CodeMoreMenuState>,
+    pub(super) code_menu_open_seq: u64,
     pub(super) image_lightbox: Option<ImageLightboxState>,
     pub(super) image_toolbar_rect: Option<FlowRect>,
     pub(super) attachment_toolbar_rect: Option<FlowRect>,
@@ -558,6 +568,10 @@ mod pane_dismissal_tests {
         }
 
         fn code_toolbar_target_is_current(&self, _: u64, _: &str, _: &str) -> bool {
+            false
+        }
+
+        fn code_menu_target_is_current(&self, _: u64, _: &str, _: &str, _: u64) -> bool {
             false
         }
 
