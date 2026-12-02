@@ -69,6 +69,12 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'overlay.doc_panel',
   'overlay.database_record_sheet.',
   'overlay.database_record_sheet',
+  'desktop.list.doc.',
+  'desktop.trash.row.',
+  'desktop.outline.rail.heading.',
+  'desktop.inspector.heading.',
+  'desktop.qs.doc.',
+  'desktop.qs.cmd.',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);
@@ -76,21 +82,36 @@ const WASM_VERSION_1 = new Uint8Array([0x01, 0x00, 0x00, 0x00]);
 const DATA_SECTION_ID = 11;
 
 /**
- * Collects all `.rs` files under `blocksuite/crates/<crate>/src/**`.
+ * Returns whether `dir` exists and is a directory.
  *
- * @param {string} cratesRoot
+ * @param {string} dir
+ * @returns {boolean}
+ */
+function isDirectory(dir) {
+  try {
+    return statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Collects all `.rs` files under `blocksuite/crates/<crate>/src/**` and
+ * `packages/frontend/desktop/src/**`.
+ *
+ * @param {string} repoRoot
  * @returns {string[]}
  */
-function collectRustSourceFiles(cratesRoot) {
+function collectRustSourceFiles(repoRoot) {
   /** @type {string[]} */
   const files = [];
-  let crateEntries;
-  try {
-    crateEntries = readdirSync(cratesRoot, { withFileTypes: true });
-  } catch (err) {
-    throw new Error(
-      `Cannot read crates directory ${cratesRoot}: ${err instanceof Error ? err.message : String(err)}`
-    );
+  const cratesRoot = join(repoRoot, 'blocksuite', 'crates');
+  const desktopSrc = join(repoRoot, 'packages', 'frontend', 'desktop', 'src');
+  const hasCrates = isDirectory(cratesRoot);
+  const hasDesktop = isDirectory(desktopSrc);
+
+  if (!hasCrates && !hasDesktop) {
+    throw new Error(`Cannot read Rust source directories under ${repoRoot}`);
   }
 
   /** @param {string} dir */
@@ -105,17 +126,20 @@ function collectRustSourceFiles(cratesRoot) {
     }
   }
 
-  for (const entry of crateEntries) {
-    if (!entry.isDirectory()) continue;
-    const srcDir = join(cratesRoot, entry.name, 'src');
-    try {
-      if (statSync(srcDir).isDirectory()) {
+  if (hasCrates) {
+    for (const entry of readdirSync(cratesRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const srcDir = join(cratesRoot, entry.name, 'src');
+      if (isDirectory(srcDir)) {
         walkRs(srcDir);
       }
-    } catch {
-      // Crate directory without a src directory.
     }
   }
+
+  if (hasDesktop) {
+    walkRs(desktopSrc);
+  }
+
   return files;
 }
 
@@ -235,7 +259,8 @@ function readProductionSources(files) {
 
 /**
  * Checks that every prefix in `prefixes` appears at least once in Rust sources
- * under `<repoRoot>/blocksuite/crates/<crate>/src/**`.
+ * under `<repoRoot>/blocksuite/crates/<crate>/src/**` and
+ * `<repoRoot>/packages/frontend/desktop/src/**`.
  *
  * @param {{ repoRoot?: string, prefixes?: readonly string[] }} [options]
  * @returns {{ ok: boolean, missing: string[], counts: Record<string, number>, scannedFiles: number }}
@@ -243,8 +268,7 @@ function readProductionSources(files) {
 export function verifySourcePrefixes(options = {}) {
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const prefixes = options.prefixes ?? ZERO_IN_PRODUCTION;
-  const cratesRoot = join(repoRoot, 'blocksuite', 'crates');
-  const sources = readProductionSources(collectRustSourceFiles(cratesRoot));
+  const sources = readProductionSources(collectRustSourceFiles(repoRoot));
 
   /** @type {Record<string, number>} */
   const counts = Object.fromEntries(prefixes.map(prefix => [prefix, 0]));
