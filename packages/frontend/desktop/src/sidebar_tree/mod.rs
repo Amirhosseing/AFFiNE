@@ -155,14 +155,18 @@ fn build_rows(sidebar: &SidebarState, store: &DesktopDocStore) -> Vec<SidebarRow
             }
             SidebarSection::Folders => push_folder_rows(&mut rows, &views.folders, sidebar),
             SidebarSection::Tags => {
-                for (index, (tag, _, count)) in views.tags.iter().enumerate() {
+                for (index, tag) in views.tags.iter().enumerate() {
                     rows.push(SidebarRow::Tag(index));
-                    let group = TreeGroup::Tag(tag.clone());
+                    let group = TreeGroup::Tag(tag.definition.id.clone());
                     if sidebar.expanded_groups.contains(&group) {
-                        if *count == 0 {
+                        if tag.docs.is_empty() {
                             rows.push(SidebarRow::Empty("Empty", 1));
                         } else {
-                            push_group_docs(&mut rows, &group, store.docs_for_tag(tag));
+                            push_group_docs(
+                                &mut rows,
+                                &group,
+                                store.docs_for_tag(&tag.definition.id),
+                            );
                         }
                     }
                 }
@@ -294,6 +298,81 @@ pub(crate) fn render_tree_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_counts_and_search_hide_deleted_tags_and_keep_empty_definitions() {
+        use affine_store::{
+            directory::DocMode,
+            workspace_db::{NavigationEdit, WorkspaceTag},
+        };
+
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        store.switch_workspace(1);
+        let docs = ["First", "Second"].map(|title| {
+            let id = store.create_doc(title, DocMode::Page, None, 1);
+            store.docs.get_mut(&id).unwrap().meta.tags = vec!["architecture".into()];
+            id
+        });
+        let mut sidebar = SidebarState::default();
+        sidebar.expanded_sections.insert(SidebarSection::Tags);
+        for id in ["architecture", "unassigned"] {
+            assert!(
+                store
+                    .directory
+                    .db_mut()
+                    .edit_navigation(
+                        &NavigationEdit::CreateTag(WorkspaceTag {
+                            id: id.into(),
+                            name: id.into(),
+                            color: "--affine-tag-blue".into(),
+                        }),
+                        1,
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        store.reindex_all();
+        assert_eq!(store.docs_for_tag("architecture").len(), 2);
+        assert_eq!(store.search_tag_docs("architecture", 8).len(), 2);
+
+        store
+            .directory
+            .db_mut()
+            .edit_navigation(&NavigationEdit::DeleteTag("architecture".into()), 2)
+            .unwrap();
+        // A concurrent page update can reintroduce the deleted ID.
+        let meta = &mut store.docs.get_mut(&docs[0]).unwrap().meta;
+        meta.tags = vec!["architecture".into()];
+        store.reindex_all();
+
+        assert_eq!(
+            store.all_tags_with_counts(),
+            [("unassigned".into(), 0xe1eeff, 0)]
+        );
+        let empty_group = TreeGroup::Tag("unassigned".into());
+        sidebar.expanded_groups.insert(empty_group);
+        let rows = build_rows(&sidebar, &store);
+        let tag_rows: Vec<_> = rows
+            .iter()
+            .skip_while(|row| **row != SidebarRow::Section(SidebarSection::Tags))
+            .skip(1)
+            .take_while(|row| !matches!(row, SidebarRow::Section(_)))
+            .collect();
+        assert_eq!(
+            tag_rows,
+            [&SidebarRow::Tag(0), &SidebarRow::Empty("Empty", 1)]
+        );
+        assert!(store.docs_for_tag("architecture").is_empty());
+        assert!(store.search_tag_docs("architecture", 8).is_empty());
+        assert!(
+            store
+                .search_docs("architecture", 0)
+                .iter()
+                .all(|hit| hit.matched_tags.is_empty())
+        );
+        assert_eq!(store.docs[&docs[0]].meta.tags, ["architecture"]);
+    }
 
     #[test]
     fn sidebar_tree_keeps_documents_below_four_nested_folders() {

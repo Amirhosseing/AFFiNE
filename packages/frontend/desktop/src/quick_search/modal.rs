@@ -1,11 +1,16 @@
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+};
+
 use blocksuite_editor::{
     database::format_database_created_time,
     inline_input::{Utf16ImeBuffer, utf16_to_byte},
     match_exact_substring_utf16,
 };
 use ui::{
-    App, BoxShadow, Context, CursorStyle, FocusHandle, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, RenderOnce, SharedString,
+    App, BoxShadow, Context, CursorStyle, ElementId, FocusHandle, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, RenderOnce,
     StatefulInteractiveElement, Styled, StyledText, Window, div, hsla, px, svg,
 };
 use ui_tokens::{DARK_THEME, FONT_SANS, LIGHT_THEME};
@@ -92,35 +97,40 @@ impl RenderOnce for QuickSearchModal {
                 ));
                 last_group = group;
             }
-            let (id, icon, title, subtitle, detail) = match &item {
+            let (id, snapshot, icon, title, subtitle, detail) = match &item {
                 QuickSearchItem::Doc {
                     doc_id,
                     title,
                     summary,
                     is_edgeless,
                     ..
-                } => (
-                    format!("desktop.qs.doc.{doc_id}"),
-                    if *is_edgeless {
-                        EDGELESS_ICON_SVG
-                    } else {
-                        DOC_ICON_SVG
-                    },
-                    if title.is_empty() {
-                        "Untitled".into()
-                    } else {
-                        title.clone()
-                    },
-                    if query.is_empty() {
-                        String::new()
-                    } else {
-                        summary.clone()
-                    },
-                    store
-                        .get_doc(doc_id)
-                        .map(|entry| updated_time(entry.meta.updated_at_ms))
-                        .unwrap_or_default(),
-                ),
+                } => {
+                    let mut hasher = DefaultHasher::new();
+                    doc_id.hash(&mut hasher);
+                    (
+                        ElementId::from(("quick-search-document", hasher.finish())),
+                        ui::snap_id!("desktop.qs.doc.{doc_id}"),
+                        if *is_edgeless {
+                            EDGELESS_ICON_SVG
+                        } else {
+                            DOC_ICON_SVG
+                        },
+                        if title.is_empty() {
+                            "Untitled".into()
+                        } else {
+                            title.clone()
+                        },
+                        if query.is_empty() {
+                            String::new()
+                        } else {
+                            summary.clone()
+                        },
+                        store
+                            .get_doc(doc_id)
+                            .map(|entry| updated_time(entry.meta.updated_at_ms))
+                            .unwrap_or_default(),
+                    )
+                }
                 QuickSearchItem::Command(cmd) => {
                     let mode = match cmd {
                         QuickCommandId::NewPage => "Page",
@@ -140,7 +150,8 @@ impl RenderOnce for QuickSearchModal {
                         QuickCommandId::ToggleTheme => SEARCH_ICON_SVG,
                     };
                     (
-                        format!("desktop.qs.cmd.{index}"),
+                        ElementId::from(("quick-search-command", index)),
+                        ui::snap_id!("desktop.qs.cmd.{index}"),
                         icon,
                         title,
                         String::new(),
@@ -160,8 +171,8 @@ impl RenderOnce for QuickSearchModal {
                 offset,
                 RESULT_ROW,
                 div()
-                    .id(SharedString::from(id.clone()))
-                    .snapshot(id, Some("desktop.qs.modal"))
+                    .id(id)
+                    .snapshot(snapshot, Some("desktop.qs.modal"))
                     .w_full()
                     .h(px(RESULT_ROW))
                     .flex_shrink(0.0)
@@ -173,7 +184,7 @@ impl RenderOnce for QuickSearchModal {
                     .bg(if index == selected {
                         palette.bg_pill
                     } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
+                        ui::transparent_black()
                     })
                     .cursor_pointer()
                     .hover(move |s| s.bg(palette.bg_pill))

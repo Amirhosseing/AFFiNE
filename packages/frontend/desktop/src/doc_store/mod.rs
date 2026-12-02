@@ -19,7 +19,7 @@ use blocksuite_playground_doc::{
 pub(crate) use load::{LoadedWorkspace, load_workspace};
 pub(crate) use skeleton::{build_basic_doc_session, populate_note_and_surface_ids};
 pub use views::DerivedWork;
-pub(crate) use views::{DerivedCache, DocViews, SidebarFolderTree};
+pub(crate) use views::{DerivedCache, DocViews, QUICK_SEARCH_DOC_LIMIT, SidebarFolderTree};
 pub use writer::{PendingUpdates, SessionWriter, merge_pending_updates};
 
 /// Local vs Cloud workspace sync flavour.
@@ -257,10 +257,9 @@ impl DesktopDocStore {
     }
 
     pub fn docs_for_tag(&self, tag: &str) -> Vec<&DesktopDocMeta> {
-        self.visible_docs()
-            .into_iter()
-            .filter(|d| d.tags.iter().any(|t| t == tag))
-            .collect()
+        self.views()
+            .tag(tag)
+            .map_or_else(Vec::new, |tag| self.metas(&tag.docs))
     }
 
     /// Non-trashed documents placed directly in `folder_id`, in sidebar tree order.
@@ -269,7 +268,17 @@ impl DesktopDocStore {
     }
 
     pub fn all_tags_with_counts(&self) -> Vec<(String, u32, usize)> {
-        self.views().tags.clone()
+        self.views()
+            .tags
+            .iter()
+            .map(|tag| {
+                (
+                    tag.definition.id.clone(),
+                    tag.color(&ui_tokens::LIGHT_THEME),
+                    tag.docs.len(),
+                )
+            })
+            .collect()
     }
 
     fn metas(&self, ids: &[String]) -> Vec<&DesktopDocMeta> {

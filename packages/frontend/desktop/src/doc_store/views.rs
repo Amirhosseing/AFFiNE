@@ -5,17 +5,22 @@
 //! revision reuse the cached views and do no sorting, grouping, or index building.
 
 use std::{
-    cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    cell::{Cell, RefCell, RefMut},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
 use affine_client::{FolderForest, FolderForestState, SearchDocument, SearchHit};
 
-use super::{DesktopDocMeta, DesktopDocStore};
+use affine_store::workspace_db::WorkspaceTag;
+use blocksuite_editor::match_exact_substring_utf16;
+use ui_tokens::ThemeTokens;
+
+use super::{DesktopDocMeta, DesktopDocStore, navigation::resolve_tag_color};
 
 /// Most recent distinct Quick Search queries kept per revision.
 const SEARCH_RESULT_SLOTS: usize = 16;
+pub(crate) const QUICK_SEARCH_DOC_LIMIT: usize = 8;
 
 /// Deterministic counts of derived work done by a [`DesktopDocStore`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,11 +123,79 @@ pub(crate) struct DocViews {
     pub(crate) favorites: Vec<String>,
     pub(crate) trashed: Vec<String>,
     pub(crate) journals: Vec<String>,
-    pub(crate) tags: Vec<(String, u32, usize)>,
-    pub(crate) tag_labels: BTreeMap<String, String>,
+    pub(crate) tags: Vec<VisibleTag>,
     /// Matching visible document count of each collection, in `DesktopDocStore::collections` order.
     pub(crate) collection_counts: Vec<usize>,
     pub(crate) folders: SidebarFolderTree,
+}
+
+#[derive(Debug)]
+pub(crate) struct VisibleTag {
+    pub(crate) definition: WorkspaceTag,
+    pub(crate) docs: Vec<String>,
+}
+
+impl VisibleTag {
+    pub(crate) fn color(&self, theme: &ThemeTokens) -> u32 {
+        resolve_tag_color(&self.definition.color, theme)
+    }
+}
+
+fn visible_tags(store: &DesktopDocStore, visible: &[&DesktopDocMeta]) -> Vec<VisibleTag> {
+    let definitions = store
+        .derived
+        .navigation
+        .get(&store.active_workspace().id)
+        .and_then(|navigation| navigation.tags.as_ref());
+    let mut tags = BTreeMap::new();
+    if let Some(definitions) = definitions {
+        tags.extend(definitions.iter().map(|(id, tag)| {
+            (
+                id.as_str(),
+                VisibleTag {
+                    definition: tag.clone(),
+                    docs: Vec::new(),
+                },
+            )
+        }));
+    } else {
+        tags.extend(store.tag_colors.iter().map(|(id, rgb)| {
+            (
+                id.as_str(),
+                VisibleTag {
+                    definition: WorkspaceTag {
+                        id: id.clone(),
+                        name: id.clone(),
+                        color: format!("#{rgb:06x}"),
+                    },
+                    docs: Vec::new(),
+                },
+            )
+        }));
+    }
+    for doc in visible {
+        for id in &doc.tags {
+            let tag = if definitions.is_some() {
+                let Some(tag) = tags.get_mut(id.as_str()) else {
+                    continue;
+                };
+                tag
+            } else {
+                tags.entry(id).or_insert_with(|| VisibleTag {
+                    definition: WorkspaceTag {
+                        id: id.clone(),
+                        name: id.clone(),
+                        color: String::new(),
+                    },
+                    docs: Vec::new(),
+                })
+            };
+            if tag.docs.last() != Some(&doc.id) {
+                tag.docs.push(doc.id.clone());
+            }
+        }
+    }
+    tags.into_values().collect()
 }
 
 impl DocViews {
@@ -154,35 +227,13 @@ impl DocViews {
             .collect();
         journals.sort_by(|a, b| b.journal_date.cmp(&a.journal_date).then(a.id.cmp(&b.id)));
 
-        let mut tag_counts = BTreeMap::<&str, usize>::new();
-        for tag in store.tag_colors.keys() {
-            tag_counts.insert(tag, 0);
-        }
-        for doc in &visible {
-            for tag in &doc.tags {
-                *tag_counts.entry(tag).or_insert(0) += 1;
-            }
-        }
-        let tags = tag_counts
-            .into_iter()
-            .map(|(tag, n)| {
-                let color = store.tag_colors.get(tag).copied().unwrap_or(0x1E96EB);
-                (tag.to_owned(), color, n)
-            })
-            .collect();
+        let tags = visible_tags(store, &visible);
         let collection_counts = store
             .collections
             .iter()
             .map(|c| visible.iter().filter(|d| c.matches(d)).count())
             .collect();
-        let tag_labels = store
-            .derived
-            .navigation
-            .get(&store.active_workspace().id)
-            .and_then(|navigation| navigation.tags.clone())
-            .unwrap_or_default();
         Self {
-            tag_labels,
             folders: SidebarFolderTree::build(store.folder_forest().as_deref(), store),
             visible: ids(visible),
             favorites: ids(favorites),
@@ -192,13 +243,28 @@ impl DocViews {
             collection_counts,
         }
     }
+
+    pub(crate) fn tag(&self, id: &str) -> Option<&VisibleTag> {
+        let index = self
+            .tags
+            .binary_search_by_key(&id, |tag| tag.definition.id.as_str())
+            .ok()?;
+        self.tags.get(index)
+    }
 }
 
 #[derive(Default)]
 struct SearchCache {
     key: Option<(usize, u64)>,
-    docs: Vec<SearchDocument>,
+    docs: Option<Vec<SearchDocument>>,
     results: Vec<(String, usize, Vec<SearchHit>)>,
+    tag_results: Vec<(String, usize, Arc<[TagSearchHit]>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TagSearchHit {
+    pub(crate) doc_id: String,
+    pub(crate) matched_tags: Vec<String>,
 }
 
 /// Revision counter and lazily built caches of the derived views.
@@ -272,24 +338,7 @@ impl DesktopDocStore {
     /// Search visible documents using `WeightedSearchEngine`. When weighted search finds no
     /// hit, falls back to a case-insensitive subsequence match on titles and summaries.
     pub fn search_docs(&self, query: &str, limit: usize) -> Vec<SearchHit> {
-        let key = (self.active_workspace_idx, self.derived.meta_rev);
-        let mut cache = self.derived.search.borrow_mut();
-        if cache.key != Some(key) {
-            cache.docs = self
-                .visible_docs()
-                .into_iter()
-                .map(|d| SearchDocument {
-                    id: d.id.clone(),
-                    title: d.title.clone(),
-                    tags: d.tags.clone(),
-                    body_preview: d.summary.clone(),
-                    updated_at_ms: d.updated_at_ms,
-                })
-                .collect();
-            cache.results.clear();
-            cache.key = Some(key);
-            self.derived.count(|w| w.search_index_builds += 1);
-        }
+        let mut cache = self.search_cache();
         if let Some((_, _, hits)) = cache
             .results
             .iter()
@@ -297,13 +346,100 @@ impl DesktopDocStore {
         {
             return hits.clone();
         }
-        let hits = run_search(self, &cache.docs, query, limit);
+        let docs = cache.docs.get_or_insert_with(|| {
+            let views = self.views();
+            self.derived.count(|w| w.search_index_builds += 1);
+            self.metas(&views.visible)
+                .into_iter()
+                .map(|doc| index_search_doc(doc, &views))
+                .collect()
+        });
+        let hits = run_search(self, docs, query, limit);
         self.derived.count(|w| w.search_runs += 1);
         if cache.results.len() == SEARCH_RESULT_SLOTS {
             cache.results.remove(0);
         }
         cache.results.push((query.to_owned(), limit, hits.clone()));
         hits
+    }
+
+    pub(crate) fn search_tag_docs(&self, query: &str, limit: usize) -> Arc<[TagSearchHit]> {
+        let limit = limit.min(QUICK_SEARCH_DOC_LIMIT);
+        let query = query.trim().to_lowercase();
+        if query.is_empty() || limit == 0 {
+            return Arc::from([]);
+        }
+        let mut cache = self.search_cache();
+        if let Some((_, _, hits)) = cache
+            .tag_results
+            .iter()
+            .find(|(q, l, _)| *q == query && *l == limit)
+        {
+            return Arc::clone(hits);
+        }
+        let views = self.views();
+        let candidates: BTreeSet<&str> = views
+            .tags
+            .iter()
+            .filter(|tag| match_exact_substring_utf16(&tag.definition.name, &query).is_some())
+            .flat_map(|tag| tag.docs.iter().map(String::as_str))
+            .collect();
+        let docs: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|id| self.get_doc(id))
+            .map(|entry| index_search_doc(&entry.meta, &views))
+            .collect();
+        let hits: Arc<_> = self
+            .search_engine
+            .search(&docs, &query, limit)
+            .into_iter()
+            .map(|hit| {
+                let mut seen = BTreeSet::new();
+                let mut matched_tags = Vec::new();
+                for name in hit.matched_tags {
+                    if seen.insert(name.clone()) {
+                        matched_tags.push(name);
+                    }
+                }
+                TagSearchHit {
+                    doc_id: hit.doc_id,
+                    matched_tags,
+                }
+            })
+            .collect();
+        self.derived.count(|w| w.search_runs += 1);
+        if cache.tag_results.len() == SEARCH_RESULT_SLOTS {
+            cache.tag_results.remove(0);
+        }
+        cache.tag_results.push((query, limit, Arc::clone(&hits)));
+        hits
+    }
+
+    fn search_cache(&self) -> RefMut<'_, SearchCache> {
+        let key = (self.active_workspace_idx, self.derived.meta_rev);
+        let mut cache = self.derived.search.borrow_mut();
+        if cache.key != Some(key) {
+            *cache = SearchCache {
+                key: Some(key),
+                ..SearchCache::default()
+            };
+        }
+        cache
+    }
+}
+
+fn index_search_doc(doc: &DesktopDocMeta, views: &DocViews) -> SearchDocument {
+    SearchDocument {
+        id: doc.id.clone(),
+        title: doc.title.clone(),
+        tags: doc
+            .tags
+            .iter()
+            .filter_map(|id| views.tag(id))
+            .map(|tag| tag.definition.name.clone())
+            .collect(),
+        body_preview: doc.summary.clone(),
+        updated_at_ms: doc.updated_at_ms,
     }
 }
 
@@ -351,4 +487,134 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use affine_store::{directory::DocMode, workspace_db::NavigationEdit};
+
+    use super::*;
+    use crate::quick_search::{QuickSearchItem, QuickSearchState};
+
+    #[test]
+    fn tag_search_filters_before_top_eight_and_bounds_cache_at_1000_docs() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        store.docs.clear();
+        for i in 0..17 {
+            let name = match i {
+                0 | 16 => "Old name".into(),
+                _ => format!("test-label-{i:02}"),
+            };
+            assert!(
+                store
+                    .directory
+                    .db_mut()
+                    .edit_navigation(
+                        &NavigationEdit::CreateTag(WorkspaceTag {
+                            id: format!("test-tag-{i:02}"),
+                            name,
+                            color: String::new(),
+                        }),
+                        1,
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        for i in 0..1000 {
+            let title = if i < 40 && i > 2 { "Notes" } else { "New name" };
+            let updated_at_ms = if i < 40 { i / 2 + 1 } else { 1000 };
+            let id = store.create_doc(title, DocMode::Page, None, updated_at_ms);
+            let meta = &mut store.docs.get_mut(&id).unwrap().meta;
+            if i < 40 {
+                meta.tags = (0..16).map(|i| format!("test-tag-{i:02}")).collect();
+                if i == 0 {
+                    meta.tags.push("test-tag-16".into());
+                }
+                if i < 3 {
+                    meta.summary = "New name".into();
+                }
+            }
+        }
+        store.reindex_all();
+        let mut qs = QuickSearchState::default();
+        qs.set_query("#Old name");
+        assert!(qs.items(&store).iter().any(|item| matches!(item,
+            QuickSearchItem::Doc { summary, .. } if summary == "#Old name"
+        )));
+
+        assert!(store.rename_tag("test-tag-00", "New name"));
+        assert!(store.rename_tag("test-tag-16", "New name"));
+        assert!(
+            qs.items(&store)
+                .iter()
+                .all(|item| matches!(item, QuickSearchItem::Command(_)))
+        );
+
+        qs.set_query("#New name");
+        let found: Vec<_> = qs
+            .items(&store)
+            .into_iter()
+            .filter_map(|item| match item {
+                QuickSearchItem::Doc {
+                    doc_id, summary, ..
+                } => {
+                    assert_eq!(summary, "#New name");
+                    Some(doc_id)
+                }
+                QuickSearchItem::Command(_) => None,
+            })
+            .collect();
+        let full = store.search_docs("New name", 0);
+        assert_eq!(full.len(), 1000);
+        assert_eq!(
+            full.iter()
+                .take(8)
+                .filter(|hit| !hit.matched_tags.is_empty())
+                .count(),
+            3
+        );
+        assert_eq!(
+            full.iter()
+                .filter(|hit| !hit.matched_tags.is_empty())
+                .count(),
+            40
+        );
+        let expected: Vec<_> = full
+            .iter()
+            .filter(|hit| !hit.matched_tags.is_empty())
+            .take(8)
+            .map(|hit| hit.doc_id.as_str())
+            .collect();
+        assert_eq!(found.len(), 8);
+        assert_eq!(found, expected);
+        assert_eq!(found.iter().collect::<BTreeSet<_>>().len(), 8);
+
+        let cached = store.search_tag_docs("New name", 8);
+        assert!(Arc::ptr_eq(
+            &cached,
+            &store.search_tag_docs(" NEW NAME ", 8)
+        ));
+        for i in 1..16 {
+            qs.set_query(format!("#test-label-{i:02}"));
+            assert_eq!(
+                qs.items(&store)
+                    .into_iter()
+                    .filter(|item| matches!(item, QuickSearchItem::Doc { .. }))
+                    .count(),
+                8
+            );
+        }
+        let cache = store.derived.search.borrow();
+        assert_eq!(cache.tag_results.len(), 16);
+        assert_eq!(
+            cache
+                .tag_results
+                .iter()
+                .map(|(_, _, hits)| hits.len())
+                .sum::<usize>(),
+            128
+        );
+    }
 }

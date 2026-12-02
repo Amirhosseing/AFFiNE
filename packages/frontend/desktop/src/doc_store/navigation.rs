@@ -1,30 +1,35 @@
 //! Project the workspace root's tag and collection definitions into the desktop store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use affine_client::domain::CollectionRule;
-use affine_store::workspace_db::{
-    CollectionFilter, NavigationEdit, WorkspaceCollection, WorkspaceRootDoc, WorkspaceTag,
+use affine_store::{
+    StoreResult,
+    workspace_db::{
+        CollectionFilter, NavigationEdit, WorkspaceCollection, WorkspaceRootDoc, WorkspaceTag,
+    },
 };
 use blocksuite_playground_doc::try_random_client_id;
+use ui_tokens::{LIGHT_THEME, ThemeTokens};
 
 use super::{DesktopCollection, DesktopDocStore};
 
 #[derive(Default)]
 pub(super) struct NavigationProjection {
-    pub tags: Option<BTreeMap<String, String>>,
+    pub(super) tags: Option<BTreeMap<String, WorkspaceTag>>,
+    legacy_colors: BTreeMap<String, u32>,
     has_collections: bool,
 }
 
 struct NavigationSnapshot {
-    tags: Option<Vec<WorkspaceTag>>,
+    tags: StoreResult<Option<Vec<WorkspaceTag>>>,
     collections: Option<Vec<WorkspaceCollection>>,
 }
 
 impl NavigationSnapshot {
     fn read(root: &WorkspaceRootDoc) -> Self {
         Self {
-            tags: root.navigation_tags().ok().flatten(),
+            tags: root.navigation_tags(),
             collections: root.navigation_collections().ok().flatten(),
         }
     }
@@ -47,28 +52,41 @@ impl DesktopDocStore {
     }
 
     fn project_navigation(&mut self, snapshot: NavigationSnapshot) -> bool {
-        let changed = snapshot.tags.is_some() || snapshot.collections.is_some();
         let workspace = self.active_workspace().id.clone();
         let projection = self.derived.navigation.entry(workspace).or_default();
-        if let Some(tags) = snapshot.tags {
-            self.tag_colors = tags
-                .iter()
-                .map(|tag| (tag.id.clone(), tag_rgb(&tag.color)))
-                .collect();
-            projection.tags = Some(tags.into_iter().map(|tag| (tag.id, tag.name)).collect());
+        let mut changed = false;
+        if let Ok(tags) = snapshot.tags {
+            let tags = tags.map(|tags| tags.into_iter().map(|tag| (tag.id.clone(), tag)).collect());
+            if projection.tags != tags {
+                if projection.tags.is_none() {
+                    projection.legacy_colors = std::mem::take(&mut self.tag_colors);
+                }
+                self.tag_colors = tags.as_ref().map_or_else(
+                    || std::mem::take(&mut projection.legacy_colors),
+                    |tags: &BTreeMap<String, WorkspaceTag>| {
+                        tags.iter()
+                            .map(|(id, tag)| {
+                                (id.clone(), resolve_tag_color(&tag.color, &LIGHT_THEME))
+                            })
+                            .collect()
+                    },
+                );
+                projection.tags = tags;
+                changed = true;
+            }
         }
         if let Some(collections) = snapshot.collections {
             self.collections = collections.into_iter().map(project_collection).collect();
             projection.has_collections = true;
+            changed = true;
         }
         changed
     }
 
     pub(crate) fn tag_label(&self, id: &str) -> String {
         self.views()
-            .tag_labels
-            .get(id)
-            .map_or_else(|| id.to_owned(), Clone::clone)
+            .tag(id)
+            .map_or_else(|| id.to_owned(), |tag| tag.definition.name.clone())
     }
 
     pub(crate) fn create_tag(&mut self, name: &str) -> bool {
@@ -120,14 +138,14 @@ impl DesktopDocStore {
         if self.is_readonly_sqlite() {
             return false;
         }
-        self.persist_showcase_definitions(&edit);
+        let seeded = self.persist_legacy_definitions(&edit);
         let updated = self.apply_navigation_edit(&edit);
-        if updated {
-            if let NavigationEdit::DeleteTag(id) = edit {
-                for doc in self.docs.values_mut() {
-                    doc.meta.tags.retain(|tag| tag != &id);
-                }
+        if updated && let NavigationEdit::DeleteTag(id) = edit {
+            for doc in self.docs.values_mut() {
+                doc.meta.tags.retain(|tag| tag != &id);
             }
+        }
+        if updated || seeded {
             self.touch_meta();
         }
         updated
@@ -161,12 +179,10 @@ impl DesktopDocStore {
         false
     }
 
-    // Backups created before the demo definitions were stored still show the demo groups.
-    // Record those groups before the first edit so that deleting or editing one retains the others.
-    fn persist_showcase_definitions(&mut self, edit: &NavigationEdit) {
-        if self.active_workspace().id != crate::showcase::SHOWCASE_WORKSPACE_ID {
-            return;
-        }
+    // A workspace without a tag table names its tags by the IDs on its documents. Record each
+    // of those tags, including tags that only trashed documents use, before the first tag edit
+    // writes the table. Record the shown collections before the first collection edit.
+    fn persist_legacy_definitions(&mut self, edit: &NavigationEdit) -> bool {
         let projection = self.derived.navigation.get(&self.active_workspace().id);
         let seeds: Vec<_> = match edit {
             NavigationEdit::CreateTag(_)
@@ -174,12 +190,18 @@ impl DesktopDocStore {
             | NavigationEdit::DeleteTag(_)
                 if projection.is_none_or(|p| p.tags.is_none()) =>
             {
-                self.tag_colors
-                    .iter()
-                    .map(|(id, rgb)| {
+                let mut ids: BTreeSet<&str> = self.tag_colors.keys().map(String::as_str).collect();
+                ids.extend(
+                    self.docs
+                        .values()
+                        .flat_map(|entry| entry.meta.tags.iter().map(String::as_str)),
+                );
+                ids.into_iter()
+                    .map(|id| {
+                        let rgb = self.tag_colors.get(id).copied().unwrap_or(FALLBACK_TAG_RGB);
                         NavigationEdit::CreateTag(WorkspaceTag {
-                            id: id.clone(),
-                            name: id.clone(),
+                            id: id.to_owned(),
+                            name: id.to_owned(),
                             color: format!("#{rgb:06x}"),
                         })
                     })
@@ -199,25 +221,31 @@ impl DesktopDocStore {
             }
             _ => Vec::new(),
         };
+        let mut changed = false;
         for seed in &seeds {
-            self.apply_navigation_edit(seed);
+            changed |= self.apply_navigation_edit(seed);
         }
+        changed
     }
 }
 
-fn tag_rgb(color: &str) -> u32 {
+const FALLBACK_TAG_RGB: u32 = 0x1e96eb;
+
+pub(super) fn resolve_tag_color(color: &str, theme: &ThemeTokens) -> u32 {
+    let color = color.trim();
     if let Some(hex) = color.strip_prefix('#')
         && hex.len() == 6
         && let Ok(rgb) = u32::from_str_radix(hex, 16)
     {
         return rgb;
     }
-    let Some(name) = color.strip_prefix("var(").and_then(|v| v.strip_suffix(')')) else {
-        return 0x1e96eb;
-    };
-    ui_tokens::LIGHT_THEME.color(name).map_or(0x1e96eb, |rgba| {
-        u32::from(rgba.r) << 16 | u32::from(rgba.g) << 8 | u32::from(rgba.b)
-    })
+    let name = color
+        .strip_prefix("var(")
+        .and_then(|name| name.strip_suffix(')'))
+        .map_or(color, str::trim);
+    theme
+        .color(name)
+        .map_or(FALLBACK_TAG_RGB, |rgba| rgba.to_u32() >> 8)
 }
 
 fn project_collection(collection: WorkspaceCollection) -> DesktopCollection {
@@ -294,11 +322,36 @@ fn store_collection(collection: &DesktopCollection) -> WorkspaceCollection {
 pub(super) mod tests {
     use std::{cell::RefCell, rc::Rc};
 
+    use affine_store::{
+        directory::{DocMode, WorkspaceDirectory},
+        workspace_db::WorkspaceDb,
+    };
     use ui::{AppContext, Application, HeadlessPlatform};
     use ui_tokens::ThemeMode;
+    use y_octo::{
+        DocOptions, DocSession, SessionConfig, SessionTxOrigin, SessionUndoConfig, SessionValue,
+        TypeTarget, YTypeKind,
+    };
 
     use super::*;
     use crate::{DesktopAppState, DesktopShellView, LocalDocStore, StoredWorkspaces};
+
+    const SCRATCH_WORKSPACE_ID: &str = "ws-local-scratch";
+
+    fn legacy_root_update_v1() -> Vec<u8> {
+        let mut root = DocSession::<()>::with_config(
+            DocOptions::from_identity(1, SCRATCH_WORKSPACE_ID.to_owned()),
+            SessionConfig {
+                undo: SessionUndoConfig::Disabled,
+            },
+        );
+        let meta = TypeTarget::from(root.ensure_root("meta", YTypeKind::Map).unwrap());
+        root.ensure_root("spaces", YTypeKind::Map).unwrap();
+        root.begin_tx(SessionTxOrigin::Untracked).unwrap();
+        root.map_set(&meta, "pages".into(), SessionValue::Array(Vec::new()))
+            .unwrap();
+        root.commit_tx().unwrap().unwrap().update
+    }
 
     #[derive(Default)]
     pub(crate) struct LocalUpdates(pub(crate) RefCell<StoredWorkspaces>);
@@ -325,6 +378,7 @@ pub(super) mod tests {
 
     fn open_with_local_writes<T>(
         storage: &Rc<LocalUpdates>,
+        workspace: usize,
         edit: impl FnOnce(&mut DesktopDocStore) -> T,
     ) -> T {
         let (state, sessions) =
@@ -335,6 +389,8 @@ pub(super) mod tests {
             let view = cx.new(|cx| DesktopShellView::new(state, cx));
             view.update(cx, |view, cx| {
                 view.bind_local_workspaces(sessions, storage.clone(), 123, cx);
+                view.state_mut().switch_workspace(workspace);
+                view.save_local_workspaces();
                 let output = edit(&mut view.state_mut().store);
                 view.save_local_workspaces();
                 output
@@ -343,18 +399,153 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn tag_colors_use_current_theme_and_preserve_custom_rgb() {
+        for (color, light, dark) in [
+            ("var(--affine-tag-blue)", 0xe1eeff, 0x084388),
+            ("--affine-tag-blue", 0xe1eeff, 0x084388),
+            ("var(--affine-palette-line-blue)", 0x4f90ff, 0x4f90ff),
+            ("#17aC09", 0x17ac09, 0x17ac09),
+            ("var(--unknown-color)", 0x1e96eb, 0x1e96eb),
+        ] {
+            assert_eq!(resolve_tag_color(color, &LIGHT_THEME), light, "{color}");
+            assert_eq!(
+                resolve_tag_color(color, &ui_tokens::DARK_THEME),
+                dark,
+                "{color}"
+            );
+        }
+    }
+
+    #[test]
+    fn tag_projection_distinguishes_read_failure_empty_and_missing_table() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        store.switch_workspace(1);
+        let db = WorkspaceDb::from_root_update_v1(
+            SCRATCH_WORKSPACE_ID,
+            "local-user",
+            2,
+            &legacy_root_update_v1(),
+            &[],
+        )
+        .unwrap();
+        store.directory = WorkspaceDirectory::new(db);
+        assert!(store.directory.db().root().is_meta_initialized());
+        store.tag_colors.insert("legacy".into(), 0x7c5cfa);
+        let doc = store.create_doc("Legacy", DocMode::Page, None, 1);
+        store.docs.get_mut(&doc).unwrap().meta.tags = vec!["legacy".into()];
+        store.touch_meta();
+        let legacy = vec![("legacy".to_owned(), 0x7c5cfa, 1)];
+        assert_eq!(store.all_tags_with_counts(), legacy);
+        let definition = WorkspaceTag {
+            id: "defined".into(),
+            name: "Defined".into(),
+            color: "--affine-tag-blue".into(),
+        };
+        let apply = |store: &mut DesktopDocStore, tags| {
+            if store.project_navigation(NavigationSnapshot {
+                tags,
+                collections: None,
+            }) {
+                store.touch_meta();
+            }
+        };
+        apply(&mut store, Ok(Some(vec![definition])));
+        let expected = vec![("defined".to_owned(), 0xe1eeff, 0)];
+        assert_eq!(store.all_tags_with_counts(), expected);
+        assert!(store.docs_for_tag("legacy").is_empty());
+        apply(
+            &mut store,
+            Err(affine_store::StoreError::InvalidBinary("test".into())),
+        );
+        assert_eq!(store.all_tags_with_counts(), expected);
+
+        store.switch_workspace(0);
+        assert_ne!(store.all_tags_with_counts(), expected);
+        store.switch_workspace(1);
+        assert_eq!(store.all_tags_with_counts(), expected);
+
+        apply(&mut store, Ok(Some(Vec::new())));
+        assert!(store.all_tags_with_counts().is_empty());
+        assert!(store.docs_for_tag("legacy").is_empty());
+        store.load_navigation();
+        store.touch_meta();
+        assert_eq!(store.all_tags_with_counts(), legacy);
+    }
+
+    #[test]
+    fn first_tag_table_keeps_legacy_tags_of_visible_and_trashed_docs_across_cold_reopen() {
+        let storage = Rc::new(LocalUpdates::default());
+        storage.push_update(
+            SCRATCH_WORKSPACE_ID,
+            SCRATCH_WORKSPACE_ID,
+            legacy_root_update_v1(),
+        );
+        let (visible, trashed, fresh) = open_with_local_writes(&storage, 1, |store| {
+            let tagged = ["legacy-visible", "legacy-trashed"].map(|tag| {
+                let doc = store.create_doc(tag, DocMode::Page, None, 1_000);
+                let tags = vec![tag.to_owned()];
+                store
+                    .with_session(1_000, |session| {
+                        session.set_document_tags(&doc, &tags, 1_000)
+                    })
+                    .expect("bound writer")
+                    .expect("write tags");
+                store.docs.get_mut(&doc).unwrap().meta.tags = tags;
+                doc
+            });
+            assert!(store.trash_doc(&tagged[1], 1_001));
+            store.tag_colors.insert("legacy-visible".into(), 0x7c5cfa);
+            assert_eq!(
+                store.all_tags_with_counts(),
+                [("legacy-visible".to_owned(), 0x7c5cfa, 1)]
+            );
+            assert!(store.create_tag("Fresh"));
+            let fresh = store
+                .views()
+                .tags
+                .iter()
+                .find(|tag| tag.definition.name == "Fresh")
+                .expect("new tag definition")
+                .definition
+                .id
+                .clone();
+            let [visible, trashed] = tagged;
+            (visible, trashed, fresh)
+        });
+        let expected = |restored: usize| {
+            let mut tags = vec![
+                ("legacy-trashed".to_owned(), FALLBACK_TAG_RGB, restored),
+                ("legacy-visible".to_owned(), 0x7c5cfa, 1),
+                (fresh.clone(), 0x4f90ff, 0),
+            ];
+            tags.sort();
+            tags
+        };
+        open_with_local_writes(&storage, 1, |store| {
+            assert_eq!(store.all_tags_with_counts(), expected(0));
+            assert!(store.restore_doc(&trashed, 1_002));
+            assert_eq!(store.all_tags_with_counts(), expected(1));
+            assert_eq!(store.docs_for_tag("legacy-visible")[0].id, visible);
+        });
+        open_with_local_writes(&storage, 1, |store| {
+            assert_eq!(store.all_tags_with_counts(), expected(1));
+        });
+    }
+
+    #[test]
     fn sidebar_tag_and_collection_crud_survives_cold_reopen() {
         let storage = Rc::new(LocalUpdates::default());
-        let (tag, collection) = open_with_local_writes(&storage, |store| {
+        let (tag, collection) = open_with_local_writes(&storage, 0, |store| {
             assert!(store.create_tag("To review"));
             assert!(store.create_collection("Work to review"));
             let tag = store
                 .views()
-                .tag_labels
+                .tags
                 .iter()
-                .find(|(_, name)| name.as_str() == "To review")
+                .find(|tag| tag.definition.name == "To review")
                 .expect("tag definition")
-                .0
+                .definition
+                .id
                 .clone();
             let collection = store
                 .collections
@@ -367,7 +558,7 @@ pub(super) mod tests {
             assert!(store.rename_collection(&collection, "Reviewed work"));
             (tag, collection)
         });
-        open_with_local_writes(&storage, |store| {
+        open_with_local_writes(&storage, 0, |store| {
             assert_eq!(store.tag_label(&tag), "Reviewed");
             assert!(store.tag_colors.contains_key(&tag));
             assert!(store.tag_colors.contains_key("architecture"));
@@ -389,7 +580,7 @@ pub(super) mod tests {
             assert!(store.delete_tag(&tag));
             assert!(store.delete_collection(&collection));
         });
-        open_with_local_writes(&storage, |store| {
+        open_with_local_writes(&storage, 0, |store| {
             assert!(!store.tag_colors.contains_key(&tag));
             assert!(!store.tag_colors.contains_key("architecture"));
             assert!(

@@ -125,19 +125,21 @@ pub(super) fn render_row(
             )
         }
         SidebarRow::Tag(index) => {
-            let Some((tag, color, _)) = views.tags.get(*index) else {
+            let Some(tag) = views.tags.get(*index) else {
                 return div().into_any_element();
             };
+            let theme = if palette.bg_canvas.l < 0.5 {
+                &ui_tokens::DARK_THEME
+            } else {
+                &ui_tokens::LIGHT_THEME
+            };
+            let id = &tag.definition.id;
             presentation.group(
-                format!("desktop.sidebar.tag.{tag}"),
-                NodeIcon::Dot(*color),
-                views
-                    .tag_labels
-                    .get(tag)
-                    .cloned()
-                    .unwrap_or_else(|| tag.clone()),
-                TreeGroup::Tag(tag.clone()),
-                DesktopRoute::Tag(tag.clone()),
+                format!("desktop.sidebar.tag.{id}"),
+                NodeIcon::Dot(tag.color(theme)),
+                tag.definition.name.clone(),
+                TreeGroup::Tag(id.clone()),
+                DesktopRoute::Tag(id.clone()),
             )
         }
     }

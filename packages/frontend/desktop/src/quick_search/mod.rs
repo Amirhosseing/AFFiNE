@@ -4,7 +4,11 @@ use affine_client::Scope;
 use affine_store::directory::DocMode;
 use ui::{Bounds, Context, Pixels, Window};
 
-use crate::{doc_store::DesktopDocStore, split_view::SplitLayout, workbench::DesktopShellView};
+use crate::{
+    doc_store::{DesktopDocStore, QUICK_SEARCH_DOC_LIMIT},
+    split_view::SplitLayout,
+    workbench::DesktopShellView,
+};
 
 mod modal;
 
@@ -160,18 +164,30 @@ impl QuickSearchState {
 
     fn items_with_recent(&self, store: &DesktopDocStore, recent: &[&str]) -> Vec<QuickSearchItem> {
         let query = self.query.trim();
-        let tag = query.strip_prefix('#').map(str::trim);
-        let hits = match tag {
-            Some("") => Vec::new(),
-            Some(name) => store.search_docs(name, 0),
-            None => store.search_docs(query, if query.is_empty() { 16 } else { 8 }),
+        let (text_hits, tag_hits) = if let Some(name) = query.strip_prefix('#') {
+            (
+                Vec::new(),
+                store.search_tag_docs(name, QUICK_SEARCH_DOC_LIMIT),
+            )
+        } else {
+            let limit = if query.is_empty() {
+                16
+            } else {
+                QUICK_SEARCH_DOC_LIMIT
+            };
+            (store.search_docs(query, limit), Default::default())
         };
         let visited = recent.iter().map(|&id| (id, &[][..], true));
-        let matched = hits
+        let matched = text_hits
             .iter()
-            .filter(|hit| tag.is_none() || !hit.matched_tags.is_empty())
-            .filter(|hit| !recent.contains(&hit.doc_id.as_str()))
-            .map(|hit| (hit.doc_id.as_str(), hit.matched_tags.as_slice(), false));
+            .map(|hit| (hit.doc_id.as_str(), hit.matched_tags.as_slice()))
+            .chain(
+                tag_hits
+                    .iter()
+                    .map(|hit| (hit.doc_id.as_str(), hit.matched_tags.as_slice())),
+            )
+            .filter(|(id, _)| !recent.contains(id))
+            .map(|(id, tags)| (id, tags, false));
         let mut out: Vec<_> = visited
             .chain(matched)
             .filter_map(|(doc_id, tags, recent)| {
@@ -192,7 +208,7 @@ impl QuickSearchState {
                     recent,
                 })
             })
-            .take(8)
+            .take(QUICK_SEARCH_DOC_LIMIT)
             .collect();
         let q = query.to_ascii_lowercase();
         for cmd in QuickCommandId::ALL {
