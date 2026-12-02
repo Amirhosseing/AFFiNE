@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use ui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
 };
 use ui_tokens::FONT_SANS;
@@ -92,6 +92,7 @@ impl SidebarState {
 }
 
 pub(crate) fn clip_label(s: &str, max: usize) -> String {
+    let s = if s.is_empty() { "Untitled" } else { s };
     let mut it = s.chars();
     let head: String = it.by_ref().take(max).collect();
     if it.next().is_some() {
@@ -108,10 +109,11 @@ pub(crate) fn render_sidebar(
     store: &DesktopDocStore,
     rows: &mut SidebarRowIndex,
     active_route: &DesktopRoute,
+    width: f32,
     viewport_height: f32,
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let ws = store.active_workspace();
     let trash_count = store.views().trashed.len();
     let tree_col = render_tree_rows(
@@ -213,9 +215,9 @@ pub(crate) fn render_sidebar(
                 .bg(palette.bg_elevated)
                 .border_1()
                 .border_color(palette.border)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.open_quick_search();
-                    cx.notify();
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_search(window, cx);
                 }))
                 .child(
                     div()
@@ -391,16 +393,16 @@ pub(crate) fn render_sidebar(
                 palette,
             )
             .snapshot("desktop.sidebar.settings", Some("desktop.sidebar"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.open_settings();
-                cx.notify();
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_settings(window, cx);
             })),
         );
 
     div()
         .id("desktop.sidebar")
         .snapshot("desktop.sidebar", Some("desktop.shell.root"))
-        .w(px(sidebar.width))
+        .w(px(width))
         .h_full()
         .flex_shrink(0.0)
         .bg(palette.bg_sidebar)

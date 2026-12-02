@@ -3,14 +3,20 @@
 
 #[cfg(not(target_family = "wasm"))]
 mod connected_workspace;
+mod interaction;
 mod local_workspace;
+mod search_input;
 mod topbar;
 
 pub use local_workspace::{LocalDocStore, LocalWorkspaces, StoredDocs, StoredWorkspaces};
 
+use blocksuite_editor::inline_input::Utf16ImeBuffer;
+pub(crate) use interaction::backdrop;
+use interaction::{ResizeDrag, ResizeTarget, resize_capture, resize_handle};
+pub(crate) use search_input::search_input_handler;
 use ui::{
-    Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px, svg,
+    Context, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, StatefulInteractiveElement, Styled, Window, div, px, svg,
 };
 use ui_tokens::FONT_SANS;
 
@@ -18,10 +24,16 @@ pub use crate::state::{DesktopAppState, DesktopModal, DocInspectorTab};
 
 use crate::{
     CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, EDGELESS_ICON_SVG,
-    editor_host::DesktopEditorHost, palette_for, pane_render::render_pane_content,
-    peek_view::render_peek_view_modal, quick_search::render_quick_search_modal,
-    settings_modal::render_settings_modal, sidebar::render_sidebar, sidebar_tree::SidebarRowIndex,
-    split_view::DocViewMode, views_extra::render_doc_inspector,
+    editor_host::DesktopEditorHost,
+    palette_for,
+    pane_render::render_pane_content,
+    peek_view::render_peek_view_modal,
+    quick_search::{QUICK_SEARCH_HEIGHT, render_quick_search_modal},
+    settings_modal::render_settings_modal,
+    sidebar::render_sidebar,
+    sidebar_tree::SidebarRowIndex,
+    split_view::DocViewMode,
+    views_extra::render_doc_inspector,
 };
 
 /// Interactive GPU UI root view for AFFiNE Web Desktop & Electron shell.
@@ -31,6 +43,12 @@ pub struct DesktopShellView {
     pending_block: Option<playground::BlockLink>,
     pub(crate) sidebar_rows: SidebarRowIndex,
     focus_handle: FocusHandle,
+    quick_search_focus: FocusHandle,
+    settings_focus: FocusHandle,
+    modal_return_focus: Option<FocusHandle>,
+    search_input: Utf16ImeBuffer,
+    resize: Option<ResizeDrag>,
+    docked_sidebar_open: Option<bool>,
     #[cfg(not(target_family = "wasm"))]
     connection: Option<connected_workspace::ConnectedWorkspace>,
     local: Option<local_workspace::LocalBinding>,
@@ -47,6 +65,12 @@ impl DesktopShellView {
             connection: None,
             local: None,
             focus_handle: cx.focus_handle(),
+            quick_search_focus: cx.focus_handle(),
+            settings_focus: cx.focus_handle(),
+            modal_return_focus: None,
+            search_input: Utf16ImeBuffer::default(),
+            resize: None,
+            docked_sidebar_open: None,
         }
     }
 
@@ -118,81 +142,6 @@ impl DesktopShellView {
         true
     }
 
-    fn handle_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = event.keystroke.key.as_str();
-        let cmd_or_ctrl = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
-
-        if self.state.quick_search.open {
-            let total = self.state.quick_search.items(&self.state.store).len();
-            match key {
-                "escape" => self.state.quick_search.close(),
-                "down" => self.state.quick_search.move_selection(1, total),
-                "up" => self.state.quick_search.move_selection(-1, total),
-                "enter" => {
-                    self.state.confirm_quick_search(cmd_or_ctrl);
-                }
-                "backspace" => {
-                    self.state.quick_search.query.pop();
-                    self.state.quick_search.selected_index = 0;
-                }
-                _ => {
-                    if let Some(ch) = &event.keystroke.key_char
-                        && !cmd_or_ctrl
-                        && !ch.chars().any(char::is_control)
-                    {
-                        self.state.quick_search.query.push_str(ch);
-                        self.state.quick_search.selected_index = 0;
-                    }
-                }
-            }
-            cx.notify();
-            return;
-        }
-
-        if key == "escape" {
-            if self.state.peek_view.is_open() {
-                self.state.peek_view.close();
-                cx.notify();
-                return;
-            }
-            if self.state.modal.is_some() {
-                self.state.close_modal();
-                cx.notify();
-                return;
-            }
-        }
-
-        if cmd_or_ctrl {
-            match key {
-                "k" => {
-                    self.state.open_quick_search();
-                    cx.notify();
-                }
-                "\\" => {
-                    self.state.open_split_edgeless_for_active_doc();
-                    cx.notify();
-                }
-                "[" => {
-                    self.state.split.active_mut().go_back();
-                    cx.notify();
-                }
-                "]" => {
-                    self.state.split.active_mut().go_forward();
-                    cx.notify();
-                }
-                "/" => {
-                    self.state.sidebar.toggle_open();
-                    cx.notify();
-                }
-                _ => {}
-            }
-        }
-    }
     /// Flush any mounted `Entity<PlaygroundView>` edits into `DesktopDocStore` and fan out
     /// to sibling panes/outline/topbar immediately when an observed editor changes.
     pub(crate) fn sync_editors_from_observer(&mut self, cx: &mut Context<Self>) {
@@ -236,23 +185,53 @@ impl Render for DesktopShellView {
         let settings_open = !quick_search_open
             && !peek_open
             && matches!(self.state.modal, Some(DesktopModal::Settings));
-        let panes_shielded = quick_search_open || peek_open || settings_open;
+
+        let modal_focus = if quick_search_open {
+            Some(self.quick_search_focus.clone())
+        } else if settings_open {
+            Some(self.settings_focus.clone())
+        } else {
+            None
+        };
+        self.update_shell_focus(modal_focus, window, cx);
+        self.sync_search_input();
 
         let palette = palette_for(self.state.theme);
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
-        let sidebar_w = if self.state.sidebar.open {
-            self.state.sidebar.width
+        let compact = vp_w < 700.0;
+        match (compact, self.docked_sidebar_open) {
+            (true, None) => {
+                self.docked_sidebar_open = Some(self.state.sidebar.open);
+                self.state.sidebar.open = false;
+            }
+            (false, Some(open)) => {
+                self.state.sidebar.open = open;
+                self.docked_sidebar_open = None;
+            }
+            _ => {}
+        }
+        let drawer_open = compact && self.state.sidebar.open;
+        let sidebar_w = if self.state.sidebar.open && !compact {
+            self.state.sidebar.width.min(vp_w - 390.0)
         } else {
             0.0
         };
-        let inspector_w = if self.state.inspector_tab.is_some() {
-            250.0
-        } else {
-            0.0
-        };
-        let workbench_w = (vp_w - sidebar_w - inspector_w).max(320.0);
+        let inspector_w =
+            if self.state.inspector_tab.is_some() && vp_w - sidebar_w >= 640.0 && !compact {
+                250.0
+            } else {
+                0.0
+            };
+        let inspector_floating = inspector_w == 0.0 && self.state.inspector_tab.is_some();
+        let workbench_w = (vp_w - sidebar_w - inspector_w).max(0.0);
+        let panes_shielded = quick_search_open
+            || peek_open
+            || settings_open
+            || drawer_open
+            || inspector_floating
+            || self.resize.is_some();
         let pane_body_h = (vp_h - 86.0).max(160.0);
 
         let active_route = self.state.split.active().active_route().clone();
@@ -278,6 +257,11 @@ impl Render for DesktopShellView {
             can_back,
             can_fwd,
             is_readonly_sqlite,
+            active_doc_id
+                .as_deref()
+                .and_then(|id| self.state.store.get_doc(id))
+                .is_some_and(|entry| !entry.meta.trashed),
+            workbench_w < 640.0,
             self.state.split.is_split(),
             palette,
             cx,
@@ -340,19 +324,29 @@ impl Render for DesktopShellView {
                     palette.border
                 });
 
-            let mut tab_strip = div().flex().flex_row().items_center().gap(px(4.0));
+            let can_close_tabs = tab_meta.len() > 1;
+            let mut tab_strip = div()
+                .id(ui::SharedString::from(format!("desktop.pane.{idx}.tabs")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .min_w_0();
+            tab_strip.style().overflow.x = Some(ui::Overflow::Scroll);
             for (t_idx, label, mode, is_active_tab) in tab_meta {
+                let mut tab = div().id(ui::SharedString::from(format!(
+                    "desktop.pane.{idx}.tab.{t_idx}"
+                )));
+                tab.style().max_size.width = Some(px(200.0).into());
                 tab_strip = tab_strip.child(
-                    div()
-                        .id(ui::SharedString::from(format!(
-                            "desktop.pane.{idx}.tab.{t_idx}"
-                        )))
-                        .flex()
+                    tab.flex()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .h(px(26.0))
-                        .px(px(10.0))
+                        .h(px(28.0))
+                        .flex_shrink(0.0)
+                        .pl(px(8.0))
+                        .pr(px(4.0))
                         .rounded(px(6.0))
                         .bg(if is_active_tab {
                             palette.bg_elevated
@@ -387,6 +381,8 @@ impl Render for DesktopShellView {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .text_ellipsis()
                                 .text_size(px(12.0))
                                 .font_weight(if is_active_tab {
                                     FontWeight::MEDIUM
@@ -399,6 +395,10 @@ impl Render for DesktopShellView {
                                     palette.text_secondary
                                 })
                                 .child(label),
+                        )
+                        .children(
+                            can_close_tabs
+                                .then(|| interaction::close_tab_button(idx, t_idx, palette, cx)),
                         ),
                 );
             }
@@ -491,9 +491,11 @@ impl Render for DesktopShellView {
                 .flex_col()
                 .min_w_0()
                 .min_h_0()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.split.focus_pane(idx);
-                    cx.notify();
+                .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                    if this.state.split.active_pane != idx {
+                        this.state.split.focus_pane(idx);
+                        cx.notify();
+                    }
                 }))
                 .child(tab_bar)
                 .child(div().flex_1().min_h_0().w_full().child(content));
@@ -520,6 +522,7 @@ impl Render for DesktopShellView {
             .id("desktop.shell.root")
             .snapshot("desktop.shell.root", None)
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::capture_modal_key))
             .on_key_down(cx.listener(Self::handle_key_down))
             .relative()
             .w_full()
@@ -530,12 +533,13 @@ impl Render for DesktopShellView {
             .flex_row()
             .items_stretch();
 
-        if self.state.sidebar.open {
+        if sidebar_w > 0.0 {
             root = root.child(render_sidebar(
                 &mut self.state.sidebar,
                 &self.state.store,
                 &mut self.sidebar_rows,
                 &active_route,
+                sidebar_w,
                 vp_h,
                 palette,
                 cx,
@@ -544,20 +548,117 @@ impl Render for DesktopShellView {
 
         root = root.child(workbench);
 
-        if let Some(tab) = self.state.inspector_tab {
-            root = root.child(render_doc_inspector(
-                tab,
-                active_doc_id.as_deref(),
-                &self.state.store,
+        if let Some(tab) = self.state.inspector_tab.filter(|_| inspector_w > 0.0) {
+            root = root.child(div().w(px(inspector_w)).h_full().overflow_hidden().child(
+                render_doc_inspector(
+                    tab,
+                    active_doc_id.as_deref(),
+                    &self.state.store,
+                    palette,
+                    cx,
+                ),
+            ));
+        }
+
+        if sidebar_w > 0.0 {
+            root = root.child(resize_handle(
+                ResizeTarget::Sidebar,
+                sidebar_w,
+                0.0,
                 palette,
                 cx,
             ));
+        }
+        if pane_count == 2 && workbench_w > 0.0 {
+            root = root.child(resize_handle(
+                ResizeTarget::Split(workbench_w),
+                sidebar_w + workbench_w * split_ratio,
+                48.0,
+                palette,
+                cx,
+            ));
+        }
+        root = root.child(resize_capture(self.resize.is_some(), cx));
+
+        if inspector_floating && let Some(tab) = self.state.inspector_tab {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h_full()
+                    .child(backdrop(
+                        "desktop.inspector.backdrop",
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.inspector_tab = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right(px(0.0))
+                            .h_full()
+                            .occlude()
+                            .child(render_doc_inspector(
+                                tab,
+                                active_doc_id.as_deref(),
+                                &self.state.store,
+                                palette,
+                                cx,
+                            )),
+                    ),
+            );
+        }
+
+        if drawer_open {
+            let sidebar = render_sidebar(
+                &mut self.state.sidebar,
+                &self.state.store,
+                &mut self.sidebar_rows,
+                &active_route,
+                (vp_w - 32.0).clamp(0.0, 320.0),
+                vp_h,
+                palette,
+                cx,
+            );
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h_full()
+                    .child(interaction::backdrop(
+                        "desktop.sidebar.backdrop",
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.sidebar.open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .occlude()
+                            .child(sidebar),
+                    ),
+            );
         }
 
         if quick_search_open {
             root = root.child(render_quick_search_modal(
                 &self.state.quick_search,
                 &self.state.store,
+                &self.quick_search_focus,
+                &self.search_input,
+                interaction::modal_size(vp_w, vp_h, QUICK_SEARCH_HEIGHT),
                 palette,
                 cx,
             ));
@@ -586,9 +687,10 @@ impl Render for DesktopShellView {
         } else if settings_open {
             root = root.child(render_settings_modal(
                 self.state.theme_preference,
-                self.state.settings_scroll_y,
                 &self.state.store,
                 &self.state.draft_store,
+                &self.settings_focus,
+                interaction::modal_size(vp_w, vp_h, if vp_w < 480.0 { 496.0 } else { 448.0 }),
                 palette,
                 cx,
             ));
@@ -700,3 +802,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod interaction_tests;

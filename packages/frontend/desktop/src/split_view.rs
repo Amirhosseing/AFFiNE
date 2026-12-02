@@ -203,11 +203,11 @@ impl PaneState {
             return false;
         }
         self.tabs.remove(idx);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        if idx < self.active_tab {
+            self.active_tab -= 1;
+        } else if idx == self.active_tab {
+            self.select_tab(idx.min(self.tabs.len() - 1));
         }
-        self.scroll_y = 0.0;
-        self.edgeless.camera_initialized = false;
         true
     }
 

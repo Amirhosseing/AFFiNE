@@ -7,7 +7,7 @@ use ui::{EntityInputHandler, KeyDownEvent};
 use y_octo::{Any, TextAttributes, TextDeltaOp};
 
 use super::*;
-use crate::overlays::LinkBar;
+use crate::overlays::{LinkBar, LinkPopupAction, LinkPopupTarget, OverlayEvent};
 use crate::rich_text::TextBiIndex;
 
 #[cfg(test)]
@@ -685,6 +685,7 @@ impl PlaygroundView {
             cx.stop_propagation();
             return;
         }
+        let link_shortcut = cmd || (self.hide_chrome && (m.platform || m.control));
         let result = match key {
             "escape" => {
                 if let Some(sel) = self.editor.selection.as_ref()
@@ -727,8 +728,33 @@ impl PlaygroundView {
                 self.run_selection_select_all(None, w, cx);
                 Ok(())
             }
-            "k" if cmd && !m.alt && !m.shift && !page_ro => {
-                self.open_link_bar_shortcut(w, cx);
+            "k" if link_shortcut && !m.alt && !m.shift && !page_ro => {
+                if self.hide_chrome
+                    && self
+                        .editor
+                        .selection
+                        .as_ref()
+                        .is_none_or(|selection| selection.empty())
+                {
+                    let now = self.now_ms(cx);
+                    if let Some(layout) = self.flow_layout() {
+                        self.sync_link_popup_for_caret(&layout, now);
+                    }
+                    if self.overlays.link_popup().is_some_and(|popup| {
+                        !popup.from_hover && matches!(popup.target, LinkPopupTarget::Link { .. })
+                    }) {
+                        self.dispatch_overlay(
+                            OverlayEvent::LinkPopupAction(LinkPopupAction::Edit),
+                            w,
+                            cx,
+                        );
+                    }
+                } else {
+                    self.open_link_bar_shortcut(w, cx);
+                }
+                if self.hide_chrome && self.link_input_state().is_none() {
+                    return;
+                }
                 Ok(())
             }
             "c" | "x" if cmd => {

@@ -3,7 +3,7 @@
 //! three-state `System / Light / Dark` theme switcher, and independent wheel scrolling.
 
 use ui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollEvent,
+    Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px, svg,
 };
 use ui_tokens::FONT_SANS;
@@ -13,7 +13,7 @@ use crate::{
     doc_store::DesktopDocStore,
     draft_store::{ComposerDraftStore, DesktopDraftBackend},
     state::ThemePreference,
-    workbench::DesktopShellView,
+    workbench::{DesktopShellView, backdrop},
 };
 
 fn info_row(label: &'static str, value: String, palette: DesktopPalette) -> ui::Div {
@@ -22,6 +22,8 @@ fn info_row(label: &'static str, value: String, palette: DesktopPalette) -> ui::
         .flex_row()
         .items_center()
         .justify_between()
+        .flex_wrap()
+        .gap(px(4.0))
         .w_full()
         .py(px(4.0))
         .child(
@@ -35,6 +37,8 @@ fn info_row(label: &'static str, value: String, palette: DesktopPalette) -> ui::
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
+                .min_w_0()
+                .text_ellipsis()
                 .child(value),
         )
 }
@@ -77,9 +81,10 @@ fn theme_pill(
 /// Render the centered `Settings` modal (Appearance `System/Light/Dark`, Workspace & Local Drafts).
 pub(crate) fn render_settings_modal(
     pref: ThemePreference,
-    scroll_y: f32,
     store: &DesktopDocStore,
     draft_store: &ComposerDraftStore<DesktopDraftBackend>,
+    focus: &FocusHandle,
+    (width, height): (f32, f32),
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement {
@@ -89,7 +94,7 @@ pub(crate) fn render_settings_modal(
         .flex_col()
         .w_full()
         .gap(px(12.0))
-        .mt(px(-scroll_y))
+        .flex_shrink(0.0)
         .child(
             // Concentric inner card: R_inner = 38 - 16 = 22px
             div()
@@ -112,6 +117,8 @@ pub(crate) fn render_settings_modal(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.0))
                         .items_center()
                         .justify_between()
                         .child(
@@ -186,29 +193,51 @@ pub(crate) fn render_settings_modal(
                     draft_store.draft_count().to_string(),
                     palette,
                 ))
-                .child(info_row(
-                    "SHA-256 Deduplicated Blobs",
-                    draft_store.attachment_count().to_string(),
-                    palette,
-                )),
+                .child(
+                    info_row(
+                        "SHA-256 Deduplicated Blobs",
+                        draft_store.attachment_count().to_string(),
+                        palette,
+                    )
+                    .snapshot(
+                        "desktop.settings.deduplicated_blobs",
+                        Some("desktop.settings.modal"),
+                    ),
+                ),
         );
 
+    let mut scroll = div()
+        .id("desktop.settings.scroll")
+        .w_full()
+        .flex_1()
+        .min_h_0();
+    scroll.style().overflow.y = Some(ui::Overflow::Scroll);
+
     div()
-        .id("desktop.settings.backdrop")
         .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
+        .top_0()
+        .left_0()
         .w_full()
         .h_full()
-        .bg(palette.scrim)
         .flex()
         .items_center()
         .justify_center()
+        .child(backdrop(
+            "desktop.settings.backdrop",
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_modal(window, cx);
+            }),
+        ))
         .child(
             div()
                 .id("desktop.settings.modal")
                 .snapshot("desktop.settings.modal", Some("desktop.shell.root"))
-                .w(px(640.0))
+                .w(px(width))
+                .h(px(height))
+                .track_focus(focus)
+                .occlude()
+                .overflow_hidden()
                 .rounded(px(38.0))
                 .bg(palette.bg_elevated)
                 .border_1()
@@ -244,9 +273,8 @@ pub(crate) fn render_settings_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.close_modal();
-                                    cx.notify();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_modal(window, cx);
                                 }))
                                 .child(
                                     svg()
@@ -257,19 +285,6 @@ pub(crate) fn render_settings_modal(
                                 ),
                         ),
                 )
-                .child(
-                    div()
-                        .id("desktop.settings.scroll")
-                        .w_full()
-                        .h(px(360.0))
-                        .overflow_hidden()
-                        .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                            let dy: f32 = event.delta.pixel_delta(px(20.0)).y.into();
-                            this.state.settings_scroll_y =
-                                (this.state.settings_scroll_y - dy).clamp(0.0, 240.0);
-                            cx.notify();
-                        }))
-                        .child(content),
-                ),
+                .child(scroll.child(content)),
         )
 }

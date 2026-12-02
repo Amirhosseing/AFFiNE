@@ -72,7 +72,6 @@ pub struct DesktopAppState {
     pub peek_view: PeekViewState,
     pub inspector_tab: Option<DocInspectorTab>,
     pub modal: Option<DesktopModal>,
-    pub settings_scroll_y: f32,
 }
 
 impl DesktopAppState {
@@ -217,7 +216,6 @@ impl DesktopAppState {
             peek_view: PeekViewState::default(),
             inspector_tab: None,
             modal: None,
-            settings_scroll_y: 0.0,
         }
     }
 
@@ -342,7 +340,7 @@ impl DesktopAppState {
         }
         let now = self.tick_ms();
         let title = match mode {
-            DocMode::Page => format!("Untitled Page {}", self.store.docs.len() + 1),
+            DocMode::Page => String::new(),
             DocMode::Edgeless => format!("Untitled Board {}", self.store.docs.len() + 1),
         };
         let id = self.store.create_doc(title, mode, None, now);
@@ -501,8 +499,8 @@ impl DesktopAppState {
             DesktopRoute::Doc(id) => self
                 .store
                 .get_doc(id)
-                .map(|e| e.meta.title.clone())
-                .unwrap_or_else(|| "Untitled".to_string()),
+                .filter(|e| !e.meta.title.is_empty())
+                .map_or_else(|| "Untitled".to_string(), |e| e.meta.title.clone()),
             DesktopRoute::AllDocs => "All Docs".to_string(),
             DesktopRoute::Favorites => "Favorites".to_string(),
             DesktopRoute::Journals => "Journals".to_string(),
@@ -561,6 +559,20 @@ mod tests {
         assert!(state.trash_doc(&doc_id));
         assert!(state.permanently_delete_doc(&doc_id));
         assert!(state.store.get_doc(&doc_id).is_none());
+    }
+
+    #[test]
+    fn new_page_stores_an_empty_title_and_displays_untitled() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let id = state.create_new_doc(DocMode::Page);
+        let doc = state.store.get_doc(&id).expect("new page");
+        assert!(doc.meta.title.is_empty());
+        let (title, _) = doc.session.read_editable_text("root").expect("page title");
+        assert!(title.is_empty());
+        assert_eq!(
+            state.route_title(state.split.active().active_route()),
+            "Untitled"
+        );
     }
 
     #[test]

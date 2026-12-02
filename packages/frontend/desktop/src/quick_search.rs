@@ -1,16 +1,18 @@
 //! `Cmd/Ctrl+K` QuickSearch modal: fuzzy & substring document search plus quick commands,
 //! keyboard navigation (`Up`/`Down`/`Enter`/`Cmd+Enter`/`Escape`), and clean modal UI.
 
+use blocksuite_editor::inline_input::Utf16ImeBuffer;
 use ui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, svg,
+    Bounds, Context, CursorStyle, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled, div, px, svg,
 };
 use ui_tokens::FONT_SANS;
 
 use crate::{
     CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG,
     JOURNAL_ICON_SVG, PLUS_ICON_SVG, SEARCH_ICON_SVG, SIDEBAR_TOGGLE_SVG, SPLIT_ICON_SVG,
-    doc_store::DesktopDocStore, workbench::DesktopShellView,
+    doc_store::DesktopDocStore,
+    workbench::{DesktopShellView, backdrop, search_input_handler},
 };
 
 /// Built-in command actions available from `Cmd/Ctrl+K`.
@@ -76,12 +78,14 @@ pub struct QuickSearchState {
     pub query: String,
     pub selected_index: usize,
     pub scroll_y: f32,
+    pub(crate) text_bounds: Option<Bounds<Pixels>>,
 }
 
 impl QuickSearchState {
     pub fn open(&mut self) {
         self.open = true;
         self.query.clear();
+        self.text_bounds = None;
         self.selected_index = 0;
         self.scroll_y = 0.0;
     }
@@ -89,6 +93,7 @@ impl QuickSearchState {
     pub fn close(&mut self) {
         self.open = false;
         self.query.clear();
+        self.text_bounds = None;
         self.selected_index = 0;
         self.scroll_y = 0.0;
     }
@@ -133,15 +138,44 @@ impl QuickSearchState {
     }
 }
 
+pub(crate) const QUICK_SEARCH_HEIGHT: f32 = 516.0;
+const RESULT_ROW: f32 = 52.0;
+const SECTION_HEADER: f32 = 24.0;
+
+fn results_height(modal_height: f32) -> f32 {
+    (modal_height - 156.0).max(0.0)
+}
+
+impl QuickSearchState {
+    pub(crate) fn reveal_selection(&mut self, doc_count: usize, modal_height: f32) {
+        let headers = if self.selected_index >= doc_count && doc_count > 0 {
+            2.0
+        } else {
+            1.0
+        };
+        let top = headers * SECTION_HEADER + self.selected_index as f32 * RESULT_ROW;
+        let visible = (results_height(modal_height) - 18.0).max(0.0);
+        self.scroll_y = self
+            .scroll_y
+            .min(top)
+            .max(top + RESULT_ROW - visible)
+            .max(0.0);
+    }
+}
+
 /// Render the centered `Cmd/Ctrl+K` QuickSearch command palette modal.
 pub(crate) fn render_quick_search_modal(
     qs: &QuickSearchState,
     store: &DesktopDocStore,
+    focus: &FocusHandle,
+    input: &Utf16ImeBuffer,
+    (width, height): (f32, f32),
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement {
     let items = qs.items(store);
     let selected = qs.selected_index.min(items.len().saturating_sub(1));
+    let results_h = results_height(height);
 
     let doc_items: Vec<(usize, &QuickSearchItem)> = items
         .iter()
@@ -154,18 +188,24 @@ pub(crate) fn render_quick_search_modal(
         .filter(|(_, item)| matches!(item, QuickSearchItem::Command(_)))
         .collect();
 
+    let header_count = usize::from(!doc_items.is_empty()) + usize::from(!cmd_items.is_empty());
+    let max_scroll =
+        (items.len() as f32 * RESULT_ROW + header_count as f32 * SECTION_HEADER + 18.0 - results_h)
+            .max(0.0);
     let mut list = div()
         .flex()
         .flex_col()
         .w_full()
-        .gap(px(4.0))
-        .mt(px(-qs.scroll_y));
+        .mt(px(-qs.scroll_y.min(max_scroll)));
 
     if !doc_items.is_empty() {
         list = list.child(
             div()
                 .px(px(12.0))
-                .py(px(4.0))
+                .h(px(SECTION_HEADER))
+                .flex_shrink(0.0)
+                .flex()
+                .items_center()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_muted)
@@ -195,17 +235,18 @@ pub(crate) fn render_quick_search_modal(
                         .justify_between()
                         .w_full()
                         .px(px(12.0))
-                        .py(px(8.0))
+                        .h(px(RESULT_ROW))
+                        .flex_shrink(0.0)
+                        .gap(px(6.0))
                         .rounded(px(10.0))
                         .bg(if is_sel {
                             palette.bg_active
                         } else {
                             ui::hsla(0.0, 0.0, 0.0, 0.0)
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.open_doc_in_active_pane(&doc_id_click);
-                            this.state.quick_search.close();
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.sync_editors(cx);
+                            this.open_search_result(&doc_id_click, false, window, cx);
                         }))
                         .child(
                             div()
@@ -247,13 +288,19 @@ pub(crate) fn render_quick_search_modal(
                                         .min_w_0()
                                         .child(
                                             div()
+                                                .text_ellipsis()
                                                 .text_size(px(13.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(palette.text_primary)
-                                                .child(title.clone()),
+                                                .child(if title.is_empty() {
+                                                    "Untitled".to_string()
+                                                } else {
+                                                    title.clone()
+                                                }),
                                         )
                                         .child(
                                             div()
+                                                .text_ellipsis()
                                                 .text_size(px(12.0))
                                                 .text_color(palette.text_muted)
                                                 .child(summary.clone()),
@@ -267,12 +314,13 @@ pub(crate) fn render_quick_search_modal(
                                 .py(px(4.0))
                                 .rounded(px(6.0))
                                 .bg(palette.bg_pill)
+                                .flex_shrink(0.0)
                                 .text_size(px(11.0))
                                 .text_color(palette.text_secondary)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.open_doc_in_split(&doc_id_split);
-                                    this.state.quick_search.close();
-                                    cx.notify();
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.sync_editors(cx);
+                                    this.open_search_result(&doc_id_split, true, window, cx);
                                 }))
                                 .child("⌘↵ Split"),
                         ),
@@ -285,8 +333,10 @@ pub(crate) fn render_quick_search_modal(
         list = list.child(
             div()
                 .px(px(12.0))
-                .pt(px(8.0))
-                .pb(px(4.0))
+                .h(px(SECTION_HEADER))
+                .flex_shrink(0.0)
+                .flex()
+                .items_center()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_muted)
@@ -312,17 +362,18 @@ pub(crate) fn render_quick_search_modal(
                         .justify_between()
                         .w_full()
                         .px(px(12.0))
-                        .py(px(8.0))
+                        .h(px(RESULT_ROW))
+                        .flex_shrink(0.0)
+                        .gap(px(6.0))
                         .rounded(px(10.0))
                         .bg(if is_sel {
                             palette.bg_active
                         } else {
                             ui::hsla(0.0, 0.0, 0.0, 0.0)
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.execute_quick_command(cmd_copy);
-                            this.state.quick_search.close();
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.sync_editors(cx);
+                            this.run_search_command(cmd_copy, window, cx);
                         }))
                         .child(
                             div()
@@ -330,6 +381,7 @@ pub(crate) fn render_quick_search_modal(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(10.0))
+                                .min_w_0()
                                 .child(
                                     svg()
                                         .data(icon_bytes)
@@ -339,6 +391,8 @@ pub(crate) fn render_quick_search_modal(
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .text_ellipsis()
                                         .text_size(px(13.5))
                                         .text_color(palette.text_primary)
                                         .child(cmd_copy.label()),
@@ -350,6 +404,7 @@ pub(crate) fn render_quick_search_modal(
                                 .py(px(3.0))
                                 .rounded(px(6.0))
                                 .bg(palette.bg_pill)
+                                .flex_shrink(0.0)
                                 .text_size(px(11.0))
                                 .text_color(palette.text_muted)
                                 .child(cmd_copy.shortcut()),
@@ -370,34 +425,32 @@ pub(crate) fn render_quick_search_modal(
         );
     }
 
-    let query_display = if qs.query.is_empty() {
-        "Search documents, tags, or type a command...".to_string()
-    } else {
-        qs.query.clone()
-    };
-    let query_color = if qs.query.is_empty() {
-        palette.text_muted
-    } else {
-        palette.text_primary
-    };
+    let focus = focus.clone();
 
     div()
-        .id("desktop.qs.backdrop")
         .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
+        .top_0()
+        .left_0()
         .w_full()
         .h_full()
-        .bg(palette.scrim)
         .flex()
-        .flex_col()
         .items_center()
-        .pt(px(56.0))
+        .justify_center()
+        .child(backdrop(
+            "desktop.qs.backdrop",
+            palette,
+            cx.listener(|this, _, window, cx| {
+                this.dismiss_modal(window, cx);
+            }),
+        ))
         .child(
             div()
                 .id("desktop.qs.modal")
                 .snapshot("desktop.qs.modal", Some("desktop.shell.root"))
-                .w(px(640.0))
+                .w(px(width))
+                .h(px(height))
+                .occlude()
+                .overflow_hidden()
                 .rounded(px(38.0))
                 .bg(palette.bg_elevated)
                 .border_1()
@@ -434,9 +487,8 @@ pub(crate) fn render_quick_search_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.quick_search.close();
-                                    cx.notify();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_modal(window, cx);
                                 }))
                                 .child(
                                     svg()
@@ -452,6 +504,17 @@ pub(crate) fn render_quick_search_modal(
                     div()
                         .id("desktop.qs.input")
                         .snapshot("desktop.qs.input", Some("desktop.qs.modal"))
+                        .snapshot_text(qs.query.clone())
+                        .snapshot_focused(true)
+                        .track_focus(&focus)
+                        .cursor(CursorStyle::IBeam)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event, window, cx| {
+                                this.click_search_input(event, window, cx);
+                            }),
+                        )
+                        .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -467,14 +530,27 @@ pub(crate) fn render_quick_search_modal(
                                 .data(SEARCH_ICON_SVG)
                                 .w(px(16.0))
                                 .h(px(16.0))
+                                .flex_shrink(0.0)
                                 .text_color(palette.accent),
                         )
                         .child(
                             div()
+                                .relative()
                                 .flex_1()
+                                .min_w_0()
+                                .h(px(17.0))
+                                .overflow_hidden()
                                 .text_size(px(14.0))
-                                .text_color(query_color)
-                                .child(query_display),
+                                .children(qs.query.is_empty().then(|| {
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .text_color(palette.text_muted)
+                                        .text_ellipsis()
+                                        .pl(px(5.0))
+                                        .child("Search documents, tags, or commands")
+                                }))
+                                .child(search_input_handler(input, focus.clone(), palette, cx)),
                         ),
                 )
                 .child(
@@ -482,20 +558,16 @@ pub(crate) fn render_quick_search_modal(
                     div()
                         .id("desktop.qs.results")
                         .w_full()
-                        .h(px(360.0))
+                        .flex_1()
+                        .min_h_0()
                         .rounded(px(22.0))
                         .bg(palette.bg_surface)
                         .border_1()
                         .border_color(palette.border)
                         .p(px(8.0))
                         .overflow_hidden()
-                        .on_scroll(cx.listener(|this, event: &ui::ScrollEvent, _, cx| {
+                        .on_scroll(cx.listener(move |this, event: &ui::ScrollEvent, _, cx| {
                             let dy: f32 = event.delta.pixel_delta(px(20.0)).y.into();
-                            let max_scroll =
-                                (this.state.quick_search.items(&this.state.store).len() as f32
-                                    * 52.0
-                                    - 300.0)
-                                    .max(0.0);
                             this.state.quick_search.scroll_y =
                                 (this.state.quick_search.scroll_y - dy).clamp(0.0, max_scroll);
                             cx.notify();
@@ -508,11 +580,15 @@ pub(crate) fn render_quick_search_modal(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .pt(px(6.0))
-                        .px(px(8.0))
+                        .gap(px(8.0))
+                        .px(px(4.0))
                         .text_size(px(11.5))
                         .text_color(palette.text_muted)
-                        .child("↑↓ Navigate   ↵ Open   ⌘↵ Split View   Esc Close")
+                        .child(div().min_w_0().text_ellipsis().child(if width < 450.0 {
+                            "↑↓ Navigate · ↵ Open · Esc Close"
+                        } else {
+                            "↑↓ Navigate · ↵ Open · ⌘↵ Split View · Esc Close"
+                        }))
                         .child(if items.len() == 1 {
                             "1 result".to_string()
                         } else {

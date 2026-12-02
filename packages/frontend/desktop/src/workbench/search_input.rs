@@ -1,0 +1,634 @@
+use std::ops::Range;
+
+use blocksuite_editor::inline_input::{Utf16ImeBuffer, sanitize_input, utf16_len, utf16_to_byte};
+use ui::{
+    Bounds, ClipboardItem, Context, ElementInputHandler, FocusHandle, Hsla, IntoElement,
+    KeyDownEvent, MouseDownEvent, Pixels, Point, ShapedLine, SharedString, Styled, TextAlign,
+    TextRun, UTF16Selection, Window, canvas, fill, point, px, size,
+};
+
+use crate::{
+    DesktopPalette,
+    quick_search::{QUICK_SEARCH_HEIGHT, QuickSearchItem},
+};
+
+use super::{DesktopShellView, interaction::modal_size};
+
+struct SearchLine {
+    line: ShapedLine,
+    bounds: Bounds<Pixels>,
+    origin: Point<Pixels>,
+}
+
+impl SearchLine {
+    fn new(
+        text: SharedString,
+        caret: usize,
+        bounds: Bounds<Pixels>,
+        color: Hsla,
+        window: &Window,
+    ) -> Self {
+        let mut font = ui::font(ui_tokens::FONT_SANS);
+        font.fallbacks = Some(blocksuite_editor::default_font_fallbacks());
+        let run = TextRun {
+            len: text.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(text, px(14.0), &[run], None);
+        let caret_x = line.x_for_index(utf16_to_byte(&line.text, caret));
+        let room = (bounds.size.width - px(1.0)).max(px(0.0));
+        let scroll = (caret_x - room).max(px(0.0));
+        let origin = point(bounds.origin.x - scroll, bounds.origin.y);
+        Self {
+            line,
+            bounds,
+            origin,
+        }
+    }
+
+    fn index_at_x(&self, x: Pixels) -> usize {
+        let x = x.clamp(self.bounds.origin.x, self.bounds.right());
+        let byte = self.line.closest_index_for_x(x - self.origin.x);
+        utf16_len(&self.line.text[..byte])
+    }
+
+    fn bounds_for_range(&self, range: Range<usize>) -> Bounds<Pixels> {
+        let x_at = |offset| {
+            self.origin.x
+                + self
+                    .line
+                    .x_for_index(utf16_to_byte(&self.line.text, offset))
+        };
+        let (start, end) = (x_at(range.start), x_at(range.end));
+        let min_x = self.bounds.origin.x;
+        let max_x = self.bounds.right();
+        let left = start.min(end).clamp(min_x, (max_x - px(1.0)).max(min_x));
+        let right = end.max(start).max(left + px(1.0)).min(max_x);
+        Bounds::new(
+            point(left, self.origin.y),
+            size(right - left, self.bounds.size.height),
+        )
+    }
+}
+
+impl DesktopShellView {
+    pub(super) fn sync_search_input(&mut self) {
+        let qs = &mut self.state.quick_search;
+        if qs.open && self.search_input.display_text() != qs.query {
+            qs.query = sanitize_input(&qs.query, false);
+            self.search_input = Utf16ImeBuffer::new(qs.query.clone(), false);
+        }
+    }
+
+    fn search_line(&self, bounds: Bounds<Pixels>, window: &Window) -> SearchLine {
+        let (selection, reversed) = self.search_input.shown_selection();
+        SearchLine::new(
+            self.search_input.display_text().into(),
+            if reversed {
+                selection.start
+            } else {
+                selection.end
+            },
+            bounds,
+            Hsla::default(),
+            window,
+        )
+    }
+
+    pub(crate) fn click_search_input(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.quick_search_focus, cx);
+        if let Some(bounds) = self.state.quick_search.text_bounds {
+            let index = self
+                .search_line(bounds, window)
+                .index_at_x(event.position.x);
+            self.search_input.unmark();
+            self.search_input.move_caret(index, event.modifiers.shift);
+            self.search_input_changed(window, cx);
+        }
+        window.request_virtual_keyboard();
+    }
+
+    fn search_input_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let text = self.search_input.display_text();
+        if text != self.state.quick_search.query {
+            self.state.quick_search.set_query(text);
+            window.notify_text_input_changed(&self.quick_search_focus);
+        }
+        window.notify_text_selection_changed(&self.quick_search_focus);
+        cx.notify();
+    }
+
+    pub(super) fn handle_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let command = modifiers.platform || modifiers.control;
+        if !self.quick_search_focus.is_focused(window) {
+            window.focus(&self.quick_search_focus, cx);
+            return true;
+        }
+        if self.search_input.composing() {
+            if key == "escape" {
+                self.search_input.cancel_preedit();
+                self.search_input_changed(window, cx);
+                return true;
+            }
+            return false;
+        }
+
+        match key {
+            "escape" => self.dismiss_modal(window, cx),
+            "up" | "down" => {
+                let qs = &mut self.state.quick_search;
+                let items = qs.items(&self.state.store);
+                qs.move_selection(if key == "up" { -1 } else { 1 }, items.len());
+                let doc_count = items
+                    .iter()
+                    .take_while(|item| matches!(item, QuickSearchItem::Doc { .. }))
+                    .count();
+                qs.reveal_selection(
+                    doc_count,
+                    modal_size(
+                        window.viewport_size().width.into(),
+                        window.viewport_size().height.into(),
+                        QUICK_SEARCH_HEIGHT,
+                    )
+                    .1,
+                );
+                cx.notify();
+            }
+            "enter" => {
+                self.editor_host.sync_all(&mut self.state.store, cx);
+                let qs = &self.state.quick_search;
+                match qs
+                    .items(&self.state.store)
+                    .into_iter()
+                    .nth(qs.selected_index)
+                {
+                    Some(QuickSearchItem::Doc { doc_id, .. }) => {
+                        self.open_search_result(&doc_id, command, window, cx);
+                    }
+                    Some(QuickSearchItem::Command(cmd)) => self.run_search_command(cmd, window, cx),
+                    None => {}
+                }
+            }
+            "c" | "x" if command => {
+                let selected = self.search_input.selected_text();
+                if !selected.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(selected.to_string()));
+                    if key == "x" {
+                        self.search_input.replace(None, "");
+                        self.search_input_changed(window, cx);
+                    }
+                }
+            }
+            "v" if command => return false,
+            _ => {
+                if self
+                    .search_input
+                    .key(key, modifiers.shift, command)
+                    .is_some()
+                {
+                    self.search_input_changed(window, cx);
+                } else {
+                    return event.keystroke.key_char.is_none() || command;
+                }
+            }
+        }
+        true
+    }
+}
+
+pub(crate) fn search_input_handler(
+    input: &Utf16ImeBuffer,
+    focus: FocusHandle,
+    palette: DesktopPalette,
+    cx: &Context<DesktopShellView>,
+) -> impl IntoElement + use<> {
+    let entity = cx.entity();
+    let shown = input.display_text().into();
+    let (selection, reversed) = input.shown_selection();
+    let caret = if reversed {
+        selection.start
+    } else {
+        selection.end
+    };
+    canvas(
+        move |bounds, window, _| {
+            SearchLine::new(shown, caret, bounds, palette.text_primary, window)
+        },
+        move |bounds, layout, window, cx| {
+            entity.update(cx, |view, _| {
+                view.state.quick_search.text_bounds = Some(bounds);
+            });
+            window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+
+            if !selection.is_empty() {
+                let byte_range = utf16_to_byte(&layout.line.text, selection.start)
+                    ..utf16_to_byte(&layout.line.text, selection.end);
+                for rect in layout.line.selection_rects_for_range(byte_range) {
+                    let origin = point(layout.origin.x + rect.origin.x, bounds.origin.y);
+                    window.paint_quad(fill(
+                        Bounds::new(origin, size(rect.size.width, bounds.size.height)),
+                        palette.accent_soft,
+                    ));
+                }
+            }
+            let _ = layout.line.paint(
+                layout.origin,
+                bounds.size.height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            if selection.is_empty() {
+                window.paint_quad(fill(layout.bounds_for_range(caret..caret), palette.accent));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+impl ui::EntityInputHandler for DesktopShellView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let (text, range) = self.search_input.text_for_range(range);
+        *adjusted_range = Some(range);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let (range, reversed) = self.search_input.shown_selection();
+        Some(UTF16Selection { range, reversed })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.search_input.marked_range()
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.quick_search.open {
+            self.search_input.unmark();
+            self.search_input_changed(window, cx);
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.quick_search.open {
+            self.search_input.replace(range, text);
+            self.search_input_changed(window, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.quick_search.open {
+            self.search_input.mark(range, text, selection);
+            self.search_input_changed(window, cx);
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        self.state.quick_search.open.then(|| {
+            self.search_line(bounds, window)
+                .bounds_for_range(range_utf16)
+        })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let bounds = self.state.quick_search.text_bounds?;
+        (self.state.quick_search.open && bounds.contains(&point))
+            .then(|| self.search_line(bounds, window).index_at_x(point.x))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use ui::{
+        AnyWindowHandle, AppContext, Application, ApplicationHandle, HeadlessPlatform,
+        HeadlessWindow, Keystroke, PlatformInputHandler, PlatformWindow, WindowBounds,
+        WindowHandle, WindowOptions,
+    };
+    use ui_tokens::ThemeMode;
+
+    use super::*;
+    use crate::{DesktopAppState, register_desktop_fonts};
+
+    struct TestShell {
+        app: ApplicationHandle,
+        handle: WindowHandle<DesktopShellView>,
+        window: HeadlessWindow,
+        platform: Rc<HeadlessPlatform>,
+    }
+
+    impl TestShell {
+        fn new(width: u32, height: u32) -> Self {
+            let platform = HeadlessPlatform::new(width, height, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+            let handle = app.update(|cx| {
+                register_desktop_fonts(cx).expect("desktop fonts");
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(width as f32), px(height as f32)),
+                        ))),
+                        ..WindowOptions::default()
+                    },
+                    |_, cx| {
+                        cx.new(|cx| {
+                            let state =
+                                DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                            DesktopShellView::new(state, cx)
+                        })
+                    },
+                )
+                .expect("desktop window")
+            });
+            let window = platform
+                .windows()
+                .into_iter()
+                .next()
+                .expect("headless window");
+            let shell = Self {
+                app,
+                handle,
+                window,
+                platform,
+            };
+            shell.frame();
+            shell
+        }
+
+        fn frame(&self) {
+            self.window.request_frame();
+            self.platform.run_until_parked();
+        }
+
+        fn shell<T>(
+            &self,
+            f: impl FnOnce(&mut DesktopShellView, &mut Window, &mut Context<DesktopShellView>) -> T,
+        ) -> T {
+            self.app
+                .update(|cx| self.handle.update(cx, f).expect("desktop view"))
+        }
+
+        fn click(&self, id: &str) {
+            let pos = self.shell(|_, window, _| {
+                let b = window.frame_snapshot().elements[id].bounds;
+                point(px(b.x + b.width * 0.5), px(b.y + b.height * 0.5))
+            });
+            self.window.simulate_click(pos);
+            self.frame();
+        }
+
+        fn key(&self, key: &'static str) {
+            self.app.update(|cx| {
+                AnyWindowHandle::from(self.handle)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(Keystroke::parse(key).expect("key"), cx);
+                    })
+                    .expect("desktop window");
+            });
+            self.frame();
+        }
+
+        fn input<T>(&self, f: impl FnOnce(&mut PlatformInputHandler) -> T) -> T {
+            let mut window = self.window.clone();
+            let mut handler = window.take_input_handler().expect("search input handler");
+            let out = f(&mut handler);
+            window.set_input_handler(handler);
+            self.frame();
+            out
+        }
+
+        fn active_document_update(&self) -> Vec<u8> {
+            self.shell(|shell, _, cx| {
+                let pane = shell.state.split.active();
+                let doc_id = pane.active_route().doc_id().expect("open document");
+                shell
+                    .editor_host()
+                    .pane_entity(pane.id)
+                    .expect("mounted editor")
+                    .read(cx)
+                    .document()
+                    .workspace
+                    .page(doc_id)
+                    .expect("editor session")
+                    .encode_update_v1()
+                    .expect("document update")
+            })
+        }
+    }
+
+    #[test]
+    fn quick_search_hit_testing_and_ime_bounds_follow_the_shaped_utf16_line() {
+        let app = TestShell::new(1100, 780);
+        app.click("desktop.sidebar.quick_search");
+
+        for (text, offsets) in [("ab中文cd", [0, 2, 3, 4, 6]), ("ab🚀cd", [0, 2, 4, 5, 6])] {
+            app.input(|handler| handler.replace_text_in_range(Some(0..6), text));
+            app.input(|handler| {
+                let mut previous_x = None;
+                for offset in offsets {
+                    let b = handler
+                        .bounds_for_range(offset..offset)
+                        .expect("caret bounds");
+                    assert!(previous_x.is_none_or(|x| b.origin.x > x));
+                    assert_eq!(handler.character_index_for_point(b.origin), Some(offset));
+                    previous_x = Some(b.origin.x);
+                }
+                let start = handler.bounds_for_range(0..0).expect("first caret");
+                let end = handler.bounds_for_range(4..4).expect("fourth caret");
+                let range = handler.bounds_for_range(0..4).expect("range bounds");
+                assert_eq!(range.origin, start.origin);
+                assert_eq!(range.right(), end.origin.x);
+                assert_eq!(range.size.height, end.size.height);
+                assert_eq!(
+                    handler
+                        .character_index_for_point(point(start.origin.x, start.origin.y - px(1.0))),
+                    None
+                );
+                if text.contains('🚀') {
+                    assert_eq!(
+                        handler.bounds_for_range(3..3),
+                        handler.bounds_for_range(2..2)
+                    );
+                }
+            });
+        }
+
+        app.input(|handler| handler.replace_text_in_range(Some(0..6), "ab中文cd"));
+        let middle = app.input(|handler| handler.bounds_for_range(3..3).expect("CJK caret"));
+        app.window.simulate_click(middle.center());
+        app.input(|handler| {
+            assert_eq!(
+                handler.selected_text_range(false).expect("selection").range,
+                3..3
+            );
+            handler.replace_text_in_range(None, "X");
+        });
+        app.shell(|shell, _, _| assert_eq!(shell.state.quick_search.query, "ab中X文cd"));
+    }
+
+    #[test]
+    fn quick_search_preedit_and_commit_leave_the_active_crdt_unchanged() {
+        let app = TestShell::new(1100, 780);
+        let before = app.active_document_update();
+        app.click("desktop.sidebar.quick_search");
+        app.input(|handler| handler.replace_and_mark_text_in_range(None, "中文", Some(1..1)));
+        app.shell(|shell, _, _| {
+            assert_eq!(shell.search_input.text(), "");
+            assert_eq!(shell.state.quick_search.query, "中文");
+        });
+        assert_eq!(app.active_document_update(), before);
+        app.input(|handler| handler.unmark_text());
+        app.shell(|shell, _, _| assert_eq!(shell.search_input.text(), "中文"));
+        assert_eq!(app.active_document_update(), before);
+    }
+
+    #[test]
+    fn quick_search_copy_and_cut_only_change_the_clipboard_with_a_selection() {
+        let app = TestShell::new(1100, 780);
+        app.click("desktop.sidebar.quick_search");
+        for modifier in ["ctrl", "cmd"] {
+            app.input(|handler| handler.replace_text_in_range(None, "sea"));
+            app.shell(|_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string("prior".into())));
+            let (copy, cut) = if modifier == "ctrl" {
+                ("ctrl-c", "ctrl-x")
+            } else {
+                ("cmd-c", "cmd-x")
+            };
+            app.key(copy);
+            app.key(cut);
+            app.shell(|shell, _, cx| {
+                assert_eq!(shell.state.quick_search.query, "sea");
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("prior")
+                );
+            });
+            app.key("ctrl-a");
+            app.key(copy);
+            app.shell(|shell, _, cx| {
+                assert_eq!(shell.state.quick_search.query, "sea");
+                assert_eq!(shell.search_input.shown_selection().0, 0..3);
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("sea")
+                );
+                cx.write_to_clipboard(ClipboardItem::new_string("prior".into()));
+            });
+            app.key(cut);
+            app.shell(|shell, _, cx| {
+                assert!(shell.state.quick_search.query.is_empty());
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some("sea")
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn narrow_quick_search_preserves_the_drawer_on_cancel_and_closes_it_on_navigation() {
+        for confirm in ["enter", "click"] {
+            let app = TestShell::new(390, 844);
+            app.click("desktop.topbar.sidebar_toggle");
+
+            for cancel in ["escape", "backdrop"] {
+                app.click("desktop.sidebar.quick_search");
+                if cancel == "escape" {
+                    app.key("escape");
+                } else {
+                    app.window.simulate_click(point(px(8.0), px(80.0)));
+                    app.frame();
+                }
+                app.shell(|shell, _, _| {
+                    assert!(!shell.state.quick_search.open);
+                    assert!(shell.state.sidebar.open);
+                });
+            }
+
+            app.click("desktop.sidebar.quick_search");
+            app.input(|handler| handler.replace_text_in_range(None, "syn"));
+            if confirm == "enter" {
+                app.key("enter");
+            } else {
+                app.click("desktop.qs.doc.doc-sync");
+            }
+            app.shell(|shell, window, _| {
+                assert_eq!(
+                    shell.state.split.active().active_route().doc_id(),
+                    Some("doc-sync")
+                );
+                assert!(!shell.state.quick_search.open);
+                assert!(!shell.state.sidebar.open);
+                assert!(
+                    !window
+                        .frame_snapshot()
+                        .elements
+                        .contains_key("desktop.sidebar.backdrop")
+                );
+            });
+        }
+    }
+}

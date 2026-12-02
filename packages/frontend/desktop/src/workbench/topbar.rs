@@ -8,7 +8,8 @@ use ui::{
 use crate::{
     CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette,
     EDGELESS_ICON_SVG, INFO_ICON_SVG, PEEK_ICON_SVG, SIDEBAR_TOGGLE_SVG, SPLIT_ICON_SVG,
-    STAR_FILLED_SVG, STAR_ICON_SVG, split_view::DocViewMode,
+    STAR_FILLED_SVG, STAR_ICON_SVG, TRASH_ICON_SVG,
+    split_view::{DesktopRoute, DocViewMode},
 };
 
 use super::DesktopShellView;
@@ -22,6 +23,8 @@ pub(super) fn render_topbar(
     can_back: bool,
     can_fwd: bool,
     is_readonly_sqlite: bool,
+    is_live_doc: bool,
+    compact: bool,
     is_split: bool,
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
@@ -36,7 +39,9 @@ pub(super) fn render_topbar(
         .justify_between()
         .w_full()
         .h(px(48.0))
-        .px(px(14.0))
+        .px(px(if compact { 8.0 } else { 14.0 }))
+        .gap(px(if compact { 4.0 } else { 8.0 }))
+        .overflow_hidden()
         .flex_shrink(0.0)
         .bg(palette.bg_canvas)
         .border_b_1()
@@ -46,7 +51,9 @@ pub(super) fn render_topbar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(if compact { 2.0 } else { 8.0 }))
+                .flex_1()
+                .min_w_0()
                 .child(icon_btn(
                     "desktop.topbar.sidebar_toggle",
                     SIDEBAR_TOGGLE_SVG,
@@ -80,12 +87,14 @@ pub(super) fn render_topbar(
                 .child(
                     div()
                         .pl(px(4.0))
+                        .min_w_0()
+                        .text_ellipsis()
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(active_title.to_string()),
                 )
-                .when_some(active_doc_id.clone(), |el, doc_id| {
+                .when_some(active_doc_id.clone().filter(|_| !compact), |el, doc_id| {
                     let fav_btn = div()
                         .id("desktop.topbar.favorite")
                         .w(px(28.0))
@@ -119,7 +128,7 @@ pub(super) fn render_topbar(
                         }))
                     })
                 })
-                .when(is_readonly_sqlite, |el| {
+                .when(is_readonly_sqlite && !compact, |el| {
                     el.child(crate::pane_render::render_readonly_sqlite_badge(palette))
                 }),
         )
@@ -135,13 +144,14 @@ pub(super) fn render_topbar(
                 .flex_row()
                 .items_center()
                 .p(px(3.0))
+                .flex_shrink(0.0)
                 .gap(px(2.0))
                 .rounded(px(9.0))
                 .bg(palette.bg_pill)
                 .child(mode_pill(
                     "desktop.topbar.mode.page",
                     DOC_ICON_SVG,
-                    "Page",
+                    (!compact).then_some("Page"),
                     active_mode == DocViewMode::Page,
                     DocViewMode::Page,
                     palette,
@@ -150,7 +160,7 @@ pub(super) fn render_topbar(
                 .child(mode_pill(
                     "desktop.topbar.mode.edgeless",
                     EDGELESS_ICON_SVG,
-                    "Edgeless",
+                    (!compact).then_some("Edgeless"),
                     active_mode == DocViewMode::Edgeless,
                     DocViewMode::Edgeless,
                     palette,
@@ -163,12 +173,50 @@ pub(super) fn render_topbar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(if compact { 2.0 } else { 6.0 }))
+                .flex_shrink(0.0)
+                .when_some(
+                    active_doc_id.filter(|_| is_live_doc && !is_readonly_sqlite),
+                    |el, id| {
+                        el.child(
+                            div()
+                                .id("desktop.topbar.move_to_trash")
+                                .snapshot(
+                                    "desktop.topbar.move_to_trash",
+                                    Some("desktop.workbench.topbar"),
+                                )
+                                .h(px(28.0))
+                                .px(px(6.0))
+                                .gap(px(4.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .hover(move |s| s.bg(palette.bg_active))
+                                .focus_visible(move |s| s.bg(palette.bg_active))
+                                .text_color(palette.text_secondary)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.sync_editors(cx);
+                                    if this.state.trash_doc(&id) {
+                                        this.state.navigate_active_pane(DesktopRoute::Trash);
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(svg().data(TRASH_ICON_SVG).w(px(16.0)).h(px(16.0)))
+                                .when(!compact, |el| {
+                                    el.child(div().text_size(px(12.0)).child("Move to Trash"))
+                                }),
+                        )
+                    },
+                )
                 .child(
                     div()
                         .id("desktop.topbar.peek_ref")
                         .h(px(28.0))
-                        .px(px(9.0))
+                        .px(px(if compact { 6.0 } else { 9.0 }))
                         .rounded(px(7.0))
                         .bg(palette.bg_pill)
                         .flex()
@@ -190,14 +238,14 @@ pub(super) fn render_topbar(
                                 .h(px(14.0))
                                 .text_color(palette.text_secondary),
                         )
-                        .child("Peek"),
+                        .when(!compact, |el| el.child("Peek")),
                 )
                 .child(
                     div()
                         .id("desktop.topbar.split_btn")
                         .snapshot("desktop.topbar.split_btn", Some("desktop.workbench.topbar"))
                         .h(px(28.0))
-                        .px(px(9.0))
+                        .px(px(if compact { 6.0 } else { 9.0 }))
                         .rounded(px(7.0))
                         .bg(if is_split {
                             palette.accent_soft
@@ -238,7 +286,9 @@ pub(super) fn render_topbar(
                                     palette.text_secondary
                                 }),
                         )
-                        .child(if is_split { "Split On" } else { "Split" }),
+                        .when(!compact, |el| {
+                            el.child(if is_split { "Split On" } else { "Split" })
+                        }),
                 )
                 .child(icon_btn(
                     "desktop.topbar.inspector_toggle",
@@ -264,8 +314,10 @@ fn icon_btn(
 ) -> ui::Stateful<ui::Div> {
     div()
         .id(id)
+        .snapshot(id, Some("desktop.workbench.topbar"))
         .w(px(28.0))
         .h(px(28.0))
+        .flex_shrink(0.0)
         .rounded(px(6.0))
         .flex()
         .items_center()
@@ -287,7 +339,7 @@ fn icon_btn(
 fn mode_pill(
     id: &'static str,
     icon: &'static [u8],
-    label: &'static str,
+    label: Option<&'static str>,
     active: bool,
     mode: DocViewMode,
     palette: DesktopPalette,
@@ -296,7 +348,7 @@ fn mode_pill(
     div()
         .id(id)
         .h(px(26.0))
-        .px(px(10.0))
+        .px(px(if label.is_some() { 10.0 } else { 6.0 }))
         .rounded(px(6.0))
         .bg(if active {
             palette.bg_elevated
@@ -333,5 +385,5 @@ fn mode_pill(
                     palette.text_muted
                 }),
         )
-        .child(label)
+        .children(label)
 }

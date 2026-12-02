@@ -1,0 +1,377 @@
+use ui::{
+    ClickEvent, Context, CursorStyle, DispatchPhase, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px, svg,
+};
+
+use crate::{
+    CLOSE_ICON_SVG, DesktopFlexExt, DesktopModal, DesktopPalette, quick_search::QuickCommandId,
+};
+
+use super::DesktopShellView;
+
+impl DesktopShellView {
+    fn focus_modal(&mut self, focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_return_focus.is_none() {
+            self.modal_return_focus = window
+                .focused(cx)
+                .or_else(|| Some(self.focus_handle.clone()));
+        }
+        window.focus(focus, cx);
+    }
+
+    pub(super) fn update_shell_focus(
+        &mut self,
+        modal: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(focus) = modal {
+            self.focus_modal(&focus, window, cx);
+        } else if let Some(restore) = self.modal_return_focus.take() {
+            window.focus(&restore, cx);
+        } else if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.open_quick_search();
+        self.sync_search_input();
+        self.focus_modal(&self.quick_search_focus.clone(), window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.open_settings();
+        self.focus_modal(&self.settings_focus.clone(), window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.quick_search.close();
+        self.state.close_modal();
+        self.update_shell_focus(None, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_search_result(
+        &mut self,
+        doc_id: &str,
+        split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if split {
+            self.state.open_doc_in_split(doc_id);
+        } else {
+            self.state.open_doc_in_active_pane(doc_id);
+        }
+        self.finish_search(true, window, cx);
+    }
+
+    pub(crate) fn run_search_command(
+        &mut self,
+        command: QuickCommandId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use affine_store::directory::DocMode;
+
+        let navigated = match command {
+            QuickCommandId::NewPage => !self.state.create_new_doc(DocMode::Page).is_empty(),
+            QuickCommandId::NewEdgeless => !self.state.create_new_doc(DocMode::Edgeless).is_empty(),
+            QuickCommandId::OpenTodayJournal => !self.state.open_today_journal().is_empty(),
+            QuickCommandId::ToggleTheme
+            | QuickCommandId::ToggleSidebar
+            | QuickCommandId::SplitView => {
+                self.state.execute_quick_command(command);
+                command == QuickCommandId::SplitView
+            }
+        };
+        self.finish_search(navigated, window, cx);
+    }
+
+    fn finish_search(&mut self, close_drawer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if close_drawer && self.docked_sidebar_open.is_some() {
+            self.state.sidebar.open = false;
+        }
+        self.modal_return_focus = Some(self.focus_handle.clone());
+        self.dismiss_modal(window, cx);
+    }
+
+    pub(super) fn capture_modal_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.quick_search.open {
+            if self.handle_search_key(event, window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        } else if matches!(self.state.modal, Some(DesktopModal::Settings)) {
+            if event.keystroke.key == "escape" {
+                self.dismiss_modal(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        } else if self.docked_sidebar_open.is_some()
+            && self.state.sidebar.open
+            && event.keystroke.key == "escape"
+        {
+            self.state.sidebar.open = false;
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.quick_search.open {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if self.state.peek_view.is_open() {
+            if key == "escape" {
+                self.state.peek_view.close();
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
+        let modifiers = event.keystroke.modifiers;
+        if !(modifiers.platform || modifiers.control) || modifiers.alt {
+            return;
+        }
+        let command = match (key, modifiers.shift) {
+            ("n", false) => QuickCommandId::NewPage,
+            ("n", true) => QuickCommandId::NewEdgeless,
+            ("l", true) => QuickCommandId::ToggleTheme,
+            ("j", false) => QuickCommandId::OpenTodayJournal,
+            ("/", false) => QuickCommandId::ToggleSidebar,
+            ("\\", false) => QuickCommandId::SplitView,
+            ("k", false) => {
+                self.open_search(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            ("[" | "]", false) => {
+                let pane = self.state.split.active_mut();
+                if key == "[" {
+                    pane.go_back();
+                } else {
+                    pane.go_forward();
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            _ => return,
+        };
+        self.editor_host.sync_all(&mut self.state.store, cx);
+        self.state.execute_quick_command(command);
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+pub(crate) fn modal_size(viewport_w: f32, viewport_h: f32, height: f32) -> (f32, f32) {
+    (
+        (viewport_w - 32.0).clamp(0.0, 640.0),
+        (viewport_h - 32.0).clamp(0.0, height),
+    )
+}
+
+pub(crate) fn backdrop(
+    id: &'static str,
+    palette: DesktopPalette,
+    dismiss: impl Fn(&ClickEvent, &mut Window, &mut ui::App) + 'static,
+) -> ui::Stateful<ui::Div> {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .h_full()
+        .snapshot(id, Some("desktop.shell.root"))
+        .occlude()
+        .bg(palette.scrim)
+        .on_click(dismiss)
+}
+
+pub(super) fn close_tab_button(
+    pane: usize,
+    tab: usize,
+    palette: DesktopPalette,
+    cx: &mut Context<DesktopShellView>,
+) -> impl IntoElement + use<> {
+    let id = format!("desktop.pane.{pane}.tab.{tab}.close");
+    div()
+        .id(ui::SharedString::from(id.clone()))
+        .snapshot(id, Some("desktop.workbench"))
+        .w(px(24.0))
+        .h(px(24.0))
+        .flex_shrink(0.0)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .tab_index(0)
+        .hover(move |s| s.bg(palette.bg_active))
+        .focus_visible(move |s| s.bg(palette.bg_active))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.editor_host.sync_all(&mut this.state.store, cx);
+            if let Some(pane) = this.state.split.panes.get_mut(pane)
+                && pane.close_tab(tab)
+            {
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }
+        }))
+        .child(
+            svg()
+                .data(CLOSE_ICON_SVG)
+                .w(px(12.0))
+                .h(px(12.0))
+                .text_color(palette.text_muted),
+        )
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ResizeTarget {
+    Sidebar,
+    Split(f32),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ResizeDrag {
+    target: ResizeTarget,
+    pointer_x: f32,
+    start: f32,
+}
+
+impl ResizeDrag {
+    fn apply(self, position: f32, shell: &mut DesktopShellView) {
+        let delta = position - self.pointer_x;
+        match self.target {
+            ResizeTarget::Sidebar => shell.state.sidebar.set_width(self.start + delta),
+            ResizeTarget::Split(width) => shell
+                .state
+                .split
+                .set_split_ratio(self.start + delta / width),
+        }
+    }
+}
+
+pub(super) fn resize_handle(
+    target: ResizeTarget,
+    x: f32,
+    top: f32,
+    palette: DesktopPalette,
+    cx: &mut Context<DesktopShellView>,
+) -> impl IntoElement + use<> {
+    let id = match target {
+        ResizeTarget::Sidebar => "desktop.sidebar.resize",
+        ResizeTarget::Split(_) => "desktop.split.resize",
+    };
+    div()
+        .id(id)
+        .snapshot(id, Some("desktop.shell.root"))
+        .absolute()
+        .top(px(top))
+        .bottom(px(0.0))
+        .left(px((x - 4.0).max(0.0)))
+        .w(px(8.0))
+        .occlude()
+        .cursor(CursorStyle::ResizeColumn)
+        .hover(move |style| style.bg(palette.accent_soft))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &ui::MouseDownEvent, _, cx| {
+                let start = match target {
+                    ResizeTarget::Sidebar => x,
+                    ResizeTarget::Split(_) => this.state.split.split_ratio,
+                };
+                this.resize = Some(ResizeDrag {
+                    target,
+                    pointer_x: event.position.x.into(),
+                    start,
+                });
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+}
+
+pub(super) fn resize_capture(
+    active: bool,
+    cx: &Context<DesktopShellView>,
+) -> impl IntoElement + use<> {
+    let on_move = cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+        if let Some(drag) = this.resize {
+            if event.pressed_button == Some(MouseButton::Left) {
+                drag.apply(event.position.x.into(), this);
+            } else {
+                this.resize = None;
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }
+    });
+    let on_up = cx.listener(|this, event: &MouseUpEvent, _, cx| {
+        if let Some(drag) = this.resize.take() {
+            drag.apply(event.position.x.into(), this);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    });
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .h_full()
+        .children(active.then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .h_full()
+                .occlude()
+                .cursor(CursorStyle::ResizeColumn)
+        }))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            on_move(event, window, cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                            on_up(event, window, cx);
+                        }
+                    });
+                },
+            )
+            .absolute(),
+        )
+}
