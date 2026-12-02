@@ -780,6 +780,39 @@ jobs:
       - name: Install JS dependencies
         run: yarn install --immutable
 
+      - name: Warm Chromium binary into OS page cache
+        run: |
+          CHROME_WARM_BIN=${CHROME_PATH:-${CHROME_BIN:-}}
+          if [ -z "$CHROME_WARM_BIN" ]; then
+            wrapper=
+            for bin in /usr/bin/google-chrome-stable /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
+              [ -e "$bin" ] || continue
+              if [ "$(head -c 2 "$bin" 2>/dev/null)" = '#!' ]; then
+                wrapper=${wrapper:-$bin}
+              else
+                CHROME_WARM_BIN=$bin
+                break
+              fi
+            done
+            if [ -z "$CHROME_WARM_BIN" ] && [ -d "$HOME/.cache/ms-playwright" ]; then
+              CHROME_WARM_BIN=$(find "$HOME/.cache/ms-playwright" -name chrome -type f -print -quit)
+            fi
+            CHROME_WARM_BIN=${CHROME_WARM_BIN:-$wrapper}
+          fi
+          if [ -z "$CHROME_WARM_BIN" ] || [ ! -e "$CHROME_WARM_BIN" ]; then
+            echo "warning: skipping Chromium warm-up (no binary found)" >&2
+            exit 0
+          fi
+          WARM_PROFILE=$(mktemp -d "${TMPDIR:-/tmp}/np-chrome-warm.XXXXXX")
+          trap 'rm -rf "$WARM_PROFILE"' EXIT
+          status=0
+          timeout --kill-after=2s 20s "$CHROME_WARM_BIN" --headless=new --no-sandbox --disable-gpu --disable-dbus --disable-dev-shm-usage --user-data-dir="$WARM_PROFILE" --dump-dom about:blank >/dev/null || status=$?
+          rm -rf "$WARM_PROFILE"
+          trap - EXIT
+          if [ "$status" -ne 0 ]; then
+            echo "warning: Chromium warm-up exited with status $status; continuing to test harness" >&2
+          fi
+
       - name: Test Web host behavior in Chromium
         run: node --test --test-concurrency=1 packages/frontend/hosts/web/tests/*.browser.mjs
 

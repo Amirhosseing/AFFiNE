@@ -234,6 +234,39 @@ jobs:
           node hosts/web/scripts/stage-preview-workers.mjs /tmp/preview-wasm dev-local
           node hosts/web/scripts/verify-preview-workers-e2e.mjs
 
+      - name: Warm Chromium binary into OS page cache
+        run: |
+          CHROME_WARM_BIN=${CHROME_PATH:-${CHROME_BIN:-}}
+          if [ -z "$CHROME_WARM_BIN" ]; then
+            wrapper=
+            for bin in /usr/bin/google-chrome-stable /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
+              [ -e "$bin" ] || continue
+              if [ "$(head -c 2 "$bin" 2>/dev/null)" = '#!' ]; then
+                wrapper=${wrapper:-$bin}
+              else
+                CHROME_WARM_BIN=$bin
+                break
+              fi
+            done
+            if [ -z "$CHROME_WARM_BIN" ] && [ -d "$HOME/.cache/ms-playwright" ]; then
+              CHROME_WARM_BIN=$(find "$HOME/.cache/ms-playwright" -name chrome -type f -print -quit)
+            fi
+            CHROME_WARM_BIN=${CHROME_WARM_BIN:-$wrapper}
+          fi
+          if [ -z "$CHROME_WARM_BIN" ] || [ ! -e "$CHROME_WARM_BIN" ]; then
+            echo "warning: skipping Chromium warm-up (no binary found)" >&2
+            exit 0
+          fi
+          WARM_PROFILE=$(mktemp -d "${TMPDIR:-/tmp}/np-chrome-warm.XXXXXX")
+          trap 'rm -rf "$WARM_PROFILE"' EXIT
+          status=0
+          timeout --kill-after=2s 20s "$CHROME_WARM_BIN" --headless=new --no-sandbox --disable-gpu --disable-dbus --disable-dev-shm-usage --user-data-dir="$WARM_PROFILE" --dump-dom about:blank >/dev/null || status=$?
+          rm -rf "$WARM_PROFILE"
+          trap - EXIT
+          if [ "$status" -ne 0 ]; then
+            echo "warning: Chromium warm-up exited with status $status; continuing to test harness" >&2
+          fi
+
       - name: Verify real-browser IndexedDB storage and V1 Yjs extraction
         run: node hosts/web/scripts/verify-idb-real-browser.mjs
 
@@ -327,6 +360,32 @@ jobs:
             /tmp/android-apk/AffineAndroidHost-debug.apk.sha256
           if-no-files-found: error
 
+  ios-device-check:
+    name: iOS Device SDK Check (ui & affine-ios-host)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with iOS device target
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/frontend -> target
+          key: np-mobile-ios-device-v1
+
+      - name: Check affine-ios-host and ui for iOS device target
+        working-directory: packages/frontend
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: cargo check --locked -p ui -p affine-ios-host --target aarch64-apple-ios
+
   ios-host:
     name: iOS Thin Host (Rust staticlib & Swift Simulator Link)
     runs-on: macos-15
@@ -335,27 +394,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain with iOS targets
+      - name: Install Rust toolchain with iOS Simulator target
         uses: dtolnay/rust-toolchain@1.98.1
         with:
-          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+          targets: aarch64-apple-ios-sim
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/frontend -> target
-          key: np-mobile-ios-host-v4
-          shared-key: np-mobile-ios-host-v4
-          add-rust-environment-hash-key: false
-          cache-on-failure: true
+          key: np-mobile-ios-host-v5
 
-      - name: Build affine-ios-host staticlib and check device targets
+      - name: Build affine-ios-host staticlib for iOS Simulator
         working-directory: packages/frontend
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_INCREMENTAL: '0'
         run: |
-          cargo check --locked --config 'profile.dev.package."*".opt-level=0' -p ui -p affine-ios-host --target aarch64-apple-ios
           cargo build --locked -p affine-ios-host --target aarch64-apple-ios-sim
           test -s target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a
           IOS_LIB_BYTES=$(stat -f '%z' target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a)
@@ -447,7 +502,18 @@ jobs:
           SIM_UDID=$(cat /tmp/sim_udid)
           echo "Running iOS smoke tests on Simulator UDID: $SIM_UDID"
           xcrun simctl bootstatus "$SIM_UDID" -b
-          xcrun simctl spawn "$SIM_UDID" /tmp/IosHostS3SmokeTest
+          if xcrun simctl spawn "$SIM_UDID" /tmp/IosHostS3SmokeTest; then
+            :
+          else
+            rc=$?
+            echo "::warning::IosHostS3SmokeTest exited with status $rc; collecting last 2m Simulator WebKit logs" >&2
+            perl -e 'alarm 15; exec @ARGV' -- xcrun simctl spawn "$SIM_UDID" log show \
+              --last 2m \
+              --style compact \
+              --predicate 'subsystem BEGINSWITH "com.apple.WebKit" OR process CONTAINS "WebContent" OR process CONTAINS "Networking" OR process CONTAINS "IosHostS3SmokeTest"' \
+              2>&1 | tail -n 200 >&2 || true
+            exit "$rc"
+          fi
 
       - name: Shutdown iOS Simulator
         if: always() && env.SIM_UDID != ''

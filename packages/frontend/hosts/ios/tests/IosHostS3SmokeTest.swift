@@ -6,10 +6,29 @@ import SQLite3
 import UIKit
 import WebKit
 
+/// Monotonic smoke clock. Each log line shows the time since the first line
+/// and the time since the previous line, then flushes stdout.
+nonisolated(unsafe) private var smokeClockStart: TimeInterval?
+nonisolated(unsafe) private var smokeClockLast: TimeInterval = 0
+
+func smokeLog(_ message: String) {
+  let now = ProcessInfo.processInfo.systemUptime
+  let start = smokeClockStart ?? now
+  if smokeClockStart == nil {
+    smokeClockStart = now
+    smokeClockLast = now
+  }
+  let sinceStartMs = Int(((now - start) * 1000).rounded())
+  let elapsedMs = Int(((now - smokeClockLast) * 1000).rounded())
+  smokeClockLast = now
+  print("[t=\(sinceStartMs)ms elapsed_ms=\(elapsedMs)] \(message)")
+  fflush(stdout)
+}
+
 func requireS3(_ condition: Bool, _ message: String) {
   if !condition {
     fputs("FAIL: \(message)\n", stderr)
-    fflush(stdout)
+    smokeLog("FAIL: \(message)")
     fflush(stderr)
     _exit(1)
   }
@@ -100,20 +119,26 @@ struct IosHostS3SmokeTest {
   @MainActor
   private static func runSmokeTests() async {
     do {
+      smokeLog("START [1/7]: PDFKit geometry and guards")
       try testPdfKitFourPageGeometryAndGuards()
+      smokeLog("START [2/7]: touch ownership and readonly positions")
       testTouchOwnershipPartitionAndReadonlyDocPositions()
+      smokeLog("START [3/7]: keyboard avoidance")
       testKeyboardAvoidancePerFrameSlideOverAndBackgroundResume()
+      smokeLog("START [4/7]: haptics bridge")
       testHapticsBridgeDispatchAndBoundedHistory()
+      smokeLog("START [5/7]: MetalHostViewController end to end")
       testMetalHostViewControllerEndToEndTextSelectionDragCopyAndMenu()
+      smokeLog("START [6/7]: native GPU editor mount and IME")
       try await testS6NativeEditorMountImeAndStageOneReadonly()
+      smokeLog("START [7/7]: WKWebView and SQLite upgrade drill")
       try await test0275SameSignatureWebViewAndSqliteUpgradeRollbackDrill()
-      print("ALL 7 SWIFT+RUST IOS HOST SMOKE TESTS PASSED")
-      fflush(stdout)
+      smokeLog("ALL 7 SWIFT+RUST IOS HOST SMOKE TESTS PASSED")
       fflush(stderr)
       _exit(0)
     } catch {
       fputs("UNHANDLED ERROR: \(error)\n", stderr)
-      fflush(stdout)
+      smokeLog("UNHANDLED ERROR: \(error)")
       fflush(stderr)
       _exit(1)
     }
@@ -292,7 +317,7 @@ struct IosHostS3SmokeTest {
     requireS3(errCode == 0 && bufBlue.len == 20 * 20 * 4 && bufBlue.ptr != nil, "ABA blue render failed")
     assertColor(pixelAt(Data(bytes: bufBlue.ptr!, count: bufBlue.len), width: 20, x: 10, y: 10), r: false, g: false, b: true, "ABA PDF B blue")
     requireS3(bridge.openDocumentCount == 0, "stateless pdf_render must leave zero retained documents")
-    print("PASS [1/5]: PDFKit 4-page geometry, URL/overflow guards, explicit handle lifecycle, and ABA isolation passed")
+    smokeLog("PASS [1/7]: PDFKit 4-page geometry, URL/overflow guards, explicit handle lifecycle, and ABA isolation passed")
   }
 
   /// 2. Single-owner `UITextInteractionDelegate` touch partition & side-effect-free document `UITextPosition` model.
@@ -344,7 +369,7 @@ struct IosHostS3SmokeTest {
         && vc.textHostView.compare(laterPos, to: earlierPos) == .orderedDescending,
       "AffineTextPosition.compare must order cross-block positions monotonically"
     )
-    print("PASS [2/6]: UITextInteractionDelegate touch partition & side-effect-free document UITextPosition model passed")
+    smokeLog("PASS [2/7]: UITextInteractionDelegate touch partition & side-effect-free document UITextPosition model passed")
   }
 
   /// 3. KeyboardAvoidanceCoordinator: ui::WindowInsets contract, slide-over overlap_w guard, and background resume timestamp.
@@ -406,7 +431,7 @@ struct IosHostS3SmokeTest {
       firstFrameAfterResume.ime_bottom > 10.0 && firstFrameAfterResume.ime_bottom < 280.0,
       "first frame after background resume must ease smoothly, got \(firstFrameAfterResume.ime_bottom)"
     )
-    print("PASS [3/5]: KeyboardAvoidanceCoordinator WindowInsets contract, slide-over overlap_w guard, and background resume timestamp passed")
+    smokeLog("PASS [3/7]: KeyboardAvoidanceCoordinator WindowInsets contract, slide-over overlap_w guard, and background resume timestamp passed")
   }
 
   /// 4. HapticsBridge: all 7 patterns dispatch + bounded recordedPatterns ring buffer.
@@ -437,7 +462,7 @@ struct IosHostS3SmokeTest {
       bridge.dispatchedPatterns.count == HapticsBridge.maxRecordedPatterns,
       "dispatchedPatterns must stay bounded at \(HapticsBridge.maxRecordedPatterns), got \(bridge.dispatchedPatterns.count)"
     )
-    print("PASS [4/5]: HapticsBridge dispatched all 7 patterns and enforced bounded history cap (64)")
+    smokeLog("PASS [4/7]: HapticsBridge dispatched all 7 patterns and enforced bounded history cap (64)")
   }
 
   /// 5. End-to-end MetalHostViewController: system UITextInteraction mounted (zero SelectionOverlayView
@@ -735,7 +760,7 @@ struct IosHostS3SmokeTest {
       )
     }
 
-    print("PASS [5/5]: MetalHostViewController E2E UITextInteraction, document drag, multi-MIME clipboard, readonly mask, BiDi, soft-wrap, and keyboard scroll passed")
+    smokeLog("PASS [5/7]: MetalHostViewController E2E UITextInteraction, document drag, multi-MIME clipboard, readonly mask, BiDi, soft-wrap, and keyboard scroll passed")
   }
 
   /// 6. S6 native GPU PlaygroundView mount: zero HostTextPreviewView, live CAMetalLayer,
@@ -1525,7 +1550,7 @@ struct IosHostS3SmokeTest {
       "Restoring light theme must flip overrideUserInterfaceStyle back to .light"
     )
 
-    print("PASS [6/7]: iOS native GPU editor mount, safe-area alignment, H-S1/H-S2 IME, block split/merge, UITextInteraction selection, empty-tail tap keyboard raise, native islands, and T1 readonly passed")
+    smokeLog("PASS [6/7]: iOS native GPU editor mount, safe-area alignment, H-S1/H-S2 IME, block split/merge, UITextInteraction selection, empty-tail tap keyboard raise, native islands, and T1 readonly passed")
   }
 
   /// 7. Real WKWebView + real `<Documents>/workspaces/workspace/local/<spaceId>.db` 0.27.5
@@ -1677,8 +1702,7 @@ struct IosHostS3SmokeTest {
     defer { probeHostWindow.isHidden = true }
 
     func reportWebViewStep(_ step: String) {
-      print("iOS smoke [7/7]: \(step)")
-      fflush(stdout)
+      smokeLog("iOS smoke [7/7]: \(step)")
     }
 
     // 1b) Deterministic fail-closed probe timeout test (0ms wall-clock via injected timeoutScheduler):
@@ -1798,6 +1822,6 @@ struct IosHostS3SmokeTest {
     )
     verifyCoord.closeAll()
 
-    print("PASS [7/7]: 0.27.5 real WKWebView + in-place SQLite same-signature upgrade & rollback readback drill passed")
+    smokeLog("PASS [7/7]: 0.27.5 real WKWebView + in-place SQLite same-signature upgrade & rollback readback drill passed")
   }
 }
