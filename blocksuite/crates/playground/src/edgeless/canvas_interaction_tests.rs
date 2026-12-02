@@ -433,6 +433,7 @@ fn group_title_and_intersecting_empty_frame_select_without_capturing_filled_fram
     })
     .unwrap();
     assert_ne!(idle, pill_pixels());
+    save_evidence(&app, win, "r30-group-hover.png");
     app.update(|cx| {
         win.update(cx, |v, w, cx| {
             v.on_edgeless_left_down(&press(pos, 1), w, cx);
@@ -441,6 +442,8 @@ fn group_title_and_intersecting_empty_frame_select_without_capturing_filled_fram
         })
     })
     .unwrap();
+    frame(&app, win, &hw);
+    save_evidence(&app, win, "r30-group-selected.png");
 }
 
 #[test]
@@ -747,5 +750,263 @@ fn synced_docs_external_embeds_and_attachments_dispatch_their_card_actions() {
             })
         })
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod quick_connect_and_highlight {
+    use super::*;
+
+    #[test]
+    fn rotated_quick_connect_click_binds_both_ports_and_starts_label_edit() {
+        use crate::edgeless::{auto_complete_arrow_center, find_surface_element};
+        use blocksuite_playground_doc::read::SurfaceElementKind;
+
+        for dir in [
+            QuickConnectDirection::East,
+            QuickConnectDirection::South,
+            QuickConnectDirection::West,
+            QuickConnectDirection::North,
+        ] {
+            let (platform, app, win, hw) = start_edgeless_toolbar_view();
+            app.update(|cx| {
+                win.update(cx, |v, _, cx| {
+                    let commit = v
+                        .page_mut()
+                        .unwrap()
+                        .structural_edit(300, |page| {
+                            page.add_surface_element(
+                                "surf",
+                                "rotated",
+                                "b3",
+                                SurfaceElementSpec::Shape {
+                                    shape_type: "rect".into(),
+                                    xywh: "[2400,1800,140,100]".into(),
+                                    seed: 19,
+                                    filled: true,
+                                    text: Some("Source".into()),
+                                },
+                                300,
+                            )?;
+                            page.set_surface_element_field(
+                                "surf",
+                                "rotated",
+                                "rotate",
+                                y_octo::SessionValue::Any(y_octo::Any::Integer(45)),
+                                300,
+                            )?;
+                            Ok(())
+                        })
+                        .unwrap()
+                        .unwrap();
+                    v.did_edgeless_doc_commit(commit, cx);
+                    v.set_edgeless_camera(2070.0, 1540.0, 1.0, cx);
+                })
+            })
+            .unwrap();
+            frame(&app, win, &hw);
+            let center = app
+                .update(|cx| {
+                    win.update(cx, |v, w, cx| {
+                        let hit = pointer(v, w, (2470.0, 1850.0));
+                        v.on_edgeless_pointer_move(
+                            &ui::MouseMoveEvent {
+                                position: hit,
+                                pressed_button: None,
+                                modifiers: Default::default(),
+                            },
+                            w,
+                            cx,
+                        );
+                        hit
+                    })
+                })
+                .unwrap();
+            frame(&app, win, &hw);
+            if dir == QuickConnectDirection::East {
+                save_evidence(&app, win, "r30-rotated-hover.png");
+            }
+            app.update(|cx| {
+                win.update(cx, |v, w, cx| {
+                    assert_eq!(
+                        v.edgeless
+                            .authoring
+                            .hit_test_world(2470.0, 1850.0, 1.0)
+                            .unwrap()
+                            .id,
+                        "rotated"
+                    );
+                    v.on_edgeless_pointer_move(
+                        &ui::MouseMoveEvent {
+                            position: point(center.x, px(-1.0)),
+                            pressed_button: None,
+                            modifiers: Default::default(),
+                        },
+                        w,
+                        cx,
+                    );
+                    assert!(v.edgeless.authoring.hovered_item.is_none());
+                    v.edgeless_set_selection(["rotated".into()], cx);
+                })
+            })
+            .unwrap();
+            frame(&app, win, &hw);
+            let arrow = app
+                .update(|cx| {
+                    win.update(cx, |v, w, _| {
+                        let (x, y) = auto_complete_arrow_center(
+                            v.edgeless.authoring.single_selected().unwrap(),
+                            dir,
+                            v.edgeless.camera,
+                            v.canvas_rect(w).0,
+                        );
+                        point(px(x), px(y))
+                    })
+                })
+                .unwrap();
+            hw.simulate_click(arrow);
+            platform.run_until_parked();
+            frame(&app, win, &hw);
+            if dir == QuickConnectDirection::East {
+                save_evidence(&app, win, "r30-rotated-quick-connect.png");
+            }
+            let (clone_id, conn_id) = app
+                .update(|cx| {
+                    win.update(cx, |v, _, _| {
+                        let source = v
+                            .edgeless
+                            .authoring
+                            .painted_items
+                            .iter()
+                            .find(|i| i.id == "rotated")
+                            .unwrap();
+                        let cloned = v.edgeless.authoring.single_selected().unwrap();
+                        let snapshot = v.snapshot.as_deref().unwrap();
+                        let (_, clone_element) =
+                            find_surface_element(snapshot, &cloned.id).unwrap();
+                        let SurfaceElementKind::Shape(shape) = &clone_element.kind else {
+                            panic!("Expected a shape");
+                        };
+                        assert_eq!(clone_element.rotate, 45.0, "{dir:?}");
+                        assert!(shape.filled);
+                        assert_eq!(shape.xywh[2..], [140.0, 100.0]);
+                        let (sx, sy) = source.rect.center();
+                        let (tx, ty) = cloned.rect.center();
+                        let (dx, dy) = dir.unit_vec();
+                        let (nx, ny) = crate::edgeless::rotate_point_around(dx, dy, 0.0, 0.0, 45.0);
+                        let distance = if dx != 0.0 { 240.0 } else { 200.0 };
+                        assert!((tx - sx - nx * distance).abs() < 0.02);
+                        assert!((ty - sy - ny * distance).abs() < 0.02);
+
+                        let connector = v
+                            .edgeless
+                            .authoring
+                            .painted_items
+                            .iter()
+                            .find_map(|item| {
+                                let (_, element) = find_surface_element(snapshot, &item.id)?;
+                                let SurfaceElementKind::Connector(connector) = &element.kind else {
+                                    return None;
+                                };
+                                (connector.target.id.as_deref() == Some(cloned.id.as_str()))
+                                    .then_some((item, connector))
+                            })
+                            .unwrap();
+                        let (item, connector) = connector;
+                        assert_eq!(connector.source.id.as_deref(), Some("rotated"));
+                        assert_eq!(connector.source.position, Some(dir.source_port()));
+                        assert_eq!(connector.target.position, Some(dir.target_port()));
+                        let assert_point = |a: (f32, f32), b: (f32, f32)| {
+                            assert!((a.0 - b.0).hypot(a.1 - b.1) < 0.02, "{a:?} != {b:?}");
+                        };
+                        assert_point(item.polyline[0], dir.source_world_anchor(source.rect, 45.0));
+                        let opposite = QuickConnectDirection::ALL[(dir as usize + 2) % 4];
+                        assert_point(
+                            *item.polyline.last().unwrap(),
+                            opposite.source_world_anchor(cloned.rect, 45.0),
+                        );
+                        let start = item.polyline[0];
+                        for (x, y) in &item.polyline {
+                            let across = (x - start.0) * ny - (y - start.1) * nx;
+                            assert!(across.abs() < 0.02, "{dir:?}: {x}, {y}");
+                        }
+                        assert_eq!(
+                            v.edgeless
+                                .authoring
+                                .label_editor()
+                                .unwrap()
+                                .target
+                                .item_id(),
+                            cloned.id
+                        );
+                        (cloned.id.clone(), item.id.clone())
+                    })
+                })
+                .unwrap();
+            use crate::edgeless::edgeless_canvas_media_tests::keystroke;
+            keystroke(&app, win, &hw, &platform, "escape", Default::default());
+            let command = ui::Modifiers {
+                platform: true,
+                control: true,
+                ..Default::default()
+            };
+            keystroke(&app, win, &hw, &platform, "z", command);
+            app.update(|cx| {
+                win.update(cx, |v, _, _| {
+                    let snapshot = v.snapshot.as_deref().unwrap();
+                    assert!(find_surface_element(snapshot, "rotated").is_some());
+                    assert!(find_surface_element(snapshot, &clone_id).is_none());
+                    assert!(find_surface_element(snapshot, &conn_id).is_none());
+                })
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn shape_and_connector_highlight_swatches_write_and_clear_the_background_mark() {
+        use crate::edgeless::{edgeless_canvas_media_tests::click, find_surface_element};
+        use crate::overlays::{HighlightColor, marks_in_range};
+        use blocksuite_playground_doc::read::SurfaceElementKind;
+
+        let (platform, app, win, hw) = start_edgeless_toolbar_view();
+        for id in ["shape-a", "conn-1"] {
+            app.update(|cx| {
+                win.update(cx, |v, w, cx| {
+                    assert!(v.edgeless_begin_inline_edit(id, w, cx));
+                    v.edgeless_label_input(w, cx, |editor| editor.select(0..3));
+                })
+            })
+            .unwrap();
+            for color in [HighlightColor::Yellow, HighlightColor::Default] {
+                click(&app, win, &hw, &platform, "edgeless.label_format.highlight");
+                click(
+                    &app,
+                    win,
+                    &hw,
+                    &platform,
+                    &format!(
+                        "edgeless.label_format.highlight_menu.background.{}",
+                        color.id()
+                    ),
+                );
+                app.update(|cx| {
+                    win.update(cx, |v, _, _| {
+                        let snapshot = v.snapshot.as_deref().unwrap();
+                        let text = match &find_surface_element(snapshot, id).unwrap().1.kind {
+                            SurfaceElementKind::Shape(shape) => &shape.text,
+                            SurfaceElementKind::Connector(connector) => &connector.text,
+                            _ => panic!("Expected a label"),
+                        };
+                        assert_eq!(
+                            marks_in_range(text, 0, 3).background.as_deref(),
+                            color.bg_css_var()
+                        );
+                        assert!(marks_in_range(text, 3, 4).background.is_none());
+                    })
+                })
+                .unwrap();
+            }
+        }
     }
 }

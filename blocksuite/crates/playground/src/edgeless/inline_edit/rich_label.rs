@@ -3,7 +3,7 @@ use ui::{Bounds, Context, Pixels, Window, point, prelude::*, px, size};
 
 use y_octo::{Any, TextAttributes};
 
-use crate::overlays::{FormatAction, marks_in_range};
+use crate::overlays::{FormatAction, HighlightColor, marks_in_range};
 
 use super::link_field::LabelLinkField;
 use super::{
@@ -24,6 +24,39 @@ pub(in crate::edgeless) fn label_format_shortcut(key: &str, shift: bool) -> Opti
 }
 
 impl PlaygroundView {
+    pub(in crate::edgeless) fn edgeless_edit_quick_connect_label(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((surface_id, element)) = self
+            .snapshot
+            .as_deref()
+            .and_then(|snapshot| find_surface_element(snapshot, id))
+        else {
+            return;
+        };
+        let SurfaceElementKind::Shape(shape) = &element.kind else {
+            return;
+        };
+        let [x, y, w, h] = shape.xywh.map(|value| value as f32);
+        let mut editor = EdgelessLabelEditor::new(
+            LabelTarget::Shape {
+                surface_id: surface_id.to_string(),
+                id: id.to_string(),
+            },
+            String::new(),
+            super::WorldRect::new(x, y, w, h),
+            element.rotate as f32,
+            true,
+        )
+        .with_shape_style(super::shape_label_style(shape));
+        self.edgeless_install_label_toolbar(&mut editor, cx);
+        self.edgeless.authoring.inline_edit = Some(super::EdgelessInlineEdit::Label(editor));
+        self.edgeless_update_label_anchors();
+        cx.notify();
+    }
+
     pub(super) fn edgeless_label_text(&self, target: &LabelTarget) -> Option<&RichText> {
         let snapshot = self.snapshot.as_deref()?;
         let id = target.item_id();
@@ -125,7 +158,7 @@ impl PlaygroundView {
         let focus_target = editor.target.clone();
         editor.set_format_action(
             self.is_touch_host(),
-            move |action, window, cx| {
+            move |action, color, window, cx| {
                 let _ = view.update(cx, |view, cx| {
                     if view
                         .edgeless
@@ -133,7 +166,11 @@ impl PlaygroundView {
                         .label_editor()
                         .is_some_and(|editor| editor.target.item_id() == id)
                     {
-                        view.edgeless_format_label(action, window, cx);
+                        if let Some(color) = color {
+                            view.edgeless_set_label_highlight(color, window, cx);
+                        } else {
+                            view.edgeless_format_label(action, window, cx);
+                        }
                     }
                 });
             },
@@ -221,6 +258,17 @@ impl PlaygroundView {
         if range.is_empty() {
             return true;
         }
+        if let Some(editor) = self.edgeless.authoring.label_editor_mut() {
+            if action == FormatAction::Highlight {
+                editor.toggle_highlight_menu();
+                cx.notify();
+                return true;
+            }
+            editor.close_highlight_menu();
+        }
+        let Some(editor) = self.edgeless.authoring.label_editor() else {
+            return false;
+        };
         let Some(text) = self.edgeless_label_text(&editor.target) else {
             return false;
         };
@@ -294,6 +342,26 @@ impl PlaygroundView {
         }
         self.edgeless_apply_label_format(attrs, window, cx);
         true
+    }
+
+    pub(in crate::edgeless) fn edgeless_set_label_highlight(
+        &mut self,
+        color: HighlightColor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.edgeless.authoring.label_editor_mut() else {
+            return;
+        };
+        if editor.composing() || editor.input.selection.is_empty() {
+            return;
+        }
+        editor.close_highlight_menu();
+        let background = color
+            .bg_css_var()
+            .map_or(Any::Null, |token| Any::String(token.into()));
+        self.edgeless_apply_label_format([("background".into(), background)].into(), window, cx);
+        cx.notify();
     }
 
     fn edgeless_apply_label_format(

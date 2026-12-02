@@ -70,7 +70,21 @@ pub fn build_edgeless_authoring_overlay(
         );
     }
 
-    // 1. Selection box + 8 resize handles + rotation handle + connector handles + Edgeless gfx drag handle.
+    if let Some(item) = authoring.hovered_outline_item() {
+        let title = (item.kind == SpatialItemKind::Group)
+            .then_some(item.title_pill_rect)
+            .flatten();
+        elements.push(paint_outline(
+            camera,
+            item.rect,
+            item.rotate_deg,
+            title,
+            &item.polyline,
+            1.0,
+            brand,
+        ));
+    }
+
     if let Some(sel_box) = authoring.selection_world_box() {
         let tl = camera.world_to_screen(point(px(sel_box.x), px(sel_box.y)), vp_origin);
         let br =
@@ -97,70 +111,48 @@ pub fn build_edgeless_authoring_overlay(
             .filter(|r| r.abs() > 1e-3)
             .unwrap_or(0.0);
 
-        let is_single_connector = authoring
-            .single_selected()
-            .is_some_and(|s| s.kind == SpatialItemKind::Connector);
+        let is_single_connector = single.is_some_and(|s| s.kind == SpatialItemKind::Connector);
         let hide_selection_box = is_single_connector
             || authoring
                 .label_editor()
                 .is_some_and(|ed| matches!(ed.target, super::LabelTarget::Connector { .. }));
         let visible_box =
             x0 >= 0.0 && y0 >= 0.0 && x0 + w <= viewport_width && y0 + h <= viewport_height;
-        if hide_selection_box {
-            // Suppress connector selection box while editing its label inline.
-        } else if rot_deg.abs() > 1e-3 {
-            let c0 = rotate_point_around(x0, y0, mx, my, rot_deg);
-            let c1 = rotate_point_around(x1, y0, mx, my, rot_deg);
-            let c2 = rotate_point_around(x1, y1, mx, my, rot_deg);
-            let c3 = rotate_point_around(x0, y1, mx, my, rot_deg);
-            elements.push(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let ox = f32::from(bounds.origin.x);
-                        let oy = f32::from(bounds.origin.y);
-                        let mut pb = PathBuilder::stroke(px(2.0));
-                        pb.move_to(point(px(ox + c0.0), px(oy + c0.1)));
-                        pb.line_to(point(px(ox + c1.0), px(oy + c1.1)));
-                        pb.line_to(point(px(ox + c2.0), px(oy + c2.1)));
-                        pb.line_to(point(px(ox + c3.0), px(oy + c3.1)));
-                        pb.line_to(point(px(ox + c0.0), px(oy + c0.1)));
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, brand);
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0()
-                .into_any_element(),
-            );
-            if visible_box {
-                elements.extend(ui::harness::snapshot_children(|boxes| {
-                    boxes.push(
-                        div()
-                            .absolute()
-                            .left(px(x0))
-                            .top(px(y0))
-                            .w(px(w))
-                            .h(px(h))
-                            .snapshot("edgeless.selection_box", Some(EDGELESS_VIEWPORT_ID))
-                            .into_any_element(),
-                    );
-                }));
+        let title = single
+            .filter(|item| item.kind == SpatialItemKind::Group)
+            .and_then(|item| item.title_pill_rect);
+        if !hide_selection_box {
+            let painted_outline = rot_deg.abs() > 1e-3 || title.is_some();
+            if painted_outline {
+                elements.push(paint_outline(
+                    camera,
+                    sel_box,
+                    rot_deg,
+                    title,
+                    &[],
+                    2.0,
+                    brand,
+                ));
             }
-        } else {
             let mut box_el = div()
                 .absolute()
                 .left(px(x0))
                 .top(px(y0))
                 .w(px(w))
                 .h(px(h))
-                .border_color(brand)
-                .border_2();
+                .when(!painted_outline, |el| el.border_color(brand).border_2());
             if visible_box {
                 box_el = box_el.snapshot("edgeless.selection_box", Some(EDGELESS_VIEWPORT_ID));
             }
-            elements.push(box_el.into_any_element());
+            if painted_outline {
+                elements.extend(ui::harness::snapshot_children(|boxes| {
+                    if visible_box {
+                        boxes.push(box_el.into_any_element());
+                    }
+                }));
+            } else {
+                elements.push(box_el.into_any_element());
+            }
         }
 
         if authoring.inline_edit.is_none() && !authoring.selection_is_locked() {
@@ -413,7 +405,6 @@ pub fn build_edgeless_authoring_overlay(
         }
     }
 
-    // 1b. DragSelection intermediate visuals: target Frame 2px brand highlight + 1px Snap Guidelines.
     if let Some(EdgelessGesture::DragSelection {
         start_world,
         current_world,
@@ -501,7 +492,6 @@ pub fn build_edgeless_authoring_overlay(
         }
     }
 
-    // 2. Active gesture previews (marquee, shape/frame/note creation, connector routing, freehand stroke).
     match &authoring.gesture {
         Some(EdgelessGesture::Marquee {
             start_world,
@@ -709,7 +699,6 @@ pub fn build_edgeless_authoring_overlay(
         _ => {}
     }
 
-    // 3. Inline label editor overlay (Shape / Connector / SurfaceText / Frame title).
     if let Some(editor) = authoring.label_editor()
         && let Some(el) = build_inline_label_editor_overlay(
             editor,
@@ -751,4 +740,60 @@ fn build_creation_rect_preview(
         .border_color(brand)
         .rounded(px(4.0))
         .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_outline(
+    camera: EdgelessCamera,
+    rect: super::WorldRect,
+    rotation: f32,
+    title: Option<super::WorldRect>,
+    polyline: &[(f32, f32)],
+    width: f32,
+    color: Hsla,
+) -> AnyElement {
+    let project = |(x, y)| camera.world_to_screen(point(px(x), px(y)), point(px(0.), px(0.)));
+    let (cx, cy) = rect.center();
+    let x = rect.x;
+    let right = rect.right();
+    let y = rect.y;
+    let bottom = rect.bottom();
+    let points: Vec<_> = if polyline.len() >= 2 {
+        polyline.iter().copied().map(project).collect()
+    } else {
+        let padding = width / camera.zoom;
+        let (start, end) = title.map_or((x, x), |title| {
+            (
+                (title.right() + padding).clamp(x, right),
+                (title.x - padding).clamp(x, right),
+            )
+        });
+        [
+            (start, y),
+            (right, y),
+            (right, bottom),
+            (x, bottom),
+            (x, y),
+            (end, y),
+        ]
+        .into_iter()
+        .map(|(x, y)| project(rotate_point_around(x, y, cx, cy, rotation)))
+        .collect()
+    };
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut path = PathBuilder::stroke(px(width));
+            path.move_to(points[0] + bounds.origin);
+            for &point in &points[1..] {
+                path.line_to(point + bounds.origin);
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }

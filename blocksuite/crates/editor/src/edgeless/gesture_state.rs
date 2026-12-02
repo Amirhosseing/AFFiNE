@@ -121,3 +121,41 @@ pub struct LiveGeomOverride {
     pub rotate_deg: Option<f32>,
     pub delta: (f32, f32),
 }
+
+impl super::EdgelessAuthoringState {
+    pub fn pick_hover_item(&self, x: f32, y: f32, zoom: f32) -> Option<String> {
+        if let Some(id) = self.hit_mindmap_button(x, y, zoom) {
+            return Some(id);
+        }
+        let mut item = self.hit_test_world(x, y, zoom)?;
+        if item.in_mindmap {
+            return Some(item.id.clone());
+        }
+        for _ in 0..self.painted_items.len() {
+            let parent = item.parent_group_id.as_deref().and_then(|id| {
+                self.painted_items
+                    .iter()
+                    .find(|candidate| candidate.id == id)
+            });
+            let Some(parent) = parent else {
+                return (!self.selection.contains(&item.id)).then(|| item.id.clone());
+            };
+            item = parent;
+        }
+        None
+    }
+
+    pub(super) fn hovered_outline_item(&self) -> Option<&super::SpatialItemInfo> {
+        if self.gesture.is_some()
+            || self.inline_edit.is_some()
+            || self.space_pan
+            || self.tool != super::EdgelessTool::Select
+        {
+            return None;
+        }
+        let id = self.hovered_item.as_deref()?;
+        self.painted_items
+            .iter()
+            .find(|item| item.id == id && !item.in_mindmap && !self.selection.contains(id))
+    }
+}

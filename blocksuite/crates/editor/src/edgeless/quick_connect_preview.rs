@@ -42,8 +42,13 @@ pub fn build_quick_connect_ghost_preview(
     panel_bg: Hsla,
 ) -> Option<AnyElement> {
     let vp_origin = point(px(0.0), px(0.0));
-    let target_world =
-        cloned_shape_world_rect_avoiding(single.rect, dir, &single.id, painted_items);
+    let target_world = cloned_shape_world_rect_avoiding(
+        single.rect,
+        dir,
+        &single.id,
+        single.rotate_deg,
+        painted_items,
+    );
     let tl = camera.world_to_screen(point(px(target_world.x), px(target_world.y)), vp_origin);
     let br = camera.world_to_screen(
         point(px(target_world.right()), px(target_world.bottom())),
@@ -58,16 +63,9 @@ pub fn build_quick_connect_ghost_preview(
     }
 
     let (sx_w, sy_w) = dir.source_world_anchor(single.rect, single.rotate_deg);
-    let (tx_w, ty_w) = match dir {
-        QuickConnectDirection::North => {
-            (target_world.x + target_world.w * 0.5, target_world.bottom())
-        }
-        QuickConnectDirection::East => (target_world.x, target_world.y + target_world.h * 0.5),
-        QuickConnectDirection::South => (target_world.x + target_world.w * 0.5, target_world.y),
-        QuickConnectDirection::West => {
-            (target_world.right(), target_world.y + target_world.h * 0.5)
-        }
-    };
+    let (tx_w, ty_w) = dir
+        .opposite()
+        .source_world_anchor(target_world, single.rotate_deg);
     let s_pt: Point<Pixels> = camera.world_to_screen(point(px(sx_w), px(sy_w)), vp_origin);
     let t_pt: Point<Pixels> = camera.world_to_screen(point(px(tx_w), px(ty_w)), vp_origin);
     let is_note = single.kind == SpatialItemKind::Note;
@@ -107,6 +105,7 @@ pub fn build_quick_connect_ghost_preview(
         .inset_0()
     });
 
+    let rotation = single.rotate_deg;
     let ghost_card = div()
         .absolute()
         .left(px(x))
@@ -121,14 +120,21 @@ pub fn build_quick_connect_ghost_preview(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
-                    window.paint_quad(ui::quad(
-                        Bounds::new(bounds.origin, bounds.size),
-                        Corners::all(px(radius)),
-                        ghost_fill,
-                        Edges::all(px(1.5)),
-                        ghost_border,
-                        BorderStyle::Dashed,
-                    ));
+                    let (cx, cy) = (f32::from(bounds.center().x), f32::from(bounds.center().y));
+                    let transform = ui::TransformationMatrix::unit()
+                        .translate(point(ui::ScaledPixels(cx), ui::ScaledPixels(cy)))
+                        .rotate(ui::radians(rotation.to_radians()))
+                        .translate(point(ui::ScaledPixels(-cx), ui::ScaledPixels(-cy)));
+                    window.with_paint_transformation(transform, |window| {
+                        window.paint_quad(ui::quad(
+                            Bounds::new(bounds.origin, bounds.size),
+                            Corners::all(px(radius)),
+                            ghost_fill,
+                            Edges::all(px(1.5)),
+                            ghost_border,
+                            BorderStyle::Dashed,
+                        ));
+                    });
                 },
             )
             .size_full(),

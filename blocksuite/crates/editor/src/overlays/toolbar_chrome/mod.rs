@@ -415,6 +415,7 @@ pub fn toolbar_icon_button<V: OverlayHost>(
 
 /// Build a shared dropdown menu panel (`padding = 8`, `min-w = 176`, `radius = 8`,
 /// `0.5px` border, `--affine-overlay-shadow`).
+#[inline(always)]
 pub fn toolbar_dropdown_panel(
     id: impl Into<SharedString>,
     rect: FlowRect,
@@ -424,8 +425,20 @@ pub fn toolbar_dropdown_panel(
     snap_parent: &'static str,
     palette: &Palette,
 ) -> Stateful<Div> {
+    toolbar_dropdown_panel_inner(id.into(), rect, progress, interactive, palette)
+        .snapshot(snap_id, Some(snap_parent))
+        .snapshot_focused(interactive)
+}
+
+fn toolbar_dropdown_panel_inner(
+    id: SharedString,
+    rect: FlowRect,
+    progress: f32,
+    interactive: bool,
+    palette: &Palette,
+) -> Stateful<Div> {
     let mut panel = place(rect)
-        .id(id.into())
+        .id(id)
         .flex()
         .flex_col()
         .p(px(TOOLBAR_MENU_PADDING))
@@ -435,9 +448,7 @@ pub fn toolbar_dropdown_panel(
         .border_color(chrome_border_color(palette))
         .shadow(palette.theme.shadows("--affine-overlay-shadow").into())
         .overflow_hidden()
-        .opacity(progress)
-        .snapshot(snap_id, Some(snap_parent))
-        .snapshot_focused(interactive);
+        .opacity(progress);
     if interactive {
         panel = panel
             .occlude()

@@ -3,31 +3,19 @@
 //! drag connects to an existing hovered item or creates a cloned Shape at the drop point.
 
 use blocksuite_playground_doc::{
-    read::{ColorValue, ConnectorMode, ShapeStyle, ShapeType, StrokeStyle, SurfaceElementKind},
+    read::{ConnectorMode, ShapeType, SurfaceElementKind},
     schema::{ConnectorEndpointSpec, SurfaceElementSpec},
     session::PageDocSession,
 };
 use ui::Context;
-use y_octo::{AHashMap, Any, SessionValue};
+use y_octo::{Any, SessionValue};
 
 use crate::PlaygroundView;
 
 use super::{
     QuickConnectDirection, WorldRect, cloned_shape_world_rect_avoiding, find_surface_element,
-    next_index_after, next_spatial_index,
+    next_index_after, next_spatial_index, paste_convert::json_to_any,
 };
-
-fn color_value_to_any(cv: &ColorValue) -> Any {
-    match cv {
-        ColorValue::Single(s) => Any::String(s.clone()),
-        ColorValue::Themed { light, dark } => {
-            let mut m = AHashMap::default();
-            m.insert("light".into(), Any::String(light.clone()));
-            m.insert("dark".into(), Any::String(dark.clone()));
-            Any::Object(Box::new(m))
-        }
-    }
-}
 
 fn shape_type_wire(st: ShapeType) -> &'static str {
     match st {
@@ -35,14 +23,6 @@ fn shape_type_wire(st: ShapeType) -> &'static str {
         ShapeType::Ellipse => "ellipse",
         ShapeType::Diamond => "diamond",
         ShapeType::Triangle => "triangle",
-    }
-}
-
-fn stroke_style_wire(st: StrokeStyle) -> &'static str {
-    match st {
-        StrokeStyle::Solid => "solid",
-        StrokeStyle::Dash => "dash",
-        StrokeStyle::None => "none",
     }
 }
 
@@ -201,6 +181,7 @@ impl PlaygroundView {
             source_item.rect,
             direction,
             source_id,
+            source_item.rotate_deg,
             &self.edgeless.authoring.painted_items,
         );
         let snapshot = self.snapshot.clone()?;
@@ -275,13 +256,20 @@ impl PlaygroundView {
             source_item.rect,
             direction,
             source_id,
+            source_item.rotate_deg,
             &self.edgeless.authoring.painted_items,
         );
+        let mode = if source_item.rotate_deg != 0.0 {
+            ConnectorMode::Curve
+        } else {
+            ConnectorMode::Orthogonal
+        };
         self.edgeless_quick_connect_clone_at(
             source_id,
             source_item.surface_id.as_deref()?,
             direction,
             target_rect,
+            mode,
             cx,
         )
     }
@@ -318,7 +306,9 @@ impl PlaygroundView {
             return;
         }
         if !dragged {
-            let _ = self.edgeless_quick_connect_click(source_id, direction, cx);
+            if let Some((id, _)) = self.edgeless_quick_connect_click(source_id, direction, cx) {
+                self.edgeless_edit_quick_connect_label(&id, cx);
+            }
             return;
         }
         if let Some(tid) = target_id
@@ -381,6 +371,7 @@ impl PlaygroundView {
             source_surface_id,
             direction,
             target_rect,
+            ConnectorMode::Orthogonal,
             cx,
         );
     }
@@ -391,6 +382,7 @@ impl PlaygroundView {
         surface_id: &str,
         direction: QuickConnectDirection,
         target_rect: WorldRect,
+        mode: ConnectorMode,
         cx: &mut Context<Self>,
     ) -> Option<(String, String)> {
         let snapshot = self.snapshot.clone()?;
@@ -399,16 +391,35 @@ impl PlaygroundView {
             return None;
         };
         let shape_type = shape_type_wire(src_shape.shape_type).to_string();
-        let radius = src_shape.radius;
         let filled = src_shape.filled;
-        let fill_color = color_value_to_any(&src_shape.fill_color);
-        let stroke_color = color_value_to_any(&src_shape.stroke_color);
-        let stroke_width = src_shape.stroke_width;
-        let stroke_style = stroke_style_wire(src_shape.stroke_style).to_string();
-        let shape_style = match src_shape.shape_style {
-            ShapeStyle::Scribbled => "Scribbled",
-            ShapeStyle::General => "General",
-        };
+        let rotated = el.rotate != 0.0;
+        let mut style = [
+            "rotate",
+            "fillColor",
+            "strokeColor",
+            "strokeWidth",
+            "strokeStyle",
+            "shapeStyle",
+            "roughness",
+            "shadow",
+            "color",
+            "fontFamily",
+            "fontSize",
+            "fontWeight",
+            "fontStyle",
+            "textAlign",
+            "textHorizontalAlign",
+            "textVerticalAlign",
+            "padding",
+            "textResizing",
+            "maxWidth",
+        ]
+        .into_iter()
+        .filter_map(|key| el.props.get(key).map(|value| (key, json_to_any(value))))
+        .collect::<Vec<_>>();
+        if src_shape.radius != 0.0 {
+            style.push(("radius", Any::Float64(src_shape.radius.into())));
+        }
         let shape_idx = next_spatial_index(&snapshot).ok()?;
         let conn_idx = next_index_after(Some(&shape_idx)).ok()?;
         let cid = self.page()?.client_id();
@@ -418,8 +429,6 @@ impl PlaygroundView {
             ^ (self.edgeless.authoring.next_id_seq as i32 + 19).wrapping_mul(31))
             | 1;
         let conn_seed = shape_seed.wrapping_add(7) | 1;
-        let mode = ConnectorMode::Orthogonal as i32;
-        let _ = direction;
         let sid = surface_id.to_string();
         let src_id = source_id.to_string();
         let new_shape_clone = new_shape_id.clone();
@@ -446,57 +455,30 @@ impl PlaygroundView {
                     },
                     now_ms,
                 )?;
-                page.set_surface_element_field(
-                    &sid,
-                    &new_shape_clone,
-                    "radius",
-                    SessionValue::Any(Any::Float64(radius.into())),
-                    now_ms,
-                )?;
-                page.set_surface_element_field(
-                    &sid,
-                    &new_shape_clone,
-                    "fillColor",
-                    SessionValue::Any(fill_color.clone()),
-                    now_ms,
-                )?;
-                page.set_surface_element_field(
-                    &sid,
-                    &new_shape_clone,
-                    "strokeColor",
-                    SessionValue::Any(stroke_color.clone()),
-                    now_ms,
-                )?;
-                page.set_surface_element_field(
-                    &sid,
-                    &new_shape_clone,
-                    "strokeWidth",
-                    SessionValue::Any(Any::Float64(stroke_width.into())),
-                    now_ms,
-                )?;
-                page.set_surface_element_field(
-                    &sid,
-                    &new_shape_clone,
-                    "strokeStyle",
-                    SessionValue::Any(Any::String(stroke_style.clone())),
-                    now_ms,
-                )?;
-                page.set_surface_element_field(
-                    &sid,
-                    &new_shape_clone,
-                    "shapeStyle",
-                    SessionValue::Any(Any::String(shape_style.into())),
-                    now_ms,
-                )?;
+                for (key, value) in style {
+                    page.set_surface_element_field(
+                        &sid,
+                        &new_shape_clone,
+                        key,
+                        SessionValue::Any(value),
+                        now_ms,
+                    )?;
+                }
                 page.add_surface_element(
                     &sid,
                     new_conn_clone.clone(),
                     &conn_idx,
                     SurfaceElementSpec::Connector {
-                        mode,
+                        mode: mode as i32,
                         seed: conn_seed,
-                        source: ConnectorEndpointSpec::element(src_id.clone(), None),
-                        target: ConnectorEndpointSpec::element(new_shape_clone.clone(), None),
+                        source: ConnectorEndpointSpec::element(
+                            src_id.clone(),
+                            rotated.then(|| direction.source_port()),
+                        ),
+                        target: ConnectorEndpointSpec::element(
+                            new_shape_clone.clone(),
+                            rotated.then(|| direction.target_port()),
+                        ),
                         text: None,
                         label_xywh: None,
                     },

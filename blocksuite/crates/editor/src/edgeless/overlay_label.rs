@@ -8,9 +8,10 @@ use y_octo::{Any, TextDeltaOp};
 use crate::{
     block_flow::FlowRect,
     overlays::{
-        FormatAction, MarkState, Placement, TOOLBAR_CHROME_BTN, TOOLBAR_CHROME_BTN_RADIUS,
-        TOOLBAR_CHROME_HEIGHT, TOOLBAR_CHROME_ICON, TOOLBAR_CHROME_OFFSET, TOOLBAR_CHROME_PX,
-        place_popover, toolbar_chrome_container,
+        FormatAction, HighlightColor, MarkState, Placement, TOOLBAR_CHROME_BTN,
+        TOOLBAR_CHROME_BTN_RADIUS, TOOLBAR_CHROME_HEIGHT, TOOLBAR_CHROME_ICON,
+        TOOLBAR_CHROME_OFFSET, TOOLBAR_CHROME_PX, chrome_border_color, duotone_text_badge,
+        place_popover, toolbar_chrome_container, toolbar_dropdown_panel,
     },
     rich_text::{CaretPosition, RichParagraph, RichParagraphStyle, WrapAffinity},
     theme::{FONT_SANS, IconPaint, Palette, PlaygroundTheme},
@@ -265,6 +266,7 @@ fn format_toolbar(
         (FormatAction::Strike, "StrikeThroughIcon", marks.strike),
         (FormatAction::Code, "CodeIcon", marks.code),
         (FormatAction::Link, "LinkIcon", marks.link.is_some()),
+        (FormatAction::Highlight, "", marks.background.is_some()),
     ];
     let button_size = if toolbar.touch {
         44.0
@@ -272,12 +274,12 @@ fn format_toolbar(
         TOOLBAR_CHROME_BTN
     };
     let max_width = (viewport.w - 16.0).max(1.0);
-    let padding = 2.0 * TOOLBAR_CHROME_PX + 1.0 + 5.0 * GAP;
-    let button_size = button_size.min(((max_width - padding) / 6.0).max(1.0));
+    let padding = 2.0 * TOOLBAR_CHROME_PX + 1.0 + (actions.len() - 1) as f32 * GAP;
+    let button_size = button_size.min(((max_width - padding) / actions.len() as f32).max(1.0));
     let width = if editor.has_link_field() {
         max_width.min(320.0)
     } else {
-        padding + 6.0 * button_size
+        padding + actions.len() as f32 * button_size
     };
     let height = if toolbar.touch {
         46.0
@@ -307,12 +309,24 @@ fn format_toolbar(
         };
         let hover = palette.hover;
         let toolbar = toolbar.clone();
-        let glyph = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, cx| icon.paint(bounds, color, window, cx),
-        )
-        .w(px(TOOLBAR_CHROME_ICON))
-        .h(px(TOOLBAR_CHROME_ICON));
+        let glyph = if action == FormatAction::Highlight {
+            duotone_text_badge(
+                color,
+                marks
+                    .background
+                    .as_deref()
+                    .and_then(|token| palette.theme.css_color(token)),
+                chrome_border_color(palette),
+            )
+        } else {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| icon.paint(bounds, color, window, cx),
+            )
+            .w(px(TOOLBAR_CHROME_ICON))
+            .h(px(TOOLBAR_CHROME_ICON))
+            .into_any_element()
+        };
         row = row.child(
             div()
                 .id(action.id())
@@ -335,7 +349,80 @@ fn format_toolbar(
                 .child(glyph),
         );
     }
-    row.into_any_element()
+    if !editor.highlight_menu_open() {
+        return row.into_any_element();
+    }
+    let menu_width = max_width.min(260.0);
+    let menu_height = if toolbar.touch { 104.0 } else { 80.0 };
+    let menu_rect = place_popover(
+        rect,
+        (menu_width, menu_height),
+        viewport,
+        Placement::BelowStart,
+        4.0,
+        8.0,
+    )
+    .rect;
+    let mut menu = toolbar_dropdown_panel(
+        "edgeless-label-highlight",
+        menu_rect,
+        1.0,
+        true,
+        "edgeless.label_format.highlight_menu",
+        ID,
+        palette,
+    )
+    .child(div().text_size(px(12.0)).child("Background"));
+    for colors in HighlightColor::ALL.chunks(5) {
+        let mut swatches = div().flex().gap(px(3.0));
+        for &color in colors {
+            let token = color.bg_css_var();
+            let active = marks.background.as_deref() == token;
+            let fill = token
+                .and_then(|token| palette.theme.css_color(token))
+                .unwrap_or(palette.panel);
+            let toolbar = toolbar.clone();
+            let ink = palette.text_primary;
+            let border = if active {
+                palette.brand
+            } else {
+                chrome_border_color(palette)
+            };
+            swatches = swatches.child(
+                div()
+                    .id(color.id())
+                    .size(px(if toolbar.touch { 40.0 } else { 25.0 }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .bg(fill)
+                    .border_1()
+                    .border_color(border)
+                    .text_color(ink)
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .snapshot(
+                        format_args!("{ID}.highlight_menu.background.{}", color.id()),
+                        Some("edgeless.label_format.highlight_menu"),
+                    )
+                    .snapshot_text(color.label())
+                    .snapshot_focused(active)
+                    .on_click(move |_, window, cx| {
+                        toolbar.highlight(color, window, cx);
+                        cx.stop_propagation();
+                    })
+                    .child("A"),
+            );
+        }
+        menu = menu.child(swatches);
+    }
+    div()
+        .absolute()
+        .inset_0()
+        .child(row)
+        .child(menu)
+        .into_any_element()
 }
 
 /// Local `(x, y)` origin for the laid-out text inside an open [`EdgelessLabelEditor`] box.

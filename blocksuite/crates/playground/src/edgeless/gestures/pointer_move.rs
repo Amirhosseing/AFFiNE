@@ -2,13 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use ui::{Context, MouseMoveEvent, Window};
+use ui::{Bounds, Context, MouseMoveEvent, Window};
 
 use crate::{PlaygroundView, editor_session::DocumentSelection};
 
 use super::{
-    EdgelessGesture, NOTE_CARD_PADDING, SpatialItemKind, compute_drag_selection_snap_delta,
-    constrain_shift_drag, hit_test_note_slice_gap, normalized_rect, rotate_point_around,
+    EdgelessGesture, EdgelessTool, NOTE_CARD_PADDING, SpatialItemKind,
+    compute_drag_selection_snap_delta, constrain_shift_drag, hit_test_note_slice_gap,
+    normalized_rect, rotate_point_around,
 };
 
 impl PlaygroundView {
@@ -18,6 +19,11 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if (event.pressed_button.is_some() || self.edgeless.authoring.inline_edit.is_some())
+            && self.edgeless.authoring.hovered_item.take().is_some()
+        {
+            cx.notify();
+        }
         // Middle-button pan continues to work as before.
         if let Some(prev) = self.edgeless.drag_pan_anchor {
             let dx = f32::from(event.position.x) - f32::from(prev.x);
@@ -317,25 +323,17 @@ impl PlaygroundView {
                 .edgeless
                 .authoring
                 .point_in_toolbar(event.position, vp_origin);
+        let authoring = &self.edgeless.authoring;
         let hovered = (!over_toolbar
             && !self.is_edgeless_write_readonly()
-            && self.edgeless.authoring.gesture.is_none())
-        .then(|| {
-            self.edgeless
-                .authoring
-                .hit_mindmap_button(wx, wy, zoom)
-                .or_else(|| {
-                    self.edgeless
-                        .authoring
-                        .hit_test_world(wx, wy, zoom)
-                        .filter(|item| {
-                            item.in_mindmap
-                                || item.kind == SpatialItemKind::Group
-                                || item.parent_group_id.is_some()
-                        })
-                        .map(|item| item.id.clone())
-                })
-        })
+            && !self.is_touch_host()
+            && event.pressed_button.is_none()
+            && authoring.gesture.is_none()
+            && authoring.inline_edit.is_none()
+            && authoring.tool == EdgelessTool::Select
+            && !authoring.space_pan
+            && Bounds::new(vp_origin, vp_size).contains(&event.position))
+        .then(|| authoring.pick_hover_item(wx, wy, zoom))
         .flatten();
         if self.edgeless.authoring.hovered_item != hovered {
             self.edgeless.authoring.hovered_item = hovered;

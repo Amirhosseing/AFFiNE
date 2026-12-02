@@ -10,9 +10,9 @@ pub use crate::inline_input::{
 };
 
 use super::WorldRect;
-use crate::overlays::FormatAction;
+use crate::overlays::{FormatAction, HighlightColor};
 
-type FormatCallback = dyn Fn(FormatAction, &mut ui::Window, &mut ui::App);
+type FormatCallback = dyn Fn(FormatAction, Option<HighlightColor>, &mut ui::Window, &mut ui::App);
 type LinkFocusCallback = dyn Fn(Option<ui::EntityId>, &mut ui::Window, &mut ui::App);
 
 #[derive(Clone)]
@@ -30,7 +30,16 @@ impl std::fmt::Debug for LabelToolbar {
 
 impl LabelToolbar {
     pub(super) fn run(&self, action: FormatAction, window: &mut ui::Window, cx: &mut ui::App) {
-        (self.action)(action, window, cx);
+        (self.action)(action, None, window, cx);
+    }
+
+    pub(super) fn highlight(
+        &self,
+        color: HighlightColor,
+        window: &mut ui::Window,
+        cx: &mut ui::App,
+    ) {
+        (self.action)(FormatAction::Highlight, Some(color), window, cx);
     }
 }
 
@@ -140,6 +149,7 @@ pub struct EdgelessLabelEditor {
     pub delta: Vec<TextDeltaOp>,
     pub(super) toolbar: Option<LabelToolbar>,
     link_field: Option<(ui::AnyView, Range<usize>)>,
+    highlight_selection: Option<Range<usize>>,
     pub(super) restore_editor_focus: bool,
     pub world_rect: WorldRect,
     pub min_world_height: f32,
@@ -178,6 +188,7 @@ impl EdgelessLabelEditor {
             delta: Vec::new(),
             toolbar: None,
             link_field: None,
+            highlight_selection: None,
             restore_editor_focus: false,
             world_rect,
             min_world_height: world_rect.h,
@@ -191,7 +202,7 @@ impl EdgelessLabelEditor {
     pub fn set_format_action(
         &mut self,
         touch: bool,
-        action: impl Fn(FormatAction, &mut ui::Window, &mut ui::App) + 'static,
+        action: impl Fn(FormatAction, Option<HighlightColor>, &mut ui::Window, &mut ui::App) + 'static,
         sync_link_focus: impl Fn(Option<ui::EntityId>, &mut ui::Window, &mut ui::App) + 'static,
     ) {
         self.toolbar = Some(LabelToolbar {
@@ -199,6 +210,22 @@ impl EdgelessLabelEditor {
             sync_link_focus: std::rc::Rc::new(sync_link_focus),
             touch,
         });
+    }
+
+    pub fn toggle_highlight_menu(&mut self) {
+        self.highlight_selection = if self.highlight_menu_open() {
+            None
+        } else {
+            Some(self.input.selection.clone())
+        };
+    }
+
+    pub(super) fn highlight_menu_open(&self) -> bool {
+        self.highlight_selection.as_ref() == Some(&self.input.selection)
+    }
+
+    pub fn close_highlight_menu(&mut self) {
+        self.highlight_selection = None;
     }
 
     pub fn open_link_field(&mut self, field: ui::AnyView) {
@@ -215,6 +242,9 @@ impl EdgelessLabelEditor {
     }
 
     pub fn sync_link_field_selection(&mut self) {
+        if !self.highlight_menu_open() {
+            self.close_highlight_menu();
+        }
         if let Some((_, range)) = &self.link_field
             && *range != self.input.selection
         {
@@ -228,6 +258,7 @@ impl EdgelessLabelEditor {
 
     pub fn reconcile_input(&mut self, anchored: AnchoredInlineInput) {
         if self.input.text != anchored.input.text {
+            self.close_highlight_menu();
             self.close_link_field();
         }
         self.anchored = anchored;

@@ -43,6 +43,14 @@ impl PlaygroundView {
         let wx = f32::from(world_pt.x);
         let wy = f32::from(world_pt.y);
 
+        let mindmap_button =
+            self.edgeless
+                .authoring
+                .hit_mindmap_button(wx, wy, self.edgeless.camera.zoom);
+        if self.edgeless.authoring.hovered_item.take().is_some() {
+            cx.notify();
+        }
+
         // Mobile read-only Edgeless mode (`enable_mobile_edgeless_editing == false`), Hand tool,
         // or Space-hold pans smoothly with left/single-finger drag and makes zero CRDT edits.
         if self.edgeless_readonly
@@ -127,11 +135,7 @@ impl PlaygroundView {
 
         match self.edgeless.authoring.tool {
             EdgelessTool::Select => {
-                if let Some(id) =
-                    self.edgeless
-                        .authoring
-                        .hit_mindmap_button(wx, wy, self.edgeless.camera.zoom)
-                {
+                if let Some(id) = mindmap_button {
                     self.edgeless_set_selection([id], cx);
                     self.edgeless_toggle_mindmap_collapse(cx);
                     return;

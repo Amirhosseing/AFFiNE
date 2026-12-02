@@ -38,11 +38,15 @@ impl QuickConnectDirection {
 
     /// Normalized `[0..1, 0..1]` port on the cloned target shape facing back toward the source.
     pub fn target_port(self) -> [f64; 2] {
+        self.opposite().source_port()
+    }
+
+    pub(super) fn opposite(self) -> Self {
         match self {
-            Self::North => [0.5, 1.0],
-            Self::East => [0.0, 0.5],
-            Self::South => [0.5, 0.0],
-            Self::West => [1.0, 0.5],
+            Self::North => Self::South,
+            Self::East => Self::West,
+            Self::South => Self::North,
+            Self::West => Self::East,
         }
     }
 
@@ -123,17 +127,24 @@ pub fn cloned_shape_world_rect_avoiding(
     source_rect: WorldRect,
     dir: QuickConnectDirection,
     source_id: &str,
+    rotation: f32,
     items: &[SpatialItemInfo],
 ) -> WorldRect {
-    let base = cloned_shape_world_rect(source_rect, dir);
+    let mut base = cloned_shape_world_rect(source_rect, dir);
+    let (cx, cy) = source_rect.center();
+    let (bx, by) = base.center();
+    let (x, y) = super::rotate_point_around(bx, by, cx, cy, rotation);
+    base.x += x - bx;
+    base.y += y - by;
     let collides = |cand: WorldRect| {
+        let cand = super::rotated_bounds(cand, rotation);
         items.iter().any(|item| {
             item.id != source_id
                 && !matches!(
                     item.kind,
                     SpatialItemKind::Frame | SpatialItemKind::Group | SpatialItemKind::Connector
                 )
-                && item.rect.intersects(cand)
+                && super::rotated_bounds(item.rect, item.rotate_deg).intersects(cand)
         })
     };
     if !collides(base) {
@@ -153,6 +164,7 @@ pub fn cloned_shape_world_rect_avoiding(
             ],
         };
         for (dx, dy) in offsets {
+            let (dx, dy) = super::rotate_point_around(dx, dy, 0.0, 0.0, rotation);
             let cand = WorldRect::new(base.x + dx, base.y + dy, base.w, base.h);
             if !collides(cand) {
                 return cand;
