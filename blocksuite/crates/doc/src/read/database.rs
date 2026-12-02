@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::Value as JsonValue;
 use y_octo::{Any, SessionReadValue, TypeTarget};
@@ -199,6 +199,45 @@ pub struct DatabaseViewColumn {
 }
 
 impl DatabaseViewColumn {
+    pub(crate) fn project(value: Option<&JsonValue>) -> Vec<Self> {
+        // Merge concurrent entries in the order of their first occurrence.
+        let Some(entries) = value.and_then(JsonValue::as_array) else {
+            return Vec::new();
+        };
+        let mut columns: Vec<Self> = Vec::with_capacity(entries.len());
+        let mut column_indices = HashMap::with_capacity(entries.len());
+        for cobj in entries.iter().filter_map(JsonValue::as_object) {
+            let Some(cid) = cobj.get("id").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let width = cobj
+                .get("width")
+                .and_then(JsonValue::as_f64)
+                .filter(|width| Self::valid_width(*width));
+            let hide = cobj.get("hide").and_then(JsonValue::as_bool);
+            let stat_calc_type = cobj
+                .get("statCalcType")
+                .and_then(JsonValue::as_str)
+                .filter(|text| DatabaseView::nonempty_text(text));
+            let index = *column_indices.entry(cid).or_insert(columns.len());
+            if let Some(existing) = columns.get_mut(index) {
+                existing.width = existing.width.or(width);
+                existing.hide = existing.hide.max(hide);
+                if existing.stat_calc_type.is_none() {
+                    existing.stat_calc_type = stat_calc_type.map(str::to_string);
+                }
+            } else {
+                columns.push(Self {
+                    id: cid.to_string(),
+                    width,
+                    hide,
+                    stat_calc_type: stat_calc_type.map(str::to_string),
+                });
+            }
+        }
+        columns
+    }
+
     pub(crate) fn valid_width(width: f64) -> bool {
         width.is_finite() && width > 0.0
     }
@@ -554,48 +593,7 @@ fn parse_views(value: Option<&JsonValue>) -> Vec<DatabaseView> {
                     .and_then(JsonValue::as_str)
                     .unwrap_or("table"),
             );
-            // Merge concurrent entries in the order of their first occurrence.
-            let entries = obj.get("columns").and_then(JsonValue::as_array);
-            let count = entries.map_or(0, Vec::len);
-            let mut columns: Vec<DatabaseViewColumn> = Vec::with_capacity(count);
-            let mut column_indices: HashMap<&str, usize> = HashMap::with_capacity(count);
-            for cobj in entries
-                .into_iter()
-                .flatten()
-                .filter_map(JsonValue::as_object)
-            {
-                let Some(cid) = cobj.get("id").and_then(JsonValue::as_str) else {
-                    continue;
-                };
-                let width = cobj
-                    .get("width")
-                    .and_then(JsonValue::as_f64)
-                    .filter(|width| DatabaseViewColumn::valid_width(*width));
-                let hide = cobj.get("hide").and_then(JsonValue::as_bool);
-                let stat_calc_type = cobj
-                    .get("statCalcType")
-                    .and_then(JsonValue::as_str)
-                    .filter(|text| DatabaseView::nonempty_text(text));
-                match column_indices.entry(cid) {
-                    Entry::Occupied(entry) => {
-                        let existing = &mut columns[*entry.get()];
-                        existing.width = existing.width.or(width);
-                        existing.hide = existing.hide.max(hide);
-                        if existing.stat_calc_type.is_none() {
-                            existing.stat_calc_type = stat_calc_type.map(str::to_string);
-                        }
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(columns.len());
-                        columns.push(DatabaseViewColumn {
-                            id: cid.to_string(),
-                            width,
-                            hide,
-                            stat_calc_type: stat_calc_type.map(str::to_string),
-                        });
-                    }
-                }
-            }
+            let columns = DatabaseViewColumn::project(obj.get("columns"));
             let filter = obj.get("filter").cloned();
             let sort = obj.get("sort").cloned();
             let group_by = obj

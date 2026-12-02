@@ -112,7 +112,7 @@ pub(super) fn entry_field(
     })
 }
 
-pub(super) fn column_field_matches(
+fn stored_column_field_matches(
     current: Option<&SessionReadValue>,
     field: &str,
     value: &Any,
@@ -167,7 +167,7 @@ pub(super) fn update_keyed_field(
         found = true;
         let current = entry_field(page, &item, field)?;
         let same = if let ("id", SessionValue::Any(value)) = (key_field, value) {
-            column_field_matches(current.as_ref(), field, value)
+            stored_column_field_matches(current.as_ref(), field, value)
         } else {
             field_matches(page, current, value)?
         };

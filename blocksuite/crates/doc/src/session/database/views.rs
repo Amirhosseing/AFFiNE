@@ -12,10 +12,7 @@ use crate::{
 
 use super::{
     PageCommit, PageDocSession, any_to_session_value, ensure_database_block_exists,
-    keyed_entries::{
-        array_items, column_field_matches, entry_field, entry_key, take_keyed_entry,
-        upsert_keyed_field,
-    },
+    keyed_entries::{entry_field, entry_key, take_keyed_entry, upsert_keyed_field},
 };
 
 const MIN_VIEW_COLUMN_WIDTH: f64 = 65.0;
@@ -143,24 +140,30 @@ impl PageDocSession {
         let Some((_, _, view)) = find_view(self, block_id, view_id)? else {
             return Ok(None);
         };
-        let mut found = false;
-        let mut matches = true;
-        if let Some(columns) = entry_field(self, &view, "columns")?
-            && let Some(columns) = array_items(self, columns)?
-        {
-            for entry in columns {
-                if entry_key(self, &entry, "id")?.as_deref() != Some(column_id) {
-                    continue;
-                }
-                found = true;
-                let current = entry_field(self, &entry, field)?;
-                if !column_field_matches(current.as_ref(), field, &value) {
-                    matches = false;
-                    break;
-                }
+        let columns = entry_field(self, &view, "columns")?
+            .map(|columns| self.export_y_value(&columns))
+            .transpose()?;
+        let current = DatabaseViewColumn::project(columns.as_ref())
+            .into_iter()
+            .find(|column| column.id == column_id);
+        let unchanged = match (field, &value) {
+            ("width", Any::Float64(width)) => {
+                current.and_then(|column| column.width) == Some(width.0)
             }
-        }
-        if matches && (found || column_field_matches(None, field, &value)) {
+            ("hide", Any::True | Any::False) => {
+                current.and_then(|column| column.hide).unwrap_or(false)
+                    == matches!(value, Any::True)
+            }
+            ("statCalcType", Any::String(calc)) => {
+                current
+                    .as_ref()
+                    .and_then(|column| column.stat_calc_type.as_deref())
+                    .unwrap_or("none")
+                    == calc
+            }
+            _ => unreachable!("Unsupported database view column field"),
+        };
+        if unchanged {
             return Ok(None);
         }
         self.structural_edit(now_ms, move |page| {
@@ -809,6 +812,114 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_duplicate_column_fields_keep_concurrent_edits() {
+        let (block, view, col) = ("db", "v-table", "c-progress");
+        for (stat_id, width_id) in [(10, 20), (20, 10)] {
+            for (initial_hide, field) in [
+                (None, "statCalcType"),
+                (None, "width"),
+                (None, "hide"),
+                (Some(false), "hide"),
+                (Some(true), "hide"),
+            ] {
+                for noop_id in [10, 20] {
+                    let (mut stat, mut width) = width_and_stat_peers(stat_id, width_id);
+                    if let Some(hidden) = initial_hide {
+                        stat.set_database_view_column_hidden(block, view, col, true, 12)
+                            .unwrap()
+                            .unwrap();
+                        if !hidden {
+                            stat.set_database_view_column_hidden(block, view, col, false, 13)
+                                .unwrap()
+                                .unwrap();
+                        }
+                    }
+                    sync(&mut stat, &mut width);
+                    let before = column(310.0, initial_hide);
+                    assert_eq!(view_columns(&stat), std::slice::from_ref(&before));
+                    assert_eq!(view_columns(&width), std::slice::from_ref(&before));
+
+                    let stored = stat.inner().read_array(&stored_columns(&stat)).unwrap();
+                    let [SessionReadValue::Map(first), SessionReadValue::Map(_)] =
+                        stored.as_slice()
+                    else {
+                        panic!("expected two column maps");
+                    };
+                    assert_eq!(
+                        stat.inner()
+                            .get_map_value(&TypeTarget::Identity(first.clone()), "statCalcType")
+                            .unwrap()
+                            .is_some(),
+                        stat_id < width_id,
+                    );
+
+                    let (mut noop, mut peer) = if noop_id == stat_id {
+                        (stat, width)
+                    } else {
+                        (width, stat)
+                    };
+                    let stack = noop.undo_stack_id();
+                    noop.inner_mut()
+                        .clear_stack_history(stack, true, true)
+                        .unwrap();
+                    let update = noop.encode_update_v1().unwrap();
+                    let revision = noop.revision();
+                    assert!(!noop.can_undo());
+                    let mut expected = before.clone();
+                    let (same, change) = match field {
+                        "statCalcType" => {
+                            expected.stat_calc_type = Some("sum".into());
+                            (
+                                noop.set_database_view_column_stat(block, view, col, "average", 20),
+                                peer.set_database_view_column_stat(block, view, col, "sum", 20),
+                            )
+                        }
+                        "width" => {
+                            expected.width = Some(420.0);
+                            (
+                                noop.set_database_view_column_width(block, view, col, 310.0, 20),
+                                peer.set_database_view_column_width(block, view, col, 420.0, 20),
+                            )
+                        }
+                        "hide" => {
+                            let hidden = initial_hide.unwrap_or(false);
+                            expected.hide = Some(!hidden);
+                            (
+                                noop.set_database_view_column_hidden(block, view, col, hidden, 20),
+                                peer.set_database_view_column_hidden(block, view, col, !hidden, 20),
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        same.unwrap().is_none(),
+                        "{field}, stat client {stat_id}, no-op client {noop_id}, hide {initial_hide:?}",
+                    );
+                    assert_eq!(noop.encode_update_v1().unwrap(), update);
+                    assert_eq!(noop.revision(), revision);
+                    assert!(!noop.can_undo());
+                    assert!(change.unwrap().is_some());
+                    sync(&mut noop, &mut peer);
+
+                    let reopened = replica(&peer, 99);
+                    for page in [&noop, &peer, &reopened] {
+                        assert_eq!(stored_column_count(page), 2);
+                        assert_eq!(view_columns(page), std::slice::from_ref(&expected));
+                        if initial_hide == Some(true) {
+                            for item in page.inner().read_array(&stored_columns(page)).unwrap() {
+                                assert!(!matches!(
+                                    super::entry_field(page, &item, "hide").unwrap(),
+                                    Some(SessionReadValue::Any(Any::True))
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn concurrent_column_width_and_visibility_edits_keep_both_values() {
         for (stat_id, width_id) in [(10, 20), (20, 10)] {
             for stat_resizes in [false, true] {
@@ -889,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn column_visibility_and_reorder_keep_valid_width_and_extension_fields() {
+    fn unchanged_visibility_and_reorder_keep_valid_width_and_extension_fields() {
         for invalid in [
             Any::Integer(0),
             Any::Integer(-1),
@@ -936,9 +1047,11 @@ mod tests {
             let other = page.inner().read_array_at(&arr, 2).unwrap();
             assert_eq!(view_columns(&page)[0], column(310.0, Some(true)));
 
-            page.set_database_view_column_hidden("db", "v-table", "c-progress", true, 20)
-                .unwrap()
-                .unwrap();
+            assert!(
+                page.set_database_view_column_hidden("db", "v-table", "c-progress", true, 20)
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(stored_column_count(&page), 3);
             assert_eq!(view_columns(&page)[0], column(310.0, Some(true)));
             assert_eq!(page.inner().read_array_at(&arr, 2).unwrap(), other);
