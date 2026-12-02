@@ -39,6 +39,7 @@ pub(super) struct PickerPanel<V: OverlayHost> {
     trigger: FlowRect,
     block_id: String,
     current_icon: String,
+    scope: (u64, u64),
     palette: Palette,
     columns: usize,
     tile: f32,
@@ -56,6 +57,7 @@ impl<V: OverlayHost> PickerPanel<V> {
         block_world: FlowRect,
         block_id: String,
         current_icon: String,
+        scope: (u64, u64),
         scene: &OverlayScene<'_>,
         palette: Palette,
         cx: &Context<V>,
@@ -124,6 +126,7 @@ impl<V: OverlayHost> PickerPanel<V> {
             trigger: trigger.translated(scene.pane_origin.x.into(), scene.pane_origin.y.into()),
             block_id,
             current_icon,
+            scope,
             palette,
             columns,
             tile,
@@ -234,6 +237,7 @@ impl<V: OverlayHost> PickerPanel<V> {
         let view = self.view.clone();
         let doc_id = self.doc_id.clone();
         let block_id = self.block_id.clone();
+        let scope @ (generation, open_seq) = self.scope;
         let source = view
             .read_with(cx, |view, _| view.block_url(&doc_id, &block_id))
             .ok();
@@ -241,18 +245,6 @@ impl<V: OverlayHost> PickerPanel<V> {
             "callout-picker-{}",
             source.as_deref().unwrap_or_default()
         ));
-        let dispatch = Rc::new(
-            move |event: &OverlayEvent, window: &mut Window, cx: &mut App| {
-                let _ = view.update(cx, |view, cx| {
-                    if source
-                        .as_ref()
-                        .is_some_and(|source| view.block_url(&doc_id, &block_id) == *source)
-                    {
-                        view.dispatch_overlay(event.clone(), window, cx);
-                    }
-                });
-            },
-        );
         let state = window.use_keyed_state(picker_id.clone(), cx, |window, cx| {
             let previous_focus = window.focused(cx);
             let focus = cx.focus_handle();
@@ -282,6 +274,17 @@ impl<V: OverlayHost> PickerPanel<V> {
                 previous_focus,
             }
         });
+        let action_state = state.clone();
+        let dispatch = Rc::new(
+            move |event: &OverlayEvent, window: &mut Window, cx: &mut App| {
+                let _ = view.update(cx, |view, cx| {
+                    if view.callout_picker_target_is_current(scope, &doc_id, &block_id) {
+                        action_state.update(cx, |state, cx| state.finish(window, cx));
+                        view.dispatch_overlay(event.clone(), window, cx);
+                    }
+                });
+            },
+        );
         let search = state.read(cx);
         let focus = state.read(cx).focus.clone();
         let focused = focus.is_focused(window);
@@ -419,7 +422,6 @@ impl<V: OverlayHost> PickerPanel<V> {
             let selected = self.current_icon == emoji;
             let event = self.select(emoji);
             let item_dispatch = dispatch.clone();
-            let item_state = state.clone();
             let mut item = place(FlowRect::new(x, y, self.tile, self.tile))
                 .id(("callout-emoji", index))
                 .rounded(px(4.0))
@@ -436,7 +438,6 @@ impl<V: OverlayHost> PickerPanel<V> {
                 .font(emoji_font.clone())
                 .text_size(px(if self.tile >= 44.0 { 21.0 } else { 18.0 }))
                 .on_click(move |_, window, cx| {
-                    item_state.update(cx, |state, cx| state.finish(window, cx));
                     item_dispatch(&event, window, cx);
                 })
                 .child(emoji);
@@ -483,7 +484,6 @@ impl<V: OverlayHost> PickerPanel<V> {
 
         let footer_button = |label: &'static str, symbol, snapshot| {
             let dispatch = dispatch.clone();
-            let state = state.clone();
             let event = self.select(symbol);
             div()
                 .id(label)
@@ -501,7 +501,6 @@ impl<V: OverlayHost> PickerPanel<V> {
                 .text_size(px(TYPOGRAPHY.font_xs_px))
                 .text_color(palette.text_secondary)
                 .on_click(move |_, window, cx| {
-                    state.update(cx, |state, cx| state.finish(window, cx));
                     dispatch(&event, window, cx);
                 })
                 .snapshot(snapshot, Some(PICKER_ID))
@@ -549,7 +548,7 @@ impl<V: OverlayHost> PickerPanel<V> {
         let trigger = self.trigger;
         let panel = self.rect;
         place(panel)
-            .id(picker_id)
+            .id(format!("{picker_id}:{generation}:{open_seq}"))
             .track_focus(&focus)
             .block_mouse_except_scroll()
             .on_scroll(move |event, window, cx| {
@@ -569,7 +568,6 @@ impl<V: OverlayHost> PickerPanel<V> {
                 let x = f32::from(event.position.x);
                 let y = f32::from(event.position.y);
                 if !toolbar.contains(x, y) && !trigger.contains(x, y) {
-                    state.update(cx, |state, cx| state.finish(window, cx));
                     outside_dispatch(&OverlayEvent::CloseCalloutIconPicker, window, cx);
                 }
             })
@@ -582,7 +580,6 @@ impl<V: OverlayHost> PickerPanel<V> {
                     _ => None,
                 };
                 if let Some(event) = event_to_send {
-                    keys.update(cx, |state, cx| state.finish(window, cx));
                     key_dispatch(event, window, cx);
                 } else if !keys.update(cx, |state, cx| state.key_down(event, window, cx)) {
                     return;

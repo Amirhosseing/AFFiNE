@@ -296,8 +296,15 @@ fn format_toolbar(
         8.0,
     )
     .rect;
-    let mut row = toolbar_chrome_container("edgeless-label-format", rect, 1.0, true, ID, palette)
-        .gap(px(GAP));
+    let mut row = toolbar_chrome_container(
+        "edgeless-label-format",
+        rect,
+        1.0,
+        true,
+        ui::snap_id!("{}", ID),
+        palette,
+    )
+    .gap(px(GAP));
     if let Some(field) = editor.link_field() {
         return row.child(field.clone()).into_any_element();
     }
@@ -369,7 +376,7 @@ fn format_toolbar(
         menu_rect,
         1.0,
         true,
-        "edgeless.label_format.highlight_menu",
+        ui::snap_id!("edgeless.label_format.highlight_menu"),
         ID,
         palette,
     )

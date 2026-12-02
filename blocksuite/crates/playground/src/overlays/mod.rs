@@ -116,6 +116,24 @@ impl OverlayHost for crate::PlaygroundView {
             && self.code_toolbar_target_is_current(generation, doc_id, block_id)
     }
 
+    fn callout_picker_target_is_current(
+        &self,
+        scope: (u64, u64),
+        doc_id: &str,
+        block_id: &str,
+    ) -> bool {
+        self.overlays.callout_picker_is_current(scope, block_id)
+            && self.snapshot.as_deref().is_some_and(|snapshot| {
+                snapshot.doc_id == doc_id
+                    && snapshot.block(block_id).is_some_and(|block| {
+                        matches!(
+                            block.content,
+                            blocksuite_playground_doc::read::BlockContent::Callout { .. }
+                        )
+                    })
+            })
+    }
+
     fn code_menu_source(
         &self,
         generation: u64,
@@ -3494,6 +3512,82 @@ mod tests {
                     "{scenario}: {action} changed the page",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn callout_picker_ignores_release_after_escape_or_same_workspace_reload() {
+        const BLOCK: &str = "callout";
+        const ITEM: &str = "overlay.callout_icon_picker.item.8";
+        const PICKER: &str = "overlay.callout_icon_picker";
+        let document = || {
+            let mut state = code_gesture_document("workspace-a", "Code");
+            state
+                .workspace
+                .page_mut(HOME_PAGE_ID)
+                .unwrap()
+                .add_block(
+                    BLOCK,
+                    BlockSpec::Callout {
+                        icon: "💡".into(),
+                        background_color: None,
+                    },
+                    Some("note"),
+                    None,
+                    4,
+                )
+                .unwrap();
+            state
+        };
+        let toggle = || OverlayEvent::CalloutAction {
+            block_id: BLOCK.into(),
+            action: CalloutAction::ToggleIconPicker,
+        };
+        for (reload, reopen) in [(false, false), (false, true), (true, true)] {
+            let session = open(1280, 800, PlaygroundTheme::Light);
+            session.view(|view, cx| view.set_document(document(), cx));
+            session.frame();
+            session.overlay(toggle());
+            let item = element(&session.frame(), ITEM).bounds;
+            let (x, y) = (item.x + item.width * 0.5, item.y + item.height * 0.5);
+            let before = session.written();
+            session.press(x, y, 1);
+
+            if reload {
+                session.view(|view, cx| {
+                    view.set_document(document(), cx);
+                    view.overlays.toggle_callout_icon_picker(BLOCK.into());
+                    cx.notify();
+                });
+            } else {
+                session.key("escape");
+                session.view(|view, _| {
+                    assert!(!view.overlays.callout_icon_picker_is_open_for(BLOCK));
+                });
+                if reopen {
+                    session.overlay(toggle());
+                }
+            }
+            if reopen {
+                assert_eq!(element(&session.frame(), ITEM).bounds, item);
+            }
+
+            session.release(x, y);
+            let frame = session.frame();
+            assert_eq!(session.written(), before);
+            assert_eq!(frame.elements.contains_key(PICKER), reopen);
+            if !reopen {
+                session.overlay(toggle());
+            }
+            session.click(&session.frame(), ITEM);
+            session.view(|view, _| {
+                let snapshot = view.page_snapshot().unwrap();
+                let BlockContent::Callout { icon, .. } = &snapshot.block(BLOCK).unwrap().content
+                else {
+                    panic!("Expected a Callout block.");
+                };
+                assert_eq!(icon, "🚀");
+            });
         }
     }
 

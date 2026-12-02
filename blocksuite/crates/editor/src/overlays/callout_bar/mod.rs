@@ -60,6 +60,7 @@ impl Overlays {
         } else {
             self.close_block_submenu();
             self.toolbar = None;
+            self.callout_picker_open_seq = self.callout_picker_open_seq.wrapping_add(1);
             self.callout_icon_picker_block = Some(block_id);
         }
         true
@@ -67,6 +68,12 @@ impl Overlays {
 
     pub fn callout_icon_picker_is_open_for(&self, block_id: &str) -> bool {
         self.callout_icon_picker_block.as_deref() == Some(block_id)
+    }
+
+    /// Check that the picker is still open for the same block and scope.
+    pub fn callout_picker_is_current(&self, scope: (u64, u64), block_id: &str) -> bool {
+        scope == (self.reset_generation, self.callout_picker_open_seq)
+            && self.callout_icon_picker_is_open_for(block_id)
     }
 
     /// Close the Callout emoji/icon picker if open.
@@ -664,6 +671,7 @@ impl Overlays {
                 block_world,
                 block_id_owned,
                 current_icon,
+                (self.reset_generation, self.callout_picker_open_seq),
                 scene,
                 *palette,
                 cx,

@@ -223,7 +223,7 @@ pub fn toolbar_chrome_container(
     rect: FlowRect,
     progress: f32,
     interactive: bool,
-    snapshot_id: impl Into<SharedString>,
+    snapshot_id: SnapshotId,
     palette: &Palette,
 ) -> Stateful<Div> {
     let mut root = place(rect)
@@ -421,7 +421,7 @@ pub fn toolbar_dropdown_panel(
     rect: FlowRect,
     progress: f32,
     interactive: bool,
-    snap_id: impl Into<SharedString>,
+    snap_id: SnapshotId,
     snap_parent: &'static str,
     palette: &Palette,
 ) -> Stateful<Div> {

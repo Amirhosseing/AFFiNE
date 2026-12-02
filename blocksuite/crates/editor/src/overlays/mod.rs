@@ -166,6 +166,14 @@ pub trait OverlayHost: 'static + Sized {
         open_seq: u64,
     ) -> bool;
 
+    /// Check that a rendered action belongs to the current opening of the Callout picker.
+    fn callout_picker_target_is_current(
+        &self,
+        scope: (u64, u64),
+        doc_id: &str,
+        block_id: &str,
+    ) -> bool;
+
     /// The current `(language, text)` for the open code menu in this overlay generation.
     fn code_menu_source(
         &self,
@@ -414,6 +422,7 @@ pub struct Overlays {
     pub(super) callout_toolbar_rect: Option<FlowRect>,
     pub(super) callout_submenu_rect: Option<FlowRect>,
     pub(super) callout_icon_picker_block: Option<String>,
+    callout_picker_open_seq: u64,
     pub(super) callout_icon_picker_rect: Option<FlowRect>,
     pub(super) block_submenu: Option<BlockToolbarSubmenu>,
     pub(super) hovered_tooltip: Option<ToolbarTooltip>,
@@ -571,6 +580,10 @@ mod pane_dismissal_tests {
             false
         }
 
+        fn callout_picker_target_is_current(&self, _: (u64, u64), _: &str, _: &str) -> bool {
+            false
+        }
+
         fn code_menu_target_is_current(&self, _: u64, _: &str, _: &str, _: u64) -> bool {
             false
         }
@@ -640,7 +653,13 @@ mod pane_dismissal_tests {
                 Surface::Toolbar => {
                     let panel_rect = FlowRect::new(80.0, 240.0, 176.0, 90.0);
                     let panel = toolbar_dropdown_panel(
-                        "test", panel_rect, 1.0, true, "test", "root", &palette,
+                        "test",
+                        panel_rect,
+                        1.0,
+                        true,
+                        ui::snap_id!("test"),
+                        "root",
+                        &palette,
                     );
                     self.exempt = vec![anchor, panel_rect];
                     vec![dismiss_submenu_outside(panel, anchor, cx).into_any_element()]

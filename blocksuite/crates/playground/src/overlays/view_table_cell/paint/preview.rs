@@ -65,16 +65,16 @@ impl PlaygroundView {
         } else if let Some(drag) = drag {
             let (rows, cols) = (drag.preview_rows, drag.preview_cols);
             let rtl = self.active_overlay_target()?.1.direction == ui::Direction::Rtl;
+            let BlockContent::Table(table) =
+                &self.snapshot.as_ref()?.block(&block.block_id)?.content
+            else {
+                return None;
+            };
             if rows < 0 || cols < 0 {
                 preview_kind = 1;
-                let BlockContent::Table(t) =
-                    &self.snapshot.as_ref()?.block(&block.block_id)?.content
-                else {
-                    return None;
-                };
                 rects = collect_trim_preview_rects(
                     cells,
-                    t,
+                    table,
                     (rows.unsigned_abs(), cols.unsigned_abs()),
                     rtl,
                     frame,
@@ -83,8 +83,14 @@ impl PlaygroundView {
                 );
             } else {
                 preview_kind = 2;
-                collect_grow_preview_rects(
-                    cells, rows, cols, rtl, frame, origin, bounds, &mut rects,
+                rects = collect_grow_preview_rects(
+                    cells,
+                    table,
+                    (rows, cols),
+                    rtl,
+                    frame,
+                    origin,
+                    bounds,
                 );
             }
         }
@@ -185,20 +191,22 @@ fn clip_rect(
     (w > 0.0 && h > 0.0).then(|| FlowRect::new(x, y, w, h))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_grow_preview_rects(
     cells: &[TableCellHit],
-    rows: isize,
-    cols: isize,
+    table: &TableData,
+    (rows, cols): (isize, isize),
     rtl: bool,
     frame: TablePaintFrame,
     origin: (f32, f32),
     bounds: (f32, f32, f32),
-    rects: &mut Vec<FlowRect>,
-) {
-    let (Some(first), Some(last)) = (cells.first(), cells.last()) else {
-        return;
+) -> Vec<FlowRect> {
+    let col_count = table.columns.len().max(1);
+    let grid = cells.chunks_exact(col_count);
+    let (Some(first_row), Some(last_row)) = (grid.clone().next(), grid.clone().next_back()) else {
+        return Vec::new();
     };
+    let (first, last) = (&first_row[0], &last_row[col_count - 1]);
+    let mut rects = Vec::new();
     let vis = |r: FlowRect| {
         let m = frame.map(r.translated(origin.0, origin.1));
         m.right() > bounds.0 && m.x < bounds.1 && m.bottom() > 0.0 && m.y < bounds.2
@@ -214,41 +222,32 @@ fn collect_grow_preview_rects(
         .map(|c| start + c as f32 * 120.0)
         .filter(|&x| vis(FlowRect::new(x, first.rect.y, 120.0, existing_h)))
         .collect();
-    let first_cols = cells
-        .iter()
-        .take_while(|c| c.row_id == first.row_id)
-        .count();
-    let push = |out: &mut Vec<FlowRect>, r| out.extend(clip_rect(frame, origin, bounds, r));
+    let clipped = |rect| clip_rect(frame, origin, bounds, rect);
     if !vis_cols.is_empty() {
-        let uniform = first_cols > 0 && cells.len().is_multiple_of(first_cols);
-        let vis_rows: Vec<(f32, f32)> = cells
-            .iter()
-            .step_by(if uniform { first_cols } else { 1 })
-            .filter(|c| {
-                (uniform || c.column_id == first.column_id)
-                    && vis(FlowRect::new(start, c.rect.y, added_w, c.rect.h))
-            })
+        let vis_rows: Vec<(f32, f32)> = grid
+            .map(|row| &row[0])
+            .filter(|c| vis(FlowRect::new(start, c.rect.y, added_w, c.rect.h)))
             .map(|c| (c.rect.y, c.rect.h))
             .collect();
         rects.reserve(vis_cols.len() * vis_rows.len());
         for &x in &vis_cols {
             for &(y, h) in &vis_rows {
-                push(rects, FlowRect::new(x, y, 120.0, h));
+                rects.extend(clipped(FlowRect::new(x, y, 120.0, h)));
             }
         }
     }
     if rows <= 0 {
-        return;
+        return rects;
     }
     let (added_top, added_h) = (last.rect.bottom(), rows as f32 * 36.0);
-    let cols_xy: Vec<(f32, f32)> = cells[..first_cols]
+    let cols_xy: Vec<(f32, f32)> = first_row
         .iter()
         .map(|c| (c.rect.x + offset, c.rect.w))
         .chain((0..cols).map(|c| (start + c as f32 * 120.0, 120.0)))
         .filter(|&(x, w)| vis(FlowRect::new(x, added_top, w, added_h)))
         .collect();
     if cols_xy.is_empty() {
-        return;
+        return rects;
     }
     let (min_x, max_r) = cols_xy
         .iter()
@@ -260,10 +259,11 @@ fn collect_grow_preview_rects(
         let y = added_top + row as f32 * 36.0;
         if vis(FlowRect::new(min_x, y, (max_r - min_x).max(0.0), 36.0)) {
             for &(x, w) in &cols_xy {
-                push(rects, FlowRect::new(x, y, w, 36.0));
+                rects.extend(clipped(FlowRect::new(x, y, w, 36.0)));
             }
         }
     }
+    rects
 }
 
 #[cfg(test)]
@@ -277,6 +277,17 @@ mod tests {
     };
     use std::rc::Rc;
     use ui::{AppContext, Application, HeadlessPlatform, WindowOptions};
+
+    fn make_columns(count: usize) -> Vec<blocksuite_playground_doc::read::TableColumn> {
+        (0..count)
+            .map(|c| blocksuite_playground_doc::read::TableColumn {
+                column_id: format!("c{c}"),
+                order: String::new(),
+                width: None,
+                background_color: None,
+            })
+            .collect()
+    }
 
     fn make_cells(rows: usize, cols: usize) -> Vec<TableCellHit> {
         let platform = HeadlessPlatform::new(1280, 800, 1.0);
@@ -318,7 +329,7 @@ mod tests {
 
     #[test]
     fn trim_preview_clipped_matches_reference_across_frames() {
-        use blocksuite_playground_doc::read::{TableColumn, TableRow};
+        use blocksuite_playground_doc::read::TableRow;
 
         let (row_count, col_count) = (600, 8);
         let cells = make_cells(row_count, col_count);
@@ -330,14 +341,7 @@ mod tests {
                     background_color: None,
                 })
                 .collect(),
-            columns: (0..col_count)
-                .map(|c| TableColumn {
-                    column_id: format!("c{c}"),
-                    order: String::new(),
-                    width: None,
-                    background_color: None,
-                })
-                .collect(),
+            columns: make_columns(col_count),
             ..TableData::default()
         };
         let origin = (-80.0, 12.0);
@@ -524,6 +528,10 @@ mod tests {
             frame: TablePaintFrame,
         }
         let cells = make_cells(40, 4);
+        let table = TableData {
+            columns: make_columns(4),
+            ..TableData::default()
+        };
         let first = cells.first().expect("first");
         let last = cells.last().expect("last");
         let cases = [
@@ -616,16 +624,14 @@ mod tests {
             },
         ];
         for c in cases {
-            let mut got = Vec::new();
-            collect_grow_preview_rects(
+            let got = collect_grow_preview_rects(
                 &cells,
-                c.rows,
-                c.cols,
+                &table,
+                (c.rows, c.cols),
                 c.rtl,
                 c.frame,
                 c.origin,
                 (c.left, c.right, c.height),
-                &mut got,
             );
             let want = reference_grow_preview(
                 &cells, first, last, c.rows, c.cols, c.rtl, c.frame, c.origin, c.left, c.right,
@@ -634,5 +640,41 @@ mod tests {
             assert!(!want.is_empty(), "case {} must show a preview", c.name);
             assert_eq!(got, want, "case {} mismatch", c.name);
         }
+    }
+
+    #[test]
+    fn grow_preview_uses_physical_rows_and_columns_with_repeated_row_ids() {
+        let mut cells = make_cells(2, 2);
+        for cell in &mut cells {
+            cell.row_id = "repeated".into();
+        }
+        let table = TableData {
+            columns: make_columns(2),
+            ..TableData::default()
+        };
+        let frame = TablePaintFrame::Page(PageViewport {
+            column_x: 0.0,
+            scroll_y: 0.0,
+            height: 200.0,
+        });
+        let rects = collect_grow_preview_rects(
+            &cells,
+            &table,
+            (1, 1),
+            false,
+            frame,
+            (0.0, 0.0),
+            (0.0, 400.0, 200.0),
+        );
+        assert_eq!(
+            rects,
+            [
+                FlowRect::new(200.0, 0.0, 120.0, 36.0),
+                FlowRect::new(200.0, 36.0, 120.0, 36.0),
+                FlowRect::new(0.0, 72.0, 100.0, 36.0),
+                FlowRect::new(100.0, 72.0, 100.0, 36.0),
+                FlowRect::new(200.0, 72.0, 120.0, 36.0),
+            ]
+        );
     }
 }
