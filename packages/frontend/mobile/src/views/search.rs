@@ -12,7 +12,7 @@ use crate::{state::MobileAppState, strings::MobileStrings};
 
 use super::{
     A11yBoundsMap, CLOSE_ICON_SVG, MobileFlexExt, MobilePalette, MobileShellView, SEARCH_ICON_SVG,
-    a11y_bounds_probe, row_dir,
+    a11y_bounds_probe, row_dir, utf16_to_byte,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -58,8 +58,8 @@ pub(super) fn render_search(
         );
     } else if let Some(pre) = state.search_preedit.clone() {
         let total = state.search_query.encode_utf16().count();
-        let s = utf16_to_byte_offset(&state.search_query, pre.start.min(total));
-        let e = utf16_to_byte_offset(
+        let s = utf16_to_byte(&state.search_query, pre.start.min(total));
+        let e = utf16_to_byte(
             &state.search_query,
             pre.end.min(total).max(pre.start.min(total)),
         );
@@ -393,17 +393,6 @@ fn render_highlighted_line(
     row
 }
 
-fn utf16_to_byte_offset(text: &str, utf16_target: usize) -> usize {
-    let mut units = 0usize;
-    for (byte_idx, ch) in text.char_indices() {
-        if units >= utf16_target {
-            return byte_idx;
-        }
-        units += ch.len_utf16();
-    }
-    text.len()
-}
-
 fn byte_to_utf16_offset(text: &str, byte_target: usize) -> usize {
     text[..byte_target.min(text.len())].encode_utf16().count()
 }
@@ -437,11 +426,11 @@ pub(crate) fn snippet_window_utf16(
         (0, max_utf16.min(total_utf16))
     };
 
-    let mut b_start = utf16_to_byte_offset(text, raw_start);
-    let mut b_end = utf16_to_byte_offset(text, raw_end);
+    let mut b_start = utf16_to_byte(text, raw_start);
+    let mut b_end = utf16_to_byte(text, raw_end);
 
-    let hit_b_start = first_hit.map(|(hs, _)| utf16_to_byte_offset(text, hs));
-    let hit_b_end = first_hit.map(|(_, he)| utf16_to_byte_offset(text, he));
+    let hit_b_start = first_hit.map(|(hs, _)| utf16_to_byte(text, hs));
+    let hit_b_end = first_hit.map(|(_, he)| utf16_to_byte(text, he));
     if b_start > 0 {
         if let Some(rel) = text[b_start..b_end].find(' ') {
             let candidate = b_start + rel + 1;
@@ -496,8 +485,8 @@ fn split_utf16_highlights_mode(
     let mut byte_spans: Vec<(usize, usize)> = spans
         .iter()
         .map(|&(u_start, u_end)| {
-            let mut b_start = utf16_to_byte_offset(text, u_start);
-            let mut b_end = utf16_to_byte_offset(text, u_end).max(b_start);
+            let mut b_start = utf16_to_byte(text, u_start);
+            let mut b_end = utf16_to_byte(text, u_end).max(b_start);
             if expand_to_word_boundaries && b_end > b_start {
                 b_start = text[..b_start]
                     .rfind(char::is_whitespace)

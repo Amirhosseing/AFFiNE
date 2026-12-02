@@ -1,13 +1,25 @@
-//! Growing an `affine:table` at its end: new rows after the last row and new columns after the
-//! last column, with their cells, in one undo step.
+//! Append, trim, and duplicate table axes and their cells in one undo step.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use y_octo::{Any, SessionValue, TypePath, TypeTarget};
+use y_octo::{Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
 
 use crate::{DocError, DocResult, read::TableData};
 
 use super::{PageCommit, PageDocSession};
+
+#[derive(Default)]
+struct TableAxisEntry {
+    logical_id: String,
+    order: String,
+}
+
+fn table_axis_string(value: Option<&SessionReadValue>) -> Option<&str> {
+    match value {
+        Some(SessionReadValue::Any(Any::String(value))) => Some(value),
+        _ => None,
+    }
+}
 
 fn reject_duplicate_axis_ids(
     kind: &str,
@@ -138,7 +150,7 @@ impl PageDocSession {
         })
     }
 
-    /// Recheck the current document on release before removing empty trailing axes.
+    /// Recheck the current document on release and remove the physical trailing axes.
     pub fn trim_empty_table_tail(
         &mut self,
         block_id: &str,
@@ -149,26 +161,177 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
-        let rows = rows.min(table.empty_table_tail(true));
-        let cols = cols.min(table.empty_table_tail(false));
-        self.remove_table_axes(
-            block_id,
-            table
-                .rows
+        let rows = if rows == 0 {
+            0
+        } else {
+            rows.min(table.empty_table_tail(true))
+        };
+        let cols = if cols == 0 {
+            0
+        } else {
+            cols.min(table.empty_table_tail(false))
+        };
+        if rows == 0 && cols == 0 {
+            return Ok(None);
+        }
+
+        let block = TypeTarget::Path(TypePath::root("blocks").key(block_id));
+        let entries: BTreeMap<_, _> = self.session.read_map(&block)?.into_iter().collect();
+        let nested = |group| match entries.get(group) {
+            Some(SessionReadValue::Map(id)) => Some(TypeTarget::Identity(id.clone())),
+            _ => None,
+        };
+        let mut removals: Vec<(TypeTarget, Vec<String>)> = Vec::new();
+        let mut flat = Vec::new();
+        let mut unused_rows = HashSet::new();
+        let mut unused_cols = HashSet::new();
+        for (group, field, count, unused) in [
+            ("prop:rows", "rowId", rows, &mut unused_rows),
+            ("prop:columns", "columnId", cols, &mut unused_cols),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let prefix = format!("{group}.");
+            let mut flat_axes = BTreeMap::<_, TableAxisEntry>::new();
+            for (key, value) in entries.range(prefix.clone()..) {
+                let Some(rest) = key.strip_prefix(&prefix) else {
+                    break;
+                };
+                let Some((physical, attr)) = rest.rsplit_once('.') else {
+                    continue;
+                };
+                let axis = flat_axes
+                    .entry(physical.to_owned())
+                    .or_insert_with(|| TableAxisEntry {
+                        logical_id: physical.to_owned(),
+                        ..TableAxisEntry::default()
+                    });
+                match (attr, table_axis_string(Some(value))) {
+                    (attr, Some(id)) if attr == field && !id.is_empty() => {
+                        axis.logical_id = id.into()
+                    }
+                    ("order", Some(order)) => axis.order = order.into(),
+                    _ => {}
+                }
+            }
+
+            let target = nested(group);
+            let flat_is_active = !flat_axes.is_empty();
+            let mut nested_axes = Vec::new();
+            if let Some(target) = &target {
+                for (physical, value) in self.session.read_map(target)? {
+                    let SessionReadValue::Map(item) = value else {
+                        continue;
+                    };
+                    let item = TypeTarget::Identity(item);
+                    let id = self.session.get_map_value(&item, field)?;
+                    let logical_id = table_axis_string(id.as_ref())
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or(&physical)
+                        .to_owned();
+                    let order = if flat_is_active {
+                        String::new()
+                    } else {
+                        let order = self.session.get_map_value(&item, "order")?;
+                        table_axis_string(order.as_ref())
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    nested_axes.push((physical, TableAxisEntry { logical_id, order }));
+                }
+            }
+            let (mut active, shadowed) = if flat_is_active {
+                (flat_axes.into_iter().collect::<Vec<_>>(), nested_axes)
+            } else {
+                (nested_axes, Vec::new())
+            };
+            // Match the table reader's stable sort, including ties in order and logical ID.
+            active.sort_by(|(_, a), (_, b)| {
+                a.order
+                    .cmp(&b.order)
+                    .then_with(|| a.logical_id.cmp(&b.logical_id))
+            });
+            let count = count.min(active.len().saturating_sub(1));
+            if count == 0 {
+                continue;
+            }
+            let (kept, removed) = active.split_at(active.len() - count);
+            let kept_ids: HashSet<_> = kept
                 .iter()
-                .rev()
-                .take(rows)
-                .map(|r| r.row_id.as_str())
-                .collect(),
-            table
-                .columns
-                .iter()
-                .rev()
-                .take(cols)
-                .map(|c| c.column_id.as_str())
-                .collect(),
-            now_ms,
-        )
+                .map(|(_, axis)| axis.logical_id.as_str())
+                .collect();
+            unused.extend(
+                removed
+                    .iter()
+                    .map(|(_, axis)| &axis.logical_id)
+                    .filter(|id| !kept_ids.contains(id.as_str()))
+                    .cloned(),
+            );
+
+            if flat_is_active {
+                let removed: HashSet<_> = removed.iter().map(|(key, _)| key.as_str()).collect();
+                flat.extend(
+                    entries
+                        .range(prefix.clone()..)
+                        .map_while(|(key, _)| key.strip_prefix(&prefix).map(|rest| (key, rest)))
+                        .filter_map(|(key, rest)| {
+                            let (physical, _) = rest.rsplit_once('.')?;
+                            removed.contains(physical).then(|| key.clone())
+                        }),
+                );
+            }
+            if let Some(target) = target {
+                let keys = if flat_is_active {
+                    shadowed
+                        .into_iter()
+                        .filter_map(|(key, axis)| unused.contains(&axis.logical_id).then_some(key))
+                        .collect()
+                } else {
+                    removed.iter().map(|(key, _)| key.clone()).collect()
+                };
+                removals.push((target, keys));
+            }
+        }
+
+        if !unused_rows.is_empty() || !unused_cols.is_empty() {
+            let unused_cell = |key: &str| {
+                key.split_once(':').is_some_and(|(row, col)| {
+                    unused_rows.contains(row) || unused_cols.contains(col)
+                })
+            };
+            flat.extend(
+                entries
+                    .keys()
+                    .filter(|key| {
+                        key.strip_prefix("prop:cells.")
+                            .and_then(|rest| rest.rsplit_once('.'))
+                            .is_some_and(|(cell, _)| unused_cell(cell))
+                    })
+                    .cloned(),
+            );
+            if let Some(target) = nested("prop:cells") {
+                let keys = self
+                    .session
+                    .read_map(&target)?
+                    .into_iter()
+                    .filter_map(|(key, _)| unused_cell(&key).then_some(key))
+                    .collect();
+                removals.push((target, keys));
+            }
+        }
+        if flat.is_empty() && removals.iter().all(|(_, keys)| keys.is_empty()) {
+            return Ok(None);
+        }
+        removals.push((block, flat));
+        self.structural_edit(now_ms, |page| {
+            for (target, keys) in &removals {
+                for key in keys {
+                    page.session.map_remove(target, key)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Copy one axis, its dimensions, colors and rich cell text into the adjacent slot.
@@ -298,6 +461,212 @@ impl PageDocSession {
 mod tests {
     use super::*;
     use crate::schema::BlockSpec;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Storage {
+        Flat,
+        Nested,
+        Mixed,
+    }
+
+    fn import_trim_table(storage: Storage, row_ids: &[&str], col_ids: &[&str]) -> PageDocSession {
+        let string = |s: &str| SessionValue::Any(Any::String(s.into()));
+        let mut props = Vec::new();
+        for (group, id_attr, ids) in [("rows", "rowId", row_ids), ("columns", "columnId", col_ids)]
+        {
+            let mut nested = vec![("scalar".into(), string("ignored"))];
+            for (index, &id) in ids.iter().enumerate() {
+                let physical = format!("p.{}", ids.len() - index);
+                let attrs = [
+                    (id_attr, string(id)),
+                    ("order", string(&format!("a{index}"))),
+                    (
+                        "backgroundColor",
+                        string(if index == 0 { "blue" } else { "red" }),
+                    ),
+                    ("width", SessionValue::Any(Any::Integer(185 + index as i32))),
+                ];
+                if storage != Storage::Nested {
+                    props.extend(attrs.iter().map(|(field, value)| {
+                        (format!("prop:{group}.{physical}.{field}"), value.clone())
+                    }));
+                }
+                nested.push((
+                    physical,
+                    SessionValue::Map(
+                        attrs
+                            .into_iter()
+                            .map(|(key, value)| (key.into(), value))
+                            .collect(),
+                    ),
+                ));
+            }
+            if storage != Storage::Flat {
+                props.push((format!("prop:{group}"), SessionValue::Map(nested)));
+            }
+        }
+        let mut nested_cells = Vec::new();
+        let rows: std::collections::BTreeSet<_> = row_ids.iter().copied().collect();
+        let cols: std::collections::BTreeSet<_> = col_ids.iter().copied().collect();
+        for row in rows {
+            for &col in &cols {
+                let key = format!("{row}:{col}");
+                if storage != Storage::Nested {
+                    props.push((
+                        format!("prop:cells.{key}.text"),
+                        SessionValue::Text(Vec::new()),
+                    ));
+                }
+                if storage != Storage::Flat {
+                    nested_cells.push((
+                        key,
+                        SessionValue::Map(vec![("text".into(), SessionValue::Text(Vec::new()))]),
+                    ));
+                }
+            }
+        }
+        if storage != Storage::Flat {
+            props.push(("prop:cells".into(), SessionValue::Map(nested_cells)));
+        }
+
+        let mut page = PageDocSession::new("table-trim", 17).unwrap();
+        page.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "Table".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block(
+            "note",
+            BlockSpec::Note { xywh: None },
+            Some("root"),
+            None,
+            2,
+        )
+        .unwrap();
+        page.add_raw_block("tbl", "affine:table", 1, props, Some("note"), None, 3)
+            .unwrap();
+        page
+    }
+
+    fn reload_trim_table(page: &PageDocSession) -> PageDocSession {
+        let mut reader = PageDocSession::new("table-trim", 18).unwrap();
+        reader
+            .apply_remote_update_v1(&page.encode_update_v1().unwrap())
+            .unwrap();
+        reader
+    }
+
+    #[test]
+    fn trim_table_tail_preserves_physical_prefix_and_shared_cells_through_undo() {
+        let rows = &["A", "B", "C", "A"];
+        let cols = &["C1", "C2", "C3", "C4"];
+        for storage in [Storage::Flat, Storage::Nested, Storage::Mixed] {
+            for (row_ids, col_ids, trim, kept) in [
+                (&rows[..], &cols[..], (1, 0), (3, 4)),
+                (&["A", "A"][..], &cols[..], (1, 0), (1, 4)),
+                (&["A", "A"][..], &cols[..], (2, 0), (1, 4)),
+                (&rows[..], &["C1", "C2", "C1"][..], (0, 1), (4, 2)),
+                (&rows[..], &["C1", "C1"][..], (0, 1), (4, 1)),
+                (&rows[..], &["C1", "C1"][..], (0, 2), (4, 1)),
+                (&rows[..], &["C1", "C2", "C1"][..], (2, 1), (2, 2)),
+            ] {
+                let mut page = import_trim_table(storage, row_ids, col_ids);
+                let before = page.read_table_block("tbl").unwrap().unwrap();
+                assert_eq!(before.rows[0].background_color.as_deref(), Some("blue"));
+                assert_eq!(before.columns[0].width, Some(185.0));
+                let mut expected = before.clone();
+                expected.rows.truncate(kept.0);
+                expected.columns.truncate(kept.1);
+                expected.cells.retain(|(r, c), _| {
+                    row_ids[..kept.0].contains(&r.as_str())
+                        && col_ids[..kept.1].contains(&c.as_str())
+                });
+
+                page.trim_empty_table_tail("tbl", trim.0, trim.1, 4)
+                    .unwrap()
+                    .unwrap();
+                let reader = reload_trim_table(&page);
+                assert_eq!(
+                    reader.read_table_block("tbl").unwrap().unwrap(),
+                    expected,
+                    "{storage:?}, {row_ids:?}, {col_ids:?}, {trim:?}"
+                );
+                let block = TypeTarget::Path(TypePath::root("blocks").key("tbl"));
+                let raw: BTreeMap<_, _> = reader
+                    .inner()
+                    .read_map(&block)
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                for (group, ids, kept) in [
+                    ("prop:rows", row_ids, kept.0),
+                    ("prop:columns", col_ids, kept.1),
+                ] {
+                    let map = raw.get(group).and_then(|value| match value {
+                        SessionReadValue::Map(id) => Some(TypeTarget::Identity(id.clone())),
+                        _ => None,
+                    });
+                    for (index, id) in ids.iter().enumerate() {
+                        let key = format!("p.{}", ids.len() - index);
+                        if storage != Storage::Nested {
+                            assert_eq!(
+                                raw.contains_key(&format!("{group}.{key}.order")),
+                                index < kept
+                            );
+                        }
+                        if let Some(map) = &map {
+                            let remains = if storage == Storage::Nested {
+                                index < kept
+                            } else {
+                                ids[..kept].contains(id)
+                            };
+                            assert_eq!(
+                                reader.inner().get_map_value(map, &key).unwrap().is_some(),
+                                remains
+                            );
+                        }
+                    }
+                }
+                page.undo().unwrap().unwrap();
+                assert_eq!(
+                    reload_trim_table(&page)
+                        .read_table_block("tbl")
+                        .unwrap()
+                        .unwrap(),
+                    before
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trim_table_tail_rechecks_occupied_axes_at_commit() {
+        let mut page = import_trim_table(Storage::Flat, &["A", "A"], &["C", "C"]);
+        let preview = page.read_table_block("tbl").unwrap().unwrap();
+        assert_eq!(
+            (
+                preview.empty_table_tail(true),
+                preview.empty_table_tail(false)
+            ),
+            (1, 1)
+        );
+
+        page.splice_table_cell_text("tbl", "A", "C", 0, 0, "arrived", 4)
+            .unwrap()
+            .unwrap();
+        let before = page.encode_update_v1().unwrap();
+        assert!(
+            page.trim_empty_table_tail("tbl", 1, 1, 5)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(page.encode_update_v1().unwrap(), before);
+    }
 
     fn seed_table() -> PageDocSession {
         let mut page = PageDocSession::new("page-table-dup", 17).expect("page");

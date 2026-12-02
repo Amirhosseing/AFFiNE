@@ -5,6 +5,7 @@ mod paint;
 mod pointer;
 mod structure;
 mod toolbar;
+mod toolbar_popovers;
 mod touch_bar;
 
 #[cfg(test)]

@@ -251,17 +251,6 @@ impl MobileShellView {
         now.saturating_duration_since(origin).as_secs_f64() * 1000.0
     }
 
-    fn utf16_to_byte(text: &str, utf16_offset: usize) -> usize {
-        let mut units = 0usize;
-        for (byte_idx, ch) in text.char_indices() {
-            if units >= utf16_offset {
-                return byte_idx;
-            }
-            units += ch.len_utf16();
-        }
-        text.len()
-    }
-
     /// Control-key handler for `Search` (`Backspace`, `Delete`, `Escape`).
     /// Printable character insertion flows exclusively through [`EntityInputHandler`] so
     /// physical keyboard events never duplicate characters on Web or native hosts.
@@ -281,12 +270,12 @@ impl MobileShellView {
                 let start = self.state.search_selection.start.min(total);
                 let end = self.state.search_selection.end.min(total).max(start);
                 if end > start {
-                    let bs = Self::utf16_to_byte(&self.state.search_query, start);
-                    let be = Self::utf16_to_byte(&self.state.search_query, end);
+                    let bs = utf16_to_byte(&self.state.search_query, start);
+                    let be = utf16_to_byte(&self.state.search_query, end);
                     self.state.search_query.replace_range(bs..be, "");
                     self.state.search_selection = start..start;
                 } else if start > 0 {
-                    let be = Self::utf16_to_byte(&self.state.search_query, start);
+                    let be = utf16_to_byte(&self.state.search_query, start);
                     if let Some((prev_b, prev_ch)) =
                         self.state.search_query[..be].char_indices().next_back()
                     {
@@ -304,12 +293,12 @@ impl MobileShellView {
                 let start = self.state.search_selection.start.min(total);
                 let end = self.state.search_selection.end.min(total).max(start);
                 if end > start {
-                    let bs = Self::utf16_to_byte(&self.state.search_query, start);
-                    let be = Self::utf16_to_byte(&self.state.search_query, end);
+                    let bs = utf16_to_byte(&self.state.search_query, start);
+                    let be = utf16_to_byte(&self.state.search_query, end);
                     self.state.search_query.replace_range(bs..be, "");
                     self.state.search_selection = start..start;
                 } else if start < total {
-                    let bs = Self::utf16_to_byte(&self.state.search_query, start);
+                    let bs = utf16_to_byte(&self.state.search_query, start);
                     if let Some(next_ch) = self.state.search_query[bs..].chars().next() {
                         let be = bs + next_ch.len_utf8();
                         self.state.search_query.replace_range(bs..be, "");
@@ -346,8 +335,8 @@ impl EntityInputHandler for MobileShellView {
         let s = range.start.min(total);
         let e = range.end.min(total).max(s);
         *adjusted_range = Some(s..e);
-        let bs = Self::utf16_to_byte(&self.state.search_query, s);
-        let be = Self::utf16_to_byte(&self.state.search_query, e);
+        let bs = utf16_to_byte(&self.state.search_query, s);
+        let be = utf16_to_byte(&self.state.search_query, e);
         Some(self.state.search_query[bs..be].to_string())
     }
 
@@ -396,8 +385,8 @@ impl EntityInputHandler for MobileShellView {
             });
         let start_u16 = target.start.min(total);
         let end_u16 = target.end.min(total).max(start_u16);
-        let bs = Self::utf16_to_byte(&self.state.search_query, start_u16);
-        let be = Self::utf16_to_byte(&self.state.search_query, end_u16);
+        let bs = utf16_to_byte(&self.state.search_query, start_u16);
+        let be = utf16_to_byte(&self.state.search_query, end_u16);
         self.state.search_query.replace_range(bs..be, text);
         let new_caret = start_u16 + text.encode_utf16().count();
         self.state.search_selection = new_caret..new_caret;
@@ -423,8 +412,8 @@ impl EntityInputHandler for MobileShellView {
             });
         let start_u16 = target.start.min(total);
         let end_u16 = target.end.min(total).max(start_u16);
-        let bs = Self::utf16_to_byte(&self.state.search_query, start_u16);
-        let be = Self::utf16_to_byte(&self.state.search_query, end_u16);
+        let bs = utf16_to_byte(&self.state.search_query, start_u16);
+        let be = utf16_to_byte(&self.state.search_query, end_u16);
         self.state.search_query.replace_range(bs..be, new_text);
         let inserted_len = new_text.encode_utf16().count();
         self.state.search_preedit = if inserted_len > 0 {
@@ -711,5 +700,40 @@ impl Render for MobileShellView {
         );
 
         root
+    }
+}
+
+/// Convert a UTF-16 offset to a UTF-8 boundary. Round up inside a surrogate pair.
+fn utf16_to_byte(text: &str, utf16_offset: usize) -> usize {
+    let mut units = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if units >= utf16_offset {
+            return byte_idx;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+
+#[cfg(test)]
+mod utf16_tests {
+    use super::utf16_to_byte;
+
+    #[test]
+    fn utf16_offsets_round_up_inside_surrogate_pairs() {
+        for (text, offsets) in [
+            ("A😀B", &[0, 1, 5, 5, 6, 6][..]),
+            ("😀", &[0, 4, 4, 4][..]),
+            ("é中", &[0, 2, 5, 5][..]),
+            ("", &[0, 0][..]),
+        ] {
+            for (offset, &expected) in offsets.iter().enumerate() {
+                assert_eq!(
+                    utf16_to_byte(text, offset),
+                    expected,
+                    "{text:?} at {offset}"
+                );
+            }
+        }
     }
 }

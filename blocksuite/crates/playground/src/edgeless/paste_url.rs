@@ -99,6 +99,7 @@ pub(super) fn canvas_url_card(
     }
     let (scheme, authority, path, query) = split_url(&url)?;
     let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    // A linked document card cannot store a URL fragment.
     if let Some(path) = path.trim_end_matches('/').strip_prefix("/workspace/")
         && let Some((room, doc)) = path.split_once('/')
         && !doc.contains('/')
@@ -106,6 +107,7 @@ pub(super) fn canvas_url_card(
         && !authority.contains(['@', '\\'])
         && (scheme.eq_ignore_ascii_case("affine")
             || is_http
+                && !url.contains('#')
                 && BlockLink::server_origin(&url)
                     .is_some_and(|candidate| candidate == BlockLink::workspace_origin(origin)))
         && let Some(room) = decode_component(room)
@@ -229,6 +231,27 @@ mod tests {
                 }
                 _ => panic!("unexpected card for {raw}"),
             }
+        }
+    }
+
+    #[test]
+    fn canvas_bookmarks_keep_url_fragments() {
+        for (raw, expected) in [
+            ("http://example.com/#section", "http://example.com/#section"),
+            (
+                " https://example.com/guide?lang=en#part%202?x=y ",
+                "https://example.com/guide?lang=en#part%202?x=y",
+            ),
+            (
+                "https://app.affine.pro/workspace/w/d?blockIds=b#section",
+                "https://app.affine.pro/workspace/w/d?blockIds=b#section",
+            ),
+        ] {
+            let card = canvas_url_card(raw, None, "w").expect("URL card");
+            let BlockSpec::Bookmark { url, .. } = card.block else {
+                panic!("expected a bookmark for {raw}");
+            };
+            assert_eq!(url, expected);
         }
     }
 

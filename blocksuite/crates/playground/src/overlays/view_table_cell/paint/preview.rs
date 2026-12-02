@@ -1,7 +1,5 @@
 //! Table axis highlights and clipped grow and trim previews.
 
-use std::collections::HashSet;
-
 use blocksuite_playground_doc::read::{BlockContent, TableData};
 use ui::{div, prelude::*, px};
 
@@ -66,6 +64,7 @@ impl PlaygroundView {
             }
         } else if let Some(drag) = drag {
             let (rows, cols) = (drag.preview_rows, drag.preview_cols);
+            let rtl = self.active_overlay_target()?.1.direction == ui::Direction::Rtl;
             if rows < 0 || cols < 0 {
                 preview_kind = 1;
                 let BlockContent::Table(t) =
@@ -76,15 +75,14 @@ impl PlaygroundView {
                 rects = collect_trim_preview_rects(
                     cells,
                     t,
-                    rows.unsigned_abs(),
-                    cols.unsigned_abs(),
+                    (rows.unsigned_abs(), cols.unsigned_abs()),
+                    rtl,
                     frame,
                     origin,
                     bounds,
                 );
             } else {
                 preview_kind = 2;
-                let rtl = self.active_overlay_target()?.1.direction == ui::Direction::Rtl;
                 collect_grow_preview_rects(
                     cells, rows, cols, rtl, frame, origin, bounds, &mut rects,
                 );
@@ -143,54 +141,33 @@ impl PlaygroundView {
 fn collect_trim_preview_rects(
     cells: &[TableCellHit],
     table: &TableData,
-    rows: usize,
-    cols: usize,
+    (rows, cols): (usize, usize),
+    rtl: bool,
     frame: TablePaintFrame,
     origin: (f32, f32),
     bounds: (f32, f32, f32),
 ) -> Vec<FlowRect> {
-    let Some(first) = cells.first() else {
+    let row_width = table.columns.len();
+    if row_width == 0 || !cells.len().is_multiple_of(row_width) {
         return Vec::new();
-    };
-    // The table layout emits one cell for each column in every row.
-    let row_width = cells
-        .iter()
-        .take_while(|cell| cell.row_id == first.row_id)
-        .count();
-    let rows = &table.rows[table.rows.len().saturating_sub(rows)..];
-    let cols = &table.columns[table.columns.len().saturating_sub(cols)..];
-    let row_ids = (rows.len() > 4).then(|| {
-        rows.iter()
-            .map(|row| row.row_id.as_str())
-            .collect::<HashSet<_>>()
-    });
-    let col_ids = (cols.len() > 4).then(|| {
-        cols.iter()
-            .map(|col| col.column_id.as_str())
-            .collect::<HashSet<_>>()
-    });
-
-    let col_ids = col_ids.as_ref();
+    }
+    // Each laid-out row has one cell per column. RTL reverses their visual order.
+    let kept_rows = table.rows.len().saturating_sub(rows);
+    let kept_cols = row_width.saturating_sub(cols);
+    let trimmed_cols = row_width - kept_cols;
+    let first_row = if trimmed_cols == 0 { kept_rows } else { 0 };
     cells
-        .chunks(row_width)
-        .flat_map(|row| {
-            let row_id = row[0].row_id.as_str();
-            let row_matches = row_ids.as_ref().map_or_else(
-                || rows.iter().any(|row| row.row_id == row_id),
-                |ids| ids.contains(row_id),
-            );
-            let cells = if row_matches || !cols.is_empty() {
+        .chunks_exact(row_width)
+        .enumerate()
+        .skip(first_row)
+        .flat_map(|(index, row)| {
+            if index >= kept_rows {
                 row
+            } else if rtl {
+                &row[..trimmed_cols]
             } else {
-                &[]
-            };
-            cells.iter().filter(move |cell| {
-                row_matches
-                    || col_ids.map_or_else(
-                        || cols.iter().any(|col| col.column_id == cell.column_id),
-                        |ids| ids.contains(cell.column_id.as_str()),
-                    )
-            })
+                &row[kept_cols..]
+            }
         })
         .filter_map(|cell| clip_rect(frame, origin, bounds, cell.rect))
         .collect()
@@ -405,9 +382,86 @@ mod tests {
 
                 assert!(!expected.is_empty(), "{name}, {rows} rows, {cols} columns");
                 assert_eq!(
-                    collect_trim_preview_rects(&cells, &table, rows, cols, frame, origin, bounds),
+                    collect_trim_preview_rects(
+                        &cells,
+                        &table,
+                        (rows, cols),
+                        false,
+                        frame,
+                        origin,
+                        bounds
+                    ),
                     expected,
                     "{name}, {rows} rows, {cols} columns",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trim_preview_uses_physical_axes_when_imported_ids_repeat() {
+        use blocksuite_playground_doc::read::{TableColumn, TableRow};
+
+        let mut cells = make_cells(2, 4);
+        let mut table = TableData {
+            rows: vec![
+                TableRow {
+                    row_id: String::new(),
+                    order: String::new(),
+                    background_color: None,
+                };
+                2
+            ],
+            columns: (0..4)
+                .map(|c| TableColumn {
+                    column_id: format!("c{c}"),
+                    order: String::new(),
+                    width: None,
+                    background_color: None,
+                })
+                .collect(),
+            ..TableData::default()
+        };
+        let frame = TablePaintFrame::Page(PageViewport {
+            column_x: 0.0,
+            scroll_y: 0.0,
+            height: 72.0,
+        });
+        for id in ["", "duplicate"] {
+            for cell in &mut cells {
+                cell.row_id = id.into();
+            }
+            for row in &mut table.rows {
+                row.row_id = id.into();
+            }
+            table.columns[0].column_id = id.into();
+            table.columns[3].column_id = id.into();
+            for (rtl, (rows, cols), indices) in [
+                (false, (1, 0), &[4, 5, 6, 7][..]),
+                (false, (0, 1), &[3, 7][..]),
+                (false, (1, 1), &[3, 4, 5, 6, 7][..]),
+                (true, (0, 1), &[0, 4][..]),
+                (true, (1, 1), &[0, 4, 5, 6, 7][..]),
+            ] {
+                for row in cells.chunks_exact_mut(4) {
+                    for (index, cell) in row.iter_mut().enumerate() {
+                        let col = if rtl { 3 - index } else { index };
+                        cell.column_id.clone_from(&table.columns[col].column_id);
+                    }
+                }
+                let expected: Vec<_> = indices.iter().map(|&index| cells[index].rect).collect();
+                assert_eq!(
+                    collect_trim_preview_rects(
+                        &cells,
+                        &table,
+                        (rows, cols),
+                        rtl,
+                        frame,
+                        (0.0, 0.0),
+                        (0.0, 400.0, 72.0)
+                    ),
+                    expected,
+                    "axis ID {id:?}, rtl {rtl}, {rows} trimmed rows, {cols} trimmed columns",
                 );
             }
         }
