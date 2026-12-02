@@ -1,5 +1,5 @@
 //! View configuration CRDT operations for `affine:database`:
-//! column width resize, column reorder, filter, sort, and group-by persistence.
+//! column width resize, column reorder, footer statistics, filter, sort, and group-by persistence.
 
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use y_octo::{Any, SessionReadValue, SessionValue, TypePath, TypeTarget};
@@ -107,6 +107,115 @@ fn group_by_to_json(group_by: &DatabaseGroupBy) -> JsonValue {
 }
 
 impl PageDocSession {
+    /// Write a supported footer statistic into one view column in one undo step.
+    pub fn set_database_view_column_stat(
+        &mut self,
+        block_id: &str,
+        view_id: &str,
+        column_id: &str,
+        calc: &str,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        let calc = match calc {
+            "avg" => "average",
+            "none"
+            | "count-all"
+            | "count-values"
+            | "count-unique-values"
+            | "count-empty"
+            | "count-not-empty"
+            | "percent-empty"
+            | "percent-not-empty"
+            | "sum"
+            | "average"
+            | "median"
+            | "min"
+            | "max"
+            | "range" => calc,
+            _ => return Ok(None),
+        };
+        ensure_database_block_exists(self, block_id)?;
+        let (block_id, view_id, column_id, calc) = (
+            block_id.to_string(),
+            view_id.to_string(),
+            column_id.to_string(),
+            calc.to_string(),
+        );
+        self.structural_edit(now_ms, move |page| {
+            let Some(view) = find_view_target_in_tx(page, &block_id, &view_id)? else {
+                return Ok(());
+            };
+            let array = match page.inner().get_map_value(&view, "columns")? {
+                Some(SessionReadValue::Array(id)) => TypeTarget::Identity(id),
+                current => {
+                    let columns = match current {
+                        Some(SessionReadValue::Any(Any::Array(values))) => {
+                            values.into_iter().map(any_to_session_value).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    page.inner_mut().map_set(
+                        &view,
+                        "columns".to_string(),
+                        SessionValue::Array(columns),
+                    )?;
+                    let Some(SessionReadValue::Array(id)) =
+                        page.inner().get_map_value(&view, "columns")?
+                    else {
+                        return Ok(());
+                    };
+                    TypeTarget::Identity(id)
+                }
+            };
+            let value = Any::String(calc);
+            for (index, item) in page.inner().read_array(&array)?.into_iter().enumerate() {
+                match item {
+                    SessionReadValue::Map(id) => {
+                        let column = TypeTarget::Identity(id);
+                        if matches!(
+                            page.inner().get_map_value(&column, "id")?,
+                            Some(SessionReadValue::Any(Any::String(ref id))) if id == &column_id
+                        ) {
+                            let current = page.inner().get_map_value(&column, "statCalcType")?;
+                            if !matches!(current, Some(SessionReadValue::Any(curr)) if curr == value)
+                            {
+                                page.inner_mut().map_set(
+                                    &column,
+                                    "statCalcType".to_string(),
+                                    SessionValue::Any(value),
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                    SessionReadValue::Any(Any::Object(mut column))
+                        if matches!(column.get("id"), Some(Any::String(id)) if id == &column_id) =>
+                    {
+                        if column.get("statCalcType") != Some(&value) {
+                            column.insert("statCalcType".to_string(), value);
+                            page.inner_mut().array_remove(&array, index as u64, 1)?;
+                            page.inner_mut().array_insert(
+                                &array,
+                                index as u64,
+                                vec![any_to_session_value(Any::Object(column))],
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            page.inner_mut().array_push(
+                &array,
+                vec![SessionValue::Map(vec![
+                    ("id".to_string(), SessionValue::Any(Any::String(column_id))),
+                    ("statCalcType".to_string(), SessionValue::Any(value)),
+                ])],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Persist one column's width (`>= 65.0`) into `prop:views[view_id].columns` in one tracked
     /// undo step.
     pub fn set_database_view_column_width(

@@ -32,9 +32,8 @@ const DAY_MS: i64 = 86_400_000;
 /// `2026-03-09T12:00:00Z`, the fixed calendar clock of the fixture.
 pub(super) const CLOCK_MS: i64 = 1_773_057_600_000;
 
-/// A database with `title`, `Status` (select), `Start` (date), `Estimate` (number), and
-/// `Progress` columns,
-/// five rows, and a Table, a Kanban, and a Calendar view.
+/// A five-row database with select, date, number, progress, and checkbox columns.
+/// It has Table, Kanban, and Calendar views.
 fn build_controls_doc(kanban_group_properties: Option<serde_json::Value>) -> (DocState, String) {
     let mut doc = DocState::new("db-view-controls", 91).expect("doc");
     doc.workspace.initialize_meta().unwrap();
@@ -88,6 +87,10 @@ fn build_controls_doc(kanban_group_properties: Option<serde_json::Value>) -> (Do
                 DatabaseCellSpec::Integer(base_day * DAY_MS + start),
             ),
             ("col-prog".to_string(), DatabaseCellSpec::Integer(progress)),
+            (
+                "col-done".to_string(),
+                DatabaseCellSpec::Bool(matches!(rid, "r1" | "r4")),
+            ),
         ]);
         if let Some(est) = est {
             row.insert("col-est".into(), DatabaseCellSpec::Number(est));
@@ -132,6 +135,7 @@ fn build_controls_doc(kanban_group_properties: Option<serde_json::Value>) -> (Do
                 column("col-start", "date", "Start", json!({})),
                 column("col-est", "number", "Estimate", json!({})),
                 column("col-prog", "progress", "Progress", json!({})),
+                column("col-done", "checkbox", "Done", json!({})),
             ],
             views: vec![
                 view(
@@ -142,7 +146,8 @@ fn build_controls_doc(kanban_group_properties: Option<serde_json::Value>) -> (Do
                         { "id": "col-status", "width": 110 },
                         { "id": "col-start", "width": 130 },
                         { "id": "col-est", "width": 100 },
-                        { "id": "col-prog", "width": 130 }
+                        { "id": "col-prog", "width": 130 },
+                        { "id": "col-done", "width": 80 }
                     ] }),
                 ),
                 view("v-kanban", "kanban", kanban),
@@ -410,7 +415,7 @@ fn date_picker_pages_months_picks_and_clears_with_reopen_and_single_undo() {
     });
     assert_eq!(picks, 42, "a 7 × 6 day grid");
 
-    // 2. `›` pages to April, `Today` back to March, `›` again; picking April 15 keeps 09:30.
+    // 2. Today commits the current day from a different month and preserves 09:30.
     f.view_action(DatabaseViewAction::DatePickerStepMonth { delta: 1 });
     let month = |f: &Fixture| {
         f.update(|v, _, _| {
@@ -423,7 +428,16 @@ fn date_picker_pages_months_picks_and_clears_with_reopen_and_single_undo() {
     };
     assert_eq!(month(&f), Some((2026, 4)));
     f.view_action(DatabaseViewAction::DatePickerToday);
+    let today = days_from_civil(2026, 3, 9) * DAY_MS + time_of_day;
+    assert_eq!(start_of(&f.db(), "r3"), Some(today));
+    assert_eq!(start_of(&f.reopened_db(), "r3"), Some(today));
     assert_eq!(month(&f), Some((2026, 3)));
+    f.key("escape", Modifiers::default());
+    f.undo();
+    assert_eq!(start_of(&f.db(), "r3"), Some(original));
+
+    // 3. Reopening uses the stored day. Picking April 15 also keeps 09:30.
+    f.click(edit_cell("r3", "col-start"));
     f.view_action(DatabaseViewAction::DatePickerStepMonth { delta: 1 });
     let april_15 = days_from_civil(2026, 4, 15);
     f.view_action(DatabaseViewAction::DatePickerPick {
@@ -462,7 +476,7 @@ fn date_picker_pages_months_picks_and_clears_with_reopen_and_single_undo() {
 
     assert_eq!(date_ink(), original_ink);
 
-    // 3. `Clear` empties the cell; one undo restores it.
+    // 4. Clear empties the cell; one undo restores it.
     f.click(edit_cell("r3", "col-start"));
     f.view_action(DatabaseViewAction::DatePickerClear);
     assert_eq!(start_of(&f.db(), "r3"), None);
@@ -470,7 +484,7 @@ fn date_picker_pages_months_picks_and_clears_with_reopen_and_single_undo() {
     f.undo();
     assert_eq!(start_of(&f.db(), "r3"), Some(original));
 
-    // 4. An empty cell picks local midnight of the day; `Escape` closes without a write.
+    // 5. An empty cell picks local midnight of the day; `Escape` closes without a write.
     f.click(edit_cell("r3", "col-start"));
     f.key("escape", Modifiers::default());
     assert_eq!(
@@ -568,8 +582,10 @@ fn table_row_selection_batch_delete_navigation_and_same_cell_double_click() {
         ("tab", Modifiers::default(), "r2", "col-start"),
         ("tab", Modifiers::default(), "r2", "col-est"),
         ("tab", Modifiers::default(), "r2", "col-prog"),
+        ("tab", Modifiers::default(), "r2", "col-done"),
         ("tab", Modifiers::default(), "r3", "title"),
-        ("tab", shift, "r2", "col-prog"),
+        ("tab", shift, "r2", "col-done"),
+        ("left", Modifiers::default(), "r2", "col-prog"),
         ("left", Modifiers::default(), "r2", "col-est"),
         ("up", Modifiers::default(), "r1", "col-est"),
         ("up", Modifiers::default(), "r1", "col-est"),

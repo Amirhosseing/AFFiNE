@@ -158,6 +158,10 @@ impl WorkspaceDocDirectory for DesktopDirectory {
                 .ok_or_else(|| DirectoryError::NotFound(id.clone()));
         }
         let id = EditorDocId::new(derive_page_id_for_op(&self.workspace_id, &intent));
+        if let Some(doc) = catalog.docs.get(&id).cloned() {
+            catalog.intents.insert(intent, (id, false));
+            return Ok(doc);
+        }
         catalog.now_ms = catalog.now_ms.saturating_add(1);
         let doc = EditorDocSummary {
             id: id.clone(),

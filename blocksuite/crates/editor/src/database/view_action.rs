@@ -71,14 +71,19 @@ fn toggle_panel(flow_state: &mut DatabaseFlowState, block_id: &str, panel: Activ
     auth.toolbar_panel = open.then_some(panel);
 }
 
-/// Write the picked day (or `None` to clear) into the `Date` cell under the open editor and
-/// close the picker. A picked day keeps the time of day of the stored value.
+enum DatePickerCommit {
+    Today(i64),
+    Pick(i64),
+    Clear,
+}
+
+/// Update the date cell while preserving its time of day.
 fn commit_date(
     page: &mut PageDocSession,
     flow_state: &mut DatabaseFlowState,
     block_id: &str,
     data: &DatabaseData,
-    day_index: Option<i64>,
+    action: DatePickerCommit,
     offset_at_ms: &dyn Fn(i64) -> i32,
     now_ms: u64,
 ) -> DocResult<AuthoringActionResult> {
@@ -89,11 +94,20 @@ fn commit_date(
         .cells
         .get(&(ed.row_id.clone(), ed.column_id.clone()))
         .and_then(DatabaseCellValue::as_i64);
-    let next = day_index.map(|day| match stored {
+    let day = match action {
+        DatePickerCommit::Today(day) | DatePickerCommit::Pick(day) => Some(day),
+        DatePickerCommit::Clear => None,
+    };
+    let next = day.map(|day| match stored {
         Some(ts) => timestamp_on_day(ts, day, offset_at_ms),
         None => day_index_to_local_midnight_ms(day, offset_at_ms),
     });
-    flow_state.authoring_mut(block_id).dismiss_popovers();
+    let auth = flow_state.authoring_mut(block_id);
+    if let DatePickerCommit::Today(today) = action {
+        auth.date_picker_month = Some(shown_month(None, None, today));
+    } else {
+        auth.dismiss_popovers();
+    }
     if next == stored {
         return Ok(done(false));
     }
@@ -161,23 +175,33 @@ pub(super) fn handle_view_action(
             auth.date_picker_month = Some(step_month(shown, *delta));
             Ok(done(false))
         }
-        DatabaseViewAction::DatePickerToday => {
-            flow_state.authoring_mut(block_id).date_picker_month =
-                Some(shown_month(None, None, today));
-            Ok(done(false))
-        }
+        DatabaseViewAction::DatePickerToday => commit_date(
+            page,
+            flow_state,
+            block_id,
+            data,
+            DatePickerCommit::Today(today),
+            offset_at_ms,
+            now_ms,
+        ),
         DatabaseViewAction::DatePickerPick { day_index } => commit_date(
             page,
             flow_state,
             block_id,
             data,
-            Some(*day_index),
+            DatePickerCommit::Pick(*day_index),
             offset_at_ms,
             now_ms,
         ),
-        DatabaseViewAction::DatePickerClear => {
-            commit_date(page, flow_state, block_id, data, None, offset_at_ms, now_ms)
-        }
+        DatabaseViewAction::DatePickerClear => commit_date(
+            page,
+            flow_state,
+            block_id,
+            data,
+            DatePickerCommit::Clear,
+            offset_at_ms,
+            now_ms,
+        ),
         DatabaseViewAction::ToggleRowSelected { row_id } => {
             flow_state.authoring_mut(block_id).dismiss_popovers();
             flow_state.toggle_row_selected(block_id, row_id);

@@ -1,16 +1,12 @@
-//! End-to-end tests of Kanban order and `+ Add Group`, the toolbar `Search`
-//! across Table, Kanban, and Calendar, and the Table footer `Calculate` statistics.
+//! End-to-end tests of Kanban order and `+ Add Group`, toolbar `Search`, and calendar resizing.
 
 use std::collections::BTreeSet;
 
 use blocksuite_editor::block_flow::FlowRect;
 
-use blocksuite_editor::database::{
-    self, DatabaseAuthoringHitKind, DatabaseViewAction, compute_stat,
-};
+use blocksuite_editor::database::{self, DatabaseAuthoringHitKind, DatabaseViewAction};
 use blocksuite_playground_doc::{
     read::{BlockContent, DatabaseData},
-    schema::DatabaseCellSpec,
     session::{DatabaseRowGroupUpdate, PageDocSession},
 };
 use ui::Modifiers;
@@ -77,14 +73,6 @@ fn shown_rows(f: &Fixture) -> BTreeSet<String> {
                 _ => None,
             })
             .collect()
-    })
-}
-
-/// `compute_stat` without the `LRI … PDI` isolate around formatted numbers.
-fn stat(calc: &str, db: &DatabaseData, col: &str) -> Option<String> {
-    compute_stat(calc, db, col, &db.rows).map(|s| {
-        s.trim_matches(|c| c == '\u{2066}' || c == '\u{2069}')
-            .to_string()
     })
 }
 
@@ -509,7 +497,7 @@ fn kanban_header_drag_reorders_lanes_and_reads_latest_peer_card_sort() {
 }
 
 #[test]
-fn search_filters_table_kanban_and_calendar_rows_and_calculate_persists_and_recomputes() {
+fn search_filters_table_kanban_and_calendar_rows_without_writing() {
     let f = Fixture::open(PlaygroundTheme::Light);
     let all = rows(&["r1", "r2", "r3", "r4", "r5"]);
     assert_eq!(shown_rows(&f), all);
@@ -550,61 +538,6 @@ fn search_filters_table_kanban_and_calendar_rows_and_calculate_persists_and_reco
         assert_eq!(shown_rows(&f), all, "{view}");
     }
     assert_eq!(v1(&f), before, "search writes nothing");
-
-    // 3. Footer statistics persist per column, recompute on edits, and undo in one step.
-    f.switch_view("v-table");
-    let calc = |db: &DatabaseData, col: &str| {
-        let view = db.views.iter().find(|v| v.id == "v-table").unwrap();
-        view.columns
-            .iter()
-            .find(|c| c.id == col)
-            .and_then(|c| c.stat_calc_type.clone())
-    };
-    // (column, statistic, shown value)
-    for (col, calc_id, shown) in [
-        ("col-est", "sum", "17.5"),
-        ("col-est", "avg", "4.375"),
-        ("title", "count-values", "5"),
-        ("col-start", "percent-not-empty", "100%"),
-    ] {
-        f.view_action(DatabaseViewAction::OpenCalcMenu {
-            column_id: col.into(),
-            group_key: String::new(),
-        });
-        f.view_action(DatabaseViewAction::SetCalc {
-            column_id: col.into(),
-            calc: calc_id.into(),
-        });
-        let db = f.db();
-        assert_eq!(calc(&db, col).as_deref(), Some(calc_id), "{col}");
-        assert_eq!(stat(calc_id, &db, col).as_deref(), Some(shown), "{col}");
-    }
-    let reopened = f.reopened_db();
-    assert_eq!(calc(&reopened, "col-est").as_deref(), Some("avg"));
-    assert_eq!(
-        calc(&reopened, "col-start").as_deref(),
-        Some("percent-not-empty")
-    );
-    let db_id = f.db.clone();
-    f.update(|v, _, cx| {
-        let page = v.page_mut().unwrap();
-        page.set_database_cell_value(&db_id, "r3", "col-est", DatabaseCellSpec::Number(10.0), 9)
-            .unwrap();
-        page.stop_capturing().unwrap();
-        v.refresh_document();
-        cx.notify();
-    });
-    let db = f.db();
-    assert_eq!(stat("avg", &db, "col-est").as_deref(), Some("5.5"));
-    f.undo();
-    f.undo();
-    assert_eq!(calc(&f.db(), "col-start"), None, "one undo per statistic");
-    assert_eq!(calc(&f.db(), "title").as_deref(), Some("count-values"));
-    assert!(
-        database::STAT_CALC_TYPES
-            .iter()
-            .any(|(id, ..)| *id == "percent-not-empty")
-    );
 }
 
 #[test]

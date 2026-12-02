@@ -18,6 +18,63 @@ use crate::{DesktopAppState, DocInspectorTab, PeekAction};
 
 use super::tests::open_test_shell;
 
+#[test]
+fn linked_doc_create_replay_after_directory_remount_preserves_body() {
+    use blocksuite_editor::directory::{EditorDocMode, WorkspaceDocDirectory};
+
+    use super::directory::DesktopDirectory;
+
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+    let store = &mut state.store;
+    let workspace_id = store.active_workspace().id.clone();
+    let intent = Some("seat4-one-create");
+    let mut directory = DesktopDirectory::new(workspace_id.clone());
+    directory.refresh(store);
+    let doc = directory
+        .create_linked_doc("A", EditorDocMode::Page, intent)
+        .unwrap();
+    assert!(directory.commit_creates(store));
+    assert!(
+        store
+            .append_paragraph(doc.id.as_str(), "existing paragraph", 1_000)
+            .is_some()
+    );
+    let before = store
+        .get_doc(doc.id.as_str())
+        .unwrap()
+        .session
+        .encode_update_v1()
+        .unwrap();
+
+    for refresh in [false, true] {
+        let mut reopened = DesktopDirectory::new(workspace_id.clone());
+        if refresh {
+            reopened.refresh(store);
+        }
+        let replay = reopened
+            .create_linked_doc("A", EditorDocMode::Page, intent)
+            .unwrap();
+        assert_eq!(replay.id, doc.id);
+        reopened.commit_creates(store);
+        assert!(!reopened.has_pending_creates());
+
+        let entry = store.get_doc(doc.id.as_str()).unwrap();
+        let paragraphs: Vec<_> = entry
+            .snapshot
+            .root
+            .as_ref()
+            .unwrap()
+            .walk()
+            .filter_map(|block| match &block.content {
+                BlockContent::Paragraph { text, .. } => Some(text.plain.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paragraphs, ["", "existing paragraph"]);
+        assert_eq!(entry.session.encode_update_v1().unwrap(), before);
+    }
+}
+
 fn has_reference(snapshot: &PageSnapshot, block: &str, target: &str) -> bool {
     extract_outbound_doc_refs(snapshot).iter().any(|edge| {
         edge.kind == OutboundRefKind::InlineMention

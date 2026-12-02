@@ -55,6 +55,8 @@ mod tests_view_controls;
 #[cfg(test)]
 mod tests_view_controls_board;
 #[cfg(test)]
+mod tests_view_controls_calc;
+#[cfg(test)]
 mod tests_view_state_layout_reuse;
 
 pub(crate) use dnd::DatabaseDropSettle;

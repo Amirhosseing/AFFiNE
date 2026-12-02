@@ -86,10 +86,72 @@ impl DesktopDocStore {
         now_ms: i64,
         intent_id: Option<&str>,
     ) -> String {
-        let Some((id, session, note_id, surface_id)) =
-            self.new_doc_session(&title, mode, journal_date.as_deref(), now_ms, intent_id)
-        else {
+        let intent_doc_id =
+            intent_id.map(|intent| derive_page_id_for_op(&self.active_workspace().id, intent));
+        if let Some(id) = &intent_doc_id
+            && self.docs.contains_key(id)
+        {
+            return id.clone();
+        }
+        let Ok(client_id) = try_random_client_id() else {
             return String::new();
+        };
+        let editor_mode = match mode {
+            DocMode::Page => EditorDocMode::Page,
+            DocMode::Edgeless => EditorDocMode::Edgeless,
+        };
+        let created = self.with_session(now_ms, |session| {
+            if let Some(id) = &intent_doc_id {
+                let doc_id =
+                    DocId::new(id.clone()).map_err(|err| ClientError::Store(err.to_string()))?;
+                let exists = session.is_doc_loaded(id)
+                    || session
+                        .directory()
+                        .lock_directory()
+                        .get_doc(&doc_id)
+                        .map_err(|err| ClientError::Store(err.to_string()))?
+                        .is_some();
+                if exists {
+                    return Ok((id.clone(), None));
+                }
+            }
+            let (summary, pending) =
+                session.create_document(&title, editor_mode, intent_id, now_ms)?;
+            session.enqueue_pending_persist_updates(pending);
+            let id = summary.id.as_str().to_owned();
+            if let Some(date) = journal_date.as_deref() {
+                session.set_doc_journal_date(&id, date, now_ms)?;
+            }
+            let bytes = session
+                .doc_update_v1(&id)
+                .ok_or_else(|| ClientError::DocNotFound(id.clone()))?;
+            Ok((id, Some(bytes)))
+        });
+        let (id, session, note_id, surface_id) = match created {
+            Some(Ok((id, None))) => return id,
+            Some(Ok((id, Some(bytes)))) => {
+                let Ok(mut session) = PageDocSession::new(&id, client_id) else {
+                    return String::new();
+                };
+                if !merge_into_replica(&mut session, &bytes) {
+                    return String::new();
+                }
+                self.mark_writer_started(&id);
+                (id, session, String::new(), String::new())
+            }
+            Some(Err(_)) => return String::new(),
+            None => {
+                let id = intent_doc_id.unwrap_or_else(|| {
+                    self.next_seq += 1;
+                    format!("doc-{}", self.next_seq)
+                });
+                let Some((session, note_id, surface_id)) =
+                    build_basic_doc_session(&id, &title, now_ms as u64, client_id)
+                else {
+                    return String::new();
+                };
+                (id, session, note_id, surface_id)
+            }
         };
         let Ok(typed_id) = DocId::new(id.clone()) else {
             return String::new();
@@ -141,57 +203,6 @@ impl DesktopDocStore {
         self.index_doc_links(&id);
         self.touch_meta();
         id
-    }
-
-    /// Build the page of a new document. With a connected session, the session creates the
-    /// document and the store keeps a replica of its page under a client ID of its own.
-    fn new_doc_session(
-        &mut self,
-        title: &str,
-        mode: DocMode,
-        journal_date: Option<&str>,
-        now_ms: i64,
-        intent_id: Option<&str>,
-    ) -> Option<(String, PageDocSession, String, String)> {
-        let client_id = try_random_client_id().ok()?;
-        let editor_mode = match mode {
-            DocMode::Page => EditorDocMode::Page,
-            DocMode::Edgeless => EditorDocMode::Edgeless,
-        };
-        let created = self.with_session(now_ms, |s| {
-            let (summary, pending) = s.create_document(title, editor_mode, intent_id, now_ms)?;
-            s.enqueue_pending_persist_updates(pending);
-            let id = summary.id.as_str().to_owned();
-            if let Some(date) = journal_date {
-                s.set_doc_journal_date(&id, date, now_ms)?;
-            }
-            let bytes = s
-                .doc_update_v1(&id)
-                .ok_or_else(|| ClientError::DocNotFound(id.clone()))?;
-            Ok((id, bytes))
-        });
-        match created {
-            Some(Ok((id, bytes))) => {
-                let mut session = PageDocSession::new(&id, client_id).ok()?;
-                if !merge_into_replica(&mut session, &bytes) {
-                    return None;
-                }
-                self.mark_writer_started(&id);
-                Some((id, session, String::new(), String::new()))
-            }
-            Some(Err(_)) => None,
-            None => {
-                let id = if let Some(intent) = intent_id {
-                    derive_page_id_for_op(&self.active_workspace().id, intent)
-                } else {
-                    self.next_seq += 1;
-                    format!("doc-{}", self.next_seq)
-                };
-                let (session, note_id, surface_id) =
-                    build_basic_doc_session(&id, title, now_ms as u64, client_id)?;
-                Some((id, session, note_id, surface_id))
-            }
-        }
     }
 
     /// Open or create the daily journal document for `date` (`YYYY-MM-DD`).

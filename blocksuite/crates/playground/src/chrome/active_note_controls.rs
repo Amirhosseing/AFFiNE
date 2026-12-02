@@ -11,7 +11,8 @@ use blocksuite_editor::{
 };
 use blocksuite_playground_doc::read::{BlockContent, PageSnapshot};
 use ui::{
-    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, MouseMoveEvent, SharedString,
+    div, prelude::*, px,
 };
 
 use crate::PlaygroundView;
@@ -19,6 +20,35 @@ use crate::PlaygroundView;
 use super::active_note::{
     fully_visible_in_viewport, icon_el, intersects_viewport, place_rect, to_viewport,
 };
+
+const CODE_BUTTON_SIZE: f32 = 28.0;
+
+fn active_note_code_toolbar_rect(
+    block: FlowRect,
+    scale: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> FlowRect {
+    let pad_x = (12.0 * scale).clamp(6.0, 20.0);
+    let width = (block.w - 2.0 * pad_x).max(120.0).min(viewport_width);
+    let x = (block.x + pad_x).clamp(0.0, viewport_width - width);
+    let above = block.y - CODE_BUTTON_SIZE;
+    let below = block.bottom() + 2.0;
+    let y = if scale >= 1.0 {
+        block.y + 4.0
+    } else if above >= 0.0 {
+        above
+    } else if below + CODE_BUTTON_SIZE <= viewport_height {
+        below
+    } else {
+        0.0
+    };
+    FlowRect::new(x, y, width, CODE_BUTTON_SIZE)
+}
+
+fn active_note_copy_icon(copied: bool) -> &'static str {
+    if copied { "DoneIcon" } else { "CopyIcon" }
+}
 
 impl PlaygroundView {
     #[allow(clippy::too_many_arguments)]
@@ -46,7 +76,8 @@ impl PlaygroundView {
                 .overlays
                 .code_more_menu()
                 .is_some_and(|m| m.block_id == block.block_id);
-        if !hovered && !focused && !picker_open {
+        let copied = self.overlays.copied_block() == Some(block.block_id.as_str());
+        if !hovered && !focused && !picker_open && !copied {
             return;
         }
         let code_lang = snapshot
@@ -62,13 +93,7 @@ impl PlaygroundView {
             code_lang.to_string()
         };
         let vp_rect = to_viewport(transform, vp_origin, &block.rect());
-        let pad_x = (12.0 * transform.scale).clamp(6.0, 20.0);
-        let bar_rect = FlowRect::new(
-            vp_rect.x + pad_x,
-            vp_rect.y + 4.0,
-            (vp_rect.w - 2.0 * pad_x).max(120.0),
-            28.0,
-        );
+        let bar_rect = active_note_code_toolbar_rect(vp_rect, transform.scale, vp_w, vp_h);
         if !intersects_viewport(&bar_rect, vp_w, vp_h) {
             return;
         }
@@ -82,16 +107,17 @@ impl PlaygroundView {
             .css_var("--affine-v2-button-secondary")
             .unwrap_or(palette.panel);
         let more_anchor = FlowRect::new(
-            bar_rect.right() - 28.0,
+            bar_rect.right() - CODE_BUTTON_SIZE,
             bar_rect.y + self.topbar_height(),
-            28.0,
-            28.0,
+            CODE_BUTTON_SIZE,
+            CODE_BUTTON_SIZE,
         );
 
         let mut lang_btn = div()
             .id(SharedString::from(format!("an-code-lang-{bid_lang}")))
-            .flex_none()
-            .h(px(28.0))
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .h(px(CODE_BUTTON_SIZE))
             .px(px(6.0))
             .rounded(px(4.0))
             .bg(btn_bg)
@@ -100,7 +126,7 @@ impl PlaygroundView {
             .gap(px(2.0))
             .text_size(px(12.0))
             .text_color(palette.text_secondary)
-            .child(lang_display);
+            .child(div().min_w(px(0.0)).truncate().child(lang_display));
         if !readonly {
             lang_btn = lang_btn
                 .cursor_pointer()
@@ -122,11 +148,11 @@ impl PlaygroundView {
             );
         }
 
-        let copy_btn = div()
+        let mut copy_btn = div()
             .id(SharedString::from(format!("an-code-copy-{bid_copy}")))
             .flex_none()
-            .w(px(28.0))
-            .h(px(28.0))
+            .w(px(CODE_BUTTON_SIZE))
+            .h(px(CODE_BUTTON_SIZE))
             .rounded(px(4.0))
             .bg(btn_bg)
             .flex()
@@ -138,13 +164,21 @@ impl PlaygroundView {
             .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
                 this.dispatch_overlay(OverlayEvent::CopyCode(bid_copy.clone()), w, cx);
             }))
-            .child(icon_el("CopyIcon", 16.0, palette.icon));
+            .child(icon_el(active_note_copy_icon(copied), 16.0, palette.icon));
+        if fully_visible_in_viewport(&bar_rect, vp_w, vp_h) {
+            copy_btn = copy_btn
+                .snapshot(
+                    format_args!("{}.toolbar.copy", block.snapshot_id()),
+                    Some(PAGE_SURFACE_ID),
+                )
+                .snapshot_text(if copied { "Copied" } else { "Copy" });
+        }
 
         let cap_btn = div()
             .id(SharedString::from(format!("an-code-cap-{bid_cap}")))
             .flex_none()
-            .w(px(28.0))
-            .h(px(28.0))
+            .w(px(CODE_BUTTON_SIZE))
+            .h(px(CODE_BUTTON_SIZE))
             .rounded(px(4.0))
             .bg(btn_bg)
             .flex()
@@ -167,8 +201,8 @@ impl PlaygroundView {
         let more_btn = div()
             .id(SharedString::from(format!("an-code-more-{bid_more}")))
             .flex_none()
-            .w(px(28.0))
-            .h(px(28.0))
+            .w(px(CODE_BUTTON_SIZE))
+            .h(px(CODE_BUTTON_SIZE))
             .rounded(px(4.0))
             .bg(btn_bg)
             .flex()
@@ -189,11 +223,20 @@ impl PlaygroundView {
             }))
             .child(icon_el("MoreVerticalIcon", 16.0, palette.icon));
 
-        let mut bar = place_rect(bar_rect)
+        let hover_top = bar_rect.y.min(vp_rect.bottom());
+        let hover_gap = bar_rect.y - hover_top;
+        let hit_rect = FlowRect::new(bar_rect.x, hover_top, bar_rect.w, bar_rect.h + hover_gap);
+        let mut bar = place_rect(hit_rect)
             .id(SharedString::from(format!(
                 "an-code-toolbar-{}",
                 block.block_id
             )))
+            .on_mouse_move(|event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button.is_none() {
+                    cx.stop_propagation();
+                }
+            })
+            .pt(px(hover_gap))
             .flex()
             .items_center()
             .gap(px(4.0))
@@ -201,6 +244,7 @@ impl PlaygroundView {
             .child(div().flex_1())
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
@@ -515,5 +559,192 @@ impl PlaygroundView {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundTheme, room_client::DocState,
+    };
+    use blocksuite_playground_doc::schema::{BlockSpec, ListType, ParagraphType};
+    use ui::{
+        AppContext, Application, HeadlessPlatform, Modifiers, PlatformInput, WindowOptions, point,
+    };
+    use y_octo::{Any, TextAttributes};
+
+    #[test]
+    fn code_toolbar_abuts_the_block_at_low_zoom_without_covering_text() {
+        for (scale, block, top) in [
+            (0.45, FlowRect::new(70.0, 100.0, 144.0, 80.0), 72.0),
+            (0.45, FlowRect::new(-40.0, 100.0, 70.0, 80.0), 72.0),
+            (0.45, FlowRect::new(70.0, -1.0, 144.0, 38.0), 39.0),
+            (0.45, FlowRect::new(70.0, -1.0, 144.0, 400.0), 0.0),
+            (1.0, FlowRect::new(70.0, 100.0, 320.0, 80.0), 104.0),
+        ] {
+            let rect = active_note_code_toolbar_rect(block, scale, 200.0, 300.0);
+            assert_eq!(rect.y, top);
+            assert_eq!(rect.h, 28.0);
+            assert!(rect.x >= 0.0 && rect.right() <= 200.0);
+        }
+    }
+
+    #[test]
+    fn copy_icon_uses_the_page_confirmation_glyph() {
+        assert_eq!(active_note_copy_icon(false), "CopyIcon");
+        assert_eq!(active_note_copy_icon(true), "DoneIcon");
+    }
+
+    #[test]
+    fn active_note_code_copy_works_at_the_canvas_top_edge() {
+        let mut doc = DocState::new("active-note-zoom", 51).unwrap();
+        doc.workspace
+            .create_page(HOME_PAGE_ID, "Active Note Test", 1)
+            .unwrap();
+        let page = doc.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        page.add_block(
+            "root",
+            BlockSpec::Page {
+                title: "Active Note Test".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.structural_edit(100, |page| {
+            page.add_block(
+                "note-1",
+                BlockSpec::Note {
+                    xywh: Some("[0,0,640,480]".into()),
+                },
+                Some("root"),
+                None,
+                100,
+            )?;
+            for (id, spec) in [
+                (
+                    "todo-1",
+                    BlockSpec::List {
+                        list_type: ListType::Todo,
+                        text: "Ship Active Note".into(),
+                        checked: false,
+                        order: None,
+                    },
+                ),
+                (
+                    "code-1",
+                    BlockSpec::Code {
+                        language: Some("Rust".into()),
+                        text: "fn main() {}".into(),
+                        caption: String::new(),
+                    },
+                ),
+                (
+                    "link-p",
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: "Visit AFFiNE".into(),
+                    },
+                ),
+            ] {
+                page.add_block(id, spec, Some("note-1"), None, 100)?;
+            }
+            let mut attrs = TextAttributes::new();
+            attrs.insert("link".into(), Any::String("https://affine.pro".into()));
+            page.format_text("link-p", "prop:text", 6, 6, attrs, 100)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        let win = app
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |_, cx| {
+                    cx.new(|cx| {
+                        let mut view = PlaygroundView::with_options(
+                            PlaygroundOptions {
+                                theme: PlaygroundTheme::Light,
+                                mode: PlaygroundMode::Edgeless,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                        view.set_document(doc, cx);
+                        view
+                    })
+                })
+            })
+            .unwrap();
+        let hw = platform.windows().into_iter().next().unwrap();
+        platform.run_until_parked();
+        hw.request_frame();
+        app.update(|cx| {
+            win.update(cx, |view, window, cx| {
+                view.set_edgeless_camera(-80.0, 76.5, 0.45, cx);
+                assert!(view.edgeless_begin_inline_edit("note-1", window, cx));
+            })
+            .unwrap()
+        });
+        platform.run_until_parked();
+        hw.request_frame();
+
+        let (code, canvas_top) = app.update(|cx| {
+            win.update(cx, |view, window, _| {
+                let (_, layout, transform) = view.active_overlay_target().unwrap();
+                let code = transform
+                    .unwrap()
+                    .rect_to_screen(&layout.block("code-1").unwrap().rect());
+                (code, f32::from(view.canvas_rect(window).0.y))
+            })
+            .unwrap()
+        });
+        let hover_y = code.y + code.h * 0.5;
+        assert!(code.y < canvas_top && hover_y > canvas_top);
+        hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(code.x + 40.0), px(hover_y)),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }));
+        platform.run_until_parked();
+        hw.request_frame();
+        let copy = app.update(|cx| {
+            win.update(cx, |_, window, _| {
+                if let Ok(dir) = std::env::var("EDGELESS_EVIDENCE_DIR") {
+                    window
+                        .render_to_image()
+                        .unwrap()
+                        .save(std::path::Path::new(&dir).join("top-edge.png"))
+                        .unwrap();
+                }
+                window.frame_snapshot().elements["page.block.code-1.toolbar.copy"].bounds
+            })
+            .unwrap()
+        });
+        assert!(copy.y >= code.bottom());
+        hw.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(
+                px(copy.x + copy.width * 0.5),
+                px((code.bottom() + copy.y) * 0.5),
+            ),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        }));
+        platform.run_until_parked();
+        hw.request_frame();
+        hw.simulate_click(point(
+            px(copy.x + copy.width * 0.5),
+            px(copy.y + copy.height * 0.5),
+        ));
+        platform.run_until_parked();
+        assert_eq!(
+            app.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("fn main() {}"),
+        );
     }
 }

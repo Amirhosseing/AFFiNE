@@ -29,10 +29,16 @@ impl ChromeHoverTarget {
         brush_widths: &[f64],
         os: OperatingSystem,
     ) -> Option<(Cow<'static, str>, Option<&'static str>, TooltipOwner)> {
+        let apple = matches!(os, OperatingSystem::Mac | OperatingSystem::Ios);
         match self {
-            Self::Tool(i) => TOOL_SPECS
-                .get(i)
-                .map(|s| (Cow::Borrowed(s.label), s.shortcut, TooltipOwner::Toolbar)),
+            Self::Tool(i) => TOOL_SPECS.get(i).map(|s| {
+                let shortcut = if apple && s.id == "highlighter" {
+                    Some("⇧ P")
+                } else {
+                    s.shortcut
+                };
+                (Cow::Borrowed(s.label), shortcut, TooltipOwner::Toolbar)
+            }),
             Self::Shape(i) => SHAPE_SPECS
                 .get(i)
                 .map(|s| (Cow::Borrowed(s.label), s.shortcut, TooltipOwner::Toolbar)),
@@ -52,11 +58,7 @@ impl ChromeHoverTarget {
                 )
             }),
             Self::Zoom(i) => ZOOM_SPECS.get(i).map(|s| {
-                let shortcut = if matches!(os, OperatingSystem::Mac | OperatingSystem::Ios) {
-                    s.apple_shortcut
-                } else {
-                    s.shortcut
-                };
+                let shortcut = if apple { s.apple_shortcut } else { s.shortcut };
                 (Cow::Borrowed(s.label), Some(shortcut), TooltipOwner::Zoom)
             }),
         }
@@ -106,7 +108,7 @@ pub(super) const TOOL_SPECS: [ToolButtonSpec; 9] = [
     ToolButtonSpec {
         id: "highlighter",
         label: "Highlighter",
-        shortcut: Some("⇧ P"),
+        shortcut: Some("Shift+P"),
     },
     ToolButtonSpec {
         id: "text",
@@ -203,3 +205,32 @@ pub(super) const ZOOM_SPECS: [ZoomButtonSpec; 4] = [
         shortcut: "Ctrl++",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlighter_shortcut_follows_host_platform() {
+        let index = TOOL_SPECS
+            .iter()
+            .position(|tool| tool.id == "highlighter")
+            .unwrap();
+        for (os, expected) in [
+            (OperatingSystem::Mac, "⇧ P"),
+            (OperatingSystem::Ios, "⇧ P"),
+            (OperatingSystem::Linux, "Shift+P"),
+            (OperatingSystem::Windows, "Shift+P"),
+            (OperatingSystem::Android, "Shift+P"),
+        ] {
+            assert_eq!(
+                ChromeHoverTarget::Tool(index).tooltip_spec(false, &[], os),
+                Some((
+                    Cow::Borrowed("Highlighter"),
+                    Some(expected),
+                    TooltipOwner::Toolbar
+                ))
+            );
+        }
+    }
+}

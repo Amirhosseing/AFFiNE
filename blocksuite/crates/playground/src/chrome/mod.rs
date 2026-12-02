@@ -8,9 +8,10 @@ pub(crate) use active_note::ActiveNoteFlowCache;
 use ui::{AnyElement, FontWeight, MouseButton, Window, canvas, div, point, prelude::*, px, size};
 
 use crate::{
-    block_flow::{PAGE_SURFACE_ID, PageViewport, RemotePresence, page_elements},
+    block_flow::{FlowKind, PAGE_SURFACE_ID, PageViewport, RemotePresence, page_elements},
+    database::{DatabaseAuthoringHitKind, DatabaseViewAction},
     room_client::RoomStatus,
-    theme::{FONT_SANS, Palette},
+    theme::{FONT_SANS, Palette, TYPOGRAPHY},
 };
 
 use super::*;
@@ -21,6 +22,10 @@ pub(crate) struct ImeInsetsState {
     pub(crate) last_keyboard: f32,
     pub(crate) last_bottom: f32,
     pub(crate) host_override: f32,
+}
+
+fn uses_mobile_keyboard_slot(touch_host: bool, embedded: bool, viewport_width: f32) -> bool {
+    touch_host || (!embedded && viewport_width < 600.0)
 }
 
 impl PlaygroundView {
@@ -80,7 +85,8 @@ impl PlaygroundView {
         };
         let was_toolbar_visible = self.overlays.keyboard_toolbar_visible();
         let live_kb_inset = self.effective_ime_bottom(window);
-        let is_mobile_slot = self.is_touch_host() || viewport_width < 600.0;
+        let is_mobile_slot =
+            uses_mobile_keyboard_slot(self.is_touch_host(), self.hide_chrome, viewport_width);
         let table_bar_owns_slot = is_mobile_slot
             && self.database_record_sheet.is_none()
             && self.table_cell.is_some()
@@ -183,6 +189,7 @@ impl PlaygroundView {
             )
         });
         let modal_blocks_input = self.has_non_text_modal_open();
+        let calc_hover = self.database_calc_hover_labels(palette, window);
         surface
             .children(page_elements(&layout, marks, viewport, &paint))
             .children(local)
@@ -203,9 +210,98 @@ impl PlaygroundView {
                 )
             })
             .children(controls)
+            .children(calc_hover)
             .children(table_toolbar)
             .children(scrollbar)
             .into_any_element()
+    }
+
+    /// The cached table body paints configured stats. Empty footers use the same hit
+    /// rectangles as the menu, so mouse hover does not invalidate the block layout.
+    fn database_calc_hover_labels(&self, palette: &Palette, window: &Window) -> Vec<AnyElement> {
+        if self.is_database_write_readonly()
+            || self.is_touch_host()
+            || self.database_hover_suppressed_by_modal_or_menu()
+            || self.database_drag.is_some()
+        {
+            return Vec::new();
+        }
+        let Some((snapshot, layout, _)) = self.active_overlay_target() else {
+            return Vec::new();
+        };
+        let (origin, size) = self.canvas_rect(window);
+        let (ox, oy) = (f32::from(origin.x), f32::from(origin.y));
+        let mut labels = Vec::new();
+        for block in layout
+            .blocks
+            .iter()
+            .filter(|b| b.body.kind == FlowKind::Database)
+        {
+            let Some(BlockContent::Database(data)) =
+                snapshot.block(&block.block_id).map(|n| &n.content)
+            else {
+                continue;
+            };
+            let state = self.flow.database_state.state_for(&block.block_id);
+            let view = state
+                .active_view_id
+                .as_deref()
+                .and_then(|id| data.views.iter().find(|v| v.id == id))
+                .or_else(|| data.views.first());
+            for hit in self.flow.database_authoring_hits(&block.block_id) {
+                let DatabaseAuthoringHitKind::View(DatabaseViewAction::OpenCalcMenu {
+                    column_id,
+                    group_key,
+                }) = &hit.kind
+                else {
+                    continue;
+                };
+                if view.is_some_and(|view| {
+                    view.columns.iter().any(|column| {
+                        column.id == *column_id
+                            && column
+                                .stat_calc_type
+                                .as_deref()
+                                .is_some_and(|calc| calc != "none")
+                    })
+                }) || state.authoring.calc_menu.is_some()
+                {
+                    continue;
+                }
+                let Some(rect) = self.database_clipped_local_rect_to_screen(
+                    &block.block_id,
+                    hit.rect,
+                    hit.scrolls_x,
+                    window,
+                ) else {
+                    continue;
+                };
+                let rect = rect.translated(-ox, -oy);
+                if !active_note::intersects_viewport(&rect, size.width.into(), size.height.into()) {
+                    continue;
+                }
+                labels.push(
+                    active_note::place_rect(rect)
+                        .id(ui::SharedString::from(format!(
+                            "calc-footer:{}:{column_id}:{group_key}",
+                            block.block_id
+                        )))
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .px(px(8.0))
+                        .font_family(FONT_SANS)
+                        .text_size(px(TYPOGRAPHY.font_xs_px))
+                        .text_color(palette.placeholder)
+                        .opacity(0.0)
+                        .hover(|style| style.opacity(1.0))
+                        .child(div().flex_1())
+                        .child(div().min_w(px(0.0)).truncate().child("Calculate"))
+                        .into_any_element(),
+                );
+            }
+        }
+        labels
     }
 
     /// Shown while a live room has not delivered a page yet.
@@ -432,6 +528,7 @@ impl PlaygroundView {
         });
         let active_note_controls =
             self.render_active_note_controls(palette, viewport_width, viewport_height, window, cx);
+        let calc_hover = self.database_calc_hover_labels(palette, window);
         div()
             .relative()
             .flex_1()
@@ -478,6 +575,7 @@ impl PlaygroundView {
             )
             .child(layer)
             .children(input_overlay)
+            .children(calc_hover)
             .children(active_note_controls)
             .into_any_element()
     }
@@ -656,5 +754,28 @@ impl ui::Render for PlaygroundView {
             root = root.child(self.embedded_origin_probe());
         }
         root.child(content).children(popovers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_mobile_keyboard_slot;
+
+    #[test]
+    fn keyboard_slot_follows_touch_host_or_narrow_standalone_view() {
+        for (touch, embedded, width, expected) in [
+            (false, true, 590.0, false),
+            (false, true, 390.0, false),
+            (false, false, 590.0, true),
+            (false, false, 600.0, false),
+            (true, true, 1024.0, true),
+            (true, false, 768.0, true),
+        ] {
+            assert_eq!(
+                uses_mobile_keyboard_slot(touch, embedded, width),
+                expected,
+                "{touch:?}, {embedded:?}, {width}"
+            );
+        }
     }
 }
