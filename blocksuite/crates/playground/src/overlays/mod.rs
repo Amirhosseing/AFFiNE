@@ -81,6 +81,28 @@ impl OverlayHost for crate::PlaygroundView {
         )
     }
 
+    fn overlay_pane_origin(&self) -> ui::Point<ui::Pixels> {
+        self.pane_origin()
+    }
+
+    fn code_toolbar_target_is_current(
+        &self,
+        generation: u64,
+        doc_id: &str,
+        block_id: &str,
+    ) -> bool {
+        self.overlays.code_toolbar_generation_is_current(generation)
+            && self.snapshot.as_deref().is_some_and(|snapshot| {
+                snapshot.doc_id == doc_id
+                    && snapshot.block(block_id).is_some_and(|block| {
+                        matches!(
+                            block.content,
+                            blocksuite_playground_doc::read::BlockContent::Code { .. }
+                        )
+                    })
+            })
+    }
+
     fn code_menu_source(
         &self,
         generation: u64,
@@ -3348,7 +3370,7 @@ mod tests {
     }
 
     #[test]
-    fn code_menu_copy_ignores_mouse_release_after_workspace_switch() {
+    fn code_menu_actions_ignore_mouse_release_after_workspace_switch() {
         fn document(room: &str, text: &str) -> crate::DocState {
             let mut state = crate::DocState::new(room, 501).unwrap();
             state
@@ -3389,8 +3411,24 @@ mod tests {
             state
         }
 
+        let encode = |state: &crate::DocState| {
+            state
+                .workspace
+                .page(HOME_PAGE_ID)
+                .unwrap()
+                .encode_update_v1()
+                .unwrap()
+        };
         let session = open(1280, 800, PlaygroundTheme::Light);
-        for action in ["copy_markdown", "copy_block_link"] {
+        let mut changed = Vec::new();
+        for action in [
+            "delete",
+            "duplicate",
+            "wrap",
+            "line_number",
+            "copy_markdown",
+            "copy_block_link",
+        ] {
             session.view(|view, cx| view.set_document(document("workspace-a", "first"), cx));
             session.overlay(OverlayEvent::ToggleCodeMoreMenu {
                 block_id: "code".into(),
@@ -3402,6 +3440,7 @@ mod tests {
             session.app.update(|cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string("previous clipboard".into()));
             });
+            let original = session.view(|view, _| encode(view.document()));
             session
                 .headless
                 .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
@@ -3411,7 +3450,12 @@ mod tests {
                     click_count: 1,
                     first_mouse: false,
                 }));
-            session.view(|view, cx| view.set_document(document("workspace-b", "second"), cx));
+            let replacement = document("workspace-b", "second");
+            let expected = encode(&replacement);
+            session.view(|view, cx| {
+                assert_eq!(encode(view.document()), original);
+                view.set_document(replacement, cx);
+            });
             session
                 .headless
                 .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
@@ -3428,6 +3472,13 @@ mod tests {
                 Some("previous clipboard".into()),
                 "{action} must leave the clipboard alone after a workspace switch",
             );
+            if session.view(|view, _| encode(view.document())) != expected {
+                changed.push(action);
+            }
         }
+        assert!(
+            changed.is_empty(),
+            "stale actions changed the replacement: {changed:?}"
+        );
     }
 }

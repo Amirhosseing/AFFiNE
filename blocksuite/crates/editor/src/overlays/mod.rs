@@ -148,6 +148,15 @@ use ui::{Context, Motion, MotionCurve, Pixels, Point, Window};
 pub trait OverlayHost: 'static + Sized {
     fn block_url(&self, doc_id: &str, block_id: &str) -> String;
 
+    /// Window coordinates of the editor pane's top-left corner.
+    fn overlay_pane_origin(&self) -> Point<Pixels> {
+        Point::default()
+    }
+
+    /// Check the target of a rendered code toolbar action.
+    fn code_toolbar_target_is_current(&self, generation: u64, doc_id: &str, block_id: &str)
+    -> bool;
+
     /// The current `(language, text)` for the open code menu in this overlay generation.
     fn code_menu_source(
         &self,
@@ -286,6 +295,11 @@ pub struct OverlayScene<'a> {
 }
 
 impl OverlayScene<'_> {
+    /// Translate pane-local bounds for comparison with window input events.
+    pub(crate) fn rect_to_window(rect: FlowRect, pane_origin: Point<Pixels>) -> FlowRect {
+        rect.translated(pane_origin.x.into(), pane_origin.y.into())
+    }
+
     /// The page viewport below the top bar.
     pub fn page_viewport(&self) -> PageViewport {
         PageViewport {
@@ -410,9 +424,14 @@ pub struct Overlays {
 }
 
 impl Overlays {
+    /// Check that the editor has not reset since a code toolbar was rendered.
+    pub fn code_toolbar_generation_is_current(&self, generation: u64) -> bool {
+        self.reset_generation == generation
+    }
+
     /// Check that a rendered copy action still belongs to the open code menu.
     pub fn code_menu_is_current(&self, generation: u64, block_id: &str) -> bool {
-        self.reset_generation == generation
+        self.code_toolbar_generation_is_current(generation)
             && self
                 .code_more_menu()
                 .is_some_and(|menu| menu.block_id == block_id)
@@ -498,6 +517,226 @@ impl Overlays {
                 true
             }
             None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod pane_dismissal_tests {
+    use super::*;
+    use crate::{
+        block_flow::{FlowStats, FormFactor, page_geometry},
+        theme::{PlaygroundTheme, register_bundled_fonts},
+    };
+    use ui::{
+        AppContext, Application, Bounds, Direction, HeadlessPlatform, Render, WindowBounds,
+        WindowOptions, div, point, prelude::*, px, size,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Surface {
+        Toolbar,
+        BlockMenu,
+        LinkPopup,
+        Slash,
+    }
+
+    struct Pane {
+        origin: Point<Pixels>,
+        surface: Surface,
+        exempt: Vec<FlowRect>,
+        dismissals: usize,
+    }
+
+    impl OverlayHost for Pane {
+        fn block_url(&self, _: &str, _: &str) -> String {
+            String::new()
+        }
+
+        fn overlay_pane_origin(&self) -> Point<Pixels> {
+            self.origin
+        }
+
+        fn code_toolbar_target_is_current(&self, _: u64, _: &str, _: &str) -> bool {
+            false
+        }
+
+        fn code_menu_source(&self, _: u64, _: &str, _: &str) -> Option<(&str, &str)> {
+            None
+        }
+
+        fn dispatch_overlay(&mut self, event: OverlayEvent, _: &mut Window, _: &mut Context<Self>) {
+            if matches!(
+                event,
+                OverlayEvent::CloseBlockSubmenu
+                    | OverlayEvent::CloseBlockMenu
+                    | OverlayEvent::CloseLinkPopup
+                    | OverlayEvent::CloseSlashMenu
+            ) {
+                self.dismissals += 1;
+            }
+        }
+    }
+
+    impl Render for Pane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let snapshot = PageSnapshot {
+                doc_id: "doc".into(),
+                root: None,
+                detached: vec![],
+            };
+            let layout = FlowLayout {
+                blocks: vec![],
+                width: 400.0,
+                height: 800.0,
+                direction: Direction::Ltr,
+                stats: FlowStats::default(),
+            };
+            let scene = OverlayScene {
+                snapshot: &snapshot,
+                layout: &layout,
+                geometry: page_geometry(590.0),
+                window: (590.0, 800.0),
+                pane_origin: self.origin,
+                bottom_inset: 0.0,
+                bottom_toolbar_inset: 0.0,
+                scroll_y: 0.0,
+                direction: Direction::Ltr,
+                form_factor: FormFactor::Desktop,
+                is_touch: false,
+                focused_code_block: None,
+                selected_image_block: None,
+                can_download_blobs: false,
+                selected_attachment_block: None,
+                selected_bookmark_block: None,
+                selected_embed_block: None,
+                selected_callout_block: None,
+                selected_latex_block: None,
+                selection: None,
+                screen_transform: None,
+                suppress_floating_format_buttons: false,
+                page_readonly: false,
+                local_collapsed: &BTreeSet::new(),
+                topbar_height: 0.0,
+            };
+            let palette = PlaygroundTheme::Light.palette();
+            let mut overlays = Overlays::new();
+            let anchor = FlowRect::new(80.0, 200.0, 40.0, 26.0);
+            let children = match self.surface {
+                Surface::Toolbar => {
+                    let panel_rect = FlowRect::new(80.0, 240.0, 176.0, 90.0);
+                    let panel = toolbar_dropdown_panel(
+                        "test", panel_rect, 1.0, true, "test", "root", &palette,
+                    );
+                    self.exempt = vec![anchor, panel_rect];
+                    vec![dismiss_submenu_outside(panel, anchor, cx).into_any_element()]
+                }
+                Surface::BlockMenu => {
+                    overlays.open_block_menu("block".into(), (80.0, 200.0), true, true, 0.0);
+                    let menu = overlays.block_menu.as_mut().unwrap();
+                    menu.handle_screen_rect = Some(anchor);
+                    menu.turn_into_open = true;
+                    let children = block_menu::render_block_menu(
+                        menu,
+                        scene.popover_viewport(),
+                        &palette,
+                        200.0,
+                        cx,
+                    );
+                    self.exempt = vec![anchor, menu.submenu_rect.unwrap()];
+                    children
+                }
+                Surface::LinkPopup => {
+                    overlays.open_link_popup(
+                        LinkPopupTarget::Link {
+                            block_id: "block".into(),
+                            start_utf16: 0,
+                            end_utf16: 3,
+                            url: "https://example.test/".into(),
+                        },
+                        anchor,
+                        false,
+                        0.0,
+                    );
+                    overlays.block_submenu = Some(BlockToolbarSubmenu::LinkPopupMore);
+                    let children = overlays.render_link_popup(&scene, &palette, 200.0, cx);
+                    self.exempt = vec![overlays.link_popup().unwrap().submenu_rect.unwrap()];
+                    children
+                }
+                Surface::Slash => {
+                    overlays.open_slash("block".into(), 0, Some(anchor), false, 0.0);
+                    overlays.slash.as_mut().unwrap().submenu_open = true;
+                    let children = overlays.render_slash(&scene, &palette, 200.0, cx);
+                    self.exempt = vec![overlays.slash_menu().unwrap().submenu_rect.unwrap()];
+                    children
+                }
+            };
+            div().size_full().relative().child(
+                div()
+                    .absolute()
+                    .left(self.origin.x)
+                    .top(self.origin.y)
+                    .w(px(scene.window.0))
+                    .h(px(scene.window.1))
+                    .children(children),
+            )
+        }
+    }
+
+    #[test]
+    fn overlay_dismissal_respects_pane_origin_for_triggers_and_submenus() {
+        for origin in [point(px(0.0), px(0.0)), point(px(850.0), px(84.0))] {
+            for surface in [
+                Surface::Toolbar,
+                Surface::BlockMenu,
+                Surface::LinkPopup,
+                Surface::Slash,
+            ] {
+                let platform = HeadlessPlatform::new(1440, 900, 1.0);
+                let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+                let window = app.update(|cx| {
+                    register_bundled_fonts(cx).unwrap();
+                    cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(0.0), px(0.0)),
+                                size(px(1440.0), px(900.0)),
+                            ))),
+                            ..WindowOptions::default()
+                        },
+                        |_, cx| {
+                            cx.new(|_| Pane {
+                                origin,
+                                surface,
+                                exempt: Vec::new(),
+                                dismissals: 0,
+                            })
+                        },
+                    )
+                    .unwrap()
+                });
+                let headless = platform.windows().into_iter().next().unwrap();
+                headless.request_frame();
+                let positions =
+                    app.update(|cx| window.update(cx, |pane, _, _| pane.exempt.clone()).unwrap());
+                assert!(!positions.is_empty(), "{surface:?}");
+                let press = |position| {
+                    headless.simulate_click(position);
+                    app.update(|cx| window.update(cx, |pane, _, _| pane.dismissals).unwrap())
+                };
+                let first = positions[0];
+                for rect in positions {
+                    let position =
+                        origin + point(px(rect.x + rect.w * 0.5), px(rect.y + rect.h * 0.5));
+                    assert_eq!(press(position), 0, "{surface:?} at {origin:?}");
+                }
+                let outside = if origin.x > px(0.0) {
+                    point(px(first.x + first.w * 0.5), px(first.y + first.h * 0.5))
+                } else {
+                    point(px(730.0), px(10.0))
+                };
+                assert_eq!(press(outside), 1, "{surface:?} at {origin:?}");
+            }
         }
     }
 }

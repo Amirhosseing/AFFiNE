@@ -3,8 +3,8 @@
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, ScrollEvent,
-    SharedString, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, ElementId, FontWeight, MouseButton, MouseDownEvent,
+    ScrollEvent, div, prelude::*, px,
 };
 
 use crate::{
@@ -17,6 +17,8 @@ use super::{
     POPOVER_EDGE_MARGIN, TOOLBAR_PADDING, TOOLBAR_RADIUS, display_code_language, emit, icon, place,
     place_touch_docked_toolbar,
 };
+
+use super::more_menu::CodeToolbarTarget;
 
 type TouchItem<'a> = (f32, Box<dyn FnOnce(bool) -> AnyElement + 'a>);
 
@@ -94,6 +96,7 @@ impl Overlays {
         let brand_bg = palette.brand.opacity(0.14);
         let danger = palette.error;
         let snap_prefix = flow_block.snapshot_id();
+        let target = CodeToolbarTarget::new(self, scene, block_id);
 
         let make_icon_item = |suffix: &'static str,
                               active: bool,
@@ -102,8 +105,7 @@ impl Overlays {
                               glyph: AnyElement,
                               cx: &mut Context<V>|
          -> TouchItem<'_> {
-            let click_handler = emit(cx, move |_: &ClickEvent| ev.clone());
-            let dom_id = SharedString::from(format!("code-touch-{suffix}-{block_id}"));
+            let click_handler = target.on_click(cx, ev);
             (
                 btn,
                 Box::new(move |fully_visible| {
@@ -121,7 +123,7 @@ impl Overlays {
                         .hover(move |s| s.bg(hover_bg))
                         .child(glyph);
                     div()
-                        .id(dom_id)
+                        .id(suffix)
                         .flex_none()
                         .w(px(btn))
                         .h(px(btn))
@@ -153,7 +155,6 @@ impl Overlays {
             let chevron_size = if compact { 12.0 } else { 16.0 };
             let lang_ev = OverlayEvent::OpenCodeLangPicker(block_id.to_string());
             let click_handler = emit(cx, move |_: &ClickEvent| lang_ev.clone());
-            let dom_id = SharedString::from(format!("code-touch-lang-{block_id}"));
             let text_col = palette.text_primary;
             let chevron = icon("ArrowDownSmallIcon", chevron_size, palette.icon);
             items.push((
@@ -163,7 +164,7 @@ impl Overlays {
                         return div().into_any_element();
                     }
                     div()
-                        .id(dom_id)
+                        .id("lang")
                         .w(px(lang_w))
                         .h(px(btn))
                         .px(px(lang_padding))
@@ -195,7 +196,6 @@ impl Overlays {
             let preview_label = if in_preview { "Code" } else { "Preview" };
             let preview_ev = OverlayEvent::ToggleCodePreview(block_id.to_string());
             let click_handler = emit(cx, move |_: &ClickEvent| preview_ev.clone());
-            let dom_id = SharedString::from(format!("code-touch-preview-{block_id}"));
             let text_col = if in_preview {
                 palette.brand
             } else {
@@ -208,7 +208,7 @@ impl Overlays {
                         return div().into_any_element();
                     }
                     div()
-                        .id(dom_id)
+                        .id("preview")
                         .w(px(preview_w))
                         .h(px(btn))
                         .px(px(6.0))
@@ -336,7 +336,10 @@ impl Overlays {
 
         let strip = Self::build_touch_scroll_strip(avail_w, btn, gap, scroll_x, palette, items);
         let mut root = place(rect)
-            .id(SharedString::from(format!("code-touch-toolbar-{block_id}")))
+            .id((
+                ElementId::from("code-touch-toolbar"),
+                target.block_id.clone(),
+            ))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(|_: &MouseDownEvent, _, _| {})
@@ -363,7 +366,7 @@ impl Overlays {
                 action: CodeMoreActionKind::Delete,
             };
             let del_btn = div()
-                .id(SharedString::from(format!("code-touch-delete-{block_id}")))
+                .id("delete")
                 .flex_none()
                 .w(px(btn))
                 .h(px(btn))
@@ -374,7 +377,7 @@ impl Overlays {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(emit(cx, move |_: &ClickEvent| del_ev.clone()))
+                .on_click(target.on_click(cx, del_ev))
                 .snapshot(format_args!("{snap_prefix}.delete"), Some("root.canvas"))
                 .snapshot_text("Delete")
                 .child(icon("DeleteIcon", 16.0, danger));

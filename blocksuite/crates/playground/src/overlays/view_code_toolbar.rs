@@ -90,6 +90,7 @@ impl PlaygroundView {
 
 #[cfg(test)]
 mod tests {
+    use blocksuite_playground_doc::read::BlockContent;
     use ui::{
         FrameSnapshot, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId,
         TouchPhase, point, px,
@@ -97,7 +98,11 @@ mod tests {
 
     use crate::{
         FormFactor, PlaygroundOptions,
-        overlays::tests::{Session, element, open_with_options},
+        block_flow::FlowRect,
+        overlays::{
+            OverlayEvent,
+            tests::{Session, element, open_with_options},
+        },
     };
 
     fn activate(session: &Session, frame: &FrameSnapshot, id: &str, touch: bool) {
@@ -121,6 +126,50 @@ mod tests {
                     force: None,
                 }));
             session.platform.run_until_parked();
+        }
+    }
+
+    #[test]
+    fn code_toolbar_menu_edits_apply_and_undo_in_one_step() {
+        let session = open_with_options(1280, 800, PlaygroundOptions::default());
+        let state = || {
+            session.view(|view, _| {
+                let snapshot = view.page_snapshot().unwrap();
+                (
+                    snapshot.block_count(),
+                    snapshot.block("showcase-code").map(|block| {
+                        let BlockContent::Code { wrap, .. } = &block.content else {
+                            panic!("expected a code block");
+                        };
+                        let line_number = block
+                            .props
+                            .get("prop:lineNumber")
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(true);
+                        (*wrap, line_number)
+                    }),
+                )
+            })
+        };
+        let (count, flags) = state();
+        let (wrap, line_number) = flags.unwrap();
+
+        for (action, expected) in [
+            ("wrap", (count, Some((!wrap, line_number)))),
+            ("line_number", (count, Some((wrap, !line_number)))),
+            ("duplicate", (count + 1, flags)),
+            ("delete", (count - 1, None)),
+        ] {
+            session.overlay(OverlayEvent::ToggleCodeMoreMenu {
+                block_id: "showcase-code".into(),
+                anchor: FlowRect::new(400.0, 200.0, 28.0, 28.0),
+            });
+            let frame = session.settle();
+            session.click(&frame, &format!("overlay.code_more_menu.{action}"));
+            assert_eq!(state(), expected, "{action}");
+            session.undo();
+            assert_eq!(state(), (count, flags), "{action} undo");
+            session.overlay(OverlayEvent::CloseCodeMoreMenu);
         }
     }
 

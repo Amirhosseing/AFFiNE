@@ -454,6 +454,7 @@ pub fn dismiss_submenu_outside<V: OverlayHost>(
     cx: &mut Context<V>,
 ) -> Stateful<Div> {
     panel.on_mouse_down_out(cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
+        let bar = OverlayScene::rect_to_window(bar, view.overlay_pane_origin());
         if !bar.contains(f32::from(ev.position.x), f32::from(ev.position.y)) {
             view.dispatch_overlay(OverlayEvent::CloseBlockSubmenu, window, cx);
         }

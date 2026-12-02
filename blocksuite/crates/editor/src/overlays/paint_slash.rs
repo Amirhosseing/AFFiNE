@@ -370,6 +370,8 @@ impl Overlays {
             .snapshot_focused(interactive)
             .snapshot_text(menu.query.as_str());
         if interactive {
+            let submenu_in_window =
+                submenu_rect.map(|rect| OverlayScene::rect_to_window(rect, scene.pane_origin));
             root = root
                 .occlude()
                 .on_scroll(emit(cx, move |event: &ScrollEvent| {
@@ -377,7 +379,7 @@ impl Overlays {
                 }))
                 .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     let (mx, my) = (f32::from(ev.position.x), f32::from(ev.position.y));
-                    if submenu_rect.is_some_and(|r| r.contains(mx, my)) {
+                    if submenu_in_window.is_some_and(|r| r.contains(mx, my)) {
                         return;
                     }
                     this.dispatch_overlay(OverlayEvent::CloseSlashMenu, window, cx);

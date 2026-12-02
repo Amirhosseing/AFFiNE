@@ -603,7 +603,9 @@ impl Overlays {
             ));
             submenu_panel = Some(panel.into_any_element());
         }
-        let submenu_rect = popup.submenu_rect;
+        let submenu_rect = popup
+            .submenu_rect
+            .map(|rect| OverlayScene::rect_to_window(rect, scene.pane_origin));
         let available =
             (placed_rect.w - 2.0 * (TOOLBAR_CHROME_PX + TOOLBAR_CHROME_BORDER)).max(1.0);
         let strip = self.scroll_toolbar(

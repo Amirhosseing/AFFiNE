@@ -12,8 +12,8 @@ use crate::{
 
 use super::{
     CONTEXT_MENU_PADDING, CONTEXT_MENU_RADIUS, CONTEXT_MENU_ROW_HEIGHT, OverlayEvent, OverlayHost,
-    POPOVER_BORDER, POPOVER_EDGE_MARGIN, Presence, SLASH_ITEMS, SlashCommand, SlashItem, emit,
-    icon, icon_rotated, place, place_context_menu,
+    OverlayScene, POPOVER_BORDER, POPOVER_EDGE_MARGIN, Presence, SLASH_ITEMS, SlashCommand,
+    SlashItem, emit, icon, icon_rotated, place, place_context_menu,
 };
 
 /// Width of the drag-handle block action menu in logical pixels.
@@ -318,7 +318,10 @@ pub(super) fn render_block_menu<V: OverlayHost>(
                     cx.stop_propagation();
                     let px_x = f32::from(ev.position.x);
                     let px_y = f32::from(ev.position.y);
-                    if handle_bounds.is_some_and(|r| r.contains(px_x, px_y)) {
+                    let pane_origin = view.overlay_pane_origin();
+                    if handle_bounds.is_some_and(|r| {
+                        OverlayScene::rect_to_window(r, pane_origin).contains(px_x, px_y)
+                    }) {
                         view.dispatch_overlay(OverlayEvent::CloseBlockMenu, window, cx);
                     }
                 }),
@@ -326,8 +329,13 @@ pub(super) fn render_block_menu<V: OverlayHost>(
             .on_mouse_down_out(cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
                 let px_x = f32::from(ev.position.x);
                 let px_y = f32::from(ev.position.y);
-                if sub_bounds.is_some_and(|r| r.contains(px_x, px_y))
-                    || handle_bounds.is_some_and(|r| r.contains(px_x, px_y))
+                let pane_origin = view.overlay_pane_origin();
+                if [sub_bounds, handle_bounds]
+                    .into_iter()
+                    .flatten()
+                    .any(|rect| {
+                        OverlayScene::rect_to_window(rect, pane_origin).contains(px_x, px_y)
+                    })
                 {
                     return;
                 }

@@ -2,19 +2,55 @@
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{
-    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Window, div,
+    AnyElement, App, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Window, div,
     prelude::*, px,
 };
 
 use crate::{
     block_flow::{FormFactor, code_line_number_default},
+    overlays::TOOLBAR_CHROME_RADIUS,
     theme::Palette,
 };
 
 use super::{
     CODE_MORE_MENU_WIDTH, CodeMoreActionKind, OverlayEvent, OverlayHost, OverlayScene, Overlays,
-    POPOVER_EDGE_MARGIN, POPOVER_GAP, Placement, emit, icon, place, place_popover,
+    POPOVER_EDGE_MARGIN, POPOVER_GAP, Placement, icon, place, place_popover,
 };
+
+/// Document identity from the frame that created the listener.
+#[derive(Clone)]
+pub(super) struct CodeToolbarTarget {
+    pub(super) block_id: SharedString,
+    doc_id: SharedString,
+    generation: u64,
+}
+
+impl CodeToolbarTarget {
+    pub(super) fn new(overlays: &Overlays, scene: &OverlayScene<'_>, block_id: &str) -> Self {
+        Self {
+            block_id: block_id.to_owned().into(),
+            doc_id: scene.snapshot.doc_id.clone().into(),
+            generation: overlays.reset_generation,
+        }
+    }
+
+    pub(super) fn on_click<V: OverlayHost>(
+        &self,
+        cx: &Context<V>,
+        event: OverlayEvent,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let target = self.clone();
+        cx.listener(move |view, _: &ClickEvent, window, cx| {
+            if view.code_toolbar_target_is_current(
+                target.generation,
+                &target.doc_id,
+                &target.block_id,
+            ) {
+                view.dispatch_overlay(event.clone(), window, cx);
+            }
+        })
+    }
+}
 
 fn toggle_switch(on: bool, palette: &Palette) -> AnyElement {
     let track_bg = if on { palette.brand } else { palette.border };
@@ -105,6 +141,7 @@ impl Overlays {
         );
         menu.rect = Some(placed.rect);
 
+        let target = CodeToolbarTarget::new(self, scene, &block_id);
         let hover_bg = palette.hover;
         let err_bg = palette.error_background;
         let err_fg = palette.error;
@@ -119,7 +156,7 @@ impl Overlays {
                 action,
             };
             let mut row = div()
-                .id(SharedString::from(format!("code-more-{suffix}")))
+                .id(suffix)
                 .h(px(row_h))
                 .px(px(8.0))
                 .rounded(px(4.0))
@@ -152,7 +189,7 @@ impl Overlays {
                         }
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(emit(cx, move |_: &ClickEvent| event.clone()));
+                    .on_click(target.on_click(cx, event));
             }
             row
         };
@@ -162,7 +199,7 @@ impl Overlays {
             .flex()
             .flex_col()
             .p(px(pad))
-            .rounded(px(8.0))
+            .rounded(px(TOOLBAR_CHROME_RADIUS))
             .bg(palette.panel)
             .border_1()
             .border_color(palette.border)
@@ -197,7 +234,7 @@ impl Overlays {
                 .child(divider());
         }
 
-        let generation = self.reset_generation;
+        let generation = target.generation;
         let doc_id = &scene.snapshot.doc_id;
         root = root
             .child(make_row(
@@ -245,8 +282,7 @@ impl Overlays {
         }
 
         if interactive {
-            let trigger_in_window =
-                trigger.translated(scene.pane_origin.x.into(), scene.pane_origin.y.into());
+            let trigger_in_window = OverlayScene::rect_to_window(trigger, scene.pane_origin);
             root = root.occlude().on_mouse_down_out(cx.listener(
                 move |view, event: &MouseDownEvent, window, cx| {
                     let x = event.position.x.into();
