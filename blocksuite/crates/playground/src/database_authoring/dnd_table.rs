@@ -14,10 +14,7 @@ use crate::PlaygroundView;
 
 use super::{DatabaseDragState, snapshot_database};
 
-/// Collect ordered Table row bounding boxes `(row_id, rect)` from `EditCell` authoring hits.
-/// Keeps distinct rendered row bands separate (e.g. a `multi-select` row shown in two groups).
-/// One pass over the hits: each row id links its bands, so a cell finds its band without a scan
-/// of the rows collected so far.
+/// Collect Table row bounds in visual order. A row can have a separate band in each group.
 pub(crate) fn collect_table_row_rects(
     hits: &[database::DatabaseAuthoringHit],
 ) -> Vec<(&str, FlowRect)> {
@@ -28,32 +25,123 @@ pub(crate) fn collect_table_row_rects(
         return Vec::new();
     }
     let mut rows: Vec<(&str, FlowRect)> = Vec::new();
-    // `earlier[i]` is the band of the same row id collected before band `i`.
-    let mut earlier: Vec<Option<usize>> = Vec::new();
-    let mut latest: HashMap<&str, usize> = HashMap::new();
-    for h in hits {
-        let DatabaseAuthoringHitKind::EditCell { row_id, .. } = &h.kind else {
+    for (i, hit) in hits.iter().enumerate() {
+        let DatabaseAuthoringHitKind::EditCell { row_id, .. } = &hit.kind else {
             continue;
         };
-        let mut band = latest.get(row_id.as_str()).copied();
-        while let Some(i) = band
-            && (rows[i].1.y - h.rect.y).abs() >= 2.0
-        {
-            band = earlier[i];
+        let rect = hit.rect;
+        if let [earlier @ .., (last_id, last)] = rows.as_mut_slice() {
+            let dy = rect.y - last.y;
+            if *last_id == row_id && dy.abs() < 2.0 {
+                if dy < 0.0 && earlier.last().is_some_and(|(_, band)| rect.y <= band.y) {
+                    return collect_unordered_row_rects(rows, &hits[i..]);
+                }
+                merge_row_rect(last, rect);
+                continue;
+            }
+            // No earlier band can match when this cell is below the last band by 2 px or more.
+            if dy < 2.0 || dy.is_nan() {
+                return collect_unordered_row_rects(rows, &hits[i..]);
+            }
         }
-        match band {
-            Some(i) => {
-                let existing = &mut rows[i].1;
-                let left = existing.x.min(h.rect.x);
-                let top = existing.y.min(h.rect.y);
-                let right = existing.right().max(h.rect.right());
-                let bottom = existing.bottom().max(h.rect.bottom());
-                *existing = FlowRect::new(left, top, right - left, bottom - top);
+        rows.push((row_id.as_str(), rect));
+    }
+    rows
+}
+
+fn merge_row_rect(band: &mut FlowRect, rect: FlowRect) {
+    let left = band.x.min(rect.x);
+    let top = band.y.min(rect.y);
+    let right = band.right().max(rect.right());
+    let bottom = band.bottom().max(rect.bottom());
+    *band = FlowRect::new(left, top, right - left, bottom - top);
+}
+
+// A cell only needs to check its bucket and the two adjacent buckets.
+fn band_bucket(y: f32) -> i64 {
+    (y * 0.5).floor() as i64
+}
+
+#[derive(Default)]
+struct RowBandIndex<'a> {
+    heads: HashMap<(&'a str, i64), usize>,
+    next: Vec<Option<usize>>,
+}
+
+impl<'a> RowBandIndex<'a> {
+    fn insert(&mut self, key: (&'a str, i64), index: usize) {
+        let next = self.heads.insert(key, index);
+        if index == self.next.len() {
+            self.next.push(next);
+        } else {
+            self.next[index] = next;
+        }
+    }
+
+    fn relocate(&mut self, id: &'a str, old: i64, new: i64, index: usize) {
+        let successor = self.next[index];
+        let head = self.heads[&(id, old)];
+        if head == index {
+            if let Some(successor) = successor {
+                self.heads.insert((id, old), successor);
+            } else {
+                self.heads.remove(&(id, old));
             }
-            None => {
-                earlier.push(latest.insert(row_id.as_str(), rows.len()));
-                rows.push((row_id.as_str(), h.rect));
+        } else {
+            let mut prev = head;
+            while self.next[prev] != Some(index) {
+                prev = self.next[prev].expect("the band belongs to its old bucket");
             }
+            self.next[prev] = successor;
+        }
+        self.insert((id, new), index);
+    }
+}
+
+fn collect_unordered_row_rects<'a>(
+    mut rows: Vec<(&'a str, FlowRect)>,
+    hits: &'a [database::DatabaseAuthoringHit],
+) -> Vec<(&'a str, FlowRect)> {
+    let mut index = RowBandIndex::default();
+    for (i, &(id, band)) in rows.iter().enumerate() {
+        index.insert((id, band_bucket(band.y)), i);
+    }
+    for hit in hits {
+        let DatabaseAuthoringHitKind::EditCell { row_id, .. } = &hit.kind else {
+            continue;
+        };
+        let id = row_id.as_str();
+        let rect = hit.rect;
+        let bucket = band_bucket(rect.y);
+        let mut band = None;
+        if let Some((last_id, last)) = rows.last()
+            && *last_id == id
+            && (last.y - rect.y).abs() < 2.0
+        {
+            band = Some(rows.len() - 1);
+        } else {
+            for b in bucket.saturating_sub(1)..=bucket.saturating_add(1) {
+                let mut candidate = index.heads.get(&(id, b)).copied();
+                while let Some(i) = candidate {
+                    if (rows[i].1.y - rect.y).abs() < 2.0 {
+                        // The newest matching band wins, even if an older band moved.
+                        band = band.max(Some(i));
+                    }
+                    candidate = index.next[i];
+                }
+            }
+        }
+        if let Some(i) = band {
+            let band = &mut rows[i].1;
+            let old = band_bucket(band.y);
+            merge_row_rect(band, rect);
+            let new = band_bucket(band.y);
+            if new != old {
+                index.relocate(id, old, new, i);
+            }
+        } else {
+            index.insert((id, bucket), rows.len());
+            rows.push((id, rect));
         }
     }
     rows.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
@@ -677,7 +765,14 @@ mod tests {
 
     #[test]
     fn row_rects_merge_cells_per_band_in_one_pass() {
-        for (rows, groups) in [(10, 1), (100, 1), (1_000, 1), (10, 3), (100, 2)] {
+        for (rows, groups) in [
+            (10, 1),
+            (100, 1),
+            (1_000, 1),
+            (100, 8),
+            (1, 2_048),
+            (4, 512),
+        ] {
             let hits = table_hits(rows, groups);
             let bands = collect_table_row_rects(&hits);
             assert_eq!(bands.len(), rows * groups, "{rows} rows x {groups} groups");
@@ -696,5 +791,74 @@ mod tests {
         let mut hits = table_hits(3, 1);
         hits.drain(..8);
         assert!(collect_table_row_rects(&hits).is_empty());
+    }
+
+    /// Reference: walk every earlier band of the row, newest first.
+    fn reference_row_rects(hits: &[DatabaseAuthoringHit]) -> Vec<(&str, FlowRect)> {
+        let mut rows: Vec<(&str, FlowRect)> = Vec::new();
+        for h in hits {
+            let DatabaseAuthoringHitKind::EditCell { row_id, .. } = &h.kind else {
+                continue;
+            };
+            let band = (0..rows.len())
+                .rev()
+                .find(|&i| rows[i].0 == row_id && (rows[i].1.y - h.rect.y).abs() < 2.0);
+            match band {
+                Some(i) => {
+                    let e = rows[i].1;
+                    let (left, top) = (e.x.min(h.rect.x), e.y.min(h.rect.y));
+                    let right = e.right().max(h.rect.right());
+                    let bottom = e.bottom().max(h.rect.bottom());
+                    rows[i].1 = FlowRect::new(left, top, right - left, bottom - top);
+                }
+                None => rows.push((row_id.as_str(), h.rect)),
+            }
+        }
+        rows.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        rows
+    }
+
+    /// Hits with jittered cell tops: cells of one band step up to 1.9 px up or down, so bands
+    /// drift across `y` buckets and bands of one row sit less than 4 px apart.
+    fn jittered_hits(rows: usize, groups: usize, seed: u64) -> Vec<DatabaseAuthoringHit> {
+        let mut state = seed;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % 39) as f32 * 0.1 - 1.9
+        };
+        let mut hits = table_hits(0, 0);
+        for g in 0..groups {
+            for r in 0..rows {
+                let mut y = ((g * rows + r) % 7) as f32 * 3.1 + (g / 2) as f32 * 0.7;
+                for c in 0..4 {
+                    y += next();
+                    hits.push(hit(
+                        FlowRect::new(24.0 + c as f32 * 120.0, y, 120.0, 34.0),
+                        DatabaseAuthoringHitKind::EditCell {
+                            row_id: format!("r{r}"),
+                            column_id: format!("c{c}"),
+                            col_type: "rich-text".into(),
+                        },
+                    ));
+                }
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn row_bands_match_reference_with_jitter_and_y_backtracking() {
+        for (rows, groups) in [(3, 64), (1, 256), (5, 9)] {
+            for seed in 0..128 {
+                let hits = jittered_hits(rows, groups, seed);
+                assert_eq!(
+                    collect_table_row_rects(&hits),
+                    reference_row_rects(&hits),
+                    "{rows} rows x {groups} groups, seed {seed}"
+                );
+            }
+        }
     }
 }

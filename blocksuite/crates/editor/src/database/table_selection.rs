@@ -1,7 +1,7 @@
 //! Table row selection (`0.27.5` row checkboxes and select-all), batch row deletion in one undo
 //! step, and keyboard navigation of the focused Table cell.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use blocksuite_playground_doc::{
     DocResult,
@@ -13,8 +13,9 @@ use crate::block_flow::FlowRect;
 
 use super::{
     AuthoringActionResult, DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseFlowState,
-    authoring::resolve_active_view, column_ops::resolve_visible_columns,
+    DatabaseGroupBucket, authoring::resolve_active_view, column_ops::resolve_visible_columns,
     filter_search_and_sort_view_rows, group_view_rows_with_titles, handle_authoring_hit,
+    render::DbRenderCtx,
 };
 
 /// Width of the row checkbox target in the gutter left of each Table row.
@@ -183,6 +184,43 @@ pub(super) fn table_row_slots(
     .collect()
 }
 
+/// The groups of the Table in `ctx` when its view is grouped, else `None`. The layout of a
+/// grouped Table takes its select-all rows ([`group_row_ids`]) and its body from these groups.
+pub(super) fn table_groups(ctx: &DbRenderCtx<'_>) -> Option<Vec<DatabaseGroupBucket>> {
+    if matches!(
+        ctx.view.mode,
+        DatabaseViewMode::Kanban | DatabaseViewMode::Calendar
+    ) {
+        return None;
+    }
+    let group_by = ctx.view.group_by.as_ref()?;
+    Some(group_view_rows_with_titles(
+        ctx.rows,
+        ctx.view,
+        group_by,
+        ctx.data,
+        ctx.now_ms,
+        ctx.offset_at_ms,
+        ctx.page_titles,
+    ))
+}
+
+/// The row ids of the groups `groups` that are not in `collapsed`, each once, in display order:
+/// [`selectable_row_ids`] of the [`table_row_slots`] of a grouped Table.
+pub(super) fn group_row_ids(
+    groups: &[DatabaseGroupBucket],
+    collapsed: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    groups
+        .iter()
+        .filter(|g| !collapsed.contains(&g.key))
+        .flat_map(|g| &g.rows)
+        .filter(|r| seen.insert(r.row_id.as_str()))
+        .map(|r| r.row_id.clone())
+        .collect()
+}
+
 /// The row ids of `slots`, each once, in display order.
 pub(super) fn selectable_row_ids(slots: &[RowSlot]) -> Vec<String> {
     let mut seen = BTreeSet::new();
@@ -246,10 +284,11 @@ pub fn delete_rows(
     row_ids: &[String],
     now_ms: u64,
 ) -> DocResult<bool> {
+    let wanted: HashSet<&str> = row_ids.iter().map(String::as_str).collect();
     let rows: Vec<String> = data
         .rows
         .iter()
-        .filter(|r| row_ids.contains(&r.row_id))
+        .filter(|r| wanted.contains(r.row_id.as_str()))
         .map(|r| r.row_id.clone())
         .collect();
     flow_state.clear_table_focus(block_id);
@@ -320,7 +359,12 @@ pub fn handle_navigation_key(
         }
         DatabaseNavKey::Delete => {
             let shown = shown_table_rows(flow_state, block_id, data, page_titles, offset_at_ms);
-            let rows: Vec<String> = ui.selected_rows.intersection(&shown).cloned().collect();
+            let rows: Vec<String> = ui
+                .selected_rows
+                .iter()
+                .filter(|id| shown.contains(*id))
+                .cloned()
+                .collect();
             if rows.is_empty() {
                 return Ok(done(false));
             }
@@ -547,6 +591,98 @@ mod tests {
                 (_, false) => assert!(y[0] < last_y[0], "{key:?}: {y:?} above {last_y:?}"),
             }
             last_y = y;
+        }
+    }
+
+    fn database_data(page: &PageDocSession) -> DatabaseData {
+        let snapshot = page.read_page_snapshot().unwrap();
+        let BlockContent::Database(data) = &snapshot.block("db").unwrap().content else {
+            panic!("expected a database");
+        };
+        data.clone()
+    }
+
+    fn row_order(page: &PageDocSession) -> Vec<String> {
+        database_data(page)
+            .rows
+            .into_iter()
+            .map(|r| r.row_id)
+            .collect()
+    }
+
+    #[test]
+    fn delete_removes_only_checked_shown_rows_in_display_order_in_one_undo_step() {
+        // (rows, search query, rows left after `Delete`). Every row is checked; the query hides
+        // the rows it does not match.
+        let cases: [(usize, &str, Vec<String>); 3] = [
+            (4_000, "", Vec::new()),
+            (
+                6,
+                "Row 1",
+                ["r0", "r2", "r3", "r4", "r5"].map(String::from).to_vec(),
+            ),
+            (6, "no such row", (0..6).map(|i| format!("r{i}")).collect()),
+        ];
+        for (rows, query, left) in cases {
+            let mut page = crate::database::tests::tagged_database_page(rows);
+            let before = row_order(&page);
+            let data = database_data(&page);
+            let mut state = DatabaseFlowState::default();
+            {
+                let entry = state.ui_states.entry("db".into()).or_default();
+                entry.selected_rows = before.iter().cloned().collect();
+                entry.search_query = query.into();
+            }
+            let titles = BTreeMap::new();
+            let result = handle_navigation_key(
+                &mut page,
+                &mut state,
+                "db",
+                &data,
+                &titles,
+                DatabaseNavKey::Delete,
+                &|_| 0,
+                1_000,
+            )
+            .unwrap();
+            assert_eq!(
+                result.doc_mutated,
+                left.len() < rows,
+                "{rows} rows, {query:?}"
+            );
+            assert_eq!(row_order(&page), left, "{rows} rows, {query:?}");
+            if result.doc_mutated {
+                assert!(state.state_for("db").selected_rows.is_empty());
+                assert!(page.undo().unwrap().is_some());
+                assert_eq!(row_order(&page), before, "one undo restores {rows} rows");
+            }
+        }
+        // Checked ids in any order, with ids of no row, delete the rows in display order.
+        let mut page = crate::database::tests::tagged_database_page(5);
+        let data = database_data(&page);
+        let mut state = DatabaseFlowState::default();
+        let ids = ["r4", "gone", "r1", "r3"].map(String::from);
+        assert!(delete_rows(&mut page, &mut state, "db", &data, &ids, 1_000).unwrap());
+        assert_eq!(row_order(&page), ["r0", "r2"]);
+        assert!(!delete_rows(&mut page, &mut state, "db", &data, &[], 1_001).unwrap());
+    }
+
+    #[test]
+    fn group_row_ids_match_the_selectable_ids_of_the_group_slots() {
+        let data = grouped_tags();
+        let view = &data.views[0];
+        let titles = BTreeMap::new();
+        let group_by = view.group_by.as_ref().unwrap();
+        let groups =
+            group_view_rows_with_titles(&data.rows, view, group_by, &data, 0, &|_| 0, &titles);
+        for collapsed in [&[][..], &["a"][..], &["b"][..], &["a", "b"][..]] {
+            let collapsed: BTreeSet<String> = collapsed.iter().map(|k| k.to_string()).collect();
+            let slots = table_row_slots(view, &data, &data.rows, &collapsed, 0, &|_| 0, &titles);
+            assert_eq!(
+                group_row_ids(&groups, &collapsed),
+                selectable_row_ids(&slots),
+                "{collapsed:?}"
+            );
         }
     }
 }

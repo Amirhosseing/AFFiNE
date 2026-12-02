@@ -236,8 +236,20 @@ impl DatabaseFlowState {
 
     /// The blocks whose view state changed since the last call. The host takes them before each
     /// layout pass and adds them to the changed blocks of a pass that reuses unchanged blocks.
+    /// A changed block whose state is the default again loses its entry, so the map keeps only
+    /// blocks with view state.
     pub fn take_dirty_blocks(&mut self) -> BTreeSet<String> {
-        std::mem::take(&mut self.dirty_blocks)
+        let dirty = std::mem::take(&mut self.dirty_blocks);
+        for id in &dirty {
+            if self
+                .ui_states
+                .get(id)
+                .is_some_and(|state| *state == DatabaseUiState::default())
+            {
+                self.ui_states.remove(id);
+            }
+        }
+        dirty
     }
 
     pub fn set_active_view(&mut self, block_id: &str, view_id: impl Into<String>) {
@@ -372,6 +384,44 @@ impl DatabaseFlowState {
             .or_default()
             .authoring
     }
+}
+
+/// Whether [`layout_database_popover_overlay`] lays out a popover for these inputs. It reads the
+/// same open states and the columns they need, without filtering or sorting rows or laying out
+/// text, so a pointer move can test for an open popover at constant cost.
+pub fn database_popover_open(
+    data: &blocksuite_playground_doc::read::DatabaseData,
+    ui_state: &DatabaseUiState,
+    overflow_tabs: &[usize],
+    form_factor: crate::block_flow::FormFactor,
+    mobile_readonly: bool,
+) -> bool {
+    if data.views.is_empty() {
+        return false;
+    }
+    let auth = &ui_state.authoring;
+    if !mobile_readonly {
+        if auth.column_menu.is_some() || auth.row_menu.is_some() || auth.lane_menu.is_some() {
+            return true;
+        }
+        match auth
+            .active_cell
+            .as_ref()
+            .map(|ed| (ed, ed.col_type.as_str()))
+        {
+            // The option picker needs its column, except while an option menu is open.
+            Some((ed, "select" | "multi-select")) => {
+                return auth.option_menu.is_some()
+                    || data.columns.iter().any(|c| c.id == ed.column_id);
+            }
+            Some((_, "date")) => return true,
+            _ => {}
+        }
+        if auth.calc_menu.is_some() || auth.toolbar_panel.is_some() {
+            return true;
+        }
+    }
+    !form_factor.is_touch_form_factor() && ui_state.more_views_open && !overflow_tabs.is_empty()
 }
 
 /// Interactive action triggered by clicking a region inside a rendered `affine:database` block.
@@ -509,6 +559,7 @@ pub fn filter_search_and_sort_view_rows(
     if view.filter.is_none() && sort_rules.is_empty() && query.is_empty() {
         return data.rows.clone();
     }
+    let mut search = search::RowSearch::new(data, query, page_titles);
     let filtered: Vec<&blocksuite_playground_doc::read::DatabaseRow> = data
         .rows
         .iter()
@@ -516,7 +567,7 @@ pub fn filter_search_and_sort_view_rows(
             view.filter
                 .as_ref()
                 .is_none_or(|f| eval_database_filter_with_titles(f, data, row, page_titles))
-                && row_matches_search(data, row, query, page_titles)
+                && search.as_mut().is_none_or(|s| s.matches(row))
         })
         .collect();
     if sort_rules.is_empty() {
@@ -855,6 +906,184 @@ mod tests {
             );
             assert!(state.take_dirty_blocks().is_empty(), "{name}");
         }
+    }
+
+    fn tagged_database_data() -> blocksuite_playground_doc::read::DatabaseData {
+        let snapshot = tagged_database_page(2).read_page_snapshot().unwrap();
+        match &snapshot.block("db").unwrap().content {
+            blocksuite_playground_doc::read::BlockContent::Database(data) => data.clone(),
+            _ => panic!("expected a database"),
+        }
+    }
+
+    #[test]
+    fn popover_open_test_agrees_with_the_popover_layout_for_every_open_state() {
+        use crate::block_flow::FormFactor;
+        use ui::{AppContext, Application, HeadlessPlatform, WindowOptions};
+
+        let data = tagged_database_data();
+        let mut no_views = data.clone();
+        no_views.views.clear();
+        let cell = |column_id: &str, col_type: &str| ActiveCellEditor {
+            row_id: "r0".into(),
+            column_id: column_id.into(),
+            col_type: col_type.into(),
+            draft: String::new(),
+            error: None,
+            select_filter: String::new(),
+            calendar_day_index: None,
+        };
+        let mut states: Vec<(&str, DatabaseUiState)> = Vec::new();
+        let mut add = |name, edit: &dyn Fn(&mut DatabaseUiState)| {
+            let mut state = DatabaseUiState::default();
+            edit(&mut state);
+            states.push((name, state));
+        };
+        add("closed", &|_| {});
+        add("column menu", &|s| {
+            s.authoring.column_menu = Some(ColumnMenuState {
+                column_id: "c-tags".into(),
+                rename_draft: "Tags".into(),
+                type_submenu_open: false,
+            })
+        });
+        add("row menu", &|s| {
+            s.authoring.row_menu = Some(RowMenuState {
+                row_id: "r0".into(),
+                is_kanban: false,
+            })
+        });
+        add("lane menu", &|s| {
+            s.authoring.lane_menu = Some(LaneMenuState {
+                column_id: "c-tags".into(),
+                bucket_key: "opt-a".into(),
+            })
+        });
+        for (name, column, col_type) in [
+            ("select", "c-tags", "select"),
+            ("multi-select", "c-tags", "multi-select"),
+            ("select of a missing column", "c-missing", "select"),
+            (
+                "multi-select of a missing column",
+                "c-missing",
+                "multi-select",
+            ),
+            ("date", "c-missing", "date"),
+            ("text cell", "title", "title"),
+        ] {
+            add(name, &|s| {
+                s.authoring.active_cell = Some(cell(column, col_type))
+            });
+        }
+        add("option menu over a missing column", &|s| {
+            s.authoring.active_cell = Some(cell("c-missing", "select"));
+            s.authoring.option_menu = Some("opt-a".into());
+        });
+        add("calc menu", &|s| {
+            s.authoring.calc_menu = Some(("title".into(), String::new()))
+        });
+        for panel in [
+            ActiveToolbarPanel::Filter,
+            ActiveToolbarPanel::Sort,
+            ActiveToolbarPanel::GroupBy,
+            ActiveToolbarPanel::Properties,
+            ActiveToolbarPanel::NewView,
+            ActiveToolbarPanel::NewProperty,
+            ActiveToolbarPanel::Search,
+            ActiveToolbarPanel::AddGroup,
+        ] {
+            add("toolbar panel", &|s| {
+                s.authoring.toolbar_panel = Some(panel)
+            });
+        }
+        add("more views", &|s| s.more_views_open = true);
+        add("more views over a text cell", &|s| {
+            s.more_views_open = true;
+            s.authoring.active_cell = Some(cell("title", "title"));
+        });
+        add("more views over a select of a missing column", &|s| {
+            s.more_views_open = true;
+            s.authoring.active_cell = Some(cell("c-missing", "select"));
+        });
+
+        let app =
+            Application::with_platform(HeadlessPlatform::new(800, 600, 1.0)).run_embedded(|cx| {
+                crate::register_bundled_fonts(cx).expect("register fonts");
+            });
+        let win = app
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| ui::EmptyView))
+            })
+            .expect("open window");
+        let titles = std::collections::BTreeMap::new();
+        let mut open = 0;
+        for (data_name, data) in [("views", &data), ("no views", &no_views)] {
+            for (name, state) in &states {
+                for mobile_readonly in [false, true] {
+                    for form_factor in [FormFactor::Desktop, FormFactor::Phone] {
+                        for overflow in [&[][..], &[1][..]] {
+                            let laid_out = app
+                                .update(|cx| {
+                                    win.update(cx, |_, window, _| {
+                                        popover_overlay::layout_database_popover_overlay(
+                                            data,
+                                            state,
+                                            (40.0, 120.0),
+                                            720.0,
+                                            0.0,
+                                            None,
+                                            overflow,
+                                            (800.0, 600.0),
+                                            48.0,
+                                            crate::theme::PlaygroundTheme::Light,
+                                            ui::Direction::Ltr,
+                                            form_factor,
+                                            mobile_readonly,
+                                            0,
+                                            &|_| 0,
+                                            &titles,
+                                            window,
+                                        )
+                                        .is_some()
+                                    })
+                                })
+                                .unwrap();
+                            let tested = database_popover_open(
+                                data,
+                                state,
+                                overflow,
+                                form_factor,
+                                mobile_readonly,
+                            );
+                            assert_eq!(
+                                tested, laid_out,
+                                "{data_name}, {name}, read-only {mobile_readonly}, \
+                                 {form_factor:?}, overflow {overflow:?}"
+                            );
+                            open += usize::from(laid_out);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(open > 0, "some states lay out a popover");
+    }
+
+    #[test]
+    fn take_dirty_blocks_drops_entries_back_at_the_default_state() {
+        let mut state = DatabaseFlowState::default();
+        state.authoring_mut("open").toolbar_panel = Some(ActiveToolbarPanel::Search);
+        state.toggle_group("collapsed", "g");
+        state.authoring_mut("closed").toolbar_panel = Some(ActiveToolbarPanel::Search);
+        state.authoring_mut("closed").dismiss_popovers();
+        state.toggle_more_views("toggled");
+        state.toggle_more_views("toggled");
+        let dirty = state.take_dirty_blocks();
+        assert_eq!(dirty.len(), 4, "every changed block is dirty");
+        let mut kept: Vec<&str> = state.states().map(|(id, _)| id.as_str()).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["collapsed", "open"]);
+        assert_eq!(state.state_for("closed"), DatabaseUiState::default());
     }
 }
 

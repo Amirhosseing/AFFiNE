@@ -18,7 +18,7 @@ use super::view_tabs::{partition_desktop_view_tabs, tab_label_for};
 use super::{
     DatabaseHitKind, DatabaseHitTarget, DatabasePopoverAnchor, DatabaseUiState, InlineAxis,
     MOBILE_DATABASE_READONLY_NOTICE, filter_search_and_sort_view_rows, filter_sort_bar,
-    render_calendar, render_kanban, render_table, render_table_parts,
+    render_calendar, render_kanban, render_table, render_table_parts, table_selection,
 };
 
 /// Lay out an `affine:database` block with its header, view-switcher tabs, optional mobile
@@ -132,6 +132,23 @@ pub fn layout_database_block(
         layout: Rc<InlineLayout>,
     }
 
+    let base_ctx = DbRenderCtx {
+        data,
+        view: active_view,
+        rows: &[],
+        selectable_rows: &[],
+        ui_state,
+        theme,
+        palette,
+        direction,
+        form_factor,
+        width,
+        mobile_readonly,
+        now_ms,
+        offset_at_ms,
+        page_titles,
+        window,
+    };
     let mut measured_tabs = Vec::with_capacity(views_to_show.len());
     for view in &views_to_show {
         let is_active = view.id == active_view.id;
@@ -156,24 +173,7 @@ pub fn layout_database_block(
         let layout = if measured.content_width() <= text_w + 0.25 {
             Rc::new(measured)
         } else {
-            let dummy_ctx = DbRenderCtx {
-                data,
-                view: active_view,
-                rows: &[],
-                selectable_rows: &[],
-                ui_state,
-                theme,
-                palette,
-                direction,
-                form_factor,
-                width,
-                mobile_readonly,
-                now_ms,
-                offset_at_ms,
-                page_titles,
-                window,
-            };
-            dummy_ctx.truncate_text(label, tab_style, text_w, tab_h).1
+            base_ctx.truncate_text(label, tab_style, text_w, tab_h).1
         };
         measured_tabs.push(MeasuredTab {
             view,
@@ -353,27 +353,10 @@ pub fn layout_database_block(
     } else {
         // Desktop: single horizontal toolbar row when wide enough; wraps Filter/Sort/Group onto
         // a dedicated second row on narrow containers (`390px`) so tabs never collide with tools.
-        let inline_ctx = DbRenderCtx {
-            data,
-            view: active_view,
-            rows: &[],
-            selectable_rows: &[],
-            ui_state,
-            theme,
-            palette,
-            direction,
-            form_factor,
-            width,
-            mobile_readonly,
-            now_ms,
-            offset_at_ms,
-            page_titles,
-            window,
-        };
         let mut inline_tool_prims = Vec::new();
         let mut inline_tool_hits = Vec::new();
         let (tools_w, anchor) = filter_sort_bar::render_inline_toolbar_triggers(
-            &inline_ctx,
+            &base_ctx,
             active_view,
             y,
             tab_h,
@@ -528,23 +511,15 @@ pub fn layout_database_block(
         filter_search_and_sort_view_rows(active_view, data, page_titles, &ui_state.search_query);
 
     let ctx = DbRenderCtx {
-        data,
-        view: active_view,
         rows: &ordered_rows,
-        selectable_rows: &[],
-        ui_state,
-        theme,
-        palette,
-        direction,
-        form_factor,
-        width,
-        mobile_readonly,
-        now_ms,
-        offset_at_ms,
-        page_titles,
-        window,
+        ..base_ctx
     };
-    let selectable_rows = render_table_parts::selectable_rows(&ctx);
+    // A grouped Table groups its rows once, for select-all and for the Table body.
+    let table_groups = table_selection::table_groups(&ctx);
+    let selectable_rows = match &table_groups {
+        Some(groups) => table_selection::group_row_ids(groups, &ui_state.collapsed_groups),
+        None => render_table_parts::selectable_rows(&ctx),
+    };
     let ctx = DbRenderCtx {
         selectable_rows: &selectable_rows,
         ..ctx
@@ -589,7 +564,9 @@ pub fn layout_database_block(
         view_popover_anchor,
         active_cell,
     ) = match active_view.mode {
-        DatabaseViewMode::Table => render_table::render_table_view(&ctx, content_top, &mut frozen),
+        DatabaseViewMode::Table | DatabaseViewMode::Unknown(_) => {
+            render_table::render_table_view(&ctx, table_groups, content_top, &mut frozen)
+        }
         DatabaseViewMode::Kanban => render_kanban::render_kanban_view(&ctx, content_top),
         DatabaseViewMode::Calendar => {
             let (h, mx, vp, vh, vah, pa) = render_calendar::render_calendar_view(&ctx, content_top);
@@ -627,9 +604,6 @@ pub fn layout_database_block(
                 }),
                 cal_active,
             )
-        }
-        DatabaseViewMode::Unknown(_) => {
-            render_table::render_table_view(&ctx, content_top, &mut frozen)
         }
     };
 

@@ -226,6 +226,9 @@ impl PageDocSession {
         now_ms: u64,
     ) -> DocResult<PageCommit> {
         ensure_database_block_exists(self, block_id)?;
+        if row_ids.is_empty() {
+            return Ok(None);
+        }
         let (mut graph, dup_parents) = self.child_graph_with_dups()?;
         let parent_had_dups = dup_parents.contains(block_id);
         let wanted: HashSet<&str> = row_ids.iter().map(String::as_str).collect();
@@ -708,5 +711,22 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn delete_rows_with_empty_ids_writes_nothing() {
+        let mut page = seed_db();
+        let _ = page.stop_capturing();
+        let before = page.encode_state_vector_v1().unwrap();
+        assert!(
+            page.delete_database_rows("db1", &[], 700)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(page.encode_state_vector_v1().unwrap(), before);
+        assert!(matches!(
+            page.delete_database_rows("missing-db", &[], 700),
+            Err(crate::DocError::BlockNotFound(_))
+        ));
     }
 }

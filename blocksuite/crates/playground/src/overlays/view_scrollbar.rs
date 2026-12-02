@@ -1,6 +1,8 @@
 //! PlaygroundView glue for desktop Page-mode thin scrollbar thumb dragging, track clicks,
 //! and window-root pointer move/up dispatch.
 
+use blocksuite_editor::database;
+use blocksuite_playground_doc::read::BlockContent;
 use ui::{
     AnyElement, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Window, prelude::*,
@@ -38,7 +40,7 @@ impl PlaygroundView {
             if self.database_authoring_mouse_move(event, window, cx) {
                 return;
             }
-            if event.pressed_button.is_none() && self.database_layer_shields_point(window) {
+            if event.pressed_button.is_none() && self.database_layer_shields_point() {
                 if self.overlays.hovered_block().is_some() {
                     self.overlays.hide_hover();
                     cx.notify();
@@ -118,13 +120,38 @@ impl PlaygroundView {
     }
 
     /// Whether any database popover or record peek is open, shielding underlying Page blocks from
-    /// hover handles anywhere in the viewport.
-    fn database_layer_shields_point(&self, window: &Window) -> bool {
+    /// hover handles anywhere in the viewport. It tests the conditions under which
+    /// `database_popover_overlay` lays out a popover, without that layout.
+    fn database_layer_shields_point(&self) -> bool {
         if self.database_record_sheet.is_some() {
             return true;
         }
-        self.active_overlay_target()
-            .is_some_and(|(_, layout, _)| self.database_popover_overlay(&layout, window).is_some())
+        let Some((_, layout, _)) = self.active_overlay_target() else {
+            return false;
+        };
+        let Some(block_id) = self.active_database_authoring_block() else {
+            return false;
+        };
+        let Some(ui_state) = self.flow.database_state.ui_state(&block_id) else {
+            return false;
+        };
+        let data = self
+            .snapshot
+            .as_ref()
+            .and_then(|snap| match &snap.block(&block_id)?.content {
+                BlockContent::Database(db) => Some(db),
+                _ => None,
+            });
+        layout.block(&block_id).is_some()
+            && data.is_some_and(|data| {
+                database::database_popover_open(
+                    data,
+                    ui_state,
+                    self.flow.database_overflow_tabs(&block_id),
+                    self.form_factor,
+                    self.is_database_write_readonly(),
+                )
+            })
     }
 
     pub(crate) fn root_mouse_up(

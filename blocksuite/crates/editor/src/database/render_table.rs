@@ -20,7 +20,7 @@ use super::{
         MIN_COLUMN_WIDTH, ResolvedTableCol, render_table_select_pills, resolve_visible_columns,
     },
     format_database_created_time, format_database_date, format_database_progress,
-    format_number_cell, group_view_rows_with_titles, isolate_ltr,
+    format_number_cell, isolate_ltr,
     render::{DatabasePrim, DbRenderCtx},
     render_table_parts::{
         push_focus_outline, push_header_select, push_row_select, render_group_header,
@@ -32,8 +32,11 @@ const ROW_HEIGHT: f32 = 34.0;
 const PAD_X: f32 = 8.0;
 
 #[allow(clippy::type_complexity)]
+/// Lay out the Table view of `ctx`. `groups` are its groups when the view is grouped (see
+/// `table_selection::table_groups`).
 pub(super) fn render_table_view(
     ctx: &DbRenderCtx<'_>,
+    groups: Option<Vec<DatabaseGroupBucket>>,
     top_y: f32,
     frozen_width: &mut f32,
 ) -> (
@@ -194,16 +197,7 @@ pub(super) fn render_table_view(
     y += HEADER_HEIGHT;
 
     // 2. Rows (optionally grouped by `view.group_by`).
-    if let Some(group_by) = &ctx.view.group_by {
-        let buckets = group_view_rows_with_titles(
-            ctx.rows,
-            ctx.view,
-            group_by,
-            ctx.data,
-            ctx.now_ms,
-            ctx.offset_at_ms,
-            ctx.page_titles,
-        );
+    if let Some(buckets) = groups {
         // A multi-select row shows in each group of its tags; only the focused group (or the
         // first group that shows the row) outlines its focused cell.
         let shows = |b: &&DatabaseGroupBucket, row: &str| {
