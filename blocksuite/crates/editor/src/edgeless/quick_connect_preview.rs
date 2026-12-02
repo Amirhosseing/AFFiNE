@@ -7,7 +7,7 @@ use ui::{
 
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessCamera, QuickConnectDirection, SpatialItemInfo, SpatialItemKind,
-    cloned_shape_world_rect_avoiding,
+    WorldRect, cloned_shape_world_rect_avoiding, rotated_bounds,
 };
 
 /// Deterministic hover dwell delay (ms) before the quick-connect ghost preview appears.
@@ -58,7 +58,12 @@ pub fn build_quick_connect_ghost_preview(
     let y = f32::from(tl.y).round();
     let w = (f32::from(br.x) - f32::from(tl.x)).max(8.0).round();
     let h = (f32::from(br.y) - f32::from(tl.y)).max(8.0).round();
-    if x + w < 0.0 || y + h < 0.0 || x > viewport_width || y > viewport_height {
+    let rotated = rotated_bounds(WorldRect::new(x, y, w, h), single.rotate_deg);
+    if rotated.right() < 0.0
+        || rotated.bottom() < 0.0
+        || rotated.x > viewport_width
+        || rotated.y > viewport_height
+    {
         return None;
     }
 
@@ -148,4 +153,58 @@ pub fn build_quick_connect_ghost_preview(
             .child(ghost_card)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotated_ghost_is_visible_across_each_viewport_edge() {
+        let mut shape = SpatialItemInfo {
+            id: "source".into(),
+            kind: SpatialItemKind::Shape,
+            shape_type: None,
+            surface_id: None,
+            rect: WorldRect::default(),
+            rotate_deg: 90.0,
+            index: "a0".into(),
+            scale: 1.0,
+            stroke_width: 2.0,
+            polyline: Vec::new(),
+            frame_children: Vec::new(),
+            group_children: Vec::new(),
+            parent_group_id: None,
+            title_pill_rect: None,
+            locked: false,
+            in_mindmap: false,
+        };
+        let viewport = (320.0, 300.0);
+        let direction = QuickConnectDirection::North;
+        let cases = [
+            (-50.0, 60.0, 40.0, 180.0, -100.0, 0.0),
+            (330.0, 60.0, 40.0, 180.0, 100.0, 0.0),
+            (70.0, -50.0, 180.0, 40.0, 0.0, -100.0),
+            (70.0, 310.0, 180.0, 40.0, 0.0, 100.0),
+        ];
+        for (x, y, w, h, dx, dy) in cases {
+            shape.rect = WorldRect::new(x - h - 100.0, y, w, h);
+            let preview = |shape: &SpatialItemInfo| {
+                build_quick_connect_ghost_preview(
+                    shape,
+                    &[],
+                    direction,
+                    EdgelessCamera::default(),
+                    viewport.0,
+                    viewport.1,
+                    Hsla::white(),
+                    Hsla::white(),
+                )
+            };
+            assert!(preview(&shape).is_some(), "edge at ({x}, {y})");
+            shape.rect.x += dx;
+            shape.rect.y += dy;
+            assert!(preview(&shape).is_none(), "offscreen at ({x}, {y})");
+        }
+    }
 }

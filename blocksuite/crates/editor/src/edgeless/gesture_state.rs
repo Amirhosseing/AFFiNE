@@ -1,5 +1,7 @@
 //! Active Edgeless pointer gesture variants and live transform overrides.
 
+use std::collections::{HashMap, HashSet};
+
 use blocksuite_playground_doc::read::ConnectorMode;
 use ui::{Pixels, Point};
 
@@ -123,29 +125,53 @@ pub struct LiveGeomOverride {
 }
 
 impl super::EdgelessAuthoringState {
-    pub fn pick_hover_item(&self, x: f32, y: f32, zoom: f32) -> Option<String> {
-        if let Some(id) = self.hit_mindmap_button(x, y, zoom) {
+    pub fn pick_hover_item(&self, x: f32, y: f32, zoom: f32) -> Option<&str> {
+        if let Some((id, ..)) = self
+            .mindmap_buttons(zoom)
+            .find(|(_, bx, by, _)| (x - bx).hypot(y - by) * zoom <= 12.0)
+        {
             return Some(id);
         }
         let mut item = self.hit_test_world(x, y, zoom)?;
         if item.in_mindmap {
-            return Some(item.id.clone());
+            return Some(&item.id);
         }
-        for _ in 0..self.painted_items.len() {
-            let parent = item.parent_group_id.as_deref().and_then(|id| {
+        let mut seen = [""; 8];
+        seen[0] = item.id.as_str();
+        let mut depth = 1;
+        while depth < seen.len() {
+            let Some(parent) = item.parent_group_id.as_deref().and_then(|id| {
                 self.painted_items
                     .iter()
-                    .find(|candidate| candidate.id == id)
-            });
-            let Some(parent) = parent else {
-                return (!self.selection.contains(&item.id)).then(|| item.id.clone());
+                    .rfind(|candidate| candidate.id == id)
+            }) else {
+                break;
             };
+            if seen[..depth].contains(&parent.id.as_str()) {
+                return None;
+            }
             item = parent;
+            seen[depth] = item.id.as_str();
+            depth += 1;
         }
-        None
+        if depth == seen.len() && item.parent_group_id.is_some() {
+            let by_id: HashMap<_, _> = self
+                .painted_items
+                .iter()
+                .map(|candidate| (candidate.id.as_str(), candidate))
+                .collect();
+            let mut visited = HashSet::from(seen);
+            while let Some(parent) = item.parent_group_id.as_deref().and_then(|id| by_id.get(id)) {
+                if !visited.insert(parent.id.as_str()) {
+                    return None;
+                }
+                item = parent;
+            }
+        }
+        (!self.selection.contains(&item.id)).then_some(item.id.as_str())
     }
 
-    pub(super) fn hovered_outline_item(&self) -> Option<&super::SpatialItemInfo> {
+    pub(super) fn hovered_outline_index(&self) -> Option<usize> {
         if self.gesture.is_some()
             || self.inline_edit.is_some()
             || self.space_pan
@@ -154,8 +180,70 @@ impl super::EdgelessAuthoringState {
             return None;
         }
         let id = self.hovered_item.as_deref()?;
+        if self.selection.contains(id) {
+            return None;
+        }
         self.painted_items
             .iter()
-            .find(|item| item.id == id && !item.in_mindmap && !self.selection.contains(id))
+            .position(|item| item.id == id && !item.in_mindmap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edgeless::{EdgelessAuthoringState, SpatialItemInfo};
+
+    #[test]
+    fn hover_picks_the_outer_group_and_suppresses_selection_and_cycles_at_both_depths() {
+        let item = |id: &str, kind, parent: Option<&str>| SpatialItemInfo {
+            id: id.into(),
+            kind,
+            shape_type: None,
+            surface_id: None,
+            rect: WorldRect::new(0.0, 0.0, 100.0, 80.0),
+            rotate_deg: 0.0,
+            index: "a0".into(),
+            scale: 1.0,
+            stroke_width: 2.0,
+            polyline: Vec::new(),
+            frame_children: Vec::new(),
+            group_children: Vec::new(),
+            parent_group_id: parent.map(str::to_owned),
+            title_pill_rect: None,
+            locked: false,
+            in_mindmap: false,
+        };
+        for group_count in [2, 10] {
+            let ids: Vec<_> = (0..group_count).map(|idx| format!("group-{idx}")).collect();
+            let items: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| {
+                    item(
+                        id,
+                        SpatialItemKind::Group,
+                        ids.get(idx + 1).map(String::as_str),
+                    )
+                })
+                .chain([item("shape", SpatialItemKind::Shape, Some(&ids[0]))])
+                .collect();
+            let mut authoring = EdgelessAuthoringState {
+                painted_items: items.into(),
+                ..Default::default()
+            };
+            let outer = ids.last().unwrap();
+            assert_eq!(
+                authoring.pick_hover_item(50.0, 40.0, 1.0),
+                Some(outer.as_str())
+            );
+            authoring.selection.insert(outer.clone());
+            assert_eq!(authoring.pick_hover_item(50.0, 40.0, 1.0), None);
+            authoring.selection.clear();
+
+            let items = std::rc::Rc::get_mut(&mut authoring.painted_items).unwrap();
+            items[group_count - 1].parent_group_id = Some(ids[0].clone());
+            assert_eq!(authoring.pick_hover_item(50.0, 40.0, 1.0), None);
+        }
     }
 }

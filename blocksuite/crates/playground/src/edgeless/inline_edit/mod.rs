@@ -13,8 +13,10 @@ use super::{
     edgeless_toolbar_tests::start_edgeless_toolbar_view,
 };
 
+use std::rc::Rc;
+
 use blocksuite_playground_doc::{
-    read::{BlockContent, SurfaceElementKind},
+    read::{BlockContent, PageSnapshot, SurfaceElementKind},
     session::PageDocSession,
 };
 use ui::{Bounds, Context, Pixels, Window, point, px, size};
@@ -22,15 +24,17 @@ use y_octo::{Any, SessionValue};
 
 use crate::{
     PlaygroundView,
+    block_flow::{FlowLayout, FlowRect},
     editor_session::{DocPoint, DocumentSelection},
+    overlays::OverlayScreenTransform,
 };
 
 use super::{
     EdgelessInlineEdit, EdgelessLabelEditor, LabelSplice, LabelTarget, NOTE_CARD_PADDING,
     SpatialItemKind, WorldRect,
     connector_edit::{connector_label_anchor_point, measure_connector_label_xywh},
-    find_block, find_surface_element, layout_label_editor_paragraph, rotate_point_around,
-    utf16_len,
+    find_block, find_surface_element, layout_label_editor_paragraph, prop_bool,
+    rotate_point_around, utf16_len,
 };
 
 pub(super) fn shape_label_style(
@@ -52,6 +56,13 @@ pub(super) fn shape_label_style(
     }
 }
 
+pub(crate) struct ActiveOverlayTarget {
+    pub(crate) snapshot: Rc<PageSnapshot>,
+    pub(crate) layout: Rc<FlowLayout>,
+    pub(crate) transform: Option<OverlayScreenTransform>,
+    pub(crate) content_bounds: Option<FlowRect>,
+}
+
 impl PlaygroundView {
     /// Apply a live UTF-16 splice on the active inline label editor directly into `PageDocSession`,
     /// auto-grow Shape height when multiline text overflows (`AUTO_HEIGHT`), and update CRDT anchors.
@@ -61,6 +72,10 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut EdgelessLabelEditor) -> Option<LabelSplice>,
     ) -> Option<()> {
+        self.edgeless.authoring.label_editor()?;
+        if !self.edgeless_revalidate_label_edit(Some(window), cx) {
+            return Some(());
+        }
         let (target, splice) = {
             let ed = self.edgeless.authoring.label_editor_mut()?;
             let splice = f(ed);
@@ -117,6 +132,9 @@ impl PlaygroundView {
         else {
             return;
         };
+        if !self.edgeless_revalidate_label_edit(Some(window), cx) {
+            return;
+        }
         if let Some(ed) = self.edgeless.authoring.label_editor_mut() {
             ed.world_rect = new_rect;
         }
@@ -209,6 +227,12 @@ impl PlaygroundView {
         window: Option<&Window>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.edgeless.authoring.label_editor().is_none() {
+            return false;
+        }
+        if !self.edgeless_revalidate_label_edit(window, cx) {
+            return true;
+        }
         let Some(EdgelessInlineEdit::Label(mut ed)) = self.edgeless.authoring.inline_edit.take()
         else {
             return false;
@@ -661,13 +685,23 @@ impl PlaygroundView {
     pub(crate) fn active_overlay_target(
         &self,
     ) -> Option<(
-        std::rc::Rc<blocksuite_playground_doc::read::PageSnapshot>,
-        std::rc::Rc<crate::block_flow::FlowLayout>,
-        Option<crate::overlays::OverlayScreenTransform>,
+        Rc<PageSnapshot>,
+        Rc<FlowLayout>,
+        Option<OverlayScreenTransform>,
     )> {
+        let target = self.active_overlay_target_with_bounds()?;
+        Some((target.snapshot, target.layout, target.transform))
+    }
+
+    pub(crate) fn active_overlay_target_with_bounds(&self) -> Option<ActiveOverlayTarget> {
         let snapshot = self.snapshot.clone()?;
         match self.mode {
-            crate::PlaygroundMode::Page => Some((snapshot, self.flow_layout()?, None)),
+            crate::PlaygroundMode::Page => Some(ActiveOverlayTarget {
+                snapshot,
+                layout: self.flow_layout()?,
+                transform: None,
+                content_bounds: None,
+            }),
             crate::PlaygroundMode::Edgeless => {
                 let (editing_id, is_note) = self.edgeless.authoring.editing_spatial_block()?;
                 let layout = self.edgeless.cached_block_layout(editing_id, is_note)?;
@@ -691,16 +725,22 @@ impl PlaygroundView {
                     .edgeless
                     .camera
                     .world_to_screen(point(px(cx), px(cy)), vp_origin);
-                Some((
+                Some(ActiveOverlayTarget {
                     snapshot,
                     layout,
-                    Some(crate::overlays::OverlayScreenTransform {
+                    transform: Some(OverlayScreenTransform {
                         origin: (f32::from(origin_screen.x), f32::from(origin_screen.y)),
                         pivot: (f32::from(pivot_screen.x), f32::from(pivot_screen.y)),
                         scale: info.scale * self.edgeless.camera.zoom,
                         rotate_deg: info.rotate_deg,
                     }),
-                ))
+                    content_bounds: Some(FlowRect::new(
+                        0.0,
+                        0.0,
+                        info.rect.w / info.scale - 2.0 * pad,
+                        info.rect.h / info.scale - 2.0 * pad,
+                    )),
+                })
             }
         }
     }

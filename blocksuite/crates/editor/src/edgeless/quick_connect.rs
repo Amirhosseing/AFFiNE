@@ -136,16 +136,20 @@ pub fn cloned_shape_world_rect_avoiding(
     let (x, y) = super::rotate_point_around(bx, by, cx, cy, rotation);
     base.x += x - bx;
     base.y += y - by;
-    let collides = |cand: WorldRect| {
-        let cand = super::rotated_bounds(cand, rotation);
-        items.iter().any(|item| {
+    let obstacles: Vec<_> = items
+        .iter()
+        .filter(|item| {
             item.id != source_id
                 && !matches!(
                     item.kind,
                     SpatialItemKind::Frame | SpatialItemKind::Group | SpatialItemKind::Connector
                 )
-                && super::rotated_bounds(item.rect, item.rotate_deg).intersects(cand)
         })
+        .map(|item| super::rotated_bounds(item.rect, item.rotate_deg))
+        .collect();
+    let collides = |cand: WorldRect| {
+        let cand = super::rotated_bounds(cand, rotation);
+        obstacles.iter().any(|obstacle| obstacle.intersects(cand))
     };
     if !collides(base) {
         return base;
@@ -500,6 +504,56 @@ mod tests {
         for (dir, (ex, ey)) in cases {
             let r = cloned_shape_world_rect(src, dir);
             assert_eq!((r.x, r.y, r.w, r.h), (ex, ey, 120.0, 80.0));
+        }
+    }
+
+    #[test]
+    fn clone_placement_matches_reference_for_twelve_obstacle_scenes() {
+        for rotation in [0.0, 37.5, -90.0] {
+            for direction in QuickConnectDirection::ALL {
+                let source = WorldRect::new(17.0, -84.0, 120.0, 60.0);
+                let base =
+                    cloned_shape_world_rect_avoiding(source, direction, "source", rotation, &[]);
+                let offset = match direction {
+                    QuickConnectDirection::East | QuickConnectDirection::West => (0.0, 84.0),
+                    QuickConnectDirection::North | QuickConnectDirection::South => (144.0, 0.0),
+                };
+                let (dx, dy) =
+                    super::super::rotate_point_around(offset.0, offset.1, 0.0, 0.0, rotation);
+                let obstacle = |id: &str, kind, rect: WorldRect| SpatialItemInfo {
+                    id: id.into(),
+                    kind,
+                    shape_type: None,
+                    surface_id: None,
+                    rect: WorldRect::new(rect.center().0 - 5.0, rect.center().1 - 2.0, 10.0, 4.0),
+                    rotate_deg: -28.0,
+                    index: "a0".into(),
+                    scale: 1.0,
+                    stroke_width: 2.0,
+                    polyline: Vec::new(),
+                    frame_children: Vec::new(),
+                    group_children: Vec::new(),
+                    parent_group_id: None,
+                    title_pill_rect: None,
+                    locked: false,
+                    in_mindmap: false,
+                };
+                let forward = WorldRect::new(base.x + dx, base.y + dy, base.w, base.h);
+                let backward = WorldRect::new(base.x - dx, base.y - dy, base.w, base.h);
+                let items = [
+                    obstacle("brush", SpatialItemKind::Brush, base),
+                    obstacle("note", SpatialItemKind::Note, forward),
+                    obstacle("source", SpatialItemKind::Shape, backward),
+                    obstacle("frame", SpatialItemKind::Frame, backward),
+                    obstacle("group", SpatialItemKind::Group, backward),
+                    obstacle("connector", SpatialItemKind::Connector, backward),
+                ];
+                assert_eq!(
+                    cloned_shape_world_rect_avoiding(source, direction, "source", rotation, &items),
+                    backward,
+                    "{rotation} {direction:?}",
+                );
+            }
         }
     }
 

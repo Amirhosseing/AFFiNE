@@ -1,4 +1,6 @@
-use blocksuite_playground_doc::read::{BlockContent, RichText, SurfaceElementKind};
+use std::collections::{HashMap, HashSet};
+
+use blocksuite_playground_doc::read::{BlockContent, PageSnapshot, RichText, SurfaceElementKind};
 use ui::{Bounds, Context, Pixels, Window, point, prelude::*, px, size};
 
 use y_octo::{Any, TextAttributes};
@@ -8,7 +10,7 @@ use crate::overlays::{FormatAction, HighlightColor, marks_in_range};
 use super::link_field::LabelLinkField;
 use super::{
     EdgelessLabelEditor, LabelTarget, PlaygroundView, find_block, find_surface_element,
-    layout_label_editor_paragraph, measure_connector_label_xywh, utf16_len,
+    layout_label_editor_paragraph, measure_connector_label_xywh, prop_bool, utf16_len,
 };
 
 pub(in crate::edgeless) fn label_format_shortcut(key: &str, shift: bool) -> Option<FormatAction> {
@@ -23,10 +25,123 @@ pub(in crate::edgeless) fn label_format_shortcut(key: &str, shift: bool) -> Opti
     }
 }
 
+fn label_target_is_writable(snapshot: &PageSnapshot, target: &LabelTarget) -> bool {
+    let id = target.item_id();
+    let unlocked = match target {
+        LabelTarget::FrameTitle { .. } => snapshot.block(id).is_some_and(|node| {
+            matches!(node.content, BlockContent::Frame { .. })
+                && !prop_bool(node, "prop:lockedBySelf", false)
+        }),
+        LabelTarget::Shape { surface_id, .. }
+        | LabelTarget::Connector { surface_id, .. }
+        | LabelTarget::SurfaceText { surface_id, .. } => find_surface_element(snapshot, id)
+            .is_some_and(|(surface, element)| {
+                surface == surface_id
+                    && !element.locked_by_self
+                    && matches!(
+                        (target, &element.kind),
+                        (LabelTarget::Shape { .. }, SurfaceElementKind::Shape(_))
+                            | (
+                                LabelTarget::Connector { .. },
+                                SurfaceElementKind::Connector(_)
+                            )
+                            | (LabelTarget::SurfaceText { .. }, SurfaceElementKind::Text(_))
+                    )
+            }),
+    };
+    if !unlocked {
+        return false;
+    }
+
+    let mut parents = HashMap::new();
+    let mut edges = Vec::new();
+    let mut add_parent = |child, parent, locked| {
+        let previous = parents.insert(child, edges.len());
+        edges.push((parent, locked, previous));
+    };
+    for node in snapshot.root.iter().flat_map(|root| root.walk()) {
+        let BlockContent::Surface { elements, .. } = &node.content else {
+            continue;
+        };
+        for element in elements {
+            match &element.kind {
+                SurfaceElementKind::Group { children, .. } => {
+                    for child in children {
+                        add_parent(child.as_str(), element.id.as_str(), element.locked_by_self);
+                    }
+                }
+                SurfaceElementKind::Mindmap(map) if map.nodes.contains_key(id) => {
+                    add_parent(id, element.id.as_str(), element.locked_by_self);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !parents.contains_key(id) {
+        return true;
+    }
+    let mut active = HashSet::new();
+    let mut checked = HashSet::new();
+    let mut stack = vec![(id, false)];
+    while let Some((current, exiting)) = stack.pop() {
+        if exiting {
+            active.remove(current);
+            checked.insert(current);
+            continue;
+        }
+        if checked.contains(current) {
+            continue;
+        }
+        if !active.insert(current) {
+            return false;
+        }
+        stack.push((current, true));
+        let mut edge = parents.get(current).copied();
+        while let Some(index) = edge {
+            let (parent, locked, previous) = edges[index];
+            if locked {
+                return false;
+            }
+            stack.push((parent, false));
+            edge = previous;
+        }
+    }
+    true
+}
+
 impl PlaygroundView {
+    pub(super) fn edgeless_revalidate_label_edit(
+        &mut self,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.edgeless.authoring.label_editor() else {
+            return false;
+        };
+        if !self.is_edgeless_write_readonly()
+            && self
+                .snapshot
+                .as_deref()
+                .is_some_and(|snapshot| label_target_is_writable(snapshot, &editor.target))
+        {
+            return true;
+        }
+        self.edgeless.authoring.inline_edit = None;
+        if let Ok(page) = self.page_mut() {
+            let _ = page.stop_capturing();
+        }
+        if let Some(window) = window {
+            window.notify_text_input_changed(&self.editor_focus);
+            window.notify_text_selection_changed(&self.editor_focus);
+        }
+        cx.notify();
+        false
+    }
+
     pub(in crate::edgeless) fn edgeless_edit_quick_connect_label(
         &mut self,
         id: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((surface_id, element)) = self
@@ -54,6 +169,9 @@ impl PlaygroundView {
         self.edgeless_install_label_toolbar(&mut editor, cx);
         self.edgeless.authoring.inline_edit = Some(super::EdgelessInlineEdit::Label(editor));
         self.edgeless_update_label_anchors();
+        self.editor_focus.focus(window, cx);
+        window.request_virtual_keyboard();
+        window.notify_text_input_changed(&self.editor_focus);
         cx.notify();
     }
 
@@ -240,7 +358,7 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_edgeless_write_readonly() {
+        if !self.edgeless_revalidate_label_edit(Some(window), cx) {
             return false;
         }
         let Some(editor) = self.edgeless.authoring.label_editor() else {
@@ -370,7 +488,7 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_edgeless_write_readonly() {
+        if !self.edgeless_revalidate_label_edit(Some(window), cx) {
             return;
         }
         let Some(editor) = self.edgeless.authoring.label_editor() else {

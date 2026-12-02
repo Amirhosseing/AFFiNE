@@ -7,7 +7,7 @@ use blocksuite_playground_doc::{
     schema::{ConnectorEndpointSpec, SurfaceElementSpec},
     session::PageDocSession,
 };
-use ui::Context;
+use ui::{Context, Window};
 use y_octo::{Any, SessionValue};
 
 use crate::PlaygroundView;
@@ -287,6 +287,7 @@ impl PlaygroundView {
         target_id: Option<String>,
         target_port: Option<[f64; 2]>,
         dragged: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.is_edgeless_write_readonly() {
@@ -307,7 +308,7 @@ impl PlaygroundView {
         }
         if !dragged {
             if let Some((id, _)) = self.edgeless_quick_connect_click(source_id, direction, cx) {
-                self.edgeless_edit_quick_connect_label(&id, cx);
+                self.edgeless_edit_quick_connect_label(&id, window, cx);
             }
             return;
         }
@@ -330,6 +331,9 @@ impl PlaygroundView {
             let mode = ConnectorMode::Orthogonal as i32;
             let sid = source_surface_id.to_string();
             let src_id = source_id.to_string();
+            let source_port = find_surface_element(&snapshot, source_id)
+                .filter(|(_, source)| source.rotate != 0.0)
+                .map(|_| direction.source_port());
             let conn_id_clone = conn_id.clone();
             let now_ms = self.now_ms(cx) as u64;
             let commit = self.page_mut().ok().and_then(|page| {
@@ -341,7 +345,7 @@ impl PlaygroundView {
                         SurfaceElementSpec::Connector {
                             mode,
                             seed,
-                            source: ConnectorEndpointSpec::element(src_id.clone(), None),
+                            source: ConnectorEndpointSpec::element(src_id.clone(), source_port),
                             target: ConnectorEndpointSpec::element(tid.clone(), target_port),
                             text: None,
                             label_xywh: None,
@@ -496,5 +500,160 @@ impl PlaygroundView {
             .selection
             .insert(new_shape_id.clone());
         Some((new_shape_id, new_conn_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edgeless::{
+        edgeless_canvas_media_tests::frame, edgeless_toolbar_tests::start_edgeless_toolbar_view,
+    };
+
+    #[test]
+    fn quick_connect_drag_keeps_rotated_source_on_its_original_port_after_target_moves() {
+        let direction = QuickConnectDirection::East;
+        for rotation in [0, 90] {
+            let (_, app, win, hw) = start_edgeless_toolbar_view();
+            app.update(|cx| {
+                win.update(cx, |view, _, cx| {
+                    let commit = view
+                        .page_mut()
+                        .unwrap()
+                        .set_surface_element_field(
+                            "surf",
+                            "shape-a",
+                            "rotate",
+                            SessionValue::Any(Any::Integer(rotation)),
+                            200,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    view.did_edgeless_doc_commit(commit, cx);
+                })
+            })
+            .unwrap();
+            frame(&app, win, &hw);
+
+            let (connector_id, expected_anchor) = app
+                .update(|cx| {
+                    win.update(cx, |view, window, cx| {
+                        let other_focus = cx.focus_handle();
+                        other_focus.focus(window, cx);
+                        let source = view
+                            .edgeless
+                            .authoring
+                            .painted_items
+                            .iter()
+                            .find(|item| item.id == "shape-a")
+                            .unwrap();
+                        let anchor = direction.source_world_anchor(source.rect, source.rotate_deg);
+                        view.edgeless_commit_quick_connect(
+                            "shape-a",
+                            "surf",
+                            direction,
+                            (660.0, 220.0),
+                            Some("shape-b".into()),
+                            Some([0.0, 0.5]),
+                            true,
+                            window,
+                            cx,
+                        );
+                        assert!(other_focus.is_focused(window));
+                        assert!(view.edgeless.authoring.label_editor().is_none());
+                        let id = view
+                            .edgeless
+                            .authoring
+                            .selection
+                            .iter()
+                            .next()
+                            .unwrap()
+                            .clone();
+                        let snapshot = view.page_snapshot().unwrap();
+                        let (_, element) = find_surface_element(snapshot, &id).unwrap();
+                        let SurfaceElementKind::Connector(connector) = &element.kind else {
+                            panic!("expected a connector");
+                        };
+                        assert_eq!(
+                            connector.source.position,
+                            (rotation != 0).then(|| direction.source_port())
+                        );
+                        (id, anchor)
+                    })
+                })
+                .unwrap();
+            frame(&app, win, &hw);
+
+            if rotation != 0 {
+                let route_source = |view: &PlaygroundView| {
+                    view.edgeless
+                        .authoring
+                        .painted_items
+                        .iter()
+                        .find(|item| item.id == connector_id)
+                        .unwrap()
+                        .polyline[0]
+                };
+                let assert_source = |(x, y): (f32, f32)| {
+                    assert!(
+                        (x - expected_anchor.0).abs() < 0.001
+                            && (y - expected_anchor.1).abs() < 0.001
+                    );
+                };
+                app.update(|cx| {
+                    win.update(cx, |view, _, cx| {
+                        assert_source(route_source(view));
+                        let commit = view
+                            .page_mut()
+                            .unwrap()
+                            .set_surface_element_field(
+                                "surf",
+                                "shape-b",
+                                "xywh",
+                                SessionValue::Any(Any::String("[300,0,150,84]".into())),
+                                300,
+                            )
+                            .unwrap()
+                            .unwrap();
+                        view.did_edgeless_doc_commit(commit, cx);
+                    })
+                })
+                .unwrap();
+                frame(&app, win, &hw);
+                app.update(|cx| win.update(cx, |view, _, _| assert_source(route_source(view))))
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn quick_connect_click_focuses_the_new_label_and_undo_removes_shape_and_connector() {
+        let (_, app, win, hw) = start_edgeless_toolbar_view();
+        app.update(|cx| {
+            win.update(cx, |view, window, cx| {
+                let other_focus = cx.focus_handle();
+                other_focus.focus(window, cx);
+                let before = view.page().unwrap().export_doc_json().unwrap();
+                view.edgeless_commit_quick_connect(
+                    "shape-a",
+                    "surf",
+                    QuickConnectDirection::East,
+                    (0.0, 0.0),
+                    None,
+                    None,
+                    false,
+                    window,
+                    cx,
+                );
+                assert!(view.editor_focus.is_focused(window));
+                assert!(view.edgeless.authoring.label_editor().is_some());
+                assert_ne!(view.page().unwrap().export_doc_json().unwrap(), before);
+                let undo = view.page_mut().unwrap().undo().unwrap().unwrap();
+                view.did_edgeless_doc_commit(undo, cx);
+                assert_eq!(view.page().unwrap().export_doc_json().unwrap(), before);
+            })
+        })
+        .unwrap();
+        frame(&app, win, &hw);
     }
 }

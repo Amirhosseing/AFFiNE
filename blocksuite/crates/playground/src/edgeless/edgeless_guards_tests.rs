@@ -253,6 +253,7 @@ fn edgeless_guards_subtree_delete_slicer_order_presence_scope_and_single_undo() 
                 Some("shape-b".into()),
                 None,
                 true,
+                w,
                 cx,
             );
             assert_eq!(

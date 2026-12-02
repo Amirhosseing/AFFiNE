@@ -335,8 +335,8 @@ impl PlaygroundView {
             && Bounds::new(vp_origin, vp_size).contains(&event.position))
         .then(|| authoring.pick_hover_item(wx, wy, zoom))
         .flatten();
-        if self.edgeless.authoring.hovered_item != hovered {
-            self.edgeless.authoring.hovered_item = hovered;
+        if self.edgeless.authoring.hovered_item.as_deref() != hovered {
+            self.edgeless.authoring.hovered_item = hovered.map(str::to_owned);
             cx.notify();
         }
         self.update_quick_connect_hover(over_toolbar, event.position, vp_origin, cx);

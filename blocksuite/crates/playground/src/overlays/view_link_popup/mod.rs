@@ -15,7 +15,6 @@ use y_octo::{Any, TextDeltaOp, TextInsert};
 use crate::{
     FormFactor, PlaygroundMode, PlaygroundView,
     block_flow::{FlowBlock, FlowLayout, FlowRect, FlowTextLayout},
-    edgeless::NOTE_CARD_PADDING,
     rich_text::DecorationKind,
 };
 
@@ -448,23 +447,12 @@ impl PlaygroundView {
         if !Bounds::new(origin, canvas_size).contains(&position) {
             return None;
         }
-        let (_, layout, transform) = self.active_overlay_target()?;
+        let target = self.active_overlay_target_with_bounds()?;
+        let transform = target.transform;
         let (wx, wy) = if let Some(transform) = transform {
-            let note_id = self.active_link_note_id()?;
-            let note = self
-                .edgeless
-                .authoring
-                .painted_items
-                .iter()
-                .find(|item| item.id == note_id)?;
+            self.active_link_note_id()?;
             let (wx, wy) = transform.screen_to_local(x, y);
-            let content = FlowRect::new(
-                0.0,
-                0.0,
-                note.rect.w / note.scale - 2.0 * NOTE_CARD_PADDING,
-                note.rect.h / note.scale - 2.0 * NOTE_CARD_PADDING,
-            );
-            if !content.contains(wx, wy) {
+            if !target.content_bounds?.contains(wx, wy) {
                 return None;
             }
             (wx, wy)
@@ -472,7 +460,7 @@ impl PlaygroundView {
             let geom = self.current_page_geometry(f32::from(canvas_size.width));
             self.window_to_page_world(position, geom.column_x)
         };
-        for block in &layout.blocks {
+        for block in &target.layout.blocks {
             if !block.rect().contains(wx, wy) {
                 continue;
             }

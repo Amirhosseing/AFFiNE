@@ -3,6 +3,7 @@
 use ui::{
     AnyElement, Bounds, MouseButton, Pixels, Point, canvas, div, point, prelude::*, px, size,
 };
+use ui_tokens::TYPOGRAPHY;
 use y_octo::{Any, TextDeltaOp};
 
 use crate::{
@@ -372,7 +373,11 @@ fn format_toolbar(
         ID,
         palette,
     )
-    .child(div().text_size(px(12.0)).child("Background"));
+    .child(
+        div()
+            .text_size(px(TYPOGRAPHY.font_xs_px))
+            .child("Background"),
+    );
     for colors in HighlightColor::ALL.chunks(5) {
         let mut swatches = div().flex().gap(px(3.0));
         for &color in colors {
@@ -400,7 +405,7 @@ fn format_toolbar(
                     .border_1()
                     .border_color(border)
                     .text_color(ink)
-                    .text_size(px(12.0))
+                    .text_size(px(TYPOGRAPHY.font_xs_px))
                     .cursor_pointer()
                     .snapshot(
                         format_args!("{ID}.highlight_menu.background.{}", color.id()),

@@ -10,7 +10,9 @@ use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessCamera, EdgelessGesture, HandleKind,
     ResizeMode, SnapGuideLine, SpatialItemKind, build_connector_preview,
     compute_edgeless_drag_snap, constrain_shift_square, format_rotation_hud, format_size_hud,
-    hovered_frame_for_drag, normalized_rect, overlay_label::build_inline_label_editor_overlay,
+    hovered_frame_for_drag, normalized_rect,
+    overlay_label::build_inline_label_editor_overlay,
+    overlay_outline::{paint_hover_outline, paint_rect_outline},
     rotate_point_around,
 };
 
@@ -70,17 +72,11 @@ pub fn build_edgeless_authoring_overlay(
         );
     }
 
-    if let Some(item) = authoring.hovered_outline_item() {
-        let title = (item.kind == SpatialItemKind::Group)
-            .then_some(item.title_pill_rect)
-            .flatten();
-        elements.push(paint_outline(
+    if let Some(index) = authoring.hovered_outline_index() {
+        elements.push(paint_hover_outline(
             camera,
-            item.rect,
-            item.rotate_deg,
-            title,
-            &item.polyline,
-            1.0,
+            authoring.painted_items.clone(),
+            index,
             brand,
         ));
     }
@@ -124,14 +120,8 @@ pub fn build_edgeless_authoring_overlay(
         if !hide_selection_box {
             let painted_outline = rot_deg.abs() > 1e-3 || title.is_some();
             if painted_outline {
-                elements.push(paint_outline(
-                    camera,
-                    sel_box,
-                    rot_deg,
-                    title,
-                    &[],
-                    2.0,
-                    brand,
+                elements.push(paint_rect_outline(
+                    camera, sel_box, rot_deg, title, 2.0, brand,
                 ));
             }
             let mut box_el = div()
@@ -740,60 +730,4 @@ fn build_creation_rect_preview(
         .border_color(brand)
         .rounded(px(4.0))
         .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_outline(
-    camera: EdgelessCamera,
-    rect: super::WorldRect,
-    rotation: f32,
-    title: Option<super::WorldRect>,
-    polyline: &[(f32, f32)],
-    width: f32,
-    color: Hsla,
-) -> AnyElement {
-    let project = |(x, y)| camera.world_to_screen(point(px(x), px(y)), point(px(0.), px(0.)));
-    let (cx, cy) = rect.center();
-    let x = rect.x;
-    let right = rect.right();
-    let y = rect.y;
-    let bottom = rect.bottom();
-    let points: Vec<_> = if polyline.len() >= 2 {
-        polyline.iter().copied().map(project).collect()
-    } else {
-        let padding = width / camera.zoom;
-        let (start, end) = title.map_or((x, x), |title| {
-            (
-                (title.right() + padding).clamp(x, right),
-                (title.x - padding).clamp(x, right),
-            )
-        });
-        [
-            (start, y),
-            (right, y),
-            (right, bottom),
-            (x, bottom),
-            (x, y),
-            (end, y),
-        ]
-        .into_iter()
-        .map(|(x, y)| project(rotate_point_around(x, y, cx, cy, rotation)))
-        .collect()
-    };
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let mut path = PathBuilder::stroke(px(width));
-            path.move_to(points[0] + bounds.origin);
-            for &point in &points[1..] {
-                path.line_to(point + bounds.origin);
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-    .into_any_element()
 }

@@ -682,3 +682,273 @@ fn rotated_shape_auto_height_keeps_world_top_center() {
     assert!((before_x - after_x).abs() < 0.02, "{before:?} {after:?}");
     assert!((before_y - after_y).abs() < 0.02, "{before:?} {after:?}");
 }
+
+#[cfg(test)]
+mod remote_locks {
+    use blocksuite_playground_doc::{DocResult, schema::SurfaceElementSpec};
+
+    use super::*;
+
+    fn add_label_groups(page: &mut PageDocSession, child: &str) -> DocResult {
+        for (group, index, member) in [("inner", "b0", child), ("outer", "b1", "inner")] {
+            page.add_surface_element(
+                "surf",
+                group,
+                index,
+                SurfaceElementSpec::Group {
+                    seed: 1,
+                    title: group.into(),
+                    children: vec![member.into()],
+                },
+                100,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_outer_group_lock_closes_mindmap_label_on_typing_highlight_or_ime_commit() {
+        use y_octo::SessionValue;
+
+        use crate::overlays::{FormatAction, HighlightColor};
+
+        #[derive(Debug)]
+        enum Action {
+            Type,
+            OpenHighlight,
+            ApplyHighlight,
+            Commit,
+        }
+
+        let id = "mm-root";
+        for action in [
+            Action::Type,
+            Action::OpenHighlight,
+            Action::ApplyHighlight,
+            Action::Commit,
+        ] {
+            let (_, app, win, hw) = start_edgeless_toolbar_view();
+            let mut peer = PageDocSession::new("peer", 311).unwrap();
+            app.update(|cx| {
+                win.update(cx, |view, _, cx| {
+                    let seed = view.page().unwrap().encode_update_v1().unwrap();
+                    peer.apply_remote_update_v1(&seed).unwrap();
+                    let groups = peer
+                        .structural_edit(100, |page| {
+                            add_label_groups(page, "mm-1")?;
+                            if matches!(action, Action::ApplyHighlight) {
+                                page.add_surface_element(
+                                    "surf",
+                                    "direct",
+                                    "b2",
+                                    SurfaceElementSpec::Group {
+                                        seed: 1,
+                                        title: "Direct".into(),
+                                        children: vec![id.into()],
+                                    },
+                                    100,
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap()
+                        .unwrap();
+                    sync_label_snapshot(view, &groups.update);
+                    cx.notify();
+                })
+            })
+            .unwrap();
+            frame(&app, win, &hw);
+
+            app.update(|cx| {
+                win.update(cx, |view, window, cx| {
+                    let initial = label(&peer.read_page_snapshot().unwrap(), id).clone();
+                    assert_eq!(initial.plain, "Mind Root");
+                    assert!(view.edgeless_begin_inline_edit(id, window, cx));
+                    view.edgeless_label_input(window, cx, |editor| editor.select(0..3));
+                    match action {
+                        Action::ApplyHighlight => {
+                            assert!(view.edgeless_format_label(
+                                FormatAction::Highlight,
+                                window,
+                                cx
+                            ));
+                        }
+                        Action::Commit => {
+                            view.replace_and_mark_text_in_range(
+                                None,
+                                "draft",
+                                Some(0..5),
+                                window,
+                                cx,
+                            );
+                            assert!(view.edgeless.authoring.label_editor().unwrap().composing());
+                        }
+                        _ => {}
+                    }
+
+                    let lock = peer
+                        .set_surface_element_field(
+                            "surf",
+                            "outer",
+                            "lockedBySelf",
+                            SessionValue::Any(Any::True),
+                            200,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    sync_label_snapshot(view, &lock.update);
+                    assert!(view.edgeless.authoring.label_editor().is_some());
+                    let before = view.page().unwrap().encode_update_v1().unwrap();
+
+                    match action {
+                        Action::Type => view.replace_text_in_range(None, "blocked", window, cx),
+                        Action::OpenHighlight => {
+                            assert!(!view.edgeless_format_label(
+                                FormatAction::Highlight,
+                                window,
+                                cx
+                            ));
+                        }
+                        Action::ApplyHighlight => {
+                            view.edgeless_set_label_highlight(HighlightColor::Red, window, cx);
+                        }
+                        Action::Commit => view.edgeless_commit_inline_edit(window, cx),
+                    }
+                    assert!(
+                        view.edgeless.authoring.label_editor().is_none(),
+                        "{action:?}"
+                    );
+                    let after = view.page().unwrap().encode_update_v1().unwrap();
+                    assert_eq!(after, before);
+                    peer.apply_remote_update_v1(&after).unwrap();
+                    assert_eq!(label(&peer.read_page_snapshot().unwrap(), id), &initial);
+                })
+            })
+            .unwrap();
+        }
+    }
+
+    fn sync_label_snapshot(view: &mut crate::PlaygroundView, update: &[u8]) {
+        let local = view.page_mut().unwrap();
+        local.apply_remote_update_v1(update).unwrap();
+        view.snapshot = Some(std::rc::Rc::new(local.read_page_snapshot().unwrap()));
+        view.doc_rev += 1;
+        view.edgeless_refresh_label_editor_from_snapshot();
+    }
+
+    #[test]
+    fn remote_label_locks_reject_format_typing_and_preedit_commit() {
+        use y_octo::SessionValue;
+
+        use crate::overlays::{FormatAction, HighlightColor};
+
+        for (id, lock_id, action) in [
+            ("shape-a", "shape-a", "open highlight"),
+            ("shape-a", "shape-a", "highlight"),
+            ("shape-a", "outer", "highlight"),
+            ("shape-a", "outer", "type"),
+            ("conn-1", "outer", "commit"),
+        ] {
+            let (_, app, win, hw) = start_edgeless_toolbar_view();
+            app.update(|cx| {
+                win.update(cx, |view, window, cx| {
+                    let initial = label(view.page_snapshot().unwrap(), id).clone();
+                    assert!(view.edgeless_begin_inline_edit(id, window, cx));
+                    view.edgeless_label_input(window, cx, |editor| editor.select(0..3));
+                    if action == "highlight" {
+                        assert!(view.edgeless_format_label(FormatAction::Highlight, window, cx));
+                    } else if action == "commit" {
+                        view.replace_and_mark_text_in_range(None, "draft", Some(0..5), window, cx);
+                        assert!(view.edgeless.authoring.label_editor().unwrap().composing());
+                    }
+
+                    let mut peer = PageDocSession::new("peer", 310).unwrap();
+                    let local_update = view.page().unwrap().encode_update_v1().unwrap();
+                    peer.apply_remote_update_v1(&local_update).unwrap();
+                    let lock = peer
+                        .structural_edit(100, |page| {
+                            if lock_id == "outer" {
+                                add_label_groups(page, id)?;
+                            }
+                            page.set_surface_element_field(
+                                "surf",
+                                lock_id,
+                                "lockedBySelf",
+                                SessionValue::Any(Any::True),
+                                100,
+                            )?;
+                            Ok(())
+                        })
+                        .unwrap()
+                        .unwrap();
+                    sync_label_snapshot(view, &lock.update);
+                    assert!(view.edgeless.authoring.label_editor().is_some());
+                    assert!(
+                        view.edgeless
+                            .authoring
+                            .painted_items
+                            .iter()
+                            .any(|item| item.id == id && !item.locked)
+                    );
+                    let before = view.page().unwrap().encode_update_v1().unwrap();
+                    let could_undo = view.page().unwrap().can_undo();
+                    match action {
+                        "open highlight" => {
+                            assert!(!view.edgeless_format_label(
+                                FormatAction::Highlight,
+                                window,
+                                cx
+                            ));
+                        }
+                        "highlight" => {
+                            view.edgeless_set_label_highlight(HighlightColor::Red, window, cx)
+                        }
+                        "type" => view.replace_text_in_range(None, "blocked", window, cx),
+                        "commit" => view.edgeless_commit_inline_edit(window, cx),
+                        _ => unreachable!(),
+                    }
+                    assert!(
+                        view.edgeless.authoring.label_editor().is_none(),
+                        "{id} {action}"
+                    );
+                    assert_eq!(view.page().unwrap().encode_update_v1().unwrap(), before);
+                    assert_eq!(view.page().unwrap().can_undo(), could_undo);
+                    assert_eq!(label(view.page_snapshot().unwrap(), id), &initial);
+
+                    let unlock = peer
+                        .set_surface_element_field(
+                            "surf",
+                            lock_id,
+                            "lockedBySelf",
+                            SessionValue::Any(Any::False),
+                            200,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    sync_label_snapshot(view, &unlock.update);
+                })
+            })
+            .unwrap();
+
+            frame(&app, win, &hw);
+            app.update(|cx| {
+                win.update(cx, |view, window, cx| {
+                    let original = label(view.page_snapshot().unwrap(), id).clone();
+                    assert!(view.edgeless_begin_inline_edit(id, window, cx));
+                    view.replace_text_in_range(None, "!", window, cx);
+                    view.edgeless_commit_inline_edit(window, cx);
+                    assert!(
+                        label(view.page_snapshot().unwrap(), id)
+                            .plain
+                            .ends_with('!')
+                    );
+                    let undo = view.page_mut().unwrap().undo().unwrap().unwrap();
+                    view.did_edgeless_doc_commit(undo, cx);
+                    assert_eq!(label(view.page_snapshot().unwrap(), id), &original);
+                })
+            })
+            .unwrap();
+        }
+    }
+}

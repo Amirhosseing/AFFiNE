@@ -689,6 +689,7 @@ impl PlaygroundView {
                     target_id,
                     target_port,
                     dragged,
+                    window,
                     cx,
                 );
             }

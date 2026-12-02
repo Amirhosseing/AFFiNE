@@ -15,6 +15,7 @@ mod note_slicer;
 mod order;
 mod overlay;
 mod overlay_label;
+mod overlay_outline;
 mod quick_connect;
 mod quick_connect_preview;
 mod remote_presence;
