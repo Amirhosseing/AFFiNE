@@ -6,7 +6,7 @@ use blocksuite_editor::database::{
 };
 use ui::{Context, MouseButton, MouseMoveEvent, Window};
 
-use super::DatabaseDragState;
+use super::{DatabaseDragState, snapshot_database};
 use crate::PlaygroundView;
 
 impl PlaygroundView {
@@ -26,7 +26,11 @@ impl PlaygroundView {
         if panel == database::ActiveToolbarPanel::Filter {
             return false;
         }
-        let Some(db) = self.database_snapshot_data(&block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db) = snap
+            .as_deref()
+            .and_then(|s| snapshot_database(s, &block_id))
+        else {
             return false;
         };
         let max = (36.0 + 28.0 * database::panel_row_count(db.columns.len(), panel) as f32

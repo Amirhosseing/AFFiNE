@@ -257,14 +257,9 @@ pub fn delete_rows(
     if rows.is_empty() {
         return Ok(false);
     }
-    let block = block_id.to_string();
-    let commit = page.structural_edit(now_ms, move |page| {
-        for row in &rows {
-            page.delete_database_row(&block, row, now_ms)?;
-        }
-        Ok(())
-    })?;
-    Ok(commit.is_some())
+    Ok(page
+        .delete_database_rows(block_id, &rows, now_ms)?
+        .is_some())
 }
 
 /// Shown Table row slots and columns `(id, type)` in display order.

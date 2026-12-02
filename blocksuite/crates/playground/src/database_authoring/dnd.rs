@@ -12,7 +12,7 @@ use ui::{Context, Window};
 
 use crate::PlaygroundView;
 
-use super::DatabaseDragState;
+use super::{DatabaseDragState, snapshot_database};
 
 /// Duration of the post-drop ease-out landing settle animation (ms).
 pub(crate) const DROP_SETTLE_DURATION_MS: f64 = 160.0;
@@ -106,7 +106,7 @@ impl DatabaseDropSettle {
 
 impl PlaygroundView {
     pub(super) fn calendar_event_range(&self, block_id: &str, row_id: &str) -> Option<(i64, i64)> {
-        let db = self.database_snapshot_data(block_id)?;
+        let db = self.database_data(block_id)?;
         let state = self.flow.database_state.state_for(block_id);
         let view = state
             .active_view_id
@@ -128,7 +128,8 @@ impl PlaygroundView {
 
     /// Whether the active Calendar view of `block_id` stores an end date in a column of its own.
     pub(super) fn calendar_has_end_column(&self, block_id: &str) -> bool {
-        let Some(db) = self.database_snapshot_data(block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db) = snap.as_deref().and_then(|s| snapshot_database(s, block_id)) else {
             return false;
         };
         let state = self.flow.database_state.state_for(block_id);
@@ -666,8 +667,11 @@ impl PlaygroundView {
             duration_ms: DROP_SETTLE_DURATION_MS,
         });
         let offset_at = self.utc_offset_resolver();
+        let snap = self.snapshot.clone();
         if target_day != origin_day
-            && let Some(db_data) = self.database_snapshot_data(&block_id)
+            && let Some(db_data) = snap
+                .as_deref()
+                .and_then(|s| snapshot_database(s, &block_id))
         {
             let ui_state = self.flow.database_state.state_for(&block_id);
             let view = ui_state

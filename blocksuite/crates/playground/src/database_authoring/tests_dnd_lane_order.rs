@@ -222,7 +222,7 @@ fn kanban_and_grouped_table_drag_into_non_first_lane_preserves_lane_order() {
             let v = twin.read(cx).unwrap();
             super::dnd_table::collect_table_row_rects(v.flow.database_authoring_hits(&tdb_id))
                 .into_iter()
-                .map(|(id, _)| id)
+                .map(|(id, _)| id.to_string())
                 .collect()
         })
     };

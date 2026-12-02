@@ -11,7 +11,7 @@ use ui::{AnyElement, Context, Pixels, Point, Window};
 
 use crate::{PlaygroundView, overlays::InlineTargetEnd};
 
-use super::{inline::DatabaseInlineTarget, paint::paint_inline_box_elements};
+use super::{inline::DatabaseInlineTarget, paint::paint_inline_box_elements, snapshot_database};
 
 /// Font `(size_px, weight)` of the record peek title.
 const RECORD_TITLE_FONT: (f32, f32) = (16.0, 600.0);
@@ -59,7 +59,7 @@ impl PlaygroundView {
         if !self.record_title_editing() {
             self.finish_record_edit(Some(window), cx);
             let row_exists = self
-                .database_snapshot_data(&block_id)
+                .database_data(&block_id)
                 .is_some_and(|db| db.rows.iter().any(|r| r.row_id == row_id));
             if !row_exists {
                 return;
@@ -226,17 +226,21 @@ impl PlaygroundView {
 
     /// True when `block_id` currently has any floating database popover open.
     pub(crate) fn database_block_has_popover(&self, block_id: &str) -> bool {
-        let st = self.flow.database_state.state_for(block_id);
-        let a = &st.authoring;
-        st.more_views_open
-            || a.column_menu.is_some()
-            || a.row_menu.is_some()
-            || a.lane_menu.is_some()
-            || a.calc_menu.is_some()
-            || a.toolbar_panel.is_some()
-            || a.active_cell
-                .as_ref()
-                .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select" | "date"))
+        self.flow
+            .database_state
+            .ui_state(block_id)
+            .is_some_and(|st| {
+                let a = &st.authoring;
+                st.more_views_open
+                    || a.column_menu.is_some()
+                    || a.row_menu.is_some()
+                    || a.lane_menu.is_some()
+                    || a.calc_menu.is_some()
+                    || a.toolbar_panel.is_some()
+                    || a.active_cell.as_ref().is_some_and(|e| {
+                        matches!(e.col_type.as_str(), "select" | "multi-select" | "date")
+                    })
+            })
     }
 
     /// Close any pending `RecordPeek` and start in-place title editing on the Calendar event
@@ -250,7 +254,8 @@ impl PlaygroundView {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(db) = self.database_snapshot_data(block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db) = snap.as_deref().and_then(|s| snapshot_database(s, block_id)) else {
             return false;
         };
         let Some(row) = db.rows.iter().find(|r| r.row_id == row_id) else {

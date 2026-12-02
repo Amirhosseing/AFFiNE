@@ -479,31 +479,33 @@ pub(super) fn handle_lane_menu_action(
                 .columns
                 .iter()
                 .any(|c| c.id == *column_id && c.column_type == "multi-select");
-            let commit = page.structural_edit(now_ms, |page| {
-                for row in rows {
-                    if *delete {
-                        page.delete_database_row(block_id, row, now_ms)?;
-                    } else if multi {
-                        page.move_database_multi_select_group(
-                            block_id,
-                            row,
-                            column_id,
-                            Some(bucket_key.as_str()),
-                            None,
-                            now_ms,
-                        )?;
-                    } else {
-                        page.set_database_cell_value(
-                            block_id,
-                            row,
-                            column_id,
-                            DatabaseCellSpec::Null,
-                            now_ms,
-                        )?;
+            let commit = if *delete {
+                page.delete_database_rows(block_id, rows, now_ms)?
+            } else {
+                page.structural_edit(now_ms, |page| {
+                    for row in rows {
+                        if multi {
+                            page.move_database_multi_select_group(
+                                block_id,
+                                row,
+                                column_id,
+                                Some(bucket_key.as_str()),
+                                None,
+                                now_ms,
+                            )?;
+                        } else {
+                            page.set_database_cell_value(
+                                block_id,
+                                row,
+                                column_id,
+                                DatabaseCellSpec::Null,
+                                now_ms,
+                            )?;
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                })?
+            };
             flow_state.authoring_mut(block_id).dismiss_popovers();
             Ok(AuthoringActionResult {
                 handled: true,
@@ -956,6 +958,43 @@ mod tests {
                 (Some(start), Some(end)),
                 "start={start} is_end={is_end} target={target_day}: one undo restores both timestamps"
             );
+        }
+    }
+
+    #[test]
+    fn multi_select_lane_ungroup_removes_only_the_lane_tag_in_one_undo_step() {
+        let mut page = crate::database::tests::tagged_database_page(3);
+        let mut flow_state = DatabaseFlowState::default();
+        let tags = |page: &PageDocSession, row: &str| {
+            snap_db(page)
+                .cells
+                .get(&(row.to_string(), "c-tags".to_string()))
+                .map(DatabaseCellValue::as_string_list)
+                .unwrap_or_default()
+        };
+        let all = ["opt-a", "opt-b", "opt-c"];
+        let data = snap_db(&page);
+        let ungroup = DatabaseAuthoringHitKind::KanbanLaneCards {
+            column_id: "c-tags".into(),
+            bucket_key: "opt-b".into(),
+            rows: vec!["r0".into(), "r2".into()],
+            delete: false,
+        };
+        let result =
+            handle_lane_menu_action(&mut page, &mut flow_state, "db", &data, &ungroup, 1_000)
+                .unwrap();
+        assert!(result.doc_mutated);
+        let _ = page.stop_capturing();
+        for (row, want) in [
+            ("r0", vec!["opt-a", "opt-c"]),
+            ("r1", all.to_vec()),
+            ("r2", vec!["opt-a", "opt-c"]),
+        ] {
+            assert_eq!(tags(&page, row), want, "{row}");
+        }
+        assert!(page.undo().unwrap().is_some());
+        for row in ["r0", "r1", "r2"] {
+            assert_eq!(tags(&page, row), all, "{row} after one undo");
         }
     }
 }

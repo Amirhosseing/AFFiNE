@@ -1,6 +1,8 @@
 //! Table row drag-to-reorder, column header drag-to-reorder, and row/resize hover tracking
 //! for `affine:database` Table views.
 
+use std::collections::HashMap;
+
 use blocksuite_editor::{
     block_flow::FlowRect,
     database::{self, DatabaseAuthoringHitKind, DatabaseHitKind},
@@ -10,33 +12,47 @@ use ui::{Context, Window};
 
 use crate::PlaygroundView;
 
-use super::DatabaseDragState;
+use super::{DatabaseDragState, snapshot_database};
 
 /// Collect ordered Table row bounding boxes `(row_id, rect)` from `EditCell` authoring hits.
 /// Keeps distinct rendered row bands separate (e.g. a `multi-select` row shown in two groups).
+/// One pass over the hits: each row id links its bands, so a cell finds its band without a scan
+/// of the rows collected so far.
 pub(crate) fn collect_table_row_rects(
     hits: &[database::DatabaseAuthoringHit],
-) -> Vec<(String, FlowRect)> {
+) -> Vec<(&str, FlowRect)> {
     if !hits
         .iter()
         .any(|h| matches!(h.kind, DatabaseAuthoringHitKind::OpenColumnMenu { .. }))
     {
         return Vec::new();
     }
-    let mut rows: Vec<(String, FlowRect)> = Vec::new();
+    let mut rows: Vec<(&str, FlowRect)> = Vec::new();
+    // `earlier[i]` is the band of the same row id collected before band `i`.
+    let mut earlier: Vec<Option<usize>> = Vec::new();
+    let mut latest: HashMap<&str, usize> = HashMap::new();
     for h in hits {
-        if let DatabaseAuthoringHitKind::EditCell { row_id, .. } = &h.kind {
-            if let Some((_, existing)) = rows
-                .iter_mut()
-                .find(|(id, r)| id == row_id && (r.y - h.rect.y).abs() < 2.0)
-            {
+        let DatabaseAuthoringHitKind::EditCell { row_id, .. } = &h.kind else {
+            continue;
+        };
+        let mut band = latest.get(row_id.as_str()).copied();
+        while let Some(i) = band
+            && (rows[i].1.y - h.rect.y).abs() >= 2.0
+        {
+            band = earlier[i];
+        }
+        match band {
+            Some(i) => {
+                let existing = &mut rows[i].1;
                 let left = existing.x.min(h.rect.x);
                 let top = existing.y.min(h.rect.y);
                 let right = existing.right().max(h.rect.right());
                 let bottom = existing.bottom().max(h.rect.bottom());
                 *existing = FlowRect::new(left, top, right - left, bottom - top);
-            } else {
-                rows.push((row_id.clone(), h.rect));
+            }
+            None => {
+                earlier.push(latest.insert(row_id.as_str(), rows.len()));
+                rows.push((row_id.as_str(), h.rect));
             }
         }
     }
@@ -56,15 +72,17 @@ fn table_group_headers(hits: &[database::DatabaseHitTarget]) -> Vec<(String, Flo
     groups
 }
 
-fn bucket_for_table_y(groups: &[(String, FlowRect)], y: f32) -> Option<String> {
-    if groups.is_empty() {
-        return None;
-    }
+/// The key of the group header at or above block-local `y` (the first group above them all).
+fn table_group_at_y(groups: &[(String, FlowRect)], y: f32) -> Option<&String> {
     groups
         .iter()
         .rfind(|(_, r)| y >= r.y)
         .or_else(|| groups.first())
-        .map(|(k, _)| k.clone())
+        .map(|(k, _)| k)
+}
+
+fn bucket_for_table_y(groups: &[(String, FlowRect)], y: f32) -> Option<String> {
+    table_group_at_y(groups, y).cloned()
 }
 
 impl PlaygroundView {
@@ -112,10 +130,11 @@ impl PlaygroundView {
         }) else {
             return false;
         };
+        let row_id = row_id.to_string();
         let groups = table_group_headers(self.flow.database_hits(block_id));
         let origin_bucket_key = bucket_for_table_y(&groups, row_rect.y + 1.0);
         let row_title = self
-            .database_snapshot_data(block_id)
+            .database_data(block_id)
             .and_then(|db| {
                 db.rows.iter().find(|r| r.row_id == row_id).map(|r| {
                     blocksuite_editor::database::resolve_rich_text_plain(
@@ -261,10 +280,10 @@ impl PlaygroundView {
         let groups = table_group_headers(self.flow.database_hits(&block_id));
         let next_bucket = bucket_for_table_y(&groups, local_y);
         let same_group = next_bucket == origin_bucket_key;
-        let rows: Vec<(String, FlowRect)> = match &next_bucket {
+        let rows: Vec<(&str, FlowRect)> = match &next_bucket {
             Some(bk) => all_rows
                 .into_iter()
-                .filter(|(_, r)| bucket_for_table_y(&groups, r.y + 1.0).as_ref() == Some(bk))
+                .filter(|(_, r)| table_group_at_y(&groups, r.y + 1.0) == Some(bk))
                 .collect(),
             None => all_rows,
         };
@@ -273,19 +292,19 @@ impl PlaygroundView {
             .position(|(_, r)| (r.y + r.bottom()) * 0.5 > local_y);
         let (target_before_row_id, drop_line_local) = match insert_pos {
             Some(idx) => {
-                let (ref rid, rect) = rows[idx];
+                let (rid, rect) = rows[idx];
                 let prev_is_self = idx > 0 && rows[idx - 1].0 == row_id;
-                if rid == &row_id || prev_is_self {
+                if rid == row_id || prev_is_self {
                     (
                         Some(row_id.clone()),
                         (!same_group).then_some((rect.x, rect.y - 1.0, rect.w)),
                     )
                 } else {
-                    (Some(rid.clone()), Some((rect.x, rect.y - 1.0, rect.w)))
+                    (Some(rid.to_string()), Some((rect.x, rect.y - 1.0, rect.w)))
                 }
             }
             None => {
-                let last_is_self = rows.last().is_some_and(|(id, _)| id == &row_id);
+                let last_is_self = rows.last().is_some_and(|(id, _)| *id == row_id);
                 if last_is_self {
                     (
                         Some(row_id.clone()),
@@ -549,7 +568,11 @@ impl PlaygroundView {
         if target_col_index == origin_col_index {
             return false;
         }
-        let Some(db_data) = self.database_snapshot_data(&block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db_data) = snap
+            .as_deref()
+            .and_then(|s| snapshot_database(s, &block_id))
+        else {
             return true;
         };
         let ui_state = self.flow.database_state.state_for(&block_id);
@@ -601,5 +624,77 @@ impl PlaygroundView {
         }
         cx.notify();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_editor::{
+        block_flow::FlowRect,
+        database::{DatabaseAuthoringHit, DatabaseAuthoringHitKind},
+    };
+
+    use super::collect_table_row_rects;
+
+    fn hit(rect: FlowRect, kind: DatabaseAuthoringHitKind) -> DatabaseAuthoringHit {
+        DatabaseAuthoringHit {
+            rect,
+            kind,
+            scrolls_x: true,
+        }
+    }
+
+    /// Hits of an 8-column Table whose rows show in `groups` groups: every row shows in each
+    /// group, as a `multi-select` row tagged with every group does.
+    fn table_hits(rows: usize, groups: usize) -> Vec<DatabaseAuthoringHit> {
+        let mut hits: Vec<_> = (0..8)
+            .map(|c| {
+                hit(
+                    FlowRect::new(24.0 + c as f32 * 120.0, 40.0, 120.0, 34.0),
+                    DatabaseAuthoringHitKind::OpenColumnMenu {
+                        column_id: format!("c{c}"),
+                    },
+                )
+            })
+            .collect();
+        for g in 0..groups {
+            for r in 0..rows {
+                let y = 74.0 + ((g * (rows + 1)) + r) as f32 * 34.0;
+                for c in 0..8 {
+                    hits.push(hit(
+                        FlowRect::new(24.0 + c as f32 * 120.0, y, 120.0, 34.0),
+                        DatabaseAuthoringHitKind::EditCell {
+                            row_id: format!("r{r}"),
+                            column_id: format!("c{c}"),
+                            col_type: "rich-text".into(),
+                        },
+                    ));
+                }
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn row_rects_merge_cells_per_band_in_one_pass() {
+        for (rows, groups) in [(10, 1), (100, 1), (1_000, 1), (10, 3), (100, 2)] {
+            let hits = table_hits(rows, groups);
+            let bands = collect_table_row_rects(&hits);
+            assert_eq!(bands.len(), rows * groups, "{rows} rows x {groups} groups");
+            for (i, (id, rect)) in bands.iter().enumerate() {
+                let (g, r) = (i / rows, i % rows);
+                let y = 74.0 + ((g * (rows + 1)) + r) as f32 * 34.0;
+                assert_eq!(
+                    *id,
+                    format!("r{r}"),
+                    "{rows} rows x {groups} groups: band {i}"
+                );
+                assert_eq!(*rect, FlowRect::new(24.0, y, 960.0, 34.0), "band {i}");
+            }
+        }
+        // Without column headers the hits are no Table grid.
+        let mut hits = table_hits(3, 1);
+        hits.drain(..8);
+        assert!(collect_table_row_rects(&hits).is_empty());
     }
 }

@@ -632,7 +632,7 @@ fn table_row_grip_under_horizontal_scroll_stays_in_fixed_gutter_keeps_scroll_and
             assert!(cs.max_x > 40.0);
             let rows =
                 super::dnd_table::collect_table_row_rects(v.flow.database_authoring_hits(&db_id));
-            let row = |id: &str| rows.iter().find(|(r, _)| r == id).expect("row").1;
+            let row = |id: &str| rows.iter().find(|(r, _)| *r == id).expect("row").1;
             (
                 geom.column_x + block.x,
                 crate::TOPBAR_HEIGHT + block.y - v.scroll_y,

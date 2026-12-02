@@ -278,7 +278,9 @@ struct PreparedRecordSheet {
     value_w: f32,
     notes: Vec<(String, String, f32)>,
     visible_rows: Vec<PreparedFieldRow>,
+    /// Rows of the hidden fields, laid out only while the hidden section is expanded.
     hidden_rows: Vec<PreparedFieldRow>,
+    hidden_count: usize,
     hidden_expanded: bool,
     scroll_y: f32,
 }
@@ -396,10 +398,17 @@ impl PlaygroundView {
             .iter()
             .map(|c| format_field_entry(c, row, db, self.theme, &offset_at, &self.page_titles))
             .collect();
-        let hidden_fields: Vec<FieldEntry> = hidden_cols
-            .iter()
-            .map(|c| format_field_entry(c, row, db, self.theme, &offset_at, &self.page_titles))
-            .collect();
+        // A collapsed hidden section shows only its toggle: its rows are neither formatted nor
+        // laid out.
+        let hidden_count = hidden_cols.len();
+        let hidden_fields: Vec<FieldEntry> = if sheet.hidden_expanded {
+            hidden_cols
+                .iter()
+                .map(|c| format_field_entry(c, row, db, self.theme, &offset_at, &self.page_titles))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let (win_w, win_h) = self.window_size;
         let is_phone = self.form_factor == crate::FormFactor::Phone || win_w < 600.0;
@@ -587,12 +596,12 @@ impl PlaygroundView {
         let visible_rows: Vec<PreparedFieldRow> = visible_fields.iter().map(&prepare_row).collect();
         let hidden_rows: Vec<PreparedFieldRow> = hidden_fields.iter().map(&prepare_row).collect();
         let visible_h: f32 = visible_rows.iter().map(|r| r.row_h).sum();
-        let hidden_toggle_h = if !hidden_rows.is_empty() {
+        let hidden_toggle_h = if hidden_count > 0 {
             10.0 + if is_phone { 44.0 } else { 36.0 }
         } else {
             0.0
         };
-        let hidden_rows_h: f32 = if !hidden_rows.is_empty() && sheet.hidden_expanded {
+        let hidden_rows_h: f32 = if hidden_count > 0 && sheet.hidden_expanded {
             10.0 + hidden_rows.iter().map(|r| r.row_h).sum::<f32>()
         } else {
             0.0
@@ -681,6 +690,7 @@ impl PlaygroundView {
             notes,
             visible_rows,
             hidden_rows,
+            hidden_count,
             hidden_expanded: sheet.hidden_expanded,
             scroll_y: blocksuite_editor::scroll::snap_device_pixel(
                 sheet.scroll_y.clamp(0.0, max_scroll),

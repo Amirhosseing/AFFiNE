@@ -1,6 +1,8 @@
 //! Atomic single-transaction row insertion, deletion, and lossless duplication for
 //! `affine:database` (`sys:version = 3`).
 
+use std::collections::HashSet;
+
 use y_octo::{Any, SessionReadValue, SessionValue, TextDeltaOp, TypePath, TypeTarget};
 
 use crate::{
@@ -209,19 +211,48 @@ impl PageDocSession {
         row_id: &str,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
+        self.delete_database_rows(block_id, &[row_id.to_owned()], now_ms)
+    }
+
+    /// Delete the `affine:database` rows `row_ids` of `block_id` that exist (along with any
+    /// unshared subtree descendants) AND their `prop:cells` entries in one atomic tracked undo
+    /// transaction. It reads the block graph once and removes each run of adjacent rows with one
+    /// array edit, so the work grows with the page size plus the number of rows, not with their
+    /// product. Returns `None` when no row of `row_ids` exists.
+    pub fn delete_database_rows(
+        &mut self,
+        block_id: &str,
+        row_ids: &[String],
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
         ensure_database_block_exists(self, block_id)?;
         let (mut graph, dup_parents) = self.child_graph_with_dups()?;
         let parent_had_dups = dup_parents.contains(block_id);
-        let Some(index) = graph
-            .get(block_id)
-            .and_then(|v| v.iter().position(|id| id == row_id))
-        else {
+        let wanted: HashSet<&str> = row_ids.iter().map(String::as_str).collect();
+        let Some(children) = graph.get_mut(block_id) else {
             return Ok(None);
         };
-        if let Some(children) = graph.get_mut(block_id) {
-            children.remove(index);
+        // Index ranges `(start, len)` of the deleted rows in the deduplicated children array.
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut rows: Vec<String> = Vec::new();
+        let mut kept = Vec::with_capacity(children.len());
+        for (index, id) in std::mem::take(children).into_iter().enumerate() {
+            if !wanted.contains(id.as_str()) {
+                kept.push(id);
+                continue;
+            }
+            let index = index as u64;
+            match runs.last_mut() {
+                Some((start, len)) if *start + *len == index => *len += 1,
+                _ => runs.push((index, 1)),
+            }
+            rows.push(id);
         }
-        let candidates = descendants(&graph, [row_id.to_owned()]);
+        *children = kept;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let candidates = descendants(&graph, rows.iter().cloned());
         let external = graph
             .iter()
             .filter(|(id, _)| !candidates.contains(*id))
@@ -234,15 +265,16 @@ impl PageDocSession {
         let retained = descendants(&graph, external);
         let remove_ids: Vec<String> = candidates.difference(&retained).cloned().collect();
         let block_id = block_id.to_string();
-        let row_id = row_id.to_string();
-        let index = index as u64;
 
         self.structural_edit(now_ms, move |page| {
             if parent_had_dups {
                 page.dedup_children_in_tx(&block_id)?;
             }
-            page.inner_mut()
-                .array_remove(&children_target(&block_id), index, 1)?;
+            // Remove the last run first, so the indices of the runs before it stay valid.
+            for &(start, len) in runs.iter().rev() {
+                page.inner_mut()
+                    .array_remove(&children_target(&block_id), start, len)?;
+            }
             let blocks_target = TypeTarget::Path(TypePath::root("blocks"));
             for id in &remove_ids {
                 page.inner_mut().map_remove(&blocks_target, id)?;
@@ -252,16 +284,18 @@ impl PageDocSession {
             match page.inner().get_map_value(&db_target, "prop:cells")? {
                 Some(SessionReadValue::Map(_)) => {
                     let cells_target = TypeTarget::Path(db_path.key("prop:cells"));
-                    if page
-                        .inner()
-                        .get_map_value(&cells_target, &row_id)?
-                        .is_some()
-                    {
-                        page.inner_mut().map_remove(&cells_target, &row_id)?;
+                    for row_id in &rows {
+                        if page.inner().get_map_value(&cells_target, row_id)?.is_some() {
+                            page.inner_mut().map_remove(&cells_target, row_id)?;
+                        }
                     }
                 }
                 Some(SessionReadValue::Any(Any::Object(mut cells_obj))) => {
-                    if cells_obj.remove(&row_id).is_some() {
+                    let before = cells_obj.len();
+                    for row_id in &rows {
+                        cells_obj.remove(row_id);
+                    }
+                    if cells_obj.len() != before {
                         let upgraded: Vec<(String, SessionValue)> = cells_obj
                             .into_iter()
                             .map(|(k, v)| (k, any_to_session_value(v)))
@@ -607,6 +641,72 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "1 undo after delete_database_row must restore prop:cells[r1]"
+        );
+    }
+
+    #[test]
+    fn delete_rows_removes_runs_subtrees_and_cells_in_one_undo_step() {
+        let mut page = seed_db();
+        for (i, id) in ["r3", "r4", "r5"].into_iter().enumerate() {
+            page.add_block(
+                id,
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: id.into(),
+                },
+                Some("db1"),
+                None,
+                10 + i as u64,
+            )
+            .unwrap();
+        }
+        page.add_block(
+            "r2-child",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "Nested".into(),
+            },
+            Some("r2"),
+            None,
+            20,
+        )
+        .unwrap();
+        let _ = page.stop_capturing();
+        let all = ["r1", "r2", "r3", "r4", "r5"];
+        assert_eq!(row_ids(&page), all);
+        let cells_target = TypeTarget::Path(TypePath::root("blocks").key("db1").key("prop:cells"));
+        let has_cells = |page: &PageDocSession, row: &str| {
+            page.inner()
+                .get_map_value(&cells_target, row)
+                .unwrap()
+                .is_some()
+        };
+
+        // Two runs (`r1, r2` and `r4`), out of order, with a missing id.
+        let ids = ["r4", "missing", "r2", "r1"].map(String::from);
+        assert!(
+            page.delete_database_rows("db1", &ids, 500)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(row_ids(&page), ["r3", "r5"]);
+        let snap = page.read_page_snapshot().unwrap();
+        for gone in ["r1", "r2", "r2-child", "r4"] {
+            assert!(snap.block(gone).is_none(), "{gone} must be deleted");
+        }
+        assert!(!has_cells(&page, "r1") && !has_cells(&page, "r2"));
+
+        assert!(page.undo().unwrap().is_some());
+        assert_eq!(row_ids(&page), all);
+        let snap = page.read_page_snapshot().unwrap();
+        assert!(snap.block("r2-child").is_some());
+        assert!(has_cells(&page, "r1") && has_cells(&page, "r2"));
+
+        let none = ["missing".to_string()];
+        assert!(
+            page.delete_database_rows("db1", &none, 600)
+                .unwrap()
+                .is_none()
         );
     }
 }

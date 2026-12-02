@@ -16,7 +16,10 @@ use ui::{
 
 use crate::PlaygroundView;
 
-use super::geometry::{POPOVER_FIELD_FONT, inline_cell_font};
+use super::{
+    geometry::{POPOVER_FIELD_FONT, inline_cell_font},
+    snapshot_database,
+};
 
 pub(super) const INLINE_CARET_WIDTH_PX: f32 = 1.5;
 
@@ -725,7 +728,11 @@ impl PlaygroundView {
             return true;
         }
 
-        let Some(db_data) = self.database_snapshot_data(&block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db_data) = snap
+            .as_deref()
+            .and_then(|s| snapshot_database(s, &block_id))
+        else {
             return true;
         };
         let keep_capturing = matches!(

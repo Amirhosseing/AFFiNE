@@ -64,10 +64,22 @@ use blocksuite_editor::{
     block_flow::FlowRect,
     database::{self, ColumnResizePreview, DatabaseAuthoringHitKind, ProgressScrubPreview},
 };
-use blocksuite_playground_doc::read::{BlockContent, DatabaseData};
+use blocksuite_playground_doc::read::{BlockContent, DatabaseData, PageSnapshot};
 use ui::{Context, Window};
 
 use crate::PlaygroundView;
+
+/// The data of database `block_id` in `snap`. A caller that changes the view while it reads
+/// the data borrows it from its own handle of the snapshot (`self.snapshot.clone()`).
+pub(super) fn snapshot_database<'a>(
+    snap: &'a PageSnapshot,
+    block_id: &str,
+) -> Option<&'a DatabaseData> {
+    match &snap.block(block_id)?.content {
+        BlockContent::Database(db) => Some(db),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordParagraph {
@@ -185,12 +197,15 @@ impl PlaygroundView {
         }
     }
 
+    /// The data of database `block_id` in the shown page snapshot, borrowed without a copy.
+    pub(super) fn database_data(&self, block_id: &str) -> Option<&DatabaseData> {
+        snapshot_database(self.snapshot.as_deref()?, block_id)
+    }
+
+    /// An owned copy of [`Self::database_data`], for callers that change the view while they
+    /// read the data.
     pub(super) fn database_snapshot_data(&self, block_id: &str) -> Option<DatabaseData> {
-        let snap = self.snapshot.as_ref()?;
-        match &snap.block(block_id)?.content {
-            BlockContent::Database(db) => Some(db.clone()),
-            _ => None,
-        }
+        self.database_data(block_id).cloned()
     }
 
     fn database_block_local_coords(
@@ -432,7 +447,7 @@ impl PlaygroundView {
                     })
                     .unwrap_or(*day_index);
                 let event_title =
-                    self.database_snapshot_data(block_id)
+                    self.database_data(block_id)
                         .and_then(|db| {
                             db.rows.iter().find(|r| r.row_id == *row_id).map(|r| {
                                 database::resolve_rich_text_plain(&r.title, &self.page_titles)
@@ -561,7 +576,8 @@ impl PlaygroundView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(db_data) = self.database_snapshot_data(block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db_data) = snap.as_deref().and_then(|s| snapshot_database(s, block_id)) else {
             return false;
         };
         let keep_capturing = matches!(

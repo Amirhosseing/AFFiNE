@@ -11,7 +11,7 @@ use blocksuite_editor::{
     },
     theme::{IconPaint, Palette, TYPOGRAPHY, icons},
 };
-use ui::{AnyElement, FontWeight, Hsla, Window, canvas, div, prelude::*, px};
+use ui::{AnyElement, Div, FontWeight, Hsla, Window, canvas, div, prelude::*, px};
 
 use crate::PlaygroundView;
 
@@ -24,25 +24,17 @@ use super::{
     },
 };
 
-/// Shared hover fill quad (mirrors JS `.dv-hover` / `hover`).
-pub(super) fn paint_hover_fill(
-    rect: FlowRect,
-    radius: f32,
-    color: Hsla,
-    snapshot_id: Option<&'static str>,
-) -> AnyElement {
-    let mut el = div()
+/// Shared hover fill quad (mirrors JS `.dv-hover` / `hover`). A caller that names it in the
+/// frame snapshot adds `.snapshot(..)` before `.into_any_element()`.
+pub(super) fn paint_hover_fill(rect: FlowRect, radius: f32, color: Hsla) -> Div {
+    div()
         .absolute()
         .left(px(rect.x))
         .top(px(rect.y))
         .w(px(rect.w))
         .h(px(rect.h))
         .rounded(px(radius))
-        .bg(color);
-    if let Some(id) = snapshot_id {
-        el = el.snapshot(id, None);
-    }
-    el.into_any_element()
+        .bg(color)
 }
 
 /// Shared floating 24×24 icon op button (mirrors JS `.row-op` / `.card-op` / `.group-header-op`).
@@ -163,8 +155,13 @@ impl PlaygroundView {
         if let Some(id) = hovered_block.filter(|id| !blocks.iter().any(|b| b == id)) {
             blocks.push(id.to_string());
         }
+        let no_rows = std::collections::BTreeSet::new();
         for block_id in blocks {
-            let selected = self.flow.database_state.state_for(&block_id).selected_rows;
+            let selected = self
+                .flow
+                .database_state
+                .ui_state(&block_id)
+                .map_or(&no_rows, |st| &st.selected_rows);
             let hovered_here = hovered_block == Some(block_id.as_str());
             for hit in self.flow.database_authoring_hits(&block_id) {
                 let DatabaseAuthoringHitKind::View(action) = &hit.kind else {
@@ -231,12 +228,10 @@ impl PlaygroundView {
         let editing_row = self
             .flow
             .database_state
-            .state_for(block_id)
-            .authoring
-            .active_cell
-            .as_ref()
-            .map(|e| e.row_id.clone());
-        let row_editing = |row_id: &str| editing_row.as_deref() == Some(row_id);
+            .ui_state(block_id)
+            .and_then(|st| st.authoring.active_cell.as_ref())
+            .map(|e| e.row_id.as_str());
+        let row_editing = |row_id: &str| editing_row == Some(row_id);
 
         match target {
             DatabaseHoverTargetKind::PopoverItem { .. }
@@ -251,7 +246,7 @@ impl PlaygroundView {
                     && let Some(sr) =
                         self.database_local_rect_to_screen(block_id, *rect, *scrolls_x, window)
                 {
-                    out.push(paint_hover_fill(sr, *radius, palette.hover, None));
+                    out.push(paint_hover_fill(sr, *radius, palette.hover).into_any_element());
                 }
             }
             DatabaseHoverTargetKind::TableHeader { rect, .. } => {
@@ -261,12 +256,11 @@ impl PlaygroundView {
                     self.table_rect_scrolls(block_id, *rect),
                     window,
                 ) {
-                    out.push(paint_hover_fill(
-                        sr,
-                        0.0,
-                        palette.hover,
-                        Some("overlay.table_header_hover"),
-                    ));
+                    out.push(
+                        paint_hover_fill(sr, 0.0, palette.hover)
+                            .snapshot("overlay.table_header_hover", None)
+                            .into_any_element(),
+                    );
                     // Right-edge `.control-r` 4 px × 32 % resize grip bar.
                     let grip_h = (sr.h * 0.45).clamp(10.0, 16.0);
                     let grip = FlowRect::new(
@@ -275,12 +269,10 @@ impl PlaygroundView {
                         3.0,
                         grip_h,
                     );
-                    out.push(paint_hover_fill(
-                        grip,
-                        1.5,
-                        palette.placeholder.opacity(0.75),
-                        None,
-                    ));
+                    out.push(
+                        paint_hover_fill(grip, 1.5, palette.placeholder.opacity(0.75))
+                            .into_any_element(),
+                    );
                 }
             }
             DatabaseHoverTargetKind::TableResizeHandle { column_id, .. } => {
@@ -429,12 +421,11 @@ impl PlaygroundView {
                 if let Some(sr) =
                     self.database_clipped_local_rect_to_screen(block_id, *card_rect, true, window)
                 {
-                    out.push(paint_hover_fill(
-                        sr,
-                        8.0,
-                        palette.hover.opacity(0.55),
-                        Some("overlay.kanban_card_hover"),
-                    ));
+                    out.push(
+                        paint_hover_fill(sr, 8.0, palette.hover.opacity(0.55))
+                            .snapshot("overlay.kanban_card_hover", None)
+                            .into_any_element(),
+                    );
                 }
                 let (peek_local, menu_local) = kanban_card_ops_rects(*card_rect);
                 if row_editing(row_id) {
@@ -474,12 +465,11 @@ impl PlaygroundView {
                     self.database_local_rect_to_screen(block_id, *day_rect, false, window)
                 {
                     let tint_alpha = if *is_today { 0.09 } else { 0.02 };
-                    out.push(paint_hover_fill(
-                        sr,
-                        0.0,
-                        palette.brand.opacity(tint_alpha),
-                        Some("overlay.calendar_day_hover"),
-                    ));
+                    out.push(
+                        paint_hover_fill(sr, 0.0, palette.brand.opacity(tint_alpha))
+                            .snapshot("overlay.calendar_day_hover", None)
+                            .into_any_element(),
+                    );
                 }
                 if !readonly
                     && let Some(sr) = self.database_local_rect_to_screen(
@@ -490,7 +480,7 @@ impl PlaygroundView {
                     )
                 {
                     let (bg, ink) = if *is_today {
-                        (palette.brand, ui::white())
+                        (palette.brand, palette.on_accent)
                     } else if *new_row_hovered {
                         (palette.hover, palette.text_primary)
                     } else {
@@ -528,12 +518,11 @@ impl PlaygroundView {
                 if let Some(sr) =
                     self.database_local_rect_to_screen(block_id, *event_rect, false, window)
                 {
-                    out.push(paint_hover_fill(
-                        sr,
-                        4.0,
-                        palette.brand.opacity(0.18),
-                        Some("overlay.calendar_event_hover"),
-                    ));
+                    out.push(
+                        paint_hover_fill(sr, 4.0, palette.brand.opacity(0.18))
+                            .snapshot("overlay.calendar_event_hover", None)
+                            .into_any_element(),
+                    );
                     if !readonly && sr.w >= 20.0 {
                         let start_c = if *resize_edge == Some(false) {
                             palette.brand
@@ -545,28 +534,34 @@ impl PlaygroundView {
                         } else {
                             palette.brand.opacity(0.55)
                         };
-                        for (enabled, left, color, id) in [
+                        for (enabled, left, color, edge) in [
                             (
                                 *start_handle,
                                 !window.layout_direction().is_rtl(),
                                 start_c,
-                                "overlay.calendar_event_resize_start",
+                                "start",
                             ),
                             (
                                 *end_handle,
                                 window.layout_direction().is_rtl(),
                                 end_c,
-                                "overlay.calendar_event_resize_end",
+                                "end",
                             ),
                         ] {
                             if enabled {
                                 let x = if left { sr.x + 1.0 } else { sr.right() - 4.0 };
-                                out.push(paint_hover_fill(
-                                    FlowRect::new(x, sr.y + 3.0, 3.0, (sr.h - 6.0).max(4.0)),
-                                    1.5,
-                                    color,
-                                    Some(id),
-                                ));
+                                out.push(
+                                    paint_hover_fill(
+                                        FlowRect::new(x, sr.y + 3.0, 3.0, (sr.h - 6.0).max(4.0)),
+                                        1.5,
+                                        color,
+                                    )
+                                    .snapshot(
+                                        format_args!("overlay.calendar_event_resize_{edge}"),
+                                        None,
+                                    )
+                                    .into_any_element(),
+                                );
                             }
                         }
                     }

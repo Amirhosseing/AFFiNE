@@ -214,6 +214,11 @@ impl DatabaseFlowState {
         self.ui_states.get(block_id).cloned().unwrap_or_default()
     }
 
+    /// The view state of `block_id`, borrowed; `None` when the block has the default state.
+    pub fn ui_state(&self, block_id: &str) -> Option<&DatabaseUiState> {
+        self.ui_states.get(block_id)
+    }
+
     /// Each block that has view state, with that state.
     pub fn states(&self) -> impl Iterator<Item = (&String, &DatabaseUiState)> {
         self.ui_states.iter()
@@ -587,6 +592,100 @@ pub fn resolve_grouped_view_buckets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page `p` > note `n` > database `db` with a `title` column, a multi-select `c-tags`
+    /// column (`opt-a`, `opt-b`, `opt-c`), a Table view `v-table`, a Kanban view `v-board`
+    /// grouped by `c-tags`, and `rows` rows `r0`, `r1`, ... that each carry all three tags.
+    pub(super) fn tagged_database_page(
+        rows: usize,
+    ) -> blocksuite_playground_doc::session::PageDocSession {
+        use blocksuite_playground_doc::{
+            schema::{
+                BlockSpec, DatabaseCellSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec,
+                ParagraphType,
+            },
+            session::PageDocSession,
+        };
+        use serde_json::json;
+
+        let tags =
+            || DatabaseCellSpec::MultiSelect(vec!["opt-a".into(), "opt-b".into(), "opt-c".into()]);
+        let mut page = PageDocSession::new("page-tagged-db", 7).unwrap();
+        page.add_block(
+            "p",
+            BlockSpec::Page {
+                title: "Tags".into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        page.add_block("n", BlockSpec::Note { xywh: None }, Some("p"), None, 2)
+            .unwrap();
+        let options: Vec<_> = ["opt-a", "opt-b", "opt-c"]
+            .iter()
+            .map(|id| json!({ "id": id, "value": id, "color": "var(--affine-tag-red)" }))
+            .collect();
+        page.add_block(
+            "db",
+            BlockSpec::Database(DatabaseSpec {
+                title: "Tags".into(),
+                columns: vec![
+                    DatabaseColumnSpec {
+                        id: "title".into(),
+                        column_type: "title".into(),
+                        name: "Title".into(),
+                        data: json!({}),
+                    },
+                    DatabaseColumnSpec {
+                        id: "c-tags".into(),
+                        column_type: "multi-select".into(),
+                        name: "Tags".into(),
+                        data: json!({ "options": options }),
+                    },
+                ],
+                views: vec![
+                    DatabaseViewSpec {
+                        id: "v-table".into(),
+                        name: "Table".into(),
+                        mode: "table".into(),
+                        raw: json!({}),
+                    },
+                    DatabaseViewSpec {
+                        id: "v-board".into(),
+                        name: "Board".into(),
+                        mode: "kanban".into(),
+                        raw: json!({
+                            "groupBy": { "type": "groupBy", "columnId": "c-tags", "name": "multi-select" }
+                        }),
+                    },
+                ],
+                cells: (0..rows)
+                    .map(|i| (format!("r{i}"), std::collections::BTreeMap::from([("c-tags".into(), tags())])))
+                    .collect(),
+            }),
+            Some("n"),
+            None,
+            3,
+        )
+        .unwrap();
+        for i in 0..rows {
+            page.add_block(
+                format!("r{i}"),
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: format!("Row {i}"),
+                },
+                Some("db"),
+                None,
+                4,
+            )
+            .unwrap();
+        }
+        let _ = page.stop_capturing();
+        page
+    }
 
     #[test]
     fn inline_axis_ltr_rtl_mapping_is_bijective_and_preserves_geometry() {

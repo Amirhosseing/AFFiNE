@@ -7,7 +7,7 @@ use ui::{Context, KeyDownEvent, Window};
 
 use crate::PlaygroundView;
 
-use super::inline::DatabaseInlineTarget;
+use super::{inline::DatabaseInlineTarget, snapshot_database};
 
 impl PlaygroundView {
     /// Route control/navigation keys to an active database authoring input. Printable text and
@@ -132,7 +132,8 @@ impl PlaygroundView {
         key: DatabaseAuthoringKey,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(db_data) = self.database_snapshot_data(block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db_data) = snap.as_deref().and_then(|s| snapshot_database(s, block_id)) else {
             return false;
         };
         let now_ms = self.now_ms(cx) as u64;
@@ -209,7 +210,8 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(db_data) = self.database_snapshot_data(block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db_data) = snap.as_deref().and_then(|s| snapshot_database(s, block_id)) else {
             return false;
         };
         let now_ms = self.now_ms(cx) as u64;
@@ -255,7 +257,8 @@ impl PlaygroundView {
     /// Keep only the checked rows and the focused cell that the Table `block_id` still shows
     /// (see [`database::DatabaseFlowState::prune_row_selection`]).
     pub(super) fn prune_database_row_selection(&mut self, block_id: &str) {
-        if let Some(db) = self.database_snapshot_data(block_id) {
+        let snap = self.snapshot.clone();
+        if let Some(db) = snap.as_deref().and_then(|s| snapshot_database(s, block_id)) {
             let offset_at = self.utc_offset_resolver();
             self.flow.database_state.prune_row_selection(
                 block_id,
@@ -330,7 +333,7 @@ impl PlaygroundView {
         if session.target.tracks_text() {
             let latest =
                 if let Some((block_id, row_id, column_id, is_title)) = session.target.live_text() {
-                    self.database_snapshot_data(block_id)
+                    self.database_data(block_id)
                         .and_then(|db| {
                             let row = db.rows.iter().find(|r| r.row_id == row_id)?;
                             if is_title {

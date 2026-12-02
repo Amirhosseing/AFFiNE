@@ -11,6 +11,8 @@ use ui::{Context, CursorStyle};
 
 use crate::PlaygroundView;
 
+use super::snapshot_database;
+
 /// Active pointer drag inside a writable desktop `affine:database` block.
 #[derive(Clone, Debug)]
 pub(crate) enum DatabaseDragState {
@@ -122,7 +124,8 @@ impl PlaygroundView {
         target_before_row_id: Option<&str>,
         now_ms: u64,
     ) -> (Option<Vec<u8>>, bool) {
-        let Some(db_data) = self.database_snapshot_data(block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db_data) = snap.as_deref().and_then(|s| snapshot_database(s, block_id)) else {
             return (None, false);
         };
         let Some((view_id, group_by, visible_buckets, full_buckets)) =
@@ -279,7 +282,11 @@ impl PlaygroundView {
         let Some(width_px) = preview else {
             return true;
         };
-        let Some(db_data) = self.database_snapshot_data(&block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db_data) = snap
+            .as_deref()
+            .and_then(|s| snapshot_database(s, &block_id))
+        else {
             return true;
         };
         let before_sv = self.page().and_then(|p| p.encode_state_vector_v1().ok());
@@ -431,7 +438,11 @@ impl PlaygroundView {
             cx.notify();
             return true;
         }
-        let Some(db_data) = self.database_snapshot_data(&block_id) else {
+        let snap = self.snapshot.clone();
+        let Some(db_data) = snap
+            .as_deref()
+            .and_then(|s| snapshot_database(s, &block_id))
+        else {
             return false;
         };
         let ui_state = self.flow.database_state.state_for(&block_id);

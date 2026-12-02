@@ -330,11 +330,11 @@ impl PlaygroundView {
         let sx = lx + scroll_x;
         let in_scroll_area = code_scroll.is_none_or(|cs| cs.area.contains(lx, ly));
 
-        let ui_state = self.flow.database_state.state_for(&block_id);
-        let editing_row_id = ui_state
-            .authoring
-            .active_cell
-            .as_ref()
+        let editing_row_id = self
+            .flow
+            .database_state
+            .ui_state(&block_id)
+            .and_then(|st| st.authoring.active_cell.as_ref())
             .map(|e| e.row_id.as_str());
         let is_editing = editing_row_id.is_some() || self.database_input.is_some();
         let auth_hits = self.flow.database_authoring_hits(&block_id);
@@ -458,6 +458,7 @@ impl PlaygroundView {
                     ly >= r.y && ly <= r.bottom() && lx >= r.x - GRIP_GUTTER_W && sx <= r.right()
                 })
         {
+            let row_id = row_id.to_string();
             let title_rect = auth_hits.iter().find_map(|h| match &h.kind {
                 DatabaseAuthoringHitKind::EditCell {
                     row_id: rid,

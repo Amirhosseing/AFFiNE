@@ -19,7 +19,7 @@ impl PlaygroundView {
         let mut y = body_top - p.scroll_y + p.title_card_h + 10.0;
         for (hidden, rows) in [(false, &p.visible_rows), (true, &p.hidden_rows)] {
             if hidden {
-                if rows.is_empty() {
+                if p.hidden_count == 0 {
                     continue;
                 }
                 y += 46.0;

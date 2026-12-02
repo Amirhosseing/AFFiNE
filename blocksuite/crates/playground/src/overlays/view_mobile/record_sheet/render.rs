@@ -245,8 +245,7 @@ impl PlaygroundView {
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.last_opened_link_url = Some(open_url.clone());
-                            cx.open_url(&open_url);
+                            this.open_editor_url(open_url.clone(), cx);
                             cx.notify();
                         }));
                     let mut el = div()
@@ -364,11 +363,11 @@ impl PlaygroundView {
         }
         body_content = body_content.child(fields_box);
 
-        if !p.hidden_rows.is_empty() {
+        if p.hidden_count > 0 {
             cursor_y += 10.0;
             let toggle_h = if p.is_phone { 44.0 } else { 36.0 };
             let toggle_vis = in_body_viewport(cursor_y, toggle_h);
-            let toggle_label = format!("Hidden fields ({})", p.hidden_rows.len());
+            let toggle_label = format!("Hidden fields ({})", p.hidden_count);
             let chevron_icon = crate::theme::IconPaint::named(if p.hidden_expanded {
                 "ToggleDownIcon"
             } else {
@@ -495,7 +494,7 @@ impl PlaygroundView {
                     );
                 }
                 body_content = body_content.child(note.snapshot(
-                    SharedString::from(format!("overlay.database_record_sheet.note.{index}")),
+                    format_args!("overlay.database_record_sheet.note.{index}"),
                     Some("overlay.database_record_sheet"),
                 ));
             }

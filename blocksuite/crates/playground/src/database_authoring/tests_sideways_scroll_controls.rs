@@ -163,7 +163,7 @@ fn row_grip_hover_and_press_share_the_left_edge_of_the_block() {
         let geom = crate::page_geometry(f32::from(w.viewport_size().width));
         let row = collect_table_row_rects(v.flow.database_authoring_hits(&db))
             .into_iter()
-            .find(|(id, _)| id == "r2")
+            .find(|(id, _)| *id == "r2")
             .unwrap()
             .1;
         (

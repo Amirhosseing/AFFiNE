@@ -270,7 +270,7 @@ fn grouped_table_row_drag_left_gutter_title_click_column_menu_zero_flash_and_cal
             let v = win.read(cx).unwrap();
             super::dnd_table::collect_table_row_rects(v.flow.database_authoring_hits(&db_id))
                 .into_iter()
-                .map(|(id, _)| id)
+                .map(|(id, _)| id.to_string())
                 .collect()
         })
     };

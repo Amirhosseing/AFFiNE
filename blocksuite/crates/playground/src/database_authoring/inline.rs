@@ -363,7 +363,7 @@ impl PlaygroundView {
             && sheet.title_editing
         {
             let title = self
-                .database_snapshot_data(&sheet.block_id)
+                .database_data(&sheet.block_id)
                 .and_then(|db| {
                     let row = db.rows.iter().find(|r| r.row_id == sheet.row_id)?;
                     Some(row.title.plain.clone())
