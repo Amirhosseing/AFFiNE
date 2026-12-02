@@ -251,6 +251,64 @@ await test('classifyWebHostOnly handles allowlist, rename, and guards', () => {
   }
 });
 
+await test('Desktop leaf lane accepts only Desktop Rust and web host paths', () => {
+  const desktop = 'packages/frontend/desktop';
+  const source = `M\t${desktop}/src/window/mod.rs`;
+  const webHost = 'M\tpackages/frontend/hosts/web/desktop/start.js';
+  const cases = [
+    ['Desktop source', [source], false, true],
+    ['Desktop test', [`A\t${desktop}/tests/smoke.rs`], false, true],
+    ['Desktop and web host', [source, webHost], false, true],
+    ['web host only', [webHost], true, false],
+    ['empty diff', [], false, false],
+    ['Desktop manifest', [source, `M\t${desktop}/Cargo.toml`], false, false],
+    [
+      'workspace lockfile',
+      [source, 'M\tpackages/frontend/Cargo.lock'],
+      false,
+      false,
+    ],
+    ['Desktop asset', [`M\t${desktop}/src/icon.png`], false, false],
+    ['Desktop build script', [`M\t${desktop}/build.rs`], false, false],
+    [
+      'client source',
+      [source, 'M\tpackages/frontend/client/src/lib.rs'],
+      false,
+      false,
+    ],
+    [
+      'rename from client',
+      [`R100\tpackages/frontend/client/src/lib.rs\t${desktop}/src/moved.rs`],
+      false,
+      false,
+    ],
+    [
+      'rename within Desktop',
+      [`R100\t${desktop}/src/old.rs\t${desktop}/src/new.rs`],
+      false,
+      true,
+    ],
+    ['invalid status', [`U\t${desktop}/src/file.rs`], false, false],
+  ];
+  for (const [label, nameStatusLines, webHostOnly, desktopLeafOnly] of cases) {
+    const result = classifyWebHostOnly({
+      nameStatusLines,
+      baseSha: SAMPLE_BASE,
+    });
+    assert.equal(result.webHostOnly, webHostOnly, label);
+    assert.equal(result.desktopLeafOnly, desktopLeafOnly, label);
+  }
+
+  for (const guard of [
+    { forceAll: true },
+    { ref: 'refs/heads/darksky/np/mobile' },
+    { baseSha: ZERO_SHA },
+  ]) {
+    const result = classifyWebHostOnly({ nameStatusLines: [source], ...guard });
+    assert.equal(result.desktopLeafOnly, false, result.reason);
+  }
+});
+
 await test('classifyGitDiff handles real repo, missing base, and CLI', () => {
   const tmpRepo = mkdtempSync(join(tmpdir(), 'classify-web-host-'));
   const outputFile = join(tmpRepo, 'github-output.txt');
@@ -335,7 +393,30 @@ await test('classifyGitDiff handles real repo, missing base, and CLI', () => {
       { cwd: tmpRepo, encoding: 'utf8' }
     );
     assert.match(cliOut, /^web_host_only=true /);
-    assert.equal(readFileSync(outputFile, 'utf8'), 'web_host_only=true\n');
+    assert.equal(
+      readFileSync(outputFile, 'utf8'),
+      'web_host_only=true\ndesktop_leaf_only=false\n'
+    );
+
+    const desktopDir = join(tmpRepo, 'packages/frontend/desktop/src');
+    const desktopFile = join(desktopDir, 'new.rs');
+    mkdirSync(desktopDir, { recursive: true });
+    writeFileSync(desktopFile, 'pub fn unique() {}\n');
+    git('add', desktopFile);
+    git('commit', '-m', 'add Desktop source');
+    const mixed = classifyGitDiff({ baseSha, cwd: tmpRepo });
+    assert.equal(mixed.desktopLeafOnly, true);
+    assert.equal(mixed.webHostOnly, false);
+
+    writeFileSync(desktopFile, otherContent);
+    git('add', desktopFile);
+    git('commit', '-m', 'copy into Desktop source');
+    assert.equal(
+      classifyGitDiff({ baseSha, cwd: tmpRepo }).desktopLeafOnly,
+      false
+    );
+
+    git('reset', '--hard', 'HEAD~2');
 
     // Unreachable / non-existent base -> false.
     assert.equal(

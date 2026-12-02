@@ -60,10 +60,15 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'edgeless.remote_selection.',
   'chrome.presence.',
   'overlay.context_menu.',
+  'overlay.context_menu',
   'overlay.block_menu.',
+  'overlay.block_menu',
   'overlay.image_lightbox.',
+  'overlay.image_lightbox',
   'overlay.doc_panel.',
+  'overlay.doc_panel',
   'overlay.database_record_sheet.',
+  'overlay.database_record_sheet',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);

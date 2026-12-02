@@ -1,9 +1,5 @@
 #!/usr/bin/env node
-// Zero-dependency classifier for pure web-host diffs.
-//
-// Determines whether a Git diff touches only the frozen allowlist of pure
-// frontend web-host static files and browser/unit tests. Any unknown, empty,
-// trunk, forced, or unreachable-base input conservatively yields `false`.
+// Classify web host and Desktop leaf changes without dependencies.
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
@@ -32,6 +28,20 @@ export const WEB_HOST_ONLY_ALLOWLIST = Object.freeze(
     'packages/frontend/hosts/web/tests/dual-shell-save.browser.mjs',
   ])
 );
+
+const DESKTOP_LEAF_DIRS = [
+  'packages/frontend/desktop/src/',
+  'packages/frontend/desktop/tests/',
+];
+
+function noFastLane(reason) {
+  return {
+    webHostOnly: false,
+    desktopLeafOnly: false,
+    reason,
+    checkedPaths: [],
+  };
+}
 
 export function isTrunkRef(ref) {
   return typeof ref === 'string' && TRUNK_REFS.has(ref.trim());
@@ -125,39 +135,43 @@ export function classifyWebHostOnly(options = {}) {
   } = options;
 
   if (forceAll === true || forceAll === 'true') {
-    return { webHostOnly: false, reason: 'force_all', checkedPaths: [] };
+    return noFastLane('force_all');
   }
   if (isTrunkRef(ref)) {
-    return { webHostOnly: false, reason: 'trunk_ref', checkedPaths: [] };
+    return noFastLane('trunk_ref');
   }
   if (baseSha !== undefined && !isValidBaseSha(baseSha)) {
-    return { webHostOnly: false, reason: 'invalid_base', checkedPaths: [] };
+    return noFastLane('invalid_base');
   }
 
   const rawInput = nameStatus !== undefined ? nameStatus : nameStatusLines;
   if (rawInput === undefined || rawInput === null) {
-    return { webHostOnly: false, reason: 'missing_diff', checkedPaths: [] };
+    return noFastLane('missing_diff');
   }
 
   const parsed = parseNameStatus(rawInput);
   if (!parsed.valid) {
-    return {
-      webHostOnly: false,
-      reason: 'invalid_name_status',
-      checkedPaths: [],
-    };
+    return noFastLane('invalid_name_status');
   }
   if (parsed.entries.length === 0) {
-    return { webHostOnly: false, reason: 'empty_diff', checkedPaths: [] };
+    return noFastLane('empty_diff');
   }
 
   const checkedPaths = parsed.entries.flatMap(entry => entry.paths);
-  const allAllowed = checkedPaths.every(filePath =>
+  const webHostOnly = checkedPaths.every(filePath =>
     WEB_HOST_ONLY_ALLOWLIST.has(filePath)
   );
   return {
-    webHostOnly: allAllowed,
-    reason: allAllowed ? 'allowlist_only' : 'non_allowlist_path',
+    webHostOnly,
+    desktopLeafOnly:
+      !webHostOnly &&
+      checkedPaths.every(
+        filePath =>
+          WEB_HOST_ONLY_ALLOWLIST.has(filePath) ||
+          (filePath.endsWith('.rs') &&
+            DESKTOP_LEAF_DIRS.some(dir => filePath.startsWith(dir)))
+      ),
+    reason: webHostOnly ? 'allowlist_only' : 'non_allowlist_path',
     checkedPaths,
   };
 }
@@ -179,13 +193,13 @@ export function classifyGitDiff({
   cwd = process.cwd(),
 } = {}) {
   if (forceAll === true || forceAll === 'true') {
-    return { webHostOnly: false, reason: 'force_all', checkedPaths: [] };
+    return noFastLane('force_all');
   }
   if (isTrunkRef(ref)) {
-    return { webHostOnly: false, reason: 'trunk_ref', checkedPaths: [] };
+    return noFastLane('trunk_ref');
   }
   if (!isValidBaseSha(baseSha)) {
-    return { webHostOnly: false, reason: 'invalid_base', checkedPaths: [] };
+    return noFastLane('invalid_base');
   }
 
   const trimmedBase = baseSha.trim();
@@ -208,11 +222,7 @@ export function classifyGitDiff({
     );
     execFileSync('git', ['merge-base', trimmedBase, head], gitOpts);
   } catch {
-    return {
-      webHostOnly: false,
-      reason: 'unreachable_base',
-      checkedPaths: [],
-    };
+    return noFastLane('unreachable_base');
   }
 
   const diffRange = `${trimmedBase}...${head}`;
@@ -220,7 +230,7 @@ export function classifyGitDiff({
   try {
     diffBuf = runGitDiff(cwd, [diffRange]);
   } catch {
-    return { webHostOnly: false, reason: 'git_diff_error', checkedPaths: [] };
+    return noFastLane('git_diff_error');
   }
 
   const initial = classifyWebHostOnly({
@@ -229,7 +239,7 @@ export function classifyGitDiff({
     baseSha: trimmedBase,
     ref,
   });
-  if (!initial.webHostOnly) {
+  if (!initial.webHostOnly && !initial.desktopLeafOnly) {
     return initial;
   }
 
@@ -238,15 +248,12 @@ export function classifyGitDiff({
     return initial;
   }
 
-  // `git diff --name-status` does not detect copies from unmodified files
-  // without `-C --find-copies-harder`. Re-check only when a candidate
-  // web-host-only diff adds a new file so copying from outside the allowlist
-  // cannot sneak in as `A <allowlisted>`.
+  // Check both paths when Git detects a copy from a file that did not change.
   let copyDiffBuf;
   try {
     copyDiffBuf = runGitDiff(cwd, ['-C', '--find-copies-harder', diffRange]);
   } catch {
-    return { webHostOnly: false, reason: 'git_diff_error', checkedPaths: [] };
+    return noFastLane('git_diff_error');
   }
 
   return classifyWebHostOnly({
@@ -306,12 +313,16 @@ function main() {
   });
 
   if (args.githubOutput) {
-    appendFileSync(args.githubOutput, `web_host_only=${result.webHostOnly}\n`);
+    appendFileSync(
+      args.githubOutput,
+      `web_host_only=${result.webHostOnly}\ndesktop_leaf_only=${result.desktopLeafOnly}\n`
+    );
   }
   const summary =
     `web_host_only=${result.webHostOnly} ` +
     `(${result.reason}, ${result.checkedPaths.length} path(s))`;
   console.log(summary);
+  console.log(`desktop_leaf_only=${result.desktopLeafOnly}`);
 }
 
 const isMain =
