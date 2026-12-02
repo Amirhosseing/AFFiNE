@@ -107,6 +107,10 @@ impl PlaygroundView {
                     return None;
                 }
                 let mut r = ed.world_rect;
+                let half_growth = (needed_h - r.h) * 0.5;
+                let (sin, cos) = ed.rotate_deg.to_radians().sin_cos();
+                r.x -= sin * half_growth;
+                r.y += (cos - 1.0) * half_growth;
                 r.h = needed_h;
                 Some((surface_id.clone(), id.clone(), r))
             })

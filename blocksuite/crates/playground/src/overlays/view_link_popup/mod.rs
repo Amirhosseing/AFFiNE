@@ -637,14 +637,24 @@ impl PlaygroundView {
         }));
     }
 
-    /// Sync caret-triggered link/reference popup when a collapsed caret lands on a link or chip,
-    /// and re-validate any open hover/caret popup whenever the document revision advances.
+    /// Revalidate the open hover popup before it is painted.
+    pub(crate) fn sync_hover_link_popup(&mut self, now_ms: f64) {
+        if self.mode == PlaygroundMode::Edgeless && self.active_link_note_id().is_none() {
+            self.link_hover_pending = None;
+            self.link_hover_timer = None;
+            self.overlays.close_link_popup(now_ms);
+            return;
+        }
+        self.confirm_hover_link_popup(now_ms);
+    }
+
+    /// Sync the caret popup when a collapsed caret lands on a link or chip.
     pub(crate) fn sync_link_popup_for_caret(&mut self, layout: &FlowLayout, now_ms: f64) {
+        self.sync_hover_link_popup(now_ms);
         if self.mode != PlaygroundMode::Page {
             return;
         }
         let page_rev = self.page().map_or(0, |p| p.revision());
-        self.confirm_hover_link_popup(now_ms);
         let Some(sel) = self.editor.selection.as_ref().filter(|s| s.empty()) else {
             self.last_link_popup_caret = None;
             if self.overlays.link_popup().is_some_and(|p| !p.from_hover) {
@@ -860,7 +870,7 @@ mod tests {
         })
     }
 
-    fn screen_point(session: &Session, block: &str, offset: u64) -> (f32, f32) {
+    pub(super) fn screen_point(session: &Session, block: &str, offset: u64) -> (f32, f32) {
         let caret = caret_world(session, block, offset);
         let column_x = session.view(|v, _| v.current_page_geometry(1280.0).column_x);
         (

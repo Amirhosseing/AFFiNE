@@ -283,7 +283,6 @@ pub fn summarize_element_toolbar(
     let can_align = alignable_count >= 2 && selected_items.iter().all(|item| !item.in_mindmap);
     let can_group = selected_count >= 2
         && can_group_section
-        && selection_kind != SpatialItemKind::Group
         && selected_items
             .iter()
             .any(|item| item.kind != SpatialItemKind::Connector);
@@ -725,7 +724,7 @@ pub fn summarize_element_toolbar(
         can_draw_connector,
         has_fill,
         has_stroke,
-        stroke_is_text: selection_kind == SpatialItemKind::EdgelessText,
+        stroke_is_text: !mixed_kinds && selection_kind == SpatialItemKind::EdgelessText,
         has_text_color,
         has_text_align,
         has_stroke_style,

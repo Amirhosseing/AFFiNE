@@ -8,7 +8,7 @@
 use ui::{AnyElement, Context, Direction, MouseButton, MouseDownEvent, div, prelude::*, px};
 
 use crate::{
-    block_flow::{FlowBlock, PAGE_SURFACE_ID},
+    block_flow::{FlowBlock, FlowKind, FormFactor, PAGE_SURFACE_ID},
     theme::Palette,
 };
 
@@ -242,8 +242,7 @@ pub(super) fn block_hscrollbar_world_rect(
     ))
 }
 
-/// Build a hover-revealed `4 -> 8px` horizontal scrollbar along the bottom edge of a wide
-/// `affine:table`, `affine:database` (Table / Kanban), or unwrapped `affine:code` block.
+/// Build the horizontal scrollbar of a wide block. Only pointer hosts get a drag target.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_block_hscrollbar<V: super::OverlayHost>(
     block: &FlowBlock,
@@ -251,6 +250,7 @@ pub(super) fn build_block_hscrollbar<V: super::OverlayHost>(
     scroll_x: f32,
     max_x: f32,
     dragging: bool,
+    interactive: bool,
     scale_factor: f32,
     palette: &Palette,
     cx: &mut Context<V>,
@@ -267,27 +267,37 @@ pub(super) fn build_block_hscrollbar<V: super::OverlayHost>(
     let ratio = (scroll_x / max_x).clamp(0.0, 1.0);
     let thumb_pos = ratio * travel;
     let thumb_left = track_inset + crate::scroll::snap_device_pixel(thumb_pos, scale_factor);
-    let block_id = &block.block_id;
-    let group_name: ui::SharedString = format!("hscroll-{block_id}").into();
     let thumb_idle = palette.text_secondary.opacity(0.35);
     let thumb_hover = palette.text_secondary.opacity(0.55);
-    let bid = block_id.clone();
-    let bar_left = local_rect.x;
     let initial_h = if dragging {
         HSCROLLBAR_HOVER_HEIGHT
     } else {
         HSCROLLBAR_IDLE_HEIGHT
     };
     let initial_bg = if dragging { thumb_hover } else { thumb_idle };
-
+    let thumb = div()
+        .absolute()
+        .left(px(thumb_left))
+        .top(px(2.0))
+        .w(px(thumb_w))
+        .h(px(initial_h))
+        .rounded(px(initial_h * 0.5))
+        .bg(initial_bg);
+    let bar = div()
+        .absolute()
+        .left(px(local_rect.x))
+        .top(px(local_rect.y))
+        .w(px(local_rect.w));
+    if !interactive {
+        return Some(bar.h(px(initial_h + 2.0)).child(thumb).into_any_element());
+    }
+    let block_id = &block.block_id;
+    let group_name: ui::SharedString = format!("hscroll-{block_id}").into();
+    let bid = block_id.clone();
+    let bar_left = local_rect.x;
     Some(
-        div()
-            .id(ui::SharedString::from(format!("hscrollbar-{block_id}")))
+        bar.id(ui::SharedString::from(format!("hscrollbar-{block_id}")))
             .group(group_name.clone())
-            .absolute()
-            .left(px(local_rect.x))
-            .top(px(local_rect.y))
-            .w(px(local_rect.w))
             .h(px(local_rect.h))
             .cursor_pointer()
             .on_mouse_down(
@@ -321,21 +331,11 @@ pub(super) fn build_block_hscrollbar<V: super::OverlayHost>(
                 format_args!("{}.hscrollbar", block.snapshot_id()),
                 Some(PAGE_SURFACE_ID),
             )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(thumb_left))
-                    .top(px(2.0))
-                    .w(px(thumb_w))
-                    .h(px(initial_h))
-                    .rounded(px(initial_h * 0.5))
-                    .bg(initial_bg)
-                    .group_hover(group_name, move |s| {
-                        s.h(px(HSCROLLBAR_HOVER_HEIGHT))
-                            .rounded(px(HSCROLLBAR_HOVER_HEIGHT * 0.5))
-                            .bg(thumb_hover)
-                    }),
-            )
+            .child(thumb.group_hover(group_name, move |s| {
+                s.h(px(HSCROLLBAR_HOVER_HEIGHT))
+                    .rounded(px(HSCROLLBAR_HOVER_HEIGHT * 0.5))
+                    .bg(thumb_hover)
+            }))
             .into_any_element(),
     )
 }
@@ -352,8 +352,8 @@ pub struct ScrollCodeOutcome {
 }
 
 impl super::Overlays {
-    /// Push the horizontal scrollbar of a wide block while the pointer is on it or drags it, on
-    /// desktop pointers only.
+    /// Show a code scrollbar in narrow panes and on touch hosts. Other scrollbars follow
+    /// desktop pointer hover and drag.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_block_hscrollbar<V: super::OverlayHost>(
         &self,
@@ -370,12 +370,12 @@ impl super::Overlays {
             .hscroll_drag
             .as_ref()
             .is_some_and(|d| d.block_id == block.block_id);
-        let revealed =
+        let interactive = !scene.is_touch && scene.form_factor == FormFactor::Desktop;
+        let show_at_rest =
+            block.body.kind == FlowKind::Code && (!interactive || scene.window.0 < 600.0);
+        let hovered_or_dragged =
             hovered || dragging || self.hscroll_hovered.as_deref() == Some(block.block_id.as_str());
-        if !revealed
-            || scene.is_touch
-            || scene.form_factor != crate::block_flow::FormFactor::Desktop
-        {
+        if !(show_at_rest || interactive && hovered_or_dragged) {
             return;
         }
         if let Some((bar_world, code)) = block_hscrollbar_world_rect(block)
@@ -385,7 +385,8 @@ impl super::Overlays {
                 viewport.to_local(&bar_world),
                 self.code_scroll_x_for(&block.block_id, code),
                 code.max_x,
-                dragging,
+                interactive && dragging,
+                interactive,
                 scale_factor,
                 palette,
                 cx,

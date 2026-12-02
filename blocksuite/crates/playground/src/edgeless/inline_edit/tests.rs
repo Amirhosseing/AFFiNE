@@ -621,3 +621,64 @@ fn double_click_on_canvas_linked_card_routes_to_self_hosted_block() {
     platform.run_until_parked();
     assert_eq!(*opened.borrow(), [(target, url)]);
 }
+
+#[test]
+fn rotated_shape_auto_height_keeps_world_top_center() {
+    let (platform, app, win, hw) = start_edgeless_toolbar_view();
+    let read = |snapshot: &PageSnapshot| {
+        let (_, element) = find_surface_element(snapshot, "shape-a").unwrap();
+        let SurfaceElementKind::Shape(shape) = &element.kind else {
+            panic!("Expected a shape");
+        };
+        shape.xywh
+    };
+    let top_center = |[x, y, w, h]: [f64; 4]| {
+        let (sin, cos) = 45.0_f64.to_radians().sin_cos();
+        (x + w * 0.5 + sin * h * 0.5, y + (1.0 - cos) * h * 0.5)
+    };
+    let before = app.update(|cx| {
+        win.update(cx, |view, _, cx| {
+            let commit = view
+                .page_mut()
+                .unwrap()
+                .set_surface_element_field(
+                    "surf",
+                    "shape-a",
+                    "rotate",
+                    y_octo::SessionValue::Any(Any::Integer(45)),
+                    100,
+                )
+                .unwrap()
+                .unwrap();
+            view.did_edgeless_doc_commit(commit, cx);
+            read(view.page_snapshot().unwrap())
+        })
+        .unwrap()
+    });
+    hw.request_frame();
+    let after = app.update(|cx| {
+        win.update(cx, |view, window, cx| {
+            assert!(view.edgeless_begin_inline_edit("shape-a", window, cx));
+            view.replace_text_in_range(None, "\nOne\nTwo\nThree\nFour\nFive\nSix", window, cx);
+            view.edgeless_commit_inline_edit(window, cx);
+            read(view.page_snapshot().unwrap())
+        })
+        .unwrap()
+    });
+    if let Some(path) = std::env::var_os("TAIL_SHAPE_PNG") {
+        hw.request_frame();
+        platform.run_until_parked();
+        app.update(|cx| {
+            win.update(cx, |_, window, _| {
+                window.render_to_image().unwrap().save(path).unwrap();
+            })
+            .unwrap()
+        });
+    }
+    assert!(after[3] > before[3]);
+    assert_eq!(after[2], before[2]);
+    let (before_x, before_y) = top_center(before);
+    let (after_x, after_y) = top_center(after);
+    assert!((before_x - after_x).abs() < 0.02, "{before:?} {after:?}");
+    assert!((before_y - after_y).abs() < 0.02, "{before:?} {after:?}");
+}

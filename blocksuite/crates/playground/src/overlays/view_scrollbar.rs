@@ -1,5 +1,4 @@
-//! PlaygroundView glue for desktop Page-mode thin scrollbar thumb dragging, track clicks,
-//! and window-root pointer move/up dispatch.
+//! Page scrollbar rendering, thumb dragging, track clicks, and root pointer dispatch.
 
 use blocksuite_editor::database;
 use blocksuite_playground_doc::read::BlockContent;
@@ -391,5 +390,185 @@ impl PlaygroundView {
         )
         .absolute()
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::schema::BlockSpec;
+    use ui::{
+        Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId,
+        TouchPhase, point, px,
+    };
+    use y_octo::{Any, SessionValue};
+
+    use crate::{
+        FormFactor, HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme,
+        overlays::tests::{Session, open_with_options},
+        room_client::DocState,
+    };
+
+    fn open_code(form_factor: FormFactor, text: &str, wrap: bool) -> Session {
+        let session = open_with_options(
+            390,
+            844,
+            PlaygroundOptions {
+                form_factor,
+                theme: PlaygroundTheme::Light,
+                ..Default::default()
+            },
+        );
+        let mut state = DocState::new("code-scrollbar", 42).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Code sample", 1)
+            .unwrap();
+        let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        for (id, spec, parent) in [
+            (
+                "root",
+                BlockSpec::Page {
+                    title: "Code sample".into(),
+                },
+                None,
+            ),
+            ("note", BlockSpec::Note { xywh: None }, Some("root")),
+            (
+                "code",
+                BlockSpec::Code {
+                    text: text.into(),
+                    language: Some("rust".into()),
+                    caption: String::new(),
+                },
+                Some("note"),
+            ),
+        ] {
+            page.add_block(id, spec, parent, None, 2).unwrap();
+        }
+        page.set_block_prop("code", "prop:wrap", SessionValue::Any(Any::from(wrap)), 3)
+            .unwrap();
+        session.view(|view, cx| view.set_document(state, cx));
+        session.settle();
+        session
+    }
+
+    #[test]
+    fn narrow_code_overflow_scrolls_and_paints_thumb_below_text() {
+        const LONG_LINE: &str = "let drafts = ComposerDraftStore::in_memory(workspace_id, current_document, initial_selection);";
+        for form_factor in [FormFactor::Desktop, FormFactor::Phone] {
+            let session = open_code(form_factor, LONG_LINE, false);
+            let scroll = session.view(|view, _| {
+                view.flow_layout()
+                    .unwrap()
+                    .block("code")
+                    .unwrap()
+                    .body
+                    .code_scroll
+                    .unwrap()
+            });
+            let bounds = session.settle().elements["page.block.code"].bounds;
+            let position = point(
+                px(bounds.x + bounds.width * 0.5),
+                px(bounds.y + scroll.area.y + 5.0),
+            );
+            if form_factor == FormFactor::Phone {
+                for (phase, dx) in [
+                    (TouchPhase::Started, 0.0),
+                    (TouchPhase::Moved, -45.0),
+                    (TouchPhase::Moved, -90.0),
+                ] {
+                    session
+                        .headless
+                        .dispatch_input(PlatformInput::Touch(TouchEvent {
+                            id: TouchId(1),
+                            phase,
+                            position: point(position.x + px(dx), position.y),
+                            ..Default::default()
+                        }));
+                    session.platform.run_until_parked();
+                }
+            } else {
+                session.pointer(position.x.into(), position.y.into(), false);
+                session
+                    .headless
+                    .dispatch_input(PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(-90.0), px(0.0))),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Pointer,
+                    }));
+            }
+            session.settle();
+            let offset = session.view(|view, _| view.overlays.code_scroll_x("code"));
+            if form_factor == FormFactor::Desktop {
+                assert_eq!(offset, 90.0_f32.min(scroll.max_x));
+            } else {
+                assert!(offset > 0.0 && offset <= scroll.max_x, "{offset}");
+            }
+            let render = || {
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |_, window, _| window.render_to_image().unwrap())
+                        .unwrap()
+                })
+            };
+            let desktop = form_factor == FormFactor::Desktop;
+            let hovered = desktop.then(render);
+            if let Some(image) = &hovered
+                && let Some(path) = std::env::var_os("TAIL_CODE_HOVER_PNG")
+            {
+                image.save(path).unwrap();
+            }
+            if desktop {
+                session.pointer(1.0, 1.0, false);
+                session
+                    .platform
+                    .advance_clock(std::time::Duration::from_millis(400));
+            }
+            let frame = session.settle();
+            let idle = render();
+            if desktop {
+                if let Some(path) = std::env::var_os("TAIL_CODE_PNG") {
+                    idle.save(path).unwrap();
+                }
+                assert_eq!(
+                    frame.elements["page.block.code.hscrollbar"].bounds.height,
+                    24.0
+                );
+            }
+            let left = (bounds.x + scroll.area.x) as u32;
+            let right = (bounds.x + scroll.area.right()) as u32;
+            let y = (bounds.y + scroll.area.bottom() + 4.0) as u32;
+            let background = idle.get_pixel(left, y);
+            assert_eq!(background, idle.get_pixel((left + right) / 2, y + 4));
+            let painted = (left..right)
+                .filter(|x| idle.get_pixel(*x, y) != background)
+                .count();
+            let track = scroll.area.w - 8.0;
+            let thumb_w = (scroll.area.w / (scroll.area.w + scroll.max_x) * track).max(32.0);
+            assert!(
+                (painted as f32 - thumb_w).abs() <= 2.0,
+                "{form_factor:?}: {painted} vs {thumb_w}"
+            );
+            if let Some(hovered) = hovered {
+                assert!((left..right).all(|x| hovered.get_pixel(x, y) == idle.get_pixel(x, y)));
+            }
+        }
+        for (text, wrap) in [("let x = 1;", false), (LONG_LINE, true)] {
+            let session = open_code(FormFactor::Desktop, text, wrap);
+            session.view(|view, _| {
+                assert!(
+                    view.flow_layout()
+                        .unwrap()
+                        .block("code")
+                        .unwrap()
+                        .body
+                        .code_scroll
+                        .is_none()
+                );
+            });
+        }
     }
 }

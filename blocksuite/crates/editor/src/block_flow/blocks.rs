@@ -285,6 +285,7 @@ impl FlowPass<'_> {
         width: f32,
     ) -> BlockBody {
         const CODE_COLLAPSED_LINES: usize = 8;
+        const COLLAPSED_SCROLLBAR_PADDING: f32 = 8.0;
         let (pad_y, pad_x) = super::code_padding_for_form_factor(self.input.form_factor);
         let line_height = TYPOGRAPHY.font_xs_px + 8.0;
         let code_style = InlineStyle::new(
@@ -394,13 +395,18 @@ impl FlowPass<'_> {
             });
             y += height;
         }
-        let height = if is_collapsed_cut { y } else { y + pad_y };
         let max_scroll_x = (widest_line - code_width).max(0.0).ceil();
         let code_scroll = (!wrap && max_scroll_x > 0.0).then(|| CodeScroll {
             area: FlowRect::new(code_x, pad_y, code_width, y - pad_y),
             max_x: max_scroll_x,
             initial_x: 0.0,
         });
+        let bottom_padding = if is_collapsed_cut {
+            code_scroll.map_or(0.0, |_| COLLAPSED_SCROLLBAR_PADDING)
+        } else {
+            pad_y
+        };
+        let height = y + bottom_padding;
 
         prims.insert(
             0,
@@ -413,7 +419,7 @@ impl FlowPass<'_> {
             },
         );
         if is_collapsed_cut {
-            // 80px linear bottom fade mask over collapsed code blocks (`padding-bottom: 0`).
+            // Fade the last 80 px of a collapsed code block to its background.
             const FADE_BANDS: usize = 10;
             let fade_h = 80.0_f32.min(height);
             let band_h = fade_h / FADE_BANDS as f32;

@@ -39,7 +39,11 @@ impl PlaygroundView {
         let OverlayEvent::LinkPopupAction(action) = event else {
             return false;
         };
-        let Some(target) = self.overlays.link_popup().map(|p| p.target.clone()) else {
+        let Some((target, from_hover)) = self
+            .overlays
+            .link_popup()
+            .map(|popup| (popup.target.clone(), popup.from_hover))
+        else {
             return true;
         };
         let now_ms = self.now_ms(cx);
@@ -56,10 +60,15 @@ impl PlaygroundView {
                     ..
                 } => {
                     let spans = matching_link_subranges(&doc_text, *start_utf16, *end_utf16, url);
-                    if spans.is_empty()
-                        && !(read_only_action
-                            && !matching_link_subranges(&doc_text, 0, usize::MAX, url).is_empty())
-                    {
+                    let live = if from_hover && read_only_action {
+                        spans == [(*start_utf16, *end_utf16)]
+                    } else {
+                        !spans.is_empty()
+                            || (read_only_action
+                                && !matching_link_subranges(&doc_text, 0, usize::MAX, url)
+                                    .is_empty())
+                    };
+                    if !live {
                         return None;
                     }
                     spans
@@ -88,7 +97,7 @@ impl PlaygroundView {
                             )
                         })
                     };
-                    if !at_offset && !(read_only_action && still_in_block()) {
+                    if !at_offset && !(read_only_action && !from_hover && still_in_block()) {
                         return None;
                     }
                     Vec::new()

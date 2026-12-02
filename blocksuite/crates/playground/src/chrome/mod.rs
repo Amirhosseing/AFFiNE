@@ -679,6 +679,9 @@ impl ui::Render for PlaygroundView {
             popovers.extend(self.database_popover_elements(&layout, window, cx));
             popovers.extend(self.database_dnd_overlay_elements(window, cx));
         }
+        if self.mode == PlaygroundMode::Edgeless {
+            self.sync_hover_link_popup(self.now_ms(cx));
+        }
         popovers.extend(self.overlay_popovers(&palette, window, cx));
         popovers.extend(self.render_touch_selection_menu(&palette, window, cx));
         popovers.extend(self.render_database_record_sheet(&palette, window, cx));

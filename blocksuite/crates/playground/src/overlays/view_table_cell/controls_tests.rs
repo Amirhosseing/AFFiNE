@@ -201,3 +201,74 @@ fn table_axis_swatches_write_v2_keys_and_clear_in_one_undo_step() {
         }
     }
 }
+
+#[test]
+fn short_desktop_table_axis_menus_scroll_to_delete() {
+    const MENU: &str = "overlay.table_toolbar.axis_menu";
+    const DELETE: &str = "overlay.table_toolbar.axis_menu.delete";
+    for (pill, is_row) in [("row_pill", true), ("col_pill", false)] {
+        let session = open_table(
+            560,
+            240,
+            PlaygroundOptions {
+                hide_chrome: true,
+                form_factor: FormFactor::Desktop,
+                ..Default::default()
+            },
+        );
+        let before = table_data(&session);
+        let (x, y) = cell_point(&session, 0, 60.0, 18.0);
+        session.pointer(x, y, false);
+        session.click(&session.settle(), &format!("overlay.table_hover.{pill}"));
+        let frame = session.settle();
+        let menu = frame.elements[MENU].bounds;
+        assert!(menu.y >= 8.0 && menu.y + menu.height <= 232.0, "{menu:?}");
+        let visible_delete = |frame: &ui::FrameSnapshot| {
+            frame.elements.get(DELETE).is_some_and(|item| {
+                let mid = item.bounds.y + item.bounds.height * 0.5;
+                mid >= item.content_mask.y && mid < item.content_mask.y + item.content_mask.height
+            })
+        };
+        assert!(!visible_delete(&frame));
+        let initial_delete = frame.elements.get(DELETE).cloned();
+
+        let position = ui::point(
+            ui::px(menu.x + menu.width * 0.5),
+            ui::px(menu.y + menu.height * 0.5),
+        );
+        session.pointer(position.x.into(), position.y.into(), false);
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                position,
+                delta: ui::ScrollDelta::Pixels(ui::point(ui::px(0.0), ui::px(-220.0))),
+                modifiers: ui::Modifiers::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                source: ui::ScrollSource::Pointer,
+            }));
+        let frame = session.settle();
+        assert!(
+            visible_delete(&frame),
+            "{pill}: menu={menu:?} initial={initial_delete:?} final={:?}",
+            frame.elements.get(DELETE),
+        );
+        session.click(&frame, DELETE);
+        let after = table_data(&session);
+        assert_eq!(
+            after.rows,
+            if is_row {
+                &before.rows[1..]
+            } else {
+                &before.rows[..]
+            }
+        );
+        assert_eq!(
+            after.columns,
+            if is_row {
+                &before.columns[..]
+            } else {
+                &before.columns[1..]
+            }
+        );
+    }
+}

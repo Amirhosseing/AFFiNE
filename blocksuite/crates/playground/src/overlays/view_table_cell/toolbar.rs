@@ -2,13 +2,15 @@
 //! corner drag-to-add, 28 × 16 / 16 × 28 three-dot axis pills, 5 px `ew-resize` column dividers,
 //! and axis action menus) plus mobile touch table toolbar.
 
+use std::{cell::Cell, rc::Rc};
+
 use ui::{
-    AnyElement, CursorStyle, FontWeight, MouseButton, MouseDownEvent, SharedString, Window, div,
+    AnyElement, CursorStyle, FontWeight, MouseButton, MouseDownEvent, SharedString, div,
     prelude::*, px,
 };
 
 use crate::{
-    PlaygroundView,
+    PlaygroundMode, PlaygroundView,
     block_flow::{FlowLayout, FlowRect, PageViewport},
     overlays::{
         TOOLBAR_CHROME_BORDER, TOOLBAR_CHROME_RADIUS, TOOLBAR_MENU_MIN_W, TOOLBAR_MENU_PADDING,
@@ -400,6 +402,7 @@ impl PlaygroundView {
             .theme
             .css_var("--affine-v2-table-indicator-pointerDefault")
             .unwrap_or(palette.icon);
+        let dot = || div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(dot_color);
         let pill_bg = chrome_panel_bg(palette);
         let pill_border = chrome_border_color(palette);
         let pill_shadow = palette.theme.shadows("--affine-button-shadow");
@@ -442,6 +445,7 @@ impl PlaygroundView {
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, win, cx| {
+                        this.overlays.table_axis_scroll.set(0.0);
                         this.open_table_axis_menu_for(
                             bid_c.clone(),
                             rid_c.clone(),
@@ -460,9 +464,7 @@ impl PlaygroundView {
                             .justify_center()
                             .gap(px(2.5))
                             .snapshot("overlay.table_hover.col_pill", Some("root.canvas"))
-                            .child(div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(dot_color))
-                            .child(div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(dot_color))
-                            .child(div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(dot_color)),
+                            .children([dot(), dot(), dot()]),
                     ),
             );
 
@@ -495,6 +497,7 @@ impl PlaygroundView {
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, win, cx| {
+                        this.overlays.table_axis_scroll.set(0.0);
                         this.open_table_axis_menu_for(
                             bid_r.clone(),
                             rid_r.clone(),
@@ -514,9 +517,7 @@ impl PlaygroundView {
                             .justify_center()
                             .gap(px(2.5))
                             .snapshot("overlay.table_hover.row_pill", Some("root.canvas"))
-                            .child(div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(dot_color))
-                            .child(div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(dot_color))
-                            .child(div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(dot_color)),
+                            .children([dot(), dot(), dot()]),
                     ),
             );
         }
@@ -552,66 +553,11 @@ impl PlaygroundView {
     ) -> AnyElement {
         let is_row = axis == TableAxisMenu::Row;
         let menu_w = TOOLBAR_MENU_MIN_W.max(196.0);
-        let menu_h = 292.0 + TOOLBAR_MENU_ROW_H;
+        let max_height = (viewport_h - 16.0).max(120.0);
+        let menu_h = (292.0 + TOOLBAR_MENU_ROW_H).min(max_height);
         let left = x.clamp(8.0, (viewport_w - menu_w - 8.0).max(8.0)).round();
         let top = y.clamp(8.0, (viewport_h - menu_h - 8.0).max(8.0)).round();
-        let hover = palette.hover;
-        let err_bg = chrome_error_bg(palette);
-        let err_fg = chrome_error_fg(palette);
-
-        let action_row =
-            |id: &'static str,
-             snap: &'static str,
-             icon: &'static str,
-             label: &'static str,
-             destructive: bool,
-             f: Box<dyn Fn(&mut Self, &mut Window, &mut ui::Context<Self>)>| {
-                let h_bg = if destructive { err_bg } else { hover };
-                let h_fg = if destructive {
-                    err_fg
-                } else {
-                    palette.text_primary
-                };
-                div()
-                    .id(id)
-                    .w_full()
-                    .h(px(TOOLBAR_MENU_ROW_H))
-                    .px(px(8.0))
-                    .rounded(px(4.0))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(TYPOGRAPHY.font_sm_px))
-                    .text_color(palette.text_primary)
-                    .hover(move |s| s.bg(h_bg).text_color(h_fg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, win, cx| {
-                        if let Some(cell) = this.table_cell.as_mut() {
-                            cell.axis_menu = None;
-                        }
-                        f(this, win, cx);
-                        cx.notify();
-                    }))
-                    .snapshot(
-                        format_args!("overlay.table_toolbar.axis_menu.{snap}"),
-                        Some("overlay.table_toolbar.axis_menu"),
-                    )
-                    .snapshot_text(label)
-                    .gap(px(8.0))
-                    .child(
-                        ui::canvas(
-                            |_, _, _| (),
-                            move |bounds, _, win, cx| {
-                                crate::theme::IconPaint::named(icon).paint(bounds, h_fg, win, cx);
-                            },
-                        )
-                        .w(px(16.0))
-                        .h(px(16.0)),
-                    )
-                    .child(label)
-            };
-
-        div()
+        let menu = div()
             .id("table-axis-menu")
             .absolute()
             .left(px(left))
@@ -637,7 +583,12 @@ impl PlaygroundView {
             .snapshot(
                 format_args!("overlay.table_toolbar.axis_menu"),
                 Some("root.canvas"),
-            )
+            );
+        let mut contents = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
             .child(
                 div()
                     .px(px(8.0))
@@ -648,92 +599,137 @@ impl PlaygroundView {
                     .child("Background color"),
             )
             .child(table_axis_swatches(is_row, palette, cx))
-            .child(menu_horizontal_separator(palette))
-            .children({
-                let pick = |r, c| if is_row { r } else { c };
-                let row = |op: usize, id, snap, icon, label, danger| {
-                    let cb = Box::new(
-                        move |t: &mut PlaygroundView,
-                              w: &mut Window,
-                              c: &mut ui::Context<PlaygroundView>| match (
-                            op, is_row,
-                        ) {
-                            (0, true) => _ = t.table_insert_row_before(w, c),
-                            (0, false) => _ = t.table_insert_column_before(w, c),
-                            (1, true) => _ = t.table_insert_row_after(w, c),
-                            (1, false) => _ = t.table_insert_column_after(w, c),
-                            (2, _) => _ = t.table_move_axis(is_row, true, w, c),
-                            (3, _) => _ = t.table_move_axis(is_row, false, w, c),
-                            (4, _) => t.duplicate_table_axis(is_row, w, c),
-                            (5, _) => _ = t.table_clear_axis(is_row, w, c),
-                            (6, true) => _ = t.table_delete_focused_row(w, c),
-                            (6, false) => _ = t.table_delete_focused_column(w, c),
+            .child(menu_horizontal_separator(palette));
+        let pick = |row, column| if is_row { row } else { column };
+        let actions = [
+            (
+                "insert_before",
+                "PlusIcon",
+                pick("Insert Above", "Insert Left"),
+            ),
+            (
+                "insert_after",
+                "PlusIcon",
+                pick("Insert Below", "Insert Right"),
+            ),
+            (
+                "move_earlier",
+                pick("ArrowUpBigIcon", "MoveLeftIcon"),
+                pick("Move Up", "Move Left"),
+            ),
+            (
+                "move_later",
+                pick("ArrowDownBigIcon", "MoveRightIcon"),
+                pick("Move Down", "Move Right"),
+            ),
+            (
+                "duplicate",
+                "DuplicateIcon",
+                pick("Duplicate row", "Duplicate column"),
+            ),
+            (
+                "clear",
+                "MinusIcon",
+                pick("Clear row contents", "Clear column contents"),
+            ),
+            ("delete", "DeleteIcon", pick("Delete Row", "Delete Column")),
+        ];
+        for (op, (snap, icon, label)) in actions.into_iter().enumerate() {
+            if snap == "clear" {
+                contents = contents.child(menu_horizontal_separator(palette));
+            }
+            let (h_bg, h_fg) = if snap == "delete" {
+                (chrome_error_bg(palette), chrome_error_fg(palette))
+            } else {
+                (palette.hover, palette.text_primary)
+            };
+            contents = contents.child(
+                div()
+                    .id(snap)
+                    .w_full()
+                    .h(px(TOOLBAR_MENU_ROW_H))
+                    .px(px(8.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(TYPOGRAPHY.font_sm_px))
+                    .text_color(palette.text_primary)
+                    .hover(move |s| s.bg(h_bg).text_color(h_fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        if let Some(cell) = this.table_cell.as_mut() {
+                            cell.axis_menu = None;
+                        }
+                        match (op, is_row) {
+                            (0, true) => _ = this.table_insert_row_before(win, cx),
+                            (0, false) => _ = this.table_insert_column_before(win, cx),
+                            (1, true) => _ = this.table_insert_row_after(win, cx),
+                            (1, false) => _ = this.table_insert_column_after(win, cx),
+                            (2, _) => _ = this.table_move_axis(is_row, true, win, cx),
+                            (3, _) => _ = this.table_move_axis(is_row, false, win, cx),
+                            (4, _) => this.duplicate_table_axis(is_row, win, cx),
+                            (5, _) => _ = this.table_clear_axis(is_row, win, cx),
+                            (6, true) => _ = this.table_delete_focused_row(win, cx),
+                            (6, false) => _ = this.table_delete_focused_column(win, cx),
                             _ => {}
-                        },
-                    );
-                    action_row(id, snap, icon, label, danger, cb).into_any_element()
-                };
-                [
-                    row(
-                        0,
-                        "tbl-axis-insert-before",
-                        "insert_before",
-                        "PlusIcon",
-                        pick("Insert Above", "Insert Left"),
-                        false,
-                    ),
-                    row(
-                        1,
-                        "tbl-axis-insert-after",
-                        "insert_after",
-                        "PlusIcon",
-                        pick("Insert Below", "Insert Right"),
-                        false,
-                    ),
-                    row(
-                        2,
-                        "tbl-axis-earlier",
-                        "move_earlier",
-                        pick("ArrowUpBigIcon", "MoveLeftIcon"),
-                        pick("Move Up", "Move Left"),
-                        false,
-                    ),
-                    row(
-                        3,
-                        "tbl-axis-later",
-                        "move_later",
-                        pick("ArrowDownBigIcon", "MoveRightIcon"),
-                        pick("Move Down", "Move Right"),
-                        false,
-                    ),
-                    row(
-                        4,
-                        "tbl-axis-duplicate",
-                        "duplicate",
-                        "DuplicateIcon",
-                        pick("Duplicate row", "Duplicate column"),
-                        false,
-                    ),
-                    menu_horizontal_separator(palette).into_any_element(),
-                    row(
-                        5,
-                        "tbl-axis-clear",
-                        "clear",
-                        "MinusIcon",
-                        pick("Clear row contents", "Clear column contents"),
-                        false,
-                    ),
-                    row(
-                        6,
-                        "tbl-axis-delete",
-                        "delete",
-                        "DeleteIcon",
-                        pick("Delete Row", "Delete Column"),
-                        true,
-                    ),
-                ]
-            })
-            .into_any_element()
+                        }
+                        cx.notify();
+                    }))
+                    .snapshot(
+                        format_args!("overlay.table_toolbar.axis_menu.{snap}"),
+                        Some("overlay.table_toolbar.axis_menu"),
+                    )
+                    .snapshot_text(label)
+                    .gap(px(8.0))
+                    .child(
+                        ui::canvas(
+                            |_, _, _| (),
+                            move |bounds, _, win, cx| {
+                                crate::theme::IconPaint::named(icon).paint(bounds, h_fg, win, cx);
+                            },
+                        )
+                        .w(px(16.0))
+                        .h(px(16.0)),
+                    )
+                    .child(label),
+            );
+        }
+        if self.mode != PlaygroundMode::Page || self.uses_touch_table_bar(viewport_w) {
+            return menu.child(contents).into_any_element();
+        }
+        let visible = max_height - 2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER.ceil());
+        let offset = self.overlays.table_axis_scroll.clone();
+        let max_scroll = Rc::new(Cell::new(0.0));
+        let measured = max_scroll.clone();
+        let scroll_position = offset.clone();
+        let contents = contents.top(px(-offset.get())).child(
+            ui::canvas(
+                move |bounds, window, _| {
+                    let limit = (f32::from(bounds.size.height) - visible).max(0.0);
+                    measured.set(limit);
+                    if scroll_position.get() > limit {
+                        scroll_position.set(limit);
+                        window.refresh();
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        );
+        let mut clip = div()
+            .overflow_hidden()
+            .on_scroll(cx.listener(move |_, event, _, cx| {
+                let dy = blocksuite_editor::scroll::wheel_delta(event, visible).1;
+                let next = (offset.get() - dy).clamp(0.0, max_scroll.get());
+                cx.stop_propagation();
+                if next != offset.replace(next) {
+                    cx.notify();
+                }
+            }));
+        clip.style().max_size.height = Some(px(visible).into());
+        menu.child(clip.child(contents)).into_any_element()
     }
 }
 
@@ -766,6 +762,7 @@ fn table_axis_swatches(
     });
     swatches.fold(
         div()
+            .flex_none()
             .flex()
             .flex_wrap()
             .items_center()

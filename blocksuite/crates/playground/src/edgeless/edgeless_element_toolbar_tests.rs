@@ -697,6 +697,86 @@ mod toolbar_regressions {
     }
 
     #[test]
+    fn mixed_group_and_shape_toolbar_actions_ignore_paint_order() {
+        use crate::edgeless::SpatialItemKind;
+        use y_octo::{Any, SessionValue};
+
+        let (_, app, win, hw) = start_edgeless_toolbar_view();
+        let group_id = app.update(|cx| {
+            win.update(cx, |view, _, cx| {
+                view.edgeless_set_selection(["shape-a", "shape-b"].map(str::to_owned), cx);
+                view.apply_edgeless_element_action(EdgelessElementAction::Group, cx);
+                view.edgeless
+                    .authoring
+                    .selection
+                    .iter()
+                    .next()
+                    .unwrap()
+                    .clone()
+            })
+            .unwrap()
+        });
+
+        let mut commands = None;
+        for (index, first) in [
+            ("a0", SpatialItemKind::Group),
+            ("az", SpatialItemKind::Shape),
+        ] {
+            app.update(|cx| {
+                win.update(cx, |view, _, cx| {
+                    let commit = view
+                        .page_mut()
+                        .unwrap()
+                        .set_surface_element_field(
+                            "surf",
+                            &group_id,
+                            "index",
+                            SessionValue::Any(Any::String(index.into())),
+                            100,
+                        )
+                        .unwrap();
+                    if let Some(commit) = commit {
+                        view.did_edgeless_doc_commit(commit, cx);
+                    }
+                    view.edgeless_set_selection([group_id.clone(), "shape-c".into()], cx);
+                })
+                .unwrap()
+            });
+            hw.request_frame();
+            let actions: Vec<_> = app.update(|cx| {
+                win.update(cx, |view, window, _| {
+                    let first_selected = view
+                        .edgeless
+                        .authoring
+                        .painted_items
+                        .iter()
+                        .find(|item| view.edgeless.authoring.selection.contains(&item.id))
+                        .unwrap();
+                    assert_eq!(first_selected.kind, first);
+                    window
+                        .frame_snapshot()
+                        .elements
+                        .keys()
+                        .filter(|id| id.starts_with("chrome.edgeless_element_toolbar."))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap()
+            });
+            assert!(
+                actions
+                    .iter()
+                    .any(|id| id == "chrome.edgeless_element_toolbar.group")
+            );
+            if let Some(expected) = &commands {
+                assert_eq!(&actions, expected);
+            } else {
+                commands = Some(actions);
+            }
+        }
+    }
+
+    #[test]
     fn mixed_selection_keeps_shared_actions_and_more_lock_undoes_once() {
         use ui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, point, px};
 
