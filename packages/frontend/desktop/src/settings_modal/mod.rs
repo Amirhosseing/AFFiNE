@@ -1,0 +1,450 @@
+//! Desktop settings navigation and its responsive modal.
+
+mod controls;
+mod pages;
+
+use affine_store::directory::DocMode;
+use ui::{
+    App, BoxShadow, ClickEvent, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    svg,
+};
+use ui_tokens::{DARK_THEME, FONT_SANS, LIGHT_THEME, ThemeMode};
+
+use controls::{button, navigation, scroll_area};
+use pages::Page;
+
+use crate::{
+    CLOSE_ICON_SVG, DesktopFlexExt, DesktopPalette, WorkspaceKind,
+    doc_store::DesktopDocStore,
+    draft_store::{ComposerDraftStore, DesktopDraftBackend},
+    rgba_to_hsla,
+    state::ThemePreference,
+    workbench::{DesktopShellView, backdrop},
+};
+
+const SIDEBAR_WIDTH: f32 = 216.0;
+const MODAL_ID: &str = "desktop.settings.modal";
+
+pub(crate) fn new_doc_default_mode(state: &crate::DesktopAppState) -> DocMode {
+    state.default_doc_mode
+}
+
+pub(super) struct SettingsModal {
+    pub(super) shell: Entity<DesktopShellView>,
+    focus: FocusHandle,
+    pub(super) palette: DesktopPalette,
+    pub(super) pref: ThemePreference,
+    pub(super) workspace: WorkspaceSummary,
+}
+
+pub(crate) fn render_settings_modal(
+    pref: ThemePreference,
+    store: &DesktopDocStore,
+    _draft_store: &ComposerDraftStore<DesktopDraftBackend>,
+    focus: &FocusHandle,
+    _size: (f32, f32),
+    palette: DesktopPalette,
+    cx: &mut Context<DesktopShellView>,
+) -> impl IntoElement + use<> {
+    ui::ViewElement::new(SettingsModal {
+        shell: cx.entity(),
+        focus: focus.clone(),
+        palette,
+        pref,
+        workspace: WorkspaceSummary::from_store(store),
+    })
+}
+
+fn dismiss(
+    shell: WeakEntity<DesktopShellView>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |_, window, app| {
+        let _ = shell.update(app, |view, cx| view.dismiss_modal(window, cx));
+    }
+}
+
+impl RenderOnce for SettingsModal {
+    fn render(mut self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        let compact = vw < 720.0;
+        let width = (vw - if compact { 32.0 } else { 48.0 }).clamp(0.0, 920.0);
+        let height = (vh - if compact { 32.0 } else { 64.0 }).clamp(0.0, 680.0);
+        let selection =
+            window.use_keyed_state("desktop.settings.selection", app, |_, _| Page::Appearance);
+        let page = *selection.read(app);
+        let dark = self.shell.read(app).state().theme == ThemeMode::Dark;
+        let mut palette = self.palette;
+        // Keep secondary text readable on both the pane and the segmented control.
+        palette.text_muted = ui::hsla(0.0, 0.0, if dark { 0.62 } else { 0.42 }, 1.0);
+        palette.bg_elevated.l = palette.bg_elevated.l.max(0.25);
+        self.palette = palette;
+        let shell = self.shell.downgrade();
+        let theme = if dark { &DARK_THEME } else { &LIGHT_THEME };
+        let body = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w_full()
+            .flex_shrink(0.0)
+            .p(px(if compact { 16.0 } else { 24.0 }))
+            .pt(px(if compact { 20.0 } else { 40.0 }))
+            .child(self.render_page(page, width < 800.0, compact, app));
+        let pane = scroll_area("desktop.settings.scroll", page.id(), body, window, app)
+            .flex_1()
+            .min_w_0();
+        let mut colors = palette;
+        colors.scrim = rgba_to_hsla(theme.background_modal);
+        let modal = div()
+            .id(MODAL_ID)
+            .snapshot(MODAL_ID, Some("desktop.shell.root"))
+            .relative()
+            .w(px(width))
+            .h(px(height))
+            .track_focus(&self.focus)
+            .occlude()
+            .overflow_hidden()
+            .rounded(px(12.0))
+            .bg(rgba_to_hsla(theme.background_overlay_panel))
+            .border_1()
+            .border_color(palette.border)
+            .shadow(
+                theme
+                    .shadow("--affine-popover-shadow")
+                    .into_iter()
+                    .flatten()
+                    .map(|layer| {
+                        BoxShadow::new(
+                            px(layer.offset_x),
+                            px(layer.offset_y),
+                            ui::Rgba {
+                                r: layer.r,
+                                g: layer.g,
+                                b: layer.b,
+                                a: layer.a,
+                            }
+                            .into(),
+                        )
+                        .blur_radius(px(layer.blur_radius))
+                        .spread_radius(px(layer.spread_radius))
+                    })
+                    .collect(),
+            )
+            .font_family(FONT_SANS)
+            .text_color(palette.text_primary)
+            .flex();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(backdrop(
+                "desktop.settings.backdrop",
+                colors,
+                dismiss(shell.clone()),
+            ))
+            .child(
+                (if compact {
+                    modal.flex_col()
+                } else {
+                    modal.flex_row()
+                })
+                .child(navigation(compact, page, &selection, palette, window, app))
+                .child(pane)
+                .child(
+                    button("desktop.settings.close")
+                        .hover(move |style| style.bg(palette.bg_pill))
+                        .absolute()
+                        .top(px(12.0))
+                        .right(px(12.0))
+                        .size(px(28.0))
+                        .justify_center()
+                        .on_click(dismiss(shell))
+                        .child(
+                            svg()
+                                .data(CLOSE_ICON_SVG)
+                                .size(px(20.0))
+                                .text_color(palette.text_primary),
+                        ),
+                ),
+            )
+    }
+}
+
+pub(super) struct WorkspaceSummary {
+    pub(super) name: String,
+    pub(super) access: &'static str,
+    pub(super) sync: &'static str,
+    pub(super) documents: usize,
+}
+
+impl WorkspaceSummary {
+    fn from_store(store: &DesktopDocStore) -> Self {
+        let workspace = store.active_workspace();
+        let read_only = store.is_readonly_sqlite();
+        let (access, sync) = match (read_only, workspace.kind, workspace.synced) {
+            (true, _, _) => ("Read-only", "Read-only"),
+            (false, WorkspaceKind::Local, _) => ("Local", "Local"),
+            (false, WorkspaceKind::Cloud, true) => ("Cloud", "Synced to AFFiNE Cloud"),
+            (false, WorkspaceKind::Cloud, false) => ("Cloud", "Not synced"),
+        };
+        Self {
+            name: workspace.name.clone(),
+            access,
+            sync,
+            documents: store.docs.len(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ui::{
+        AppContext, Application, ApplicationHandle, Bounds, Context, HeadlessPlatform,
+        HeadlessWindow, Pixels, Point, Window, WindowBounds, WindowHandle, WindowOptions, point,
+        px, size,
+    };
+    use ui_tokens::ThemeMode;
+
+    use crate::{DesktopAppState, DesktopModal, DesktopRoute, register_desktop_fonts};
+
+    use super::*;
+
+    struct Session {
+        app: ApplicationHandle,
+        window: HeadlessWindow,
+        handle: WindowHandle<DesktopShellView>,
+    }
+
+    impl Session {
+        fn new(width: u32, height: u32, theme: ThemeMode) -> Self {
+            let platform = HeadlessPlatform::new(width, height, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+            let handle = app.update(|cx| {
+                register_desktop_fonts(cx).expect("desktop fonts");
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(width as f32), px(height as f32)),
+                        ))),
+                        ..WindowOptions::default()
+                    },
+                    |_, cx| {
+                        cx.new(|cx| {
+                            let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+                            state.navigate_active_pane(DesktopRoute::Trash);
+                            state.open_settings();
+                            DesktopShellView::new(state, cx)
+                        })
+                    },
+                )
+                .expect("desktop window")
+            });
+            let window = platform
+                .windows()
+                .into_iter()
+                .next()
+                .expect("headless window");
+            window.request_frame();
+            Self {
+                app,
+                window,
+                handle,
+            }
+        }
+
+        fn shell<T>(
+            &self,
+            f: impl FnOnce(&mut DesktopShellView, &mut Window, &mut Context<DesktopShellView>) -> T,
+        ) -> T {
+            self.app
+                .update(|cx| self.handle.update(cx, f).expect("desktop view"))
+        }
+
+        fn bounds(&self, id: &str) -> Bounds<Pixels> {
+            self.shell(|_, window, _| {
+                let bounds = window.frame_snapshot().elements[id].bounds;
+                Bounds::new(
+                    point(px(bounds.x), px(bounds.y)),
+                    size(px(bounds.width), px(bounds.height)),
+                )
+            })
+        }
+
+        fn click(&self, id: &str) {
+            self.click_point(self.bounds(id).center());
+        }
+
+        fn click_point(&self, at: Point<Pixels>) {
+            self.window.simulate_click(at);
+            self.window.request_frame();
+        }
+
+        fn capture(&self, path: &Path) {
+            self.shell(|_, window, _| {
+                window
+                    .render_to_image()
+                    .expect("offscreen render")
+                    .save(path)
+                    .expect("saving frame");
+            });
+        }
+    }
+
+    #[test]
+    fn settings_layout_navigation_theme_and_dismissal() {
+        let evidence = std::env::var_os("AFFINE_SETTINGS_EVIDENCE").map(std::path::PathBuf::from);
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).expect("settings evidence folder");
+        }
+        for (width, height, panel_width, panel_height) in [
+            (1280, 800, 920.0, 680.0),
+            (720, 560, 672.0, 496.0),
+            (390, 844, 358.0, 680.0),
+            (320, 640, 288.0, 608.0),
+        ] {
+            for (name, theme) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+                let app = Session::new(width, height, theme);
+                let panel = app.bounds(MODAL_ID);
+                assert_eq!(panel.size, size(px(panel_width), px(panel_height)));
+                assert_eq!(
+                    panel.center(),
+                    point(px(width as f32 / 2.0), px(height as f32 / 2.0))
+                );
+                if width >= 720 {
+                    assert_eq!(
+                        app.bounds("desktop.settings.navigation").size.width,
+                        px(SIDEBAR_WIDTH)
+                    );
+                }
+                for page in Page::GENERAL
+                    .into_iter()
+                    .chain(Page::WORKSPACE)
+                    .chain([Page::About])
+                {
+                    let tab = app.bounds(page.id());
+                    assert!(tab.left() >= panel.left() && tab.right() <= panel.right());
+                    assert!(tab.top() >= panel.top() && tab.bottom() <= panel.bottom());
+                    app.click(page.id());
+                    if let Some(dir) = &evidence
+                        && width != 720
+                    {
+                        app.capture(&dir.join(format!(
+                            "after-{width}x{height}-{name}-{}.png",
+                            page.labels().0.to_lowercase()
+                        )));
+                    }
+                }
+                app.click(Page::Editor.id());
+                app.shell(|view, _, _| {
+                    assert_eq!(new_doc_default_mode(view.state()), DocMode::Page)
+                });
+                for (id, mode) in [
+                    ("desktop.settings.mode.edgeless", DocMode::Edgeless),
+                    ("desktop.settings.mode.page", DocMode::Page),
+                    ("desktop.settings.mode.edgeless", DocMode::Edgeless),
+                ] {
+                    app.click(id);
+                    app.shell(|view, _, _| assert_eq!(new_doc_default_mode(view.state()), mode));
+                }
+                if let Some(dir) = &evidence
+                    && width != 720
+                {
+                    app.capture(
+                        &dir.join(format!("after-{width}x{height}-{name}-editor-edgeless.png")),
+                    );
+                }
+                app.click(Page::Appearance.id());
+                if width >= 720 {
+                    for (id, expected) in [
+                        ("desktop.settings.sidebar.hide", false),
+                        ("desktop.settings.sidebar.show", true),
+                    ] {
+                        app.click(id);
+                        app.shell(|view, _, _| assert_eq!(view.state.sidebar.open, expected));
+                    }
+                }
+                let picks = [
+                    (
+                        "desktop.settings.theme.dark",
+                        ThemePreference::Dark,
+                        ThemeMode::Dark,
+                    ),
+                    (
+                        "desktop.settings.theme.light",
+                        ThemePreference::Light,
+                        ThemeMode::Light,
+                    ),
+                ];
+                for (id, pref, mode) in picks {
+                    app.click(id);
+                    app.shell(|view, _, _| {
+                        assert_eq!(view.state.theme_preference, pref);
+                        assert_eq!(view.state.theme, mode);
+                        assert_eq!(view.state.modal, Some(DesktopModal::Settings));
+                    });
+                }
+                app.click("desktop.settings.theme.system");
+                app.shell(|view, _, _| {
+                    assert_eq!(view.state.theme_preference, ThemePreference::System);
+                });
+                app.click_point(point(panel.right() - px(4.0), panel.center().y));
+                app.shell(|view, _, _| assert_eq!(view.state.modal, Some(DesktopModal::Settings)));
+                app.click("desktop.settings.close");
+                app.shell(|view, window, cx| {
+                    assert_eq!(view.state.modal, None);
+                    assert_eq!(new_doc_default_mode(view.state()), DocMode::Edgeless);
+                    view.open_settings(window, cx);
+                });
+                app.window.request_frame();
+                app.click_point(point(px(4.0), px(4.0)));
+                app.shell(|view, _, _| assert_eq!(view.state.modal, None));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_scrolls_content_without_moving_navigation() {
+        let app = Session::new(390, 460, ThemeMode::Light);
+        app.click(Page::Shortcuts.id());
+        let tab = app.bounds(Page::Shortcuts.id());
+        let title_id = Page::Shortcuts.title_id();
+        let before = app.bounds(&title_id).top();
+        let position = app.bounds("desktop.settings.scroll").center();
+        app.window
+            .dispatch_input(ui::PlatformInput::MouseMove(ui::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: ui::Modifiers::default(),
+            }));
+        app.window
+            .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                position,
+                delta: ui::ScrollDelta::Pixels(point(px(0.0), px(-90.0))),
+                modifiers: ui::Modifiers::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                source: ui::ScrollSource::Pointer,
+            }));
+        app.window.request_frame();
+        app.shell(|_, window, _| {
+            assert!(
+                window
+                    .frame_snapshot()
+                    .elements
+                    .get(&title_id)
+                    .is_none_or(|heading| px(heading.bounds.y) < before)
+            );
+        });
+        assert_eq!(app.bounds(Page::Shortcuts.id()), tab);
+        app.click(Page::Appearance.id());
+        app.click(Page::Shortcuts.id());
+        assert_eq!(app.bounds(&title_id).top(), before);
+    }
+}

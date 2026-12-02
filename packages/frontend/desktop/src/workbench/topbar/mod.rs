@@ -359,14 +359,15 @@ pub(super) fn render_detail_header(
         );
         if date != &shell.state.today_date {
             let target = target.clone();
-            let today_exists =
-                shell.state.store.journal_docs().iter().any(|doc| {
-                    doc.journal_date.as_deref() == Some(shell.state.today_date.as_str())
-                });
+            let today_disabled = today_journal_button_disabled(
+                &shell.state.store,
+                shell.state.today_date.as_str(),
+                readonly,
+            );
             header = header.child(
                 button(
                     id("today"),
-                    readonly && !today_exists,
+                    today_disabled,
                     palette,
                     cx.listener(move |this, _, _, cx| {
                         if target.activate(this) {
@@ -456,6 +457,17 @@ pub(super) fn render_detail_header(
     header.children(close_split)
 }
 
+fn today_journal_button_disabled(
+    store: &crate::doc_store::DesktopDocStore,
+    today_date: &str,
+    readonly: bool,
+) -> bool {
+    readonly
+        && !store.docs.values().any(|entry| {
+            !entry.meta.trashed && entry.meta.journal_date.as_deref() == Some(today_date)
+        })
+}
+
 fn share_button(
     id: SharedString,
     target: DocTarget,
@@ -480,4 +492,245 @@ fn share_button(
     .text_color(ui::white())
     .child(glyph(ui_tokens::icons::LOCK.svg.as_bytes(), ui::white()))
     .child("Share")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use affine_store::directory::DocMode;
+    use ui::{
+        AppContext, Application, Bounds, HeadlessPlatform, WindowBounds, WindowHandle,
+        WindowOptions, point, size,
+    };
+    use ui_tokens::ThemeMode;
+
+    use super::*;
+    use crate::{
+        DesktopAppState, DesktopRoute, register_desktop_fonts, sqlite_loader::SqliteLazyBacking,
+    };
+
+    fn legacy_today_button_disabled(
+        store: &crate::doc_store::DesktopDocStore,
+        today_date: &str,
+        readonly: bool,
+    ) -> bool {
+        let today_exists = store
+            .journal_docs()
+            .iter()
+            .any(|doc| doc.journal_date.as_deref() == Some(today_date));
+        readonly && !today_exists
+    }
+
+    #[test]
+    fn topbar_today_journal_predicate_matches_legacy_and_skips_view_builds() {
+        let cases = [
+            (
+                "ordinary_page",
+                Some(DesktopRoute::Doc("doc-arch".into())),
+                false,
+                false,
+            ),
+            (
+                "ordinary_page_ro",
+                Some(DesktopRoute::Doc("doc-arch".into())),
+                true,
+                false,
+            ),
+            ("past_journal_no_today", None, false, false),
+            ("past_journal_no_today_ro", None, true, true),
+            ("past_journal_with_today", None, true, false),
+            ("trash_route", Some(DesktopRoute::Trash), true, false),
+            ("empty_workspace", None, true, true),
+        ];
+
+        for (label, route_override, readonly, expect_disabled_on_past) in cases {
+            let mut state = if label == "empty_workspace" {
+                let mut s = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                s.store.docs.clear();
+                s
+            } else {
+                DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02")
+            };
+
+            if label.starts_with("past_journal_no_today") {
+                let today_ids: Vec<String> = state
+                    .store
+                    .docs
+                    .iter()
+                    .filter(|(_, e)| e.meta.journal_date.as_deref() == Some("2026-12-02"))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in today_ids {
+                    state.store.docs.remove(&id);
+                }
+                state.store.create_doc(
+                    "Journal 2026-12-01",
+                    DocMode::Page,
+                    Some("2026-12-01".into()),
+                    1_000,
+                );
+            } else if label == "past_journal_with_today" {
+                state.store.create_doc(
+                    "Journal 2026-12-01",
+                    DocMode::Page,
+                    Some("2026-12-01".into()),
+                    1_000,
+                );
+            }
+
+            if readonly {
+                state.store.sqlite_backing = Some(SqliteLazyBacking::new(
+                    PathBuf::from("readonly.affine"),
+                    "ws-ro",
+                    0,
+                ));
+            }
+            if let Some(route) = route_override {
+                state.navigate_active_pane(route);
+            }
+
+            let builds_before = state.store.derived_work().view_builds;
+            let actual = today_journal_button_disabled(
+                &state.store,
+                state.today_date.as_str(),
+                state.store.is_readonly_sqlite(),
+            );
+            assert_eq!(
+                state.store.derived_work().view_builds,
+                builds_before,
+                "{label}: zero-alloc predicate must not build derived views"
+            );
+
+            let expected = legacy_today_button_disabled(
+                &state.store,
+                state.today_date.as_str(),
+                state.store.is_readonly_sqlite(),
+            );
+            assert_eq!(actual, expected, "{label}");
+            if label.starts_with("past_journal") || label == "empty_workspace" {
+                assert_eq!(actual, expect_disabled_on_past, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn topbar_today_button_and_journals_view_open_same_smallest_id_doc() {
+        for readonly in [false, true] {
+            let platform = HeadlessPlatform::new(1280, 800, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+            let mut yesterday_id = String::new();
+            let mut older_today_id = String::new();
+            let shell: WindowHandle<DesktopShellView> = app.update(|cx| {
+                register_desktop_fonts(cx).expect("desktop fonts");
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(1280.0), px(800.0)),
+                        ))),
+                        ..WindowOptions::default()
+                    },
+                    |_, cx| {
+                        cx.new(|cx| {
+                            let mut state =
+                                DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                            state
+                                .store
+                                .docs
+                                .get_mut("doc-journal-today")
+                                .expect("seeded today journal")
+                                .meta
+                                .updated_at_ms = 9_999_999_999_000;
+                            yesterday_id = state.store.create_doc(
+                                "Journal 2026-12-01",
+                                DocMode::Page,
+                                Some("2026-12-01".into()),
+                                1_000,
+                            );
+                            older_today_id = state.store.create_doc(
+                                "Journal 2026-12-02 Older",
+                                DocMode::Page,
+                                Some("2026-12-02".into()),
+                                1_000,
+                            );
+                            assert_eq!(older_today_id, "doc-102");
+                            assert!(older_today_id.as_str() < "doc-journal-today");
+                            if readonly {
+                                state.store.sqlite_backing = Some(SqliteLazyBacking::new(
+                                    PathBuf::from("readonly.affine"),
+                                    "ws-ro",
+                                    0,
+                                ));
+                            }
+                            state.navigate_active_pane(DesktopRoute::Journals);
+                            DesktopShellView::new(state, cx)
+                        })
+                    },
+                )
+                .expect("desktop window")
+            });
+            let window = platform.windows().pop().expect("headless window");
+            window.request_frame();
+
+            let journals_open_center = app.update(|cx| {
+                shell
+                    .update(cx, |_, window, _| {
+                        let open_btn = &window.frame_snapshot().elements["desktop.journals.open"];
+                        assert_eq!(open_btn.text.as_deref(), Some("Journal 2026-12-02 Older"));
+                        let bounds = open_btn.bounds;
+                        point(
+                            px(bounds.x + bounds.width * 0.5),
+                            px(bounds.y + bounds.height * 0.5),
+                        )
+                    })
+                    .expect("journals view")
+            });
+            window.simulate_click(journals_open_center);
+            window.request_frame();
+
+            let topbar_today_center = app.update(|cx| {
+                shell
+                    .update(cx, |shell, _, cx| {
+                        assert_eq!(
+                            shell.state.split.active().active_route().doc_id(),
+                            Some("doc-102")
+                        );
+                        shell
+                            .state
+                            .navigate_active_pane(DesktopRoute::Doc(yesterday_id.clone()));
+                        cx.notify();
+                    })
+                    .expect("navigate yesterday");
+            });
+            window.request_frame();
+            let _ = topbar_today_center;
+            let today_btn_center = app.update(|cx| {
+                shell
+                    .update(cx, |_, window, _| {
+                        let today_btn = &window.frame_snapshot().elements["desktop.topbar.today"];
+                        assert!(today_btn.interactive);
+                        let bounds = today_btn.bounds;
+                        point(
+                            px(bounds.x + bounds.width * 0.5),
+                            px(bounds.y + bounds.height * 0.5),
+                        )
+                    })
+                    .expect("topbar today")
+            });
+            window.simulate_click(today_btn_center);
+            window.request_frame();
+
+            app.update(|cx| {
+                shell
+                    .update(cx, |shell, _, _| {
+                        assert_eq!(
+                            shell.state.split.active().active_route().doc_id(),
+                            Some("doc-102")
+                        );
+                    })
+                    .expect("topbar result");
+            });
+        }
+    }
 }

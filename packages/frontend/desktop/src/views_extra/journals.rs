@@ -8,7 +8,9 @@ use ui::{
 use ui_tokens::FONT_SANS;
 
 use super::{PaneLocation, button, button_with_fill, max_width, menu_button, vertical_scroll};
-use crate::{DesktopFlexExt, DesktopPalette, JOURNAL_ICON_SVG, workbench::DesktopShellView};
+use crate::{
+    DesktopDocMeta, DesktopFlexExt, DesktopPalette, JOURNAL_ICON_SVG, workbench::DesktopShellView,
+};
 
 const DAY_MS: i64 = 86_400_000;
 const MONTHS: [&str; 12] = [
@@ -90,13 +92,7 @@ impl RenderOnce for JournalView {
                 }
             });
         let shell = self.shell.read(app);
-        let docs: BTreeMap<_, _> = shell
-            .state
-            .store
-            .journal_docs()
-            .into_iter()
-            .filter_map(|doc| Some((parse_day(doc.journal_date.as_deref()?)?, doc)))
-            .collect();
+        let docs = journal_docs_by_day(shell.state.store.docs.values().map(|entry| &entry.meta));
         let Calendar { day, month } = *calendar.read(app);
         let (year, month_number, date) = civil_from_days(day);
         let title = format!("{} {year}", MONTHS[month_number as usize - 1]);
@@ -118,7 +114,7 @@ impl RenderOnce for JournalView {
                     cx.notify();
                 });
                 if open_existing {
-                    open_journal(&shell, &location, target, false, app);
+                    open_journal(&shell, &location, target, None, false, app);
                 }
             }
         };
@@ -217,9 +213,16 @@ impl RenderOnce for JournalView {
                     )),
             );
         if let Some(doc) = docs.get(&day) {
+            let doc_id = doc.id.clone();
+            let shell = self.shell.clone();
+            let location = location.clone();
             body = body.child(
                 button("desktop.journals.open", doc.title.clone(), palette, true)
-                    .on_click(select_date(day, true)),
+                    .snapshot("desktop.journals.open", Some("desktop.journals.view"))
+                    .snapshot_text(doc.title.clone())
+                    .on_click(move |_, _, app| {
+                        open_journal(&shell, &location, day, Some(&doc_id), false, app);
+                    }),
             );
         } else {
             let writable = !shell.state.store.is_readonly_sqlite();
@@ -235,8 +238,9 @@ impl RenderOnce for JournalView {
                 Some(palette.accent),
             );
             let create = if writable {
-                create
-                    .on_click(move |_, _, app| open_journal(&self.shell, &location, day, true, app))
+                create.on_click(move |_, _, app| {
+                    open_journal(&self.shell, &location, day, None, true, app)
+                })
             } else {
                 create
             };
@@ -264,6 +268,7 @@ impl RenderOnce for JournalView {
         }
         div()
             .id("desktop.journals.view")
+            .snapshot("desktop.journals.view", Some("desktop.workbench"))
             .flex()
             .flex_col()
             .size_full()
@@ -277,6 +282,39 @@ impl RenderOnce for JournalView {
     }
 }
 
+fn preferred_journal_doc<'a>(
+    docs: impl IntoIterator<Item = &'a DesktopDocMeta>,
+    day: i64,
+) -> Option<&'a DesktopDocMeta> {
+    let date = iso_date(day);
+    docs.into_iter()
+        .filter(|doc| !doc.trashed && doc.journal_date.as_deref() == Some(date.as_str()))
+        .min_by(|a, b| a.id.cmp(&b.id))
+}
+
+fn journal_docs_by_day<'a>(
+    docs: impl IntoIterator<Item = &'a DesktopDocMeta>,
+) -> BTreeMap<i64, &'a DesktopDocMeta> {
+    let mut by_day: BTreeMap<i64, &'a DesktopDocMeta> = BTreeMap::new();
+    for doc in docs {
+        if doc.trashed {
+            continue;
+        }
+        let Some(day) = doc.journal_date.as_deref().and_then(parse_day) else {
+            continue;
+        };
+        by_day
+            .entry(day)
+            .and_modify(|current| {
+                if doc.id < current.id {
+                    *current = doc;
+                }
+            })
+            .or_insert(doc);
+    }
+    by_day
+}
+
 fn day_button(
     day: i64,
     date: u32,
@@ -285,7 +323,7 @@ fn day_button(
     palette: DesktopPalette,
 ) -> Stateful<Div> {
     div()
-        .id(format!("desktop.journals.date.{}", iso_date(day)))
+        .id(("desk-journal-day", day.cast_unsigned()))
         .flex()
         .flex_col()
         .flex_1()
@@ -322,6 +360,7 @@ fn open_journal(
     shell: &Entity<DesktopShellView>,
     location: &PaneLocation,
     day: i64,
+    preferred_id: Option<&str>,
     create: bool,
     app: &mut App,
 ) {
@@ -331,12 +370,18 @@ fn open_journal(
         };
         let date = iso_date(day);
         let state = &mut shell.state;
-        let existing = state
-            .store
-            .journal_docs()
-            .into_iter()
-            .find(|doc| doc.journal_date.as_deref() == Some(&date))
-            .map(|doc| doc.id.clone());
+        let existing = preferred_id
+            .filter(|id| {
+                state
+                    .store
+                    .get_doc(id)
+                    .is_some_and(|entry| !entry.meta.trashed)
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                preferred_journal_doc(state.store.docs.values().map(|entry| &entry.meta), day)
+                    .map(|doc| doc.id.clone())
+            });
         let id = if let Some(id) = existing {
             id
         } else if create && !state.store.is_readonly_sqlite() {
@@ -357,7 +402,30 @@ fn open_journal(
 
 #[cfg(test)]
 mod tests {
+    use affine_store::directory::DocMode;
+    use ui::{
+        AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform, HeadlessWindow,
+        WindowBounds, WindowHandle, WindowOptions, point, px, size,
+    };
+    use ui_tokens::ThemeMode;
+
     use super::*;
+    use crate::{DesktopAppState, DesktopRoute, register_desktop_fonts};
+
+    fn test_doc_meta(id: &str, title: &str, date: &str, updated_at_ms: i64) -> DesktopDocMeta {
+        DesktopDocMeta {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            summary: String::new(),
+            default_mode: DocMode::Page,
+            tags: Vec::new(),
+            is_favorite: false,
+            trashed: false,
+            journal_date: Some(date.to_owned()),
+            updated_at_ms,
+            outgoing_refs: Vec::new(),
+        }
+    }
 
     #[test]
     fn calendar_crosses_leap_days_and_years() {
@@ -370,5 +438,333 @@ mod tests {
             assert_eq!(iso_date(next_month(day)), next);
         }
         assert!(parse_day("2026-02-29").is_none());
+    }
+
+    #[test]
+    fn same_day_multiple_journals_select_smallest_id_independent_of_order() {
+        let day = parse_day("2026-12-02").unwrap();
+        let mut trashed_earliest = test_doc_meta("doc-0", "Trashed", "2026-12-02", 9_000);
+        trashed_earliest.trashed = true;
+        let older = test_doc_meta("doc-a", "Morning", "2026-12-02", 1_000);
+        let middle = test_doc_meta("doc-m", "Noon", "2026-12-02", 2_000);
+        let newest = test_doc_meta("doc-z", "Evening", "2026-12-02", 3_000);
+
+        for order in [
+            vec![&trashed_earliest, &older, &middle, &newest],
+            vec![&newest, &middle, &older, &trashed_earliest],
+            vec![&middle, &older, &trashed_earliest, &newest],
+        ] {
+            let by_day = journal_docs_by_day(order.iter().copied());
+            let selected = preferred_journal_doc(order.iter().copied(), day).unwrap();
+            assert_eq!(by_day[&day].id, "doc-a");
+            assert_eq!(selected.id, "doc-a");
+            assert_eq!(by_day[&day].title, selected.title);
+        }
+
+        // Smaller doc ID still wins when it also has the newest updated_at_ms.
+        let low_newer = test_doc_meta("doc-1", "First", "2026-12-02", 9_000);
+        let high_older = test_doc_meta("doc-2", "Second", "2026-12-02", 5_000);
+        for order in [vec![&low_newer, &high_older], vec![&high_older, &low_newer]] {
+            let by_day = journal_docs_by_day(order.iter().copied());
+            let selected = preferred_journal_doc(order.iter().copied(), day).unwrap();
+            assert_eq!(by_day[&day].id, "doc-1");
+            assert_eq!(selected.id, "doc-1");
+        }
+    }
+
+    #[test]
+    fn journal_view_displays_and_opens_same_doc_with_multiple_entries_for_same_day() {
+        let day = parse_day("2026-12-02").unwrap();
+        let day_btn = day_button(
+            day,
+            2,
+            (true, true, true),
+            true,
+            crate::palette_for(ThemeMode::Light),
+        );
+        assert_eq!(
+            ui::Element::id(&day_btn),
+            Some(ui::ElementId::NamedInteger(
+                ui::SharedString::new_static("desk-journal-day"),
+                day.cast_unsigned(),
+            ))
+        );
+
+        for newer_is_later_id in [true, false] {
+            let platform = HeadlessPlatform::new(1100, 760, 1.0);
+            let app: ApplicationHandle =
+                Application::with_platform(platform.clone()).run_embedded(|_| {});
+            let handle: WindowHandle<DesktopShellView> = app.update(|cx| {
+                register_desktop_fonts(cx).expect("desktop fonts");
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(1100.0), px(760.0)),
+                        ))),
+                        ..WindowOptions::default()
+                    },
+                    |_, cx| {
+                        cx.new(|cx| {
+                            let mut state =
+                                DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                            let existing_today = state
+                                .store
+                                .journal_docs()
+                                .into_iter()
+                                .find(|doc| doc.journal_date.as_deref() == Some("2026-12-02"))
+                                .expect("seeded today journal")
+                                .id
+                                .clone();
+                            let second = state.store.create_doc(
+                                "Journal 2026-12-02 Second",
+                                DocMode::Page,
+                                Some("2026-12-02".to_owned()),
+                                2_000,
+                            );
+                            // Showcase seeded ID is "doc-journal-today"; created ID is "doc-<seq>".
+                            let (newer_id, older_id) =
+                                if (second > existing_today) == newer_is_later_id {
+                                    (second.clone(), existing_today.clone())
+                                } else {
+                                    (existing_today.clone(), second.clone())
+                                };
+                            state
+                                .store
+                                .docs
+                                .get_mut(&older_id)
+                                .unwrap()
+                                .meta
+                                .updated_at_ms = 1_000;
+                            state
+                                .store
+                                .docs
+                                .get_mut(&newer_id)
+                                .unwrap()
+                                .meta
+                                .updated_at_ms = 9_999_999_999_000;
+                            state.navigate_active_pane(DesktopRoute::Journals);
+                            DesktopShellView::new(state, cx)
+                        })
+                    },
+                )
+                .expect("desktop window")
+            });
+            let window: HeadlessWindow = platform
+                .windows()
+                .into_iter()
+                .next()
+                .expect("headless window");
+            window.request_frame();
+
+            let (shell_entity, expected_id, open_center) = app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| {
+                        assert!(!window.rendered_scene().monochrome_sprites.is_empty());
+                        let by_day =
+                            journal_docs_by_day(shell.state.store.docs.values().map(|e| &e.meta));
+                        let expected = by_day[&day].id.clone();
+                        let smallest_id = shell
+                            .state
+                            .store
+                            .docs
+                            .values()
+                            .filter(|e| {
+                                !e.meta.trashed
+                                    && e.meta.journal_date.as_deref() == Some("2026-12-02")
+                            })
+                            .map(|e| e.meta.id.as_str())
+                            .min()
+                            .expect("today journal")
+                            .to_owned();
+                        assert_eq!(expected, smallest_id);
+                        let open_btn = &window.frame_snapshot().elements["desktop.journals.open"];
+                        assert_eq!(
+                            open_btn.text.as_deref(),
+                            Some(shell.state.store.docs[&expected].meta.title.as_str())
+                        );
+                        let bounds = open_btn.bounds;
+                        (
+                            cx.entity(),
+                            expected,
+                            point(
+                                px(bounds.x + bounds.width * 0.5),
+                                px(bounds.y + bounds.height * 0.5),
+                            ),
+                        )
+                    })
+                    .expect("view")
+            });
+            window.simulate_click(open_center);
+            window.request_frame();
+            app.update(|cx| {
+                assert_eq!(
+                    shell_entity
+                        .read(cx)
+                        .state
+                        .split
+                        .active()
+                        .active_route()
+                        .doc_id(),
+                    Some(expected_id.as_str())
+                );
+                let location = shell_entity.update(cx, |shell, _| {
+                    shell.state.navigate_active_pane(DesktopRoute::Journals);
+                    PaneLocation::read(shell, 0).expect("pane 0 location")
+                });
+                open_journal(&shell_entity, &location, day, None, false, cx);
+                assert_eq!(
+                    shell_entity
+                        .read(cx)
+                        .state
+                        .split
+                        .active()
+                        .active_route()
+                        .doc_id(),
+                    Some(expected_id.as_str())
+                );
+                let topbar_target =
+                    shell_entity.update(cx, |shell, _| shell.state.open_today_journal());
+                assert_eq!(topbar_target, expected_id);
+            });
+        }
+    }
+
+    #[test]
+    fn rendered_journal_open_button_keeps_drawn_doc_id_when_smaller_id_is_added_before_click() {
+        let platform = HeadlessPlatform::new(1100, 760, 1.0);
+        let app: ApplicationHandle =
+            Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle: WindowHandle<DesktopShellView> = app.update(|cx| {
+            register_desktop_fonts(cx).expect("desktop fonts");
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(1100.0), px(760.0)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut state =
+                            DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                        state.navigate_active_pane(DesktopRoute::Journals);
+                        DesktopShellView::new(state, cx)
+                    })
+                },
+            )
+            .expect("desktop window")
+        });
+        let window: HeadlessWindow = platform
+            .windows()
+            .into_iter()
+            .next()
+            .expect("headless window");
+        window.request_frame();
+
+        let (shell_entity, drawn_id, open_center) = app.update(|cx| {
+            handle
+                .update(cx, |shell, window, cx| {
+                    let open_btn = &window.frame_snapshot().elements["desktop.journals.open"];
+                    let bounds = open_btn.bounds;
+                    let drawn_id = shell
+                        .state
+                        .store
+                        .journal_docs()
+                        .into_iter()
+                        .find(|doc| doc.journal_date.as_deref() == Some("2026-12-02"))
+                        .expect("seeded today journal")
+                        .id
+                        .clone();
+                    assert_eq!(drawn_id, "doc-journal-today");
+                    assert_eq!(
+                        open_btn.text.as_deref(),
+                        Some(shell.state.store.docs[&drawn_id].meta.title.as_str())
+                    );
+                    (
+                        cx.entity(),
+                        drawn_id,
+                        point(
+                            px(bounds.x + bounds.width * 0.5),
+                            px(bounds.y + bounds.height * 0.5),
+                        ),
+                    )
+                })
+                .expect("view")
+        });
+
+        let smaller_id = app.update(|cx| {
+            shell_entity.update(cx, |shell, _| {
+                let inserted = shell.state.store.create_doc(
+                    "Journal 2026-12-02 Earlier ID",
+                    DocMode::Page,
+                    Some("2026-12-02".to_owned()),
+                    1_000,
+                );
+                assert!(inserted < drawn_id);
+                inserted
+            })
+        });
+
+        // Click the button drawn for `drawn_id` before any re-render: it must still open `drawn_id`.
+        window.simulate_click(open_center);
+        window.request_frame();
+        app.update(|cx| {
+            assert_eq!(
+                shell_entity
+                    .read(cx)
+                    .state
+                    .split
+                    .active()
+                    .active_route()
+                    .doc_id(),
+                Some(drawn_id.as_str())
+            );
+        });
+
+        // After re-rendering Journals and trashing `drawn_id`, fallback still picks `smaller_id`.
+        app.update(|cx| {
+            shell_entity.update(cx, |shell, cx| {
+                shell.state.navigate_active_pane(DesktopRoute::Journals);
+                cx.notify();
+            });
+        });
+        window.request_frame();
+        let next_center = app.update(|cx| {
+            handle
+                .update(cx, |shell, window, _| {
+                    let open_btn = &window.frame_snapshot().elements["desktop.journals.open"];
+                    assert_eq!(
+                        open_btn.text.as_deref(),
+                        Some(shell.state.store.docs[&smaller_id].meta.title.as_str())
+                    );
+                    let bounds = open_btn.bounds;
+                    point(
+                        px(bounds.x + bounds.width * 0.5),
+                        px(bounds.y + bounds.height * 0.5),
+                    )
+                })
+                .expect("view")
+        });
+        app.update(|cx| {
+            shell_entity.update(cx, |shell, _| {
+                assert!(shell.state.trash_doc(&smaller_id));
+            });
+        });
+        window.simulate_click(next_center);
+        window.request_frame();
+        app.update(|cx| {
+            assert_eq!(
+                shell_entity
+                    .read(cx)
+                    .state
+                    .split
+                    .active()
+                    .active_route()
+                    .doc_id(),
+                Some(drawn_id.as_str())
+            );
+        });
     }
 }
