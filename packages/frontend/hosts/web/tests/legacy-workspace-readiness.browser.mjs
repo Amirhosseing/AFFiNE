@@ -9,8 +9,10 @@ import * as Y from 'yjs';
 
 import {
   closeBrowserResources,
+  connectBrowserTarget,
   createChromiumHarness,
   openPageTarget,
+  withIsolatedPage,
 } from '../scripts/chromium-harness.mjs';
 import {
   listLegacyWorkspaceDatabases,
@@ -177,6 +179,7 @@ function editorHtml(docId, extraScript = '') {
 }
 
 await test('legacy workspace readiness rejects negative cases and passes positive cases with zero leaks', async t => {
+  let hungRequestSeen = false;
   const negativeCases = [
     {
       name: 'negative 1: stays on / showing visible clickable Retry button even when another local:workspace:other exists',
@@ -312,31 +315,55 @@ await test('legacy workspace readiness rejects negative cases and passes positiv
         );
       },
     },
-    {
-      name: 'negative 5: shell falls back to the Retry route before IndexedDB persistence settles',
+    ...[
+      {
+        name: 'negative 5: shell falls back to Retry before IndexedDB persistence',
+        delayMs: 0,
+        fallback: true,
+      },
+      {
+        name: 'slow initial response: reports the Retry route after the editor mounts',
+        delayMs: 1100,
+        fallback: true,
+      },
+      {
+        name: 'slow initial response: reports missing IndexedDB when the editor stays mounted',
+        delayMs: 1100,
+        fallback: false,
+      },
+    ].map(({ name, delayMs, fallback }) => ({
+      name,
       serve(pathname, res, headers) {
         if (pathname !== '/workspace/ws-lost/doc-lost') return false;
-        // The first read-only IndexedDB probe of the verifier (an open
-        // without a version) moves the shell back to the Retry route before
-        // the workspace is written.
-        res.writeHead(200, headers).end(
-          editorHtml(
-            'doc-lost',
-            `<script>
-              const open = indexedDB.open.bind(indexedDB);
-              indexedDB.open = (...args) => {
-                const req = open(...args);
-                if (args.length === 1) {
-                  indexedDB.open = open;
-                  history.replaceState(null, '', '/');
-                  document.querySelector('#app').innerHTML = '<button>Retry</button>';
-                  ${seedWorkspaceScript('ws-lost', workspaceRecords('ws-lost', ['doc-lost']))};
-                }
-                return req;
-              };
-            </script>`
-          )
-        );
+        // The first read-only probe can move the shell to Retry before the write.
+        const respond = () =>
+          res.writeHead(200, headers).end(
+            editorHtml(
+              'doc-lost',
+              fallback
+                ? `<script>
+                const open = indexedDB.open.bind(indexedDB);
+                indexedDB.open = (...args) => {
+                  const req = open(...args);
+                  if (args.length === 1) {
+                    indexedDB.open = open;
+                    history.replaceState(null, '', '/');
+                    document.querySelector('#app').innerHTML = '<button>Retry</button>';
+                    ${seedWorkspaceScript('ws-lost', workspaceRecords('ws-lost', ['doc-lost']))};
+                  }
+                  return req;
+                };
+              </script>`
+                : ''
+            )
+          );
+        if (delayMs) {
+          // Delay the document response to exceed the 900 ms readiness budget.
+          const timer = setTimeout(respond, delayMs);
+          res.once('close', () => clearTimeout(timer));
+        } else {
+          respond();
+        }
         return true;
       },
       async run(tab, baseUrl) {
@@ -345,11 +372,35 @@ await test('legacy workspace readiness rejects negative cases and passes positiv
             timeoutMs: 900,
             entryPath: '/workspace/ws-lost/doc-lost?shell=legacy',
           }),
-          /Legacy shell lost the mounted document \/workspace\/ws-lost\/doc-lost: Legacy shell route "\/" is not a valid/
+          fallback
+            ? /Legacy shell lost the mounted document \/workspace\/ws-lost\/doc-lost: Legacy shell route "\/" is not a valid/
+            : /IndexedDB database does not exist: local:workspace:ws-lost/
         );
-        assert.deepEqual(await listLegacyWorkspaceDatabases(tab), [
-          'local:workspace:ws-lost',
-        ]);
+        assert.deepEqual(
+          await listLegacyWorkspaceDatabases(tab),
+          fallback ? ['local:workspace:ws-lost'] : []
+        );
+      },
+    })),
+    {
+      name: 'hung initial navigation: reports the pending document request',
+      serve(pathname) {
+        if (pathname !== '/hung') return false;
+        hungRequestSeen = true;
+        return true;
+      },
+      async run(tab, baseUrl) {
+        await assert.rejects(
+          verifyLegacyWorkspaceReadiness(tab, baseUrl, {
+            timeoutMs: 900,
+            navigationTimeoutMs: 1500,
+            entryPath: '/hung',
+          }),
+          {
+            message: `Legacy shell initial navigation timed out after 1500ms: ${baseUrl}/hung`,
+          }
+        );
+        assert.ok(hungRequestSeen, 'The mock server must receive the request');
       },
     },
     {
@@ -451,13 +502,17 @@ await test('legacy workspace readiness rejects negative cases and passes positiv
     },
   ];
 
-  for (const tc of negativeCases) {
-    await t.test(tc.name, async () => {
-      let harness;
-      let tab;
-      let server;
-      let workTmp;
-      try {
+  const negativeHarness = createChromiumHarness({
+    tmpPrefix: 'affine-legacy-neg-',
+  });
+  let browser;
+  try {
+    const port = await negativeHarness.launchChromium({
+      args: ['--disable-gpu'],
+    });
+    browser = await connectBrowserTarget(port);
+    for (const tc of negativeCases) {
+      await t.test(tc.name, async () => {
         const started = await startMockServer((req, res) => {
           const url = new URL(req.url ?? '/', 'http://127.0.0.1');
           const headers = {
@@ -488,24 +543,33 @@ await test('legacy workspace readiness rejects negative cases and passes positiv
           }
           res.writeHead(404).end();
         });
-        server = started.server;
-        harness = createChromiumHarness({ tmpPrefix: 'affine-legacy-neg-' });
-        workTmp = harness.workTmp;
-        const port = await harness.launchChromium({ args: ['--disable-gpu'] });
-        const target = await openPageTarget(port);
-        tab = await connectCdpTarget(target.webSocketDebuggerUrl);
-        await tc.run(tab, started.baseUrl);
-      } finally {
-        await closeBrowserResources(harness, tab, server);
-        if (workTmp) {
-          assert.equal(
-            existsSync(workTmp),
-            false,
-            `Chromium harness temp directory leaked: ${workTmp}`
+        try {
+          await withIsolatedPage(browser, connectCdpTarget, tab =>
+            tc.run(tab, started.baseUrl)
           );
+        } finally {
+          // Close a mock connection even if it never sent response headers.
+          const closing = closeBrowserResources(
+            undefined,
+            undefined,
+            started.server
+          );
+          started.server.closeAllConnections();
+          await closing;
         }
-      }
-    });
+      });
+    }
+    const { browserContextIds } = await browser.send(
+      'Target.getBrowserContexts'
+    );
+    assert.deepEqual(browserContextIds, []);
+  } finally {
+    await closeBrowserResources(negativeHarness, browser);
+    assert.equal(
+      existsSync(negativeHarness.workTmp),
+      false,
+      `Chromium harness temp directory leaked: ${negativeHarness.workTmp}`
+    );
   }
 
   await t.test(

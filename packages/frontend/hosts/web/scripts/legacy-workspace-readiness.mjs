@@ -566,6 +566,7 @@ async function nextAnimationFrame(tab) {
  * @param {string} baseUrl
  * @param {{
  *   timeoutMs?: number,
+ *   navigationTimeoutMs?: number,
  *   mode?: 'fresh' | 'reopen',
  *   expectedWsId?: string,
  *   expectedDocId?: string,
@@ -587,6 +588,13 @@ export async function verifyLegacyWorkspaceReadiness(
     Number.isSafeInteger(timeoutMs) && timeoutMs > 0,
     'Legacy readiness timeout must be a positive integer'
   );
+  const navigationTimeoutMs = options.navigationTimeoutMs ?? 15000;
+  assert.ok(
+    Number.isSafeInteger(navigationTimeoutMs) &&
+      navigationTimeoutMs > 0 &&
+      navigationTimeoutMs <= 2 ** 31 - 1,
+    'Legacy initial navigation timeout must be a positive timer interval'
+  );
   const mode = options.mode ?? 'fresh';
   const expectedWsId = options.expectedWsId ?? null;
   const expectedDocId = options.expectedDocId ?? null;
@@ -599,24 +607,13 @@ export async function verifyLegacyWorkspaceReadiness(
     );
   }
 
-  const deadlineAt = Date.now() + timeoutMs;
-  const remainingMs = () => deadlineAt - Date.now();
-
   const failure = Promise.withResolvers();
   const critical = new Map();
   const workers = new Set();
   let idle = Promise.withResolvers();
 
-  // The readiness steps stop at `timeoutMs`. This backstop also covers a
-  // critical request that never settles while a step waits for idle.
-  const backstopMs = timeoutMs + 2000;
-  const deadlineTimer = setTimeout(() => {
-    const inflight = Array.from(critical.values());
-    const suffix = inflight.length > 0 ? `: ${inflight.join(', ')}` : '';
-    failure.reject(
-      new Error(`Legacy shell startup timed out after ${backstopMs}ms${suffix}`)
-    );
-  }, backstopMs);
+  const pendingUrls = () =>
+    critical.size ? `: ${Array.from(critical.values()).join(', ')}` : '';
 
   function finishRequest(id) {
     if (critical.delete(id) && !critical.size) {
@@ -693,17 +690,37 @@ export async function verifyLegacyWorkspaceReadiness(
     }
   };
 
+  const entryUrl =
+    mode === 'reopen'
+      ? `${baseUrl}/workspace/${encodeURIComponent(/** @type {string} */ (expectedWsId))}/${encodeURIComponent(/** @type {string} */ (expectedDocId))}`
+      : `${baseUrl}${options.entryPath ?? '/?shell=legacy'}`;
+  let deadlineTimer = setTimeout(() => {
+    failure.reject(
+      new Error(
+        `Legacy shell initial navigation timed out after ${navigationTimeoutMs}ms${pendingUrls()}`
+      )
+    );
+  }, navigationTimeoutMs);
+
   try {
+    await Promise.race([failure.promise, navigateAndWaitIdle(entryUrl)]);
+    const deadlineAt = Date.now() + timeoutMs;
+    const remainingMs = () => deadlineAt - Date.now();
+    clearTimeout(deadlineTimer);
+
+    // Bound operations that cannot check the readiness deadline themselves.
+    const backstopMs = timeoutMs + 2000;
+    deadlineTimer = setTimeout(() => {
+      failure.reject(
+        new Error(
+          `Legacy shell startup timed out after ${backstopMs}ms${pendingUrls()}`
+        )
+      );
+    }, backstopMs);
+
     return await Promise.race([
       failure.promise,
       (async () => {
-        const entryUrl =
-          mode === 'reopen'
-            ? `${baseUrl}/workspace/${encodeURIComponent(/** @type {string} */ (expectedWsId))}/${encodeURIComponent(/** @type {string} */ (expectedDocId))}`
-            : `${baseUrl}${options.entryPath ?? '/?shell=legacy'}`;
-
-        await navigateAndWaitIdle(entryUrl);
-
         let navigatedFromHome = false;
         let lockedWsId = expectedWsId;
         let lockedDocId = expectedDocId;

@@ -101,6 +101,111 @@ export async function openPageTarget(debugPort, url = 'about:blank') {
   return target;
 }
 
+/** @param {string} debugPort */
+export async function connectBrowserTarget(debugPort) {
+  const signal = AbortSignal.timeout(DEVTOOLS_TIMEOUT_MS);
+  const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`, {
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(
+      `Cannot find the Chromium debugger (HTTP ${response.status})`
+    );
+  }
+  const { webSocketDebuggerUrl } = await response.json();
+  signal.throwIfAborted();
+  const ws = new WebSocket(webSocketDebuggerUrl);
+  try {
+    await new Promise((resolve, reject) => {
+      ws.addEventListener('open', resolve, { once: true, signal });
+      ws.addEventListener('error', reject, { once: true, signal });
+      signal.addEventListener('abort', () => reject(signal.reason), {
+        once: true,
+      });
+    });
+  } catch (error) {
+    ws.close();
+    throw error;
+  }
+
+  let nextId = 0;
+  /**
+   * @param {string} method
+   * @returns {Promise<any>}
+   */
+  function send(method, params = {}) {
+    const id = ++nextId;
+    const listeners = new AbortController();
+    return new Promise((resolve, reject) => {
+      const options = { signal: listeners.signal };
+      const closed = () =>
+        reject(new Error('Chromium browser debugger closed'));
+      ws.addEventListener('close', closed, options);
+      ws.addEventListener('error', closed, options);
+      ws.addEventListener(
+        'message',
+        event => {
+          const reply = JSON.parse(event.data);
+          if (reply.id !== id) return;
+          if (reply.error) reject(new Error(reply.error.message));
+          else resolve(reply.result);
+        },
+        options
+      );
+      const timer = setTimeout(
+        () =>
+          reject(new Error(`Chromium browser debugger timed out on ${method}`)),
+        DEVTOOLS_TIMEOUT_MS
+      );
+      listeners.signal.addEventListener('abort', () => clearTimeout(timer));
+      if (ws.readyState !== WebSocket.OPEN) closed();
+      else ws.send(JSON.stringify({ id, method, params }));
+    }).finally(() => listeners.abort());
+  }
+
+  return {
+    send,
+    /** @param {string} targetId */
+    pageDebuggerUrl: targetId =>
+      new URL(`/devtools/page/${targetId}`, webSocketDebuggerUrl).href,
+    close: () => ws.close(),
+  };
+}
+
+/**
+ * Runs one callback in a new browser context. Close the page before the context.
+ * @template {{ close: () => void }} Page
+ * @param {Awaited<ReturnType<typeof connectBrowserTarget>>} browser
+ * @param {(url: string) => Promise<Page>} connectPage
+ * @param {(page: Page) => Promise<void>} run
+ */
+export async function withIsolatedPage(browser, connectPage, run) {
+  const { browserContextId } = await browser.send(
+    'Target.createBrowserContext',
+    {
+      disposeOnDetach: true,
+    }
+  );
+  try {
+    const { targetId } = await browser.send('Target.createTarget', {
+      url: 'about:blank',
+      browserContextId,
+    });
+    try {
+      const page = await connectPage(browser.pageDebuggerUrl(targetId));
+      try {
+        await run(page);
+      } finally {
+        page.close();
+      }
+    } finally {
+      await browser.send('Target.closeTarget', { targetId });
+    }
+  } finally {
+    await browser.send('Target.disposeBrowserContext', { browserContextId });
+  }
+}
+
 /** @param {string} prefix */
 function createWorkDirectory(prefix) {
   // sockaddr_un.sun_path includes the terminating NUL (sys/un.h).
