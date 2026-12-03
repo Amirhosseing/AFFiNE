@@ -8,7 +8,10 @@ use ui::{
 };
 
 use super::{EDGELESS_VIEWPORT_ID, NavigatorMode, PRESENTATION_ICON, present::Menu};
-use crate::{PlaygroundView, theme::Palette};
+use crate::{
+    PlaygroundView,
+    theme::{IconDef, Palette, icons},
+};
 
 const BOTTOM: f32 = 12.0;
 const MENU_WIDTH: f32 = 280.0;
@@ -84,14 +87,10 @@ impl PlaygroundView {
             NavigatorMode::Fit => "Fit",
             NavigatorMode::Fill => "Fill",
         };
-        let icon_color = palette.icon;
         let (fullscreen_label, fullscreen_icon) = if self.is_presentation_fullscreen() {
-            ("Exit Full Screen", EXIT_FULLSCREEN_ICON)
+            ("Exit Full Screen", &icons::EXPAND_CLOSE)
         } else {
-            (
-                "Enter Full Screen",
-                crate::theme::icons::EXPAND_FULL.svg.as_bytes(),
-            )
+            ("Enter Full Screen", &icons::EXPAND_FULL)
         };
         let warning = self
             .theme
@@ -116,14 +115,14 @@ impl PlaygroundView {
                 action("previous", "Previous", palette, cx, |this, cx| {
                     this.step_presentation(false, cx);
                 })
-                .child(icon(PREVIOUS_ICON, palette.icon)),
+                .child(icon_def(&icons::START_POINT_ARROW, palette.icon)),
             )
             .child(progress)
             .child(
                 action("next", "Next", palette, cx, |this, cx| {
                     this.step_presentation(true, cx);
                 })
-                .child(icon(NEXT_ICON, palette.icon)),
+                .child(icon_def(&icons::END_POINT_ARROW, palette.icon)),
             )
             .when(!compact, |strip| {
                 strip
@@ -139,22 +138,14 @@ impl PlaygroundView {
                         action("order", "Frame Order", palette, cx, |this, cx| {
                             this.toggle_presentation_menu(Menu::Frames, cx);
                         })
-                        .child(icon(ORDER_ICON, palette.icon)),
+                        .child(icon_def(&icons::LAYER, palette.icon)),
                     )
             })
             .child(
                 action("settings", "Playback Settings", palette, cx, |this, cx| {
                     this.toggle_presentation_menu(Menu::Settings, cx);
                 })
-                .child(
-                    ui::canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, cx| {
-                            IconPaint::named("SettingsIcon").paint(bounds, icon_color, window, cx);
-                        },
-                    )
-                    .size(px(24.0)),
-                ),
+                .child(icon_def(&icons::SETTINGS, palette.icon)),
             )
             .when(!compact, |strip| strip.child(divider(palette)))
             .child(
@@ -172,7 +163,7 @@ impl PlaygroundView {
                 .w(px(if compact { 32.0 } else { 56.0 }))
                 .rounded(px(8.0))
                 .bg(warning)
-                .child(icon(STOP_ICON, ui::white()))
+                .child(icon_def(&icons::STOP_AI, ui::white()))
                 .when(!compact, |button| {
                     button.text_color(ui::white()).child("Stop")
                 }),
@@ -181,7 +172,7 @@ impl PlaygroundView {
                 action("fullscreen", fullscreen_label, palette, cx, |this, cx| {
                     this.set_presentation_fullscreen(!this.is_presentation_fullscreen(), cx);
                 })
-                .child(icon(fullscreen_icon, palette.icon)),
+                .child(icon_def(fullscreen_icon, palette.icon)),
             );
 
         let menu = state.menu.map(|kind| {
@@ -383,6 +374,16 @@ fn icon(data: &'static [u8], color: Hsla) -> impl IntoElement {
     svg().data(data).size(px(24.0)).text_color(color)
 }
 
+fn icon_def(def: &'static IconDef, color: Hsla) -> impl IntoElement {
+    ui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            IconPaint::from_def(def).paint(bounds, color, window, cx);
+        },
+    )
+    .size(px(24.0))
+}
+
 fn action(
     name: &'static str,
     label: &'static str,
@@ -466,10 +467,143 @@ fn setting(
         )
 }
 
-// Source: @blocksuite/icons 2.2.17.
-const PREVIOUS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"> <path fill="currentColor" fill-rule="evenodd" d="M7.53 7.47a.75.75 0 0 1 0 1.06l-2.72 2.72H21a.75.75 0 0 1 0 1.5H4.81l2.72 2.72a.75.75 0 1 1-1.06 1.06l-4-4a.75.75 0 0 1 0-1.06l4-4a.75.75 0 0 1 1.06 0" clip-rule="evenodd"/> </svg>"#;
-const NEXT_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"> <path fill="currentColor" fill-rule="evenodd" d="M16.47 7.47a.75.75 0 0 1 1.06 0l4 4a.75.75 0 0 1 0 1.06l-4 4a.75.75 0 1 1-1.06-1.06l2.72-2.72H3a.75.75 0 0 1 0-1.5h16.19l-2.72-2.72a.75.75 0 0 1 0-1.06" clip-rule="evenodd"/> </svg>"#;
-const ORDER_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"> <path fill="currentColor" fill-rule="evenodd" d="M11.754 3.802a.75.75 0 0 1 .631-.01l7.92 3.523a.75.75 0 0 1 .021 1.36l-8.08 3.904a.75.75 0 0 1-.632.01L3.696 9.067a.75.75 0 0 1-.021-1.36zm.34 1.502-6.312 3.05 6.124 2.723 6.312-3.049zm8.581 6.56a.75.75 0 0 1-.349 1.002l-8.08 3.904a.75.75 0 0 1-.632.01l-7.919-3.523a.75.75 0 0 1 .61-1.37l7.601 3.38 7.768-3.752a.75.75 0 0 1 1.001.35m0 4.31a.75.75 0 0 1-.349 1.001l-8.08 3.904a.75.75 0 0 1-.632.01l-7.919-3.522a.75.75 0 0 1 .61-1.371l7.601 3.381 7.768-3.752a.75.75 0 0 1 1.001.349" clip-rule="evenodd"/> </svg>"#;
-const STOP_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path fill="currentColor" fill-rule="evenodd" d="M20.5 12a8.5 8.5 0 1 1-17 0 8.5 8.5 0 0 1 17 0m1.5 0c0 5.523-4.477 10-10 10S2 17.523 2 12 6.477 2 12 2s10 4.477 10 10M10 8a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-4a2 2 0 0 0-2-2z" clip-rule="evenodd"/></svg>"#;
+#[cfg(test)]
+mod tests {
+    use ui::{AppContext, DevicePixels, HeadlessPlatform, SvgRenderer, SvgSize, size};
 
-const EXIT_FULLSCREEN_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M20 4l-6 6m0-5v5h5M4 20l6-6m-5 0h5v5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
+    use super::super::edgeless_toolbar_tests::{build_edgeless_toolbar_test_doc, maybe_save_png};
+    use crate::{PlaygroundMode, PlaygroundOptions, PlaygroundTheme, PlaygroundView, theme::icons};
+
+    fn rasterize_alpha_mask(renderer: &SvgRenderer, svg_bytes: &[u8], px_size: i32) -> Vec<u8> {
+        let parsed = renderer.parse_svg(svg_bytes).expect("parse icon svg");
+        let image = renderer
+            .render_parsed(
+                &parsed,
+                SvgSize::ExactSize(size(DevicePixels(px_size), DevicePixels(px_size))),
+            )
+            .expect("rasterize icon svg");
+        image
+            .as_bytes(0)
+            .expect("rendered frame bytes")
+            .chunks_exact(4)
+            .map(|bgra| bgra[3])
+            .collect()
+    }
+
+    #[test]
+    fn presentation_toolbar_production_code_has_no_inline_svg() {
+        let source = include_str!("present_toolbar.rs");
+        let (production, _) = source
+            .split_once("\n#[cfg(test)]\n")
+            .expect("present_toolbar.rs must contain #[cfg(test)] module");
+        assert!(
+            !production.contains("<svg"),
+            "production code in present_toolbar.rs must not contain inline <svg"
+        );
+    }
+
+    #[test]
+    fn presentation_toolbar_token_icons_match_rasterized_masks() {
+        const SIZE: i32 = 48;
+        const LEGACY_PREVIOUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"> <path fill="currentColor" fill-rule="evenodd" d="M7.53 7.47a.75.75 0 0 1 0 1.06l-2.72 2.72H21a.75.75 0 0 1 0 1.5H4.81l2.72 2.72a.75.75 0 1 1-1.06 1.06l-4-4a.75.75 0 0 1 0-1.06l4-4a.75.75 0 0 1 1.06 0" clip-rule="evenodd"/> </svg>"#;
+        const LEGACY_NEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"> <path fill="currentColor" fill-rule="evenodd" d="M16.47 7.47a.75.75 0 0 1 1.06 0l4 4a.75.75 0 0 1 0 1.06l-4 4a.75.75 0 1 1-1.06-1.06l2.72-2.72H3a.75.75 0 0 1 0-1.5h16.19l-2.72-2.72a.75.75 0 0 1 0-1.06" clip-rule="evenodd"/> </svg>"#;
+        const LEGACY_ORDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"> <path fill="currentColor" fill-rule="evenodd" d="M11.754 3.802a.75.75 0 0 1 .631-.01l7.92 3.523a.75.75 0 0 1 .021 1.36l-8.08 3.904a.75.75 0 0 1-.632.01L3.696 9.067a.75.75 0 0 1-.021-1.36zm.34 1.502-6.312 3.05 6.124 2.723 6.312-3.049zm8.581 6.56a.75.75 0 0 1-.349 1.002l-8.08 3.904a.75.75 0 0 1-.632.01l-7.919-3.523a.75.75 0 0 1 .61-1.37l7.601 3.38 7.768-3.752a.75.75 0 0 1 1.001.35m0 4.31a.75.75 0 0 1-.349 1.001l-8.08 3.904a.75.75 0 0 1-.632.01l-7.919-3.522a.75.75 0 0 1 .61-1.371l7.601 3.381 7.768-3.752a.75.75 0 0 1 1.001.349" clip-rule="evenodd"/> </svg>"#;
+        const LEGACY_STOP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path fill="currentColor" fill-rule="evenodd" d="M20.5 12a8.5 8.5 0 1 1-17 0 8.5 8.5 0 0 1 17 0m1.5 0c0 5.523-4.477 10-10 10S2 17.523 2 12 6.477 2 12 2s10 4.477 10 10M10 8a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-4a2 2 0 0 0-2-2z" clip-rule="evenodd"/></svg>"#;
+
+        let platform = HeadlessPlatform::new(64, 64, 1.0);
+        let app = ui::Application::with_platform(platform).run_embedded(|_| {});
+        let renderer = app.update(|cx| cx.svg_renderer());
+
+        for (def, legacy_svg) in [
+            (&icons::START_POINT_ARROW, LEGACY_PREVIOUS),
+            (&icons::END_POINT_ARROW, LEGACY_NEXT),
+            (&icons::LAYER, LEGACY_ORDER),
+            (&icons::STOP_AI, LEGACY_STOP),
+        ] {
+            let token_mask = rasterize_alpha_mask(&renderer, def.svg.as_bytes(), SIZE);
+            let legacy_mask = rasterize_alpha_mask(&renderer, legacy_svg, SIZE);
+            assert_eq!(
+                token_mask, legacy_mask,
+                "alpha mask mismatch for {}",
+                def.name
+            );
+        }
+
+        let expand_close_mask =
+            rasterize_alpha_mask(&renderer, icons::EXPAND_CLOSE.svg.as_bytes(), SIZE);
+        assert!(
+            expand_close_mask.iter().any(|&alpha| alpha > 0),
+            "EXPAND_CLOSE must rasterize non-empty pixels"
+        );
+        let side = SIZE as usize;
+        for i in 0..side {
+            assert_eq!(expand_close_mask[i], 0, "EXPAND_CLOSE clipped on top edge");
+            assert_eq!(
+                expand_close_mask[(side - 1) * side + i],
+                0,
+                "EXPAND_CLOSE clipped on bottom edge"
+            );
+            assert_eq!(
+                expand_close_mask[i * side],
+                0,
+                "EXPAND_CLOSE clipped on left edge"
+            );
+            assert_eq!(
+                expand_close_mask[i * side + (side - 1)],
+                0,
+                "EXPAND_CLOSE clipped on right edge"
+            );
+        }
+    }
+
+    #[test]
+    fn presentation_toolbar_fullscreen_renders_in_light_and_dark() {
+        for (theme, label) in [
+            (PlaygroundTheme::Light, "light"),
+            (PlaygroundTheme::Dark, "dark"),
+        ] {
+            let platform = HeadlessPlatform::new(1280, 800, 1.0);
+            let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
+                crate::register_bundled_fonts(cx).unwrap();
+            });
+            let win = app
+                .update(|cx| {
+                    cx.open_window(ui::WindowOptions::default(), |_, cx| {
+                        cx.new(|cx| {
+                            let mut view = PlaygroundView::with_options(
+                                PlaygroundOptions {
+                                    theme,
+                                    mode: PlaygroundMode::Edgeless,
+                                    ..Default::default()
+                                },
+                                cx,
+                            );
+                            view.set_document(build_edgeless_toolbar_test_doc(), cx);
+                            view.set_edgeless_camera(-20.0, -40.0, 1.0, cx);
+                            view
+                        })
+                    })
+                })
+                .unwrap();
+            let hw = platform.windows().into_iter().next().unwrap();
+            hw.request_frame();
+            app.update(|cx| {
+                win.update(cx, |view, window, cx| {
+                    view.toggle_presentation(window, cx);
+                    view.set_presentation_fullscreen(true, cx);
+                })
+            })
+            .unwrap();
+            hw.request_frame();
+
+            let snap = app
+                .update(|cx| win.update(cx, |_, window, _| window.frame_snapshot().clone()))
+                .unwrap();
+            assert!(
+                snap.elements
+                    .contains_key("chrome.edgeless_toolbar.presentation.fullscreen")
+            );
+            maybe_save_png(&app, win, &format!("present-toolbar-{label}.png"));
+        }
+    }
+}

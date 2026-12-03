@@ -508,6 +508,31 @@ pub const PAGE_WIDTH: IconDef = IconDef {
     svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M5 5.75a.75.75 0 0 0 0 1.5h14a.75.75 0 0 0 0-1.5zm0 3.5a.75.75 0 0 0 0 1.5h14a.75.75 0 0 0 0-1.5zm-.75 4.25a.75.75 0 0 1 .75-.75h14a.75.75 0 0 1 0 1.5H5a.75.75 0 0 1-.75-.75M5 16.25a.75.75 0 0 0 0 1.5h7a.75.75 0 0 0 0-1.5z\" fill=\"#000\" fill-rule=\"evenodd\" clip-rule=\"evenodd\"/></svg>",
 };
 
+pub const START_POINT_ARROW: IconDef = IconDef {
+    name: "StartPointArrowIcon",
+    svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M7.53 7.47a.75.75 0 0 1 0 1.06l-2.72 2.72H21a.75.75 0 0 1 0 1.5H4.81l2.72 2.72a.75.75 0 1 1-1.06 1.06l-4-4a.75.75 0 0 1 0-1.06l4-4a.75.75 0 0 1 1.06 0\" fill=\"#000\" fill-rule=\"evenodd\" clip-rule=\"evenodd\"/></svg>",
+};
+
+pub const END_POINT_ARROW: IconDef = IconDef {
+    name: "EndPointArrowIcon",
+    svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M16.47 7.47a.75.75 0 0 1 1.06 0l4 4a.75.75 0 0 1 0 1.06l-4 4a.75.75 0 1 1-1.06-1.06l2.72-2.72H3a.75.75 0 0 1 0-1.5h16.19l-2.72-2.72a.75.75 0 0 1 0-1.06\" fill=\"#000\" fill-rule=\"evenodd\" clip-rule=\"evenodd\"/></svg>",
+};
+
+pub const LAYER: IconDef = IconDef {
+    name: "LayerIcon",
+    svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M11.754 3.802a.75.75 0 0 1 .631-.01l7.92 3.523a.75.75 0 0 1 .021 1.36l-8.08 3.904a.75.75 0 0 1-.632.01L3.696 9.067a.75.75 0 0 1-.021-1.36zm.34 1.502-6.312 3.05 6.124 2.723 6.312-3.049zm8.581 6.56a.75.75 0 0 1-.349 1.002l-8.08 3.904a.75.75 0 0 1-.632.01l-7.919-3.523a.75.75 0 0 1 .61-1.37l7.601 3.38 7.768-3.752a.75.75 0 0 1 1.001.35m0 4.31a.75.75 0 0 1-.349 1.001l-8.08 3.904a.75.75 0 0 1-.632.01l-7.919-3.522a.75.75 0 0 1 .61-1.371l7.601 3.381 7.768-3.752a.75.75 0 0 1 1.001.349\" fill=\"#000\" fill-rule=\"evenodd\" clip-rule=\"evenodd\"/></svg>",
+};
+
+pub const STOP_AI: IconDef = IconDef {
+    name: "StopAiIcon",
+    svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M20.5 12a8.5 8.5 0 1 1-17 0 8.5 8.5 0 0 1 17 0m1.5 0c0 5.523-4.477 10-10 10S2 17.523 2 12 6.477 2 12 2s10 4.477 10 10M10 8a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-4a2 2 0 0 0-2-2z\" fill=\"#000\" fill-rule=\"evenodd\" clip-rule=\"evenodd\"/></svg>",
+};
+
+pub const EXPAND_CLOSE: IconDef = IconDef {
+    name: "ExpandCloseIcon",
+    svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M20.53 3.47a.75.75 0 0 1 0 1.06l-4.22 4.22h2.19a.75.75 0 0 1 0 1.5h-4a.75.75 0 0 1-.75-.75v-4a.75.75 0 0 1 1.5 0v2.19l4.22-4.22a.75.75 0 0 1 1.06 0M5.5 15.25a.75.75 0 0 1 0-1.5h4a.75.75 0 0 1 .75.75v4a.75.75 0 0 1-1.5 0v-2.19l-4.22 4.22a.75.75 0 0 1-1.06-1.06l4.22-4.22z\" fill=\"#000\" fill-rule=\"evenodd\" clip-rule=\"evenodd\"/></svg>",
+};
+
 pub const ALL_ICONS: &[IconDef] = &[
     ADD_TEXT,
     ALL_DOCS,
@@ -546,6 +571,8 @@ pub const ALL_ICONS: &[IconDef] = &[
     DUPLICATE,
     EDGELESS,
     EDIT,
+    END_POINT_ARROW,
+    EXPAND_CLOSE,
     EXPAND_FULL,
     EXPAND,
     FAVORITE,
@@ -565,6 +592,7 @@ pub const ALL_ICONS: &[IconDef] = &[
     INVISIBLE,
     ITALIC,
     KEYBOARD,
+    LAYER,
     LINK,
     LINKED_PAGE,
     LOCK,
@@ -592,6 +620,8 @@ pub const ALL_ICONS: &[IconDef] = &[
     SIDEBAR,
     SPLIT_VIEW,
     SQUARE,
+    START_POINT_ARROW,
+    STOP_AI,
     STRIKETHROUGH,
     TAG,
     TEX,
@@ -654,6 +684,11 @@ mod tests {
         assert_eq!(icon_by_name("SettingsIcon"), Some(&SETTINGS));
         assert_eq!(icon_by_name("SidebarIcon"), Some(&SIDEBAR));
         assert_eq!(icon_by_name("TodayIcon"), Some(&TODAY));
+        assert_eq!(icon_by_name("StartPointArrowIcon"), Some(&START_POINT_ARROW));
+        assert_eq!(icon_by_name("EndPointArrowIcon"), Some(&END_POINT_ARROW));
+        assert_eq!(icon_by_name("LayerIcon"), Some(&LAYER));
+        assert_eq!(icon_by_name("StopAiIcon"), Some(&STOP_AI));
+        assert_eq!(icon_by_name("ExpandCloseIcon"), Some(&EXPAND_CLOSE));
     }
 
     #[test]

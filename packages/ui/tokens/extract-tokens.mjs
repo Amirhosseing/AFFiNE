@@ -116,6 +116,12 @@ const CORE_ICONS = [
   ['SHARE', 'ShareIcon'],
   ['OPEN_IN_NEW', 'OpenInNewIcon'],
   ['PAGE_WIDTH', 'LongerIcon'],
+  // Presentation toolbar
+  ['START_POINT_ARROW', 'StartPointArrowIcon'],
+  ['END_POINT_ARROW', 'EndPointArrowIcon'],
+  ['LAYER', 'LayerIcon'],
+  ['STOP_AI', 'StopAiIcon'],
+  ['EXPAND_CLOSE', 'ExpandCloseIcon'],
 ];
 
 /**
@@ -1112,6 +1118,11 @@ mod tests {
         assert_eq!(icon_by_name("SettingsIcon"), Some(&SETTINGS));
         assert_eq!(icon_by_name("SidebarIcon"), Some(&SIDEBAR));
         assert_eq!(icon_by_name("TodayIcon"), Some(&TODAY));
+        assert_eq!(icon_by_name("StartPointArrowIcon"), Some(&START_POINT_ARROW));
+        assert_eq!(icon_by_name("EndPointArrowIcon"), Some(&END_POINT_ARROW));
+        assert_eq!(icon_by_name("LayerIcon"), Some(&LAYER));
+        assert_eq!(icon_by_name("StopAiIcon"), Some(&STOP_AI));
+        assert_eq!(icon_by_name("ExpandCloseIcon"), Some(&EXPAND_CLOSE));
     }
 
     #[test]
