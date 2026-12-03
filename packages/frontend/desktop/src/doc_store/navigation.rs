@@ -217,7 +217,7 @@ fn legacy_definitions(
         NavigationEdit::CreateTag(_)
         | NavigationEdit::RenameTag { .. }
         | NavigationEdit::DeleteTag(_)
-            if root.navigation_tags()?.is_none() =>
+            if !root.has_navigation_tags() =>
         {
             let ids: BTreeSet<_> = root
                 .list_pages()?
@@ -239,7 +239,7 @@ fn legacy_definitions(
         NavigationEdit::CreateCollection(_)
         | NavigationEdit::RenameCollection { .. }
         | NavigationEdit::DeleteCollection(_)
-            if root.navigation_collections()?.is_none() =>
+            if !root.has_navigation_collections() =>
         {
             Ok(collections
                 .iter()
@@ -707,6 +707,86 @@ pub(super) mod tests {
                 check(&mut DesktopDocStore::seed_showcase("2026-12-02"));
             }
         }
+    }
+
+    #[test]
+    fn same_name_collection_rename_keeps_collection_allocations_and_metadata_revision()
+    -> StoreResult<()> {
+        for connected in [false, true] {
+            with_collection_rename_fixture(connected, 8_192, |store| {
+                let layout = store.collections.as_slice();
+                let collections = (layout.as_ptr(), layout.len());
+                let members = large_collection_members(layout);
+                assert_eq!(members.len(), 8_192);
+                let members = (members.as_ptr(), members.len());
+                let revision = store.derived.meta_rev;
+
+                assert!(!store.rename_collection("empty", "Empty"));
+
+                let layout = store.collections.as_slice();
+                assert_eq!((layout.as_ptr(), layout.len()), collections);
+                let current_members = large_collection_members(layout);
+                assert_eq!((current_members.as_ptr(), current_members.len()), members);
+                assert_eq!(store.derived.meta_rev, revision);
+            })?;
+        }
+        Ok(())
+    }
+
+    fn with_collection_rename_fixture(
+        connected: bool,
+        member_count: usize,
+        run: impl FnOnce(&mut DesktopDocStore),
+    ) -> StoreResult<()> {
+        let check = |store: &mut DesktopDocStore| {
+            for (id, name, count) in [("large", "Large", member_count), ("empty", "Empty", 0)] {
+                let edit = NavigationEdit::CreateCollection(WorkspaceCollection {
+                    id: id.into(),
+                    name: name.into(),
+                    allow_list: (0..count).map(|id| format!("page-{id}")).collect(),
+                    filters: Vec::new(),
+                });
+                if connected {
+                    let result = store
+                        .with_session(123, |session| session.edit_workspace_navigation(&edit, 123));
+                    assert!(matches!(result, Some(Ok(true))), "{result:?}");
+                } else {
+                    assert!(
+                        store
+                            .directory
+                            .db_mut()
+                            .edit_navigation(&edit, 123)?
+                            .is_some()
+                    );
+                }
+            }
+            if connected {
+                store.load_connected_navigation();
+            } else {
+                store.load_navigation();
+            }
+            assert!(store.collections.iter().any(|slot| {
+                slot.id == "empty" && slot.name == "Empty" && slot.rules.is_empty()
+            }));
+            run(store);
+            Ok(())
+        };
+        if connected {
+            open_with_local_writes(&Rc::new(LocalUpdates::default()), 0, check)
+        } else {
+            check(&mut DesktopDocStore::seed_showcase("2026-12-02"))
+        }
+    }
+
+    fn large_collection_members(collections: &[DesktopCollection]) -> &[String] {
+        collections
+            .iter()
+            .find(|slot| slot.id == "large")
+            .and_then(|slot| match slot.rules.as_slice() {
+                [CollectionRule::IncludeDocIds(members)] => Some(members.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     #[test]

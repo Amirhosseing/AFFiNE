@@ -83,6 +83,23 @@ impl WorkspaceRootDoc {
         Ok(lists)
     }
 
+    /// Return whether `meta.properties.tags.options` is a shared or plain array.
+    pub fn has_navigation_tags(&self) -> bool {
+        self.has_navigation_list("meta", TAGS)
+    }
+
+    /// Return whether `setting.collections` is a shared or plain array.
+    pub fn has_navigation_collections(&self) -> bool {
+        self.has_navigation_list("setting", COLLECTIONS)
+    }
+
+    fn has_navigation_list(&self, name: &str, path: &[&str]) -> bool {
+        matches!(
+            find_list(&self.root, name, path),
+            Some(SessionReadValue::Array(_) | SessionReadValue::Any(Any::Array(_)))
+        )
+    }
+
     /// Read tag definitions without writing back to the root.
     pub fn navigation_tags(&self) -> StoreResult<Option<Vec<WorkspaceTag>>> {
         self.read_navigation("meta", TAGS, |root, item| {
@@ -501,6 +518,74 @@ fn tag_memberships(root: &DocSession<()>, tag: &str) -> StoreResult<Vec<TagMembe
 mod tests {
     use super::{records::object, *};
     use crate::workspace_db::WorkspaceDb;
+
+    #[test]
+    fn navigation_list_presence_matches_reads_before_and_after_migration() -> StoreResult<()> {
+        fn check(doc: &WorkspaceRootDoc, count: Option<usize>) -> StoreResult<()> {
+            assert_eq!(doc.has_navigation_tags(), count.is_some());
+            assert_eq!(doc.has_navigation_collections(), count.is_some());
+            assert_eq!(doc.navigation_tags()?.map(|tags| tags.len()), count);
+            assert_eq!(doc.navigation_collections()?.map(|rows| rows.len()), count);
+            Ok(())
+        }
+
+        let row = object([
+            ("id", Any::String("entry".into())),
+            ("name", Any::String("Entry".into())),
+            ("value", Any::String("Entry".into())),
+        ]);
+        let mut doc = WorkspaceRootDoc::new("ws", 1);
+        check(&doc, None)?;
+        for (value, count) in [
+            (Any::True, None),
+            (Any::Array(Vec::new()), Some(0)),
+            (Any::Array(vec![row]), Some(1)),
+        ] {
+            doc.with_tx(|root| {
+                let meta = TypeTarget::from(
+                    root.ensure_root("meta", y_octo::YTypeKind::Map)
+                        .map_err(y_error)?,
+                );
+                let setting = TypeTarget::from(
+                    root.ensure_root("setting", y_octo::YTypeKind::Map)
+                        .map_err(y_error)?,
+                );
+                let properties = object([("tags", object([("options", value.clone())]))]);
+                root.map_set(&meta, "properties".into(), SessionValue::Any(properties))
+                    .map_err(y_error)?;
+                // Store the collection value as one map item.
+                root.map_set(
+                    &setting,
+                    "collections".into(),
+                    SessionValue::Any(Any::Array(vec![value])),
+                )
+                .map_err(y_error)?;
+                Ok(())
+            })?;
+            check(&doc, count)?;
+        }
+
+        assert!(doc.migrate_navigation_lists()?.is_some());
+        check(&doc, Some(1))?;
+        let mut peer = WorkspaceRootDoc::from_update_v1("ws", 2, &doc.encode_update_v1()?)?;
+        for (name, path) in [
+            (
+                "meta",
+                TypePath::root("meta")
+                    .key("properties")
+                    .key("tags")
+                    .key("options"),
+            ),
+            ("setting", TypePath::root("setting").key("collections")),
+        ] {
+            let target = TypeTarget::Path(path);
+            let update = peer
+                .with_tx(|root| root.array_remove(&target, 0, 1).map(drop).map_err(y_error))?
+                .ok_or_else(|| y_error(format!("no update for {name}")))?;
+            doc.apply_remote_update(&update)?;
+        }
+        check(&doc, Some(0))
+    }
 
     #[test]
     fn navigation_tag_edits_keep_legacy_options_and_unrelated_properties() {
