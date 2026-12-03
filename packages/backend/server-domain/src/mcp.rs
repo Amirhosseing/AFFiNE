@@ -20,6 +20,9 @@ use uuid::Uuid;
 use crate::acl::{ReservedDocClass, classify_reserved_doc};
 use crate::events::{EventBusPublisher, InvalidationHintV1, InvalidationPublisher};
 
+mod reconcile;
+use reconcile::{reconcile_editable_sequence, set_children_array, update_block_in_place};
+
 pub fn is_reserved_doc_id(workspace_id: &str, doc_id: &str) -> bool {
   !matches!(classify_reserved_doc(workspace_id, doc_id), ReservedDocClass::Ordinary)
 }
@@ -1459,145 +1462,6 @@ fn replace_ytext_in_place(
     map.insert(key.to_owned(), ytext).map_err(y_err)?;
   }
   Ok(())
-}
-fn update_block_in_place(
-  doc: &y_octo::Doc,
-  blocks: &mut y_octo::Map,
-  block_id: &str,
-  md: &MarkdownBlock,
-) -> Result<(), DomainError> {
-  if extract_editable_md_block(blocks, block_id, 0, &mut HashSet::new()).as_ref() == Some(md) {
-    return Ok(());
-  }
-  let Some(y_octo::Value::Map(mut m)) = blocks.get(block_id) else {
-    return Ok(());
-  };
-  match md {
-    MarkdownBlock::Paragraph(kind, text) => {
-      if map_str(&m, "prop:type").as_deref() != Some(*kind) {
-        set_str(&mut m, "prop:type", *kind)?;
-      }
-      replace_ytext_in_place(doc, &mut m, "prop:text", text)?;
-    }
-    MarkdownBlock::List(kind, checked, text, children) => {
-      if map_str(&m, "prop:type").as_deref() != Some(*kind) {
-        set_str(&mut m, "prop:type", *kind)?;
-      }
-      if *kind == "todo" && map_bool(&m, "prop:checked") != checked.unwrap_or(false) {
-        m.insert("prop:checked".to_owned(), y_octo::Any::from(checked.unwrap_or(false)))
-          .map_err(y_err)?;
-      }
-      replace_ytext_in_place(doc, &mut m, "prop:text", text)?;
-      let old_cids = array_child_ids(&m);
-      let new_cids = reconcile_editable_sequence(doc, blocks, &old_cids, children)?;
-      if old_cids != new_cids {
-        set_children_array(doc, &mut m, &new_cids)?;
-      }
-    }
-    MarkdownBlock::Code(language, text) => {
-      if map_str(&m, "prop:language").as_deref() != Some(language.as_str()) {
-        set_str(&mut m, "prop:language", language.clone())?;
-      }
-      replace_ytext_in_place(doc, &mut m, "prop:text", text)?;
-    }
-    MarkdownBlock::Divider => {}
-    MarkdownBlock::Image(caption, _) => {
-      if map_str(&m, "prop:caption").as_deref() != Some(caption.as_str()) {
-        set_str(&mut m, "prop:caption", caption.clone())?;
-      }
-    }
-  }
-  Ok(())
-}
-fn remove_editable_subtree(blocks: &mut y_octo::Map, block_id: &str, depth: usize, visited: &mut HashSet<String>) {
-  if depth > 64 || !visited.insert(block_id.to_owned()) {
-    return;
-  }
-  if let Some(y_octo::Value::Map(m)) = blocks.get(block_id) {
-    for cid in array_child_ids(&m) {
-      remove_editable_subtree(blocks, &cid, depth + 1, visited);
-    }
-  }
-  blocks.remove(block_id);
-}
-fn set_children_array(doc: &y_octo::Doc, parent: &mut y_octo::Map, new_ids: &[String]) -> Result<(), DomainError> {
-  let mut arr = match parent.get("sys:children") {
-    Some(y_octo::Value::Array(mut a)) => {
-      if !a.is_empty() {
-        a.remove(0, a.len()).map_err(y_err)?;
-      }
-      a
-    }
-    _ => {
-      parent
-        .insert("sys:children".to_owned(), doc.create_array().map_err(y_err)?)
-        .map_err(y_err)?;
-      let Some(y_octo::Value::Array(a)) = parent.get("sys:children") else {
-        return Ok(());
-      };
-      a
-    }
-  };
-  for id in new_ids {
-    arr.insert(arr.len(), y_octo::Any::String(id.clone())).map_err(y_err)?;
-  }
-  Ok(())
-}
-fn reconcile_editable_sequence(
-  doc: &y_octo::Doc,
-  blocks: &mut y_octo::Map,
-  old_ids: &[String],
-  new_blocks: &[MarkdownBlock],
-) -> Result<Vec<String>, DomainError> {
-  let mut used_old = vec![false; old_ids.len()];
-  let mut assigned: Vec<Option<String>> = vec![None; new_blocks.len()];
-  let mut exact_index: HashMap<MarkdownBlock, VecDeque<(usize, String)>> = HashMap::with_capacity(old_ids.len());
-  for (oi, oid) in old_ids.iter().enumerate() {
-    if let Some(md) = extract_editable_md_block(blocks, oid, 0, &mut HashSet::new()) {
-      exact_index.entry(md).or_default().push_back((oi, oid.clone()));
-    }
-  }
-  for (ni, md) in new_blocks.iter().enumerate() {
-    if let Some(q) = exact_index.get_mut(md)
-      && let Some((oi, oid)) = q.pop_front()
-    {
-      used_old[oi] = true;
-      assigned[ni] = Some(oid);
-    }
-  }
-  let mut flavour_index: HashMap<String, VecDeque<(usize, String)>> = HashMap::new();
-  for (oi, oid) in old_ids.iter().enumerate() {
-    if !used_old[oi]
-      && let Some(y_octo::Value::Map(m)) = blocks.get(oid)
-      && let Some(flavour) = map_str(&m, "sys:flavour")
-    {
-      flavour_index.entry(flavour).or_default().push_back((oi, oid.clone()));
-    }
-  }
-  for (ni, md) in new_blocks.iter().enumerate() {
-    if assigned[ni].is_none()
-      && let Some(q) = flavour_index.get_mut(md.flavour())
-      && let Some((oi, oid)) = q.pop_front()
-    {
-      used_old[oi] = true;
-      update_block_in_place(doc, blocks, &oid, md)?;
-      assigned[ni] = Some(oid);
-    }
-  }
-  let mut result = Vec::with_capacity(new_blocks.len());
-  for (ni, md) in new_blocks.iter().enumerate() {
-    result.push(match assigned[ni].take() {
-      Some(oid) => oid,
-      None => create_block_from_md(doc, blocks, md)?,
-    });
-  }
-  let mut rm_visited = HashSet::new();
-  for (oi, oid) in old_ids.iter().enumerate() {
-    if !used_old[oi] {
-      remove_editable_subtree(blocks, oid, 0, &mut rm_visited);
-    }
-  }
-  Ok(result)
 }
 fn mutate_doc_title_delta(merged_existing: &[u8], new_title: &str) -> Result<Vec<u8>, DomainError> {
   let before_sv = y_octo::encode_state_vector_from_update_v1(merged_existing).map_err(int_err("encode doc sv"))?;

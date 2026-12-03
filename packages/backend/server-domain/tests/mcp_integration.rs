@@ -670,16 +670,55 @@ fn mcp_concurrent_rotation_revoke_in_place_yjs_deltas_and_reserved_doc_guards() 
       .unwrap();
     assert_eq!(esc_upds, 0, "escaped text paragraph roundtrip must produce 0 updates");
 
-    // Round 5 (D3-R6): O(N) 2,000-item list rewrite finishes < 500ms and size guard rejects >1 MiB.
+    // Round 5 (D3-R6): a 2,000-item list rewrite reuses every list block in place and the size guard rejects >1 MiB.
+    // The unit tests of `mcp::reconcile` gate the O(N) work with deterministic counters, not a wall clock.
     let old_2k: String = (0..2000).map(|i| format!("- Old {i}")).collect::<Vec<_>>().join("\n");
     let new_2k: String = (0..2000).map(|i| format!("- New {i}")).collect::<Vec<_>>().join("\n");
     let perf_doc = svc.create_document(&ws1, "Perf 2k", &old_2k, &user_id, None).await.expect("create 2k doc");
-    let t0 = std::time::Instant::now();
+    let load_note_child_ids = async |doc_id: &str| -> Vec<String> {
+      let snap: Vec<u8> = sqlx::query_scalar("SELECT blob FROM snapshots WHERE workspace_id = $1 AND guid = $2")
+        .bind(&ws1)
+        .bind(doc_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("load 2k snapshot");
+      let upds: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT blob FROM updates WHERE workspace_id = $1 AND guid = $2 ORDER BY created_at ASC")
+          .bind(&ws1)
+          .bind(doc_id)
+          .fetch_all(db.pool())
+          .await
+          .expect("load 2k updates");
+      let mut parts = vec![snap];
+      parts.extend(upds);
+      let doc = y_octo::Doc::try_from_binary_v1(y_octo::merge_updates_v1(&parts).unwrap().encode_v1().unwrap()).unwrap();
+      let blocks = doc.get_or_create_map("blocks").unwrap();
+      let Some(y_octo::Value::Map(note)) = blocks.get("note:0") else {
+        panic!("2k doc has no note:0");
+      };
+      let Some(y_octo::Value::Array(children)) = note.get("sys:children") else {
+        panic!("2k note has no children");
+      };
+      (0..children.len())
+        .map(|i| match children.get(i) {
+          Some(y_octo::Value::Any(y_octo::Any::String(id))) => id,
+          other => panic!("unexpected child {other:?}"),
+        })
+        .collect()
+    };
+    let ids_before = load_note_child_ids(&perf_doc).await;
+    assert_eq!(ids_before.len(), 2000);
     svc.update_document(&ws1, &perf_doc, &new_2k, &user_id).await.expect("update 2k doc");
-    let elapsed = t0.elapsed();
-    assert!(elapsed < std::time::Duration::from_millis(500), "2k rewrite took {elapsed:?} >= 500ms");
+    assert_eq!(
+      load_note_child_ids(&perf_doc).await,
+      ids_before,
+      "2k rewrite must update the 2,000 list blocks in place, not recreate them"
+    );
     let perf_md = svc.read_document_markdown(&ws1, &perf_doc).await.unwrap().unwrap();
-    assert!(perf_md.contains("- New 0") && perf_md.contains("- New 1999") && !perf_md.contains("- Old 0"));
+    let perf_items: Vec<&str> = perf_md.lines().filter(|l| l.starts_with("- ")).collect();
+    let expected_items: Vec<String> = (0..2000).map(|i| format!("- New {i}")).collect();
+    assert_eq!(perf_items, expected_items, "2k rewrite must keep all items in order");
+    assert!(!perf_md.contains("- Old"));
     let oversized = "a".repeat(1_048_577);
     assert!(matches!(
       svc.update_document(&ws1, &perf_doc, &oversized, &user_id).await,
