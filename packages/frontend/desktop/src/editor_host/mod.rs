@@ -636,6 +636,21 @@ impl DesktopEditorHost {
         self.pane_editors.get(&pane_id).map(|m| m.entity.clone())
     }
 
+    /// Heading at the reading position of the Page editor of `pane_id` while it shows
+    /// `doc_id`. `None` means the document title, above the first heading.
+    pub(crate) fn active_outline_heading<'a>(
+        &self,
+        pane_id: PaneId,
+        doc_id: &str,
+        cx: &'a ui::App,
+    ) -> Option<&'a str> {
+        let mounted = self.pane_editors.get(&pane_id)?;
+        if mounted.doc_id != doc_id {
+            return None;
+        }
+        mounted.entity.read(cx).active_outline_heading()
+    }
+
     /// Return the mounted `Entity<PlaygroundView>` for `PeekView`, if any.
     pub fn peek_entity(&self) -> Option<Entity<PlaygroundView>> {
         self.peek_editor.as_ref().map(|m| m.entity.clone())

@@ -23,6 +23,7 @@ mod layout_cache;
 mod media_picker;
 mod options;
 pub mod overlays;
+mod page_outline;
 mod page_scroll;
 pub mod room_client;
 
@@ -160,6 +161,8 @@ pub struct PlaygroundView {
     table_axis_ids: HashMap<String, String>,
     pub(crate) editor_focus: ui::FocusHandle,
     pub(crate) reading_anchor: Option<(String, f32)>,
+    /// Outline entry that the last outline reveal scrolled to.
+    pub(crate) outline_pin: Option<page_outline::OutlinePin>,
     pub(crate) state: DocState,
     pub(crate) room: Option<RoomRuntime>,
     pub(crate) page_id: Option<String>,
@@ -353,6 +356,7 @@ impl PlaygroundView {
             table_axis_ids: HashMap::new(),
             editor_focus: cx.focus_handle(),
             reading_anchor: None,
+            outline_pin: None,
             page_id: None,
             snapshot: None,
             page_titles: BTreeMap::new(),
@@ -783,14 +787,14 @@ pub(crate) mod tests {
         WindowBounds, WindowHandle, WindowOptions, audit_frame_snapshot,
     };
 
-    struct Session {
+    pub(crate) struct Session {
         platform: Rc<HeadlessPlatform>,
         app: ApplicationHandle,
         window: WindowHandle<PlaygroundView>,
         headless: HeadlessWindow,
     }
 
-    fn open(width: u32, height: u32, options: PlaygroundOptions) -> Session {
+    pub(crate) fn open(width: u32, height: u32, options: PlaygroundOptions) -> Session {
         let platform = HeadlessPlatform::new(width, height, 1.0);
         let handle_cell: Rc<RefCell<Option<WindowHandle<PlaygroundView>>>> =
             Rc::new(RefCell::new(None));
@@ -827,7 +831,7 @@ pub(crate) mod tests {
 
     impl Session {
         /// Draw a frame through the real `Window::draw()` and read it back.
-        fn frame(&self) -> (FrameSnapshot, image::RgbaImage) {
+        pub(crate) fn frame(&self) -> (FrameSnapshot, image::RgbaImage) {
             self.headless.request_frame();
             self.app.update(|cx| {
                 self.window
@@ -840,7 +844,7 @@ pub(crate) mod tests {
             })
         }
 
-        fn view<R>(
+        pub(crate) fn view<R>(
             &self,
             f: impl FnOnce(&mut PlaygroundView, &mut Context<PlaygroundView>) -> R,
         ) -> R {

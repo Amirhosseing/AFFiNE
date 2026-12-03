@@ -138,6 +138,7 @@ impl PlaygroundView {
         self.reveal_caret(effective_viewport_height, reveal_margin);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
         self.tick_edge_auto_scroll(&layout, now_ms, window);
+        self.settle_outline_pin();
         if self.database_readonly && !self.database_readonly_toast_shown {
             let vis_top = self.scroll_y;
             let vis_bot = self.scroll_y + effective_viewport_height;

@@ -4,11 +4,12 @@ use std::rc::Rc;
 
 use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
-    App, BoxShadow, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, ViewElement, Window, div, hsla,
-    px,
+    App, BoxShadow, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, ViewElement,
+    Window, div, hsla, prelude::FluentBuilder as _, px,
 };
 use ui_kit::VirtualList;
+use ui_tokens::ThemeMode;
 
 use crate::{
     DesktopFlexExt, DesktopPalette,
@@ -18,13 +19,18 @@ use crate::{
 };
 
 const ROW_HEIGHT: f32 = 24.0;
+/// Space of one tick while all ticks fit (`flex: 1 1 16px` in Web).
 const TICK_HEIGHT: f32 = 16.0;
+/// Smallest tick space: ticks shrink to their own height before the rail clips them.
+const TICK_MIN_HEIGHT: f32 = 2.0;
 const PANEL_PADDING: f32 = 8.0;
 const PANEL_WIDTH: f32 = 200.0;
 /// Rows mounted above and below the visible part of the heading list.
 const OVERSCAN_ROWS: f32 = 2.0;
-/// Width of the tick column, equal to the widest tick.
+/// Width of the tick column, equal to the active tick.
 const RAIL_WIDTH: f32 = 24.0;
+/// Width of a tick that is not active.
+const TICK_WIDTH: f32 = 20.0;
 /// Distance from the pane edge to the tick column (`right: 22px` in Web).
 const RAIL_INSET: f32 = 22.0;
 /// Distance from the top of the pane body to the rail (`top: 256px - 52px` in Web).
@@ -120,9 +126,45 @@ impl RenderOnce for OutlineRail {
                 })
             }
         };
+        // Like BlockSuite's outline viewer, a page without headings shows no rail, even with
+        // a title.
         if headings.is_empty() {
             return ui::Empty.into_any_element();
         }
+        let shell = self.shell.read(app);
+        // A titled page lists its title first, as the root entry.
+        let title = shell.state.store.get_doc(&self.doc).and_then(|entry| {
+            let text = entry.meta.title.trim();
+            let root = entry.snapshot.root.as_ref()?;
+            (!text.is_empty()).then(|| (root.id.clone(), SharedString::from(text.to_owned())))
+        });
+        let first_heading = usize::from(title.is_some());
+        let count = first_heading + headings.len();
+        let active = match shell
+            .editor_host()
+            .active_outline_heading(self.pane, &self.doc, app)
+        {
+            None => title.is_some().then_some(0),
+            Some(id) => headings
+                .iter()
+                .position(|heading| heading.block_id == id)
+                .map(|index| first_heading + index),
+        };
+        let colors = RailColors::new(shell.state.theme);
+
+        let list = VirtualList::fixed(count, ROW_HEIGHT);
+        let list_height = list
+            .total_height()
+            .min(self.height - 2.0 * PANEL_PADDING - 2.0);
+        let max_scroll = list.total_height() - list_height;
+        let scroll = window.use_keyed_state(
+            ElementId::NamedInteger(
+                SharedString::new_static("desktop.outline.rail.scroll"),
+                ui::hash(&(&self.workspace, self.pane, &self.doc)),
+            ),
+            app,
+            |_, _| 0.0_f32,
+        );
         let key = format!(
             "desktop.outline.rail.{}/{}/{}",
             self.workspace, self.pane, self.doc
@@ -136,7 +178,19 @@ impl RenderOnce for OutlineRail {
             .snapshot(format_args!("desktop.outline.rail.{}", self.pane), None)
             .flex()
             .items_start();
+        // Opening the panel centers the active entry in the list, as `scrollIntoView` does in
+        // Web. While the panel stays open, only the wheel moves the list.
+        let reveal = active.map(|index| (index as f32 + 0.5) * ROW_HEIGHT - list_height / 2.0);
+        let reveal_scroll = scroll.clone();
         rail.interactivity().on_hover(move |inside, _, app| {
+            if *inside
+                && !*hovered.read(app)
+                && let Some(reveal) = reveal
+            {
+                reveal_scroll.update(app, |offset, _| {
+                    *offset = ScrollAxis::new(reveal, max_scroll).offset;
+                });
+            }
             hovered.update(app, |hovered, cx| {
                 *hovered = *inside;
                 cx.notify();
@@ -168,19 +222,6 @@ impl RenderOnce for OutlineRail {
                     .collect(),
                 );
 
-            let list = VirtualList::fixed(headings.len(), ROW_HEIGHT);
-            let list_height = list
-                .total_height()
-                .min(self.height - 2.0 * PANEL_PADDING - 2.0);
-            let max_scroll = list.total_height() - list_height;
-            let scroll = window.use_keyed_state(
-                ElementId::NamedInteger(
-                    SharedString::new_static("desktop.outline.rail.scroll"),
-                    ui::hash(&(&self.workspace, self.pane, &self.doc)),
-                ),
-                app,
-                |_, _| 0.0_f32,
-            );
             let stored_offset = *scroll.read(app);
             let offset = ScrollAxis::new(stored_offset, max_scroll).offset;
             if offset != stored_offset {
@@ -193,12 +234,26 @@ impl RenderOnce for OutlineRail {
                 .flex()
                 .flex_col()
                 .w_full();
-            for heading in &headings[slice.visible_range] {
+            for index in slice.visible_range {
+                let (block, target, text, indent) = match (index.checked_sub(first_heading), &title)
+                {
+                    (None, Some((root, text))) => (root.clone(), None, text.clone(), 0),
+                    (None, None) => continue,
+                    (Some(heading), _) => {
+                        let heading = &headings[heading];
+                        (
+                            heading.block_id.clone(),
+                            Some(heading.block_id.clone()),
+                            SharedString::from(heading.text.clone()),
+                            heading.level.saturating_sub(1),
+                        )
+                    }
+                };
+                let is_active = active == Some(index);
                 let shell = self.shell.clone();
                 let workspace = self.workspace.clone();
                 let doc = self.doc.clone();
                 let pane = self.pane;
-                let block = heading.block_id.clone();
                 let mut row = super::button(
                     ElementId::NamedInteger(
                         SharedString::new_static("outline-rail-heading"),
@@ -212,11 +267,14 @@ impl RenderOnce for OutlineRail {
                     ui::snap_id!("desktop.outline.rail.heading.{pane}.{block}"),
                     None,
                 )
+                .snapshot_focused(is_active)
                 .h(px(ROW_HEIGHT))
                 .min_h(px(ROW_HEIGHT))
                 .w_full()
-                .pl(px(6.0 + 10.0 * f32::from(heading.level.saturating_sub(1))))
-                .child(div().min_w_0().truncate().child(heading.text.clone()))
+                .pl(px(6.0 + 10.0 * f32::from(indent)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(is_active, |row| row.text_color(colors.active_text))
+                .child(div().min_w_0().truncate().child(text))
                 .on_click(move |_, _, app| {
                     shell.update(app, |shell, cx| {
                         if shell.state.store.active_workspace().id != workspace {
@@ -232,7 +290,7 @@ impl RenderOnce for OutlineRail {
                         if let Some(editor) = shell.editor_host().pane_entity(pane) {
                             shell.state.split.focus_pane(index);
                             editor.update(cx, |view, cx| {
-                                view.reveal_linked_block(block.clone(), cx);
+                                view.reveal_outline_heading(target.clone(), cx);
                             });
                             cx.notify();
                         }
@@ -268,17 +326,23 @@ impl RenderOnce for OutlineRail {
         } else {
             let mut ticks = div().w(px(RAIL_WIDTH)).flex().flex_col();
             ticks.style().align_items = Some(ui::AlignItems::FlexEnd);
-            let tick_limit = (self.height / TICK_HEIGHT).floor().clamp(1.0, 16.0) as usize;
-            ticks.children(headings.iter().take(tick_limit).map(|heading| {
-                let width = 24.0 - 4.0 * f32::from(heading.level.clamp(1, 3) - 1);
-                div().h(px(TICK_HEIGHT)).flex().items_center().child(
-                    div()
-                        .w(px(width))
-                        .h(px(2.0))
-                        .rounded(px(1.0))
-                        .bg(palette.text_muted)
-                        .opacity(0.35),
-                )
+            let (pitch, shown) = tick_layout(count, self.height);
+            let pane = self.pane;
+            ticks.children((0..shown).map(|index| {
+                let is_active = active == Some(index);
+                let tick = div()
+                    .w(px(if is_active { RAIL_WIDTH } else { TICK_WIDTH }))
+                    .h(px(2.0))
+                    .rounded(px(1.0))
+                    .bg(if is_active {
+                        colors.active_tick
+                    } else {
+                        colors.tick
+                    })
+                    .when(is_active, |tick| {
+                        tick.snapshot(ui::snap_id!("desktop.outline.rail.tick.{pane}"), None)
+                    });
+                div().h(px(pitch)).flex().items_center().child(tick)
             }))
         };
 
@@ -288,5 +352,418 @@ impl RenderOnce for OutlineRail {
             .right(px(RAIL_INSET))
             .child(rail.child(content))
             .into_any_element()
+    }
+}
+
+/// Space of each tick and the number of ticks that fit in `height`. Ticks keep 16 px each
+/// while they fit, then shrink alike down to their own 2 px height, and the rail clips the
+/// rest, as the `flex: 1 1 16px` ticks do in Web.
+fn tick_layout(count: usize, height: f32) -> (f32, usize) {
+    let pitch = (height / count as f32).clamp(TICK_MIN_HEIGHT, TICK_HEIGHT);
+    (pitch, ((height / pitch).floor() as usize).min(count))
+}
+
+const TICK_TOKEN: &str = "--affine-black-10";
+const ACTIVE_TEXT_TOKEN: &str = "--affine-v2-text-emphasis";
+
+/// Theme colors of the rail that the desktop palette does not carry.
+#[derive(Clone, Copy)]
+struct RailColors {
+    /// `--affine-black-10`
+    tick: Hsla,
+    /// `--affine-text-primary-color`
+    active_tick: Hsla,
+    /// `text/emphasis`, the color of the active entry in the panel.
+    active_text: Hsla,
+}
+
+impl RailColors {
+    fn new(mode: ThemeMode) -> Self {
+        let tokens = crate::theme_tokens_for(mode);
+        let color = |name, fallback| crate::rgba_to_hsla(tokens.color(name).unwrap_or(fallback));
+        Self {
+            tick: color(TICK_TOKEN, tokens.border),
+            active_tick: crate::rgba_to_hsla(tokens.text_primary),
+            active_text: color(ACTIVE_TEXT_TOKEN, tokens.text_emphasis),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![cfg(not(target_family = "wasm"))]
+    use affine_store::directory::DocMode;
+    use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
+    use ui::{
+        AppContext, Application, ApplicationHandle, Bounds, Context, HeadlessPlatform,
+        HeadlessWindow, PlatformInput, Window, WindowBounds, WindowHandle, WindowOptions, point,
+        px, size,
+    };
+    use ui_tokens::ThemeMode;
+
+    use super::{ACTIVE_TEXT_TOKEN, TICK_HEIGHT, TICK_TOKEN, tick_layout};
+    use crate::{DesktopAppState, DesktopShellView, register_desktop_fonts, split_view::PaneId};
+
+    const HEIGHT: f32 = 800.0;
+
+    struct Shell {
+        app: ApplicationHandle,
+        handle: WindowHandle<DesktopShellView>,
+        window: HeadlessWindow,
+    }
+
+    impl Shell {
+        fn new(width: u32, state: DesktopAppState) -> Self {
+            let platform = HeadlessPlatform::new(width, HEIGHT as u32, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+            let handle = app.update(|cx| {
+                register_desktop_fonts(cx).unwrap();
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(width as f32), px(HEIGHT)),
+                        ))),
+                        ..WindowOptions::default()
+                    },
+                    |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+                )
+                .unwrap()
+            });
+            let window = platform.windows().into_iter().next().unwrap();
+            window.request_frame();
+            Self {
+                app,
+                handle,
+                window,
+            }
+        }
+
+        fn update<T>(
+            &self,
+            f: impl FnOnce(&mut DesktopShellView, &mut Window, &mut Context<DesktopShellView>) -> T,
+        ) -> T {
+            self.app.update(|cx| self.handle.update(cx, f).unwrap())
+        }
+
+        fn element(&self, id: &str) -> Option<ui::DebugElementSnapshot> {
+            self.update(|_, window, _| window.frame_snapshot().elements.get(id).cloned())
+        }
+
+        fn center(&self, id: &str) -> (f32, f32) {
+            let b = self.element(id).unwrap_or_else(|| panic!("{id}")).bounds;
+            (b.x + b.width / 2.0, b.y + b.height / 2.0)
+        }
+
+        fn click(&self, id: &str) {
+            let (x, y) = self.center(id);
+            self.window.simulate_click(point(px(x), px(y)));
+            self.window.request_frame();
+        }
+
+        fn hover(&self, x: f32, y: f32) {
+            self.window
+                .dispatch_input(PlatformInput::MouseMove(ui::MouseMoveEvent {
+                    position: point(px(x), px(y)),
+                    ..Default::default()
+                }));
+            self.window.request_frame();
+        }
+
+        fn scroll(&self, x: f32, y: f32, delta: f32) {
+            self.window
+                .dispatch_input(PlatformInput::Scroll(ui::ScrollEvent {
+                    position: point(px(x), px(y)),
+                    delta: ui::ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                    modifiers: ui::Modifiers::default(),
+                    touch_phase: ui::TouchPhase::Moved,
+                    source: ui::ScrollSource::Pointer,
+                }));
+            self.window.request_frame();
+        }
+
+        /// Scrolls the page of the pane at `index`, left of its outline rail.
+        fn scroll_page(&self, index: usize, delta: f32) {
+            let pane = self
+                .element(&format!("desktop.pane.{index}"))
+                .unwrap()
+                .bounds;
+            self.scroll(pane.x + pane.width / 3.0, pane.y + 400.0, delta);
+        }
+
+        fn active_heading(&self, pane: PaneId, doc: &str) -> Option<String> {
+            self.update(|shell, _, cx| {
+                shell
+                    .editor_host()
+                    .active_outline_heading(pane, doc, cx)
+                    .map(str::to_owned)
+            })
+        }
+
+        /// Index of the 24 x 2 px active tick in the collapsed rail of `pane`.
+        fn active_tick(&self, pane: PaneId, count: usize) -> Option<usize> {
+            let tick = self.element(&format!("desktop.outline.rail.tick.{pane}"))?;
+            assert_eq!((tick.bounds.width, tick.bounds.height), (24.0, 2.0));
+            let rail = self
+                .element(&format!("desktop.outline.rail.{pane}"))
+                .unwrap()
+                .bounds;
+            let (pitch, _) = tick_layout(count, rail.height.max(TICK_HEIGHT));
+            Some(((tick.bounds.y - rail.y) / pitch) as usize)
+        }
+
+        fn focused_rows(&self, pane: PaneId) -> Vec<String> {
+            let prefix = format!("desktop.outline.rail.heading.{pane}.");
+            self.update(|_, window, _| {
+                let mut rows: Vec<String> = window
+                    .frame_snapshot()
+                    .elements
+                    .iter()
+                    .filter(|(id, row)| row.focused && id.starts_with(&prefix))
+                    .map(|(id, _)| id[prefix.len()..].to_owned())
+                    .collect();
+                rows.sort();
+                rows
+            })
+        }
+    }
+
+    /// Creates a page with `lines` intro paragraphs, then `sections` H2 headings
+    /// `<doc>-h<i>`, each followed by `lines` paragraphs.
+    fn add_sections(
+        state: &mut DesktopAppState,
+        title: &str,
+        sections: usize,
+        lines: usize,
+    ) -> (String, Vec<String>) {
+        let doc = state.store.create_doc(title, DocMode::Page, None, 10);
+        let entry = state.store.docs.get_mut(&doc).unwrap();
+        let ids: Vec<String> = (0..sections).map(|i| format!("{doc}-h{i}")).collect();
+        let paragraphs = |owner: &str| -> Vec<_> {
+            (0..lines)
+                .map(|line| {
+                    (
+                        format!("{owner}-p{line}"),
+                        ParagraphType::Text,
+                        format!("Line {line} of {owner}."),
+                    )
+                })
+                .collect()
+        };
+        let mut blocks = paragraphs(&format!("{doc}-intro"));
+        for (i, id) in ids.iter().enumerate() {
+            blocks.push((id.clone(), ParagraphType::H2, format!("Section {i}")));
+            blocks.extend(paragraphs(id));
+        }
+        entry
+            .session
+            .structural_edit(100, |page| {
+                for (now, (id, paragraph_type, text)) in (101..).zip(blocks) {
+                    page.add_block(
+                        id,
+                        BlockSpec::Paragraph {
+                            paragraph_type,
+                            text,
+                        },
+                        Some(&entry.note_id),
+                        None,
+                        now,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        entry.snapshot = entry.session.read_page_snapshot().unwrap();
+        entry.revision = entry.session.revision();
+        (doc, ids)
+    }
+
+    fn root_id(state: &DesktopAppState, doc: &str) -> String {
+        state.store.docs[doc]
+            .snapshot
+            .root
+            .as_ref()
+            .unwrap()
+            .id
+            .clone()
+    }
+
+    #[test]
+    fn rail_color_tokens_exist_in_both_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tokens = crate::theme_tokens_for(mode);
+            for name in [TICK_TOKEN, ACTIVE_TEXT_TOKEN] {
+                assert!(tokens.color(name).is_some(), "{name} in {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tick_layout_keeps_16_pixel_ticks_then_shrinks_them_to_2_pixels_and_clips() {
+        for (count, height, expected) in [
+            (4, 400.0, (16.0, 4)),
+            (25, 400.0, (16.0, 25)),
+            (50, 400.0, (8.0, 50)),
+            (512, 400.0, (2.0, 200)),
+        ] {
+            assert_eq!(tick_layout(count, height), expected, "{count} ticks");
+        }
+    }
+
+    #[test]
+    fn split_panes_of_one_page_track_their_own_active_heading() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+        let (doc, ids) = add_sections(&mut state, "Outline", 8, 30);
+        state.open_doc_in_active_pane(&doc);
+        state.open_doc_in_split(&doc);
+        let panes: Vec<PaneId> = state.split.panes.iter().map(|pane| pane.id).collect();
+        assert_eq!(panes.len(), 2);
+        let app = Shell::new(2200, state);
+        let count = ids.len() + 1;
+        for pane in &panes {
+            assert_eq!(
+                app.active_heading(*pane, &doc),
+                None,
+                "pane {pane} at the top"
+            );
+            assert_eq!(
+                app.active_tick(*pane, count),
+                Some(0),
+                "title tick of {pane}"
+            );
+        }
+
+        app.scroll_page(0, -3000.0);
+        let left = app.active_heading(panes[0], &doc).expect("left heading");
+        let left_index = ids.iter().position(|id| *id == left).unwrap();
+        assert!(left_index > 0, "{left}");
+        assert_eq!(app.active_tick(panes[0], count), Some(left_index + 1));
+        assert_eq!(app.active_heading(panes[1], &doc), None);
+        assert_eq!(app.active_tick(panes[1], count), Some(0));
+
+        app.scroll_page(1, -1200.0);
+        let right = app.active_heading(panes[1], &doc).expect("right heading");
+        assert_ne!(right, left);
+        let right_index = ids.iter().position(|id| *id == right).unwrap();
+        assert_eq!(app.active_tick(panes[1], count), Some(right_index + 1));
+        assert_eq!(app.active_heading(panes[0], &doc), Some(left));
+    }
+
+    #[test]
+    fn outline_rows_reveal_their_heading_or_the_page_top_and_mark_it_active() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+        let (doc, ids) = add_sections(&mut state, "Outline", 6, 30);
+        state.open_doc_in_active_pane(&doc);
+        let root = root_id(&state, &doc);
+        let pane = state.split.active().id;
+        let app = Shell::new(1280, state);
+        let row = |id: &str| format!("desktop.outline.rail.heading.{pane}.{id}");
+        let (x, y) = app.center(&format!("desktop.outline.rail.{pane}"));
+        app.hover(x, y);
+        assert_eq!(app.focused_rows(pane), vec![root.clone()]);
+
+        app.click(&row(&ids[4]));
+        assert_eq!(
+            app.active_heading(pane, &doc).as_deref(),
+            Some(ids[4].as_str())
+        );
+        assert_eq!(app.focused_rows(pane), vec![ids[4].clone()]);
+        assert!(app.element(&format!("page.block.{}", ids[4])).is_some());
+
+        app.click(&row(&root));
+        assert_eq!(app.active_heading(pane, &doc), None);
+        assert_eq!(app.focused_rows(pane), vec![root]);
+        assert!(app.element("page.title_block").is_some());
+    }
+
+    #[test]
+    fn opening_the_panel_centers_the_active_row_and_the_wheel_moves_it_freely() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+        let (doc, ids) = add_sections(&mut state, "Outline", 60, 2);
+        state.open_doc_in_active_pane(&doc);
+        let pane = state.split.active().id;
+        let app = Shell::new(1280, state);
+        app.scroll_page(0, -1.0e6);
+        let active = app.active_heading(pane, &doc).expect("heading at the end");
+        let row = format!("desktop.outline.rail.heading.{pane}.{active}");
+        assert!(app.element(&row).is_none());
+
+        let (x, y) = app.center(&format!("desktop.outline.rail.{pane}"));
+        app.hover(x, y);
+        let panel = app
+            .element(&format!("desktop.outline.rail.panel.{pane}"))
+            .unwrap()
+            .bounds;
+        let shown = app
+            .element(&row)
+            .expect("active row in the open panel")
+            .bounds;
+        assert!(shown.y >= panel.y && shown.y + shown.height <= panel.y + panel.height);
+        assert_eq!(app.focused_rows(pane), vec![active.clone()]);
+
+        // The wheel scrolls the open list away from the active row and the list stays there.
+        let (px_, py_) = (panel.x + panel.width / 2.0, panel.y + panel.height / 2.0);
+        app.scroll(px_, py_, 1.0e6);
+        let first = format!("desktop.outline.rail.heading.{pane}.{}", ids[0]);
+        assert!(app.element(&first).is_some());
+        assert!(app.element(&row).is_none());
+        app.hover(px_, py_ + 1.0);
+        assert!(
+            app.element(&row).is_none(),
+            "an open panel keeps its scroll"
+        );
+    }
+
+    #[test]
+    fn outline_rail_needs_a_heading_and_lists_a_nonempty_title_first() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+        let (titled, titled_ids) = add_sections(&mut state, "Outline", 3, 30);
+        let (untitled, untitled_ids) = add_sections(&mut state, "", 3, 30);
+        let (bare, _) = add_sections(&mut state, "Only a title", 0, 4);
+        assert_eq!(state.store.docs[&untitled].meta.title, "");
+        let titled_rows = [vec![root_id(&state, &titled)], titled_ids].concat();
+        let pane = state.split.active().id;
+        let app = Shell::new(1280, state);
+        let rail = format!("desktop.outline.rail.{pane}");
+        // Rows, ticks, and the tick of the page top for each page.
+        for (doc, rows, top_tick) in [
+            (&titled, titled_rows, Some(0)),
+            (&untitled, untitled_ids, None),
+            (&bare, Vec::new(), None),
+        ] {
+            app.update(|shell, _, cx| {
+                shell.state.open_doc_in_active_pane(doc);
+                cx.notify();
+            });
+            app.hover(1.0, 1.0);
+            assert_eq!(
+                app.element(&rail).is_some(),
+                !rows.is_empty(),
+                "rail of {doc}"
+            );
+            if rows.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                app.active_tick(pane, rows.len()),
+                top_tick,
+                "ticks of {doc}"
+            );
+            let (x, y) = app.center(&rail);
+            app.hover(x, y);
+            let prefix = format!("desktop.outline.rail.heading.{pane}.");
+            let shown: Vec<String> = app.update(|_, window, _| {
+                let snapshot = window.frame_snapshot();
+                let mut shown: Vec<_> = snapshot
+                    .elements
+                    .iter()
+                    .filter(|(id, _)| id.starts_with(&prefix))
+                    .map(|(id, row)| (row.bounds.y, id[prefix.len()..].to_owned()))
+                    .collect();
+                shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+                shown.into_iter().map(|(_, id)| id).collect()
+            });
+            assert_eq!(shown, rows, "rows of {doc}");
+        }
     }
 }

@@ -213,6 +213,7 @@ impl PlaygroundView {
         self.last_link_popup_caret = None;
         self.overlays.reset();
         self.reading_anchor = None;
+        self.outline_pin = None;
         self.flow = crate::block_flow::BlockFlow::new();
         self.flow.database_state.mobile_readonly = self.database_readonly;
         self.flow.database_state.clock_ms = self.local_calendar_now(cx).0;
