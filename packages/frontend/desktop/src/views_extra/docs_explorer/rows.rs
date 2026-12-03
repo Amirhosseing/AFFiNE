@@ -4,12 +4,12 @@ use ui::{
     SharedString, StatefulInteractiveElement, Styled, div, hsla, prelude::FluentBuilder as _, px,
     svg,
 };
-use ui_tokens::{ThemeMode, icons::MORE_HORIZONTAL};
+use ui_tokens::{ThemeMode, icons::MORE_VERTICAL};
 
 use super::{Controls, DocAction, Menu};
 use crate::{
     DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG,
-    doc_store::DesktopDocMeta,
+    doc_store::{DesktopDocMeta, DocViews},
     theme_color, theme_tokens_for,
     views_extra::{
         display_time, resolve_tag_color,
@@ -30,13 +30,13 @@ pub(super) fn doc_row(
     let store = &shell.state.store;
     let theme = shell.state.theme;
     let tag_color = |tag: &str| resolve_tag_color(tag, store, theme);
-    let tag_label = |tag: &str| store.tag_label(tag);
+    let views = store.views();
     let state = controls.state.read(app);
     let mut cards = keys.iter().filter_map(|key| {
         let doc = &store.get_doc(&key.id)?.meta;
         Some(doc_item(
             doc,
-            (&tag_label, &tag_color),
+            (&views, &tag_color),
             grid,
             (
                 state.selecting && writable,
@@ -79,7 +79,7 @@ pub(super) fn empty(label: &'static str, palette: DesktopPalette) -> Div {
 
 fn doc_item(
     doc: &DesktopDocMeta,
-    (tag_label, tag_color): (&impl Fn(&str) -> String, &impl Fn(&str) -> u32),
+    (views, tag_color): (&DocViews, &impl Fn(&str) -> u32),
     grid: bool,
     (selecting, selected): (bool, bool),
     palette: DesktopPalette,
@@ -128,9 +128,9 @@ fn doc_item(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(4.0))
         .cursor_pointer()
-        .hover(move |style| style.bg(palette.bg_pill))
+        .hover(move |style| style.bg(palette.hover_overlay))
         .group_hover(group, |mut style| {
             style.visibility = Some(ui::Visibility::Visible);
             style
@@ -138,7 +138,7 @@ fn doc_item(
         .on_click(controls.open_popup(move || Menu::Row(menu_id.clone())))
         .child(
             svg()
-                .data(MORE_HORIZONTAL.svg.as_bytes())
+                .data(MORE_VERTICAL.svg.as_bytes())
                 .size(px(18.0))
                 .text_color(palette.text_secondary),
         );
@@ -176,7 +176,7 @@ fn doc_item(
     let tags = div().flex().flex_wrap().gap(px(4.0)).min_w_0().children(
         doc.tags
             .iter()
-            .map(|tag| tag_chip(&tag_label(tag), tag_color(tag), palette)),
+            .map(|tag| tag_chip(views.tag_label(tag), tag_color(tag), palette)),
     );
     let timestamp = div()
         .flex_shrink(0.0)

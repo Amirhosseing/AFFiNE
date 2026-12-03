@@ -2,11 +2,12 @@ use std::{collections::HashMap, ops::Range};
 
 use blocksuite_editor::scroll::{ScrollAxis, dominant_axis_delta, wheel_delta};
 use ui::{
-    App, Context, CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle, InteractiveElement,
-    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, RenderOnce,
-    SharedString, Styled, ViewElement, Window, canvas, div, px,
+    App, BoxShadow, Context, CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
+    RenderOnce, SharedString, Styled, ViewElement, Window, canvas, div,
+    prelude::FluentBuilder as _, px,
 };
-use ui_tokens::ThemeMode;
+use ui_tokens::{Rgba, ThemeMode};
 
 use crate::{
     CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, DesktopFlexExt, PLUS_ICON_SVG,
@@ -14,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    APP_TABS_HEIGHT, DesktopPalette, DesktopShellView, button, icon_button,
+    APP_TABS_HEIGHT, ControlId, DesktopPalette, DesktopShellView, button, icon_button,
     interaction::{ResizeTarget, close_tab_button, resize_handle},
     sidebar_switch,
 };
@@ -211,6 +212,8 @@ const TAB_WIDTH: f32 = 200.0;
 const TAB_GAP: f32 = 4.0;
 const TAB_STRIDE: f32 = TAB_WIDTH + TAB_GAP;
 const TAB_OVERSCAN: usize = 2;
+/// The active tab ring lies outside the tab: the clipped label area keeps this margin for it.
+const TAB_RING: f32 = 1.0;
 
 struct TabFocus {
     index: usize,
@@ -387,7 +390,7 @@ fn render_tab_labels(
     let measure_state = state.clone();
     let measure = canvas(
         move |bounds, window, app| {
-            let width = f32::from(bounds.size.width);
+            let width = f32::from(bounds.size.width) - 2.0 * TAB_RING;
             if measure_state.read(app).measured != Some((content, width)) {
                 window.defer(app, move |_, app| {
                     measure_state.update(app, |stored, cx| {
@@ -409,8 +412,8 @@ fn render_tab_labels(
     div()
         .id("desktop.app_tabs.labels")
         .relative()
-        .w(px(content))
-        .h(px(26.0))
+        .w(px(content + 2.0 * TAB_RING))
+        .h(px(26.0 + 2.0 * TAB_RING))
         .min_w_0()
         .overflow_hidden()
         .on_scroll(move |event, _, app| {
@@ -453,6 +456,19 @@ fn app_tab_background(mode: ThemeMode, active: bool) -> ui::Hsla {
         .map_or_else(|| ui::rgb(fallback).into(), crate::rgba_to_hsla)
 }
 
+/// The `button/innerBlackBorder` ring around the active tab.
+fn app_tab_border(mode: ThemeMode) -> ui::Hsla {
+    let fallback = match mode {
+        ThemeMode::Light => Rgba::new(0, 0, 0, 26),
+        ThemeMode::Dark => Rgba::new(255, 255, 255, 13),
+    };
+    crate::theme_color(
+        crate::theme_tokens_for(mode),
+        "--affine-v2-button-innerBlackBorder",
+        fallback,
+    )
+}
+
 fn render_tab_range(
     shell: &DesktopShellView,
     range: Range<usize>,
@@ -467,6 +483,7 @@ fn render_tab_range(
     let pane_id = pane.id;
     let default_background = app_tab_background(shell.state.theme, false);
     let active_background = app_tab_background(shell.state.theme, true);
+    let active_border = app_tab_border(shell.state.theme);
     let mut labels = Vec::with_capacity(range.len());
     for (idx, tab) in pane.tabs[range.clone()].iter().enumerate() {
         let idx = range.start + idx;
@@ -474,7 +491,7 @@ fn render_tab_range(
         let Some(focus) = focus.get(&tab_id) else {
             continue;
         };
-        let title = std::iter::once(&tab.route)
+        let title: SharedString = std::iter::once(&tab.route)
             .chain(
                 shell
                     .state
@@ -485,12 +502,13 @@ fn render_tab_range(
             )
             .map(|route| shell.state.route_title(route))
             .collect::<Vec<_>>()
-            .join(" | ");
+            .join(" | ")
+            .into();
         let mut label = div()
             .track_focus(&focus.scope)
             .absolute()
-            .top(px(0.0))
-            .left(px(idx as f32 * TAB_STRIDE - scroll_x))
+            .top(px(TAB_RING))
+            .left(px(TAB_RING + idx as f32 * TAB_STRIDE - scroll_x))
             .flex()
             .items_center()
             .w(px(TAB_WIDTH))
@@ -501,9 +519,18 @@ fn render_tab_range(
             } else {
                 default_background
             })
+            .when(idx == pane.active_tab, |label| {
+                let ring =
+                    BoxShadow::new(px(0.0), px(0.0), active_border).spread_radius(px(TAB_RING));
+                label.shadow([ring].into_iter().collect())
+            })
             .child(
                 button(
-                    format!("desktop.app_tabs.tab.{idx}"),
+                    // The runtime identity follows the tab, the snapshot ID its position.
+                    ControlId::new(
+                        ("desktop.app_tabs.tab", tab_id),
+                        ui::snap_id!("desktop.app_tabs.tab.{idx}"),
+                    ),
                     false,
                     palette,
                     cx.listener(move |shell, _, window, cx| {
@@ -541,6 +568,10 @@ fn render_tab_range(
     }
     labels
 }
+
+const SPLIT_RESIZE_GROUPS: [&str; 2] = ["split-resize-0", "split-resize-1"];
+const RESIZE_HIT_WIDTH: f32 = 8.0;
+const RESIZE_LINE_WIDTH: f32 = 3.0;
 
 #[derive(Clone, Copy)]
 pub(in crate::workbench) struct ThreePaneDrag {
@@ -586,22 +617,54 @@ pub(in crate::workbench) fn render_split_dividers(
     if shell.state.split.panes.len() != 3 {
         return Vec::new();
     }
+    // The web split view shows a 3px `button/primary` line with a soft glow on hover and while
+    // it resizes.
+    let primary = crate::theme_color(
+        crate::theme_tokens_for(shell.state.theme),
+        "--affine-v2-button-primary",
+        Rgba::new(30, 150, 235, 255),
+    );
+    let glow = BoxShadow::new(px(0.0), px(12.0), primary.opacity(0.15))
+        .blur_radius(px(21.0))
+        .spread_radius(px(4.0));
     let mut elements = Vec::new();
     for (index, ratio) in [widths[0], widths[0] + widths[1]].into_iter().enumerate() {
         let center = x + width * ratio;
-        let id = ui::SharedString::from(format!("desktop.split.resize.{index}"));
+        let group = SPLIT_RESIZE_GROUPS[index];
+        let resizing = shell
+            .three_pane_drag
+            .is_some_and(|drag| drag.index == index);
+        let line = div()
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .left(px((RESIZE_HIT_WIDTH - RESIZE_LINE_WIDTH) / 2.0))
+            .w(px(RESIZE_LINE_WIDTH))
+            .rounded(px(RESIZE_LINE_WIDTH / 2.0))
+            .map(|line| {
+                let shadow = [glow.clone()].into_iter().collect();
+                if resizing {
+                    line.bg(primary).shadow(shadow)
+                } else {
+                    line.group_hover(group, move |s| s.bg(primary).shadow(shadow))
+                }
+            });
         elements.push(
             div()
-                .id(id.clone())
-                .snapshot(id, Some("desktop.shell.root"))
+                .id(("desktop.split.resize", index))
+                .snapshot(
+                    ui::snap_id!("desktop.split.resize.{index}"),
+                    Some("desktop.shell.root"),
+                )
+                .group(group)
                 .absolute()
                 .top(px(top))
                 .bottom(px(0.0))
-                .left(px((center - 4.0).max(0.0)))
-                .w(px(8.0))
+                .left(px((center - RESIZE_HIT_WIDTH / 2.0).max(0.0)))
+                .w(px(RESIZE_HIT_WIDTH))
                 .occlude()
                 .cursor(CursorStyle::ResizeColumn)
-                .hover(move |s| s.bg(palette.accent_soft))
+                .child(line)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, event: &ui::MouseDownEvent, _, cx| {
@@ -741,11 +804,19 @@ mod tests {
 
     impl Shell {
         fn with_tabs(count: usize) -> Self {
-            let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+            Self::with_tabs_in(ThemeMode::Light, count, 0)
+        }
+
+        fn with_tabs_in(theme: ThemeMode, count: usize, active: usize) -> Self {
+            let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
             while state.split.panes[0].tabs.len() < count {
                 state.open_app_tab(DocViewMode::Page);
             }
-            state.split.panes[0].select_tab(0);
+            state.split.panes[0].select_tab(active);
+            Self::with_state(state)
+        }
+
+        fn with_state(state: DesktopAppState) -> Self {
             let platform = HeadlessPlatform::new(1280, 800, 1.0);
             let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
             let handle = app.update(|cx| {
@@ -842,6 +913,63 @@ mod tests {
             })
         }
 
+        fn pointer(&self, position: ui::Point<ui::Pixels>, pressed: Option<MouseButton>) {
+            self.window
+                .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: pressed,
+                    modifiers: ui::Modifiers::default(),
+                }));
+            self.frame();
+        }
+
+        fn button(&self, position: ui::Point<ui::Pixels>, down: bool) {
+            self.window.dispatch_input(if down {
+                PlatformInput::MouseDown(ui::MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                })
+            } else {
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                })
+            });
+            self.frame();
+        }
+
+        fn image(&self) -> image::RgbaImage {
+            self.update(|_, window, _| window.render_to_image().expect("frame image"))
+        }
+
+        fn focused_tab(&self) -> Option<String> {
+            self.update(|_, window, _| {
+                window
+                    .frame_snapshot()
+                    .elements
+                    .iter()
+                    .find_map(|(id, item)| {
+                        (item.focused && id.starts_with("desktop.app_tabs.tab."))
+                            .then(|| id.to_string())
+                    })
+            })
+        }
+
+        fn tab_ids(&self) -> Vec<u64> {
+            self.update(|shell, _, _| {
+                shell.state.split.panes[0]
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect()
+            })
+        }
+
         /// Right edge of the visible tab area: the new tab button follows it after one gap.
         fn strip_end(&self) -> f32 {
             self.bounds("desktop.app_tabs.new").expect("new tab").x - TAB_GAP
@@ -873,7 +1001,7 @@ mod tests {
             .bounds(&format!("desktop.app_tabs.tab.{}", TABS - 1))
             .expect("last tab");
         assert!(last.x >= start);
-        assert_eq!(last.x + last.width + 24.0, shell.strip_end());
+        assert_eq!(last.x + last.width + 24.0 + TAB_RING, shell.strip_end());
 
         // A mounted tab far from the start keeps its index in the pane: its close
         // button removes that tab and no other.
@@ -902,7 +1030,7 @@ mod tests {
         let end = shell
             .bounds(&format!("desktop.app_tabs.tab.{}", TABS - 3))
             .expect("new last tab");
-        assert_eq!(end.x + end.width + 24.0, shell.strip_end());
+        assert_eq!(end.x + end.width + 24.0 + TAB_RING, shell.strip_end());
 
         // Selecting a tab outside the visible range scrolls it into view.
         shell.update(|shell, _, cx| {
@@ -1131,5 +1259,184 @@ mod tests {
         }
         assert_eq!(reverse, (0..20).rev().map(tab_id).collect::<Vec<_>>());
         assert_eq!(shell.active(), (0, 20));
+    }
+
+    fn rgb(color: ui::Hsla) -> [f32; 3] {
+        let color = ui::Rgba::from(color);
+        [color.r * 255.0, color.g * 255.0, color.b * 255.0]
+    }
+
+    /// `top` with its alpha over the opaque `bottom`.
+    fn over(top: ui::Hsla, bottom: [f32; 3]) -> [f32; 3] {
+        let alpha = ui::Rgba::from(top).a;
+        let top = rgb(top);
+        std::array::from_fn(|i| top[i] * alpha + bottom[i] * (1.0 - alpha))
+    }
+
+    fn assert_pixel(image: &image::RgbaImage, (x, y): (f32, f32), expected: [f32; 3], what: &str) {
+        let pixel = image.get_pixel(x as u32, y as u32).0;
+        let close = (0..3).all(|i| (f32::from(pixel[i]) - expected[i]).abs() <= 2.0);
+        assert!(
+            close,
+            "{what} at ({x}, {y}): {pixel:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn active_tab_ring_lies_outside_the_tab_in_both_themes() {
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let shell = Shell::with_tabs_in(theme, 3, 1);
+            let image = shell.image();
+            let strip = rgb(crate::palette_for(theme).bg_sidebar);
+            let ring = over(app_tab_border(theme), strip);
+            let active = rgb(app_tab_background(theme, true));
+            let inactive = rgb(app_tab_background(theme, false));
+            let title = shell.bounds("desktop.app_tabs.tab.1").expect("active tab");
+            // The close button fills the last 24px of the tab.
+            let (left, right) = (title.x, title.x + title.width + 24.0);
+            let (top, bottom) = (title.y, title.y + title.height);
+            let middle = top + title.height / 2.0;
+            let center = left + 100.0;
+            for (point, expected, what) in [
+                ((left, middle), active, "inner start edge"),
+                ((right - 1.0, top + 6.0), active, "inner end edge"),
+                ((center, top), active, "inner top edge"),
+                ((left - 1.0, middle), ring, "outer start edge"),
+                ((right, middle), ring, "outer end edge"),
+                ((center, top - 1.0), ring, "outer top edge"),
+                ((center, bottom), ring, "outer bottom edge"),
+                ((left - 2.0, middle), strip, "gap before the tab"),
+                ((right + 1.0, middle), strip, "gap after the tab"),
+                ((center, top - 2.0), strip, "strip above the tab"),
+                ((left - TAB_GAP - 1.0, middle), inactive, "inactive tab end"),
+                (
+                    (left - TAB_GAP, middle),
+                    strip,
+                    "no ring after the inactive tab",
+                ),
+            ] {
+                assert_pixel(&image, point, expected, &format!("{theme:?} {what}"));
+            }
+        }
+    }
+
+    #[test]
+    fn app_tab_focus_follows_its_tab_when_an_earlier_tab_closes_and_after_scrolling() {
+        let shell = Shell::with_tabs(20);
+        for _ in 0..32 {
+            shell.update(|_, window, cx| window.focus_next(cx));
+            shell.frame();
+            if shell.focused_tab().as_deref() == Some("desktop.app_tabs.tab.5") {
+                break;
+            }
+        }
+        assert_eq!(
+            shell.focused_tab().as_deref(),
+            Some("desktop.app_tabs.tab.5")
+        );
+        let focused = shell.tab_ids()[5];
+
+        // Close an earlier tab: the focus stays on the same tab at its new position.
+        shell.update(|shell, _, cx| {
+            assert!(shell.state.split.panes[0].close_tab(2));
+            cx.notify();
+        });
+        shell.frame();
+        assert_eq!(shell.tab_ids()[4], focused);
+        assert_eq!(
+            shell.focused_tab().as_deref(),
+            Some("desktop.app_tabs.tab.4")
+        );
+        shell.update(|_, window, cx| window.focus_next(cx));
+        shell.frame();
+        shell.update(|_, window, cx| window.focus_next(cx));
+        shell.frame();
+        assert_eq!(
+            shell.focused_tab().as_deref(),
+            Some("desktop.app_tabs.tab.5")
+        );
+
+        // A tab that scrolls out and back keeps its identity: a click selects that tab.
+        shell.wheel(-1_000_000.0, 0.0);
+        assert!(!shell.mounted_tabs().contains(&4));
+        shell.wheel(1_000_000.0, 0.0);
+        shell.click("desktop.app_tabs.tab.4");
+        let (active, count) = shell.active();
+        assert_eq!((active, count), (4, 19));
+        assert_eq!(shell.tab_ids()[active], focused);
+    }
+
+    #[test]
+    fn three_pane_dividers_show_a_primary_line_and_glow_on_hover_and_while_resizing() {
+        // `button/primary` of the web theme, the same in both themes.
+        const PRIMARY: [f32; 3] = [30.0, 150.0, 235.0];
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+            state.open_doc_in_split("doc-sync");
+            state.open_doc_in_split("doc-arch");
+            assert_eq!(state.split.panes.len(), 3);
+            let shell = Shell::with_state(state);
+            let handle = shell.bounds("desktop.split.resize.0").expect("divider");
+            let row = handle.y + 200.0;
+            let center = point(px(handle.x + handle.width / 2.0), px(row));
+            let pixel = |image: &image::RgbaImage, x: f32| image.get_pixel(x as u32, row as u32).0;
+            let is_primary =
+                |p: [u8; 4]| (0..3).all(|i| (f32::from(p[i]) - PRIMARY[i]).abs() <= 3.0);
+            // Columns of the divider hit area that show the primary color.
+            let line = |image: &image::RgbaImage, left: f32| {
+                (0..8)
+                    .filter(|&dx| is_primary(pixel(image, left + dx as f32)))
+                    .count()
+            };
+            // Whether the glow tints the column `dx` pixels past the hit area.
+            let glow = |rest: &image::RgbaImage, image: &image::RgbaImage, left: f32, dx: f32| {
+                let (a, b) = (pixel(rest, left + 8.0 + dx), pixel(image, left + 8.0 + dx));
+                (0..3).any(|i| a[i] != b[i])
+            };
+            let changed = |a: &image::RgbaImage, b: &image::RgbaImage, left: f32| {
+                (-30..38).any(|dx| pixel(a, left + dx as f32) != pixel(b, left + dx as f32))
+            };
+
+            shell.pointer(point(px(handle.x - 200.0), px(row)), None);
+            let rest = shell.image();
+            assert_eq!(line(&rest, handle.x), 0, "{theme:?} at rest");
+            shell.pointer(center, None);
+            let hovered = shell.image();
+            let width = line(&hovered, handle.x);
+            assert!((2..=3).contains(&width), "{theme:?} hover: {width} columns");
+            assert!(glow(&rest, &hovered, handle.x, 4.0), "{theme:?} hover glow");
+
+            // While the drag runs the capture layer covers the divider: the line stays.
+            shell.button(center, true);
+            let target = point(px(handle.x + handle.width / 2.0 + 40.0), px(row));
+            shell.pointer(target, Some(MouseButton::Left));
+            let moved = shell
+                .bounds("desktop.split.resize.0")
+                .expect("moved divider");
+            assert!(moved.x > handle.x + 30.0, "{moved:?}");
+            let dragging = shell.image();
+            shell.button(target, false);
+            shell.pointer(point(px(moved.x - 200.0), px(row)), None);
+            let released = shell.image();
+            let width = line(&dragging, moved.x);
+            assert!((2..=3).contains(&width), "{theme:?} drag: {width} columns");
+            assert!(
+                glow(&released, &dragging, moved.x, 4.0),
+                "{theme:?} drag glow"
+            );
+            assert_eq!(line(&released, moved.x), 0, "{theme:?} released");
+            assert!(
+                !changed(&released, &dragging, moved.x - 200.0),
+                "{theme:?} glow bounds"
+            );
+            let beside = shell
+                .bounds("desktop.split.resize.1")
+                .expect("second divider");
+            assert_eq!(line(&dragging, beside.x), 0, "{theme:?} second divider");
+            assert!(
+                !changed(&released, &dragging, beside.x),
+                "{theme:?} the second divider stays plain"
+            );
+        }
     }
 }

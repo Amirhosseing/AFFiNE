@@ -268,6 +268,11 @@ impl DocViews {
             .ok()?;
         self.tags.get(index)
     }
+
+    /// The name of tag `id`, or `id` when no visible tag has that ID.
+    pub(crate) fn tag_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.tag(id).map_or(id, |tag| tag.definition.name.as_str())
+    }
 }
 
 #[derive(Default)]

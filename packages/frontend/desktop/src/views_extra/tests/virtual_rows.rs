@@ -35,7 +35,7 @@ fn virtual_rows_keep_spacers_and_anchor_after_height_order_and_document_changes(
     let docs = state.store.visible_docs();
     let keys: Vec<_> = docs
         .into_iter()
-        .map(|doc| DocRowKey::explorer(doc, &state.store))
+        .map(|doc| DocRowKey::explorer(doc, &state.store.views()))
         .collect();
     let geometry = |width| RowGeometry {
         width: px(width),
@@ -364,12 +364,18 @@ fn explorer_list_and_grid_draw_unhydrated_peer_tags_in_the_inspector_fallback_co
 #[test]
 fn explorer_row_key_invalidates_when_attached_tag_is_renamed() {
     let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
-    let before = DocRowKey::explorer(&state.store.get_doc("doc-arch").unwrap().meta, &state.store);
+    let before = DocRowKey::explorer(
+        &state.store.get_doc("doc-arch").unwrap().meta,
+        &state.store.views(),
+    );
     assert!(
         state
             .store
             .rename_tag("architecture", "Longer Design System Label")
     );
-    let after = DocRowKey::explorer(&state.store.get_doc("doc-arch").unwrap().meta, &state.store);
+    let after = DocRowKey::explorer(
+        &state.store.get_doc("doc-arch").unwrap().meta,
+        &state.store.views(),
+    );
     assert!(before != after);
 }

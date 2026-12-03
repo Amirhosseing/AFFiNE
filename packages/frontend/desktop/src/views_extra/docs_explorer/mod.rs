@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use affine_store::directory::DocMode;
 use ui::{
     App, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Point, RenderOnce, StatefulInteractiveElement, Styled, Window, div,
+    Pixels, Point, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px, svg,
 };
 use ui_tokens::FONT_SANS;
@@ -77,7 +77,7 @@ struct ExplorerState {
 
 struct DocsExplorer {
     pane_idx: usize,
-    heading: String,
+    heading: SharedString,
     ids: Vec<String>,
     palette: DesktopPalette,
     shell: Entity<DesktopShellView>,
@@ -462,7 +462,7 @@ impl RenderOnce for DocsExplorer {
                     div()
                         .id(("desktop.explorer.group", index))
                         .snapshot(
-                            format_args!("desktop.explorer.group.{index}"),
+                            ui::snap_id!("desktop.explorer.group.{index}"),
                             Some("desktop.workbench"),
                         )
                         .flex()
@@ -503,11 +503,12 @@ impl RenderOnce for DocsExplorer {
             } else {
                 RowStyle::List { selecting }
             };
+            let views = store.views();
             root.child(virtual_scroll(
                 scroll_key,
                 controls.location.key("desktop.explorer.scroll"),
                 docs.into_iter()
-                    .map(|doc| DocRowKey::explorer(doc, store))
+                    .map(|doc| DocRowKey::explorer(doc, &views))
                     .collect(),
                 style,
                 move |keys, app| doc_row(keys, grid, writable, palette, &render_controls, app),

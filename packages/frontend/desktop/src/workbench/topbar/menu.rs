@@ -402,7 +402,7 @@ pub(in crate::workbench) fn render_header_overlay(
                 let target = target.clone();
                 menu = menu.child(
                     button(
-                        format!("desktop.header.menu.{id}"),
+                        super::ControlId::new(id, ui::snap_id!("desktop.header.menu.{id}")),
                         disabled,
                         palette,
                         cx.listener(move |shell, _, window, cx| {

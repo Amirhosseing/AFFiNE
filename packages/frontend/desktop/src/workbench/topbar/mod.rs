@@ -10,8 +10,8 @@ pub(super) use tabs::{ThreePaneDrag, render_app_tabs, render_split_dividers};
 pub(super) use title::TitleEdit;
 
 use ui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, svg,
+    Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, svg,
 };
 
 use super::{DesktopShellView, backdrop, interaction};
@@ -56,8 +56,30 @@ impl DocTarget {
     }
 }
 
+/// The element identity and the snapshot ID of one control.
+#[derive(Clone)]
+pub(super) struct ControlId {
+    element: ElementId,
+    snapshot: ui::SnapshotId,
+}
+
+impl ControlId {
+    fn new(element: impl Into<ElementId>, snapshot: ui::SnapshotId) -> Self {
+        Self {
+            element: element.into(),
+            snapshot,
+        }
+    }
+}
+
+impl From<&'static str> for ControlId {
+    fn from(name: &'static str) -> Self {
+        Self::new(name, ui::snap_id!("{name}"))
+    }
+}
+
 pub(super) fn button(
-    id: impl Into<SharedString>,
+    id: impl Into<ControlId>,
     disabled: bool,
     palette: DesktopPalette,
     on_click: impl Fn(&ui::ClickEvent, &mut Window, &mut ui::App) + 'static,
@@ -66,16 +88,16 @@ pub(super) fn button(
 }
 
 fn button_with_hover(
-    id: impl Into<SharedString>,
+    id: impl Into<ControlId>,
     disabled: bool,
     hover: ui::Hsla,
     palette: DesktopPalette,
     on_click: impl Fn(&ui::ClickEvent, &mut Window, &mut ui::App) + 'static,
 ) -> Stateful<ui::Div> {
-    let id = id.into();
+    let ControlId { element, snapshot } = id.into();
     let element = div()
-        .id(id.clone())
-        .snapshot(id, Some("desktop.workbench.topbar"))
+        .id(element)
+        .snapshot(snapshot, Some("desktop.workbench.topbar"))
         .h(px(32.0))
         .flex_shrink(0.0)
         .rounded(px(6.0))
@@ -98,26 +120,36 @@ fn glyph(icon: &'static [u8], color: ui::Hsla) -> impl IntoElement {
     svg().data(icon).w(px(18.0)).h(px(18.0)).text_color(color)
 }
 
+/// A square icon button: a 4px radius and the hover overlay of the web `IconButton`.
+fn icon_frame(
+    id: impl Into<ControlId>,
+    disabled: bool,
+    palette: DesktopPalette,
+    on_click: impl Fn(&ui::ClickEvent, &mut Window, &mut ui::App) + 'static,
+) -> Stateful<ui::Div> {
+    button_with_hover(id, disabled, palette.hover_overlay, palette, on_click)
+        .w(px(32.0))
+        .rounded(px(4.0))
+}
+
 fn icon_button(
-    id: impl Into<SharedString>,
+    id: impl Into<ControlId>,
     icon: &'static [u8],
     disabled: bool,
     palette: DesktopPalette,
     on_click: impl Fn(&ui::ClickEvent, &mut Window, &mut ui::App) + 'static,
 ) -> Stateful<ui::Div> {
-    button(id, disabled, palette, on_click)
-        .w(px(32.0))
-        .child(glyph(icon, palette.text_secondary))
+    icon_frame(id, disabled, palette, on_click).child(glyph(icon, palette.text_secondary))
 }
 
 fn render_readonly_sqlite_badge(
-    id: SharedString,
+    ControlId { element, snapshot }: ControlId,
     palette: DesktopPalette,
     journal_width: Option<f32>,
 ) -> impl IntoElement {
     div()
-        .id(id.clone())
-        .snapshot(id, Some("desktop.workbench.topbar"))
+        .id(element)
+        .snapshot(snapshot, Some("desktop.workbench.topbar"))
         .flex_shrink(0.0)
         .rounded(px(4.0))
         .px(px(8.0))
@@ -216,21 +248,27 @@ pub(super) fn render_detail_header(
     } else {
         32.0
     };
-    let id = |name: &str| -> SharedString {
-        if index == 0 {
-            format!("desktop.topbar.{name}").into()
-        } else {
-            format!("desktop.pane.{index}.topbar.{name}").into()
-        }
-    };
-    let header_id = if index == 0 {
-        SharedString::from("desktop.workbench.topbar")
-    } else {
-        format!("desktop.pane.{index}.topbar").into()
+    // Controls sit inside the header element, so a name and the pane index keep them apart.
+    let id = |name: &'static str| {
+        ControlId::new(
+            (name, index),
+            if index == 0 {
+                ui::snap_id!("desktop.topbar.{name}")
+            } else {
+                ui::snap_id!("desktop.pane.{index}.topbar.{name}")
+            },
+        )
     };
     let mut header = div()
-        .id(header_id.clone())
-        .snapshot(header_id, Some("desktop.workbench"))
+        .id(("desktop.workbench.topbar", index))
+        .snapshot(
+            if index == 0 {
+                ui::snap_id!("desktop.workbench.topbar")
+            } else {
+                ui::snap_id!("desktop.pane.{index}.topbar")
+            },
+            Some("desktop.workbench"),
+        )
         .relative()
         .flex()
         .items_center()
@@ -314,7 +352,7 @@ pub(super) fn render_detail_header(
         )
         .w(px(icon_width))
     });
-    let title_label = |name: String| {
+    let title_label = |name: SharedString| {
         div()
             .truncate()
             .text_size(px(16.0))
@@ -370,7 +408,7 @@ pub(super) fn render_detail_header(
                 ),
             )
         } else {
-            let title = shell.state.route_title(route);
+            let title = SharedString::from(shell.state.route_title(route));
             header = header.snapshot_text(title.clone());
             content
                 .child(title_label(title))
@@ -400,9 +438,10 @@ pub(super) fn render_detail_header(
         doc: entry.meta.id.clone(),
     };
     let writable = !readonly && !entry.meta.trashed && entry.is_hydrated();
+    let ControlId { element, snapshot } = id("mode_switch");
     let mut modes = div()
-        .id(id("mode_switch"))
-        .snapshot(id("mode_switch"), Some("desktop.workbench.topbar"))
+        .id(element)
+        .snapshot(snapshot, Some("desktop.workbench.topbar"))
         .p(px(mode_padding))
         .gap(px(mode_gap))
         .flex()
@@ -444,7 +483,7 @@ pub(super) fn render_detail_header(
         {
             title = title.flex_1().child(edit.input.clone());
         } else {
-            let label = title_label(shell.state.route_title(route));
+            let label = title_label(shell.state.route_title(route).into());
             title = if writable {
                 let target = target.clone();
                 let original = entry.meta.title.clone();
@@ -501,7 +540,7 @@ pub(super) fn render_detail_header(
         let favorite = entry.meta.is_favorite;
         let target = target.clone();
         header = header.child(
-            button(
+            icon_frame(
                 id("favorite"),
                 readonly || entry.meta.trashed,
                 palette,
@@ -512,7 +551,6 @@ pub(super) fn render_detail_header(
                     }
                 }),
             )
-            .w(px(32.0))
             .child(if favorite {
                 glyph(STAR_FILLED_SVG, palette.accent)
             } else {
@@ -531,10 +569,13 @@ pub(super) fn render_detail_header(
         let present_id = if index == 0 {
             id("present")
         } else {
-            format!("desktop.topbar.{index}.present").into()
+            ControlId::new(
+                ("present", index),
+                ui::snap_id!("desktop.topbar.{index}.present"),
+            )
         };
         header = header.child(
-            button(
+            icon_frame(
                 present_id,
                 false,
                 palette,
@@ -610,7 +651,7 @@ pub(super) fn render_detail_header(
 }
 
 fn share_button(
-    id: SharedString,
+    id: ControlId,
     target: DocTarget,
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,

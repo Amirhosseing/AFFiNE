@@ -82,9 +82,7 @@ impl DesktopDocStore {
     }
 
     pub(crate) fn tag_label(&self, id: &str) -> String {
-        self.views()
-            .tag(id)
-            .map_or_else(|| id.to_owned(), |tag| tag.definition.name.clone())
+        self.views().tag_label(id).to_owned()
     }
 
     pub(crate) fn create_tag(&mut self, name: &str) -> bool {

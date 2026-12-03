@@ -13,7 +13,7 @@ use ui::{
 
 use ui_kit::{ScrollAnchor, VirtualList, VirtualListMetrics, VirtualWindow};
 
-use crate::doc_store::DesktopDocMeta;
+use crate::doc_store::{DesktopDocMeta, DocViews};
 
 pub(super) fn vertical_scroll(
     id: impl Into<ElementId>,
@@ -104,13 +104,10 @@ pub(super) struct DocRowKey {
 }
 
 impl DocRowKey {
-    pub(super) fn explorer(
-        doc: &DesktopDocMeta,
-        store: &crate::doc_store::DesktopDocStore,
-    ) -> Self {
+    pub(super) fn explorer(doc: &DesktopDocMeta, views: &DocViews) -> Self {
         let mut tags = DefaultHasher::new();
         for tag in &doc.tags {
-            (tag, store.tag_label(tag)).hash(&mut tags);
+            (tag.as_str(), views.tag_label(tag)).hash(&mut tags);
         }
         Self::new(
             doc,
