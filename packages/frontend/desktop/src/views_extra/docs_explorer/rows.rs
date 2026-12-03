@@ -10,7 +10,7 @@ use crate::{
     DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG,
     doc_store::DesktopDocMeta,
     views_extra::{
-        display_time,
+        display_time, resolve_tag_color,
         scroll::{DocRowKey, doc_identity},
         selection_icon, tag_chip,
     },
@@ -26,14 +26,8 @@ pub(super) fn doc_row(
 ) -> AnyElement {
     let shell = controls.shell.read(app);
     let store = &shell.state.store;
-    let tokens = crate::theme_tokens_for(shell.state.theme);
-    let views = store.views();
-    let tag_color = |tag: &str| {
-        views
-            .tag(tag)
-            .map(|definition| definition.color(tokens))
-            .or_else(|| store.tag_colors.get(tag).copied())
-    };
+    let theme = shell.state.theme;
+    let tag_color = |tag: &str| resolve_tag_color(tag, store, theme);
     let state = controls.state.read(app);
     let mut cards = keys.iter().filter_map(|key| {
         let doc = &store.get_doc(&key.id)?.meta;
@@ -81,7 +75,7 @@ pub(super) fn empty(label: &'static str, palette: DesktopPalette) -> Div {
 
 fn doc_item(
     doc: &DesktopDocMeta,
-    tag_color: &impl Fn(&str) -> Option<u32>,
+    tag_color: &impl Fn(&str) -> u32,
     grid: bool,
     (selecting, selected): (bool, bool),
     palette: DesktopPalette,

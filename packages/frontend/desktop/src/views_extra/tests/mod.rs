@@ -1,0 +1,247 @@
+mod outline_rail;
+mod virtual_rows;
+
+use ui::{
+    AnyWindowHandle, AppContext, Application, ApplicationHandle, Bounds, Context, HeadlessPlatform,
+    HeadlessWindow, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput,
+    Point, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
+};
+use ui_tokens::ThemeMode;
+
+use super::{
+    FALLBACK_TAG_RGB,
+    outline_rail::HIDDEN_MAX_PANE_WIDTH,
+    scroll::{DocRowKey, RowGeometry, RowLayout, RowStyle},
+};
+use crate::{DesktopAppState, DesktopRoute, DesktopShellView, register_desktop_fonts};
+
+struct Shell {
+    app: ApplicationHandle,
+    handle: WindowHandle<DesktopShellView>,
+    window: HeadlessWindow,
+}
+
+impl Shell {
+    fn new(width: u32) -> Self {
+        Self::with_state(
+            width,
+            DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02"),
+        )
+    }
+
+    fn with_state(width: u32, state: DesktopAppState) -> Self {
+        let platform = HeadlessPlatform::new(width, 800, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            register_desktop_fonts(cx).expect("desktop fonts");
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(width as f32), px(800.0)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+            )
+            .expect("desktop window")
+        });
+        let window = platform
+            .windows()
+            .into_iter()
+            .next()
+            .expect("headless window");
+        window.request_frame();
+        Self {
+            app,
+            handle,
+            window,
+        }
+    }
+
+    fn update<T>(
+        &self,
+        f: impl FnOnce(&mut DesktopShellView, &mut Window, &mut Context<DesktopShellView>) -> T,
+    ) -> T {
+        self.app
+            .update(|cx| self.handle.update(cx, f).expect("desktop view"))
+    }
+
+    fn position(&self, id: &str) -> Point<Pixels> {
+        let b = self.bounds(id);
+        point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0))
+    }
+
+    fn click(&self, id: &str) {
+        self.window.simulate_click(self.position(id));
+        self.window.request_frame();
+    }
+
+    fn right_click(&self, id: &str) {
+        let position = self.position(id);
+        self.window
+            .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Right,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }));
+        self.window
+            .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Right,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }));
+        self.window.request_frame();
+    }
+
+    fn scroll(&self, x: f32, y: f32, delta: f32) {
+        self.window
+            .dispatch_input(PlatformInput::Scroll(ui::ScrollEvent {
+                position: point(px(x), px(y)),
+                delta: ui::ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                modifiers: ui::Modifiers::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                source: ui::ScrollSource::Pointer,
+            }));
+        self.window.request_frame();
+    }
+
+    fn hover(&self, id: &str) {
+        self.window
+            .dispatch_input(PlatformInput::MouseMove(ui::MouseMoveEvent {
+                position: self.position(id),
+                ..Default::default()
+            }));
+        self.window.request_frame();
+    }
+
+    fn bounds(&self, id: &str) -> ui::SnapshotRect {
+        self.update(|_, window, _| window.frame_snapshot().elements[id].bounds)
+    }
+
+    fn key(&self, key: &'static str) {
+        self.app.update(|cx| {
+            AnyWindowHandle::from(self.handle)
+                .update(cx, |_, window, cx| {
+                    window.dispatch_keystroke(Keystroke::parse(key).expect("valid test key"), cx);
+                })
+                .expect("desktop window");
+        });
+        self.window.request_frame();
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.update(|_, window, _| window.frame_snapshot().elements.contains_key(id))
+    }
+
+    fn route(&self) -> DesktopRoute {
+        self.update(|shell, _, _| shell.state.split.active().active_route().clone())
+    }
+
+    fn root_update(&self) -> Vec<u8> {
+        self.update(|shell, _, _| {
+            shell
+                .state
+                .store
+                .directory
+                .db()
+                .root()
+                .encode_update_v1()
+                .unwrap()
+        })
+    }
+}
+
+#[test]
+fn explorer_overview_links_return_from_collection_and_tag_details() {
+    let app = Shell::new(1280);
+    let scenarios = [
+        (
+            "desktop.explorer.nav.collections",
+            [
+                (DesktopRoute::Collection("col-rust-core".into()), "doc-sync"),
+                (
+                    DesktopRoute::Collection("col-whiteboards".into()),
+                    "doc-board",
+                ),
+            ],
+        ),
+        (
+            "desktop.explorer.nav.tags",
+            [
+                (DesktopRoute::Tag("architecture".into()), "doc-arch"),
+                (DesktopRoute::Tag("design".into()), "doc-board"),
+            ],
+        ),
+    ];
+    for (nav, [first, second]) in scenarios {
+        app.click("desktop.sidebar.all_docs");
+        app.click(nav);
+        assert_eq!(app.route(), DesktopRoute::AllDocs);
+        app.click("desktop.explorer.group.0");
+        assert_eq!(app.route(), first.0);
+        assert!(app.contains(&format!("desktop.list.doc.{}", first.1)));
+
+        app.click("desktop.explorer.nav.docs");
+        assert_eq!(app.route(), DesktopRoute::AllDocs);
+        assert!(app.contains("desktop.list.doc.doc-sync"));
+        app.click(nav);
+        assert_eq!(app.route(), DesktopRoute::AllDocs);
+        assert!(!app.contains(&format!("desktop.list.doc.{}", first.1)));
+        assert!(app.contains("desktop.explorer.group.0"));
+        app.click("desktop.explorer.group.1");
+        assert_eq!(app.route(), second.0);
+        assert!(app.contains(&format!("desktop.list.doc.{}", second.1)));
+        assert!(!app.contains(&format!("desktop.list.doc.{}", first.1)));
+
+        app.click(nav);
+        assert_eq!(app.route(), DesktopRoute::AllDocs);
+        assert!(app.contains("desktop.explorer.group.1"));
+    }
+}
+
+#[test]
+fn trash_confirmation_blocks_shortcuts_and_escape_leaves_the_trash_unchanged() {
+    let app = Shell::new(1280);
+    app.scroll(120.0, 500.0, -1000.0);
+    app.click("desktop.sidebar.trash");
+    assert_eq!(app.route(), DesktopRoute::Trash);
+    let id = app.update(|shell, _, _| shell.state.store.trashed_docs()[0].id.clone());
+    let before = app.root_update();
+    for button in [
+        format!("desktop.trash.delete.{id}"),
+        "desktop.trash.empty".into(),
+    ] {
+        app.click(&button);
+        assert!(app.contains("desktop.trash.confirm"));
+        for key in ["ctrl-k", "cmd-k", "ctrl-n", "enter"] {
+            app.key(key);
+            assert!(app.contains("desktop.trash.confirm"), "{key}");
+            app.update(|shell, _, _| assert!(!shell.state.quick_search.open, "{key}"));
+        }
+        app.key("escape");
+        assert!(!app.contains("desktop.trash.confirm"));
+        assert_eq!(app.route(), DesktopRoute::Trash);
+        assert_eq!(app.root_update(), before);
+        assert!(app.contains(&format!("desktop.trash.row.{id}")));
+    }
+    app.key("ctrl-k");
+    app.update(|shell, _, _| assert!(shell.state.quick_search.open));
+}
+
+#[test]
+fn explorer_row_menu_offers_split_only_at_or_above_640_pixels() {
+    for (width, split) in [(639, false), (640, true)] {
+        let app = Shell::new(width);
+        app.update(|shell, _, cx| {
+            shell.state.navigate_active_pane(DesktopRoute::AllDocs);
+            cx.notify();
+        });
+        app.window.request_frame();
+        app.right_click("desktop.list.doc.doc-sync");
+        assert!(app.contains("desktop.explorer.menu"));
+        assert_eq!(app.contains("desktop.explorer.menu.split"), split);
+    }
+}
