@@ -33,6 +33,8 @@ jobs:
     outputs:
       web-host-only: ${{ steps.classify.outputs.web_host_only }}
       desktop-leaf-only: ${{ steps.classify.outputs.desktop_leaf_only }}
+      backend-only: ${{ steps.classify.outputs.backend_only }}
+      web-wrapper-only: ${{ steps.classify.outputs.web_wrapper_only }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -124,6 +126,8 @@ jobs:
 
   mobile-gates-and-web:
     name: L0, Invariants, Web Host & Preview Tests
+    needs: changes
+    if: needs.changes.outputs.backend-only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -197,7 +201,11 @@ jobs:
   s1-probes-bench:
     name: S1 Release Probes (SQLite, Mermaid, RaTeX, Hayro PDF)
     needs: changes
-    if: needs.changes.outputs.web-host-only != 'true' && needs.changes.outputs.desktop-leaf-only != 'true'
+    if: >-
+      needs.changes.outputs.backend-only != 'true' &&
+      needs.changes.outputs.web-wrapper-only != 'true' &&
+      needs.changes.outputs.web-host-only != 'true' &&
+      needs.changes.outputs.desktop-leaf-only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -290,6 +298,8 @@ jobs:
 
   preview-wasm-workers:
     name: Preview Wasm Workers (4 Independent Targets)
+    needs: changes
+    if: needs.changes.outputs.backend-only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -458,7 +468,11 @@ jobs:
   android-host:
     name: Android Thin Host (NDK .so Link & kotlinc)
     needs: changes
-    if: needs.changes.outputs.web-host-only != 'true' && needs.changes.outputs.desktop-leaf-only != 'true'
+    if: >-
+      needs.changes.outputs.backend-only != 'true' &&
+      needs.changes.outputs.web-wrapper-only != 'true' &&
+      needs.changes.outputs.web-host-only != 'true' &&
+      needs.changes.outputs.desktop-leaf-only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -562,7 +576,11 @@ jobs:
   ios-device-check:
     name: iOS Device SDK Check (ui & affine-ios-host)
     needs: changes
-    if: needs.changes.outputs.web-host-only != 'true' && needs.changes.outputs.desktop-leaf-only != 'true'
+    if: >-
+      needs.changes.outputs.backend-only != 'true' &&
+      needs.changes.outputs.web-wrapper-only != 'true' &&
+      needs.changes.outputs.web-host-only != 'true' &&
+      needs.changes.outputs.desktop-leaf-only != 'true'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -590,7 +608,11 @@ jobs:
   ios-host:
     name: iOS Thin Host (Rust staticlib & Swift Simulator Link)
     needs: changes
-    if: needs.changes.outputs.web-host-only != 'true' && needs.changes.outputs.desktop-leaf-only != 'true'
+    if: >-
+      needs.changes.outputs.backend-only != 'true' &&
+      needs.changes.outputs.web-wrapper-only != 'true' &&
+      needs.changes.outputs.web-host-only != 'true' &&
+      needs.changes.outputs.desktop-leaf-only != 'true'
     runs-on: macos-15
     timeout-minutes: 20
     steps:

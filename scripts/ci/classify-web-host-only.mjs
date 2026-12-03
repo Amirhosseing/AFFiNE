@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Classify web host and Desktop leaf changes without dependencies.
+// Classify changed paths for CI.
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
@@ -40,6 +40,8 @@ function noFastLane(reason) {
     webHostOnly: false,
     desktopLeafOnly: false,
     desktopRsOnly: false,
+    backendOnly: false,
+    webWrapperOnly: false,
     reason,
     checkedPaths: [],
   };
@@ -176,6 +178,12 @@ export function classifyWebHostOnly(options = {}) {
           WEB_HOST_ONLY_ALLOWLIST.has(filePath) || isDesktopRustPath(filePath)
       ),
     desktopRsOnly,
+    backendOnly: checkedPaths.every(filePath =>
+      filePath.startsWith('packages/backend/')
+    ),
+    webWrapperOnly: checkedPaths.every(filePath =>
+      filePath.startsWith('packages/frontend/hosts/web/')
+    ),
     reason: webHostOnly ? 'allowlist_only' : 'non_allowlist_path',
     checkedPaths,
   };
@@ -244,7 +252,12 @@ export function classifyGitDiff({
     baseSha: trimmedBase,
     ref,
   });
-  if (!initial.webHostOnly && !initial.desktopLeafOnly) {
+  if (
+    !initial.webHostOnly &&
+    !initial.desktopLeafOnly &&
+    !initial.backendOnly &&
+    !initial.webWrapperOnly
+  ) {
     return initial;
   }
 
@@ -322,7 +335,9 @@ function main() {
       args.githubOutput,
       `web_host_only=${result.webHostOnly}\n` +
         `desktop_leaf_only=${result.desktopLeafOnly}\n` +
-        `desktop_rs_only=${result.desktopRsOnly}\n`
+        `desktop_rs_only=${result.desktopRsOnly}\n` +
+        `backend_only=${result.backendOnly}\n` +
+        `web_wrapper_only=${result.webWrapperOnly}\n`
     );
   }
   const summary =

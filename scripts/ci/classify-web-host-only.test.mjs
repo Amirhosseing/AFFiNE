@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -322,7 +322,7 @@ await test('Desktop lanes distinguish Rust changes from mixed web host changes',
   }
 });
 
-await test('classifyGitDiff handles real repo, missing base, and CLI', () => {
+await test('classifyGitDiff handles Git commits, lane guards, and CLI outputs', () => {
   const tmpRepo = mkdtempSync(join(tmpdir(), 'classify-web-host-'));
   const outputFile = join(tmpRepo, 'github-output.txt');
 
@@ -371,6 +371,16 @@ await test('classifyGitDiff handles real repo, missing base, and CLI', () => {
       recursive: true,
     });
 
+    const backend = 'packages/backend/server-domain/src';
+    const web = 'packages/frontend/hosts/web';
+    const sharedSource = 'packages/common/store/shared.js';
+    const sharedContent = 'export const shared = "common store";\n';
+    mkdirSync(join(tmpRepo, backend), { recursive: true });
+    mkdirSync(join(tmpRepo, 'packages/common/store'), { recursive: true });
+    writeFileSync(join(tmpRepo, sharedSource), sharedContent);
+    writeFileSync(join(tmpRepo, backend, 'lib.rs'), 'pub fn first() {}\n');
+    writeFileSync(join(tmpRepo, web, 'index.html'), '<title>Base</title>\n');
+
     writeFileSync(allowFile, 'export const v = 1;\n');
     writeFileSync(otherFile, otherContent);
     git('add', '.');
@@ -408,7 +418,8 @@ await test('classifyGitDiff handles real repo, missing base, and CLI', () => {
     assert.match(cliOut, /^web_host_only=true /);
     assert.equal(
       readFileSync(outputFile, 'utf8'),
-      'web_host_only=true\ndesktop_leaf_only=false\ndesktop_rs_only=false\n'
+      'web_host_only=true\ndesktop_leaf_only=false\ndesktop_rs_only=false\n' +
+        'backend_only=false\nweb_wrapper_only=true\n'
     );
 
     const webHostSha = git('rev-parse', 'HEAD');
@@ -487,6 +498,93 @@ await test('classifyGitDiff handles real repo, missing base, and CLI', () => {
       }).webHostOnly,
       false
     );
+
+    const cases = [
+      {
+        name: 'backend edits and additions',
+        files: [
+          [`${backend}/lib.rs`, 'pub fn second() {}\n'],
+          [`${backend}/new.rs`, 'pub fn new_file() {}\n'],
+        ],
+        backendOnly: true,
+      },
+      {
+        name: 'Web wrapper HTML and script edits',
+        files: [
+          [`${web}/index.html`, '<title>Updated</title>\n'],
+          [
+            `${web}/scripts/verify-idb-real-browser.mjs`,
+            'export const v = 3;\n',
+          ],
+        ],
+        webWrapperOnly: true,
+      },
+      {
+        name: 'copy from the common store into an allowlisted Web wrapper path',
+        files: [[`${web}/desktop/start.js`, sharedContent]],
+        copyTo: `${web}/desktop/start.js`,
+      },
+      {
+        name: 'copy from the common store into the backend',
+        files: [[`${backend}/copy.js`, sharedContent]],
+        copyTo: `${backend}/copy.js`,
+      },
+      {
+        name: 'mixed backend and Web wrapper edits',
+        files: [
+          [`${backend}/lib.rs`, 'pub fn second() {}\n'],
+          [`${web}/index.html`, '<title>Updated</title>\n'],
+        ],
+      },
+    ];
+    for (const {
+      name,
+      files,
+      copyTo,
+      backendOnly = false,
+      webWrapperOnly = false,
+    } of cases) {
+      git('reset', '--hard', baseSha);
+      for (const [path, content] of files) {
+        const file = join(tmpRepo, path);
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, content);
+      }
+      git('add', '--', ...files.map(([path]) => path));
+      git('commit', '-m', name);
+      if (copyTo) {
+        assert.equal(
+          git(
+            'diff',
+            '--name-status',
+            '-C',
+            '--find-copies-harder',
+            baseSha,
+            'HEAD'
+          ),
+          `C100\t${sharedSource}\t${copyTo}`
+        );
+      }
+      const result = classifyGitDiff({ baseSha, cwd: tmpRepo });
+      assert.equal(result.backendOnly, backendOnly, name);
+      assert.equal(result.webWrapperOnly, webWrapperOnly, name);
+      assert.equal(result.webHostOnly, false, name);
+      assert.equal(result.desktopLeafOnly, false, name);
+      assert.equal(result.desktopRsOnly, false, name);
+      if (backendOnly || webWrapperOnly) {
+        for (const guard of [
+          { forceAll: 'true' },
+          { ref: 'refs/heads/darksky/np/mobile' },
+          { baseSha: ZERO_SHA },
+          { baseSha: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' },
+          { baseSha: git('rev-parse', 'HEAD') },
+        ]) {
+          const guarded = classifyGitDiff({ baseSha, cwd: tmpRepo, ...guard });
+          assert.equal(guarded.backendOnly, false, guarded.reason);
+          assert.equal(guarded.webWrapperOnly, false, guarded.reason);
+        }
+      }
+    }
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });
   }
