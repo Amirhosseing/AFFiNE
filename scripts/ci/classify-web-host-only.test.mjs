@@ -322,17 +322,21 @@ await test('Desktop lanes distinguish Rust changes from mixed web host changes',
   }
 });
 
+function createGitRunner(cwd) {
+  return (...args) =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+}
+
 await test('classifyGitDiff handles Git commits, lane guards, and CLI outputs', () => {
   const tmpRepo = mkdtempSync(join(tmpdir(), 'classify-web-host-'));
   const outputFile = join(tmpRepo, 'github-output.txt');
 
   try {
-    const git = (...args) =>
-      execFileSync('git', args, {
-        cwd: tmpRepo,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }).trim();
+    const git = createGitRunner(tmpRepo);
 
     git('init', '-b', 'main');
     git('config', 'user.name', 'Test User');
@@ -419,8 +423,9 @@ await test('classifyGitDiff handles Git commits, lane guards, and CLI outputs', 
     assert.equal(
       readFileSync(outputFile, 'utf8'),
       'web_host_only=true\ndesktop_leaf_only=false\ndesktop_rs_only=false\n' +
-        'backend_only=false\nweb_wrapper_only=true\n'
+        'backend_only=false\nweb_wrapper_only=true\napple_specific=false\n'
     );
+    assert.match(cliOut, /^apple_specific=false$/m);
 
     const webHostSha = git('rev-parse', 'HEAD');
     const desktopDir = join(tmpRepo, 'packages/frontend/desktop/src');
@@ -584,6 +589,229 @@ await test('classifyGitDiff handles Git commits, lane guards, and CLI outputs', 
           assert.equal(guarded.webWrapperOnly, false, guarded.reason);
         }
       }
+    }
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+await test('classifyWebHostOnly flags Apple jobs for full runs and Apple paths', () => {
+  const slice = 'refs/heads/darksky/np/mobile-r29-foo';
+  const crossPlatform = [
+    'M\tpackages/frontend/desktop/src/sidebar/mod.rs',
+    'M\tblocksuite/crates/editor/src/directory.rs',
+    'M\tpackages/frontend/mobile/src/state/derived.rs',
+  ];
+  const cases = [
+    ['trunk darksky/np/mobile', { ref: 'refs/heads/darksky/np/mobile' }, true],
+    ['trunk canary', { ref: 'refs/heads/canary' }, true],
+    ['trunk main', { ref: 'refs/heads/main' }, true],
+    ['pull request ref', { ref: 'refs/pull/123/merge' }, true],
+    ['pull request event', { ref: slice, event: 'pull_request' }, true],
+    ['manual dispatch', { ref: slice, event: 'workflow_dispatch' }, true],
+    ['force all', { ref: slice, forceAll: true }, true],
+    ['invalid base', { ref: slice, baseSha: ZERO_SHA }, true],
+    ['empty diff', { ref: slice, nameStatusLines: [] }, true],
+    ['missing diff', { ref: slice, nameStatusLines: null }, true],
+    ['cross-platform slice', { ref: slice }, false],
+    ['push event slice', { ref: slice, event: 'push' }, false],
+    ['content hit', { ref: slice, contentTouchesApple: true }, true],
+    [
+      'content hit on a changed path',
+      {
+        ref: slice,
+        contentTouchesApple: new Set([
+          'blocksuite/crates/editor/src/directory.rs',
+        ]),
+      },
+      true,
+    ],
+    [
+      'content hit on an unchanged path',
+      { ref: slice, contentTouchesApple: new Set(['other.rs']) },
+      false,
+    ],
+  ];
+  for (const path of [
+    'packages/ui/ui/src/platform/apple/metal_renderer.rs',
+    'packages/ui/ui/src/platform/macos/window.rs',
+    'packages/ui/ui/src/platform/ios/window.rs',
+    'packages/frontend/hosts/ios/Sources/AppDelegate.swift',
+    'packages/frontend/apps/ios/App/App/AppDelegate.swift',
+    '.cargo/config.toml',
+    'packages/ui/ui/tests/metal_atlas_fence.rs',
+    'packages/ui/ui/build.rs',
+    'packages/frontend/Cargo.toml',
+    'packages/frontend/Cargo.lock',
+    'packages/frontend/desktop/Cargo.toml',
+    'packages/frontend/native/media_capture/build.rs',
+    'packages/frontend/native/media_capture/src/macos/audio_buffer.rs',
+    'packages/frontend/rust-toolchain.toml',
+    'packages/ui/ui/src/platform/apple/shaders.metal',
+    'Cargo.lock',
+    'rust-toolchain.toml',
+    '.github/workflows/native-playground.yml',
+    '.github/workflows/np-mobile.yml',
+    'scripts/ci/classify-web-host-only.mjs',
+  ]) {
+    cases.push([path, { ref: slice, nameStatusLines: [`M\t${path}`] }, true]);
+  }
+  cases.push([
+    'rename out of an Apple path',
+    {
+      ref: slice,
+      nameStatusLines: [
+        'R100\tpackages/ui/ui/src/platform/macos/a.rs\tpackages/ui/ui/src/b.rs',
+      ],
+    },
+    true,
+  ]);
+  for (const [label, input, expected] of cases) {
+    const result = classifyWebHostOnly({
+      baseSha: SAMPLE_BASE,
+      nameStatusLines: crossPlatform,
+      ...input,
+    });
+    assert.equal(result.appleSpecific, expected, `${label} (${result.reason})`);
+  }
+});
+
+await test('classifyWebHostOnly skips non-Apple desktop topic branches and runs trunk', () => {
+  const desktopLeaf = 'packages/frontend/desktop/src/views_extra/scroll.rs';
+  const rows = [
+    [
+      'non-Apple desktop topic branch',
+      {
+        ref: 'refs/heads/darksky/np/mobile-test',
+        event: 'push',
+        nameStatusLines: [`M\t${desktopLeaf}`],
+        contentTouchesApple: false,
+      },
+      { appleSpecific: false, desktopLeafOnly: true },
+    ],
+    [
+      'same desktop change on trunk',
+      {
+        ref: 'refs/heads/darksky/np/mobile',
+        event: 'push',
+        nameStatusLines: [`M\t${desktopLeaf}`],
+        contentTouchesApple: false,
+      },
+      { appleSpecific: true, desktopLeafOnly: false },
+    ],
+    [
+      'Apple-cfg desktop topic branch',
+      {
+        ref: 'refs/heads/darksky/np/mobile-test',
+        event: 'push',
+        nameStatusLines: [`M\t${desktopLeaf}`],
+        contentTouchesApple: true,
+      },
+      { appleSpecific: true, desktopLeafOnly: true },
+    ],
+    [
+      'workflow push on darksky/native-playground',
+      {
+        ref: 'refs/heads/darksky/native-playground',
+        event: 'push',
+        nameStatusLines: ['M\t.github/workflows/native-playground.yml'],
+        contentTouchesApple: false,
+      },
+      { appleSpecific: true, desktopLeafOnly: false },
+    ],
+  ];
+  for (const [label, input, expected] of rows) {
+    const result = classifyWebHostOnly({ baseSha: SAMPLE_BASE, ...input });
+    assert.equal(
+      result.appleSpecific,
+      expected.appleSpecific,
+      `${label} appleSpecific`
+    );
+    assert.equal(
+      result.desktopLeafOnly,
+      expected.desktopLeafOnly,
+      `${label} desktopLeafOnly`
+    );
+  }
+});
+
+await test('classifyGitDiff flags Apple jobs from Apple target cfg text', () => {
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'classify-apple-cfg-'));
+  try {
+    const git = createGitRunner(tmpRepo);
+    const write = (path, content) => {
+      const file = join(tmpRepo, path);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, content);
+    };
+    git('init', '-b', 'main');
+    git('config', 'user.name', 'Test User');
+    git('config', 'user.email', 'test@example.com');
+
+    const moreMenu = 'blocksuite/crates/editor/src/more_menu.rs';
+    const vendorFile = 'blocksuite/crates/editor/src/vendor.rs';
+    const plain = 'blocksuite/crates/editor/src/directory.rs';
+    write(
+      moreMenu,
+      '#[cfg(target_os = "macos")]\nconst COPY: &str = "C";\nfn a() {}\n'
+    );
+    write(vendorFile, '#[cfg(target_vendor = "apple")]\nfn v() {}\n');
+    write(plain, 'pub fn directory() {}\n');
+    git('add', '.');
+    git('commit', '-m', 'base');
+    const baseSha = git('rev-parse', 'HEAD');
+
+    const cases = [
+      [
+        'edit outside the cfg in a file with a macOS cfg',
+        () =>
+          write(
+            moreMenu,
+            '#[cfg(target_os = "macos")]\nconst COPY: &str = "C";\nfn b() {}\n'
+          ),
+        true,
+      ],
+      [
+        'add a file with an iOS cfg',
+        () =>
+          write(
+            'blocksuite/crates/editor/src/ios.rs',
+            '#[cfg(target_os = "ios")]\nfn i() {}\n'
+          ),
+        true,
+      ],
+      [
+        'delete a file with an Apple vendor cfg',
+        () => rmSync(join(tmpRepo, vendorFile)),
+        true,
+      ],
+      [
+        'remove the macOS cfg from a file',
+        () => write(moreMenu, 'const COPY: &str = "C";\n'),
+        true,
+      ],
+      [
+        'rename a file with a macOS cfg',
+        () => git('mv', moreMenu, 'blocksuite/crates/editor/src/menu.rs'),
+        true,
+      ],
+      [
+        'edit a file with no Apple cfg',
+        () => write(plain, 'pub fn directory() -> u8 { 1 }\n'),
+        false,
+      ],
+    ];
+    for (const [label, change, expected] of cases) {
+      git('reset', '--hard', baseSha);
+      change();
+      git('add', '-A');
+      git('commit', '-m', label);
+      const result = classifyGitDiff({
+        baseSha,
+        ref: 'refs/heads/darksky/np/mobile-r29-foo',
+        cwd: tmpRepo,
+      });
+      assert.equal(result.appleSpecific, expected, label);
     }
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });

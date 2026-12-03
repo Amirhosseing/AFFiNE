@@ -12,11 +12,44 @@ export const TRUNK_REFS = Object.freeze(
     'darksky/np/mobile',
     'canary',
     'darksky/native-playground',
+    'main',
     'refs/heads/darksky/np/mobile',
     'refs/heads/canary',
     'refs/heads/darksky/native-playground',
+    'refs/heads/main',
   ])
 );
+
+// Events that always run every lane, Apple jobs included.
+const FULL_RUN_EVENTS = Object.freeze(
+  new Set(['pull_request', 'workflow_dispatch'])
+);
+
+// A change under these paths runs the macOS and iOS jobs on topic branches.
+const APPLE_PATH_PREFIXES = ['.cargo/'];
+
+const APPLE_PATHS = new Set([
+  '.github/workflows/native-playground.yml',
+  '.github/workflows/np-mobile.yml',
+  'packages/ui/ui/tests/metal_atlas_fence.rs',
+  'scripts/ci/classify-web-host-only.mjs',
+  'scripts/ci/classify-web-host-only.test.mjs',
+]);
+
+const APPLE_SEGMENT_OR_MANIFEST_RE =
+  /(?:^|\/)(?:macos|ios|apple)\/|\.(?:swift|metal|m|mm)$|(?:^|\/)(?:Cargo\.toml|Cargo\.lock|build\.rs|rust-toolchain\.toml)$/;
+
+// Source text that compiles only for Apple targets.
+export const APPLE_TARGET_CFG_RE =
+  /\btarget_os\s*=\s*"(?:macos|ios)"|\btarget_vendor\s*=\s*"apple"/;
+
+export function isAppleSpecificPath(filePath) {
+  return (
+    APPLE_PATHS.has(filePath) ||
+    APPLE_PATH_PREFIXES.some(prefix => filePath.startsWith(prefix)) ||
+    APPLE_SEGMENT_OR_MANIFEST_RE.test(filePath)
+  );
+}
 
 export const WEB_HOST_ONLY_ALLOWLIST = Object.freeze(
   new Set([
@@ -42,9 +75,20 @@ function noFastLane(reason) {
     desktopRsOnly: false,
     backendOnly: false,
     webWrapperOnly: false,
+    appleSpecific: true,
     reason,
     checkedPaths: [],
   };
+}
+
+function fullRunReason(forceAll, ref, event) {
+  if (forceAll === true || forceAll === 'true') return 'force_all';
+  if (isTrunkRef(ref)) return 'trunk_ref';
+  if (event === 'pull_request' || ref.trim().startsWith('refs/pull/')) {
+    return 'pull_request';
+  }
+  if (FULL_RUN_EVENTS.has(event)) return event;
+  return null;
 }
 
 export function isTrunkRef(ref) {
@@ -136,13 +180,13 @@ export function classifyWebHostOnly(options = {}) {
     forceAll = false,
     baseSha,
     ref = '',
+    event = '',
+    contentTouchesApple = false,
   } = options;
 
-  if (forceAll === true || forceAll === 'true') {
-    return noFastLane('force_all');
-  }
-  if (isTrunkRef(ref)) {
-    return noFastLane('trunk_ref');
+  const fullRun = fullRunReason(forceAll, ref, event);
+  if (fullRun) {
+    return noFastLane(fullRun);
   }
   if (baseSha !== undefined && !isValidBaseSha(baseSha)) {
     return noFastLane('invalid_base');
@@ -169,6 +213,14 @@ export function classifyWebHostOnly(options = {}) {
     filePath.endsWith('.rs') &&
     DESKTOP_LEAF_DIRS.some(dir => filePath.startsWith(dir));
   const desktopRsOnly = checkedPaths.every(isDesktopRustPath);
+  const appleSpecific =
+    contentTouchesApple === true ||
+    checkedPaths.some(
+      filePath =>
+        isAppleSpecificPath(filePath) ||
+        (contentTouchesApple instanceof Set &&
+          contentTouchesApple.has(filePath))
+    );
   return {
     webHostOnly,
     desktopLeafOnly:
@@ -184,6 +236,7 @@ export function classifyWebHostOnly(options = {}) {
     webWrapperOnly: checkedPaths.every(filePath =>
       filePath.startsWith('packages/frontend/hosts/web/')
     ),
+    appleSpecific,
     reason: webHostOnly ? 'allowlist_only' : 'non_allowlist_path',
     checkedPaths,
   };
@@ -198,18 +251,53 @@ function runGitDiff(cwd, args) {
   });
 }
 
+// Returns the changed paths whose old or new text has an Apple target cfg, or
+// true when a blob cannot be read.
+function findAppleCfgPaths(cwd, oldRev, newRev, entries) {
+  const hits = new Set();
+  const textHasAppleCfg = (rev, filePath) =>
+    APPLE_TARGET_CFG_RE.test(
+      execFileSync('git', ['cat-file', '-p', `${rev}:${filePath}`], {
+        cwd,
+        encoding: 'utf8',
+        maxBuffer: 32 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    );
+  try {
+    for (const { status, paths } of entries) {
+      const oldPath = paths[0];
+      const newPath = paths[paths.length - 1];
+      const blobs =
+        status === 'A'
+          ? [[newRev, newPath]]
+          : status === 'D'
+            ? [[oldRev, oldPath]]
+            : [
+                [oldRev, oldPath],
+                [newRev, newPath],
+              ];
+      if (blobs.some(([rev, filePath]) => textHasAppleCfg(rev, filePath))) {
+        paths.forEach(filePath => hits.add(filePath));
+      }
+    }
+  } catch {
+    return true;
+  }
+  return hits;
+}
+
 export function classifyGitDiff({
   baseSha,
   head = 'HEAD',
   forceAll = false,
   ref = '',
+  event = '',
   cwd = process.cwd(),
 } = {}) {
-  if (forceAll === true || forceAll === 'true') {
-    return noFastLane('force_all');
-  }
-  if (isTrunkRef(ref)) {
-    return noFastLane('trunk_ref');
+  const fullRun = fullRunReason(forceAll, ref, event);
+  if (fullRun) {
+    return noFastLane(fullRun);
   }
   if (!isValidBaseSha(baseSha)) {
     return noFastLane('invalid_base');
@@ -222,6 +310,7 @@ export function classifyGitDiff({
     stdio: ['ignore', 'pipe', 'pipe'],
   };
 
+  let mergeBase;
   try {
     execFileSync(
       'git',
@@ -233,7 +322,9 @@ export function classifyGitDiff({
       ['rev-parse', '--verify', '--quiet', `${head}^{commit}`],
       gitOpts
     );
-    execFileSync('git', ['merge-base', trimmedBase, head], gitOpts);
+    mergeBase = execFileSync('git', ['merge-base', trimmedBase, head], gitOpts)
+      .toString('utf8')
+      .trim();
   } catch {
     return noFastLane('unreachable_base');
   }
@@ -246,12 +337,23 @@ export function classifyGitDiff({
     return noFastLane('git_diff_error');
   }
 
-  const initial = classifyWebHostOnly({
-    nameStatus: diffBuf,
-    forceAll,
-    baseSha: trimmedBase,
-    ref,
-  });
+  const parsed = parseNameStatus(diffBuf);
+  const contentTouchesApple =
+    parsed.valid &&
+    !parsed.entries.some(entry => entry.paths.some(isAppleSpecificPath))
+      ? findAppleCfgPaths(cwd, mergeBase, head, parsed.entries)
+      : false;
+  const classify = nameStatus =>
+    classifyWebHostOnly({
+      nameStatus,
+      forceAll,
+      baseSha: trimmedBase,
+      ref,
+      event,
+      contentTouchesApple,
+    });
+
+  const initial = classify(diffBuf);
   if (
     !initial.webHostOnly &&
     !initial.desktopLeafOnly &&
@@ -261,7 +363,6 @@ export function classifyGitDiff({
     return initial;
   }
 
-  const parsed = parseNameStatus(diffBuf);
   if (!parsed.entries.some(entry => entry.status === 'A')) {
     return initial;
   }
@@ -274,12 +375,7 @@ export function classifyGitDiff({
     return noFastLane('git_diff_error');
   }
 
-  return classifyWebHostOnly({
-    nameStatus: copyDiffBuf,
-    forceAll,
-    baseSha: trimmedBase,
-    ref,
-  });
+  return classify(copyDiffBuf);
 }
 
 function parseCliArgs(argv) {
@@ -288,6 +384,7 @@ function parseCliArgs(argv) {
     head: 'HEAD',
     forceAll: process.env.FORCE_ALL ?? 'false',
     ref: process.env.GITHUB_REF ?? process.env.GITHUB_REF_NAME ?? '',
+    event: process.env.GITHUB_EVENT_NAME ?? '',
     githubOutput: process.env.GITHUB_OUTPUT ?? '',
     cwd: process.cwd(),
   };
@@ -306,6 +403,9 @@ function parseCliArgs(argv) {
       i++;
     } else if (flag === '--ref' && value !== undefined) {
       args.ref = value;
+      i++;
+    } else if (flag === '--event' && value !== undefined) {
+      args.event = value;
       i++;
     } else if (flag === '--github-output' && value !== undefined) {
       args.githubOutput = value;
@@ -327,6 +427,7 @@ function main() {
     head: args.head,
     forceAll: args.forceAll,
     ref: args.ref,
+    event: args.event,
     cwd: args.cwd,
   });
 
@@ -337,7 +438,8 @@ function main() {
         `desktop_leaf_only=${result.desktopLeafOnly}\n` +
         `desktop_rs_only=${result.desktopRsOnly}\n` +
         `backend_only=${result.backendOnly}\n` +
-        `web_wrapper_only=${result.webWrapperOnly}\n`
+        `web_wrapper_only=${result.webWrapperOnly}\n` +
+        `apple_specific=${result.appleSpecific}\n`
     );
   }
   const summary =
@@ -346,6 +448,7 @@ function main() {
   console.log(summary);
   console.log(`desktop_leaf_only=${result.desktopLeafOnly}`);
   console.log(`desktop_rs_only=${result.desktopRsOnly}`);
+  console.log(`apple_specific=${result.appleSpecific}`);
 }
 
 const isMain =

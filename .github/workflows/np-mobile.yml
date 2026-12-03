@@ -35,6 +35,7 @@ jobs:
       desktop-leaf-only: ${{ steps.classify.outputs.desktop_leaf_only }}
       backend-only: ${{ steps.classify.outputs.backend_only }}
       web-wrapper-only: ${{ steps.classify.outputs.web_wrapper_only }}
+      apple-specific: ${{ steps.base.outputs.force_all == 'true' && 'true' || steps.classify.outputs.apple_specific }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -122,6 +123,7 @@ jobs:
             --base "$BASE" \
             --force-all "$FORCE_ALL" \
             --ref "$GITHUB_REF" \
+            --event "${GITHUB_EVENT_NAME:-}" \
             --github-output "$GITHUB_OUTPUT"
 
   mobile-gates-and-web:
@@ -580,7 +582,8 @@ jobs:
       needs.changes.outputs.backend-only != 'true' &&
       needs.changes.outputs.web-wrapper-only != 'true' &&
       needs.changes.outputs.web-host-only != 'true' &&
-      needs.changes.outputs.desktop-leaf-only != 'true'
+      needs.changes.outputs.desktop-leaf-only != 'true' &&
+      needs.changes.outputs.apple-specific == 'true'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -613,7 +616,8 @@ jobs:
       needs.changes.outputs.backend-only != 'true' &&
       needs.changes.outputs.web-wrapper-only != 'true' &&
       needs.changes.outputs.web-host-only != 'true' &&
-      needs.changes.outputs.desktop-leaf-only != 'true'
+      needs.changes.outputs.desktop-leaf-only != 'true' &&
+      needs.changes.outputs.apple-specific == 'true'
     runs-on: macos-15
     timeout-minutes: 20
     steps:

@@ -30,6 +30,7 @@ jobs:
       web-host-only: ${{ steps.classify.outputs.web_host_only }}
       desktop-leaf-only: ${{ steps.classify.outputs.desktop_leaf_only }}
       desktop-rs-only: ${{ steps.classify.outputs.desktop_rs_only }}
+      apple-specific: ${{ steps.base.outputs.force_all == 'true' && 'true' || steps.classify.outputs.apple_specific }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -98,6 +99,7 @@ jobs:
             --base "$BASE" \
             --force-all "$FORCE_ALL" \
             --ref "$GITHUB_REF" \
+            --event "${GITHUB_EVENT_NAME:-}" \
             --github-output "$GITHUB_OUTPUT"
 
       - name: Detect changed paths
@@ -200,6 +202,8 @@ jobs:
               - '**/tsconfig*.json'
               - '.github/workflows/build-test.yml'
               - '.github/workflows/native-playground.yml'
+              - 'scripts/ci/classify-web-host-only.mjs'
+              - 'scripts/ci/classify-web-host-only.test.mjs'
 
   web-fast:
     name: Web Fast Checks
@@ -667,7 +671,9 @@ jobs:
   macos-headless:
     name: macOS Metal + CoreText Headless
     needs: changes
-    if: needs.changes.outputs.native-ui == 'true' && needs.changes.outputs.web-host-only != 'true'
+    # Topic branch pushes run this job only when they touch Apple code; Linux
+    # jobs cover the shared crates.
+    if: needs.changes.outputs.native-ui == 'true' && needs.changes.outputs.web-host-only != 'true' && needs.changes.outputs.apple-specific == 'true'
     runs-on: macos-15
     defaults:
       run:
@@ -696,25 +702,24 @@ jobs:
           CARGO_ENCODED_RUSTFLAGS="" cargo check --locked -p ui-tokens -p ui -p ui-kit --target aarch64-apple-ios
           CARGO_ENCODED_RUSTFLAGS="" cargo check --locked -p ui-tokens -p ui -p ui-kit --target aarch64-apple-ios-sim
 
-      - name: Run UI, doc, editor, and playground tests (default and harness)
+      - name: Run Apple platform, CoreText, and Metal tests
         if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: |
-          cargo test --locked -p ui-tokens -p ui -p ui-kit -p blocksuite-playground-doc -p blocksuite-editor -p playground
-          cargo test --locked -p ui --features harness --test bidi_multiline_controls --test touch_dispatch --test metal_atlas_fence
-          cargo test --locked -p playground --features harness --bin bs-harness
-          cargo check --locked -p ui-tokens -p ui -p ui-kit -p blocksuite-playground-doc -p blocksuite-editor -p playground --all-targets --features harness
+          cargo test --locked -p ui --lib -- platform:: text_system::
+          cargo test --locked -p ui --features harness --test metal_atlas_fence
 
       - name: Test Desktop on macOS
-        if: needs.changes.outputs.desktop-leaf-only == 'true'
         run: |
           cargo test --locked -p affine-desktop
-          cargo check --locked -p affine-desktop --all-targets --features harness
+          if [ "${{ needs.changes.outputs.desktop-leaf-only }}" = "true" ]; then
+            cargo check --locked -p affine-desktop --all-targets --features harness
+          fi
 
       - name: Deterministic Metal headless render and audit
         if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: |
           mkdir -p artifacts
-          cargo build --locked --profile test -p playground --features harness --bin bs-harness --tests
+          cargo build --locked --profile test -p playground --features harness --bin bs-harness
           ./target/debug/bs-harness render \
             --out artifacts/macos-run1.png \
             --snapshot artifacts/macos-run1.json \
