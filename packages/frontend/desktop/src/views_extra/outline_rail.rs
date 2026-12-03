@@ -164,15 +164,15 @@ impl RenderOnce for OutlineRail {
         let max_scroll = list.total_height() - list_height;
         let scroll = window.use_keyed_state(
             ElementId::NamedInteger(
-                SharedString::new_static("desktop.outline.rail.scroll"),
+                SharedString::new_static("outline-rail-scroll"),
                 ui::hash(&(&self.workspace, self.pane, &self.doc)),
             ),
             app,
             |_, _| 0.0_f32,
         );
-        let key = format!(
-            "desktop.outline.rail.{}/{}/{}",
-            self.workspace, self.pane, self.doc
+        let key = ElementId::NamedInteger(
+            SharedString::new_static("outline-rail"),
+            ui::hash(&(&self.workspace, self.pane, &self.doc)),
         );
         let hovered = window.use_keyed_state(key.clone(), app, |_, _| false);
         let expanded = *hovered.read(app);
@@ -180,7 +180,7 @@ impl RenderOnce for OutlineRail {
         let mut rail = div()
             .id(key)
             .occlude()
-            .snapshot(format_args!("desktop.outline.rail.{}", self.pane), None)
+            .snapshot(ui::snap_id!("desktop.outline.rail.{}", self.pane), None)
             .flex()
             .items_start();
         // Opening the panel centers the active entry in the list, as `scrollIntoView` does in
@@ -207,9 +207,12 @@ impl RenderOnce for OutlineRail {
 
         let content = if expanded {
             let panel = div()
-                .id("desktop.outline.rail.panel")
+                .id(ElementId::NamedInteger(
+                    SharedString::new_static("outline-rail-panel"),
+                    self.pane,
+                ))
                 .snapshot(
-                    format_args!("desktop.outline.rail.panel.{}", self.pane),
+                    ui::snap_id!("desktop.outline.rail.panel.{}", self.pane),
                     None,
                 )
                 .w(px(PANEL_WIDTH))
@@ -307,7 +310,10 @@ impl RenderOnce for OutlineRail {
             }
             let panel = panel.child(self.header(collapse, colors)).child(
                 div()
-                    .id("desktop.outline.rail.list")
+                    .id(ElementId::NamedInteger(
+                        SharedString::new_static("outline-rail-list"),
+                        self.pane,
+                    ))
                     .h(px(list_height))
                     .w_full()
                     .overflow_hidden()

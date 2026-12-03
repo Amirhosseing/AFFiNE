@@ -11,7 +11,7 @@ use ui_tokens::FONT_SANS;
 use crate::{
     DesktopFlexExt, DesktopPalette, JOURNAL_ICON_SVG, SETTINGS_ICON_SVG,
     doc_store::DesktopDocStore,
-    sidebar_tree::{SidebarRowIndex, TreeGroup, nav_row, render_tree_rows},
+    sidebar_tree::{SidebarRowIndex, SidebarRowKey, TreeGroup, nav_row, render_tree_rows},
     split_view::DesktopRoute,
     workbench::DesktopShellView,
 };
@@ -48,7 +48,7 @@ pub struct SidebarState {
     pub expanded_folders: BTreeSet<String>,
     pub workspace_menu_open: bool,
     pub(crate) expanded_groups: BTreeSet<TreeGroup>,
-    pub(crate) hovered_row: Option<ui::SharedString>,
+    pub(crate) hovered_row: Option<SidebarRowKey>,
     pub(crate) popup: Option<Popup>,
 }
 
