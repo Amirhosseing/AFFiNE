@@ -86,7 +86,7 @@ fn workspace_card(
         .h(px(32.0))
         .rounded(px(4.0))
         .cursor_pointer()
-        .hover(move |s| s.bg(palette.bg_hover))
+        .hover(move |s| s.bg(palette.hover_color))
         .child(
             div()
                 .size(px(22.0))
@@ -270,6 +270,10 @@ fn new_doc_menu(
     cx: &Context<DesktopShellView>,
 ) -> Stateful<ui::Div> {
     let id = "desktop.sidebar.new_doc_menu";
+    let menu_palette = DesktopPalette {
+        hover_overlay: palette.hover_color,
+        ..palette
+    };
     popup_panel(id, 164.0, palette, trigger_bounds, cx).children(
         [
             (
@@ -287,7 +291,7 @@ fn new_doc_menu(
         ]
         .into_iter()
         .map(|(action, icon, label, mode)| {
-            nav_row(action, icon, label, false, palette)
+            nav_row(action, icon, label, false, menu_palette)
                 .snapshot(action, Some(id))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.state.sidebar.dismiss_popups();
@@ -322,7 +326,7 @@ fn button(
         .flex_shrink(0.0)
         .rounded(px(4.0))
         .cursor_pointer()
-        .hover(move |s| s.bg(palette.bg_hover))
+        .hover(move |s| s.bg(palette.hover_color))
         .flex()
         .items_center()
         .justify_center()

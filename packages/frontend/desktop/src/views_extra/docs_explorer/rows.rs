@@ -1,14 +1,16 @@
 use affine_store::directory::DocMode;
 use ui::{
-    AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
+    AnyElement, App, BoxShadow, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, hsla, prelude::FluentBuilder as _, px,
+    svg,
 };
-use ui_tokens::icons::MORE_HORIZONTAL;
+use ui_tokens::{ThemeMode, icons::MORE_HORIZONTAL};
 
 use super::{Controls, DocAction, Menu};
 use crate::{
     DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG,
     doc_store::DesktopDocMeta,
+    theme_color, theme_tokens_for,
     views_extra::{
         display_time, resolve_tag_color,
         scroll::{DocRowKey, doc_identity},
@@ -40,6 +42,7 @@ pub(super) fn doc_row(
                 state.selected.contains(&doc.id),
             ),
             palette,
+            theme,
             controls,
         ))
     });
@@ -79,6 +82,7 @@ fn doc_item(
     grid: bool,
     (selecting, selected): (bool, bool),
     palette: DesktopPalette,
+    theme: ThemeMode,
     controls: &Controls,
 ) -> AnyElement {
     let id = doc.id.clone();
@@ -100,14 +104,7 @@ fn doc_item(
         )
         .group(group.clone())
         .min_w_0()
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .hover(move |style| style.bg(palette.hover_overlay))
-        .bg(if selected {
-            palette.bg_active
-        } else {
-            ui::transparent_black()
-        });
+        .cursor_pointer();
     let mut base = if selecting {
         base.on_click(controls.change(move |state, _| {
             if !state.selected.remove(&check_id) {
@@ -186,14 +183,49 @@ fn doc_item(
         .text_color(palette.text_muted)
         .child(display_time(Some(doc.updated_at_ms)));
     if grid {
+        let tokens = theme_tokens_for(theme);
+        let card_bg = theme_color(
+            tokens,
+            "--affine-v2-layer-background-mobile-secondary",
+            tokens.background_secondary,
+        );
+        let (border, hover_border) = if selected {
+            let primary = theme_color(
+                tokens,
+                "--affine-v2-layer-insideBorder-primaryBorder",
+                tokens.primary,
+            );
+            (primary, primary)
+        } else {
+            (
+                theme_color(
+                    tokens,
+                    "--affine-v2-layer-insideBorder-border",
+                    tokens.border,
+                ),
+                theme_color(tokens, "--affine-v2-pagelist-hoverBorder", tokens.border),
+            )
+        };
+        let shadow =
+            BoxShadow::new(px(0.0), px(2.0), hsla(0.0, 0.0, 0.0, 0.05)).blur_radius(px(3.0));
+        let hover_shadow =
+            BoxShadow::new(px(0.0), px(4.0), hsla(0.0, 0.0, 0.0, 0.10)).blur_radius(px(6.0));
         base.flex()
             .flex_1()
             .flex_col()
             .min_h(px(148.0))
-            .p(px(12.0))
+            .p(px(16.0))
             .gap(px(8.0))
+            .rounded(px(12.0))
+            .bg(card_bg)
             .border_1()
-            .border_color(palette.border)
+            .border_color(border)
+            .shadow([shadow].into_iter().collect())
+            .hover(move |style| {
+                style
+                    .border_color(hover_border)
+                    .shadow([hover_shadow].into_iter().collect())
+            })
             .child(title_row.child(more))
             .child(
                 div()
@@ -214,6 +246,13 @@ fn doc_item(
             .min_h(px(38.0))
             .px(px(8.0))
             .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(if selected {
+                palette.bg_active
+            } else {
+                ui::transparent_black()
+            })
+            .hover(move |style| style.bg(palette.hover_overlay))
             .child(title_row.flex_1().min_w(px(96.0)))
             .child(tags)
             .child(timestamp)

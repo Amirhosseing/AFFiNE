@@ -9,7 +9,7 @@ use ui::{
 use ui_tokens::FONT_SANS;
 
 use crate::{
-    DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, JOURNAL_ICON_SVG, SETTINGS_ICON_SVG,
+    DesktopFlexExt, DesktopPalette, JOURNAL_ICON_SVG, SETTINGS_ICON_SVG,
     doc_store::DesktopDocStore,
     sidebar_tree::{SidebarRowIndex, TreeGroup, nav_row, render_tree_rows},
     split_view::DesktopRoute,
@@ -160,7 +160,7 @@ pub(crate) fn render_sidebar(
     let routes = [
         (
             DesktopRoute::AllDocs,
-            DOC_ICON_SVG,
+            ui_tokens::icons::ALL_DOCS.svg.as_bytes(),
             matches!(active_route, DesktopRoute::AllDocs),
         ),
         (DesktopRoute::Journals, JOURNAL_ICON_SVG, journal_selected),

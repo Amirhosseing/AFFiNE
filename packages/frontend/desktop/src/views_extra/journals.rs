@@ -521,7 +521,7 @@ fn day_button(
             style.bg(if day == selected {
                 palette.accent
             } else {
-                palette.bg_hover
+                palette.hover_color
             })
         })
         .focus_visible(move |style| style.border_1().border_color(palette.accent))

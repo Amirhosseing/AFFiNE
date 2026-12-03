@@ -84,6 +84,85 @@ fn explorer_list_and_row_menu_use_their_own_hover_colors() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn explorer_grid_hover_keeps_card_fill_and_highlights_the_edge() -> Result<()> {
+    let card = "desktop.list.doc.doc-sync";
+    for (theme, fill, border, hover_border) in [
+        (ThemeMode::Light, 255, 230, 230),
+        (ThemeMode::Dark, 37, 65, 122),
+    ] {
+        let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+        state.navigate_active_pane(DesktopRoute::AllDocs);
+        let shell = Shell::new(state)?;
+        shell.click("desktop.explorer.grid")?;
+        let primary = [30, 150, 235];
+        for (selected, expected_border, expected_hover_border) in [
+            (false, [border; 3], [hover_border; 3]),
+            (true, primary, primary),
+        ] {
+            if selected {
+                shell.click("desktop.explorer.select")?;
+                shell.click(card)?;
+            }
+            let bounds = shell.bounds(card)?;
+            let x = (bounds.x + bounds.width * 0.75) as u32;
+            let top = bounds.y as u32;
+            let inside = (bounds.y + bounds.height * 0.62) as u32;
+            let below = (bounds.y + bounds.height + 3.0) as u32;
+            let grid_pixels = || {
+                shell.frame(|window| {
+                    let image = window.render_to_image()?;
+                    Ok([inside, top, below].map(|y| image.get_pixel(x, y).0))
+                })
+            };
+
+            shell.hover(point(px(1278.0), px(798.0)));
+            let [background, border_before, shadow_before] = grid_pixels()?;
+            check_rgb(background, [fill; 3], "grid card background");
+            check_rgb(border_before, expected_border, "grid card border");
+            shell.hover(point(px(x as f32 + 0.5), px(inside as f32 + 0.5)));
+            let [hover_fill, border_after, shadow_after] = grid_pixels()?;
+            assert_eq!(hover_fill, background, "{theme:?}: card fill");
+            check_rgb(
+                border_after,
+                expected_hover_border,
+                "hovered grid card border",
+            );
+            assert!(
+                shadow_after[0] < shadow_before[0],
+                "{theme:?}: hover shadow {shadow_before:?} became {shadow_after:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sidebar_new_document_menu_uses_menu_hover_color() -> Result<()> {
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let shell = Shell::new(DesktopAppState::seed_showcase(theme, "2026-12-02"))?;
+        shell.click("desktop.sidebar.new_doc_options")?;
+        shell.bounds("desktop.sidebar.new_doc_menu")?;
+        for id in [
+            "desktop.sidebar.menu_new_page",
+            "desktop.sidebar.new_edgeless",
+        ] {
+            shell.check_hover(id, 0.85, Some(palette_for(theme).hover_color))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_rgb(pixel: [u8; 4], expected: [u8; 3], label: &str) {
+    assert_eq!(pixel[3], 255, "{label}: surface alpha");
+    for (actual, expected) in pixel.into_iter().zip(expected) {
+        assert!(
+            actual.abs_diff(expected) <= 1,
+            "{label}: channel {actual}, expected {expected}, pixel {pixel:?}"
+        );
+    }
+}
+
 struct Shell {
     app: ApplicationHandle,
     handle: WindowHandle<DesktopShellView>,
