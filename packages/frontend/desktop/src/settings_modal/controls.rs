@@ -15,18 +15,26 @@ use crate::{
     workbench::DesktopShellView,
 };
 
-pub(super) fn scroll_area(
-    id: &'static str,
-    state_id: &'static str,
-    body: Div,
-    window: &mut Window,
-    app: &mut App,
-) -> Stateful<Div> {
-    let state = window.use_keyed_state(state_id, app, |_, _| {
-        Rc::new(Cell::new(ScrollAxis::default()))
-    });
-    let axis = state.read(app).clone();
-    let scroll = axis.clone();
+#[derive(Clone)]
+pub(super) struct ScrollRegion {
+    axis: Rc<Cell<ScrollAxis>>,
+    viewport: Rc<Cell<ui::Bounds<ui::Pixels>>>,
+}
+
+impl ScrollRegion {
+    pub(super) fn use_state(state_id: &'static str, window: &mut Window, app: &mut App) -> Self {
+        window
+            .use_keyed_state(state_id, app, |_, _| Self {
+                axis: Rc::new(Cell::new(ScrollAxis::default())),
+                viewport: Rc::new(Cell::new(ui::Bounds::default())),
+            })
+            .read(app)
+            .clone()
+    }
+}
+
+pub(super) fn scroll_area(id: &'static str, region: &ScrollRegion, body: Div) -> Stateful<Div> {
+    let axis = region.axis.clone();
     div()
         .id(id)
         .snapshot(id, Some(MODAL_ID))
@@ -45,13 +53,13 @@ pub(super) fn scroll_area(
         })
         .child(ScrollBody {
             body: body.into_any_element(),
-            axis: scroll,
+            region: region.clone(),
         })
 }
 
 struct ScrollBody {
     body: ui::AnyElement,
-    axis: Rc<Cell<ScrollAxis>>,
+    region: ScrollRegion,
 }
 
 impl ui::Element for ScrollBody {
@@ -84,9 +92,11 @@ impl ui::Element for ScrollBody {
         window: &mut Window,
         app: &mut App,
     ) {
-        let max = f32::from(bounds.size.height - window.content_mask().bounds.size.height);
-        let axis = ScrollAxis::new(self.axis.get().offset, max);
-        self.axis.set(axis);
+        let viewport = window.content_mask().bounds;
+        let max = f32::from(bounds.size.height - viewport.size.height);
+        let axis = ScrollAxis::new(self.region.axis.get().offset, max);
+        self.region.axis.set(axis);
+        self.region.viewport.set(viewport);
         window.with_element_offset(ui::point(px(0.0), px(-axis.offset)), |window| {
             self.body.prepaint(window, app);
         });
@@ -106,44 +116,137 @@ impl ui::Element for ScrollBody {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct FocusStop {
+    pub(super) handle: FocusHandle,
+    pub(super) bounds: Rc<Cell<ui::Bounds<ui::Pixels>>>,
+    scroll: Option<ScrollRegion>,
+}
+
+impl FocusStop {
+    pub(super) fn probe(&self) -> impl IntoElement + use<> {
+        let bounds = self.bounds.clone();
+        ui::canvas(move |area, _, _| bounds.set(area), |_, (), _, _| {})
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+    }
+
+    pub(super) fn reveal(&self, window: &mut Window) {
+        let Some(region) = &self.scroll else {
+            return;
+        };
+        let item = self.bounds.get();
+        let viewport = region.viewport.get();
+        if item.size.height <= px(0.0) || viewport.size.height <= px(0.0) {
+            return;
+        }
+        const MARGIN: f32 = 12.0;
+        let top = f32::from(item.origin.y);
+        let bottom = top + f32::from(item.size.height);
+        let view_top = f32::from(viewport.origin.y);
+        let view_bottom = view_top + f32::from(viewport.size.height);
+        let margin = MARGIN.min(f32::from(viewport.size.height - item.size.height).max(0.0) / 2.0);
+        let delta = if bottom + margin > view_bottom {
+            (bottom + margin) - view_bottom
+        } else if top - margin < view_top {
+            (top - margin) - view_top
+        } else {
+            0.0
+        };
+        if delta != 0.0 {
+            let axis = region.axis.get();
+            let next = ScrollAxis::new(axis.offset + delta, axis.max);
+            if next.offset != axis.offset {
+                region.axis.set(next);
+                window.refresh();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FocusStops {
+    stops: Vec<FocusStop>,
+    scroll: Option<ScrollRegion>,
+}
+
+impl FocusStops {
+    pub(super) fn set_scroll(&mut self, scroll: Option<ScrollRegion>) {
+        self.scroll = scroll;
+    }
+
+    pub(super) fn step(&self, backward: bool, window: &mut Window, app: &mut App) -> bool {
+        if self.stops.is_empty() {
+            return false;
+        }
+        let current = self
+            .stops
+            .iter()
+            .position(|stop| stop.handle.is_focused(window));
+        let next = if backward {
+            current.map_or(self.stops.len() - 1, |i| {
+                if i == 0 { self.stops.len() - 1 } else { i - 1 }
+            })
+        } else {
+            current.map_or(0, |i| (i + 1) % self.stops.len())
+        };
+        self.stops[next].reveal(window);
+        window.focus(&self.stops[next].handle, app);
+        window.refresh();
+        true
+    }
+}
+
 pub(super) fn focus_stop(
     id: &'static str,
-    stops: &mut Vec<FocusHandle>,
+    stops: &mut FocusStops,
     window: &mut Window,
     app: &mut App,
-) -> FocusHandle {
+) -> FocusStop {
     let key = ElementId::NamedInteger(
         SharedString::new_static("desktop.settings.focus"),
         ui::hash(&id),
     );
-    let handle = window
-        .use_keyed_state(key, app, |_, cx| cx.focus_handle())
+    let (handle, bounds) = window
+        .use_keyed_state(key, app, |_, cx| {
+            (cx.focus_handle(), Rc::new(Cell::new(ui::Bounds::default())))
+        })
         .read(app)
         .clone();
-    stops.push(handle.clone());
-    handle
+    let stop = FocusStop {
+        handle,
+        bounds,
+        scroll: stops.scroll.clone(),
+    };
+    stops.stops.push(stop.clone());
+    stop
 }
 
 pub(super) fn navigation(
-    compact: bool,
     page: Page,
     selection: &Entity<Page>,
     (palette, mode): (DesktopPalette, ui_tokens::ThemeMode),
-    stops: &mut Vec<FocusHandle>,
+    nav_scroll: Option<&ScrollRegion>,
+    stops: &mut FocusStops,
     window: &mut Window,
     app: &mut App,
 ) -> impl IntoElement + use<> {
+    let compact = nav_scroll.is_none();
     let tokens = crate::theme_tokens_for(mode);
     let icon_color = crate::theme_color(tokens, "--affine-v2-icon-primary", tokens.text_primary);
     let mut item = |tab: Page| {
-        let focus = focus_stop(tab.id(), stops, window, app);
-        let click_focus = focus.clone();
+        let stop = focus_stop(tab.id(), stops, window, app);
+        let click_focus = stop.handle.clone();
+        let key_stop = stop.clone();
         let selection_click = selection.clone();
         let selection_key = selection.clone();
         let accent = palette.accent;
         let button = button(tab.id())
-            .track_focus(&focus)
-            .snapshot_focused(focus.is_focused(window))
+            .relative()
+            .track_focus(&stop.handle)
+            .snapshot_focused(stop.handle.is_focused(window))
             .border_1()
             .border_color(ui::transparent_black())
             .focus_visible(move |style| style.border_color(accent))
@@ -173,6 +276,7 @@ pub(super) fn navigation(
                 if matches!(event.keystroke.key.as_str(), "enter" | "space")
                     && !event.keystroke.modifiers.modified()
                 {
+                    key_stop.reveal(window);
                     selection_key.update(app, |selection, cx| {
                         if *selection != tab {
                             *selection = tab;
@@ -182,7 +286,8 @@ pub(super) fn navigation(
                     window.prevent_default();
                     app.stop_propagation();
                 }
-            });
+            })
+            .child(stop.probe());
         (if compact {
             button
         } else {
@@ -208,19 +313,7 @@ pub(super) fn navigation(
         .flex_shrink(0.0)
         .bg(palette.bg_surface)
         .p(px(12.0));
-    if compact {
-        nav.gap(px(6.0))
-            .child(title)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .children(Page::ALL.into_iter().map(&mut item)),
-            )
-            .into_any_element()
-    } else {
+    if let Some(nav_scroll) = nav_scroll {
         let mut group = |label, tabs: &[Page]| {
             div()
                 .flex()
@@ -249,16 +342,22 @@ pub(super) fn navigation(
             .child(workspace)
             .child(div().flex_1())
             .child(about);
-        scroll_area(
-            "desktop.settings.navigation",
-            "desktop.settings.navigation.state",
-            body,
-            window,
-            app,
-        )
-        .w(px(SIDEBAR_WIDTH))
-        .flex_shrink(0.0)
-        .into_any_element()
+        scroll_area("desktop.settings.navigation", nav_scroll, body)
+            .w(px(SIDEBAR_WIDTH))
+            .flex_shrink(0.0)
+            .into_any_element()
+    } else {
+        nav.gap(px(6.0))
+            .child(title)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .children(Page::ALL.into_iter().map(&mut item)),
+            )
+            .into_any_element()
     }
 }
 
@@ -278,7 +377,7 @@ pub(super) fn picker<T, C, F>(
     choices: C,
     selected: T,
     apply: F,
-    stops: &mut Vec<FocusHandle>,
+    stops: &mut FocusStops,
     window: &mut Window,
     app: &mut App,
 ) -> impl IntoElement + use<T, C, F>
@@ -528,7 +627,7 @@ struct SwitchItem {
     id: &'static str,
     label: &'static str,
     selected: bool,
-    focus: Option<FocusHandle>,
+    focus: Option<FocusStop>,
     /// `None` renders the option read-only.
     activate: Option<ActivateHandler>,
 }
@@ -572,7 +671,7 @@ impl RenderOnce for SwitchGroup {
                     && item
                         .focus
                         .as_ref()
-                        .is_some_and(|focus| focus.is_focused(window));
+                        .is_some_and(|stop| stop.handle.is_focused(window));
                 let mut pill = div()
                     .flex()
                     .flex_1()
@@ -603,36 +702,48 @@ impl RenderOnce for SwitchGroup {
                 } else {
                     pill.text_color(text)
                 };
+                let key_stop = item.focus.clone();
                 let mut option = div()
                     .id(item.id)
                     .snapshot(item.id, parent)
                     .group(SWITCH_GROUP)
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
                     .child(pill);
-                if let Some(focus) = item.focus {
-                    let down_focus = focus.clone();
+                if let Some(stop) = item.focus {
+                    let down_focus = stop.handle.clone();
                     option = option
-                        .track_focus(&focus)
-                        .snapshot_focused(focus.is_focused(window))
+                        .track_focus(&stop.handle)
+                        .snapshot_focused(stop.handle.is_focused(window))
                         .on_mouse_down(MouseButton::Left, move |_, window, app| {
                             window.focus(&down_focus, app);
-                        });
+                        })
+                        .child(stop.probe());
                 }
+                let selected = item.selected;
                 match item.activate {
-                    Some(_) if item.selected => option.cursor_pointer(),
                     Some(activate) => {
                         let click_activate = activate.clone();
                         option
                             .cursor_pointer()
-                            .on_click(move |_, _, app| click_activate(app))
+                            .on_click(move |_, _, app| {
+                                if !selected {
+                                    click_activate(app);
+                                }
+                            })
                             .on_key_down(move |event, window, app| {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space")
                                     && !event.keystroke.modifiers.modified()
                                 {
-                                    activate(app);
+                                    if let Some(stop) = &key_stop {
+                                        stop.reveal(window);
+                                    }
+                                    if !selected {
+                                        activate(app);
+                                    }
                                     window.prevent_default();
                                     app.stop_propagation();
                                 }

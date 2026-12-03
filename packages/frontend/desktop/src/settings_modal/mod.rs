@@ -12,7 +12,7 @@ use ui::{
 use ui_tokens::FONT_SANS;
 
 pub(crate) use controls::page_width_picker;
-use controls::{button, focus_stop, navigation, scroll_area};
+use controls::{FocusStops, ScrollRegion, button, focus_stop, navigation, scroll_area};
 use pages::Page;
 
 use crate::{
@@ -79,16 +79,21 @@ impl RenderOnce for SettingsModal {
         let palette = self.palette;
         let shell = self.shell.downgrade();
         let theme = crate::theme_tokens_for(mode);
-        let mut stops = Vec::new();
+        let mut stops = FocusStops::default();
+        let nav_scroll = (!compact)
+            .then(|| ScrollRegion::use_state("desktop.settings.navigation.state", window, app));
+        stops.set_scroll(nav_scroll.clone());
         let nav = navigation(
-            compact,
             page,
             &selection,
             (palette, mode),
+            nav_scroll.as_ref(),
             &mut stops,
             window,
             app,
         );
+        let page_scroll = ScrollRegion::use_state(page.id(), window, app);
+        stops.set_scroll(Some(page_scroll.clone()));
         let body = div()
             .flex()
             .flex_col()
@@ -98,10 +103,11 @@ impl RenderOnce for SettingsModal {
             .p(px(if compact { 16.0 } else { 24.0 }))
             .pt(px(if compact { 20.0 } else { 40.0 }))
             .child(self.render_page(page, width < 800.0, &mut stops, window, app));
-        let pane = scroll_area("desktop.settings.scroll", page.id(), body, window, app)
+        let pane = scroll_area("desktop.settings.scroll", &page_scroll, body)
             .flex_1()
             .min_w_0();
-        let close_focus = focus_stop("desktop.settings.close", &mut stops, window, app);
+        stops.set_scroll(None);
+        let close_focus = focus_stop("desktop.settings.close", &mut stops, window, app).handle;
         let close_down = close_focus.clone();
         let close_key_shell = shell.clone();
         let modal = div()
@@ -117,17 +123,8 @@ impl RenderOnce for SettingsModal {
                     && !m.control
                     && !m.alt
                     && !m.platform
-                    && !stops.is_empty()
+                    && stops.step(m.shift, window, app)
                 {
-                    let current = stops.iter().position(|handle| handle.is_focused(window));
-                    let next = if m.shift {
-                        current.map_or(stops.len() - 1, |i| {
-                            if i == 0 { stops.len() - 1 } else { i - 1 }
-                        })
-                    } else {
-                        current.map_or(0, |i| (i + 1) % stops.len())
-                    };
-                    window.focus(&stops[next], app);
                     window.prevent_default();
                     app.stop_propagation();
                 }

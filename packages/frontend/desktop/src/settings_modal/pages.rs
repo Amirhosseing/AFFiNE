@@ -3,15 +3,15 @@
 use affine_store::directory::DocMode;
 use playground::EditorFontStyle::{Mono, Sans, Serif};
 use ui::{
-    App, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled,
-    Window, div, px,
+    App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px,
 };
 use ui_tokens::icons;
 
 use super::{
     MODAL_ID, SettingsModal,
     controls::{
-        control_row, control_section, description_text, picker, readonly_select, section, value_row,
+        FocusStops, control_row, control_section, description_text, picker, readonly_select,
+        section, value_row,
     },
     new_doc_default_mode,
 };
@@ -77,7 +77,7 @@ impl SettingsModal {
         &self,
         page: Page,
         stacked: bool,
-        stops: &mut Vec<FocusHandle>,
+        stops: &mut FocusStops,
         window: &mut Window,
         app: &mut App,
     ) -> impl IntoElement + use<> {
@@ -255,7 +255,7 @@ impl SettingsModal {
     fn appearance(
         &self,
         stacked: bool,
-        stops: &mut Vec<FocusHandle>,
+        stops: &mut FocusStops,
         window: &mut Window,
         app: &mut App,
     ) -> Vec<Div> {

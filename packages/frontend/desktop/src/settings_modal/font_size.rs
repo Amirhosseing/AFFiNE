@@ -1,13 +1,11 @@
 //! Font size control for the editor settings.
 
-use std::{cell::Cell, rc::Rc};
-
 use ui::{
-    App, AppContext, Bounds, Entity, FocusHandle, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Render, Styled, WeakEntity, Window, canvas, div, px,
+    App, AppContext, Bounds, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Render, Styled, WeakEntity, Window, canvas, div, px,
 };
 
-use super::controls::focus_stop;
+use super::controls::{FocusStops, focus_stop};
 use crate::{DesktopFlexExt, DesktopPalette, DesktopShellView, state::EditorFontPreferences};
 
 const SLIDER_ID: &str = "desktop.settings.font.size";
@@ -25,15 +23,17 @@ pub(super) fn slider(
     shell: &Entity<DesktopShellView>,
     size: u8,
     palette: DesktopPalette,
-    stops: &mut Vec<FocusHandle>,
+    stops: &mut FocusStops,
     window: &mut Window,
     app: &mut App,
 ) -> impl IntoElement + use<> {
-    let focus = focus_stop(SLIDER_ID, stops, window, app);
+    let stop = focus_stop(SLIDER_ID, stops, window, app);
+    let focus = stop.handle.clone();
     let pointer_focus = focus.clone();
+    let key_stop = stop.clone();
     let range = EditorFontPreferences::SIZES;
     let fraction = f32::from(size - range.start()) / f32::from(range.end() - range.start());
-    let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let bounds = stop.bounds.clone();
     let pointer_bounds = bounds.clone();
     let pointer_shell = shell.downgrade();
     let drag_shell = shell.downgrade();
@@ -69,7 +69,7 @@ pub(super) fn slider(
         .on_drag_move::<FontSizeDrag>(move |event, _, app| {
             set_from_pointer(&drag_shell, event.bounds, event.event.position.x, app);
         })
-        .on_key_down(move |event, _, app| {
+        .on_key_down(move |event, window, app| {
             if event.keystroke.modifiers.modified() {
                 return;
             }
@@ -81,7 +81,9 @@ pub(super) fn slider(
                 "end" => *range.end(),
                 _ => return,
             };
+            key_stop.reveal(window);
             apply_size(&keyboard_shell, next, app);
+            window.prevent_default();
             app.stop_propagation();
         })
         .child(

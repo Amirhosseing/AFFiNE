@@ -15,8 +15,8 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(state: DesktopAppState) -> Self {
-        let (platform, app, handle, window) = open_test_shell(state, 1280, 800);
+    fn new_sized(state: DesktopAppState, width: u32, height: u32) -> Self {
+        let (platform, app, handle, window) = open_test_shell(state, width, height);
         let desktop = Self {
             platform,
             app,
@@ -25,6 +25,10 @@ impl Desktop {
         };
         desktop.frame();
         desktop
+    }
+
+    fn new(state: DesktopAppState) -> Self {
+        Self::new_sized(state, 1280, 800)
     }
 
     fn frame(&self) {
@@ -71,14 +75,42 @@ impl Desktop {
         self.frame();
     }
 
+    fn scroll_at(&self, id: &str, dy: f32) {
+        let position = self.inspect(|_, window, _| {
+            let b = window.frame_snapshot().elements[id].bounds;
+            point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0))
+        });
+        self.window
+            .dispatch_input(ui::PlatformInput::MouseMove(ui::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: ui::Modifiers::default(),
+            }));
+        self.window
+            .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                position,
+                delta: ui::ScrollDelta::Pixels(point(px(0.0), px(dy))),
+                modifiers: ui::Modifiers::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                source: ui::ScrollSource::Pointer,
+            }));
+        self.frame();
+    }
+
     fn evidence(&self, file: &str) {
         let Some(dir) = std::env::var_os("DESKTOP_24E2B_EVIDENCE") else {
             return;
         };
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let image = self.inspect(|_, window, _| window.render_to_image().unwrap());
-        assert_eq!(image.dimensions(), (1280, 800));
+        let (image, expected) = self.inspect(|_, window, _| {
+            let vp = window.viewport_size();
+            (
+                window.render_to_image().unwrap(),
+                (f32::from(vp.width) as u32, f32::from(vp.height) as u32),
+            )
+        });
+        assert_eq!(image.dimensions(), expected);
         image.save(dir.join(file)).unwrap();
     }
 
@@ -414,6 +446,149 @@ fn settings_modal_keyboard_navigation_shows_focus_rings_and_configures_editor_fo
         );
     });
     desktop.evidence("after-settings-focus-sans-dark.png");
+}
+
+#[test]
+fn settings_modal_keyboard_tab_scrolls_offscreen_controls_into_view_on_short_windows() {
+    let editor_stops = [
+        ("desktop.settings.mode.page", None),
+        ("desktop.settings.mode.edgeless", None),
+        ("desktop.settings.font.sans", None),
+        ("desktop.settings.font.serif", None),
+        ("desktop.settings.font.mono", None),
+        ("desktop.settings.font.size", Some(4.0)),
+        ("desktop.settings.page_width.standard", None),
+        ("desktop.settings.page_width.full", None),
+    ];
+    for (w, h) in [(700, 480), (640, 400), (390, 640)] {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+        state.open_settings();
+        let desktop = Desktop::new_sized(state, w, h);
+
+        // Select Editor tab in compact header (Appearance -> Editor -> Enter), then step past 4 remaining nav tabs.
+        desktop.key("tab");
+        desktop.key("tab");
+        desktop.key("enter");
+        for _ in 0..4 {
+            desktop.key("tab");
+        }
+        for (id, top_strip) in editor_stops {
+            desktop.key("tab");
+            if id == "desktop.settings.font.size" {
+                desktop.key("end");
+                desktop.assert_font(Sans, 24);
+                if (w, h) == (700, 480) {
+                    desktop.evidence("after-settings-700x480-slider-light.png");
+                    desktop.scroll_at("desktop.settings.scroll", 400.0);
+                    desktop.inspect(|_, window, _| {
+                        let elements = &window.frame_snapshot().elements;
+                        assert!(
+                            elements[id].bounds.bottom()
+                                > elements["desktop.settings.scroll"].bounds.bottom()
+                        );
+                    });
+                    desktop.key("right");
+                    desktop.assert_font(Sans, 24);
+                }
+            }
+            if (w, h) == (700, 480) && id == "desktop.settings.page_width.standard" {
+                crate::wasm_entry::TEST_PAGE_WIDTH.with_borrow_mut(|saved| *saved = None);
+                desktop.scroll_at("desktop.settings.scroll", 400.0);
+                desktop.inspect(|_, window, _| {
+                    let elements = &window.frame_snapshot().elements;
+                    assert!(elements[id].focused);
+                    assert!(
+                        elements[id].bounds.bottom()
+                            > elements["desktop.settings.scroll"].bounds.bottom()
+                    );
+                });
+                desktop.key("space");
+                desktop.inspect(|shell, _, _| {
+                    assert!(!shell.state.full_width_layout());
+                    assert_eq!(
+                        crate::wasm_entry::TEST_PAGE_WIDTH.with_borrow(Clone::clone),
+                        None
+                    );
+                });
+            }
+            desktop.inspect(|_, window, _| {
+                let image = window.render_to_image().unwrap();
+                let elements = &window.frame_snapshot().elements;
+                let pane = elements["desktop.settings.scroll"].bounds;
+                let rect = elements[id].bounds;
+                assert!(elements[id].focused, "{w}x{h} {id}");
+                assert!(
+                    rect.y >= pane.y && rect.bottom() <= pane.bottom(),
+                    "{w}x{h} {id} {rect:?} not inside scroll pane {pane:?}"
+                );
+                assert!(
+                    count_pixels(&image, rect, top_strip, is_accent) > 30,
+                    "{w}x{h} {id} missing visible focus ring"
+                );
+            });
+        }
+        if (w, h) == (700, 480) {
+            desktop.evidence("after-settings-700x480-page-width-light.png");
+        }
+
+        // Shift+Tab back up from Full width to Page mode option; every stop stays inside scroll pane.
+        for &(id, top_strip) in editor_stops[..editor_stops.len() - 1].iter().rev() {
+            desktop.key("shift-tab");
+            desktop.inspect(|_, window, _| {
+                let image = window.render_to_image().unwrap();
+                let elements = &window.frame_snapshot().elements;
+                let pane = elements["desktop.settings.scroll"].bounds;
+                let rect = elements[id].bounds;
+                assert!(elements[id].focused, "{w}x{h} reverse {id}");
+                assert!(
+                    rect.y >= pane.y && rect.bottom() <= pane.bottom(),
+                    "{w}x{h} reverse {id} {rect:?} not inside scroll pane {pane:?}"
+                );
+                assert!(
+                    count_pixels(&image, rect, top_strip, is_accent) > 30,
+                    "{w}x{h} reverse {id} missing visible focus ring"
+                );
+            });
+        }
+    }
+
+    // Wide-but-short window (800x260): left sidebar navigation scrolls About into view on Tab.
+    let mut wide_short = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+    wide_short.open_settings();
+    let short_nav = Desktop::new_sized(wide_short, 800, 260);
+    for _ in 0..6 {
+        short_nav.key("tab");
+    }
+    short_nav.inspect(|_, window, _| {
+        let image = window.render_to_image().unwrap();
+        let elements = &window.frame_snapshot().elements;
+        let nav = elements["desktop.settings.navigation"].bounds;
+        let about = elements["desktop.settings.about"].bounds;
+        assert!(elements["desktop.settings.about"].focused);
+        assert!(
+            about.y >= nav.y && about.bottom() <= nav.bottom(),
+            "about {about:?} not inside navigation {nav:?}"
+        );
+        assert!(count_pixels(&image, about, None, is_accent) > 30);
+    });
+    short_nav.key("enter");
+    short_nav.scroll_at("desktop.settings.navigation", 400.0);
+    short_nav.inspect(|_, window, _| {
+        let elements = &window.frame_snapshot().elements;
+        assert!(
+            elements["desktop.settings.about"].bounds.bottom()
+                > elements["desktop.settings.navigation"].bounds.bottom()
+        );
+    });
+    short_nav.key("space");
+    short_nav.inspect(|_, window, _| {
+        let image = window.render_to_image().unwrap();
+        let elements = &window.frame_snapshot().elements;
+        let nav = elements["desktop.settings.navigation"].bounds;
+        let about = elements["desktop.settings.about"].bounds;
+        assert!(about.y >= nav.y && about.bottom() <= nav.bottom());
+        assert!(count_pixels(&image, about, None, is_accent) > 30);
+    });
 }
 
 const PRESENT: &str = "chrome.edgeless_toolbar.present";
