@@ -489,6 +489,7 @@ jobs:
             "$playground_pkg/playground_bg.opt.wasm" \
             "$desktop_pkg/affine_desktop_bg.opt.wasm"
           mv "$playground_pkg/playground_bg.opt.wasm" "$playground_pkg/playground_bg.wasm"
+          mv "$desktop_pkg/affine_desktop_bg.opt.wasm" "$desktop_pkg/affine_desktop_bg.wasm"
           WASM_RAW=$(wc -c < "$playground_pkg/playground_bg.wasm" | tr -d ' ')
           WASM_GZIP=$(gzip -9 -c "$playground_pkg/playground_bg.wasm" | wc -c | tr -d ' ')
           echo "raw=$WASM_RAW" >> "$GITHUB_OUTPUT"
@@ -506,6 +507,14 @@ jobs:
           test -s artifacts/wasm-chromium-edgeless.png
           echo "Chromium Web smoke	$(( $(date +%s) - t0 ))" >> /tmp/np-wasm-timings.tsv
 
+      - name: Run headless Chromium Desktop persistence smoke
+        run: |
+          t0=$(date +%s)
+          node hosts/web/scripts/verify-desktop-persistence.mjs \
+            --pkg artifacts/desktop-pkg \
+            --out artifacts/desktop-persistence
+          echo "Chromium Desktop persistence	$(( $(date +%s) - t0 ))" >> /tmp/np-wasm-timings.tsv
+
       - name: Upload Web smoke artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -514,6 +523,7 @@ jobs:
           path: |
             packages/frontend/artifacts/wasm-chromium.png
             packages/frontend/artifacts/wasm-chromium-edgeless.png
+            packages/frontend/artifacts/desktop-persistence/*.png
           if-no-files-found: ignore
 
       - name: Summarize step timings

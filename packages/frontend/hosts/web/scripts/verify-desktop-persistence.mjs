@@ -681,6 +681,11 @@ async function checkPersistence(page, url, save) {
       'IndexedDB holds the title and paragraph of the open page'
     );
     assert.equal(await page.evaluate('location.search'), route);
+    assert.deepEqual(
+      new Set(await readStore(page, MAIN_WORKSPACE)),
+      new Set([...seeded, boardId, docId]),
+      'the workspace contains exactly the two new documents'
+    );
     const changed = differentPixelRatio(before.img, after.img);
     const fromSeed = differentPixelRatio(first.img, after.img);
     console.log(
