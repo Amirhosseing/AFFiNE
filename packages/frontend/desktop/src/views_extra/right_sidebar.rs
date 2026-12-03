@@ -5,7 +5,7 @@ use ui::{
     ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
     div, px, svg,
 };
-use ui_tokens::{DARK_THEME, FONT_SANS, LIGHT_THEME, Rgba, ThemeMode, icons::BULLETED_LIST};
+use ui_tokens::{DARK_THEME, FONT_SANS, LIGHT_THEME, ThemeMode, icons::BULLETED_LIST};
 
 use super::{button, created_at, display_time, max_width, tag_chip, update_tag, vertical_scroll};
 use crate::{
@@ -15,6 +15,8 @@ use crate::{
 };
 
 pub const WORKBENCH_SIDEBAR_WIDTH: f32 = 320.0;
+
+const FALLBACK_TAG_RGB: u32 = 0x64748b;
 
 pub(crate) fn render_doc_inspector(
     tab: DocInspectorTab,
@@ -340,7 +342,7 @@ impl RenderOnce for Properties {
             }
         };
         for tag in &meta.tags {
-            let chip = tag_chip(tag, resolve_tag_color(tag, store, theme), palette);
+            let chip = tag_chip(tag, Some(resolve_tag_color(tag, store, theme)), palette);
             tags = tags.child(if writable {
                 chip.child(
                     button(
@@ -401,7 +403,7 @@ impl RenderOnce for Properties {
                 if !meta.tags.contains(&tag) {
                     has_options = true;
                     let color = resolve_tag_color(&tag, store, theme);
-                    let mut option = button(
+                    let option = button(
                         ElementId::NamedInteger(
                             SharedString::new_static("inspector-tag-option"),
                             ui::hash(&tag),
@@ -410,16 +412,14 @@ impl RenderOnce for Properties {
                         palette,
                         true,
                     )
-                    .gap(px(5.0));
-                    if let Some(rgb) = color {
-                        option = option.child(
-                            div()
-                                .size(px(6.0))
-                                .flex_shrink(0.0)
-                                .rounded(px(3.0))
-                                .bg(ui::rgb(rgb & 0x00ff_ffff)),
-                        );
-                    }
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .flex_shrink(0.0)
+                            .rounded(px(3.0))
+                            .bg(ui::rgb(color & 0x00ff_ffff)),
+                    );
                     options = options.child(option.child(tag.clone()).on_click(change(tag, true)));
                 }
             }
@@ -520,27 +520,17 @@ impl Properties {
     }
 }
 
-fn rgba_to_rgb_u32(rgba: Rgba) -> u32 {
-    (u32::from(rgba.r) << 16) | (u32::from(rgba.g) << 8) | u32::from(rgba.b)
-}
-
-fn theme_tag_color(rgb: u32, theme: ThemeMode) -> u32 {
-    if theme == ThemeMode::Dark {
-        for &(name, light_rgba) in LIGHT_THEME.colors {
-            if name.starts_with("--affine-tag-")
-                && rgba_to_rgb_u32(light_rgba) == rgb
-                && let Some(dark_rgba) = DARK_THEME.color(name)
-            {
-                return rgba_to_rgb_u32(dark_rgba);
-            }
-        }
-    }
-    rgb
-}
-
-fn resolve_tag_color(tag: &str, store: &DesktopDocStore, theme: ThemeMode) -> Option<u32> {
-    let rgb = store.tag_colors.get(tag).copied()?;
-    Some(theme_tag_color(rgb, theme))
+fn resolve_tag_color(tag: &str, store: &DesktopDocStore, theme: ThemeMode) -> u32 {
+    let tokens = match theme {
+        ThemeMode::Light => &LIGHT_THEME,
+        ThemeMode::Dark => &DARK_THEME,
+    };
+    store
+        .views()
+        .tag(tag)
+        .map(|tag| tag.color(tokens))
+        .or_else(|| store.tag_colors.get(tag).copied())
+        .unwrap_or(FALLBACK_TAG_RGB)
 }
 
 fn property(label: &'static str, value: Div, palette: DesktopPalette) -> Div {
@@ -639,75 +629,158 @@ pub fn render_doc_info_dialog(
 
 #[cfg(test)]
 mod tests {
-    use affine_store::workspace_db::{NavigationEdit, WorkspaceTag};
+    use affine_store::workspace_db::{NavigationEdit, WorkspaceDb, WorkspaceTag};
     use ui::{
         AppContext as _, Application, Bounds, HeadlessPlatform, PlatformInput, ScrollDelta,
         ScrollEvent, WindowBounds, WindowOptions, point, px, size,
     };
 
     use super::*;
-    use crate::{DesktopAppState, register_desktop_fonts};
+    use crate::{DesktopAppState, doc_store::LocalUpdates, register_desktop_fonts};
 
     #[test]
-    fn resolve_tag_color_tracks_light_and_dark_theme_tokens() {
+    fn inspector_and_sidebar_tag_colors_track_the_theme_and_preserve_literal_rgb() {
         let mut store = DesktopDocStore::seed_showcase("2026-12-02");
-        let now = 1_764_300_950;
-        let _ = store.directory.db_mut().edit_navigation(
-            &NavigationEdit::CreateTag(WorkspaceTag {
-                id: "tag-semantic".into(),
-                name: "Semantic".into(),
-                color: "var(--affine-tag-blue)".into(),
-            }),
-            now,
-        );
-        let _ = store.directory.db_mut().edit_navigation(
-            &NavigationEdit::CreateTag(WorkspaceTag {
-                id: "tag-custom".into(),
-                name: "Custom".into(),
-                color: "#336699".into(),
-            }),
-            now + 1,
-        );
-        store.load_navigation();
-
-        let light_blue = rgba_to_rgb_u32(
-            LIGHT_THEME
-                .color("--affine-tag-blue")
-                .expect("light tag blue"),
-        );
-        let dark_blue = rgba_to_rgb_u32(
-            DARK_THEME
-                .color("--affine-tag-blue")
-                .expect("dark tag blue"),
-        );
-        assert_ne!(light_blue, dark_blue);
-        assert_eq!(
-            resolve_tag_color("tag-semantic", &store, ThemeMode::Light),
-            Some(light_blue)
-        );
-        assert_eq!(
-            resolve_tag_color("tag-semantic", &store, ThemeMode::Dark),
-            Some(dark_blue)
-        );
-        assert_eq!(
-            resolve_tag_color("tag-custom", &store, ThemeMode::Light),
-            Some(0x336699)
-        );
-        assert_eq!(
-            resolve_tag_color("tag-custom", &store, ThemeMode::Dark),
-            Some(0x336699)
-        );
-        assert_eq!(resolve_tag_color("missing", &store, ThemeMode::Dark), None);
-
-        // Verify bare `--affine-tag-*` light RGB values map directly in O(1).
-        for token in ["--affine-tag-blue", "--affine-tag-red"] {
-            let light = rgba_to_rgb_u32(LIGHT_THEME.color(token).expect("light token"));
-            let dark = rgba_to_rgb_u32(DARK_THEME.color(token).expect("dark token"));
-            assert_eq!(theme_tag_color(light, ThemeMode::Light), light);
-            assert_eq!(theme_tag_color(light, ThemeMode::Dark), dark);
+        let cases = [
+            ("literal", "#E1EEFF", 0xe1eeff),
+            ("token", "var(--affine-tag-blue)", 0x084388),
+            ("bare-token", "--affine-tag-blue", 0x084388),
+        ];
+        for (id, color, _) in cases {
+            store
+                .directory
+                .db_mut()
+                .edit_navigation(
+                    &NavigationEdit::CreateTag(WorkspaceTag {
+                        id: id.into(),
+                        name: id.into(),
+                        color: color.into(),
+                    }),
+                    1_764_300_950,
+                )
+                .unwrap()
+                .unwrap();
         }
-        assert_eq!(theme_tag_color(0x336699, ThemeMode::Dark), 0x336699);
-        assert_eq!(theme_tag_color(0x1e96eb, ThemeMode::Dark), 0x1e96eb);
+        store.load_navigation();
+        store.touch_meta();
+
+        let views = store.views();
+        for (id, _, dark) in cases {
+            let tag = views.tag(id).expect("sidebar tag");
+            for (mode, tokens, expected) in [
+                (ThemeMode::Light, &LIGHT_THEME, 0xe1eeff),
+                (ThemeMode::Dark, &DARK_THEME, dark),
+            ] {
+                assert_eq!(tag.color(tokens), expected, "{id} in {mode:?}");
+                assert_eq!(
+                    resolve_tag_color(id, &store, mode),
+                    expected,
+                    "{id} in {mode:?}"
+                );
+            }
+        }
+        store.tag_colors.insert("cached-only".into(), 0xe1eeff);
+        assert!(store.views().tag("cached-only").is_none());
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            assert_eq!(resolve_tag_color("cached-only", &store, mode), 0xe1eeff);
+            assert_eq!(resolve_tag_color("missing", &store, mode), FALLBACK_TAG_RGB);
+        }
+    }
+
+    #[test]
+    fn inspector_renders_peer_tags_before_navigation_reload() {
+        const DOC_ID: &str = "doc-sync";
+        const NOW: i64 = 1_764_301_000;
+        let tags = ["architecture".into(), "peer-new".into()];
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            register_desktop_fonts(cx).expect("fonts");
+            let (mut state, sessions) = DesktopAppState::open_local(
+                &Default::default(),
+                ThemeMode::Dark,
+                "2026-12-02",
+                NOW,
+            )
+            .expect("open workspace");
+            state.open_doc_in_active_pane(DOC_ID);
+            state.inspector_tab = Some(DocInspectorTab::Info);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(1280.0), px(800.0)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut shell = DesktopShellView::new(state, cx);
+                        shell.bind_local_workspaces(
+                            sessions,
+                            Rc::new(LocalUpdates::default()),
+                            NOW,
+                            cx,
+                        );
+                        let store = &mut shell.state.store;
+                        let peer_tags = store
+                            .with_session(NOW, |session| {
+                                let mut dir = session.directory().lock_directory();
+                                let db = dir.db_mut();
+                                let mut peer = WorkspaceDb::from_root_update_v1(
+                                    db.space_id(),
+                                    "u-peer",
+                                    2,
+                                    &db.root().encode_update_v1()?,
+                                    &[],
+                                )?;
+                                let update = peer.set_page_tags(DOC_ID, &tags)?.unwrap();
+                                db.apply_remote_root_update(&update)?;
+                                Ok(db.root().get_page(DOC_ID)?.unwrap().tags)
+                            })
+                            .expect("bound writer")
+                            .expect("apply peer update");
+                        assert_eq!(peer_tags, tags);
+                        store.docs.get_mut(DOC_ID).unwrap().meta.tags = peer_tags;
+                        store.touch_meta();
+                        assert!(store.views().tag("architecture").is_some());
+                        assert!(store.views().tag("peer-new").is_none());
+                        shell
+                    })
+                },
+            )
+            .expect("window")
+        });
+        platform
+            .windows()
+            .into_iter()
+            .next()
+            .unwrap()
+            .request_frame();
+        platform.run_until_parked();
+
+        app.update(|cx| {
+            handle
+                .update(cx, |_, window, _| {
+                    let inspector = window.frame_snapshot().elements["desktop.inspector"].bounds;
+                    let frame = window.render_to_image().expect("render inspector");
+                    for (tag, rgb) in [
+                        ("architecture", [0x7c, 0x5c, 0xfa]),
+                        ("peer-new", [0x64, 0x74, 0x8b]),
+                    ] {
+                        assert!(
+                            frame.enumerate_pixels().any(|(x, y, pixel)| {
+                                x >= inspector.x as u32
+                                    && x < (inspector.x + inspector.width) as u32
+                                    && y < 300
+                                    && pixel.0[..3] == rgb
+                            }),
+                            "no color dot for {tag}"
+                        );
+                    }
+                })
+                .expect("view");
+        });
     }
 
     #[test]

@@ -18,7 +18,6 @@ use super::{DesktopCollection, DesktopDocStore};
 pub(super) struct NavigationProjection {
     pub(super) tags: Option<BTreeMap<String, WorkspaceTag>>,
     legacy_colors: BTreeMap<String, u32>,
-    has_collections: bool,
 }
 
 struct NavigationSnapshot {
@@ -77,7 +76,6 @@ impl DesktopDocStore {
         }
         if let Some(collections) = snapshot.collections {
             self.collections = collections.into_iter().map(project_collection).collect();
-            projection.has_collections = true;
             changed = true;
         }
         changed
@@ -138,94 +136,117 @@ impl DesktopDocStore {
         if self.is_readonly_sqlite() {
             return false;
         }
-        let seeded = self.persist_legacy_definitions(&edit);
-        let updated = self.apply_navigation_edit(&edit);
+        let now = self.writer_now();
+        let colors = self.tag_colors.clone();
+        let collections = match &edit {
+            NavigationEdit::CreateCollection(_)
+            | NavigationEdit::RenameCollection { .. }
+            | NavigationEdit::DeleteCollection(_) => Some(std::mem::take(&mut self.collections)),
+            _ => None,
+        };
+        let legacy_collections = collections.as_deref().unwrap_or_default();
+        let result = match self.with_session(now, |session| {
+            let seeds = {
+                let dir = session.directory().lock_directory();
+                legacy_definitions(dir.db().root(), &edit, &colors, legacy_collections)?
+            };
+            let (seeded, updated) = apply_navigation_edits(&seeds, &edit, |edit| {
+                session.edit_workspace_navigation(edit, now)
+            });
+            let snapshot = (seeded || updated).then(|| {
+                let dir = session.directory().lock_directory();
+                NavigationSnapshot::read(dir.db().root())
+            });
+            Ok((updated, snapshot))
+        }) {
+            Some(result) => result.ok(),
+            None => {
+                let db = self.directory.db_mut();
+                legacy_definitions(db.root(), &edit, &colors, legacy_collections)
+                    .ok()
+                    .map(|seeds| {
+                        let (seeded, updated) = apply_navigation_edits(&seeds, &edit, |edit| {
+                            db.edit_navigation(edit, now).map(|update| update.is_some())
+                        });
+                        let snapshot =
+                            (seeded || updated).then(|| NavigationSnapshot::read(db.root()));
+                        (updated, snapshot)
+                    })
+            }
+        };
+        if let Some(collections) = collections {
+            self.collections = collections;
+        }
+        let Some((updated, Some(snapshot))) = result else {
+            return false;
+        };
         if updated && let NavigationEdit::DeleteTag(id) = edit {
             for doc in self.docs.values_mut() {
                 doc.meta.tags.retain(|tag| tag != &id);
             }
         }
-        if updated || seeded {
-            self.touch_meta();
-        }
+        self.project_navigation(snapshot);
+        self.touch_meta();
         updated
     }
-    fn apply_navigation_edit(&mut self, edit: &NavigationEdit) -> bool {
-        let now = self.writer_now();
-        let snapshot = match self.with_session(now, |session| {
-            if !session.edit_workspace_navigation(edit, now)? {
-                return Ok(None);
-            }
-            let dir = session.directory().lock_directory();
-            Ok(Some(NavigationSnapshot::read(dir.db().root())))
-        }) {
-            Some(Ok(snapshot)) => snapshot,
-            Some(Err(_)) => None,
-            None => {
-                let db = self.directory.db_mut();
-                if !db
-                    .edit_navigation(edit, now)
-                    .is_ok_and(|update| update.is_some())
-                {
-                    return false;
-                }
-                Some(NavigationSnapshot::read(db.root()))
-            }
-        };
-        if let Some(snapshot) = snapshot {
-            self.project_navigation(snapshot);
-            return true;
-        }
-        false
-    }
+}
 
-    // A workspace without a tag table names its tags by the IDs on its documents. Record each
-    // of those tags, including tags that only trashed documents use, before the first tag edit
-    // writes the table. Record the shown collections before the first collection edit.
-    fn persist_legacy_definitions(&mut self, edit: &NavigationEdit) -> bool {
-        let projection = self.derived.navigation.get(&self.active_workspace().id);
-        let seeds: Vec<_> = match edit {
-            NavigationEdit::CreateTag(_)
-            | NavigationEdit::RenameTag { .. }
-            | NavigationEdit::DeleteTag(_)
-                if projection.is_none_or(|p| p.tags.is_none()) =>
-            {
-                let mut ids: BTreeSet<&str> = self.tag_colors.keys().map(String::as_str).collect();
-                ids.extend(
-                    self.docs
-                        .values()
-                        .flat_map(|entry| entry.meta.tags.iter().map(String::as_str)),
-                );
-                ids.into_iter()
-                    .map(|id| {
-                        let rgb = self.tag_colors.get(id).copied().unwrap_or(FALLBACK_TAG_RGB);
-                        NavigationEdit::CreateTag(WorkspaceTag {
-                            id: id.to_owned(),
-                            name: id.to_owned(),
-                            color: format!("#{rgb:06x}"),
-                        })
-                    })
-                    .collect()
-            }
-            NavigationEdit::CreateCollection(_)
-            | NavigationEdit::RenameCollection { .. }
-            | NavigationEdit::DeleteCollection(_)
-                if projection.is_none_or(|p| !p.has_collections) =>
-            {
-                self.collections
-                    .iter()
-                    .map(|collection| {
-                        NavigationEdit::CreateCollection(store_collection(collection))
-                    })
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
-        let mut changed = false;
-        for seed in &seeds {
-            changed |= self.apply_navigation_edit(seed);
+fn apply_navigation_edits<E>(
+    seeds: &[NavigationEdit],
+    edit: &NavigationEdit,
+    mut apply: impl FnMut(&NavigationEdit) -> Result<bool, E>,
+) -> (bool, bool) {
+    let mut seeded = false;
+    for seed in seeds {
+        match apply(seed) {
+            Ok(changed) => seeded |= changed,
+            Err(_) => return (seeded, false),
         }
-        changed
+    }
+    (seeded, apply(edit).unwrap_or(false))
+}
+
+// Keep each tag that a page uses, including tags on trashed pages, before the first tag edit.
+fn legacy_definitions(
+    root: &WorkspaceRootDoc,
+    edit: &NavigationEdit,
+    colors: &BTreeMap<String, u32>,
+    collections: &[DesktopCollection],
+) -> StoreResult<Vec<NavigationEdit>> {
+    match edit {
+        NavigationEdit::CreateTag(_)
+        | NavigationEdit::RenameTag { .. }
+        | NavigationEdit::DeleteTag(_)
+            if root.navigation_tags()?.is_none() =>
+        {
+            let ids: BTreeSet<_> = root
+                .list_pages()?
+                .into_iter()
+                .flat_map(|page| page.tags)
+                .collect();
+            Ok(ids
+                .into_iter()
+                .map(|id| {
+                    let rgb = colors.get(&id).copied().unwrap_or(FALLBACK_TAG_RGB);
+                    NavigationEdit::CreateTag(WorkspaceTag {
+                        name: id.clone(),
+                        id,
+                        color: format!("#{rgb:06x}"),
+                    })
+                })
+                .collect())
+        }
+        NavigationEdit::CreateCollection(_)
+        | NavigationEdit::RenameCollection { .. }
+        | NavigationEdit::DeleteCollection(_)
+            if root.navigation_collections()?.is_none() =>
+        {
+            Ok(collections
+                .iter()
+                .map(|collection| NavigationEdit::CreateCollection(store_collection(collection)))
+                .collect())
+        }
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -530,6 +551,162 @@ pub(super) mod tests {
         open_with_local_writes(&storage, 1, |store| {
             assert_eq!(store.all_tags_with_counts(), expected(1));
         });
+    }
+
+    #[test]
+    fn first_tag_edit_uses_remote_root_state_before_projection_refresh() {
+        const NOW: i64 = 1_000;
+        let tags = ["peer-member".to_owned()];
+        for operation in ["add-member", "delete-definition"] {
+            let storage = Rc::new(LocalUpdates::default());
+            storage.push_update(
+                SCRATCH_WORKSPACE_ID,
+                SCRATCH_WORKSPACE_ID,
+                legacy_root_update_v1(),
+            );
+            let add_member = operation == "add-member";
+            open_with_local_writes(&storage, 1, |store| {
+                let page = store.create_doc("Peer tags", DocMode::Page, None, NOW);
+                let peer_update = store
+                    .with_session(NOW, |session| {
+                        if !add_member {
+                            assert!(session.set_document_tags(&page, &tags, NOW)?);
+                        }
+                        let mut dir = session.directory().lock_directory();
+                        let db = dir.db_mut();
+                        assert_eq!(db.root().navigation_tags()?, None);
+                        let mut peer = WorkspaceDb::from_root_update_v1(
+                            SCRATCH_WORKSPACE_ID,
+                            "u-peer",
+                            2,
+                            &db.root().encode_update_v1()?,
+                            &[],
+                        )?;
+                        if add_member {
+                            assert!(peer.set_page_tags(&page, &tags)?.is_some());
+                            assert_eq!(peer.root().navigation_tags()?, None);
+                        } else {
+                            assert!(
+                                peer.edit_navigation(
+                                    &NavigationEdit::CreateTag(WorkspaceTag {
+                                        id: tags[0].clone(),
+                                        name: tags[0].clone(),
+                                        color: "#336699".into(),
+                                    }),
+                                    NOW
+                                )?
+                                .is_some()
+                            );
+                            assert!(
+                                peer.edit_navigation(
+                                    &NavigationEdit::DeleteTag(tags[0].clone()),
+                                    NOW
+                                )?
+                                .is_some()
+                            );
+                            assert_eq!(peer.root().navigation_tags()?, Some(Vec::new()));
+                        }
+                        let update = peer.root().encode_update_v1()?;
+                        db.apply_remote_root_update(&update)?;
+                        Ok(update)
+                    })
+                    .expect("bound writer")
+                    .expect("apply remote root update");
+                storage.push_update(SCRATCH_WORKSPACE_ID, SCRATCH_WORKSPACE_ID, peer_update);
+
+                if !add_member {
+                    store.docs.get_mut(&page).unwrap().meta.tags = tags.to_vec();
+                    store.touch_meta();
+                }
+                assert_eq!(
+                    store.docs_for_tag("peer-member").len(),
+                    usize::from(!add_member)
+                );
+                assert!(store.create_tag("unrelated"), "{operation}");
+            });
+            open_with_local_writes(&storage, 1, |store| {
+                let defs = store
+                    .directory
+                    .db()
+                    .root()
+                    .navigation_tags()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    defs.iter().any(|tag| tag.id == "peer-member"),
+                    add_member,
+                    "{operation}"
+                );
+                assert_eq!(
+                    store.docs_for_tag("peer-member").len(),
+                    usize::from(add_member),
+                    "{operation}"
+                );
+                assert!(
+                    defs.iter().any(|tag| tag.name == "unrelated"),
+                    "{operation}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn same_name_tag_rename_keeps_large_collections_and_metadata_revision() {
+        let collection = WorkspaceCollection {
+            id: "large".into(),
+            name: "Large".into(),
+            allow_list: (0..8_192).map(|id| format!("page-{id}")).collect(),
+            filters: Vec::new(),
+        };
+        let storage = Rc::new(LocalUpdates::default());
+        for connected in [false, true] {
+            let check = |store: &mut DesktopDocStore| {
+                let edit = NavigationEdit::CreateCollection(collection.clone());
+                if connected {
+                    assert!(
+                        store
+                            .with_session(123, |session| session
+                                .edit_workspace_navigation(&edit, 123))
+                            .unwrap()
+                            .unwrap()
+                    );
+                    store.load_connected_navigation();
+                } else {
+                    assert!(
+                        store
+                            .directory
+                            .db_mut()
+                            .edit_navigation(&edit, 123)
+                            .unwrap()
+                            .is_some()
+                    );
+                    store.load_navigation();
+                }
+                let layout = store.collections.as_ptr();
+                let revision = store.derived.meta_rev;
+                let name = store.tag_label("architecture");
+                assert!(
+                    !store.rename_tag("architecture", &name),
+                    "connected={connected}"
+                );
+                assert_eq!(store.derived.meta_rev, revision);
+                assert_eq!(store.collections.as_ptr(), layout);
+                assert_eq!(
+                    store
+                        .collections
+                        .iter()
+                        .find(|slot| slot.id == "large")
+                        .unwrap()
+                        .rules,
+                    [CollectionRule::IncludeDocIds(collection.allow_list.clone())]
+                );
+            };
+            if connected {
+                open_with_local_writes(&storage, 0, check);
+            } else {
+                check(&mut DesktopDocStore::seed_showcase("2026-12-02"));
+            }
+        }
     }
 
     #[test]

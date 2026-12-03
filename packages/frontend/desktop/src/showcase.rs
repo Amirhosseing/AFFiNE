@@ -38,6 +38,90 @@ const TAG_COLORS: [(&str, u32); 5] = [
 const RUST_COLLECTION: (&str, &str) = ("col-rust-core", "Rust Native Core");
 const WHITEBOARD_COLLECTION: (&str, &str) = ("col-whiteboards", "Design Whiteboards");
 
+const SYNC_PARAGRAPH: &str = "Collaborative workspace docs remain strictly inside <spaceId>.db while unpublished composer drafts live in an isolated local store.";
+
+// Keep the client and operation order so old and new replicas share the same clocks.
+fn seed_sync_protocol_prefix() -> DocResult<PageDocSession> {
+    let mut s = PageDocSession::new("doc-sync", client_id_from_seed(22))?;
+    s.add_block(
+        "root",
+        BlockSpec::Page {
+            title: "Offline Sync Protocol v1".into(),
+        },
+        None,
+        None,
+        10,
+    )?;
+    s.add_block("surface-sync", BlockSpec::Surface, Some("root"), None, 11)?;
+    s.add_block(
+        "note-sync",
+        BlockSpec::Note {
+            xywh: Some("[40,60,500,320]".into()),
+        },
+        Some("root"),
+        None,
+        12,
+    )?;
+    s.add_block(
+        "h1-sync",
+        BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::H1,
+            text: "SQLite Storage Contract".into(),
+        },
+        Some("note-sync"),
+        None,
+        13,
+    )?;
+    s.add_block(
+        "p-sync",
+        BlockSpec::Paragraph {
+            paragraph_type: ParagraphType::Text,
+            text: SYNC_PARAGRAPH.into(),
+        },
+        Some("note-sync"),
+        None,
+        14,
+    )?;
+    s.add_block(
+        "code-sync",
+        BlockSpec::Code {
+            language: Some("rust".into()),
+            text:
+                "let store = ComposerDraftStore::in_memory(\n    \"local://composer-drafts\",\n)?;"
+                    .into(),
+            caption: String::new(),
+        },
+        Some("note-sync"),
+        None,
+        15,
+    )?;
+    Ok(s)
+}
+
+fn text(text: &str) -> TextDeltaOp {
+    TextDeltaOp::Insert {
+        insert: TextInsert::Text(text.into()),
+        format: None,
+    }
+}
+
+fn reference(page_id: &str) -> TextDeltaOp {
+    TextDeltaOp::Insert {
+        insert: TextInsert::Text(" ".into()),
+        format: Some(TextAttributes::from([(
+            "reference".into(),
+            Any::Object(Box::new(
+                [
+                    ("type".into(), Any::String("LinkedPage".into())),
+                    ("pageId".into(), Any::String(page_id.into())),
+                ]
+                .into_iter()
+                .collect(),
+            )),
+        )])),
+    }
+}
+
 impl DesktopDocStore {
     /// Seed a realistic multi-document AFFiNE desktop workspace with rich Page + Edgeless content.
     pub fn seed_showcase(today_date: &str) -> Self {
@@ -278,24 +362,6 @@ impl DesktopDocStore {
             19,
         )?;
 
-        let text = |text: &str| TextDeltaOp::Insert {
-            insert: TextInsert::Text(text.into()),
-            format: None,
-        };
-        let reference = |page_id: &str| TextDeltaOp::Insert {
-            insert: TextInsert::Text(" ".into()),
-            format: Some(TextAttributes::from([(
-                "reference".into(),
-                Any::Object(Box::new(
-                    [
-                        ("type".into(), Any::String("LinkedPage".into())),
-                        ("pageId".into(), Any::String(page_id.into())),
-                    ]
-                    .into_iter()
-                    .collect(),
-                )),
-            )])),
-        };
         s.apply_text_delta(
             "q-1",
             "prop:text",
@@ -333,50 +399,21 @@ impl DesktopDocStore {
     }
 
     pub(crate) fn seed_doc_sync_protocol(&mut self) -> DocResult<()> {
-        let mut s = PageDocSession::new("doc-sync", client_id_from_seed(22))?;
-        s.add_block(
-            "root",
-            BlockSpec::Page {
-                title: "Offline Sync Protocol v1".into(),
-            },
-            None,
-            None,
-            10,
+        let mut s = seed_sync_protocol_prefix()?;
+        s.apply_text_delta(
+            "p-sync",
+            "prop:text",
+            &[
+                TextDeltaOp::Retain {
+                    retain: SYNC_PARAGRAPH.encode_utf16().count() as u64,
+                    format: None,
+                },
+                text(" See "),
+                reference("doc-arch"),
+                text("."),
+            ],
+            16,
         )?;
-        s.add_block("surface-sync", BlockSpec::Surface, Some("root"), None, 11)?;
-        s.add_block(
-            "note-sync",
-            BlockSpec::Note {
-                xywh: Some("[40,60,500,320]".into()),
-            },
-            Some("root"),
-            None,
-            12,
-        )?;
-        s.add_block(
-            "h1-sync",
-            BlockSpec::Paragraph {
-                paragraph_type: ParagraphType::H1,
-                text: "SQLite Storage Contract".into(),
-            },
-            Some("note-sync"),
-            None,
-            13,
-        )?;
-        s.add_block("p-sync", BlockSpec::Paragraph { paragraph_type: ParagraphType::Text, text: "Collaborative workspace docs remain strictly inside <spaceId>.db while unpublished composer drafts live in an isolated local store.".into() }, Some("note-sync"), None, 14)?;
-        s.add_block(
-            "code-sync",
-            BlockSpec::Code {
-                language: Some("rust".into()),
-                text: "let store = ComposerDraftStore::in_memory(\n    \"local://composer-drafts\",\n)?;"
-                    .into(),
-                caption: String::new(),
-            },
-            Some("note-sync"),
-            None,
-            15,
-        )
-        ?;
 
         self.register_seeded(
             DesktopDocMeta {
@@ -389,7 +426,7 @@ impl DesktopDocStore {
                 trashed: false,
                 journal_date: None,
                 updated_at_ms: 1_764_300_700,
-                outgoing_refs: vec!["doc-arch".into()],
+                outgoing_refs: Vec::new(),
             },
             s,
             "note-sync".into(),
@@ -510,6 +547,23 @@ impl DesktopDocStore {
             15,
         )?;
 
+        s.add_block(
+            "p-j",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: String::new(),
+            },
+            Some("note-j"),
+            None,
+            16,
+        )?;
+        s.apply_text_delta(
+            "p-j",
+            "prop:text",
+            &[text("See "), reference("doc-arch"), text(".")],
+            17,
+        )?;
+
         self.register_seeded(
             DesktopDocMeta {
                 id: "doc-journal-today".into(),
@@ -523,7 +577,7 @@ impl DesktopDocStore {
                 trashed: false,
                 journal_date: Some(today_date.to_string()),
                 updated_at_ms: 1_764_300_800,
-                outgoing_refs: vec!["doc-arch".into()],
+                outgoing_refs: Vec::new(),
             },
             s,
             "note-j".into(),
@@ -672,6 +726,90 @@ mod tests {
                 view.save_local_workspaces();
             });
         });
+    }
+
+    #[test]
+    fn showcase_backlinks_match_before_and_after_hydration() {
+        let storage = Rc::new(LocalUpdates::default());
+        let expected = ["doc-journal-today", "doc-sync"];
+        let backlinks = |store: &DesktopDocStore| {
+            let mut ids: Vec<_> = store
+                .backlinks_for("doc-arch")
+                .into_iter()
+                .map(|doc| doc.id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(backlinks(&DesktopDocStore::seed_showcase(DATE)), expected);
+
+        open_and_save(&storage, |_| {});
+        let (reopened, _) =
+            DesktopAppState::open_local(&storage.0.borrow(), ThemeMode::Light, DATE, NOW_MS)
+                .expect("cold reopen showcase");
+        for id in expected {
+            assert!(reopened.store.get_doc(id).unwrap().is_hydrated());
+        }
+        assert_eq!(backlinks(&reopened.store), expected);
+    }
+
+    #[test]
+    fn sync_seed_preserves_code_edits_and_backlinks_in_both_merge_orders() {
+        let storage = Rc::new(LocalUpdates::default());
+        open_and_save(&storage, |_| {});
+        let mut stored = storage.0.borrow().clone();
+        let old_seed = seed_sync_protocol_prefix()
+            .unwrap()
+            .encode_update_v1()
+            .unwrap();
+        let new_seed = DesktopDocStore::seed_showcase(DATE).docs["doc-sync"]
+            .session
+            .encode_update_v1()
+            .unwrap();
+        let markers = ["// Old replica\n", "// New replica\n"];
+        let updates = [(23, old_seed), (24, new_seed)]
+            .into_iter()
+            .zip(markers)
+            .map(|((client, seed), marker)| {
+                let mut peer =
+                    PageDocSession::new("doc-sync", client_id_from_seed(client)).unwrap();
+                peer.apply_remote_update_v1(&seed).unwrap();
+                peer.insert_text("code-sync", "prop:text", 0, marker, 20)
+                    .unwrap()
+                    .unwrap();
+                peer.encode_update_v1().unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        for order in [[0, 1], [1, 0]] {
+            stored.get_mut(SHOWCASE_WORKSPACE_ID).unwrap().insert(
+                "doc-sync".into(),
+                order.map(|index| updates[index].clone()).into(),
+            );
+            let (state, _) =
+                DesktopAppState::open_local(&stored, ThemeMode::Light, DATE, NOW_MS).unwrap();
+            let entry = &state.store.docs["doc-sync"];
+            let (code, _) = entry.session.read_editable_text("code-sync").unwrap();
+            let (paragraph, _) = entry.session.read_editable_text("p-sync").unwrap();
+            let prefix = code.plain.split_once("let store").unwrap().0;
+            for marker in markers {
+                assert_eq!(prefix.matches(marker).count(), 1, "{order:?}");
+            }
+            assert_eq!(
+                paragraph.plain,
+                format!("{SYNC_PARAGRAPH} See  ."),
+                "{order:?}"
+            );
+            assert_eq!(entry.meta.outgoing_refs, ["doc-arch"], "{order:?}");
+            assert!(
+                state
+                    .store
+                    .backlinks_for("doc-arch")
+                    .iter()
+                    .any(|doc| doc.id == "doc-sync"),
+                "{order:?}"
+            );
+        }
     }
 
     #[test]
