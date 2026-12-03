@@ -100,13 +100,13 @@ fn outline_rail_mounts_a_bounded_window_of_512_headings_while_it_scrolls_and_rev
 
     app.hover(&rail);
     let open = app.bounds(&panel);
-    // 1 px border and 8 px padding above and below the list.
-    let list_top = open.y + 9.0;
+    // 1 px border and 8 px padding around the panel, and the 32 px header above the list.
+    let list_top = open.y + 9.0 + 32.0;
     let list_bottom = open.y + open.height - 9.0;
     // The pane body starts below the 52 px header; the panel keeps 204 px above it and
-    // 76 px below it, less its border and padding.
+    // 76 px below it, less its border, padding, and header.
     let body = app.bounds("desktop.pane.0");
-    let list_height = body.height - 52.0 - 204.0 - 76.0 - 18.0;
+    let list_height = body.height - 52.0 - 204.0 - 76.0 - 18.0 - 32.0;
     assert_eq!(list_bottom - list_top, list_height);
     // The showcase document has headings of its own above the added ones.
     let base = ((app.bounds(&heading(0)).y - list_top) / ROW) as usize;

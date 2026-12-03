@@ -4,9 +4,10 @@ use std::rc::Rc;
 
 use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
-    App, BoxShadow, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, ViewElement,
-    Window, div, hsla, prelude::FluentBuilder as _, px,
+    App, AppContext as _, BoxShadow, Context, ElementId, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
+    StatefulInteractiveElement, Styled, ViewElement, Window, div, hsla,
+    prelude::FluentBuilder as _, px, svg,
 };
 use ui_kit::VirtualList;
 use ui_tokens::ThemeMode;
@@ -24,6 +25,10 @@ const TICK_HEIGHT: f32 = 16.0;
 /// Smallest tick space: ticks shrink to their own height before the rail clips them.
 const TICK_MIN_HEIGHT: f32 = 2.0;
 const PANEL_PADDING: f32 = 8.0;
+/// Height of the panel header: 6 px padding around a 20 px line (`.outline-viewer-header`).
+const HEADER_HEIGHT: f32 = 32.0;
+/// Side of the `Open in sidebar` button: a 16 px icon in 2 px padding.
+const OPEN_BUTTON_SIZE: f32 = 20.0;
 const PANEL_WIDTH: f32 = 200.0;
 /// Rows mounted above and below the visible part of the heading list.
 const OVERSCAN_ROWS: f32 = 2.0;
@@ -52,7 +57,7 @@ pub(crate) fn render_outline_rail(
     cx: &Context<DesktopShellView>,
 ) -> Option<impl IntoElement + use<>> {
     if width <= HIDDEN_MAX_PANE_WIDTH
-        || height - RAIL_TOP - RAIL_BOTTOM < ROW_HEIGHT + 2.0 * PANEL_PADDING + 2.0
+        || height - RAIL_TOP - RAIL_BOTTOM < HEADER_HEIGHT + ROW_HEIGHT + 2.0 * PANEL_PADDING + 2.0
         || store.get_doc(doc).is_none()
     {
         return None;
@@ -155,7 +160,7 @@ impl RenderOnce for OutlineRail {
         let list = VirtualList::fixed(count, ROW_HEIGHT);
         let list_height = list
             .total_height()
-            .min(self.height - 2.0 * PANEL_PADDING - 2.0);
+            .min(self.height - HEADER_HEIGHT - 2.0 * PANEL_PADDING - 2.0);
         let max_scroll = list.total_height() - list_height;
         let scroll = window.use_keyed_state(
             ElementId::NamedInteger(
@@ -182,6 +187,7 @@ impl RenderOnce for OutlineRail {
         // Web. While the panel stays open, only the wheel moves the list.
         let reveal = active.map(|index| (index as f32 + 0.5) * ROW_HEIGHT - list_height / 2.0);
         let reveal_scroll = scroll.clone();
+        let collapse = hovered.clone();
         rail.interactivity().on_hover(move |inside, _, app| {
             if *inside
                 && !*hovered.read(app)
@@ -299,7 +305,7 @@ impl RenderOnce for OutlineRail {
                 row.style().justify_content = Some(ui::JustifyContent::FlexStart);
                 rows = rows.child(row);
             }
-            let panel = panel.child(
+            let panel = panel.child(self.header(collapse, colors)).child(
                 div()
                     .id("desktop.outline.rail.list")
                     .h(px(list_height))
@@ -355,16 +361,106 @@ impl RenderOnce for OutlineRail {
     }
 }
 
+impl OutlineRail {
+    /// `Table of Contents` and the `Open in sidebar` button above the heading list. The
+    /// button collapses the panel and opens the Outline tab of the right sidebar for this
+    /// pane, which hides the rail.
+    fn header(&self, hovered: Entity<bool>, colors: RailColors) -> impl IntoElement + use<> {
+        let palette = self.palette;
+        let shell = self.shell.clone();
+        let workspace = self.workspace.clone();
+        let pane = self.pane;
+        let mut open = div()
+            .id(ElementId::NamedInteger(
+                SharedString::new_static("outline-rail-open"),
+                ui::hash(&pane),
+            ))
+            .snapshot(ui::snap_id!("desktop.outline.rail.open.{pane}"), None)
+            .size(px(OPEN_BUTTON_SIZE))
+            .flex_shrink(0.0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.hover_color))
+            .on_click(move |_, _, app| {
+                hovered.update(app, |hovered, _| *hovered = false);
+                shell.update(app, |shell, cx| {
+                    if shell.state.store.active_workspace().id != workspace {
+                        return;
+                    }
+                    let Some(index) = shell.state.split.panes.iter().position(|p| p.id == pane)
+                    else {
+                        return;
+                    };
+                    shell.state.split.focus_pane(index);
+                    shell.state.inspector_tab = Some(crate::DocInspectorTab::Outline);
+                    cx.notify();
+                });
+            })
+            .child(
+                svg()
+                    .data(ui_tokens::icons::TOC.svg.as_bytes())
+                    .size(px(OPEN_BUTTON_SIZE - 4.0))
+                    .text_color(colors.icon),
+            );
+        open.interactivity()
+            .tooltip(move |_, app| app.new(|_| OpenTooltip(palette)).into());
+        div()
+            .h(px(HEADER_HEIGHT))
+            .w_full()
+            .flex_shrink(0.0)
+            .p(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .line_height(px(20.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .child("Table of Contents"),
+            )
+            .child(open)
+    }
+}
+
+struct OpenTooltip(DesktopPalette);
+
+impl ui::Render for OpenTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(self.0.bg_elevated)
+            .text_color(self.0.text_primary)
+            .text_size(px(12.0))
+            .child("Open in sidebar")
+    }
+}
+
 /// Space of each tick and the number of ticks that fit in `height`. Ticks keep 16 px each
 /// while they fit, then shrink alike down to their own 2 px height, and the rail clips the
-/// rest, as the `flex: 1 1 16px` ticks do in Web.
+/// rest, as the `flex: 1 1 16px` ticks do in Web. The count compares against the 2 px floor,
+/// so the rounding of `height / count` never drops a tick that fits.
 fn tick_layout(count: usize, height: f32) -> (f32, usize) {
+    if count == 0 {
+        return (TICK_HEIGHT, 0);
+    }
     let pitch = (height / count as f32).clamp(TICK_MIN_HEIGHT, TICK_HEIGHT);
-    (pitch, ((height / pitch).floor() as usize).min(count))
+    let shown = ((height / TICK_MIN_HEIGHT).floor() as usize).min(count);
+    (pitch, shown)
 }
 
 const TICK_TOKEN: &str = "--affine-black-10";
 const ACTIVE_TEXT_TOKEN: &str = "--affine-v2-text-emphasis";
+const ICON_TOKEN: &str = "--affine-icon-color";
 
 /// Theme colors of the rail that the desktop palette does not carry.
 #[derive(Clone, Copy)]
@@ -375,6 +471,8 @@ struct RailColors {
     active_tick: Hsla,
     /// `text/emphasis`, the color of the active entry in the panel.
     active_text: Hsla,
+    /// `--affine-icon-color`, the `Open in sidebar` icon.
+    icon: Hsla,
 }
 
 impl RailColors {
@@ -385,6 +483,7 @@ impl RailColors {
             tick: color(TICK_TOKEN, tokens.border),
             active_tick: crate::rgba_to_hsla(tokens.text_primary),
             active_text: color(ACTIVE_TEXT_TOKEN, tokens.text_emphasis),
+            icon: color(ICON_TOKEN, tokens.text_secondary),
         }
     }
 }
@@ -401,8 +500,11 @@ mod tests {
     };
     use ui_tokens::ThemeMode;
 
-    use super::{ACTIVE_TEXT_TOKEN, TICK_HEIGHT, TICK_TOKEN, tick_layout};
-    use crate::{DesktopAppState, DesktopShellView, register_desktop_fonts, split_view::PaneId};
+    use super::{ACTIVE_TEXT_TOKEN, ICON_TOKEN, RAIL_BOTTOM, TICK_HEIGHT, TICK_TOKEN, tick_layout};
+    use crate::{
+        DesktopAppState, DesktopShellView, DocInspectorTab, register_desktop_fonts,
+        split_view::PaneId,
+    };
 
     const HEIGHT: f32 = 800.0;
 
@@ -592,7 +694,7 @@ mod tests {
     fn rail_color_tokens_exist_in_both_themes() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let tokens = crate::theme_tokens_for(mode);
-            for name in [TICK_TOKEN, ACTIVE_TEXT_TOKEN] {
+            for name in [TICK_TOKEN, ACTIVE_TEXT_TOKEN, ICON_TOKEN] {
                 assert!(tokens.color(name).is_some(), "{name} in {mode:?}");
             }
         }
@@ -605,9 +707,114 @@ mod tests {
             (25, 400.0, (16.0, 25)),
             (50, 400.0, (8.0, 50)),
             (512, 400.0, (2.0, 200)),
+            (45, 400.0, (400.0_f32 / 45.0_f32, 45)),
+            (50, 428.0, (428.0_f32 / 50.0_f32, 50)),
+            (0, 400.0, (TICK_HEIGHT, 0)),
         ] {
             assert_eq!(tick_layout(count, height), expected, "{count} ticks");
         }
+    }
+
+    #[test]
+    fn the_last_of_50_entries_keeps_its_tick_after_its_row_reveals_it() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+        let (doc, ids) = add_sections(&mut state, "Outline", 49, 2);
+        state.open_doc_in_active_pane(&doc);
+        let pane = state.split.active().id;
+        let app = Shell::new(1280, state);
+        let rail = format!("desktop.outline.rail.{pane}");
+        // The rail reaches down to 76 px above the pane bottom: 428 px, where `428 / 50`
+        // rounds up.
+        let top = app.element(&rail).unwrap().bounds.y;
+        let body = app.element("desktop.pane.0").unwrap().bounds;
+        assert_eq!(body.y + body.height - RAIL_BOTTOM - top, 428.0);
+        let (x, y) = app.center(&rail);
+        app.hover(x, y);
+        let panel = app
+            .element(&format!("desktop.outline.rail.panel.{pane}"))
+            .unwrap()
+            .bounds;
+        app.scroll(
+            panel.x + panel.width / 2.0,
+            panel.y + panel.height / 2.0,
+            -1.0e6,
+        );
+        app.click(&format!("desktop.outline.rail.heading.{pane}.{}", ids[48]));
+        assert_eq!(
+            app.active_heading(pane, &doc).as_deref(),
+            Some(ids[48].as_str())
+        );
+        app.hover(1.0, 1.0);
+        assert!(
+            app.element(&format!("desktop.outline.rail.panel.{pane}"))
+                .is_none()
+        );
+        assert_eq!(app.active_tick(pane, 50), Some(49));
+    }
+
+    #[test]
+    fn open_in_sidebar_focuses_its_pane_and_hands_the_outline_to_the_sidebar() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+        let (doc, _) = add_sections(&mut state, "Outline", 60, 2);
+        state.open_doc_in_active_pane(&doc);
+        state.open_doc_in_split(&doc);
+        let panes: Vec<PaneId> = state.split.panes.iter().map(|pane| pane.id).collect();
+        assert_eq!(panes.len(), 2);
+        let active = state.split.active_pane;
+        let target = 1 - active;
+        let pane = panes[target];
+        let app = Shell::new(2200, state);
+        let (x, y) = app.center(&format!("desktop.outline.rail.{pane}"));
+        app.hover(x, y);
+        let panel = app
+            .element(&format!("desktop.outline.rail.panel.{pane}"))
+            .unwrap()
+            .bounds;
+        let body = app
+            .element(&format!("desktop.pane.{target}"))
+            .unwrap()
+            .bounds;
+        assert!(
+            panel.y + panel.height <= body.y + body.height - RAIL_BOTTOM + 0.01,
+            "panel {panel:?} in pane {body:?}"
+        );
+        let open = app
+            .element(&format!("desktop.outline.rail.open.{pane}"))
+            .unwrap()
+            .bounds;
+        assert_eq!((open.width, open.height), (20.0, 20.0));
+        // 1 px border, 8 px panel padding, 6 px header padding.
+        assert_eq!(open.y - panel.y, 15.0);
+
+        app.click(&format!("desktop.outline.rail.open.{pane}"));
+        app.update(|shell, _, _| {
+            assert_eq!(shell.state.split.active_pane, target);
+            assert_eq!(shell.state.inspector_tab, Some(DocInspectorTab::Outline));
+        });
+        for pane in &panes {
+            assert!(
+                app.element(&format!("desktop.outline.rail.{pane}"))
+                    .is_none()
+            );
+        }
+
+        app.update(|shell, _, cx| {
+            shell.state.inspector_tab = None;
+            cx.notify();
+        });
+        app.window.request_frame();
+        assert!(
+            app.element(&format!("desktop.outline.rail.{pane}"))
+                .is_some()
+        );
+        assert!(
+            app.element(&format!("desktop.outline.rail.panel.{pane}"))
+                .is_none()
+        );
+        assert!(
+            app.element(&format!("desktop.outline.rail.tick.{pane}"))
+                .is_some()
+        );
     }
 
     #[test]

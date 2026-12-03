@@ -111,6 +111,11 @@ const CORE_ICONS = [
   ['EXPAND_FULL', 'ExpandFullIcon'],
   ['HOME', 'HomeIcon'],
   ['ALL_DOCS', 'AllDocsIcon'],
+  ['TOC', 'TocIcon'],
+  ['EDIT', 'EditIcon'],
+  ['SHARE', 'ShareIcon'],
+  ['OPEN_IN_NEW', 'OpenInNewIcon'],
+  ['PAGE_WIDTH', 'LongerIcon'],
 ];
 
 /**

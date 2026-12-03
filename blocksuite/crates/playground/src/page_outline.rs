@@ -63,7 +63,13 @@ impl PlaygroundView {
         {
             match pin.heading.as_deref() {
                 None => return None,
-                Some(id) if layout.block(id).is_some() => return Some(id),
+                Some(id)
+                    if layout
+                        .block(id)
+                        .is_some_and(|block| is_heading(&block.body.kind)) =>
+                {
+                    return Some(id);
+                }
                 Some(_) => {}
             }
         }
@@ -100,6 +106,7 @@ impl PlaygroundView {
 #[cfg(test)]
 mod tests {
     use blocksuite_playground_doc::schema::BlockSpec;
+    use y_octo::{Any, SessionValue};
 
     use super::ParagraphType;
     use crate::{
@@ -243,6 +250,33 @@ mod tests {
             });
         });
         session.frame();
+        assert_eq!(active().as_deref(), Some("h0"));
+    }
+
+    #[test]
+    fn outline_reveal_releases_a_heading_turned_into_text_in_place() {
+        let session = outline_session();
+        let active = || session.view(|view, _| view.active_outline_heading().map(str::to_owned));
+        session.view(|view, cx| view.reveal_outline_heading(Some("h1".into()), cx));
+        session.frame();
+        assert_eq!(active().as_deref(), Some("h1"));
+        let scroll_y = session.view(|view, _| view.scroll_y);
+
+        session.view(|view, cx| {
+            view.edit_document(cx, |doc| {
+                let page = doc.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+                page.set_block_prop(
+                    "h1",
+                    "prop:type",
+                    SessionValue::Any(Any::String("text".into())),
+                    900,
+                )
+                .unwrap();
+            });
+        });
+        session.frame();
+        assert_eq!(session.view(|view, _| view.scroll_y), scroll_y);
+        assert!(session.view(|view, _| view.flow_layout().unwrap().block("h1").is_some()));
         assert_eq!(active().as_deref(), Some("h0"));
     }
 }
