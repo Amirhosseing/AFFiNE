@@ -73,8 +73,9 @@ for pkg in meta["packages"]:
     if pkg["id"] not in members:
         continue
     for target in pkg["targets"]:
-        if target_kinds.intersection(target["kind"]) and "harness" in target.get("required-features", []):
-            targets.add(target["name"])
+        if "harness" in target.get("required-features", []):
+            for kind in target_kinds.intersection(target["kind"]):
+                targets.add((pkg["name"], kind, target["name"]))
     test_dir = Path(pkg["manifest_path"]).parent / "tests"
     for path in test_dir.rglob("*.rs"):
         if any(
@@ -83,7 +84,11 @@ for pkg in meta["packages"]:
         ):
             integration_tests.add(path.relative_to(repo_root).as_posix())
 
-expected_targets = {"bs-harness", "desktop-harness", "mobile-harness"}
+expected_targets = {
+    ("playground", "bin", "bs-harness"),
+    ("affine-desktop", "bin", "desktop-harness"),
+    ("affine-mobile", "bin", "mobile-harness"),
+}
 expected_integration_tests = {
     "packages/ui/ui/tests/bidi_multiline_controls.rs",
     "packages/ui/ui/tests/metal_atlas_fence.rs",

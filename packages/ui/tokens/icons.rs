@@ -533,6 +533,11 @@ pub const EXPAND_CLOSE: IconDef = IconDef {
     svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M20.53 3.47a.75.75 0 0 1 0 1.06l-4.22 4.22h2.19a.75.75 0 0 1 0 1.5h-4a.75.75 0 0 1-.75-.75v-4a.75.75 0 0 1 1.5 0v2.19l4.22-4.22a.75.75 0 0 1 1.06 0M5.5 15.25a.75.75 0 0 1 0-1.5h4a.75.75 0 0 1 .75.75v4a.75.75 0 0 1-1.5 0v-2.19l-4.22 4.22a.75.75 0 0 1-1.06-1.06l4.22-4.22z\" fill=\"#000\" fill-rule=\"evenodd\" clip-rule=\"evenodd\"/></svg>",
 };
 
+pub const PRESENTATION: IconDef = IconDef {
+    name: "PresentationIcon",
+    svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M3.174 3.952c0-.426.346-.772.772-.772h15.957a.772.772 0 0 1 0 1.544h-.368v9.853h.367a.772.772 0 0 1 0 1.545h-7.206v1.661l3.942 2.252a.772.772 0 1 1-.766 1.341l-3.176-1.815v1.487a.772.772 0 0 1-1.544 0v-1.421l-3.062 1.75a.772.772 0 1 1-.766-1.341l3.828-2.188v-1.726H3.946a.772.772 0 1 1 0-1.545h.368V4.724h-.368a.77.77 0 0 1-.772-.772m2.684.772h12.133v9.853H5.858zm3.42 4.357a.772.772 0 0 0-1.545 0v2.28a.772.772 0 0 0 1.544 0zm2.646-2.482c.427 0 .772.346.772.772v3.99a.772.772 0 0 1-1.544 0V7.37c0-.426.346-.772.772-.772m4.192 3.622a.772.772 0 0 0-1.545 0v1.14a.772.772 0 1 0 1.545 0z\" fill=\"#000\" fill-rule=\"evenodd\" clip-rule=\"evenodd\"/></svg>",
+};
+
 pub const ALL_ICONS: &[IconDef] = &[
     ADD_TEXT,
     ALL_DOCS,
@@ -608,6 +613,7 @@ pub const ALL_ICONS: &[IconDef] = &[
     PAGE,
     PEN,
     PLUS,
+    PRESENTATION,
     QUOTE,
     REDO,
     RIGHT_TAB,
@@ -689,6 +695,7 @@ mod tests {
         assert_eq!(icon_by_name("LayerIcon"), Some(&LAYER));
         assert_eq!(icon_by_name("StopAiIcon"), Some(&STOP_AI));
         assert_eq!(icon_by_name("ExpandCloseIcon"), Some(&EXPAND_CLOSE));
+        assert_eq!(icon_by_name("PresentationIcon"), Some(&PRESENTATION));
     }
 
     #[test]

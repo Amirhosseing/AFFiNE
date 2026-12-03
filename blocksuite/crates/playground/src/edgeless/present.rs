@@ -299,7 +299,7 @@ impl PlaygroundView {
 }
 
 // Source: PresentationIcon in @blocksuite/icons 2.2.17.
-pub const PRESENTATION_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path fill="currentColor" fill-rule="evenodd" d="M3.174 3.952c0-.426.346-.772.772-.772h15.957a.772.772 0 0 1 0 1.544h-.368v9.853h.367a.772.772 0 0 1 0 1.545h-7.206v1.661l3.942 2.252a.772.772 0 1 1-.766 1.341l-3.176-1.815v1.487a.772.772 0 0 1-1.544 0v-1.421l-3.062 1.75a.772.772 0 1 1-.766-1.341l3.828-2.188v-1.726H3.946a.772.772 0 1 1 0-1.545h.368V4.724h-.368a.77.77 0 0 1-.772-.772m2.684.772h12.133v9.853H5.858zm3.42 4.357a.772.772 0 0 0-1.545 0v2.28a.772.772 0 0 0 1.544 0zm2.646-2.482c.427 0 .772.346.772.772v3.99a.772.772 0 0 1-1.544 0V7.37c0-.426.346-.772.772-.772m4.192 3.622a.772.772 0 0 0-1.545 0v1.14a.772.772 0 1 0 1.545 0z" clip-rule="evenodd"/></svg>"#;
+pub const PRESENTATION_ICON: &[u8] = crate::theme::icons::PRESENTATION.svg.as_bytes();
 
 #[cfg(test)]
 mod tests {
@@ -722,5 +722,43 @@ mod tests {
             assert_eq!(state().3, EdgelessTool::Select);
             assert_eq!(*events.borrow(), [true, false]);
         }
+    }
+
+    #[test]
+    fn presentation_production_code_has_no_inline_svg_and_matches_legacy_mask() {
+        use ui::{DevicePixels, HeadlessPlatform, SvgSize, size};
+
+        let source = include_str!("present.rs");
+        let (production, _) = source
+            .split_once("\n#[cfg(test)]\n")
+            .expect("present.rs must contain #[cfg(test)] module");
+        assert!(
+            !production.contains("<svg"),
+            "production code in present.rs must not contain inline <svg"
+        );
+
+        const LEGACY_PRESENTATION: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path fill="currentColor" fill-rule="evenodd" d="M3.174 3.952c0-.426.346-.772.772-.772h15.957a.772.772 0 0 1 0 1.544h-.368v9.853h.367a.772.772 0 0 1 0 1.545h-7.206v1.661l3.942 2.252a.772.772 0 1 1-.766 1.341l-3.176-1.815v1.487a.772.772 0 0 1-1.544 0v-1.421l-3.062 1.75a.772.772 0 1 1-.766-1.341l3.828-2.188v-1.726H3.946a.772.772 0 1 1 0-1.545h.368V4.724h-.368a.77.77 0 0 1-.772-.772m2.684.772h12.133v9.853H5.858zm3.42 4.357a.772.772 0 0 0-1.545 0v2.28a.772.772 0 0 0 1.544 0zm2.646-2.482c.427 0 .772.346.772.772v3.99a.772.772 0 0 1-1.544 0V7.37c0-.426.346-.772.772-.772m4.192 3.622a.772.772 0 0 0-1.545 0v1.14a.772.772 0 1 0 1.545 0z" clip-rule="evenodd"/></svg>"#;
+        let platform = HeadlessPlatform::new(64, 64, 1.0);
+        let app = ui::Application::with_platform(platform).run_embedded(|_| {});
+        let renderer = app.update(|cx| cx.svg_renderer());
+        let alpha_mask = |svg_bytes: &[u8]| -> Vec<u8> {
+            let parsed = renderer.parse_svg(svg_bytes).expect("parse icon svg");
+            let image = renderer
+                .render_parsed(
+                    &parsed,
+                    SvgSize::ExactSize(size(DevicePixels(48), DevicePixels(48))),
+                )
+                .expect("rasterize icon svg");
+            image
+                .as_bytes(0)
+                .expect("rendered frame bytes")
+                .chunks_exact(4)
+                .map(|bgra| bgra[3])
+                .collect()
+        };
+        assert_eq!(
+            alpha_mask(PRESENTATION_ICON),
+            alpha_mask(LEGACY_PRESENTATION)
+        );
     }
 }

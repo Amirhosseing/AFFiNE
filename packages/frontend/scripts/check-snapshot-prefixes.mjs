@@ -85,6 +85,9 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'desktop.trash.restore.',
   'desktop.trash.delete.',
   'desktop.inspector.journal.day.',
+  'desktop.app_tabs.tab.',
+  'desktop.split.resize.',
+  'desktop.explorer.group.',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);

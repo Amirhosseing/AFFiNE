@@ -38,6 +38,9 @@ const NEW_DESKTOP_PREFIXES = [
   'desktop.trash.restore.',
   'desktop.trash.delete.',
   'desktop.inspector.journal.day.',
+  'desktop.app_tabs.tab.',
+  'desktop.split.resize.',
+  'desktop.explorer.group.',
 ];
 
 /**
@@ -138,15 +141,15 @@ test('rejects bare snapshot container IDs in Wasm Data segments', () => {
   }
 });
 
-test('verifies all 65 live prefixes including desktop production sources', () => {
-  assert.equal(ZERO_IN_PRODUCTION.length, 65);
+test('verifies all 68 live prefixes including desktop production sources', () => {
+  assert.equal(ZERO_IN_PRODUCTION.length, 68);
   const result = verifySourcePrefixes();
   assert.equal(
     result.ok,
     true,
     `Missing prefixes in repo: ${result.missing.join(', ')}`
   );
-  assert.equal(Object.keys(result.counts).length, 65);
+  assert.equal(Object.keys(result.counts).length, 68);
   for (const prefix of [...DESKTOP_PREFIXES, ...NEW_DESKTOP_PREFIXES]) {
     assert.ok(
       result.counts[prefix] >= 1,
@@ -270,7 +273,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
       encoding: 'utf8',
     });
     assert.equal(passRun.status, 0, passRun.stderr);
-    assert.match(passRun.stdout, /65\/65 prefixes at 0/);
+    assert.match(passRun.stdout, /68\/68 prefixes at 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

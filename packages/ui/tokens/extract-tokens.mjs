@@ -122,6 +122,7 @@ const CORE_ICONS = [
   ['LAYER', 'LayerIcon'],
   ['STOP_AI', 'StopAiIcon'],
   ['EXPAND_CLOSE', 'ExpandCloseIcon'],
+  ['PRESENTATION', 'PresentationIcon'],
 ];
 
 /**
@@ -1123,6 +1124,7 @@ mod tests {
         assert_eq!(icon_by_name("LayerIcon"), Some(&LAYER));
         assert_eq!(icon_by_name("StopAiIcon"), Some(&STOP_AI));
         assert_eq!(icon_by_name("ExpandCloseIcon"), Some(&EXPAND_CLOSE));
+        assert_eq!(icon_by_name("PresentationIcon"), Some(&PRESENTATION));
     }
 
     #[test]
