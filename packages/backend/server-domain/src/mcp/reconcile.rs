@@ -19,7 +19,9 @@ pub(super) fn update_block_in_place(
   block_id: &str,
   md: &MarkdownBlock,
 ) -> Result<(), DomainError> {
-  if extract_counted(blocks, block_id, &mut HashSet::new()).as_ref() == Some(md) {
+  #[cfg(test)]
+  work::tally(|w| w.extract_calls += 1);
+  if extract_editable_md_block(blocks, block_id, 0, &mut HashSet::new()).as_ref() == Some(md) {
     return Ok(());
   }
   apply_block_update_in_place(doc, blocks, block_id, md)
@@ -123,19 +125,35 @@ pub(super) fn reconcile_editable_sequence(
   if old_ids.is_empty() && new_blocks.is_empty() {
     return Ok(Vec::new());
   }
+  #[cfg(test)]
   work::tally(|w| w.sequences += 1);
   let mut used_old = vec![false; old_ids.len()];
   let mut assigned: Vec<Option<String>> = vec![None; new_blocks.len()];
-  let mut exact_index: HashMap<MarkdownBlock, VecDeque<(usize, String)>> = HashMap::with_capacity(old_ids.len());
+  #[cfg(not(test))]
+  let mut exact_index = HashMap::<_, VecDeque<_>>::with_capacity(old_ids.len());
+  #[cfg(test)]
+  let mut exact_index = HashMap::<_, VecDeque<_>, _>::with_capacity_and_hasher(
+    old_ids.len(),
+    std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(),
+  );
   let mut visited = HashSet::new();
   for (oi, oid) in old_ids.iter().enumerate() {
     visited.clear();
-    if let Some(md) = extract_counted(blocks, oid, &mut visited) {
+    #[cfg(test)]
+    work::tally(|w| w.extract_calls += 1);
+    if let Some(md) = extract_editable_md_block(blocks, oid, 0, &mut visited) {
+      #[cfg(test)]
+      let md = work::ExactKey(std::borrow::Cow::Owned(md));
+      #[cfg(test)]
+      work::tally(|w| w.index_ops += 1);
       exact_index.entry(md).or_default().push_back((oi, oid.clone()));
     }
   }
   for (ni, md) in new_blocks.iter().enumerate() {
-    work::tally(|w| w.exact_probes += 1);
+    #[cfg(test)]
+    let md = &work::ExactKey(std::borrow::Cow::Borrowed(md));
+    #[cfg(test)]
+    work::tally(|w| w.index_ops += 1);
     if let Some(q) = exact_index.get_mut(md)
       && let Some((oi, oid)) = q.pop_front()
     {
@@ -149,6 +167,8 @@ pub(super) fn reconcile_editable_sequence(
       && let Some(y_octo::Value::Map(m)) = blocks.get(oid)
       && let Some(flavour) = map_str(&m, "sys:flavour")
     {
+      #[cfg(test)]
+      work::tally(|w| w.index_ops += 1);
       flavour_index.entry(flavour).or_default().push_back((oi, oid.clone()));
     }
   }
@@ -158,7 +178,8 @@ pub(super) fn reconcile_editable_sequence(
     if assigned[ni].is_some() {
       continue;
     }
-    work::tally(|w| w.flavour_probes += 1);
+    #[cfg(test)]
+    work::tally(|w| w.index_ops += 1);
     if let Some(q) = flavour_index.get_mut(md.flavour())
       && let Some((oi, oid)) = q.pop_front()
     {
@@ -182,28 +203,47 @@ pub(super) fn reconcile_editable_sequence(
   }
   Ok(result)
 }
-fn extract_counted(blocks: &y_octo::Map, block_id: &str, visited: &mut HashSet<String>) -> Option<MarkdownBlock> {
-  work::tally(|w| w.extract_calls += 1);
-  extract_editable_md_block(blocks, block_id, 0, visited)
-}
-
-/// Deterministic work counters for the reconciler. Non-test builds compile them out.
+#[cfg(test)]
 mod work {
-  #[cfg_attr(not(test), allow(dead_code))]
+  use std::{
+    borrow::Cow,
+    cell::Cell,
+    hash::{Hash, Hasher},
+  };
+
+  use super::MarkdownBlock;
+
+  pub(super) struct ExactKey<'a>(pub Cow<'a, MarkdownBlock>);
+
+  impl PartialEq for ExactKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+      tally(|w| w.candidate_comparisons += 1);
+      self.0 == other.0
+    }
+  }
+
+  impl Eq for ExactKey<'_> {}
+
+  impl Hash for ExactKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+      self.0.hash(state);
+    }
+  }
+
   #[derive(Clone, Copy, Debug, Default)]
   pub(super) struct Work {
     pub sequences: usize,
     pub extract_calls: usize,
-    pub exact_probes: usize,
-    pub flavour_probes: usize,
+    pub index_ops: usize,
+    pub candidate_comparisons: usize,
   }
-  #[cfg(test)]
+
   thread_local! {
-    static WORK: std::cell::Cell<Work> = const {
-      std::cell::Cell::new(Work { sequences: 0, extract_calls: 0, exact_probes: 0, flavour_probes: 0 })
+    static WORK: Cell<Work> = const {
+      Cell::new(Work { sequences: 0, extract_calls: 0, index_ops: 0, candidate_comparisons: 0 })
     };
   }
-  #[cfg(test)]
+
   pub(super) fn tally(f: impl FnOnce(&mut Work)) {
     WORK.with(|c| {
       let mut w = c.get();
@@ -211,32 +251,39 @@ mod work {
       c.set(w);
     });
   }
-  #[cfg(not(test))]
-  #[inline(always)]
-  pub(super) fn tally(_: impl FnOnce(&mut Work)) {}
-  /// Returns the counters of this thread and resets them.
-  #[cfg(test)]
+
   pub(super) fn take() -> Work {
-    WORK.with(std::cell::Cell::take)
+    WORK.with(Cell::take)
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use super::super::{array_child_ids, build_yjs_doc_binary, mutate_doc_body_delta, ytext_str};
-  use super::work;
+  use std::borrow::Cow;
+
+  use super::super::{
+    array_child_ids, build_yjs_doc_binary, map_str, mutate_doc_body_delta, parse_markdown_checked, ytext_str,
+  };
+  use super::work::{self, ExactKey};
+
+  const MAX_MATCH_WORK_PER_ITEM: usize = 5;
 
   fn list_markdown(word: &str, n: usize) -> String {
     (0..n).map(|i| format!("- {word} {i}")).collect::<Vec<_>>().join("\n")
   }
 
-  fn note_items(update: &[u8]) -> Vec<(String, String)> {
-    let doc = y_octo::Doc::try_from_binary_v1(update).expect("decode doc");
+  fn note_children(doc: &y_octo::Doc) -> (y_octo::Map, Vec<String>) {
     let blocks = doc.get_or_create_map("blocks").expect("blocks map");
     let Some(y_octo::Value::Map(note)) = blocks.get("note:0") else {
       panic!("note:0 is missing");
     };
-    array_child_ids(&note)
+    (blocks, array_child_ids(&note))
+  }
+
+  fn note_items(update: &[u8]) -> Vec<(String, String)> {
+    let doc = y_octo::Doc::try_from_binary_v1(update).expect("decode doc");
+    let (blocks, ids) = note_children(&doc);
+    ids
       .into_iter()
       .map(|id| {
         let Some(y_octo::Value::Map(m)) = blocks.get(&id) else {
@@ -248,15 +295,17 @@ mod tests {
       .collect()
   }
 
-  /// Linear-scan matching compares each new block with each old block in both phases: `2 * N(N+1)/2`.
-  /// For `N = 2000` that is 4,002,000 comparisons.
-  fn linear_scan_compares(n: usize) -> usize {
-    n * (n + 1)
+  fn merge_body_delta(base: &[u8], delta: Vec<u8>) -> Vec<u8> {
+    let delta = if delta.is_empty() { vec![0, 0] } else { delta };
+    y_octo::merge_updates_v1(vec![base.to_vec(), delta])
+      .expect("merge delta")
+      .encode_v1()
+      .expect("encode merged doc")
   }
 
   #[test]
   fn flat_list_rewrite_reuses_blocks_with_linear_deterministic_work() {
-    let mut total_ops = Vec::new();
+    let mut index_ops = Vec::new();
     for n in [500, 2000] {
       let base = build_yjs_doc_binary("Perf", &list_markdown("Old", n)).expect("build doc");
       let old_ids: Vec<String> = note_items(&base).into_iter().map(|(id, _)| id).collect();
@@ -264,10 +313,7 @@ mod tests {
       work::take();
       let delta = mutate_doc_body_delta(&base, &list_markdown("New", n)).expect("rewrite list");
       let w = work::take();
-      let merged = y_octo::merge_updates_v1(vec![base, delta])
-        .expect("merge delta")
-        .encode_v1()
-        .expect("encode merged doc");
+      let merged = merge_body_delta(&base, delta);
       let items = note_items(&merged);
       let ids: Vec<&String> = items.iter().map(|(id, _)| id).collect();
       assert_eq!(
@@ -281,15 +327,68 @@ mod tests {
       // Each old block is extracted once. Leaf items with no children do not start a nested sequence.
       assert_eq!(w.extract_calls, n, "n={n}: {w:?}");
       assert_eq!(w.sequences, 1, "n={n}: {w:?}");
-      assert_eq!((w.exact_probes, w.flavour_probes), (n, n), "n={n}: {w:?}");
-      total_ops.push(w.extract_calls + w.exact_probes + w.flavour_probes);
+      // Each phase inserts each old item and looks up each new item once.
+      assert_eq!(w.index_ops, 4 * n, "n={n}: {w:?}");
+      assert!(
+        w.index_ops + w.candidate_comparisons <= MAX_MATCH_WORK_PER_ITEM * n,
+        "n={n}: {w:?}"
+      );
+      eprintln!("n={n}: {w:?}");
+      index_ops.push(w.index_ops);
     }
-    let (ops_500, ops_2000) = (total_ops[0], total_ops[1]);
-    assert!(
-      ops_2000 <= 5 * ops_500,
-      "work grows faster than O(N): {ops_500} -> {ops_2000}"
-    );
-    // The same gate rejects quadratic work: 4,002,000 > 5 * 250,500.
-    assert!(linear_scan_compares(2000) > 5 * linear_scan_compares(500));
+    assert_eq!(index_ops[1], 4 * index_ops[0]);
+  }
+
+  #[test]
+  fn exact_key_work_budget_rejects_a_full_candidate_scan() {
+    let n = 2000;
+    let old = parse_markdown_checked(&list_markdown("Old", n)).expect("parse old list");
+    let new = parse_markdown_checked(&list_markdown("New", n)).expect("parse new list");
+    let candidates: Vec<_> = old.iter().map(|block| ExactKey(Cow::Borrowed(block))).collect();
+    work::take();
+    for block in &new {
+      let key = ExactKey(Cow::Borrowed(block));
+      assert!(!candidates.contains(&key));
+    }
+    let w = work::take();
+    assert_eq!(w.candidate_comparisons, n * n);
+    assert!(w.candidate_comparisons > MAX_MATCH_WORK_PER_ITEM * n);
+    eprintln!("Full candidate scan n={n}: {w:?}");
+  }
+
+  #[test]
+  fn reversible_image_preserves_id_and_writes_only_when_caption_changes() {
+    let source = "blob-image";
+    let base = build_yjs_doc_binary("Images", &format!("![Original]({source})")).expect("build image doc");
+    let original = y_octo::Doc::try_from_binary_v1(&base).expect("decode original image doc");
+    let (_, original_ids) = note_children(&original);
+    assert_eq!(original_ids.len(), 1);
+    let state_vector = |update: &[u8]| y_octo::encode_state_vector_from_update_v1(update).expect("encode state vector");
+    let before_sv = state_vector(&base);
+
+    for (caption, changed) in [("Original", false), ("Updated", true)] {
+      let delta = mutate_doc_body_delta(&base, &format!("![{caption}]({source})")).expect("update image");
+      let delta_bytes = delta.len();
+      if !changed {
+        assert!(delta.is_empty(), "unchanged image emits an empty Yjs update");
+      }
+      let merged = merge_body_delta(&base, delta);
+      let after_sv = state_vector(&merged);
+      assert_eq!(before_sv != after_sv, changed);
+      let doc = y_octo::Doc::try_from_binary_v1(&merged).expect("decode updated image doc");
+      let (blocks, ids) = note_children(&doc);
+      assert_eq!(ids, original_ids);
+      let Some(y_octo::Value::Map(image)) = blocks.get(&ids[0]) else {
+        panic!("image block is missing");
+      };
+      assert_eq!(map_str(&image, "sys:id").as_deref(), Some(ids[0].as_str()));
+      assert_eq!(map_str(&image, "prop:sourceId").as_deref(), Some(source));
+      assert_eq!(map_str(&image, "prop:caption").as_deref(), Some(caption));
+      eprintln!(
+        "caption={caption}: delta bytes={delta_bytes}, state vector equal={}, image ID equal={}",
+        before_sv == after_sv,
+        ids == original_ids
+      );
+    }
   }
 }
