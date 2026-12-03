@@ -1,10 +1,10 @@
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use blocksuite_editor::scroll::{ScrollAxis, dominant_axis_delta, wheel_delta};
 use ui::{
-    App, Context, CursorStyle, DispatchPhase, ElementId, Entity, InteractiveElement, IntoElement,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, RenderOnce, SharedString, Styled,
-    ViewElement, Window, canvas, div, px,
+    App, Context, CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle, InteractiveElement,
+    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, RenderOnce,
+    SharedString, Styled, ViewElement, Window, canvas, div, px,
 };
 
 use crate::{
@@ -23,8 +23,45 @@ pub(in crate::workbench) fn render_app_tabs(
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement + use<> {
+    ViewElement::new(AppTabs {
+        shell: cx.entity(),
+        pane: shell.state.split.panes[0].id,
+        palette,
+    })
+}
+
+struct AppTabs {
+    shell: Entity<DesktopShellView>,
+    pane: PaneId,
+    palette: DesktopPalette,
+}
+
+impl RenderOnce for AppTabs {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(
+            ElementId::NamedInteger(
+                SharedString::new_static("desktop.app_tabs.scroll"),
+                self.pane,
+            ),
+            app,
+            |_, cx| TabStripScroll::new(cx),
+        );
+        self.shell.update(app, |shell, cx| {
+            render_strip(shell, self.palette, state, window, cx)
+        })
+    }
+}
+
+fn render_strip(
+    shell: &DesktopShellView,
+    palette: DesktopPalette,
+    state: Entity<TabStripScroll>,
+    window: &mut Window,
+    cx: &mut Context<DesktopShellView>,
+) -> impl IntoElement + use<> {
     let active = shell.state.split.active();
-    let pane = &shell.state.split.panes[0];
+    let new = state.read(cx).new.clone();
+    let mut previous = None;
     let mut strip = div()
         .id("desktop.app_tabs")
         .snapshot("desktop.app_tabs", Some("desktop.shell.root"))
@@ -37,7 +74,11 @@ pub(in crate::workbench) fn render_app_tabs(
         .px(px(8.0))
         .bg(palette.bg_sidebar);
     if shell.state.sidebar.open && shell.docked_sidebar_open.is_none() {
-        strip = strip.child(sidebar_switch("desktop.sidebar.collapse", palette, cx));
+        let focus = window.use_state(cx, |_, cx| cx.focus_handle().tab_stop(true));
+        let focus = focus.read(cx).clone();
+        strip = strip
+            .child(sidebar_switch("desktop.sidebar.collapse", palette, cx).track_focus(&focus));
+        previous = Some(focus);
     }
     for (back, id, icon, disabled) in [
         (
@@ -53,7 +94,14 @@ pub(in crate::workbench) fn render_app_tabs(
             !active.can_go_forward(),
         ),
     ] {
-        strip = strip.child(icon_button(
+        let key = if back {
+            "app-tab-back-focus"
+        } else {
+            "app-tab-forward-focus"
+        };
+        let focus = window.use_keyed_state(key, cx, |_, cx| cx.focus_handle().tab_stop(true));
+        let focus = focus.read(cx).clone();
+        let button = icon_button(
             id,
             icon,
             disabled,
@@ -69,26 +117,83 @@ pub(in crate::workbench) fn render_app_tabs(
                     cx.notify();
                 }
             }),
-        ));
+        );
+        strip = strip.child(if disabled {
+            button
+        } else {
+            previous = Some(focus.clone());
+            button.track_focus(&focus)
+        });
     }
+    let labels = render_tab_labels(shell, palette, state.clone(), window, cx);
+    let new_is_focused = new.is_focused(window);
+    let new_button_focus = new.clone();
+    let count = shell.state.split.panes[0].tabs.len();
     strip
-        .child(ViewElement::new(AppTabLabels {
-            shell: cx.entity(),
-            pane: pane.id,
-            palette,
-        }))
-        .child(icon_button(
-            "desktop.app_tabs.new",
-            PLUS_ICON_SVG,
-            false,
-            palette,
-            cx.listener(|shell, _, window, cx| {
-                shell.sync_editors(cx);
-                shell.state.open_app_tab(DocViewMode::Page);
-                window.focus(&shell.focus_handle, cx);
-                cx.notify();
-            }),
-        ))
+        .on_key_down(move |event, window, app| {
+            let key = &event.keystroke;
+            if key.key != "tab"
+                || key.modifiers.number_of_modifiers() != u8::from(key.modifiers.shift)
+            {
+                return;
+            }
+            if !key.modifiers.shift {
+                window.focus_next(app);
+            } else if new.is_focused(window) && count > 0 {
+                state.update(app, |stored, cx| {
+                    stored.focus_last = true;
+                    cx.notify();
+                });
+            } else {
+                let stored = state.read(app);
+                let Some(focus) = window.focused(app) else {
+                    return;
+                };
+                let Some(tab) = stored
+                    .tabs
+                    .values()
+                    .find(|tab| tab.scope.contains(&focus, window))
+                else {
+                    return;
+                };
+                if focus != tab.title {
+                    window.focus(&tab.title.clone(), app);
+                } else if let Some(previous_tab) = stored
+                    .tabs
+                    .values()
+                    .find(|other| other.index + 1 == tab.index)
+                {
+                    let title = previous_tab.title.clone();
+                    window.focus(&title, app);
+                    window.focus_next(app);
+                } else if tab.index == 0
+                    && let Some(previous) = &previous
+                {
+                    window.focus(previous, app);
+                } else {
+                    return;
+                }
+            }
+            window.prevent_default();
+            app.stop_propagation();
+        })
+        .child(labels)
+        .child(
+            icon_button(
+                "desktop.app_tabs.new",
+                PLUS_ICON_SVG,
+                false,
+                palette,
+                cx.listener(|shell, _, window, cx| {
+                    shell.sync_editors(cx);
+                    shell.state.open_app_tab(DocViewMode::Page);
+                    window.focus(&shell.focus_handle, cx);
+                    cx.notify();
+                }),
+            )
+            .track_focus(&new_button_focus)
+            .snapshot_focused(new_is_focused),
+        )
 }
 
 const TAB_WIDTH: f32 = 200.0;
@@ -96,18 +201,37 @@ const TAB_GAP: f32 = 4.0;
 const TAB_STRIDE: f32 = TAB_WIDTH + TAB_GAP;
 const TAB_OVERSCAN: usize = 2;
 
-/// Horizontal scroll state of the app tab strip of one pane.
-#[derive(Default)]
+struct TabFocus {
+    index: usize,
+    scope: FocusHandle,
+    title: FocusHandle,
+}
+
 struct TabStripScroll {
     scroll_x: f32,
-    /// Width of the tab area when the last paint showed it narrower than its tabs.
-    /// `None` when the tabs fitted, or before the first paint.
-    available: Option<f32>,
-    /// Content width at the last paint.
-    painted_content: Option<f32>,
-    /// Active tab that the strip last scrolled into view. Closing another tab
-    /// keeps the scroll position.
-    revealed: Option<u64>,
+    /// The content width and available width from the last layout.
+    measured: Option<(f32, f32)>,
+    active: Option<u64>,
+    scrolled_away: bool,
+    focused_tab: Option<u64>,
+    tabs: HashMap<u64, TabFocus>,
+    new: FocusHandle,
+    focus_last: bool,
+}
+
+impl TabStripScroll {
+    fn new(app: &App) -> Self {
+        Self {
+            scroll_x: 0.0,
+            measured: None,
+            active: None,
+            scrolled_away: false,
+            focused_tab: None,
+            tabs: HashMap::new(),
+            new: app.focus_handle().tab_stop(true),
+            focus_last: false,
+        }
+    }
 }
 
 fn content_width(count: usize) -> f32 {
@@ -139,105 +263,152 @@ fn visible_tabs(count: usize, scroll_x: f32, viewport: f32) -> Range<usize> {
     first.saturating_sub(TAB_OVERSCAN).min(count)..end.saturating_add(TAB_OVERSCAN).min(count)
 }
 
-/// The app tabs of the first pane. Only the tabs in the visible range and the
-/// overscan mount; a wheel or a trackpad scrolls the strip sideways.
-struct AppTabLabels {
-    shell: Entity<DesktopShellView>,
-    pane: PaneId,
+/// Mount the tabs in the viewport and the overscan.
+fn render_tab_labels(
+    shell: &DesktopShellView,
     palette: DesktopPalette,
-}
+    state: Entity<TabStripScroll>,
+    window: &mut Window,
+    cx: &mut Context<DesktopShellView>,
+) -> impl IntoElement + use<> {
+    let pane = &shell.state.split.panes[0];
+    let count = pane.tabs.len();
+    let active = pane.active_tab;
+    let active_id = pane.active_tab().id;
+    let content = content_width(count);
+    let stored = state.read(cx);
+    let viewport = match stored.measured {
+        Some((measured_content, width)) if width < measured_content => width.min(content),
+        Some((measured_content, _)) if content <= measured_content => content,
+        _ => content.min(window.viewport_size().width.into()),
+    };
+    let focused = window.focused(cx).and_then(|focus| {
+        stored.tabs.iter().find_map(|(&id, tab)| {
+            tab.scope
+                .contains(&focus, window)
+                .then_some((id, tab.index))
+        })
+    });
+    let focused_id = focused.map(|(id, _)| id);
+    let focused_index = focused.and_then(|(id, index)| {
+        if pane.tabs.get(index).is_some_and(|tab| tab.id == id) {
+            Some(index)
+        } else {
+            pane.tabs.iter().position(|tab| tab.id == id)
+        }
+    });
+    let active_changed = stored.active != Some(active_id);
+    let focus_changed = focused_id != stored.focused_tab && focused_index.is_some();
+    let scrolled_away = stored.scrolled_away && !active_changed && !focus_changed;
+    let focus_last = stored.focus_last && stored.new.is_focused(window);
+    let last = focus_last.then_some(count.saturating_sub(1));
+    let reveal = last
+        .or(active_changed.then_some(active))
+        .or(focused_index.filter(|_| focus_changed));
+    let scroll_x = clamp_scroll(stored.scroll_x, count, viewport, reveal);
+    let resize_reveal =
+        reveal.or_else(|| (!scrolled_away).then_some(focused_index.unwrap_or(active)));
+    let range = visible_tabs(count, scroll_x, viewport);
+    // Keep the same handles while a tab stays mounted.
+    let tabs = range
+        .clone()
+        .map(|index| {
+            let id = pane.tabs[index].id;
+            let (scope, title) = match stored.tabs.get(&id) {
+                Some(tab) => (tab.scope.clone(), tab.title.clone()),
+                None => (cx.focus_handle(), cx.focus_handle().tab_stop(true)),
+            };
+            (
+                id,
+                TabFocus {
+                    index,
+                    scope,
+                    title,
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let labels = render_tab_range(shell, range, &tabs, scroll_x, palette, window, cx);
+    let focus_last_title = last.and_then(|index| {
+        tabs.values()
+            .find(|tab| tab.index == index)
+            .map(|tab| tab.title.clone())
+    });
+    if let Some(title) = &focus_last_title {
+        // The last tab must be in the window focus order before focus moves.
+        let title = title.clone();
+        let new = state.read(cx).new.clone();
+        window.defer(cx, move |window, app| {
+            if new.is_focused(window) {
+                window.focus(&title, app);
+                if count > 1 {
+                    window.focus_next(app);
+                }
+            }
+        });
+    }
+    state.update(cx, |stored, _| {
+        stored.scroll_x = scroll_x;
+        stored.active = Some(active_id);
+        stored.scrolled_away = scrolled_away;
+        stored.focused_tab = focused_id;
+        stored.tabs = tabs;
+        stored.focus_last = focus_last && focus_last_title.is_none();
+    });
 
-impl RenderOnce for AppTabLabels {
-    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(
-            ElementId::NamedInteger(
-                SharedString::new_static("desktop.app_tabs.scroll"),
-                self.pane,
-            ),
-            app,
-            |_, _| TabStripScroll::default(),
-        );
-        let pane = &self.shell.read(app).state.split.panes[0];
-        let count = pane.tabs.len();
-        let active = pane.active_tab;
-        let revealed = pane.active_tab().id;
-        let content = content_width(count);
-        let stored = state.read(app);
-        let available = stored.available;
-        // The tab area is as wide as its tabs until it reaches the space beside the
-        // buttons. When the last paint does not tell that width, the window width
-        // bounds it from above.
-        let (viewport, exact) = match (available, stored.painted_content) {
-            (Some(available), _) => (available.min(content), true),
-            (None, Some(painted)) if content <= painted => (content, true),
-            _ => (content.min(window.viewport_size().width.into()), false),
-        };
-        let reveal = (stored.revealed != Some(revealed)).then_some(active);
-        let scroll_x = clamp_scroll(stored.scroll_x, count, viewport, reveal);
-        if scroll_x != stored.scroll_x || (reveal.is_some() && exact) {
-            state.update(app, |stored, _| {
-                stored.scroll_x = scroll_x;
-                if exact {
-                    stored.revealed = Some(revealed);
+    let measure_state = state.clone();
+    let measure = canvas(
+        move |bounds, window, app| {
+            let width = f32::from(bounds.size.width);
+            if measure_state.read(app).measured != Some((content, width)) {
+                window.defer(app, move |_, app| {
+                    measure_state.update(app, |stored, cx| {
+                        stored.measured = Some((content, width));
+                        if width != viewport {
+                            let reveal = resize_reveal.filter(|_| width < viewport);
+                            stored.scroll_x = clamp_scroll(stored.scroll_x, count, width, reveal);
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0();
+
+    div()
+        .id("desktop.app_tabs.labels")
+        .relative()
+        .w(px(content))
+        .h(px(26.0))
+        .min_w_0()
+        .overflow_hidden()
+        .on_scroll(move |event, _, app| {
+            state.update(app, |stored, cx| {
+                let (dx, dy) = wheel_delta(event, 0.0);
+                let mut axis = ScrollAxis::new(stored.scroll_x, content - viewport);
+                if axis.apply(dominant_axis_delta(dx, dy)) {
+                    stored.scroll_x = axis.offset;
+                    stored.scrolled_away =
+                        clamp_scroll(axis.offset, count, viewport, Some(active)) != axis.offset;
+                    cx.stop_propagation();
+                    cx.notify();
                 }
             });
-        }
-        let range = visible_tabs(count, scroll_x, viewport);
-        let palette = self.palette;
-        let labels = self.shell.update(app, |shell, cx| {
-            render_tab_range(shell, range, scroll_x, palette, cx)
-        });
-
-        let measure_state = state.clone();
-        let measure = canvas(
-            move |bounds, window, app| {
-                let width = f32::from(bounds.size.width);
-                let painted = (width + 0.5 < content).then_some(width);
-                if painted != available || !exact {
-                    window.defer(app, move |_, app| {
-                        measure_state.update(app, |stored, cx| {
-                            stored.painted_content = Some(content);
-                            if stored.available != painted {
-                                stored.available = painted;
-                                cx.notify();
-                            }
-                        });
-                    });
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .inset_0();
-
-        div()
-            .id("desktop.app_tabs.labels")
-            .relative()
-            .w(px(content))
-            .h(px(26.0))
-            .min_w_0()
-            .overflow_hidden()
-            .on_scroll(move |event, _, app| {
-                state.update(app, |stored, cx| {
-                    let (dx, dy) = wheel_delta(event, 0.0);
-                    let mut axis = ScrollAxis::new(stored.scroll_x, content - viewport);
-                    if axis.apply(dominant_axis_delta(dx, dy)) {
-                        stored.scroll_x = axis.offset;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                });
-            })
-            .children(labels)
-            .child(measure)
-    }
+        })
+        .children(labels)
+        .child(measure)
 }
 
 fn render_tab_range(
     shell: &DesktopShellView,
     range: Range<usize>,
+    focus: &HashMap<u64, TabFocus>,
     scroll_x: f32,
     palette: DesktopPalette,
+    window: &Window,
     cx: &mut Context<DesktopShellView>,
 ) -> Vec<ui::AnyElement> {
     let pane = &shell.state.split.panes[0];
@@ -247,6 +418,9 @@ fn render_tab_range(
     for (idx, tab) in pane.tabs[range.clone()].iter().enumerate() {
         let idx = range.start + idx;
         let tab_id = tab.id;
+        let Some(focus) = focus.get(&tab_id) else {
+            continue;
+        };
         let title = std::iter::once(&tab.route)
             .chain(
                 shell
@@ -260,6 +434,7 @@ fn render_tab_range(
             .collect::<Vec<_>>()
             .join(" | ");
         let mut label = div()
+            .track_focus(&focus.scope)
             .absolute()
             .top(px(0.0))
             .left(px(idx as f32 * TAB_STRIDE - scroll_x))
@@ -294,6 +469,8 @@ fn render_tab_range(
                         }
                     }),
                 )
+                .track_focus(&focus.title)
+                .snapshot_focused(focus.title.is_focused(window))
                 .flex_1()
                 .flex_shrink(1.0)
                 .h(px(26.0))
@@ -446,8 +623,8 @@ pub(in crate::workbench) fn render_split_dividers(
 mod tests {
     use ui::{
         AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform, HeadlessWindow,
-        PlatformInput, ScrollDelta, ScrollEvent, WindowBounds, WindowHandle, WindowOptions, point,
-        size,
+        Keystroke, PlatformInput, PlatformWindow, ScrollDelta, ScrollEvent, WindowBounds,
+        WindowHandle, WindowOptions, point, size,
     };
     use ui_tokens::ThemeMode;
 
@@ -689,5 +866,106 @@ mod tests {
             "{:?}",
             shell.mounted_tabs()
         );
+    }
+
+    #[test]
+    fn narrowing_the_window_reveals_the_active_tab_until_the_user_scrolls_away() {
+        let shell = Shell::with_tabs(TABS);
+        let first = "desktop.app_tabs.tab.0";
+        let start = shell.bounds(first).expect("first tab").x;
+        shell.update(|shell, _, cx| {
+            shell.state.split.panes[0].select_tab(800);
+            cx.notify();
+        });
+        let mut window = shell.window.clone();
+        window.resize(size(px(900.0), px(800.0)));
+        shell.frame();
+
+        assert_eq!(shell.active(), (800, TABS));
+        let active = shell
+            .bounds("desktop.app_tabs.tab.800")
+            .expect("active tab");
+        assert!(
+            active.x >= start && active.x + TAB_WIDTH <= shell.strip_end() + 0.5,
+            "active tab at {}..{}, strip at {}..{}",
+            active.x,
+            active.x + TAB_WIDTH,
+            start,
+            shell.strip_end(),
+        );
+
+        shell.wheel(1_000_000.0, 0.0);
+        assert_eq!(shell.bounds(first).expect("first tab").x, start);
+        window.resize(size(px(860.0), px(800.0)));
+        shell.frame();
+
+        assert_eq!(shell.active(), (800, TABS));
+        assert_eq!(shell.bounds(first).expect("first tab").x, start);
+        assert!(shell.bounds("desktop.app_tabs.tab.800").is_none());
+        assert!(shell.mounted_tabs().len() <= 16);
+    }
+
+    #[test]
+    fn tab_and_shift_tab_visit_every_tab_in_order() {
+        let shell = Shell::with_tabs(20);
+        let tab_id = |index| format!("desktop.app_tabs.tab.{index}");
+        let new = "desktop.app_tabs.new";
+        let focused = || {
+            shell.update(|_, window, _| {
+                window
+                    .frame_snapshot()
+                    .elements
+                    .iter()
+                    .find_map(|(id, item)| {
+                        (item.focused && (id.starts_with("desktop.app_tabs.tab.") || id == new))
+                            .then(|| id.to_string())
+                    })
+            })
+        };
+        let press = |key| {
+            shell
+                .window
+                .dispatch_input(PlatformInput::KeyDown(ui::KeyDownEvent {
+                    keystroke: Keystroke::parse(key).expect("tab key"),
+                    is_held: false,
+                    prefer_character_input: false,
+                }));
+            shell.frame();
+        };
+
+        for _ in 0..32 {
+            shell.update(|_, window, cx| window.focus_next(cx));
+            shell.frame();
+            if focused().as_deref() == Some("desktop.app_tabs.tab.0") {
+                break;
+            }
+        }
+        let mut forward = Vec::new();
+        for _ in 0..41 {
+            if let Some(id) = focused() {
+                if id == new {
+                    break;
+                }
+                forward.push(id);
+            }
+            press("tab");
+        }
+        assert_eq!(forward, (0..20).map(tab_id).collect::<Vec<_>>());
+        assert_eq!(focused().as_deref(), Some(new));
+
+        // Enter from the new tab button while the last tab is outside the mounted range.
+        shell.wheel(1_000_000.0, 0.0);
+        assert_eq!(focused().as_deref(), Some(new));
+        assert!(!shell.mounted_tabs().contains(&19));
+
+        let mut reverse = Vec::new();
+        for _ in 0..40 {
+            press("shift-tab");
+            if let Some(id) = focused() {
+                reverse.push(id);
+            }
+        }
+        assert_eq!(reverse, (0..20).rev().map(tab_id).collect::<Vec<_>>());
+        assert_eq!(shell.active(), (0, 20));
     }
 }
