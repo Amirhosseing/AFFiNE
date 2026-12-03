@@ -6,6 +6,7 @@ use ui::{
     IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, RenderOnce,
     SharedString, Styled, ViewElement, Window, canvas, div, px,
 };
+use ui_tokens::ThemeMode;
 
 use crate::{
     CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, DesktopFlexExt, PLUS_ICON_SVG,
@@ -137,13 +138,23 @@ fn render_strip(
             {
                 return;
             }
-            if !key.modifiers.shift {
-                window.focus_next(app);
-            } else if new.is_focused(window) && count > 0 {
+            let entry = if key.modifiers.shift {
+                new.is_focused(window).then_some(&new)
+            } else {
+                previous
+                    .as_ref()
+                    .filter(|focus| focus.is_focused(window) && state.read(app).scroll_x > 0.0)
+            };
+            if let Some(from) = entry.filter(|_| count > 0) {
                 state.update(app, |stored, cx| {
-                    stored.focus_last = true;
+                    stored.entry = Some(TabEntry {
+                        from: from.clone(),
+                        reverse: key.modifiers.shift,
+                    });
                     cx.notify();
                 });
+            } else if !key.modifiers.shift {
+                window.focus_next(app);
             } else {
                 let stored = state.read(app);
                 let Some(focus) = window.focused(app) else {
@@ -207,6 +218,12 @@ struct TabFocus {
     title: FocusHandle,
 }
 
+#[derive(Clone)]
+struct TabEntry {
+    from: FocusHandle,
+    reverse: bool,
+}
+
 struct TabStripScroll {
     scroll_x: f32,
     /// The content width and available width from the last layout.
@@ -216,7 +233,7 @@ struct TabStripScroll {
     focused_tab: Option<u64>,
     tabs: HashMap<u64, TabFocus>,
     new: FocusHandle,
-    focus_last: bool,
+    entry: Option<TabEntry>,
 }
 
 impl TabStripScroll {
@@ -229,7 +246,7 @@ impl TabStripScroll {
             focused_tab: None,
             tabs: HashMap::new(),
             new: app.focus_handle().tab_stop(true),
-            focus_last: false,
+            entry: None,
         }
     }
 }
@@ -300,9 +317,18 @@ fn render_tab_labels(
     let active_changed = stored.active != Some(active_id);
     let focus_changed = focused_id != stored.focused_tab && focused_index.is_some();
     let scrolled_away = stored.scrolled_away && !active_changed && !focus_changed;
-    let focus_last = stored.focus_last && stored.new.is_focused(window);
-    let last = focus_last.then_some(count.saturating_sub(1));
-    let reveal = last
+    let entry = stored
+        .entry
+        .clone()
+        .filter(|entry| entry.from.is_focused(window));
+    let entry_index = entry.as_ref().map(|entry| {
+        if entry.reverse {
+            count.saturating_sub(1)
+        } else {
+            0
+        }
+    });
+    let reveal = entry_index
         .or(active_changed.then_some(active))
         .or(focused_index.filter(|_| focus_changed));
     let scroll_x = clamp_scroll(stored.scroll_x, count, viewport, reveal);
@@ -329,31 +355,33 @@ fn render_tab_labels(
         })
         .collect::<HashMap<_, _>>();
     let labels = render_tab_range(shell, range, &tabs, scroll_x, palette, window, cx);
-    let focus_last_title = last.and_then(|index| {
-        tabs.values()
-            .find(|tab| tab.index == index)
-            .map(|tab| tab.title.clone())
-    });
-    if let Some(title) = &focus_last_title {
-        // The last tab must be in the window focus order before focus moves.
-        let title = title.clone();
-        let new = state.read(cx).new.clone();
+    let pending_entry = entry.and_then(|entry| {
+        let Some(tab) = entry_index
+            .and_then(|index| pane.tabs.get(index))
+            .and_then(|tab| tabs.get(&tab.id))
+        else {
+            return Some(entry);
+        };
+        let TabEntry { from, reverse } = entry;
+        let title = tab.title.clone();
+        // Mount the entry tab before it receives focus.
         window.defer(cx, move |window, app| {
-            if new.is_focused(window) {
+            if from.is_focused(window) {
                 window.focus(&title, app);
-                if count > 1 {
+                if reverse && count > 1 {
                     window.focus_next(app);
                 }
             }
         });
-    }
+        None
+    });
     state.update(cx, |stored, _| {
         stored.scroll_x = scroll_x;
         stored.active = Some(active_id);
         stored.scrolled_away = scrolled_away;
         stored.focused_tab = focused_id;
         stored.tabs = tabs;
-        stored.focus_last = focus_last && focus_last_title.is_none();
+        stored.entry = pending_entry;
     });
 
     let measure_state = state.clone();
@@ -402,6 +430,29 @@ fn render_tab_labels(
         .child(measure)
 }
 
+fn app_tab_background(mode: ThemeMode, active: bool) -> ui::Hsla {
+    let (token, fallback) = if active {
+        (
+            "--affine-v2-tab-tabBackground-active",
+            match mode {
+                ThemeMode::Light => 0xffffff,
+                ThemeMode::Dark => 0x414141,
+            },
+        )
+    } else {
+        (
+            "--affine-v2-tab-tabBackground-default",
+            match mode {
+                ThemeMode::Light => 0xf3f3f3,
+                ThemeMode::Dark => 0x252525,
+            },
+        )
+    };
+    crate::theme_tokens_for(mode)
+        .color(token)
+        .map_or_else(|| ui::rgb(fallback).into(), crate::rgba_to_hsla)
+}
+
 fn render_tab_range(
     shell: &DesktopShellView,
     range: Range<usize>,
@@ -414,6 +465,8 @@ fn render_tab_range(
     let pane = &shell.state.split.panes[0];
     let can_close = pane.tabs.len() > 1;
     let pane_id = pane.id;
+    let default_background = app_tab_background(shell.state.theme, false);
+    let active_background = app_tab_background(shell.state.theme, true);
     let mut labels = Vec::with_capacity(range.len());
     for (idx, tab) in pane.tabs[range.clone()].iter().enumerate() {
         let idx = range.start + idx;
@@ -444,9 +497,9 @@ fn render_tab_range(
             .h(px(26.0))
             .rounded(px(4.0))
             .bg(if idx == pane.active_tab {
-                palette.bg_elevated
+                active_background
             } else {
-                palette.bg_pill
+                default_background
             })
             .child(
                 button(
@@ -621,17 +674,26 @@ pub(in crate::workbench) fn render_split_dividers(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::{DesktopAppState, register_desktop_fonts};
     use ui::{
         AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform, HeadlessWindow,
         Keystroke, PlatformInput, PlatformWindow, ScrollDelta, ScrollEvent, WindowBounds,
         WindowHandle, WindowOptions, point, size,
     };
-    use ui_tokens::ThemeMode;
-
-    use super::*;
-    use crate::{DesktopAppState, register_desktop_fonts};
 
     const TABS: usize = 1_001;
+
+    #[test]
+    fn tab_backgrounds_match_the_web_tokens_in_both_themes() {
+        for (mode, default, active) in [
+            (ThemeMode::Light, 0xf3f3f3, 0xffffff),
+            (ThemeMode::Dark, 0x252525, 0x414141),
+        ] {
+            assert_eq!(app_tab_background(mode, false), ui::rgb(default).into());
+            assert_eq!(app_tab_background(mode, true), ui::rgb(active).into());
+        }
+    }
 
     #[test]
     fn tab_strip_geometry_clamps_reveals_and_bounds_the_mounted_range() {
@@ -903,6 +965,107 @@ mod tests {
         assert_eq!(shell.bounds(first).expect("first tab").x, start);
         assert!(shell.bounds("desktop.app_tabs.tab.800").is_none());
         assert!(shell.mounted_tabs().len() <= 16);
+    }
+
+    #[test]
+    fn tab_from_sidebar_toggle_visits_every_title_and_close_button_after_scrolling_away() {
+        let shell = Shell::with_tabs(20);
+        let toggle = shell
+            .bounds("desktop.sidebar.collapse")
+            .expect("sidebar toggle");
+        let position = point(
+            px(toggle.x + toggle.width / 2.0),
+            px(toggle.y + toggle.height / 2.0),
+        );
+        shell
+            .window
+            .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: ui::Modifiers::default(),
+            }));
+        shell
+            .window
+            .dispatch_input(PlatformInput::MouseDown(ui::MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: ui::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }));
+        let outside = point(px(1.0), px(1.0));
+        shell
+            .window
+            .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: outside,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: ui::Modifiers::default(),
+            }));
+        shell
+            .window
+            .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: outside,
+                modifiers: ui::Modifiers::default(),
+                click_count: 1,
+            }));
+        shell.frame();
+        let before = shell.update(|_, window, cx| window.focused(cx).expect("toggle focus"));
+        let strip_start = shell.bounds("desktop.app_tabs.tab.0").expect("first tab").x;
+        shell.wheel(-1_000_000.0, 0.0);
+        assert!(!shell.mounted_tabs().contains(&0));
+        assert_eq!(shell.mounted_tabs().last(), Some(&19));
+        assert!(shell.update(|_, window, _| before.is_focused(window)));
+
+        let press_tab = || {
+            shell
+                .window
+                .dispatch_input(PlatformInput::KeyDown(ui::KeyDownEvent {
+                    keystroke: Keystroke::parse("tab").expect("tab key"),
+                    is_held: false,
+                    prefer_character_input: false,
+                }));
+            shell.frame();
+        };
+        let focused = |id: &str| {
+            shell.update(|_, window, _| {
+                window
+                    .frame_snapshot()
+                    .elements
+                    .get(id)
+                    .is_some_and(|element| element.focused)
+            })
+        };
+        let close_focus = crate::palette_for(ThemeMode::Light).bg_active.into();
+        for index in 0..20 {
+            let title = format!("desktop.app_tabs.tab.{index}");
+            press_tab();
+            assert!(focused(&title), "expected focus on {title}");
+            let bounds = shell.bounds(&title).expect("focused title bounds");
+            assert!(
+                bounds.x >= strip_start - 0.5 && bounds.x + TAB_WIDTH <= shell.strip_end() + 0.5
+            );
+
+            press_tab();
+            let close = format!("desktop.pane.0.tab.{index}.close");
+            let bounds = shell.bounds(&close).expect("close button bounds");
+            assert!(!focused(&title), "focus stayed on {title}");
+            assert!(
+                shell.update(|_, window, _| {
+                    window.rendered_scene().quads.iter().any(|quad| {
+                        quad.background == close_focus
+                            && (f64::from(quad.bounds.origin.x) - f64::from(bounds.x)).abs() < 0.5
+                            && (f64::from(quad.bounds.origin.y) - f64::from(bounds.y)).abs() < 0.5
+                            && f64::from(quad.bounds.size.width) == f64::from(bounds.width)
+                            && f64::from(quad.bounds.size.height) == f64::from(bounds.height)
+                    })
+                }),
+                "expected focus on {close}"
+            );
+        }
+        press_tab();
+        assert!(focused("desktop.app_tabs.new"));
+        assert_eq!(shell.active(), (0, 20));
     }
 
     #[test]
