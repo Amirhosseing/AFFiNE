@@ -12,7 +12,7 @@ use std::{
 
 use std::collections::BTreeMap;
 
-use affine_client::{SearchDocument, SearchHit, WorkspaceBreadcrumbSnapshot};
+use affine_client::{SearchHit, WorkspaceBreadcrumbSnapshot, search::SearchDocumentRef};
 
 use super::MobileAppState;
 use crate::{explorer_model::ExplorerModel, home_model::HomeModel, strings::MobileLocale};
@@ -189,21 +189,20 @@ impl MobileAppState {
             &ws.derived.search_builds,
             |key| key.docs_rev == docs_rev && key.query == self.search_query,
             || {
-                let docs: Vec<SearchDocument> = ws
+                let docs = ws
                     .docs()
                     .iter()
                     .filter(|d| !d.trashed)
-                    .map(|d| SearchDocument {
-                        id: d.id.clone(),
-                        title: d.title.clone(),
-                        tags: d.tags.clone(),
-                        body_preview: d.body_preview.clone(),
+                    .map(|d| SearchDocumentRef {
+                        id: &d.id,
+                        title: &d.title,
+                        tags: &d.tags,
+                        body_preview: &d.body_preview,
                         updated_at_ms: d.updated_at_ms,
-                    })
-                    .collect();
-                let hits = self
-                    .search_engine
-                    .search(&docs, &self.search_query, SEARCH_HIT_LIMIT);
+                    });
+                let hits =
+                    self.search_engine
+                        .search_refs(docs, &self.search_query, SEARCH_HIT_LIMIT);
                 let key = SearchKey {
                     query: self.search_query.clone(),
                     docs_rev,
@@ -327,4 +326,60 @@ fn build_drawer_sections(state: &MobileAppState) -> DrawerSections {
     }
     sections.recent = recent.into_iter().map(|(_, _, d)| row(d)).collect();
     sections
+}
+
+#[cfg(test)]
+mod tests {
+    use affine_client::SearchDocument;
+    use ui_tokens::ThemeMode;
+
+    use crate::{MobileDocRecord, MobileLocale, seed_showcase_state};
+
+    #[test]
+    fn search_hits_borrow_live_docs_and_rebuild_once_per_query_change() {
+        let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-25");
+        let ws = state.active_workspace_mut();
+        ws.docs_mut().extend((0..64).map(|i| MobileDocRecord {
+            id: format!("doc-spec-{i:02}"),
+            title: format!("Spec Document #{i:02}"),
+            body_preview: format!("Body for spec {i}"),
+            tags: vec!["SPEC".into()],
+            updated_at_ms: 1_000 + i,
+            is_favorite: false,
+            trashed: i % 7 == 0,
+            journal_date: None,
+            clock: 1,
+            outgoing_edges: Vec::new(),
+            blocks: Vec::new(),
+        }));
+        let owned: Vec<SearchDocument> = state
+            .active_workspace()
+            .docs()
+            .iter()
+            .filter(|d| !d.trashed)
+            .map(|d| SearchDocument {
+                id: d.id.clone(),
+                title: d.title.clone(),
+                tags: d.tags.clone(),
+                body_preview: d.body_preview.clone(),
+                updated_at_ms: d.updated_at_ms,
+            })
+            .collect();
+
+        let builds = |s: &crate::MobileAppState| s.work_stats().search_builds;
+        let start = builds(&state);
+        for (step, query) in ["Spe", "Spec", "Spe", "Spec", "spec 6", "", "猫"]
+            .into_iter()
+            .enumerate()
+        {
+            state.search_query = query.into();
+            let hits = state.search_hits();
+            let expected = state
+                .search_engine
+                .search(&owned, query, super::SEARCH_HIT_LIMIT);
+            assert_eq!(*hits, expected, "query={query:?}");
+            assert!(std::sync::Arc::ptr_eq(&hits, &state.search_hits()));
+            assert_eq!(builds(&state) - start, step as u64 + 1, "query={query:?}");
+        }
+    }
 }
