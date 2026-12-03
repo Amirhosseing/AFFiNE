@@ -43,6 +43,24 @@ const NEW_DESKTOP_PREFIXES = [
   'desktop.explorer.group.',
 ];
 
+const SIDEBAR_AND_PANEL_PREFIXES = [
+  'desktop.outline.rail.',
+  'desktop.sidebar.sec.',
+  'desktop.sidebar.fav.',
+  'desktop.sidebar.fdoc.',
+  'desktop.sidebar.col_doc.',
+  'desktop.sidebar.tag_doc.',
+  'desktop.sidebar.folder.',
+  'desktop.sidebar.col.',
+  'desktop.sidebar.tag.',
+  'desktop.trash.open.',
+  'desktop.sidebar.resize',
+  'desktop.split.resize',
+  'desktop.inspector.journal.previous',
+  'desktop.inspector.journal.today',
+  'desktop.inspector.journal.next',
+];
+
 /**
  * Encodes an unsigned integer as LEB128.
  *
@@ -141,16 +159,35 @@ test('rejects bare snapshot container IDs in Wasm Data segments', () => {
   }
 });
 
-test('verifies all 68 live prefixes including desktop production sources', () => {
-  assert.equal(ZERO_IN_PRODUCTION.length, 68);
+test('verifies all 83 live prefixes including desktop production sources', () => {
+  assert.equal(ZERO_IN_PRODUCTION.length, 83);
+  assert.equal(
+    new Set(ZERO_IN_PRODUCTION).size,
+    ZERO_IN_PRODUCTION.length,
+    'ZERO_IN_PRODUCTION must not contain duplicate prefixes'
+  );
+  for (let i = 0; i < SIDEBAR_AND_PANEL_PREFIXES.length; i += 1) {
+    for (let j = 0; j < SIDEBAR_AND_PANEL_PREFIXES.length; j += 1) {
+      if (i === j) continue;
+      assert.equal(
+        SIDEBAR_AND_PANEL_PREFIXES[i].startsWith(SIDEBAR_AND_PANEL_PREFIXES[j]),
+        false,
+        `Redundant prefix pair in desktop additions: ${SIDEBAR_AND_PANEL_PREFIXES[j]} covers ${SIDEBAR_AND_PANEL_PREFIXES[i]}`
+      );
+    }
+  }
   const result = verifySourcePrefixes();
   assert.equal(
     result.ok,
     true,
     `Missing prefixes in repo: ${result.missing.join(', ')}`
   );
-  assert.equal(Object.keys(result.counts).length, 68);
-  for (const prefix of [...DESKTOP_PREFIXES, ...NEW_DESKTOP_PREFIXES]) {
+  assert.equal(Object.keys(result.counts).length, 83);
+  for (const prefix of [
+    ...DESKTOP_PREFIXES,
+    ...NEW_DESKTOP_PREFIXES,
+    ...SIDEBAR_AND_PANEL_PREFIXES,
+  ]) {
     assert.ok(
       result.counts[prefix] >= 1,
       `Expected ${prefix} to appear in production Rust sources`
@@ -219,13 +256,24 @@ test('ignores desktop prefixes that appear only inside #[cfg(test)] modules', ()
 });
 
 test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code sections', () => {
-  for (const prefix of [...DESKTOP_PREFIXES, ...NEW_DESKTOP_PREFIXES]) {
-    const wasm = buildWasm([buildPassiveDataSection([`${prefix}item-1`])]);
+  for (const prefix of [
+    ...DESKTOP_PREFIXES,
+    ...NEW_DESKTOP_PREFIXES,
+    ...SIDEBAR_AND_PANEL_PREFIXES,
+  ]) {
+    const payload = `${prefix}item-1`;
+    const wasm = buildWasm([buildPassiveDataSection([payload])]);
     const result = scanWasmDataPrefixes(wasm);
+    const expectedHits = ZERO_IN_PRODUCTION.filter(candidate =>
+      payload.includes(candidate)
+    ).map(candidate => ({
+      prefix: candidate,
+      count: 1,
+      firstSegment: 0,
+      firstOffset: 0,
+    }));
     assert.equal(result.ok, false, prefix);
-    assert.deepEqual(result.hits, [
-      { prefix, count: 1, firstSegment: 0, firstOffset: 0 },
-    ]);
+    assert.deepEqual(result.hits, expectedHits);
   }
 
   const dir = mkdtempSync(join(tmpdir(), 'snapshot-prefix-desktop-wasm-'));
@@ -273,7 +321,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
       encoding: 'utf8',
     });
     assert.equal(passRun.status, 0, passRun.stderr);
-    assert.match(passRun.stdout, /68\/68 prefixes at 0/);
+    assert.match(passRun.stdout, /83\/83 prefixes at 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -88,6 +88,21 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'desktop.app_tabs.tab.',
   'desktop.split.resize.',
   'desktop.explorer.group.',
+  'desktop.outline.rail.',
+  'desktop.sidebar.sec.',
+  'desktop.sidebar.fav.',
+  'desktop.sidebar.fdoc.',
+  'desktop.sidebar.col_doc.',
+  'desktop.sidebar.tag_doc.',
+  'desktop.sidebar.folder.',
+  'desktop.sidebar.col.',
+  'desktop.sidebar.tag.',
+  'desktop.trash.open.',
+  'desktop.sidebar.resize',
+  'desktop.split.resize',
+  'desktop.inspector.journal.previous',
+  'desktop.inspector.journal.today',
+  'desktop.inspector.journal.next',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);
@@ -232,7 +247,9 @@ function readProductionSources(files) {
   /** @type {string[]} */
   const testRoots = [];
   const isTestOnly = (/** @type {string} */ file) =>
-    testRoots.some(root => file === root + '.rs' || file.startsWith(root + '/'));
+    testRoots.some(
+      root => file === root + '.rs' || file.startsWith(root + '/')
+    );
   let grew = true;
   while (grew) {
     grew = false;
@@ -600,7 +617,10 @@ export function scanWasmDataPrefixes(bytes, prefixes = ZERO_IN_PRODUCTION) {
  * @param {string[]} argv
  */
 function main(argv) {
-  if (argv.length === 0 || (argv.includes('--source-only') && argv.length !== 1)) {
+  if (
+    argv.length === 0 ||
+    (argv.includes('--source-only') && argv.length !== 1)
+  ) {
     throw new Error(
       'Usage: node scripts/check-snapshot-prefixes.mjs --source-only | <path/to/bundle_bg.wasm>...'
     );
