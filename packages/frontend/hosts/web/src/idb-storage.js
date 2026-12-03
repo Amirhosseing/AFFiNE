@@ -1246,24 +1246,25 @@ export function createIdbWorkspaceStorage(options) {
    * and only the newest op of each blob.
    */
   function rewrite() {
-    const superseded = new Set(
-      docWrites
-        .filter(write => write.state === 'queued')
-        .flatMap(write =>
-          write.ops.filter(op => 'delete' in op).map(op => op.docId)
-        )
-    );
+    /** @type {Map<string, number>} */
+    const lastQueuedDelete = new Map();
+    for (const [index, write] of docWrites.entries()) {
+      if (write.state !== 'queued') continue;
+      for (const op of write.ops) {
+        if ('delete' in op) lastQueuedDelete.set(op.docId, index);
+      }
+    }
     const deleted = new Set();
     const ops = [];
     const results = [];
-    for (const write of docWrites.splice(0)) {
+    for (const [index, write] of docWrites.splice(0).entries()) {
       if (write.state !== 'committed') {
         results.push(...write.results);
         for (const op of write.ops) {
           if (
             write.state === 'failed' &&
             'docId' in op &&
-            superseded.has(op.docId)
+            index < (lastQueuedDelete.get(op.docId) ?? -1)
           ) {
             continue;
           }

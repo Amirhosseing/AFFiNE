@@ -2082,6 +2082,71 @@ for (const count of [64, 256, 512]) {
 
 const blob = (blobKey, bytes) => ({ blobKey, data: Uint8Array.from(bytes) });
 
+for (const batching of ['same batch', 'separate batches']) {
+  void test(`quota replay clears old frames and keeps a recreated document in ${batching}`, async t => {
+    const quota = new DOMException('Storage is full', 'QuotaExceededError');
+    t.mock.method(console, 'warn', () => {});
+    const options = {
+      flavour: 'local',
+      type: 'workspace',
+      id: 'ws-quota-recreate',
+      indexedDB: createMemoryIdbFactory(),
+      BroadcastChannelImpl: createBroadcastBus(),
+    };
+    const storage = createIdbWorkspaceStorage(options);
+    t.after(() => storage.close());
+    const db = await storage.open();
+    await storage.writeDocOpsNow([update('page', 1)]);
+
+    const transaction = db.transaction.bind(db);
+    const writes = [];
+    t.mock.method(db, 'transaction', (stores, mode) => {
+      const tx = transaction(stores, mode);
+      if (mode === 'readwrite') {
+        writes.push({ tx, commit: tx.commit.bind(tx) });
+        tx.commit = () => {};
+      }
+      return tx;
+    });
+    const failed = assert.rejects(
+      storage.writeDocOpsNow([blob('image', [9]), update('page', 2)]),
+      quota
+    );
+    const pending = storage.writeDocOpsNow([update('other', 3)]);
+    writes[0].tx.abort(quota);
+    await failed;
+
+    await assert.rejects(storage.writeDocOpsNow([blob('image', [4])]), quota);
+    const rebuilt = update('page', 5);
+    const replay = storage.writeDocOpsNow(
+      batching === 'same batch' ? [remove('page'), rebuilt] : [remove('page')]
+    );
+    if (batching === 'separate batches') {
+      await Promise.resolve();
+      await assert.rejects(storage.writeDocOpsNow([rebuilt]), quota);
+    }
+    assert.equal(writes.length, 2);
+
+    writes[1].commit();
+    await pending;
+    assert.equal(writes.length, 3);
+    writes[2].commit();
+    await replay;
+    storage.close();
+
+    const reopened = createIdbWorkspaceStorage(options);
+    t.after(() => reopened.close());
+    assert.deepEqual(await storedBlobAndDoc(reopened, 'image', 'page'), {
+      blob: [4],
+      frames: [[5]],
+      clock: true,
+    });
+    assert.deepEqual((await reopened.getDocRaw('other')).updates, [
+      Uint8Array.of(3),
+    ]);
+  });
+}
+
 for (const [firstFailure, replacement] of [
   ['quota', 'quota'],
   ['transient', 'commit'],
