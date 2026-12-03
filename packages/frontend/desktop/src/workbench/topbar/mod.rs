@@ -23,6 +23,7 @@ use crate::{
 pub(super) const HEADER_HEIGHT: f32 = 52.0;
 pub(super) const APP_TABS_HEIGHT: f32 = 40.0;
 pub(super) const SPLIT_BREAKPOINT: f32 = 640.0;
+const TIGHT_SPLIT_JOURNAL_BADGE_WIDTH: f32 = 58.0;
 
 #[derive(Clone, PartialEq, Eq)]
 struct DocTarget {
@@ -119,12 +120,18 @@ fn render_readonly_sqlite_badge(
         .flex_shrink(0.0)
         .rounded(px(4.0))
         .px(px(8.0))
-        .when_some(journal_width, |badge, width| {
-            badge.w(px(width)).px(px(5.0)).flex().justify_center()
-        })
         .py(px(2.0))
         .bg(palette.bg_pill)
         .text_size(px(12.0))
+        .when_some(journal_width, |badge, width| {
+            let tight = width == TIGHT_SPLIT_JOURNAL_BADGE_WIDTH;
+            badge
+                .w(px(width))
+                .px(px(if tight { 4.0 } else { 5.0 }))
+                .text_size(px(if tight { 11.0 } else { 12.0 }))
+                .flex()
+                .justify_center()
+        })
         .font_weight(FontWeight::MEDIUM)
         .line_height(px(20.0))
         .text_color(palette.text_secondary)
@@ -181,11 +188,15 @@ pub(super) fn render_detail_header(
         doc_entry.is_some_and(|entry| entry.meta.journal_date.is_some() && !entry.meta.trashed);
     let narrow = width < 500.0;
     let hide_share = split_visible || width < 500.0;
-    let compact_journal = journal && width < 420.0;
-    let tight_journal = journal && width < 340.0;
+    // The split close button adds a fourth control. Leave 100px for the week and Today.
+    let compact_journal = journal && width < if split_visible { 460.0 } else { 420.0 };
+    let tight_journal = journal && width < if split_visible { 400.0 } else { 340.0 };
+    let tight_split_journal = tight_journal && split_visible;
     let hide_doc_actions = width < 300.0;
     let show_sidebar_switch = first && !shell.state.sidebar.open;
-    let inset = if compact_journal {
+    let inset = if tight_split_journal {
+        4.0
+    } else if compact_journal {
         5.0
     } else if width < 360.0 {
         8.0
@@ -199,7 +210,13 @@ pub(super) fn render_detail_header(
     } else {
         8.0
     };
-    let icon_width = if tight_journal { 24.0 } else { 32.0 };
+    let icon_width = if tight_split_journal {
+        20.0
+    } else if tight_journal {
+        24.0
+    } else {
+        32.0
+    };
     let id = |name: &str| -> SharedString {
         if index == 0 {
             format!("desktop.topbar.{name}").into()
@@ -252,7 +269,11 @@ pub(super) fn render_detail_header(
             }),
         )
         .w(px(36.0))
-        .h(px(12.0))
+        .h(px(if tight_split_journal && first && last {
+            6.0
+        } else {
+            12.0
+        }))
         .gap(px(3.0))
         .children((0..3).map(|_| {
             div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(if active {
@@ -319,10 +340,16 @@ pub(super) fn render_detail_header(
         .w(px(icon_width))
     });
     let outer_controls = u8::from(show_sidebar_switch) + u8::from(split_visible) + u8::from(last);
-    let control_width = if narrow { 36.0 } else { 40.0 };
+    let control_width = icon_width + gap;
     let remaining = width - 2.0 * inset - control_width * f32::from(outer_controls);
     let readonly = shell.state.store.is_readonly_sqlite();
-    let journal_badge_width = if compact_journal { 64.0 } else { 76.0 };
+    let journal_badge_width = if tight_split_journal {
+        TIGHT_SPLIT_JOURNAL_BADGE_WIDTH
+    } else if compact_journal {
+        64.0
+    } else {
+        76.0
+    };
     let readonly_badge = || {
         render_readonly_sqlite_badge(
             id("readonly_sqlite_badge"),
@@ -356,7 +383,13 @@ pub(super) fn render_detail_header(
             .children(close_split);
     };
     let share_width = 72.0;
-    let mode_button_width = if tight_journal { 19.0 } else { 24.0 };
+    let mode_button_width = if tight_split_journal {
+        18.0
+    } else if tight_journal {
+        19.0
+    } else {
+        24.0
+    };
     let mode_padding = if compact_journal { 2.0 } else { 4.0 };
     let mode_gap = if compact_journal { 2.0 } else { 8.0 };
     let show_doc_actions = !journal && !hide_doc_actions;
@@ -443,7 +476,7 @@ pub(super) fn render_detail_header(
     }
     header = header.children(readonly.then(readonly_badge));
     if journal {
-        let icons_width = f32::from(outer_controls + 1) * (icon_width + gap);
+        let icons_width = f32::from(outer_controls + 1) * control_width;
         let mode_width = 2.0 * (mode_button_width + mode_padding) + mode_gap + gap;
         let badge_width = if readonly {
             journal_badge_width + gap
@@ -494,12 +527,12 @@ pub(super) fn render_detail_header(
     }
     let menu_target = target.clone();
     let controls_from_more = u8::from(show_doc_actions) + u8::from(last) + u8::from(split_visible);
-    let menu_offset = if journal {
-        f32::from(controls_from_more) * (icon_width + gap)
-            + if hide_share { 0.0 } else { share_width + gap }
-    } else {
-        f32::from(controls_from_more) * control_width
-    };
+    let menu_offset = f32::from(controls_from_more) * control_width
+        + if journal && !hide_share {
+            share_width + gap
+        } else {
+            0.0
+        };
     let menu_right = right - inset - menu_offset;
     header = header.child(
         icon_button(

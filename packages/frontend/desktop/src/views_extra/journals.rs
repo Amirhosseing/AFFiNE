@@ -591,9 +591,25 @@ mod tests {
             }
         }
 
+        fn resize(&self, width: u32, height: u32) {
+            let mut window = self.window.clone();
+            ui::PlatformWindow::resize(&mut window, size(px(width as f32), px(height as f32)));
+        }
+
+        fn split_journal(&self) {
+            self.click("desktop.topbar.more");
+            self.click("desktop.header.menu.split");
+            self.state(|state| assert_eq!(state.split.panes.len(), 2));
+        }
+
         fn frame(&self) -> FrameSnapshot {
-            self.window.request_frame();
             self.platform.run_until_parked();
+            self.app.update(|cx| {
+                self.handle
+                    .update(cx, |_, window, _| window.refresh())
+                    .unwrap()
+            });
+            self.window.request_frame();
             self.app.update(|cx| {
                 self.handle
                     .update(cx, |_, window, _| window.frame_snapshot().clone())
@@ -831,135 +847,249 @@ mod tests {
     #[test]
     fn journal_header_controls_fit_the_pane_and_keep_actions_available() {
         for readonly in [false, true] {
-            for (width, sidebar_width) in [
-                (299, 0),
-                (300, 0),
-                (320, 0),
-                (359, 0),
-                (360, 0),
-                (390, 0),
-                (499, 0),
-                (500, 0),
-                (504, 0),
-                (524, 0),
-                (768, 240),
-                (768, 248),
-                (1280, 248),
-            ] {
-                let case =
-                    format!("window {width}px, sidebar {sidebar_width}px, readonly {readonly}");
-                let mut state = seeded(false);
-                if sidebar_width > 0 {
-                    state.sidebar.width = sidebar_width as f32;
-                }
-                let yesterday = state.store.create_doc(
-                    "Yesterday",
-                    DocMode::Page,
-                    Some(YESTERDAY.into()),
-                    1_000,
-                );
-                if readonly {
-                    mark_readonly(&mut state);
-                }
-                state.navigate_active_pane(DesktopRoute::Doc(yesterday));
-                let shell = TestShell::open(state, width);
-                let frame = shell.frame();
-                let elements = &frame.elements;
-                let pane = elements["desktop.workbench.topbar"].bounds;
-                assert_eq!(pane.x, sidebar_width as f32, "{case}");
-                assert_eq!(pane.width, (width - sidebar_width) as f32, "{case}");
-
-                for id in [
-                    "desktop.topbar.journal_previous",
-                    "desktop.topbar.journal_next",
-                    "desktop.topbar.more",
-                    "desktop.topbar.inspector_toggle",
+            for split_open in [false, true] {
+                for (width, sidebar_width) in [
+                    (299, 0),
+                    (300, 0),
+                    (310, 0),
+                    (320, 0),
+                    (340, 0),
+                    (359, 0),
+                    (360, 0),
+                    (390, 0),
+                    (399, 0),
+                    (400, 0),
+                    (459, 0),
+                    (460, 0),
+                    (499, 0),
+                    (500, 0),
+                    (504, 0),
+                    (524, 0),
+                    (639, 0),
+                    (640, 0),
+                    (768, 0),
+                    (768, 240),
+                    (768, 248),
+                    (1280, 0),
+                    (1280, 248),
                 ] {
-                    assert!(
-                        elements.get(id).is_some_and(|el| el.interactive),
-                        "{id}: {case}"
+                    let case = format!(
+                        "window {width}px, sidebar {sidebar_width}px, readonly {readonly}, split {split_open}"
                     );
-                }
-                for (id, visible) in [
-                    ("desktop.topbar.today", width >= 300),
-                    ("desktop.topbar.sidebar_toggle", sidebar_width == 0),
-                    ("desktop.topbar.share", width - sidebar_width >= 500),
-                ] {
-                    assert_eq!(
-                        elements.get(id).map(|el| el.interactive),
-                        visible.then_some(true),
-                        "{id}: {case}"
-                    );
-                }
-                assert_eq!(
-                    elements.contains_key("desktop.topbar.readonly_sqlite_badge"),
-                    readonly,
-                    "{case}"
-                );
-                for id in ["desktop.topbar.favorite", "desktop.topbar.doc_info"] {
-                    assert!(!elements.contains_key(id), "{id}: {case}");
-                }
-                let fits = |outer: ui::SnapshotRect, inner: ui::SnapshotRect| {
-                    inner.x >= outer.x - 0.5 && inner.right() <= outer.right() + 0.5
-                };
-                let week = elements["desktop.topbar.journal_week"].bounds;
-                let days: Vec<_> = elements
-                    .values()
-                    .filter(|el| el.id.starts_with("desktop.topbar.day."))
-                    .collect();
-                assert!((1..=7).contains(&days.len()), "{case}");
-                for day in days {
-                    assert!(
-                        day.interactive && fits(week, day.bounds),
-                        "{}: {case}",
-                        day.id
-                    );
-                }
-                let mut controls = Vec::new();
-                for el in elements
-                    .values()
-                    .filter(|el| el.id.starts_with("desktop.topbar."))
-                {
-                    assert!(fits(pane, el.bounds), "{} {:?}: {case}", el.id, el.bounds);
-                    assert!(
-                        fits(el.content_mask, el.bounds),
-                        "{} {:?} clipped by {:?}: {case}",
-                        el.id,
-                        el.bounds,
-                        el.content_mask
-                    );
-                    if !matches!(
-                        el.id.as_str(),
-                        "desktop.topbar.mode_switch" | "desktop.topbar.journal_week"
-                    ) {
-                        controls.push(el);
+                    let mut state = seeded(false);
+                    state.sidebar.open = sidebar_width > 0;
+                    if sidebar_width > 0 {
+                        state.sidebar.width = sidebar_width as f32;
                     }
-                }
-                controls.sort_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x));
-                for pair in controls.windows(2) {
+                    let yesterday = state.store.create_doc(
+                        "Yesterday",
+                        DocMode::Page,
+                        Some(YESTERDAY.into()),
+                        1_000,
+                    );
+                    if readonly {
+                        mark_readonly(&mut state);
+                    }
+                    state.navigate_active_pane(DesktopRoute::Doc(yesterday.clone()));
+                    let shell = TestShell::open(state, 1280);
+                    if split_open {
+                        shell.split_journal();
+                    }
+                    shell.resize(width, 800);
+                    assert_doc(&shell, &yesterday);
+                    let active = shell.state(|state| state.split.active_pane);
+                    let frame = shell.frame();
+                    assert_eq!(
+                        frame.elements.contains_key("desktop.topbar.sidebar_toggle"),
+                        sidebar_width == 0,
+                        "{case}"
+                    );
+                    let visible: Vec<_> = (0..=usize::from(split_open))
+                        .filter(|index| {
+                            frame
+                                .elements
+                                .contains_key(&format!("desktop.pane.{index}"))
+                        })
+                        .collect();
+                    let folded = width < 640;
+                    assert_eq!(
+                        visible.len(),
+                        1 + usize::from(split_open && !folded),
+                        "{case}"
+                    );
+
+                    for (position, &index) in visible.iter().enumerate() {
+                        let prefix = if index == 0 {
+                            "desktop.topbar".into()
+                        } else {
+                            format!("desktop.pane.{index}.topbar")
+                        };
+                        let pane = frame.elements[&format!("desktop.pane.{index}")].bounds;
+                        let pane_width = (width - sidebar_width) as f32 / visible.len() as f32;
+                        assert_eq!(
+                            pane.x,
+                            sidebar_width as f32 + position as f32 * pane_width,
+                            "{case}"
+                        );
+                        assert_eq!(pane.width, pane_width, "{case}");
+                        assert_journal_header(
+                            &frame,
+                            &prefix,
+                            pane,
+                            [
+                                ("today", pane.width >= 300.0),
+                                ("more", true),
+                                ("inspector_toggle", position + 1 == visible.len()),
+                                ("close_split", split_open),
+                                ("share", !split_open && pane.width >= 500.0),
+                            ],
+                            position == 0 && sidebar_width == 0,
+                            readonly,
+                            &case,
+                        );
+                        if split_open && folded && pane.width < 400.0 {
+                            let indicator =
+                                frame.elements[&format!("{prefix}.split_indicator")].bounds;
+                            let week = frame.elements[&format!("{prefix}.journal_week")].bounds;
+                            assert!(
+                                indicator.bottom() <= week.y,
+                                "split indicator overlaps the week: {case}"
+                            );
+                        }
+                    }
+
+                    let prefix = if active == 0 {
+                        "desktop.topbar".into()
+                    } else {
+                        format!("desktop.pane.{active}.topbar")
+                    };
+                    if frame.elements.contains_key(&format!("{prefix}.today")) {
+                        shell.click(&format!("{prefix}.today"));
+                        assert!(
+                            !shell.frame().elements.contains_key("desktop.header.menu"),
+                            "Today opened More: {case}"
+                        );
+                        shell.state(|state| {
+                            assert_eq!(state.split.active_pane, active, "{case}");
+                            assert_eq!(
+                                state.split.active().active_route().doc_id(),
+                                Some("doc-journal-today"),
+                                "{case}"
+                            );
+                        });
+                    }
+                    shell.click(&format!("{prefix}.more"));
+                    let menu = shell.frame();
                     assert!(
-                        pair[0].bounds.x + pair[0].bounds.width <= pair[1].bounds.x + 0.5,
-                        "{} overlaps {}: {case}",
-                        pair[0].id,
-                        pair[1].id,
+                        menu.elements.contains_key("desktop.header.menu.favorite"),
+                        "{case}"
+                    );
+                    assert!(
+                        menu.elements.contains_key("desktop.header.menu.doc_info"),
+                        "{case}"
                     );
                 }
-
-                if width >= 300 {
-                    shell.click("desktop.topbar.today");
-                    assert_doc(&shell, "doc-journal-today");
-                }
-                shell.click("desktop.topbar.more");
-                let menu = shell.frame();
-                assert!(
-                    menu.elements.contains_key("desktop.header.menu.favorite"),
-                    "{case}"
-                );
-                assert!(
-                    menu.elements.contains_key("desktop.header.menu.doc_info"),
-                    "{case}"
-                );
             }
+        }
+    }
+
+    fn assert_journal_header(
+        frame: &FrameSnapshot,
+        prefix: &str,
+        pane: ui::SnapshotRect,
+        actions: [(&str, bool); 5],
+        sidebar_toggle: bool,
+        readonly: bool,
+        case: &str,
+    ) {
+        let elements = &frame.elements;
+        for (name, visible) in actions.into_iter().chain([
+            ("journal_previous", true),
+            ("journal_next", true),
+            ("mode.page", true),
+            ("mode.edgeless", true),
+        ]) {
+            let id = format!("{prefix}.{name}");
+            assert_eq!(
+                elements.get(&id).map(|el| el.interactive),
+                visible.then_some(true),
+                "{id}: {case}"
+            );
+        }
+        let sidebar = "desktop.topbar.sidebar_toggle";
+        if sidebar_toggle {
+            assert!(elements[sidebar].interactive, "{case}");
+        }
+        assert_eq!(
+            elements.contains_key(&format!("{prefix}.readonly_sqlite_badge")),
+            readonly,
+            "{case}"
+        );
+        for name in ["favorite", "doc_info"] {
+            assert!(
+                !elements.contains_key(&format!("{prefix}.{name}")),
+                "{name}: {case}"
+            );
+        }
+
+        let fits = |outer: ui::SnapshotRect, inner: ui::SnapshotRect| {
+            inner.x >= outer.x - 0.5
+                && inner.right() <= outer.right() + 0.5
+                && inner.y >= outer.y - 0.5
+                && inner.bottom() <= outer.bottom() + 0.5
+        };
+        let week = elements[&format!("{prefix}.journal_week")].bounds;
+        let mode = elements[&format!("{prefix}.mode_switch")].bounds;
+        let mut controls = Vec::new();
+        let mut days = 0;
+        for el in elements.values() {
+            let name = if el.id == sidebar {
+                if !sidebar_toggle {
+                    continue;
+                }
+                "sidebar_toggle"
+            } else if let Some(name) = el
+                .id
+                .strip_prefix(prefix)
+                .and_then(|id| id.strip_prefix('.'))
+            {
+                name
+            } else {
+                continue;
+            };
+            assert!(
+                fits(pane, el.bounds),
+                "{} {:?} outside {pane:?}: {case}",
+                el.id,
+                el.bounds
+            );
+            assert!(
+                fits(el.content_mask, el.bounds),
+                "{} {:?} clipped by {:?}: {case}",
+                el.id,
+                el.bounds,
+                el.content_mask
+            );
+            if name.starts_with("day.") {
+                days += 1;
+                assert!(el.interactive && fits(week, el.bounds), "{}: {case}", el.id);
+            }
+            if name.starts_with("mode.") {
+                assert!(fits(mode, el.bounds), "{}: {case}", el.id);
+            }
+            if !matches!(name, "mode_switch" | "journal_week" | "split_indicator") {
+                controls.push(el);
+            }
+        }
+        assert!((1..=7).contains(&days), "{case}");
+        controls.sort_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x));
+        for pair in controls.windows(2) {
+            assert!(
+                pair[0].bounds.right() <= pair[1].bounds.x + 0.5,
+                "{} overlaps {}: {case}",
+                pair[0].id,
+                pair[1].id,
+            );
         }
     }
 
