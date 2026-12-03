@@ -286,7 +286,7 @@ impl DesktopAppState {
         is_openable_doc(&self.store, doc_id)
     }
 
-    fn openable_doc_mode(&self, doc_id: &str) -> Option<DocViewMode> {
+    pub(crate) fn openable_doc_mode(&self, doc_id: &str) -> Option<DocViewMode> {
         if !self.is_openable_doc(doc_id) {
             return None;
         }
@@ -330,9 +330,18 @@ impl DesktopAppState {
     }
 
     pub fn open_doc_in_active_pane(&mut self, doc_id: &str) {
-        let Some(mode) = self.openable_doc_mode(doc_id) else {
+        self.open_doc_in_active_pane_with_mode(doc_id, None);
+    }
+
+    pub fn open_doc_in_active_pane_with_mode(
+        &mut self,
+        doc_id: &str,
+        prefer_mode: Option<DocViewMode>,
+    ) {
+        let Some(default_mode) = self.openable_doc_mode(doc_id) else {
             return;
         };
+        let mode = prefer_mode.unwrap_or(default_mode);
         let scope = self.current_scope();
         let route = DesktopRoute::Doc(doc_id.to_string());
         if self.web_chrome || self.split.active_pane != 0 {
@@ -340,6 +349,7 @@ impl DesktopAppState {
         } else {
             self.split.active_mut().open_tab(scope, route, mode);
             self.split.sync_app_tab();
+            self.split.focus_pane(0);
         }
     }
 
@@ -554,6 +564,10 @@ impl DesktopAppState {
     }
 
     pub fn open_peek_view(&mut self, target_doc_id: &str) {
+        self.open_peek_view_with_mode(target_doc_id, None);
+    }
+
+    pub fn open_peek_view_with_mode(&mut self, target_doc_id: &str, mode: Option<DocViewMode>) {
         if !self.is_openable_doc(target_doc_id) {
             return;
         }
@@ -565,20 +579,26 @@ impl DesktopAppState {
             .active_route()
             .doc_id()
             .map(ToOwned::to_owned);
-        self.peek_view.open(target_doc_id, source);
+        self.peek_view.open_with_mode(target_doc_id, source, mode);
     }
 
     pub fn apply_peek_action(&mut self, action: PeekAction) {
         let target = self.peek_view.doc_id.clone();
+        let prefer_mode = self.peek_view.mode;
         self.peek_view.close();
         if let Some(doc_id) = target.filter(|id| self.is_openable_doc(id)) {
             match action {
                 PeekAction::OpenInCurrentPane => {
-                    let pane = self.split.active_pane;
-                    self.open_doc_in_active_pane(&doc_id);
-                    self.split.focus_pane(pane);
+                    self.open_doc_in_active_pane_with_mode(&doc_id, prefer_mode);
                 }
-                PeekAction::OpenInSplitView => self.open_doc_in_split(&doc_id),
+                PeekAction::OpenInSplitView => {
+                    if let Some(default_mode) = self.openable_doc_mode(&doc_id) {
+                        self.open_doc_in_split_with_mode(
+                            doc_id,
+                            prefer_mode.unwrap_or(default_mode),
+                        );
+                    }
+                }
                 PeekAction::Close => return,
             }
             self.peek_view.focus_pane = Some(self.split.active().id);

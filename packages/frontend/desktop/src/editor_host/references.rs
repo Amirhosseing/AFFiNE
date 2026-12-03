@@ -4,14 +4,18 @@ use std::{cell::Cell, rc::Rc};
 
 use blocksuite_editor::{
     block_flow::{FlowTextLayout, page_geometry_with_full_width},
-    rich_text::DecorationKind,
+    rich_text::{DecorationKind, InlineReference},
 };
 use playground::{PlaygroundMode, PlaygroundView};
 use ui::{
     App, Bounds, Context, Entity, MouseButton, MouseDownEvent, WeakEntity, Window, point, px,
 };
 
-use crate::{split_view::PaneId, state::DesktopAppState, workbench::DesktopShellView};
+use crate::{
+    split_view::{DocViewMode, PaneId},
+    state::DesktopAppState,
+    workbench::DesktopShellView,
+};
 
 use super::DesktopEditorHost;
 
@@ -36,9 +40,9 @@ pub(crate) fn open_inline_reference(
         if event.button != MouseButton::Left || event.click_count != 1 || event.modifiers.alt {
             return;
         }
-        if let Some(doc_id) = inline_reference_at(editor.read(app), event, window) {
+        if let Some((doc_id, mode)) = inline_reference_at(editor.read(app), event, window) {
             let _ = shell.update(app, |shell, cx| {
-                shell.open_editor_reference(pane_id, &doc_id, event.modifiers.shift, cx);
+                shell.open_editor_reference(pane_id, &doc_id, mode, event.modifiers.shift, cx);
             });
             window.prevent_default();
             app.stop_propagation();
@@ -46,11 +50,20 @@ pub(crate) fn open_inline_reference(
     }
 }
 
+fn inline_reference_mode(reference: &InlineReference) -> Option<DocViewMode> {
+    let mode = reference.params.as_ref()?.mode.as_deref()?;
+    match mode {
+        mode if mode.eq_ignore_ascii_case("page") => Some(DocViewMode::Page),
+        mode if mode.eq_ignore_ascii_case("edgeless") => Some(DocViewMode::Edgeless),
+        _ => None,
+    }
+}
+
 fn inline_reference_at(
     editor: &PlaygroundView,
     event: &MouseDownEvent,
     window: &Window,
-) -> Option<String> {
+) -> Option<(String, Option<DocViewMode>)> {
     if editor.mode() != PlaygroundMode::Page {
         return None;
     }
@@ -79,7 +92,7 @@ fn inline_reference_at(
                 && !reference.page_id.is_empty()
                 && decoration.bounds.contains(&position)
             {
-                return Some(reference.page_id.clone());
+                return Some((reference.page_id.clone(), inline_reference_mode(reference)));
             }
         }
     }
@@ -91,6 +104,7 @@ impl DesktopShellView {
         &mut self,
         pane_id: Option<PaneId>,
         doc_id: &str,
+        mode: Option<DocViewMode>,
         peek: bool,
         cx: &mut Context<Self>,
     ) {
@@ -106,10 +120,10 @@ impl DesktopShellView {
             self.state.split.focus_pane(index);
         }
         if peek {
-            self.state.open_peek_view(doc_id);
+            self.state.open_peek_view_with_mode(doc_id, mode);
         } else {
             self.state.peek_view.close();
-            self.state.open_doc_in_active_pane(doc_id);
+            self.state.open_doc_in_active_pane_with_mode(doc_id, mode);
         }
         cx.notify();
     }

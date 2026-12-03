@@ -370,23 +370,30 @@ impl DesktopEditorHost {
         let subscription = cx.observe(&entity, move |this: &mut DesktopShellView, view, cx| {
             if let Some((target_doc, peek)) = pending_open_doc.borrow_mut().take() {
                 if observed_workspace == this.state.store.active_workspace().id {
-                    this.open_editor_reference(pane_id, &target_doc, peek, cx);
+                    this.open_editor_reference(pane_id, &target_doc, None, peek, cx);
                 }
             }
             let view_mode = view.read(cx).mode();
             if view_mode != last_mode_obs.get() {
                 last_mode_obs.set(view_mode);
-                if let Some(pid) = pane_id
-                    && let Some(pane) = this.state.split.panes.iter_mut().find(|p| p.id == pid)
-                {
-                    let next_mode = match view_mode {
-                        PlaygroundMode::Page => DocViewMode::Page,
-                        PlaygroundMode::Edgeless => DocViewMode::Edgeless,
-                    };
-                    if pane.active_mode() != next_mode {
+                let next_mode = match view_mode {
+                    PlaygroundMode::Page => DocViewMode::Page,
+                    PlaygroundMode::Edgeless => DocViewMode::Edgeless,
+                };
+                if let Some(pid) = pane_id {
+                    if let Some(pane) = this.state.split.panes.iter_mut().find(|p| p.id == pid)
+                        && pane.active_mode() != next_mode
+                    {
                         pane.set_mode(next_mode);
                         cx.notify();
                     }
+                } else if let Some(peek) = &this.editor_host().peek_editor
+                    && peek.entity == view
+                    && peek.workspace_id == this.state.store.active_workspace().id
+                    && this.state.peek_view.doc_id.as_deref() == Some(peek.doc_id.as_str())
+                {
+                    this.state.peek_view.mode = Some(next_mode);
+                    cx.notify();
                 }
             }
             this.sync_editors_from_observer(cx);
@@ -540,9 +547,11 @@ impl DesktopEditorHost {
     }
 
     /// Ensure an interactive `Entity<PlaygroundView>` is mounted for the centered `PeekView`.
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_peek_editor(
         &mut self,
         doc_id: &str,
+        mode: DocViewMode,
         theme: ThemeMode,
         width: f32,
         height: f32,
@@ -556,19 +565,12 @@ impl DesktopEditorHost {
             .workspace_origins
             .get(&store.active_workspace().id)
             .map(String::as_str);
+        let pg_mode = to_pg_mode(mode);
         if let Some(mounted) = self.peek_editor.as_mut()
             && mounted.workspace_id == store.active_workspace().id
         {
             let entity = Self::update_mounted(
-                mounted,
-                origin,
-                doc_id,
-                PlaygroundMode::Page,
-                theme,
-                width,
-                height,
-                store,
-                cx,
+                mounted, origin, doc_id, pg_mode, theme, width, height, store, cx,
             );
             if entity.is_some() {
                 self.peek_rendered_this_frame = true;
@@ -578,16 +580,7 @@ impl DesktopEditorHost {
         if let Some(previous) = self.peek_editor.take() {
             previous.entity.read(cx).clear_wasm_html_embeds();
         }
-        let mounted = self.mount_editor(
-            None,
-            doc_id,
-            PlaygroundMode::Page,
-            theme,
-            width,
-            height,
-            store,
-            cx,
-        )?;
+        let mounted = self.mount_editor(None, doc_id, pg_mode, theme, width, height, store, cx)?;
         let entity = mounted.entity.clone();
         self.peek_editor = Some(mounted);
         self.peek_rendered_this_frame = true;
@@ -1007,7 +1000,15 @@ pub(crate) mod tests {
                     assert!(!host.sync_all(store, cx));
                 }
                 let peek = host
-                    .ensure_peek_editor("doc-arch", ThemeMode::Light, 640.0, 680.0, store, cx)
+                    .ensure_peek_editor(
+                        "doc-arch",
+                        DocViewMode::Page,
+                        ThemeMode::Light,
+                        640.0,
+                        680.0,
+                        store,
+                        cx,
+                    )
                     .unwrap();
                 assert_eq!(peek.read(cx).document().blobs["upload"].as_slice(), [2]);
                 let cache = &host.workspace_blobs[&store.active_workspace().id];
@@ -2294,5 +2295,584 @@ pub(crate) mod tests {
             })
             .unwrap()
         });
+    }
+
+    #[test]
+    fn peek_resolves_document_modes_and_keeps_editor_mode_changes() {
+        use playground::PlaygroundMode;
+
+        use crate::DocViewMode;
+
+        let state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let (platform, app, handle, window) = open_test_shell(state, 1280, 800);
+        let mut mounted = None;
+        for (doc, preferred, expected) in [
+            ("doc-board", None, PlaygroundMode::Edgeless),
+            ("doc-arch", None, PlaygroundMode::Page),
+            (
+                "doc-arch",
+                Some(DocViewMode::Edgeless),
+                PlaygroundMode::Edgeless,
+            ),
+            ("doc-board", Some(DocViewMode::Page), PlaygroundMode::Page),
+            ("doc-board", None, PlaygroundMode::Edgeless),
+        ] {
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, _, cx| {
+                        if preferred.is_some() {
+                            shell.state.open_peek_view_with_mode(doc, preferred);
+                        } else {
+                            shell.state.open_peek_view(doc);
+                        }
+                        cx.notify();
+                    })
+                    .unwrap();
+            });
+            window.request_frame();
+            platform.run_until_parked();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, _, cx| {
+                        let editor = shell.editor_host().peek_entity().unwrap();
+                        assert_eq!(editor.read(cx).active_doc_id(), Some(doc));
+                        assert_eq!(editor.read(cx).mode(), expected);
+                        assert_eq!(shell.state.peek_view.mode, preferred);
+                        assert_eq!(
+                            mounted.get_or_insert_with(|| editor.clone()).entity_id(),
+                            editor.entity_id()
+                        );
+                    })
+                    .unwrap();
+            });
+        }
+        let editor = mounted.unwrap();
+        app.update(|cx| {
+            editor.update(cx, |view, cx| {
+                view.set_mode_immediate(PlaygroundMode::Page, cx)
+            });
+        });
+        window.request_frame();
+        platform.run_until_parked();
+        app.update(|cx| {
+            handle
+                .update(cx, |shell, _, cx| {
+                    assert_eq!(shell.state.peek_view.mode, Some(DocViewMode::Page));
+                    assert_eq!(editor.read(cx).mode(), PlaygroundMode::Page);
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn peek_promotes_the_explicit_mode_to_the_current_or_split_pane() {
+        use playground::PlaygroundMode;
+
+        use crate::DocViewMode;
+
+        for (control, split) in [
+            ("desktop.peek.open_current", false),
+            ("desktop.peek.open_split", true),
+        ] {
+            let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+            state.open_peek_view_with_mode("doc-arch", Some(DocViewMode::Edgeless));
+            let (platform, app, handle, window) = open_test_shell(state, 1280, 800);
+            window.request_frame();
+            platform.run_until_parked();
+            let click = app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| {
+                        let peek = shell.editor_host().peek_entity().unwrap();
+                        assert_eq!(peek.read(cx).mode(), PlaygroundMode::Edgeless);
+                        let bounds = window.frame_snapshot().elements[control].bounds;
+                        point(
+                            px(bounds.x + bounds.width / 2.0),
+                            px(bounds.y + bounds.height / 2.0),
+                        )
+                    })
+                    .unwrap()
+            });
+            window.simulate_click(click);
+            window.request_frame();
+            platform.run_until_parked();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, _, cx| {
+                        assert!(!shell.state.peek_view.is_open());
+                        assert_eq!(shell.state.peek_view.mode, None);
+                        assert_eq!(shell.state.split.is_split(), split);
+                        let pane = shell.state.split.active();
+                        assert_eq!(pane.active_route().doc_id(), Some("doc-arch"));
+                        assert_eq!(pane.active_mode(), DocViewMode::Edgeless);
+                        let editor = shell.editor_host().pane_entity(pane.id).unwrap();
+                        assert_eq!(editor.read(cx).mode(), PlaygroundMode::Edgeless);
+                    })
+                    .unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn escape_dismisses_peek_shape_picker_before_restoring_source_focus() {
+        use std::time::Duration;
+
+        use playground::edgeless::{EdgelessTool, ShapePreset};
+        use ui::{AnyWindowHandle, Keystroke};
+
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        state.open_doc_in_active_pane("doc-arch");
+        let (platform, app, handle, window) = open_test_shell(state, 1280, 800);
+        window.request_frame();
+        platform.run_until_parked();
+        let source_focus = app.update(|cx| {
+            handle
+                .update(cx, |shell, window, cx| {
+                    let pane = shell.state.split.active();
+                    let source = shell.editor_host().pane_entity(pane.id).unwrap();
+                    source.update(cx, |view, cx| view.focus_first_text_block(window, cx));
+                    let focus = window.focused(cx).unwrap();
+                    shell.state.open_peek_view("doc-board");
+                    cx.notify();
+                    focus
+                })
+                .unwrap()
+        });
+        window.request_frame();
+        platform.run_until_parked();
+        let peek_focus = app.update(|cx| {
+            handle
+                .update(cx, |shell, window, cx| {
+                    let peek = shell.editor_host().peek_entity().unwrap();
+                    peek.update(cx, |view, cx| {
+                        view.edgeless_select_tool(
+                            EdgelessTool::Shape(ShapePreset::Rect),
+                            window,
+                            cx,
+                        );
+                    });
+                    assert!(peek.read(cx).editor_input_is_focused(window));
+                    window.focused(cx).unwrap()
+                })
+                .unwrap()
+        });
+        const SHAPE_PICKER: &str = "chrome.edgeless_toolbar.shape_picker";
+        platform.advance_clock(Duration::from_millis(230));
+        window.request_frame();
+        platform.run_until_parked();
+        app.update(|cx| {
+            handle
+                .update(cx, |_, window, _| {
+                    assert!(window.frame_snapshot().elements.contains_key(SHAPE_PICKER));
+                })
+                .unwrap();
+        });
+
+        for open in [true, false] {
+            app.update(|cx| {
+                AnyWindowHandle::from(handle)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+                    })
+                    .unwrap();
+            });
+            platform.advance_clock(Duration::from_millis(230));
+            window.request_frame();
+            platform.run_until_parked();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, _| {
+                        assert_eq!(shell.state.peek_view.is_open(), open);
+                        assert!(!window.frame_snapshot().elements.contains_key(SHAPE_PICKER));
+                        assert_eq!(peek_focus.is_focused(window), open);
+                        assert_eq!(source_focus.is_focused(window), !open);
+                    })
+                    .unwrap();
+            });
+        }
+    }
+
+    struct ReferenceTestShell {
+        platform: Rc<HeadlessPlatform>,
+        app: ui::ApplicationHandle,
+        handle: WindowHandle<DesktopShellView>,
+        window: ui::HeadlessWindow,
+    }
+
+    impl ReferenceTestShell {
+        fn new() -> Self {
+            let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+            state.open_doc_in_active_pane("doc-arch");
+            let (platform, app, handle, window) = open_test_shell(state, 1440, 900);
+            let shell = Self {
+                platform,
+                app,
+                handle,
+                window,
+            };
+            shell.frame();
+            shell
+        }
+
+        fn frame(&self) {
+            self.window.request_frame();
+            self.platform.run_until_parked();
+        }
+
+        fn update<T>(
+            &self,
+            f: impl FnOnce(
+                &mut DesktopShellView,
+                &mut ui::Window,
+                &mut ui::Context<DesktopShellView>,
+            ) -> T,
+        ) -> T {
+            self.app.update(|cx| self.handle.update(cx, f).unwrap())
+        }
+
+        fn click_reference(&self, target: &str, mode: Option<&str>, shift: bool) {
+            use blocksuite_editor::{
+                block_flow::{FlowTextLayout, page_geometry_with_full_width},
+                rich_text::DecorationKind,
+            };
+            use ui::{Modifiers, MouseMoveEvent};
+            use y_octo::{Any, TextAttributes};
+
+            if let Some(mode) = mode {
+                self.update(|shell, _, cx| {
+                    let pane = shell.state.split.active();
+                    let source = shell.editor_host().pane_entity(pane.id).unwrap();
+                    source.update(cx, |view, cx| {
+                        view.edit_document(cx, |doc| {
+                            let page = doc.workspace.page_mut("doc-arch").unwrap();
+                            let params = [("mode".into(), Any::String(mode.into()))];
+                            let reference = [
+                                ("type".into(), Any::String("LinkedPage".into())),
+                                ("pageId".into(), Any::String(target.into())),
+                                (
+                                    "params".into(),
+                                    Any::Object(Box::new(params.into_iter().collect())),
+                                ),
+                            ];
+                            let attributes = TextAttributes::from([(
+                                "reference".into(),
+                                Any::Object(Box::new(reference.into_iter().collect())),
+                            )]);
+                            // The showcase quote has one UTF-16 unit for each reference.
+                            let offset = if target == "doc-sync" { 11 } else { 17 };
+                            page.format_text("q-1", "prop:text", offset, 1, attributes, 990)
+                                .unwrap();
+                        });
+                    });
+                });
+                self.frame();
+            }
+
+            let position = self.update(|shell, window, cx| {
+                let pane = shell.state.split.active();
+                let source = shell.editor_host().pane_entity(pane.id).unwrap();
+                let editor = source.read(cx);
+                let layout = editor.flow_layout().unwrap();
+                let quote = layout.block("q-1").unwrap();
+                let text = quote.body.text.as_ref().unwrap();
+                let FlowTextLayout::Rich(rich) = &text.layout else {
+                    panic!("expected rich text in the reference block");
+                };
+                let chip = rich.inline_decorations().iter().find(|decoration| {
+                    matches!(&decoration.kind, DecorationKind::ReferenceChip(reference)
+                        if reference.page_id == target
+                            && reference.params.as_ref().and_then(|params| params.mode.as_deref()) == mode)
+                }).expect("reference chip with the requested mode");
+                let (origin, size) = editor.canvas_rect(window);
+                let geometry = page_geometry_with_full_width(
+                    size.width.into(),
+                    editor.is_current_page_full_width(),
+                );
+                point(
+                    origin.x + px(geometry.column_x + quote.x + text.x) + chip.bounds.center().x,
+                    origin.y + px(quote.y + text.y - editor.scroll_offset()) + chip.bounds.center().y,
+                )
+            });
+            let modifiers = Modifiers {
+                shift,
+                ..Default::default()
+            };
+            self.window
+                .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    modifiers,
+                    ..Default::default()
+                }));
+            self.window
+                .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            self.window
+                .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }));
+            self.frame();
+        }
+
+        fn click_element(&self, id: &str) {
+            let center = self.update(|_, window, _| {
+                let bounds = window.frame_snapshot().elements[id].bounds;
+                point(
+                    px(bounds.x + bounds.width / 2.0),
+                    px(bounds.y + bounds.height / 2.0),
+                )
+            });
+            self.window.simulate_click(center);
+            self.frame();
+        }
+
+        fn return_to_reference_source(&self) {
+            let tab = self.update(|shell, _, _| {
+                shell.state.split.panes[0]
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.route.doc_id() == Some("doc-arch"))
+                    .unwrap()
+            });
+            self.click_element(&format!("desktop.app_tabs.tab.{tab}"));
+            self.update(|shell, _, _| {
+                assert_eq!(
+                    shell.state.split.active().active_route().doc_id(),
+                    Some("doc-arch")
+                );
+            });
+        }
+
+        fn escape(&self) {
+            self.app.update(|cx| {
+                ui::AnyWindowHandle::from(self.handle)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(ui::Keystroke::parse("escape").unwrap(), cx);
+                    })
+                    .unwrap();
+            });
+            self.frame();
+        }
+    }
+
+    #[test]
+    fn inline_reference_click_uses_explicit_mode_or_document_default() {
+        use playground::PlaygroundMode;
+
+        for (target, mode, shift, expected) in [
+            ("doc-sync", None, true, PlaygroundMode::Page),
+            ("doc-board", None, true, PlaygroundMode::Edgeless),
+            ("doc-sync", Some("edgeless"), true, PlaygroundMode::Edgeless),
+            ("doc-board", Some("page"), true, PlaygroundMode::Page),
+            ("doc-board", Some("unknown"), true, PlaygroundMode::Edgeless),
+            ("doc-board", Some("page"), false, PlaygroundMode::Page),
+            (
+                "doc-sync",
+                Some("EDGELESS"),
+                false,
+                PlaygroundMode::Edgeless,
+            ),
+        ] {
+            let ui = ReferenceTestShell::new();
+            ui.click_reference(target, mode, shift);
+            ui.update(|shell, _, cx| {
+                let pane = shell.state.split.active();
+                let editor = if shift {
+                    assert_eq!(pane.active_route().doc_id(), Some("doc-arch"));
+                    assert_eq!(shell.state.peek_view.doc_id.as_deref(), Some(target));
+                    shell.editor_host().peek_entity().unwrap()
+                } else {
+                    assert!(!shell.state.peek_view.is_open());
+                    assert_eq!(pane.active_route().doc_id(), Some(target));
+                    shell.editor_host().pane_entity(pane.id).unwrap()
+                };
+                assert_eq!(editor.read(cx).active_doc_id(), Some(target));
+                assert_eq!(
+                    editor.read(cx).mode(),
+                    expected,
+                    "{target}, {mode:?}, Shift={shift}"
+                );
+            });
+        }
+    }
+
+    fn assert_reference_reuses_edgeless_tab(promote_peek: bool) {
+        use crate::DocViewMode;
+
+        let ui = ReferenceTestShell::new();
+        let open = || {
+            ui.click_reference("doc-sync", Some("edgeless"), promote_peek);
+            if promote_peek {
+                ui.click_element("desktop.peek.open_current");
+            }
+            ui.update(|shell, _, _| {
+                let pane = shell.state.split.active();
+                assert_eq!(pane.active_route().doc_id(), Some("doc-sync"));
+                assert_eq!(pane.active_mode(), DocViewMode::Edgeless);
+                assert_eq!(
+                    pane.tabs
+                        .iter()
+                        .filter(|tab| {
+                            tab.route.doc_id() == Some("doc-sync")
+                                && tab.mode == DocViewMode::Edgeless
+                        })
+                        .count(),
+                    1
+                );
+                pane.active_tab().id
+            })
+        };
+        let first_tab = open();
+        ui.return_to_reference_source();
+        assert_eq!(open(), first_tab);
+    }
+
+    #[test]
+    fn repeated_inline_reference_click_reuses_the_edgeless_tab() {
+        assert_reference_reuses_edgeless_tab(false);
+    }
+
+    #[test]
+    fn repeated_peek_promotion_reuses_the_edgeless_tab() {
+        assert_reference_reuses_edgeless_tab(true);
+    }
+
+    fn assert_reference_focuses_target_with_parked_split(target: &str, mode: Option<&str>) {
+        use crate::DocViewMode;
+
+        let journal = "doc-journal-today";
+        let ui = ReferenceTestShell::new();
+        let parked_tab = ui.update(|shell, _, cx| {
+            let state = &mut shell.state;
+            state.open_doc_in_active_pane(target);
+            let tab = state.split.active().active_tab().id;
+            state.open_doc_in_split(journal);
+            assert_eq!(state.split.active_pane, 1);
+            assert_eq!(state.split.active().active_route().doc_id(), Some(journal));
+            assert_eq!(state.split.active().active_mode(), DocViewMode::Page);
+            cx.notify();
+            tab
+        });
+        ui.frame();
+        ui.return_to_reference_source();
+        ui.click_reference(target, mode, false);
+
+        ui.update(|shell, _, _| {
+            let split = &shell.state.split;
+            assert_eq!(split.active_pane, 0);
+            assert_eq!(split.active().active_route().doc_id(), Some(target));
+            assert_eq!(split.active().active_mode(), DocViewMode::Edgeless);
+            if mode.is_some() {
+                assert_ne!(split.active().active_tab().id, parked_tab);
+                assert!(!split.is_split());
+            } else {
+                assert_eq!(split.active().active_tab().id, parked_tab);
+                assert!(split.is_split());
+            }
+            let [right] = split.app_tab_split_panes(parked_tab) else {
+                panic!("expected one split pane for the original tab");
+            };
+            assert_eq!(right.active_route().doc_id(), Some(journal));
+            assert_eq!(right.active_mode(), DocViewMode::Page);
+        });
+    }
+
+    #[test]
+    fn reference_with_different_mode_leaves_the_parked_split_intact() {
+        assert_reference_focuses_target_with_parked_split("doc-sync", Some("edgeless"));
+    }
+
+    #[test]
+    fn reference_with_same_mode_reuses_the_split_tab_and_focuses_the_target() {
+        assert_reference_focuses_target_with_parked_split("doc-board", None);
+    }
+
+    #[test]
+    fn inline_reference_in_right_pane_navigates_that_pane_in_the_requested_mode() {
+        use crate::DocViewMode;
+
+        let ui = ReferenceTestShell::new();
+        let left_tab = ui.update(|shell, _, cx| {
+            let state = &mut shell.state;
+            state.open_doc_in_active_pane("doc-journal-today");
+            let tab = state.split.active().active_tab().id;
+            state.open_doc_in_split("doc-arch");
+            assert_eq!(state.split.active_pane, 1);
+            assert_eq!(
+                state.split.active().active_route().doc_id(),
+                Some("doc-arch")
+            );
+            cx.notify();
+            tab
+        });
+        ui.frame();
+        ui.click_reference("doc-sync", Some("edgeless"), false);
+
+        ui.update(|shell, _, _| {
+            let split = &shell.state.split;
+            assert_eq!(split.active_pane, 1);
+            assert_eq!(split.active().active_route().doc_id(), Some("doc-sync"));
+            assert_eq!(split.active().active_mode(), DocViewMode::Edgeless);
+            let left = &split.panes[0];
+            assert_eq!(left.active_tab().id, left_tab);
+            assert_eq!(left.active_route().doc_id(), Some("doc-journal-today"));
+            assert_eq!(left.active_mode(), DocViewMode::Page);
+        });
+    }
+
+    #[test]
+    fn escape_resets_peek_brush_or_shape_selection_before_restoring_source_focus() {
+        for (hit, toolbar) in [
+            (
+                "chrome.edgeless_toolbar.brush",
+                "chrome.edgeless_toolbar.brush_panel",
+            ),
+            (
+                "edgeless.surface.shape-sidebar",
+                "chrome.edgeless_element_toolbar",
+            ),
+        ] {
+            let ui = ReferenceTestShell::new();
+            let source_focus = ui.update(|shell, window, cx| {
+                let pane = shell.state.split.active();
+                let source = shell.editor_host().pane_entity(pane.id).unwrap();
+                source.update(cx, |editor, cx| editor.focus_first_text_block(window, cx));
+                window.focused(cx).unwrap()
+            });
+            ui.frame();
+            ui.click_reference("doc-board", None, true);
+            ui.click_element(hit);
+            let peek_focus = ui.update(|shell, window, cx| {
+                let peek = shell.editor_host().peek_entity().unwrap();
+                assert!(peek.read(cx).editor_input_is_focused(window));
+                assert!(
+                    window.frame_snapshot().elements.contains_key(toolbar),
+                    "{hit}"
+                );
+                window.focused(cx).unwrap()
+            });
+
+            ui.escape();
+            ui.update(|shell, window, _| {
+                assert!(shell.state.peek_view.is_open(), "{hit}");
+                assert!(
+                    !window.frame_snapshot().elements.contains_key(toolbar),
+                    "{hit}"
+                );
+                assert!(peek_focus.is_focused(window), "{hit}");
+            });
+
+            ui.escape();
+            ui.update(|shell, window, _| {
+                assert!(!shell.state.peek_view.is_open(), "{hit}");
+                assert!(source_focus.is_focused(window), "{hit}");
+            });
+        }
     }
 }

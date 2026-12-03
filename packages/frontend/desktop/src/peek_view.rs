@@ -10,7 +10,7 @@ use ui::{
 use crate::{
     CLOSE_ICON_SVG, DesktopFlexExt, DesktopPalette, SPLIT_ICON_SVG,
     editor_host::DesktopEditorHost,
-    split_view::PaneId,
+    split_view::{DocViewMode, PaneId},
     state::DesktopAppState,
     workbench::{DesktopShellView, backdrop},
 };
@@ -28,6 +28,7 @@ pub enum PeekAction {
 pub struct PeekViewState {
     pub doc_id: Option<String>,
     pub source_doc_id: Option<String>,
+    pub mode: Option<DocViewMode>,
     pub scroll_y: f32,
     pub(crate) focus_pane: Option<PaneId>,
 }
@@ -38,8 +39,18 @@ impl PeekViewState {
     }
 
     pub fn open(&mut self, target_doc_id: impl Into<String>, source_doc_id: Option<String>) {
+        self.open_with_mode(target_doc_id, source_doc_id, None);
+    }
+
+    pub fn open_with_mode(
+        &mut self,
+        target_doc_id: impl Into<String>,
+        source_doc_id: Option<String>,
+        mode: Option<DocViewMode>,
+    ) {
         self.doc_id = Some(target_doc_id.into());
         self.source_doc_id = source_doc_id;
+        self.mode = mode;
         self.scroll_y = 0.0;
         self.focus_pane = None;
     }
@@ -47,6 +58,7 @@ impl PeekViewState {
     pub fn close(&mut self) {
         self.doc_id = None;
         self.source_doc_id = None;
+        self.mode = None;
         self.scroll_y = 0.0;
         self.focus_pane = None;
     }
@@ -86,6 +98,10 @@ impl PeekFocus {
         cx: &mut Context<DesktopShellView>,
     ) -> Option<Entity<PlaygroundView>> {
         let doc_id = state.peek_view.doc_id.as_deref()?;
+        let mode = state
+            .peek_view
+            .mode
+            .or_else(|| state.openable_doc_mode(doc_id))?;
         let workspace = &state.store.active_workspace().id;
         let source = state.split.active();
         if self
@@ -119,8 +135,15 @@ impl PeekFocus {
         if changed {
             cancel_composition(host.peek_entity().as_ref(), window, cx);
         }
-        let editor =
-            host.ensure_peek_editor(doc_id, state.theme, size.0, size.1, &mut state.store, cx)?;
+        let editor = host.ensure_peek_editor(
+            doc_id,
+            mode,
+            state.theme,
+            size.0,
+            size.1,
+            &mut state.store,
+            cx,
+        )?;
         if changed {
             focus_editor(&editor, window, cx);
             session.target = Some(doc_id.to_owned());

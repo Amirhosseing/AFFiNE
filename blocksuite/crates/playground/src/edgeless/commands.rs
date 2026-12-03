@@ -242,7 +242,22 @@ impl PlaygroundView {
             cx.notify();
             return true;
         }
+        if !self.edgeless_readonly
+            && self.edgeless.authoring.editing_spatial_block().is_none()
+            && (self.edgeless.authoring.tool != EdgelessTool::Select
+                || !self.edgeless.authoring.selection.is_empty())
+        {
+            self.reset_edgeless_canvas_on_escape(window, cx);
+            return true;
+        }
         false
+    }
+
+    fn reset_edgeless_canvas_on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edgeless_select_tool(EdgelessTool::Select, window, cx);
+        self.edgeless.authoring.hovered_note_slice = None;
+        self.edgeless.authoring.selection.clear();
+        cx.notify();
     }
 
     /// Handle keyboard events in Edgeless mode. Returns `true` if consumed.
@@ -476,10 +491,7 @@ impl PlaygroundView {
                 return true;
             }
             "escape" => {
-                self.edgeless.authoring.tool = EdgelessTool::Select;
-                self.edgeless.authoring.hovered_note_slice = None;
-                self.edgeless.authoring.selection.clear();
-                cx.notify();
+                self.reset_edgeless_canvas_on_escape(window, cx);
                 return true;
             }
             "v" if plain_no_shift => {
