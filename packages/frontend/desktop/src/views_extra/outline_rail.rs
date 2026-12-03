@@ -174,14 +174,18 @@ impl RenderOnce for OutlineRail {
                 .min(self.height - 2.0 * PANEL_PADDING - 2.0);
             let max_scroll = list.total_height() - list_height;
             let scroll = window.use_keyed_state(
-                format!(
-                    "desktop.outline.rail.scroll.{}/{}/{}",
-                    self.workspace, self.pane, self.doc
+                ElementId::NamedInteger(
+                    SharedString::new_static("desktop.outline.rail.scroll"),
+                    ui::hash(&(&self.workspace, self.pane, &self.doc)),
                 ),
                 app,
                 |_, _| 0.0_f32,
             );
-            let offset = ScrollAxis::new(*scroll.read(app), max_scroll).offset;
+            let stored_offset = *scroll.read(app);
+            let offset = ScrollAxis::new(stored_offset, max_scroll).offset;
+            if offset != stored_offset {
+                scroll.update(app, |stored_offset, _| *stored_offset = offset);
+            }
             let slice = list.window(list_height, offset, OVERSCAN_ROWS * ROW_HEIGHT);
             let mut rows = div()
                 .relative()
