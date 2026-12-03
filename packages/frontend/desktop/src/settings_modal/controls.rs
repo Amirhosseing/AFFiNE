@@ -251,11 +251,11 @@ pub(super) fn navigation(
             .border_color(ui::transparent_black())
             .focus_visible(move |style| style.border_color(accent))
             .bg(if page == tab {
-                palette.bg_pill
+                palette.hover_color
             } else {
                 ui::transparent_black()
             })
-            .hover(move |style| style.bg(palette.bg_pill))
+            .hover(move |style| style.bg(palette.hover_color))
             .px(px(if compact { 5.0 } else { 7.0 }))
             .h(px(30.0))
             .flex_shrink(0.0)

@@ -158,8 +158,8 @@ fn settings_apply_editor_font_to_both_split_panes_and_center_peek() {
             let track = elements["desktop.settings.font.size"].bounds;
             let thumb = elements["desktop.settings.font.size.thumb"].bounds;
             let fraction = f32::from(size - 12) / 12.0;
-            let expected_left = track.x + (track.width - 12.0) * fraction;
-            assert_eq!((thumb.width, thumb.height), (12.0, 12.0));
+            let expected_left = track.x + (track.width - 14.0) * fraction;
+            assert_eq!((thumb.width, thumb.height), (14.0, 14.0));
             assert!(
                 (thumb.x - expected_left).abs() <= 0.5,
                 "size {size}: thumb {thumb:?}, track {track:?}, expected_left {expected_left}"

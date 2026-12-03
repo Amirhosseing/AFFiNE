@@ -9,7 +9,8 @@ use super::controls::{FocusStops, focus_stop};
 use crate::{DesktopFlexExt, DesktopPalette, DesktopShellView, state::EditorFontPreferences};
 
 const SLIDER_ID: &str = "desktop.settings.font.size";
-const THUMB: f32 = 12.0;
+const THUMB: f32 = 14.0;
+const HIT_HEIGHT: f32 = 28.0;
 
 struct FontSizeDrag;
 
@@ -27,6 +28,13 @@ pub(super) fn slider(
     window: &mut Window,
     app: &mut App,
 ) -> impl IntoElement + use<> {
+    let tokens = crate::theme_tokens_for(shell.read(app).state.theme);
+    let track_color = crate::theme_color(
+        tokens,
+        "--affine-v2-layer-insideBorder-border",
+        tokens.border,
+    );
+    let thumb_color = crate::theme_color(tokens, "--affine-v2-icon-primary", tokens.text_primary);
     let stop = focus_stop(SLIDER_ID, stops, window, app);
     let focus = stop.handle.clone();
     let pointer_focus = focus.clone();
@@ -42,10 +50,10 @@ pub(super) fn slider(
         .snapshot("desktop.settings.font.size.thumb", Some(SLIDER_ID))
         .absolute()
         .left(ui::relative(fraction))
-        .top(px(8.0))
+        .top(px((HIT_HEIGHT - THUMB) / 2.0))
         .size(px(THUMB))
         .rounded(px(THUMB / 2.0))
-        .bg(palette.accent);
+        .bg(thumb_color);
     thumb.style().margin.left = Some(px(-THUMB * fraction).into());
     let focus_ring = focus.is_focused(window) && window.last_input_was_keyboard();
     let mut track = div()
@@ -60,7 +68,7 @@ pub(super) fn slider(
         .flex_1()
         .min_w_0()
         .items_center()
-        .h(px(28.0))
+        .h(px(HIT_HEIGHT))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |event, window, app| {
             window.focus(&pointer_focus, app);
@@ -88,16 +96,16 @@ pub(super) fn slider(
         })
         .child(
             div()
-                .w_full()
-                .h(px(4.0))
-                .rounded(px(2.0))
-                .bg(palette.bg_pill)
+                .flex_1()
+                .mx(px(THUMB / 2.0))
+                .h(px(1.0))
+                .bg(track_color)
                 .child(
                     div()
                         .w(ui::relative(fraction))
                         .h_full()
-                        .rounded(px(2.0))
-                        .bg(palette.accent),
+                        .rounded(px(1.0))
+                        .bg(thumb_color),
                 ),
         )
         .child(thumb);
