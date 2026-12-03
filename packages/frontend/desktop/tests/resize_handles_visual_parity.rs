@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
 
 use affine_desktop::{DesktopAppState, DesktopShellView, register_desktop_fonts};
 use anyhow::{Context as _, Result};
@@ -57,7 +59,7 @@ fn two_pane_divider_retains_its_line_and_glow_through_pointer_capture() -> Resul
 }
 
 #[test]
-fn fixed_and_floating_sidebars_show_only_the_centered_accent_line_on_hover() -> Result<()> {
+fn fixed_and_floating_sidebars_show_a_centered_accent_line_on_hover_and_drag() -> Result<()> {
     for (theme, color) in [
         (ThemeMode::Light, [30, 150, 235]),
         (ThemeMode::Dark, [28, 158, 228]),
@@ -85,11 +87,31 @@ fn fixed_and_floating_sidebars_show_only_the_centered_accent_line_on_hover() -> 
             }
 
             let start = point(px(x as f32), px(y as f32));
-            let target = point(start.x + px(36.0), start.y);
+            let target = point(start.x + px(36.0), px(handle.y - 8.0));
             desktop.mouse_down(start);
             desktop.move_to(target, Some(MouseButton::Left));
+            let moved = desktop.bounds(SIDEBAR)?;
+            assert_eq!(moved.x, handle.x + 36.0);
+            let dragging = desktop.image()?;
+            assert_eq!(line_width(&dragging, moved, y, color), 4);
+
             desktop.mouse_up(target);
-            assert_eq!(desktop.bounds(SIDEBAR)?.x, handle.x + 36.0);
+            desktop.move_to(point(target.x - px(40.0), target.y), None);
+            assert_eq!(desktop.bounds(SIDEBAR)?.x, moved.x);
+            let released = desktop.image()?;
+            assert_eq!(line_width(&released, moved, y, color), 0);
+
+            let center = x + 36;
+            for sample_x in center - 16..center + 16 {
+                if (center - 2..center + 2).contains(&sample_x) {
+                    assert!(is_color(dragging.get_pixel(sample_x, y).0, color));
+                } else {
+                    assert_eq!(
+                        dragging.get_pixel(sample_x, y),
+                        released.get_pixel(sample_x, y)
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -120,6 +142,45 @@ fn capture_workbench_resize_handles() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "writes offscreen evidence to RESIZE_EVIDENCE_DIR"]
+fn capture_sidebar_drag_frames() -> Result<()> {
+    let dir =
+        PathBuf::from(std::env::var_os("RESIZE_EVIDENCE_DIR").context("set RESIZE_EVIDENCE_DIR")?);
+    for (theme, name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        for (floating, kind) in [(false, "fixed"), (true, "floating")] {
+            let dir = dir.join(format!("{name}-{kind}"));
+            std::fs::create_dir_all(&dir)?;
+            let desktop = Desktop::new(theme, floating)?;
+            let handle = desktop.bounds(SIDEBAR)?;
+            let start = point(px(handle.x + 4.0), px(handle.y + 28.0));
+            desktop.move_to(start, None);
+            desktop.image()?.save(dir.join("hover.png"))?;
+            desktop.mouse_down(start);
+
+            // One input and one frame per 1/60 s. Finish above the hit area.
+            for step in 0..=36 {
+                desktop
+                    .platform
+                    .advance_clock(Duration::from_secs_f64(1.0 / 60.0));
+                desktop.platform.run_until_parked();
+                let delta = px(step as f32);
+                let target = point(start.x + delta, start.y - delta);
+                desktop.move_to(target, Some(MouseButton::Left));
+                desktop
+                    .image()?
+                    .save(dir.join(format!("drag-{step:02}.png")))?;
+            }
+
+            let target = point(start.x + px(36.0), px(handle.y - 8.0));
+            desktop.mouse_up(target);
+            desktop.move_to(point(target.x - px(40.0), target.y), None);
+            desktop.image()?.save(dir.join("released.png"))?;
+        }
+    }
+    Ok(())
+}
+
 fn is_color(pixel: [u8; 4], color: [u8; 3]) -> bool {
     pixel[3] == 255
         && pixel
@@ -136,6 +197,7 @@ fn line_width(image: &RgbaImage, handle: SnapshotRect, y: u32, color: [u8; 3]) -
 }
 
 struct Desktop {
+    platform: Rc<HeadlessPlatform>,
     app: ApplicationHandle,
     handle: WindowHandle<DesktopShellView>,
     window: HeadlessWindow,
@@ -167,6 +229,7 @@ impl Desktop {
             .next()
             .context("desktop window")?;
         let desktop = Self {
+            platform,
             app,
             handle,
             window,

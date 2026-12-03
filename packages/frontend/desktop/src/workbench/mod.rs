@@ -17,7 +17,7 @@ pub use local_workspace::{LocalDocStore, LocalWorkspaces, StoredDocs, StoredWork
 
 use blocksuite_editor::inline_input::Utf16ImeBuffer;
 pub(crate) use interaction::backdrop;
-use interaction::{ResizeDrag, ResizeTarget, pointer_capture, resize_handle};
+use interaction::{ResizeDrag, ResizeTarget, pointer_capture};
 pub(crate) use search_input::search_input_handler;
 use topbar::{
     APP_TABS_HEIGHT, HEADER_HEIGHT, HeaderOverlay, HeaderPosition, SPLIT_BREAKPOINT, ThreePaneDrag,
@@ -617,13 +617,9 @@ impl Render for DesktopShellView {
 
         root = root.child(body);
         if sidebar_w > 0.0 {
-            root = root.child(resize_handle(
-                ResizeTarget::Sidebar,
-                sidebar_w,
-                native_tabs_h,
-                palette,
-                cx,
-            ));
+            let handle =
+                self.resize_handle(ResizeTarget::Sidebar, sidebar_w, native_tabs_h, palette, cx);
+            root = root.child(handle);
         }
         if !folded {
             root = root.children(render_split_dividers(
@@ -673,15 +669,10 @@ impl Render for DesktopShellView {
 
         if self.state.sidebar.hover_floating {
             let top = native_tabs_h + HEADER_HEIGHT;
-            root = root
-                .child(self.render_floating_sidebar(&active_route, top, vp_h, palette, cx))
-                .child(resize_handle(
-                    ResizeTarget::FloatingSidebar,
-                    4.0 + self.state.sidebar.width,
-                    top,
-                    palette,
-                    cx,
-                ));
+            let sidebar = self.render_floating_sidebar(&active_route, top, vp_h, palette, cx);
+            let edge = 4.0 + self.state.sidebar.width;
+            let handle = self.resize_handle(ResizeTarget::FloatingSidebar, edge, top, palette, cx);
+            root = root.child(sidebar).child(handle);
         }
         root = root.child(pointer_capture(
             self.resize.is_some(),

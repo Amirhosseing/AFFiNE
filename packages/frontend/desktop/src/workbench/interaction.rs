@@ -447,6 +447,15 @@ pub(super) enum ResizeTarget {
     Split(f32),
 }
 
+impl ResizeTarget {
+    fn is_same_sidebar(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Sidebar, Self::Sidebar) | (Self::FloatingSidebar, Self::FloatingSidebar)
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ResizeDrag {
     pub(super) target: ResizeTarget,
@@ -499,19 +508,23 @@ impl DesktopShellView {
         cx.stop_propagation();
         cx.notify();
     }
+
+    pub(super) fn resize_handle(
+        &self,
+        target: ResizeTarget,
+        x: f32,
+        top: f32,
+        palette: DesktopPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let resizing = self
+            .resize
+            .is_some_and(|drag| drag.target.is_same_sidebar(target));
+        resize_handle_with_state(target, x, top, resizing, palette, cx)
+    }
 }
 
-pub(super) fn resize_handle(
-    target: ResizeTarget,
-    x: f32,
-    top: f32,
-    palette: DesktopPalette,
-    cx: &mut Context<DesktopShellView>,
-) -> impl IntoElement + use<> {
-    resize_handle_with_state(target, x, top, false, palette, cx)
-}
-
-pub(super) fn resize_handle_with_state(
+fn resize_handle_with_state(
     target: ResizeTarget,
     x: f32,
     top: f32,
