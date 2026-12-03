@@ -148,11 +148,9 @@ pub(super) fn sidebar_switch(
         SIDEBAR_TOGGLE_SVG,
         false,
         palette,
-        cx.listener(|this, _, _, cx| {
-            this.state.sidebar.toggle_open();
-            cx.notify();
-        }),
+        cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
     )
+    .on_mouse_move(cx.listener(DesktopShellView::hover_sidebar))
 }
 
 pub(super) struct HeaderPosition {
@@ -248,8 +246,8 @@ pub(super) fn render_detail_header(
         header = header
             .child(sidebar_switch("desktop.topbar.sidebar_toggle", palette, cx).w(px(icon_width)));
     }
-    let close_split = if split_visible {
-        let pane_id = pane.id;
+    let pane_id = pane.id;
+    let split_indicator = split_visible.then(|| {
         let active = shell.state.split.active_pane == index;
         let indicator = button(
             id("split_indicator"),
@@ -269,11 +267,12 @@ pub(super) fn render_detail_header(
             }),
         )
         .w(px(36.0))
-        .h(px(if tight_split_journal && first && last {
+        .h(px(if journal || route == &DesktopRoute::Journals {
             6.0
         } else {
             12.0
         }))
+        .occlude()
         .gap(px(3.0))
         .children((0..3).map(|_| {
             div().w(px(3.0)).h(px(3.0)).rounded(px(1.5)).bg(if active {
@@ -282,42 +281,38 @@ pub(super) fn render_detail_header(
                 palette.border_strong
             })
         }));
-        header = header.child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right(px(0.0))
-                .flex()
-                .justify_center()
-                .child(indicator),
-        );
-        Some(
-            icon_button(
-                id("close_split"),
-                CLOSE_ICON_SVG,
-                false,
-                palette,
-                cx.listener(move |this, _, window, cx| {
-                    if let Some(index) = this
-                        .state
-                        .split
-                        .panes
-                        .iter()
-                        .position(|pane| pane.id == pane_id)
-                    {
-                        this.sync_editors(cx);
-                        this.state.split.close_pane(index);
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }
-                }),
-            )
-            .w(px(icon_width)),
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right(px(0.0))
+            .flex()
+            .justify_center()
+            .child(indicator)
+    });
+    let close_split = split_visible.then(|| {
+        icon_button(
+            id("close_split"),
+            CLOSE_ICON_SVG,
+            false,
+            palette,
+            cx.listener(move |this, _, window, cx| {
+                if let Some(index) = this
+                    .state
+                    .split
+                    .panes
+                    .iter()
+                    .position(|pane| pane.id == pane_id)
+                {
+                    this.sync_editors(cx);
+                    this.state.split.close_pane(index);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            }),
         )
-    } else {
-        None
-    };
+        .w(px(icon_width))
+    });
     let title_label = |name: String| {
         div()
             .truncate()
@@ -367,6 +362,7 @@ pub(super) fn render_detail_header(
                         index,
                         remaining - badge_width,
                         false,
+                        split_visible,
                         palette,
                         cx,
                     ),
@@ -380,7 +376,8 @@ pub(super) fn render_detail_header(
         return header
             .child(content)
             .children(inspector_toggle)
-            .children(close_split);
+            .children(close_split)
+            .children(split_indicator);
     };
     let share_width = 72.0;
     let mode_button_width = if tight_split_journal {
@@ -491,6 +488,7 @@ pub(super) fn render_detail_header(
                 index,
                 calendar_width,
                 !hide_doc_actions,
+                split_visible,
                 palette,
                 cx,
             ),
@@ -569,7 +567,10 @@ pub(super) fn render_detail_header(
             }),
         ));
     }
-    header.children(inspector_toggle).children(close_split)
+    header
+        .children(inspector_toggle)
+        .children(close_split)
+        .children(split_indicator)
 }
 
 fn share_button(

@@ -230,11 +230,14 @@ impl DesktopShellView {
         pane_idx: usize,
         width: f32,
         show_doc_today: bool,
+        split_visible: bool,
         palette: DesktopPalette,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        // Keep one pixel between the split indicator and the calendar after layout snapping.
         div()
             .min_w_0()
+            .pt(px(if split_visible { 2.0 } else { 0.0 }))
             .overflow_hidden()
             .child(ui::ViewElement::new(CalendarView {
                 kind: CalendarKind::Week {
@@ -845,6 +848,47 @@ mod tests {
     }
 
     #[test]
+    fn readonly_journal_split_indicator_focuses_the_right_pane_without_navigation() {
+        let mut state = seeded(false);
+        let yesterday =
+            state
+                .store
+                .create_doc("Yesterday", DocMode::Page, Some(YESTERDAY.into()), 1_000);
+        mark_readonly(&mut state);
+        state.navigate_active_pane(DesktopRoute::Doc(yesterday.clone()));
+        let shell = TestShell::open(state, 1280);
+        shell.state(|state| state.web_chrome = false);
+        shell.split_journal();
+        shell.resize(768, 800);
+        let frame = shell.frame();
+        let pane = frame.elements["desktop.pane.1"].bounds;
+        let dot = frame.elements["desktop.pane.1.topbar.split_indicator"].bounds;
+        assert_eq!((pane.x, pane.width), (508.0, 260.0));
+        let x = dot.x + dot.width / 2.0;
+        assert_eq!((x, dot.y), (638.0, 40.0));
+
+        for start in [0, 1] {
+            for y in [dot.y + dot.height / 2.0, 46.0] {
+                let history = shell.state(|state| {
+                    state.split.focus_pane(start);
+                    state.split.panes[1].history.clone()
+                });
+                shell.frame();
+                shell.window.simulate_click(point(px(x), px(y)));
+                shell.frame();
+                shell.state(|state| {
+                    assert_eq!(state.split.active_pane, 1, "start={start}, y={y}");
+                    assert_eq!(
+                        state.split.active().active_route().doc_id(),
+                        Some(yesterday.as_str())
+                    );
+                    assert_eq!(state.split.panes[1].history, history);
+                });
+            }
+        }
+    }
+
+    #[test]
     fn journal_header_controls_fit_the_pane_and_keep_actions_available() {
         for readonly in [false, true] {
             for split_open in [false, true] {
@@ -947,14 +991,34 @@ mod tests {
                             readonly,
                             &case,
                         );
-                        if split_open && folded && pane.width < 400.0 {
+                        if split_open {
                             let indicator =
                                 frame.elements[&format!("{prefix}.split_indicator")].bounds;
-                            let week = frame.elements[&format!("{prefix}.journal_week")].bounds;
-                            assert!(
-                                indicator.bottom() <= week.y,
-                                "split indicator overlaps the week: {case}"
-                            );
+                            assert_eq!(indicator.height, 6.0, "{case}");
+                            let scope = format!("{prefix}.");
+                            for (id, element) in &frame.elements {
+                                let Some(name) = id.strip_prefix(scope.as_str()) else {
+                                    continue;
+                                };
+                                if name.starts_with("day.")
+                                    || matches!(
+                                        name,
+                                        "journal_week"
+                                            | "journal_previous"
+                                            | "journal_next"
+                                            | "today"
+                                    )
+                                {
+                                    let bounds = element.bounds;
+                                    assert!(
+                                        indicator.right() <= bounds.x
+                                            || bounds.right() <= indicator.x
+                                            || indicator.bottom() <= bounds.y
+                                            || bounds.bottom() <= indicator.y,
+                                        "{id} overlaps the split indicator: {case}"
+                                    );
+                                }
+                            }
                         }
                     }
 

@@ -11,7 +11,104 @@ use crate::{
 
 use super::DesktopShellView;
 
+const SIDEBAR_HOVER_MIN_WIDTH: f32 = 768.0;
+
 impl DesktopShellView {
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.state.sidebar.toggle_open();
+        self.sidebar_prevent_hover = !self.state.sidebar.open;
+        cx.notify();
+    }
+
+    fn sidebar_can_float(&self, width: f32) -> bool {
+        width >= SIDEBAR_HOVER_MIN_WIDTH
+            && !self.state.sidebar.open
+            && !self.state.quick_search.open
+            && !matches!(self.state.modal, Some(DesktopModal::Settings))
+            && !self.state.peek_view.is_open()
+    }
+
+    pub(super) fn update_sidebar_hover_availability(&mut self, width: f32) {
+        if self.state.sidebar.hover_floating && !self.sidebar_can_float(width) {
+            self.state.sidebar.hover_floating = false;
+            self.state.sidebar.dismiss_popups();
+        }
+        if width < SIDEBAR_HOVER_MIN_WIDTH || self.state.sidebar.open {
+            self.sidebar_prevent_hover = false;
+        }
+    }
+
+    pub(super) fn hover_sidebar(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button.is_none()
+            && !window.last_input_was_touch()
+            && !self.sidebar_prevent_hover
+            && !self.state.sidebar.hover_floating
+            && self.sidebar_can_float(window.viewport_size().width.into())
+        {
+            self.state.sidebar.hover_floating = true;
+            cx.notify();
+        }
+    }
+
+    fn move_sidebar_pointer(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let position = event.position;
+        if position.x > px(52.0) {
+            self.sidebar_prevent_hover = false;
+        }
+        let sidebar = &mut self.state.sidebar;
+        if sidebar.hover_floating
+            && !sidebar.workspace_menu_open
+            && sidebar.popup.is_none()
+            && position.x > px(sidebar.width + 20.0)
+        {
+            sidebar.hover_floating = false;
+            cx.notify();
+        } else if position.x <= px(6.0) && position.y >= px(52.0) {
+            self.hover_sidebar(event, window, cx);
+        }
+    }
+
+    pub(super) fn render_floating_sidebar(
+        &mut self,
+        route: &crate::split_view::DesktopRoute,
+        top: f32,
+        viewport_height: f32,
+        palette: DesktopPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let width = self.state.sidebar.width;
+        let height = (viewport_height - top - 8.0).max(120.0);
+        let panel = self.render_sidebar_panel(route, width, height, palette, cx);
+        div()
+            .id("desktop.sidebar.floating")
+            .snapshot("desktop.sidebar.floating", Some("desktop.shell.root"))
+            .absolute()
+            .left(px(4.0))
+            .top(px(top))
+            .w(px(width))
+            .h(px(height))
+            .rounded(px(6.0))
+            .bg(palette.bg_elevated)
+            .border(px(0.5))
+            .border_color(palette.border)
+            .shadow(crate::theme_shadow(
+                self.state.theme,
+                "--affine-popover-shadow",
+            ))
+            .occlude()
+            .child(panel)
+    }
+
     fn focus_modal(&mut self, focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_return_focus.is_none() {
             self.modal_return_focus = window
@@ -166,7 +263,7 @@ impl DesktopShellView {
                 self.state
                     .create_new_doc(crate::settings_modal::new_doc_default_mode(&self.state));
             }
-            ("/", false) => self.state.sidebar.toggle_open(),
+            ("/", false) => self.toggle_sidebar(cx),
             ("k", false) => {
                 self.open_search(window, cx);
                 window.prevent_default();
@@ -326,11 +423,11 @@ pub(super) fn resize_handle(
         )
 }
 
-pub(super) fn resize_capture(
+pub(super) fn pointer_capture(
     active: bool,
     cx: &Context<DesktopShellView>,
 ) -> impl IntoElement + use<> {
-    let on_move = cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+    let on_move = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
         if let Some(drag) = this.resize {
             if event.pressed_button == Some(MouseButton::Left) {
                 drag.apply(event.position.x.into(), this);
@@ -339,6 +436,8 @@ pub(super) fn resize_capture(
             }
             cx.stop_propagation();
             cx.notify();
+        } else {
+            this.move_sidebar_pointer(event, window, cx);
         }
     });
     let on_up = cx.listener(|this, event: &MouseUpEvent, _, cx| {

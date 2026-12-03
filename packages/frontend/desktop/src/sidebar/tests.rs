@@ -92,9 +92,13 @@ impl TestShell {
     }
 
     fn hover(&self, id: &str) {
+        self.move_pointer(self.center(id));
+    }
+
+    fn move_pointer(&self, position: Point<Pixels>) {
         self.window
             .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
-                position: self.center(id),
+                position,
                 pressed_button: None,
                 modifiers: Default::default(),
             }));
@@ -304,4 +308,106 @@ fn sidebar_menus_anchor_below_their_triggers_and_dismiss_in_each_layout() {
             assert!(bounds(panel).is_none(), "clicking outside closes the menu");
         }
     }
+}
+
+#[test]
+fn collapsed_sidebar_floats_without_moving_the_pane_and_closes_after_navigation() {
+    for (web, top, collapse) in [
+        (true, 52.0, "desktop.sidebar.switch"),
+        (false, 92.0, "desktop.sidebar.collapse"),
+    ] {
+        let app = TestShell::at_width(1280, web);
+        let bounds = |id: &str| {
+            app.shell(|_, window, _| window.frame_snapshot().elements.get(id).map(|el| el.bounds))
+        };
+        let floating = "desktop.sidebar.floating";
+        let toggle = "desktop.topbar.sidebar_toggle";
+        app.click(collapse);
+        let pane = bounds("desktop.pane.0");
+        app.hover(toggle);
+        assert!(bounds(floating).is_none(), "the collapse suppresses hover");
+        app.move_pointer(point(px(100.0), px(20.0)));
+        app.hover(toggle);
+        let panel = bounds(floating).expect("floating sidebar");
+        assert_eq!(
+            (panel.x, panel.y, panel.width, panel.height),
+            (4.0, top, 248.0, 792.0 - top)
+        );
+        assert_eq!(bounds("desktop.pane.0"), pane);
+        assert!(bounds("desktop.sidebar.switch").is_none());
+
+        app.move_pointer(point(px(268.0), px(200.0)));
+        assert!(
+            bounds(floating).is_some(),
+            "the 20px margin keeps the panel open"
+        );
+        app.move_pointer(point(px(269.0), px(200.0)));
+        assert!(bounds(floating).is_none());
+        app.move_pointer(point(px(6.0), px(140.0)));
+        assert!(bounds(floating).is_some(), "the left edge opens the panel");
+        let doc = app.shell(|view, _, _| view.state().store.favorite_docs()[0].id.clone());
+        app.click(&format!("desktop.sidebar.fav.{doc}"));
+        assert!(bounds(floating).is_none());
+        app.shell(|view, _, _| {
+            assert_eq!(
+                view.state.split.active().active_route().doc_id(),
+                Some(doc.as_str())
+            );
+        });
+
+        app.hover(toggle);
+        assert!(bounds(floating).is_some());
+        app.click("desktop.sidebar.all_docs");
+        assert!(bounds(floating).is_none());
+        app.shell(|view, _, _| {
+            assert_eq!(
+                view.state.split.active().active_route(),
+                &crate::split_view::DesktopRoute::AllDocs
+            );
+        });
+
+        app.hover(toggle);
+        app.click(toggle);
+        assert!(bounds(floating).is_none());
+        app.shell(|view, _, _| assert!(view.state.sidebar.open));
+    }
+}
+
+#[test]
+fn floating_sidebar_keeps_popups_open_and_yields_to_modals_and_narrow_windows() {
+    let app = TestShell::at_width(1280, true);
+    let has =
+        |id: &str| app.shell(|_, window, _| window.frame_snapshot().elements.contains_key(id));
+    let floating = "desktop.sidebar.floating";
+    let toggle = "desktop.topbar.sidebar_toggle";
+    let switcher = "desktop.sidebar.workspace_switcher";
+    app.click("desktop.sidebar.switch");
+    app.move_pointer(point(px(100.0), px(20.0)));
+    app.hover(toggle);
+    app.click(switcher);
+    app.move_pointer(point(px(500.0), px(200.0)));
+    assert!(has(floating) && has("desktop.sidebar.workspace_menu"));
+    app.click(switcher);
+    app.move_pointer(point(px(500.0), px(200.0)));
+    assert!(!has(floating));
+
+    for (trigger, modal) in [
+        ("desktop.sidebar.quick_search", "desktop.qs.modal"),
+        ("desktop.sidebar.settings", "desktop.settings.modal"),
+    ] {
+        app.hover(toggle);
+        app.click(trigger);
+        assert!(has(modal) && !has(floating));
+        app.key("escape");
+    }
+
+    app.hover(toggle);
+    assert!(has(floating));
+    let mut window = app.window.clone();
+    window.resize(size(px(767.0), px(800.0)));
+    app.frame();
+    assert!(!has(floating));
+    app.hover(toggle);
+    app.move_pointer(point(px(6.0), px(140.0)));
+    assert!(!has(floating));
 }

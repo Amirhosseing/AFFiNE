@@ -41,6 +41,7 @@ pub enum SidebarSection {
 #[derive(Clone, Debug)]
 pub struct SidebarState {
     pub open: bool,
+    pub(crate) hover_floating: bool,
     pub width: f32,
     pub scroll_y: f32,
     pub expanded_sections: BTreeSet<SidebarSection>,
@@ -55,6 +56,7 @@ impl Default for SidebarState {
     fn default() -> Self {
         Self {
             open: true,
+            hover_floating: false,
             width: 248.0,
             scroll_y: 0.0,
             expanded_sections: BTreeSet::from([
@@ -83,6 +85,7 @@ impl SidebarState {
 
     pub fn toggle_open(&mut self) {
         self.open = !self.open;
+        self.hover_floating = false;
         self.dismiss_popups();
     }
 
@@ -112,6 +115,7 @@ pub(crate) fn close_drawer(sidebar: &mut SidebarState, window: &Window) {
     if f32::from(window.viewport_size().width) < DRAWER_BREAKPOINT {
         sidebar.open = false;
     }
+    sidebar.hover_floating = false;
     sidebar.dismiss_popups();
 }
 
@@ -228,9 +232,11 @@ pub(crate) fn render_sidebar(
         .snapshot("desktop.sidebar", Some("desktop.shell.root"))
         .h_full()
         .flex_shrink(0.0)
-        .bg(palette.bg_canvas)
-        .border_r_1()
-        .border_color(palette.border)
+        .when(!sidebar.hover_floating, |el| {
+            el.bg(palette.bg_canvas)
+                .border_r_1()
+                .border_color(palette.border)
+        })
         .font_family(FONT_SANS)
         .flex()
         .flex_col()

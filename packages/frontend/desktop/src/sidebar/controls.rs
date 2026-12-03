@@ -60,14 +60,10 @@ pub(super) fn workspace_header(
         .h(px(38.0))
         .flex_shrink(0.0)
         .child(trigger)
-        .child(
-            button("desktop.sidebar.switch", SIDEBAR_TOGGLE_SVG, 28.0, palette).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.state.sidebar.toggle_open();
-                    cx.notify();
-                }),
-            ),
-        )
+        .children((!sidebar.hover_floating).then(|| {
+            button("desktop.sidebar.switch", SIDEBAR_TOGGLE_SVG, 28.0, palette)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+        }))
 }
 
 fn workspace_card(

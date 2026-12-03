@@ -17,7 +17,7 @@ pub use local_workspace::{LocalDocStore, LocalWorkspaces, StoredDocs, StoredWork
 
 use blocksuite_editor::inline_input::Utf16ImeBuffer;
 pub(crate) use interaction::backdrop;
-use interaction::{ResizeDrag, ResizeTarget, resize_capture, resize_handle};
+use interaction::{ResizeDrag, ResizeTarget, pointer_capture, resize_handle};
 pub(crate) use search_input::search_input_handler;
 use topbar::{
     APP_TABS_HEIGHT, HEADER_HEIGHT, HeaderOverlay, HeaderPosition, SPLIT_BREAKPOINT, ThreePaneDrag,
@@ -67,6 +67,7 @@ pub struct DesktopShellView {
     search_input: Utf16ImeBuffer,
     resize: Option<ResizeDrag>,
     docked_sidebar_open: Option<bool>,
+    sidebar_prevent_hover: bool,
     #[cfg(not(target_family = "wasm"))]
     connection: Option<connected_workspace::ConnectedWorkspace>,
     local: Option<local_workspace::LocalBinding>,
@@ -98,6 +99,7 @@ impl DesktopShellView {
             search_input: Utf16ImeBuffer::default(),
             resize: None,
             docked_sidebar_open: None,
+            sidebar_prevent_hover: false,
         }
     }
 
@@ -380,6 +382,7 @@ impl Render for DesktopShellView {
             }
             _ => {}
         }
+        self.update_sidebar_hover_availability(vp_w);
         let drawer_open = compact && self.state.sidebar.open;
         let sidebar_w = if self.state.sidebar.open && !compact {
             self.state.sidebar.width.min(vp_w - 390.0)
@@ -591,7 +594,7 @@ impl Render for DesktopShellView {
                 cx,
             ));
         }
-        root = root.child(resize_capture(self.resize.is_some(), cx));
+        root = root.child(pointer_capture(self.resize.is_some(), cx));
 
         if inspector_floating && let Some(tab) = self.state.inspector_tab {
             root = root.child(
@@ -626,6 +629,16 @@ impl Render for DesktopShellView {
                             )),
                     ),
             );
+        }
+
+        if self.state.sidebar.hover_floating {
+            root = root.child(self.render_floating_sidebar(
+                &active_route,
+                native_tabs_h + HEADER_HEIGHT,
+                vp_h,
+                palette,
+                cx,
+            ));
         }
 
         if drawer_open {
