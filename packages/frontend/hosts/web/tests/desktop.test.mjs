@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { randomFillSync } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { deflateSync } from 'node:zlib';
 
 import {
   clearDesktopSplit,
@@ -332,7 +334,7 @@ void test('a second flush resolves after the writes that an earlier flush starte
   await first;
 });
 
-void test('desktop flush waits for a document batch queued during a media save', async t => {
+void test('desktop flush waits for a batch queued while the media and document transaction before it commits', async t => {
   const indexedDB = createMemoryIdbFactory();
   const db = await openWorkspaceIdb(
     { flavour: 'local', type: 'workspace', id: 'ws' },
@@ -341,11 +343,12 @@ void test('desktop flush waits for a document batch queued during a media save',
   t.after(() => db.close());
   const transaction = db.transaction.bind(db);
   const commits = [Promise.withResolvers(), Promise.withResolvers()];
-  let docBatches = 0;
+  const scopes = [];
   t.mock.method(db, 'transaction', (stores, mode) => {
     const tx = transaction(stores, mode);
-    if (mode === 'readwrite' && !stores.includes('blobData')) {
-      const gate = commits[docBatches++];
+    if (mode === 'readwrite') {
+      const gate = commits[scopes.length];
+      scopes.push(stores.includes('blobData'));
       const commit = tx.commit.bind(tx);
       tx.commit = () => gate.resolve(commit);
     }
@@ -374,6 +377,7 @@ void test('desktop flush waits for a document batch queued during a media save',
   assert.equal(done, false);
   commitB();
   await flushed;
+  assert.deepEqual(scopes, [true, false]);
 
   const { store: cold } = await openTestStore(indexedDB);
   assert.deepEqual(cold.docFrames('ws', 'a'), [Uint8Array.of(1)]);
@@ -561,95 +565,295 @@ const mediaPng = Uint8Array.from(
   )
 );
 
-for (const recovery of ['pagehide', 'new write']) {
-  void test(`desktop pauses a quota-blocked workspace and saves concurrent writes after recovery by ${recovery}`, async t => {
-    const indexedDB = createMemoryIdbFactory();
-    const ids = ['ws-a', 'ws-b'];
-    const db = await openWorkspaceIdb(
-      { flavour: 'local', type: 'workspace', id: 'ws-a' },
-      { indexedDB }
-    );
-    t.after(() => db.close());
-    const transaction = db.transaction.bind(db);
-    const quota = new DOMException('Storage is full', 'QuotaExceededError');
-    let full = true;
-    let finishDocs;
-    let holdDocs = true;
-    const writes = [];
-    t.mock.method(db, 'transaction', (stores, mode) => {
-      const tx = transaction(stores, mode);
-      if (mode !== 'readwrite') return tx;
-      const blob = stores.includes('blobData');
-      writes.push(blob ? 'blob' : 'doc');
-      if (blob && full) tx.commit = () => tx.abort(quota);
-      if (!blob && holdDocs) {
-        holdDocs = false;
-        finishDocs = tx.commit.bind(tx);
-        tx.commit = () => {};
-      }
-      return tx;
-    });
-    const store = await openDesktopStore(ids, {
-      indexedDB: {
-        open(name, version) {
-          if (!name.endsWith(':ws-a')) return indexedDB.open(name, version);
-          const req = { result: db };
-          queueMicrotask(() => req.onsuccess());
-          return req;
-        },
-      },
-    });
-    const turn = () => new Promise(resolve => setImmediate(resolve));
-    const source = 'media';
-    const first = Uint8Array.of(4, 5);
-    const second = Uint8Array.of(6, 7, 8);
+const turn = () => new Promise(resolve => setImmediate(resolve));
 
-    store.putBlob('ws-a', source, first);
-    store.pushUpdate('ws-a', 'page', Uint8Array.of(1));
+/** Opens `ids` with the database of `quotaId` limited to `limit()` bytes of media and frames per transaction. */
+async function openQuotaLimitedDesktop(t, indexedDB, ids, quotaId, limit) {
+  const db = await openWorkspaceIdb(
+    { flavour: 'local', type: 'workspace', id: quotaId },
+    { indexedDB }
+  );
+  t.after(() => db.close());
+  const transaction = db.transaction.bind(db);
+  const quota = new DOMException('Storage is full', 'QuotaExceededError');
+  /** Store scope of each `readwrite` transaction of `quotaId`. */
+  const writes = [];
+  t.mock.method(db, 'transaction', (stores, mode) => {
+    const tx = transaction(stores, mode);
+    if (mode !== 'readwrite') return tx;
+    writes.push([...stores].sort().join(','));
+    let bytes = 0;
+    const objectStore = tx.objectStore.bind(tx);
+    tx.objectStore = name => {
+      const store = objectStore(name);
+      for (const method of ['add', 'put']) {
+        const write = store[method].bind(store);
+        store[method] = record => {
+          bytes += (record.data ?? record.bin)?.byteLength ?? 0;
+          return write(record);
+        };
+      }
+      return store;
+    };
+    const commit = tx.commit.bind(tx);
+    tx.commit = () => {
+      if (bytes <= limit()) return commit();
+      Object.defineProperty(tx, 'error', { value: quota, writable: true });
+      tx.abort(quota);
+    };
+    return tx;
+  });
+  const store = await openDesktopStore(ids, {
+    indexedDB: {
+      open(name, version) {
+        if (!name.endsWith(`:${quotaId}`)) return indexedDB.open(name, version);
+        const req = { result: db };
+        queueMicrotask(() => req.onsuccess());
+        return req;
+      },
+    },
+  });
+  return { store, quota, writes };
+}
+
+const MEDIA_SCOPE = 'blobData,blobs,clocks,snapshots,updates';
+
+for (const recovery of ['deleteDoc', 'retryBlobWrites', 'flush', 'pagehide']) {
+  void test(`a quota-blocked desktop workspace keeps 16 updates and its media without new transactions, other workspaces keep saving, and ${recovery} writes all of them in one transaction`, async t => {
+    const warnings = t.mock.method(console, 'warn', () => {});
+    const errors = t.mock.method(console, 'error', () => {});
+    const indexedDB = createMemoryIdbFactory();
+    const ids = ['ws', 'ws2'];
+    let limit = 1024 * 1024;
+    const { store, quota, writes } = await openQuotaLimitedDesktop(
+      t,
+      indexedDB,
+      ids,
+      'ws',
+      () => limit
+    );
+    store.pushUpdate('ws', 'old', Uint8Array.of(0));
+    await store.flush();
+
+    const image = randomFillSync(new Uint8Array(8 * 1024 * 1024));
+    const icon = randomFillSync(new Uint8Array(4096));
+    store.putBlob('ws', 'image', image);
+    store.pushUpdate('ws', 'page', Uint8Array.of(1));
     await assert.rejects(store.flush(), quota);
-    for (let tick = 0; tick < 4; tick++) {
+    assert.deepEqual(writes, ['clocks,snapshots,updates', MEDIA_SCOPE]);
+
+    for (let byte = 2; byte <= 17; byte++) {
+      store.pushUpdate('ws', 'page', Uint8Array.of(byte));
+      if (byte === 9) store.putBlob('ws', 'icon', icon);
       await turn();
     }
-    assert.deepEqual(writes, ['blob']);
-
-    store.pushUpdate('ws-b', 'page', Uint8Array.of(9));
+    store.pushUpdate('ws2', 'page', Uint8Array.of(9));
     await turn();
+    assert.equal(
+      writes.length,
+      2,
+      'the paused workspace starts no transaction'
+    );
     const paused = await openDesktopStore(ids, { indexedDB });
-    assert.deepEqual(paused.docFrames('ws-b', 'page'), [Uint8Array.of(9)]);
-    assert.deepEqual(paused.docIds('ws-a'), []);
-    assert.deepEqual(paused.blobIds('ws-a'), []);
-    assert.deepEqual(writes, ['blob']);
+    assert.deepEqual(paused.docFrames('ws2', 'page'), [Uint8Array.of(9)]);
+    assert.deepEqual(paused.docIds('ws'), ['old']);
+    assert.deepEqual(paused.blobIds('ws'), []);
 
-    full = false;
-    if (recovery === 'pagehide') {
+    limit = Infinity;
+    if (recovery === 'deleteDoc') {
+      store.deleteDoc('ws', 'old');
+      for (let tick = 0; tick < 4; tick++) await turn();
+    } else if (recovery === 'retryBlobWrites') {
+      store.retryBlobWrites();
+      for (let tick = 0; tick < 4; tick++) await turn();
+    } else if (recovery === 'flush') {
+      await store.flush();
+    } else {
       const win = new EventTarget();
       win.document = new EventTarget();
       flushDesktopOnHide({ flush_web_desktop() {} }, store, win);
       win.dispatchEvent(new Event('pagehide'));
-    } else {
-      store.pushUpdate('ws-a', 'page', Uint8Array.of(2));
+      assert.equal(writes.length, 3, 'pagehide starts the transaction at once');
+      await store.flush();
     }
-    await turn();
-    assert.deepEqual(writes, ['blob', 'blob', 'doc']);
+    assert.deepEqual(writes.slice(2), [MEDIA_SCOPE]);
+    assert.equal(warnings.mock.callCount(), 1);
+    assert.equal(errors.mock.callCount(), 0);
 
-    store.putBlob('ws-a', source, second);
-    store.pushUpdate('ws-a', 'page', Uint8Array.of(3));
-    await turn();
-    assert.deepEqual(writes, ['blob', 'blob', 'doc']);
-    finishDocs();
-    await turn();
-
-    assert.deepEqual(writes, ['blob', 'blob', 'doc', 'blob', 'doc']);
     const cold = await openDesktopStore(ids, { indexedDB });
-    assert.deepEqual(cold.blobBytes('ws-a', source), second);
     assert.deepEqual(
-      cold.docFrames('ws-a', 'page'),
-      (recovery === 'new write' ? [1, 2, 3] : [1, 3]).map(n => Uint8Array.of(n))
+      cold.docFrames('ws', 'page'),
+      Array.from({ length: 17 }, (_, i) => Uint8Array.of(i + 1))
     );
+    assert.deepEqual(
+      cold.docIds('ws').sort(),
+      recovery === 'deleteDoc' ? ['page'] : ['old', 'page']
+    );
+    assert.deepEqual(cold.blobBytes('ws', 'image'), image);
+    assert.deepEqual(cold.blobBytes('ws', 'icon'), icon);
+    assert.deepEqual(cold.docFrames('ws2', 'page'), [Uint8Array.of(9)]);
   });
 }
 
-void test('desktop commits each workspace blob before its document and restores the latest bytes at cold mount', async t => {
+void test('a quota-blocked desktop workspace keeps only the newest bytes of a replaced image, so a flush under the same 1 MiB quota writes the image and all 9 updates', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const indexedDB = createMemoryIdbFactory();
+  const { store, quota, writes } = await openQuotaLimitedDesktop(
+    t,
+    indexedDB,
+    ['ws'],
+    'ws',
+    () => 1024 * 1024
+  );
+  store.putBlob('ws', 'k', new Uint8Array(8 * 1024 * 1024));
+  store.pushUpdate('ws', 'page', Uint8Array.of(1));
+  await assert.rejects(store.flush(), quota);
+  for (let byte = 2; byte <= 9; byte++) {
+    store.putBlob(
+      'ws',
+      'k',
+      byte === 9 ? Uint8Array.of(7) : new Uint8Array(1024 * 1024)
+    );
+    store.pushUpdate('ws', 'page', Uint8Array.of(byte));
+    await turn();
+  }
+  assert.equal(writes.length, 1);
+  await store.flush();
+  assert.deepEqual(writes, [MEDIA_SCOPE, MEDIA_SCOPE]);
+
+  const cold = await openDesktopStore(['ws'], { indexedDB });
+  assert.deepEqual(cold.blobBytes('ws', 'k'), Uint8Array.of(7));
+  assert.deepEqual(
+    cold.docFrames('ws', 'page'),
+    Array.from({ length: 9 }, (_, i) => Uint8Array.of(i + 1))
+  );
+});
+
+const crcTable = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+/** A valid RGB PNG of random pixels, which no codec can make smaller. */
+function incompressiblePng(side) {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    let crc = 0xffffffff;
+    for (const byte of body) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE((crc ^ 0xffffffff) >>> 0, body.length + 4);
+    return out;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(side, 0);
+  header.writeUInt32BE(side, 4);
+  header.set([8, 2, 0, 0, 0], 8);
+  const rows = randomFillSync(Buffer.alloc(side * (side * 3 + 1)));
+  for (let y = 0; y < side; y++) rows[y * (side * 3 + 1)] = 0;
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk('IHDR', header),
+      chunk('IDAT', deflateSync(rows)),
+      chunk('IEND', Buffer.alloc(0)),
+    ])
+  );
+}
+
+for (const outcome of ['commits', 'exceeds the quota']) {
+  void test(`six documents with incompressible PNG media restore all or none of their media and frames when their one transaction ${outcome}`, async t => {
+    t.mock.method(console, 'warn', () => {});
+    const indexedDB = createMemoryIdbFactory();
+    const full = outcome !== 'commits';
+    const { store, quota, writes } = await openQuotaLimitedDesktop(
+      t,
+      indexedDB,
+      ['ws'],
+      'ws',
+      () => (full ? 0 : Infinity)
+    );
+    const docs = Array.from({ length: 6 }, (_, i) => ({
+      docId: `page-${i}`,
+      blobId: `image-${i}`,
+      png: incompressiblePng(203),
+    }));
+    for (const { docId, blobId, png } of docs) {
+      assert.ok(png.byteLength >= 123_218, `${png.byteLength} bytes`);
+      assert.ok(deflateSync(png).byteLength >= png.byteLength);
+      store.putBlob('ws', blobId, png);
+      store.pushUpdate('ws', docId, Uint8Array.of(1));
+    }
+    if (full) await assert.rejects(store.flush(), quota);
+    else await store.flush();
+    assert.deepEqual(writes, [MEDIA_SCOPE]);
+
+    const cold = await openDesktopStore(['ws'], { indexedDB });
+    const restored = docs.filter(
+      ({ docId, blobId, png }) =>
+        cold.docFrames('ws', docId).length === 1 &&
+        Buffer.from(png).equals(cold.blobBytes('ws', blobId) ?? Buffer.alloc(0))
+    );
+    t.diagnostic(
+      `Restored ${restored.length}/6 documents with ${docs[0].png.byteLength} B PNG media`
+    );
+    assert.equal(restored.length, full ? 0 : 6);
+    assert.equal(cold.blobIds('ws').length, full ? 0 : 6);
+  });
+}
+
+void test('a cold desktop store reads the media of each workspace with documents in one transaction, skips the media of an empty workspace, and releases it', async t => {
+  const indexedDB = createMemoryIdbFactory();
+  const ids = ['full', 'empty'];
+  const seed = await openDesktopStore(ids, { indexedDB });
+  seed.putBlob('full', 'a', Uint8Array.of(1));
+  seed.putBlob('full', 'b', Uint8Array.of(2));
+  seed.pushUpdate('full', 'page', Uint8Array.of(3));
+  seed.putBlob('empty', 'orphan', Uint8Array.of(4));
+  seed.pushUpdate('empty', 'page', Uint8Array.of(5));
+  seed.deleteDoc('empty', 'page');
+  await seed.flush();
+
+  const reads = new Map();
+  const dbs = new Map();
+  for (const id of ids) {
+    const db = await openWorkspaceIdb(
+      { flavour: 'local', type: 'workspace', id },
+      { indexedDB }
+    );
+    t.after(() => db.close());
+    const transaction = db.transaction.bind(db);
+    reads.set(id, 0);
+    t.mock.method(db, 'transaction', (stores, mode) => {
+      if ([stores].flat().includes('blobs')) reads.set(id, reads.get(id) + 1);
+      return transaction(stores, mode);
+    });
+    dbs.set(`local:workspace:${id}`, db);
+  }
+  const cold = await openDesktopStore(ids, {
+    indexedDB: {
+      open(name) {
+        const req = { result: dbs.get(name) };
+        assert.ok(req.result, name);
+        queueMicrotask(() => req.onsuccess());
+        return req;
+      },
+    },
+  });
+  assert.deepEqual(Object.fromEntries(reads), { full: 1, empty: 0 });
+  assert.deepEqual(cold.blobIds('full'), ['a', 'b']);
+  assert.deepEqual(cold.blobBytes('full', 'b'), Uint8Array.of(2));
+  assert.deepEqual(cold.blobIds('empty'), []);
+
+  cold.releaseInitialFrames();
+  assert.deepEqual(cold.blobIds('full'), []);
+  assert.equal(cold.blobBytes('full', 'a'), undefined);
+  assert.deepEqual(cold.docIds('full'), []);
+});
+
+void test('desktop commits each workspace blob with its document in one transaction and restores the latest bytes at cold mount', async t => {
   const indexedDB = createMemoryIdbFactory();
   const ids = ['ws-a', 'ws-b', 'ws-empty'];
   const openStore = workspaceIds =>
@@ -659,8 +863,9 @@ void test('desktop commits each workspace blob before its document and restores 
     { indexedDB }
   );
   const errors = t.mock.method(console, 'error', () => {});
+  const warnings = t.mock.method(console, 'warn', () => {});
   const transaction = db.transaction.bind(db);
-  const failure = new Error('blob transaction aborted');
+  const failure = new DOMException('Storage is full', 'QuotaExceededError');
   const env = {
     indexedDB: {
       open(name, version) {
@@ -699,7 +904,8 @@ void test('desktop commits each workspace blob before its document and restores 
   flushDesktopOnHide({ flush_web_desktop() {} }, store, win);
   win.dispatchEvent(new Event('pagehide'));
   await store.flush();
-  assert.equal(errors.mock.callCount(), 1);
+  assert.equal(errors.mock.callCount(), 0);
+  assert.equal(warnings.mock.callCount(), 1);
 
   for (const [id, bytes] of [
     ['ws-a', mediaPng],

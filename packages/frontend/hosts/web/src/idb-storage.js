@@ -506,6 +506,8 @@ function bytesEqual(a, b) {
  *   now?: () => number,
  *   mergeUpdates?: (updates: Uint8Array[]) => Uint8Array | Promise<Uint8Array>,
  *   readonlyMode?: boolean,
+ *   setTimeout?: typeof globalThis.setTimeout,
+ *   clearTimeout?: typeof globalThis.clearTimeout,
  *   onDocWriteFailure?: (error: Error) => void,
  * }} options
  */
@@ -547,7 +549,7 @@ export function createIdbWorkspaceStorage(options) {
     knownClockMs.set(docId, Math.max(knownClockMs.get(docId) ?? 0, ms));
   const setTimer = options.setTimeout ?? globalThis.setTimeout;
   const clearTimer = options.clearTimeout ?? globalThis.clearTimeout;
-  /** @typedef {{ docId: string, bin: Uint8Array } | { docId: string, delete: true }} DocOp */
+  /** @typedef {{ docId: string, bin: Uint8Array } | { docId: string, delete: true } | { blobKey: string, data: Uint8Array }} DocOp */
   /**
    * `writeDocOpsNow` transactions from the oldest one that has not settled,
    * in issue order.
@@ -563,7 +565,6 @@ export function createIdbWorkspaceStorage(options) {
   let delayRetry = false;
   /** @type {Error | null} */
   let quotaError = null;
-  let quotaRetryAfter = 0;
 
   /** @param {MessageEvent} event */
   function handleChannelMessage(event) {
@@ -697,7 +698,6 @@ export function createIdbWorkspaceStorage(options) {
     retryState = 'idle';
     delayRetry = false;
     quotaError = null;
-    quotaRetryAfter = 0;
     const error = versionError || new Error('IndexedDB storage was closed');
     for (const write of docWrites.splice(0)) {
       for (const { reject } of write.results) reject(error);
@@ -849,7 +849,8 @@ export function createIdbWorkspaceStorage(options) {
 
   /**
    * Applies `ops` in order in one `readwrite` transaction over `updates`,
-   * `snapshots`, and `clocks` that issues every request and commits within
+   * `snapshots`, and `clocks` (and `blobs` and `blobData` when `ops` put a
+   * blob) that issues every request and commits within
    * this call, so the write completes even when the page unloads right after
    * it. A request issued from a request callback does not run once the page
    * unloads, and a transaction that waits for one holds back every later
@@ -862,24 +863,27 @@ export function createIdbWorkspaceStorage(options) {
    * other connections post to the `BroadcastChannel` after their writes
    * commit. The clock of the document moves to that time, and the object
    * posts it. A delete removes the stored updates, snapshot, and clock of its
-   * document.
+   * document. A blob op stores the blob record and its bytes, so a blob and
+   * the document updates that refer to it commit or roll back together.
    *
    * When the transaction fails (for example, another connection wrote the
    * same time for a document first), the object waits until its later
    * `writeDocOpsNow` transactions settle, reads the newest stored time of
    * each document again, and writes the ops again. A committed delete
-   * supersedes older failed ops for that document. A failed delete retries
+   * supersedes older failed ops for that document, and a later blob op
+   * supersedes older failed ops for that blob. A failed delete retries
    * with the updates that committed after it. After a second failure in a
    * row the object waits `WRITE_RETRY_MS` before each new attempt. It
    * stops after `close()` or a version change. When the quota is exceeded,
-   * it keeps the ops. If a replay from a new update also exceeds the quota,
-   * another automatic replay waits for as many new ops as it just attempted.
-   * A delete or explicit retry can start a replay at once.
+   * it keeps the ops and the ops of each later call in call order, and
+   * starts no transaction until a call with a delete or an explicit retry
+   * (`retryPausedWrites`) writes all of them in one transaction.
    *
    * @param {DocOp[]} ops
-   * @returns {Promise<void>} Resolves when the ops commit or a later delete
-   * supersedes them. Rejects if storage runs out of space or the connection
-   * closes before it can confirm the write.
+   * @returns {Promise<void>} Resolves when each op or its replacement commits.
+   * Rejects if storage runs out of space, at once while the
+   * object keeps ops after a quota failure, or if the connection closes
+   * before it can confirm the write.
    */
   function writeDocOpsNow(ops) {
     if (readonlyMode) {
@@ -892,14 +896,13 @@ export function createIdbWorkspaceStorage(options) {
       const results = [{ resolve, reject }];
       if (retryState === 'paused') {
         if (ops.length && !ops.some(op => 'delete' in op)) {
-          quotaRetryAfter -= ops.length;
-          if (quotaRetryAfter > 0) {
-            docWrites.push({ ops, state: 'failed', results: [] });
-            reject(quotaError);
-            return;
-          }
+          docWrites.push({ ops, state: 'failed', results: [] });
+          if (ops.some(op => 'blobKey' in op)) dropStaleBlobs();
+          reject(quotaError);
+          return;
         }
         docWrites.push({ ops, state: 'queued', results });
+        if (ops.some(op => 'blobKey' in op)) dropStaleBlobs();
         settleDocWrites();
       } else {
         issueDocWrite(ops, results);
@@ -915,13 +918,13 @@ export function createIdbWorkspaceStorage(options) {
   /**
    * @param {DocOp[]} ops
    * @param {WriteResult[]} results
-   * @param {boolean} [autoQuotaReplay]
    */
-  function issueDocWrite(ops, results, autoQuotaReplay = false) {
+  function issueDocWrite(ops, results) {
     const gen = openGen;
     /** @type {DocWrite} */
     const write = { ops, state: 'pending', results };
     docWrites.push(write);
+    if (ops.some(op => 'blobKey' in op)) dropStaleBlobs();
     /** @type {Map<string, number>} */
     const written = new Map();
     /** @type {Promise<void>} */
@@ -949,7 +952,6 @@ export function createIdbWorkspaceStorage(options) {
       error => {
         if (gen !== openGen) return;
         write.state = 'failed';
-        options.onDocWriteFailure?.(error);
         if (error?.name === 'QuotaExceededError') {
           if (retryTimer !== null) {
             clearTimer(retryTimer);
@@ -963,7 +965,6 @@ export function createIdbWorkspaceStorage(options) {
             );
           }
           quotaError = error;
-          if (autoQuotaReplay) quotaRetryAfter = ops.length;
           for (const failed of docWrites) {
             if (failed.state !== 'failed') continue;
             for (const { reject } of failed.results.splice(0)) reject(error);
@@ -974,9 +975,86 @@ export function createIdbWorkspaceStorage(options) {
             for (const { reject } of write.results.splice(0)) reject(error);
           }
         }
+        if (ops.some(op => 'blobKey' in op)) dropStaleBlobs();
+        options.onDocWriteFailure?.(error);
         settleDocWrites();
       }
     );
+  }
+
+  /**
+   * Removes from each failed write the blob ops that a later write puts
+   * again. Release the old bytes at once and wait for the replacements to
+   * commit before confirming the write.
+   */
+  function dropStaleBlobs() {
+    /** @type {Map<string, DocWrite>} */
+    const later = new Map();
+    for (let i = docWrites.length - 1; i >= 0; i -= 1) {
+      const write = docWrites[i];
+      if (write.state === 'failed' && later.size) {
+        /** @type {Set<DocWrite>} */
+        const owners = new Set();
+        const ops = write.ops.filter(op => {
+          const owner = 'blobKey' in op ? later.get(op.blobKey) : undefined;
+          if (!owner) return true;
+          if (owner.state !== 'committed') owners.add(owner);
+          return false;
+        });
+        if (ops.length < write.ops.length) {
+          write.ops = ops;
+          // A partial replacement still needs the ops that remain here.
+          if (ops.length) owners.add(write);
+          else write.state = 'committed';
+          followBlobReplacements(write.results.splice(0), owners);
+        }
+      }
+      for (const op of write.ops) {
+        if ('blobKey' in op && !later.has(op.blobKey)) {
+          later.set(op.blobKey, write);
+        }
+      }
+    }
+  }
+
+  /**
+   * @param {WriteResult[]} results
+   * @param {Set<DocWrite>} owners
+   */
+  function followBlobReplacements(results, owners) {
+    if (!results.length) return;
+    if (!owners.size) {
+      for (const { resolve } of results) resolve();
+      return;
+    }
+    if (retryState === 'paused' && quotaError) {
+      for (const owner of owners) {
+        if (owner.state !== 'failed') continue;
+        for (const { reject } of results) reject(quotaError);
+        return;
+      }
+    }
+    if (owners.size === 1) {
+      for (const owner of owners) owner.results.push(...results);
+      return;
+    }
+    let remaining = owners.size;
+    const result = {
+      resolve() {
+        if (remaining <= 0) return;
+        remaining -= 1;
+        if (remaining === 0) {
+          for (const { resolve } of results) resolve();
+        }
+      },
+      /** @param {Error} error */
+      reject(error) {
+        if (remaining <= 0) return;
+        remaining = 0;
+        for (const { reject } of results) reject(error);
+      },
+    };
+    for (const owner of owners) owner.results.push(result);
   }
 
   /** @param {DocWrite} committed */
@@ -990,7 +1068,9 @@ export function createIdbWorkspaceStorage(options) {
     for (let i = 0; i < index; i += 1) {
       const write = docWrites[i];
       if (write.state !== 'failed') continue;
-      write.ops = write.ops.filter(op => !deleted.has(op.docId));
+      write.ops = write.ops.filter(
+        op => 'blobKey' in op || !deleted.has(op.docId)
+      );
       if (!write.ops.length) {
         write.state = 'committed';
         for (const { resolve } of write.results) resolve();
@@ -1007,11 +1087,24 @@ export function createIdbWorkspaceStorage(options) {
     if (!db) {
       throw new Error('IndexedDB storage is not open');
     }
-    const tx = db.transaction(['updates', 'snapshots', 'clocks'], 'readwrite');
+    const stores = ['updates', 'snapshots', 'clocks'];
+    if (ops.some(op => 'blobKey' in op)) stores.push('blobs', 'blobData');
+    const tx = db.transaction(stores, 'readwrite');
     const updatesStore = tx.objectStore('updates');
     const snapshotsStore = tx.objectStore('snapshots');
     const clocksStore = tx.objectStore('clocks');
     for (const op of ops) {
+      if ('blobKey' in op) {
+        tx.objectStore('blobs').put({
+          key: op.blobKey,
+          mime: 'application/octet-stream',
+          size: op.data.byteLength,
+          createdAt: new Date(now()),
+          deletedAt: null,
+        });
+        tx.objectStore('blobData').put({ key: op.blobKey, data: op.data });
+        continue;
+      }
       if ('delete' in op) {
         updatesStore.delete(docKeys(op.docId));
         snapshotsStore.delete(op.docId);
@@ -1090,7 +1183,6 @@ export function createIdbWorkspaceStorage(options) {
       retryState = 'idle';
       delayRetry = false;
       quotaError = null;
-      quotaRetryAfter = 0;
       return;
     }
     if (
@@ -1100,15 +1192,10 @@ export function createIdbWorkspaceStorage(options) {
       return;
     }
     if (retryState === 'paused') {
-      const queued = docWrites.filter(write => write.state === 'queued');
-      if (queued.length) {
-        const forceReplay = queued.some(
-          ({ ops }) => !ops.length || ops.some(op => 'delete' in op)
-        );
-        quotaRetryAfter = 0;
+      if (docWrites.some(write => write.state === 'queued')) {
         retryState = 'idle';
         delayRetry = false;
-        rewrite(!forceReplay);
+        rewrite();
       }
       return;
     }
@@ -1134,7 +1221,9 @@ export function createIdbWorkspaceStorage(options) {
     const docIds = new Set(
       docWrites
         .filter(write => write.state === 'failed')
-        .flatMap(write => write.ops.map(op => op.docId))
+        .flatMap(write =>
+          write.ops.flatMap(op => ('docId' in op ? [op.docId] : []))
+        )
     );
     void readStoredTimes(docIds).then(
       () => {
@@ -1153,10 +1242,10 @@ export function createIdbWorkspaceStorage(options) {
   }
 
   /**
-   * Writes the failed ops again, with the updates after each failed delete.
-   * @param {boolean} [autoQuotaReplay]
+   * Writes the failed ops again, with the updates after each failed delete
+   * and only the newest op of each blob.
    */
-  function rewrite(autoQuotaReplay = false) {
+  function rewrite() {
     const superseded = new Set(
       docWrites
         .filter(write => write.state === 'queued')
@@ -1171,17 +1260,33 @@ export function createIdbWorkspaceStorage(options) {
       if (write.state !== 'committed') {
         results.push(...write.results);
         for (const op of write.ops) {
-          if (write.state === 'failed' && superseded.has(op.docId)) continue;
+          if (
+            write.state === 'failed' &&
+            'docId' in op &&
+            superseded.has(op.docId)
+          ) {
+            continue;
+          }
           if ('delete' in op) deleted.add(op.docId);
           ops.push(op);
         }
       } else {
         ops.push(
-          ...write.ops.filter(op => !('delete' in op) && deleted.has(op.docId))
+          ...write.ops.filter(op => 'bin' in op && deleted.has(op.docId))
         );
       }
     }
-    issueDocWrite(ops, results, autoQuotaReplay);
+    /** @type {Map<string, number>} */
+    const newest = new Map();
+    ops.forEach((op, index) => {
+      if ('blobKey' in op) newest.set(op.blobKey, index);
+    });
+    issueDocWrite(
+      ops.filter(
+        (op, index) => !('blobKey' in op) || newest.get(op.blobKey) === index
+      ),
+      results
+    );
   }
 
   /**
@@ -1602,12 +1707,11 @@ export function createIdbWorkspaceStorage(options) {
         bytesEqual(currentSnapshot?.bin, source.snapshot ?? undefined) &&
         updatesUnchanged
       ) {
-        const updatedAt = new Date(
-          source.updateTimes.reduce(
-            (ms, createdAt) => Math.max(ms, toDate(createdAt).getTime()),
-            snapshotMs ?? 0
-          )
-        );
+        let updatedAtMs = snapshotMs ?? 0;
+        for (const createdAt of source.updateTimes) {
+          updatedAtMs = Math.max(updatedAtMs, toDate(createdAt).getTime());
+        }
+        const updatedAt = new Date(updatedAtMs);
         await requestToPromise(
           snapshotsStore.put({
             docId,
@@ -1846,6 +1950,30 @@ export function createIdbWorkspaceStorage(options) {
   }
 
   /**
+   * Reads the bytes of every blob that is not deleted in one transaction.
+   *
+   * @returns {Promise<Map<string, Uint8Array>>}
+   */
+  async function getAllBlobsRaw() {
+    const conn = await openIfExists();
+    const blobs = new Map();
+    if (!conn) return blobs;
+    const tx = conn.transaction(['blobs', 'blobData'], 'readonly');
+    const [metas, payloads] = await Promise.all([
+      requestToPromise(tx.objectStore('blobs').getAll()),
+      requestToPromise(tx.objectStore('blobData').getAll()),
+      transactionDone(tx),
+    ]);
+    const live = new Set(
+      metas.filter(meta => !meta.deletedAt).map(meta => meta.key)
+    );
+    for (const { key, data } of payloads) {
+      if (live.has(key) && data) blobs.set(key, data);
+    }
+    return blobs;
+  }
+
+  /**
    * @param {{ key: string, mime: string, data: Uint8Array }} blob
    */
   async function setBlob(blob) {
@@ -2018,6 +2146,7 @@ export function createIdbWorkspaceStorage(options) {
     setPeerPushedClock: (peer, clock) =>
       setPeerField(peer, clock, 'pushedClock'),
     getBlob,
+    getAllBlobsRaw,
     setBlob,
     getBlobUploadedAt,
     setBlobUploadedAt,

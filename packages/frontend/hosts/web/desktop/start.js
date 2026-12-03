@@ -17,28 +17,19 @@ async function fetchFont(url) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
-/** @param {IDBDatabase} db */
-function readBlobKeys(db) {
-  return new Promise((resolve, reject) => {
-    const request = db
-      .transaction('blobs', 'readonly')
-      .objectStore('blobs')
-      .getAllKeys();
-    request.onsuccess = () => resolve(request.result.map(String));
-    request.onerror = () => reject(request.error);
-  });
-}
-
 /**
  * Opens the IndexedDB document store of each desktop workspace and reads every
- * stored update frame. Returns `null` when the browser gives no IndexedDB, so
- * the desktop runs in memory only.
+ * stored update frame, and the stored media of each workspace that holds a
+ * document. Returns `null` when the browser gives no IndexedDB, so the desktop
+ * runs in memory only.
  *
- * The updates and deletions of each workspace go to IndexedDB in call order.
- * The changes queued in one task go in one transaction per workspace that
- * issues every request at once (`writeDocOpsNow`), so a `flush()` from a
- * `pagehide` handler can commit while the page unloads. A flush also retries
- * writes that paused after a quota failure.
+ * The media, updates, and deletions queued in one task go to IndexedDB in one
+ * transaction per workspace that issues every request at once
+ * (`writeDocOpsNow`), so media and the document updates that refer to it
+ * commit or roll back together, and a `flush()` from a `pagehide` handler can
+ * commit while the page unloads. After a quota failure, a workspace keeps its
+ * changes in call order and starts no transaction until a deletion, a
+ * `retryBlobWrites()`, or a `flush()` writes all of them in one transaction.
  *
  * @param {string[]} workspaceIds
  * @param {{ indexedDB?: IDBFactory, location?: Location, history?: History }} [env]
@@ -64,14 +55,14 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
         onDocWriteFailure: () => markSeeded(),
       });
       storages.set(id, storage);
-      const db = await storage.open();
-      frames.set(id, await storage.getAllDocsRaw());
-      const blobs = new Map();
-      for (const key of await readBlobKeys(db)) {
-        const blob = await storage.getBlob(key);
-        if (blob) blobs.set(key, blob.data);
-      }
-      initialBlobs.set(id, blobs);
+      await storage.open();
+      const docs = await storage.getAllDocsRaw();
+      frames.set(id, docs);
+      // No document of an empty workspace refers to the stored media.
+      initialBlobs.set(
+        id,
+        docs.size ? await storage.getAllBlobsRaw() : new Map()
+      );
     }
   } catch (error) {
     console.error('AFFiNE Desktop keeps this session in memory only', error);
@@ -80,16 +71,13 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
   }
 
   /** @typedef {{ docId: string, bin: Uint8Array } | { docId: string, delete: true }} DocOp */
-  /** Changes of each workspace that no transaction carries yet, in call order. */
+  /** Document changes of each workspace that no transaction carries yet, in call order. */
   /** @type {Map<string, DocOp[]>} */
   const queued = new Map();
+  /** Media of each workspace that no transaction carries yet, newest bytes only. */
   /** @type {Map<string, Map<string, Uint8Array>>} */
   const pendingBlobs = new Map();
-  /** @type {Set<string>} */
-  const savingBlobs = new Set();
-  /** @type {Set<string>} */
-  const pausedBlobWorkspaces = new Set();
-  /** Workspaces with new writes since their last save started. */
+  /** Workspaces with changes since their last write started. */
   /** @type {Set<string>} */
   const ready = new Set();
   /** @type {Set<Promise<void>>} */
@@ -122,8 +110,7 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     });
   };
 
-  const wake = id => {
-    pausedBlobWorkspaces.delete(id);
+  const changed = id => {
     ready.add(id);
     scheduleFlush();
   };
@@ -132,71 +119,41 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     const ops = queued.get(workspaceId) ?? [];
     ops.push(op);
     queued.set(workspaceId, ops);
-    wake(workspaceId);
+    changed(workspaceId);
   };
 
-  const writeDocs = (storage, id) => {
-    const ops = queued.get(id);
-    queued.delete(id);
-    return ops ? storage.writeDocOpsNow(ops) : storage.retryPausedWrites();
-  };
-
-  // Commit the blobs before starting any queued document writes in their workspace.
-  // Keep failed entries and newer bytes that arrived during an earlier transaction.
-  const writeBlobs = async (storage, id, blobs) => {
-    try {
-      while (blobs.size) {
-        const results = await Promise.allSettled(
-          [...blobs].map(async ([key, data]) => {
-            await storage.setBlob({
-              key,
-              data,
-              mime: 'application/octet-stream',
-            });
-            if (blobs.get(key) === data) blobs.delete(key);
-          })
-        );
-        for (const result of results) {
-          if (result.status === 'rejected') {
-            if (
-              result.reason?.name === 'QuotaExceededError' ||
-              !ready.has(id)
-            ) {
-              pausedBlobWorkspaces.add(id);
-            }
-            throw result.reason;
-          }
-        }
-      }
-      pendingBlobs.delete(id);
-      ready.delete(id);
-      await writeDocs(storage, id);
-    } finally {
-      savingBlobs.delete(id);
-      if (ready.has(id) && !pausedBlobWorkspaces.has(id)) scheduleFlush();
-    }
-  };
-
-  const writeWorkspaces = ids => {
+  /**
+   * Starts one transaction per workspace with its queued media and document
+   * changes. With `retry`, it also writes the changes that a workspace keeps
+   * after a quota failure, in the same transaction.
+   *
+   * @param {Iterable<string>} ids
+   * @param {boolean} [retry]
+   */
+  const writeWorkspaces = (ids, retry = false) => {
     for (const id of ids) {
-      if (savingBlobs.has(id) || pausedBlobWorkspaces.has(id)) continue;
       ready.delete(id);
+      const ops = [
+        ...[...(pendingBlobs.get(id) ?? [])].map(([blobKey, data]) => ({
+          blobKey,
+          data,
+        })),
+        ...(queued.get(id) ?? []),
+      ];
+      pendingBlobs.delete(id);
+      queued.delete(id);
       const storage = storages.get(id);
       if (!storage) {
-        queued.delete(id);
-        pendingBlobs.delete(id);
         writeFailed(new Error(`Unknown desktop workspace ${id}`));
         continue;
       }
-      const blobs = pendingBlobs.get(id);
       let write;
       try {
-        if (blobs) {
-          write = writeBlobs(storage, id, blobs);
-          savingBlobs.add(id);
-        } else {
-          write = writeDocs(storage, id);
-        }
+        const sent = ops.length ? storage.writeDocOpsNow(ops) : null;
+        const replay = retry ? storage.retryPausedWrites() : null;
+        // A paused workspace keeps `sent` for the replay and rejects it at once.
+        if (replay && sent) void sent.catch(() => {});
+        write = replay ?? sent;
       } catch (error) {
         write = Promise.reject(error);
       }
@@ -215,8 +172,7 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     flushes.add(writes);
     const flushed = (async () => {
       try {
-        pausedBlobWorkspaces.clear();
-        writeWorkspaces(new Set([...storages.keys(), ...ready]));
+        writeWorkspaces(new Set([...storages.keys(), ...ready]), true);
         while (writes.size) {
           const batch = [...writes];
           writes.clear();
@@ -246,10 +202,10 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
       const blobs = pendingBlobs.get(workspaceId) ?? new Map();
       blobs.set(blobId, bytes);
       pendingBlobs.set(workspaceId, blobs);
-      wake(workspaceId);
+      changed(workspaceId);
     },
     retryBlobWrites() {
-      if (pendingBlobs.size) void flush();
+      void flush();
     },
     pushUpdate(workspaceId, docId, bin) {
       enqueue(workspaceId, { docId, bin });
