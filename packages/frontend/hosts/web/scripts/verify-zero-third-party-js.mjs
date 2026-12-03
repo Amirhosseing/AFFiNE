@@ -8,12 +8,17 @@
  * strict iframe sandbox rules.
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_WEB_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const DEFAULT_HOSTS_ROOT = resolve(DEFAULT_WEB_ROOT, '..');
+const PREVIEW_BRIDGE = new URL(
+  '../../../../../blocksuite/crates/playground/web/preview-workers.js',
+  import.meta.url
+);
 const TURNSTILE_ALLOWLIST_URL =
   'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
 
@@ -99,9 +104,11 @@ export function verifyZeroThirdPartyJs(options = {}) {
     }
   }
 
-  // 2. Scan src/**/*.js (and any staged .js files) for bare imports and external script injection.
+  // 2. Scan source modules and staged JS for imports and external scripts.
   const srcDir = join(webRoot, 'src');
   const jsFiles = walkTree(srcDir).files.filter(f => f.endsWith('.js'));
+  const desktopBootPath = join(webRoot, 'desktop/boot.js');
+  if (existsSync(desktopBootPath)) jsFiles.push(desktopBootPath);
   if (stageDir && existsSync(stageDir)) {
     for (const file of walkTree(stageDir).files) {
       if (file.endsWith('.js') || file.endsWith('.mjs')) {
@@ -135,7 +142,16 @@ export function verifyZeroThirdPartyJs(options = {}) {
 
     for (const match of code.matchAll(dynamicImportRe)) {
       const specifier = match[1];
-      if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
+      const isDesktopWasm =
+        ((rel === 'desktop/boot.js' || stageRel === 'desktop/boot.js') &&
+          specifier === '/pkg/affine_desktop.js') ||
+        (/^desktop\/boot\.[a-f0-9]{12}\.js$/.test(stageRel) &&
+          /^\/pkg\/desktop\/affine_desktop\.[a-f0-9]{12}\.js$/.test(specifier));
+      if (
+        !isDesktopWasm &&
+        !specifier.startsWith('./') &&
+        !specifier.startsWith('../')
+      ) {
         violations.push(
           `${rel}: bare or external dynamic import "${specifier}" is forbidden`
         );
@@ -184,7 +200,8 @@ export function verifyZeroThirdPartyJs(options = {}) {
   }
   const externalScriptTagRe =
     /<script\b[^>]*\bsrc\s*=\s*['"]https?:\/\/[^'"]+['"][^>]*>/gi;
-  for (const root of htmlRoots) {
+  for (const root of htmlRoots.flatMap(root => [root, join(root, 'desktop')])) {
+    if (!existsSync(root)) continue;
     for (const entry of readdirSync(root, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.html')) {
         continue;
@@ -200,36 +217,79 @@ export function verifyZeroThirdPartyJs(options = {}) {
     }
   }
 
-  // 4. Verify index.html CSP script-src and permanent visual DOM allowlist.
-  const indexHtmlPath = join(webRoot, 'index.html');
-  if (!existsSync(indexHtmlPath)) {
-    violations.push('Missing index.html');
+  // 4. Verify script policies and the mobile visual DOM allowlist.
+  const allowedScriptTokens = new Set(["'self'", "'wasm-unsafe-eval'"]);
+  // The blob preview inherits the host CSP. Hash the literal script body.
+  const bridge = readFileSync(PREVIEW_BRIDGE, 'utf8').match(
+    /^\s*const EMBED_WHEEL_BRIDGE =\s*"<script>([^"\\\r\n]+)<\/script>";$/m
+  );
+  let wheelHash;
+  if (bridge) {
+    wheelHash = `'sha256-${createHash('sha256').update(bridge[1], 'utf8').digest('base64')}'`;
+    allowedScriptTokens.add(wheelHash);
   } else {
-    const indexHtml = readFileSync(indexHtmlPath, 'utf8');
-    const cspMatch = indexHtml.match(
+    violations.push(
+      'preview-workers.js: missing the literal EMBED_WHEEL_BRIDGE script'
+    );
+  }
+  for (const page of ['index.html', 'desktop/index.html']) {
+    const file = join(webRoot, page);
+    if (!existsSync(file)) {
+      if (page === 'index.html' || webRoot === DEFAULT_WEB_ROOT) {
+        violations.push(`Missing ${page}`);
+      }
+      continue;
+    }
+
+    const html = readFileSync(file, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+    const cspMatch = html.match(
       /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i
     );
     if (!cspMatch) {
-      violations.push('index.html: missing Content-Security-Policy meta tag');
+      violations.push(`${page}: missing Content-Security-Policy meta tag`);
     } else {
-      const csp = cspMatch[1];
-      const scriptSrcMatch = csp.match(/script-src\s+([^;]+)/i);
+      const scriptSrcMatch = cspMatch[1].match(
+        /(?:^|;)\s*script-src\s+([^;]+)/i
+      );
       if (!scriptSrcMatch) {
-        violations.push('index.html: CSP missing script-src directive');
+        violations.push(`${page}: CSP missing script-src directive`);
       } else {
         const tokens = scriptSrcMatch[1].trim().split(/\s+/);
-        const allowedScriptTokens = new Set(["'self'", "'wasm-unsafe-eval'"]);
+        if (wheelHash && !tokens.includes(wheelHash)) {
+          violations.push(
+            `${page}: CSP script-src must include ${wheelHash} for EMBED_WHEEL_BRIDGE`
+          );
+        }
         for (const token of tokens) {
           if (!allowedScriptTokens.has(token)) {
             violations.push(
-              `index.html: forbidden CSP script-src token "${token}"`
+              `${page}: forbidden CSP script-src token "${token}"`
             );
           }
         }
       }
+      if (/(?:^|;)\s*script-src-(?:elem|attr)(?:\s|;|$)/i.test(cspMatch[1])) {
+        violations.push(`${page}: CSP must use script-src for all scripts`);
+      }
     }
 
-    const bodyMatch = indexHtml.match(/<body>([\s\S]*?)<\/body>/i);
+    for (const [, attrs, content] of html.matchAll(
+      /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi
+    )) {
+      const isJson =
+        /\stype\s*=\s*(?:"application\/json"|'application\/json'|application\/json)(?=\s|$)/i.test(
+          attrs
+        );
+      const hasSource = /\ssrc\s*=\s*(?:"[^"]+"|'[^']+'|[^\s"'=<>`]+)/i.test(
+        attrs
+      );
+      if (!isJson && (!hasSource || content.trim())) {
+        violations.push(`${page}: inline executable script is forbidden`);
+      }
+    }
+    if (page === 'desktop/index.html') continue;
+
+    const bodyMatch = html.match(/<body>([\s\S]*?)<\/body>/i);
     if (!bodyMatch) {
       violations.push('index.html: missing <body>');
     } else {

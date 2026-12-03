@@ -20,6 +20,8 @@
  *      did, so both seed the workspace. With `navigator.locks`, the second tab reads the
  *      store that the first tab seeded. In both cases a third tab that opens after them
  *      shows the sidebar (document, collection, and tag counts) and the page of one seed.
+ *   7. A click activates a sandboxed HTML preview. A wheel event over the preview
+ *      reaches the canvas and returns pointer hits to it under the desktop CSP.
  *
  * Use `--cpu-rate` to slow the browser tab that creates and reloads the documents.
  *
@@ -77,7 +79,7 @@ const LAST_WORDS = 'typed right before reload';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
   '.wasm': 'application/wasm',
   '.ttf': 'font/ttf',
 };
@@ -231,6 +233,7 @@ async function connect(debugPort) {
   let nextId = 1;
   const pending = new Map();
   const errors = [];
+  const cspIssues = [];
   /** @type {(() => void) | null} */
   let onLoad = null;
   ws.addEventListener('message', ev => {
@@ -250,6 +253,10 @@ async function connect(debugPort) {
       const text = msg.params.args.map(a => a.value ?? a.description).join(' ');
       if (msg.params.type === 'error') errors.push(text);
       else console.log(`[page console.${msg.params.type}] ${text}`);
+    } else if (msg.method === 'Audits.issueAdded') {
+      const details =
+        msg.params.issue.details.contentSecurityPolicyIssueDetails;
+      if (details) cspIssues.push(details);
     }
   });
   const send = (method, params = {}) =>
@@ -303,6 +310,7 @@ async function connect(debugPort) {
   };
   await send('Page.enable');
   await send('Runtime.enable');
+  await send('Audits.enable');
   await send('Emulation.setDeviceMetricsOverride', {
     width: WIDTH,
     height: HEIGHT,
@@ -318,7 +326,7 @@ async function connect(debugPort) {
     await send(method, params);
     await loaded;
   };
-  return { ws, send, load, evaluate, shot, click, key, errors };
+  return { ws, send, load, evaluate, shot, click, key, errors, cspIssues };
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -499,6 +507,66 @@ async function createPage(page, workspaceId, title, body) {
   return docId;
 }
 
+/** @param {Awaited<ReturnType<typeof connect>>} page */
+async function checkHtmlPreviewWheel(page) {
+  const x = 920;
+  const y = 440;
+  await page.evaluate(`(() => {
+    const canvas = document.querySelector('canvas');
+    const state = window.previewWheelTest = { loaded: false, wheels: [], violations: [] };
+    document.addEventListener('securitypolicyviolation', event => {
+      state.violations.push(event.violatedDirective);
+    });
+    canvas.addEventListener('wheel', event => {
+      state.wheels.push({
+        deltaY: event.deltaY, x: event.clientX, y: event.clientY,
+        isTrusted: event.isTrusted,
+      });
+    });
+    window.__playgroundPreview.mountHtmlEmbed(
+      'wheel-test', '<!doctype html><p>Static HTML preview</p>',
+      { x: ${x - 100}, y: ${y - 60}, w: 200, h: 120 }
+    );
+    document.querySelector('#embed-layer iframe').addEventListener('load', () => {
+      state.loaded = true;
+    }, { once: true });
+  })()`);
+  await waitFor('the HTML preview to load', () =>
+    page.evaluate('window.previewWheelTest.loaded')
+  );
+  const hit = `document.elementFromPoint(${x}, ${y})`;
+  const iframe = "document.querySelector('#embed-layer iframe')";
+  assert.equal(await page.evaluate(`${hit}?.tagName`), 'CANVAS');
+  await page.click([x, y]);
+  assert.equal(await page.evaluate(`${iframe}?.style.pointerEvents`), 'auto');
+  assert.equal(await page.evaluate(`${hit} === ${iframe}`), true);
+  await page.click([x, y]);
+  assert.equal(
+    await page.evaluate(`document.activeElement === ${iframe}`),
+    true
+  );
+
+  await page.send('Input.dispatchMouseEvent', {
+    type: 'mouseWheel',
+    x,
+    y,
+    deltaX: 0,
+    deltaY: 90,
+  });
+  const wheels = await waitFor('the wheel event on the canvas', async () => {
+    assert.deepEqual(page.cspIssues, [], 'Chromium reports no CSP issues');
+    const state = await page.evaluate('window.previewWheelTest');
+    assert.deepEqual(state.violations, [], 'the page has no CSP violations');
+    return state.wheels.length && state.wheels;
+  });
+  assert.deepEqual(wheels, [{ deltaY: 90, x, y, isTrusted: false }]);
+  assert.equal(await page.evaluate(`${iframe}?.style.pointerEvents`), 'none');
+  assert.equal(await page.evaluate(`${hit}?.tagName`), 'CANVAS');
+  console.log(
+    'HTML preview wheel passed: +90 reached the canvas, pointer hits returned to it, and Chromium reported zero CSP violations'
+  );
+}
+
 async function main() {
   const args = parseArgs(process.argv);
   assert.ok(
@@ -521,7 +589,7 @@ async function main() {
     const { port } = /** @type {import('node:net').AddressInfo} */ (
       server.address()
     );
-    const url = `http://127.0.0.1:${port}/desktop/?theme=light`;
+    const url = `http://127.0.0.1:${port}/desktop?theme=light`;
     const debugPort = await harness.launchChromium(SWIFTSHADER_OPTIONS);
 
     page = await connect(debugPort);
@@ -529,6 +597,7 @@ async function main() {
       await page.send('Emulation.setCPUThrottlingRate', { rate: args.cpuRate });
     }
     await checkPersistence(page, url, save);
+    await checkHtmlPreviewWheel(page);
     page.ws.close();
 
     page = await connect(debugPort);
@@ -617,6 +686,10 @@ function serveDesktop(pkgDir, reads) {
 async function checkPersistence(page, url, save) {
   {
     await page.load('Page.navigate', { url });
+    assert.equal(
+      await page.evaluate('location.pathname'),
+      new URL(url).pathname
+    );
     const first = await settledFrame(page);
     save('first-load.png', first.png);
     const seeded = await waitFor(

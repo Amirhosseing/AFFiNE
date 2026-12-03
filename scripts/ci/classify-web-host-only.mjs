@@ -21,6 +21,7 @@ export const TRUNK_REFS = Object.freeze(
 export const WEB_HOST_ONLY_ALLOWLIST = Object.freeze(
   new Set([
     'packages/frontend/hosts/web/src/idb-storage.js',
+    'packages/frontend/hosts/web/desktop/boot.js',
     'packages/frontend/hosts/web/desktop/start.js',
     'packages/frontend/hosts/web/desktop/index.html',
     'packages/frontend/hosts/web/tests/idb-storage.test.mjs',

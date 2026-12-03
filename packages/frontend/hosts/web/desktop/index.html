@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; frame-src blob: about:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; object-src 'none'"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-Wj52by3APtAVrFx15WjOaf+NMvWUDCTxnHjS5M1qQdk='; worker-src 'self' blob:; frame-src blob: about:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; object-src 'none'"
     />
     <title>AFFiNE Desktop</title>
     <link rel="icon" href="data:," />
@@ -31,28 +31,9 @@
   </head>
   <body>
     <div id="embed-layer"></div>
-    <script type="module">
-      import { flushDesktopOnHide, startDesktop } from '/desktop/start.js';
-      import { installPlaygroundPreviewBridge } from '/preview-workers.js';
-
-      try {
-        const wasm = await import('/pkg/affine_desktop.js');
-        installPlaygroundPreviewBridge(wasm, location.origin + '/');
-        const store = await startDesktop(
-          wasm,
-          window.__AFFINE_FONT_ASSETS__,
-          location.search,
-          matchMedia('(prefers-color-scheme: dark)').matches,
-          window.__playgroundPreview
-        );
-        flushDesktopOnHide(wasm, store, window);
-      } catch (error) {
-        console.error(error);
-        const notice = document.createElement('p');
-        notice.setAttribute('role', 'alert');
-        notice.textContent = `AFFiNE Desktop could not start: ${error.message}`;
-        document.body.append(notice);
-      }
+    <script id="affine-desktop-manifest" type="application/json">
+      {}
     </script>
+    <script type="module" src="/desktop/boot.js"></script>
   </body>
 </html>

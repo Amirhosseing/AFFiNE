@@ -135,7 +135,10 @@ void test('static gate: zero package.json, wasm-safe CSP, and DOM whitelist', ()
   }
 
   const indexHtml = readFileSync(join(WEB_ROOT, 'index.html'), 'utf8');
-  assert.ok(indexHtml.includes("script-src 'self' 'wasm-unsafe-eval'"));
+  assert.match(
+    indexHtml,
+    /script-src 'self' 'wasm-unsafe-eval' 'sha256-[\w+/]{43}=';/
+  );
   assert.ok(!indexHtml.includes('challenges.cloudflare.com'));
   assert.ok(indexHtml.includes('<canvas id="app-canvas"'));
   assert.ok(indexHtml.includes('<textarea\n      id="ime"'));
@@ -1676,6 +1679,52 @@ void test('pdf client lazy-spawns worker, deduplicates in-flight renders, evicts
   assert.equal(terminated, true);
   assert.equal(client.getStats().disposed, true);
   assert.equal(client.getStats().cacheEntries, 0);
+});
+
+void test('the web host CSP gate requires the exact preview wheel bridge hash', t => {
+  const webRoot = mkdtempSync(join(tmpdir(), 'affine-web-csp-'));
+  t.after(() => rmSync(webRoot, { recursive: true, force: true }));
+  const index = join(webRoot, 'index.html');
+  const html = readFileSync(join(WEB_ROOT, 'index.html'), 'utf8');
+  const hash = html.match(/'sha256-[\w+/]{43}='/)[0];
+  const wrongHash = hash.replace(/(?<=sha256-)./, char =>
+    char === 'A' ? 'B' : 'A'
+  );
+  for (const [page, expected] of [
+    [html, []],
+    [
+      html.replace(hash, wrongHash),
+      [
+        'CSP script-src must include',
+        `forbidden CSP script-src token "${wrongHash}"`,
+      ],
+    ],
+    [
+      html.replace(hash, `${hash} 'unsafe-inline' blob:`),
+      [
+        `forbidden CSP script-src token "'unsafe-inline'"`,
+        'forbidden CSP script-src token "blob:"',
+      ],
+    ],
+    [
+      html.replace(hash, `${hash}; script-src-elem 'self'`),
+      ['CSP must use script-src for all scripts'],
+    ],
+    [
+      html.replace('</body>', '<script type="module">start()</script></body>'),
+      ['inline executable script is forbidden'],
+    ],
+  ]) {
+    writeFileSync(index, page);
+    const { violations } = verifyZeroThirdPartyJs({
+      webRoot,
+      hostsRoot: webRoot,
+    });
+    assert.equal(violations.length, expected.length, violations.join('\n'));
+    for (const message of expected) {
+      assert.ok(violations.some(v => v.includes(`index.html: ${message}`)));
+    }
+  }
 });
 
 void test('verifyZeroThirdPartyJs passes on repo and catches forbidden imports, scripts, and manifests', () => {

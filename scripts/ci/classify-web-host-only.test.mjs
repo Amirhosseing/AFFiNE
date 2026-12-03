@@ -23,11 +23,12 @@ const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const CLI_PATH = join(REPO_ROOT, 'scripts/ci/classify-web-host-only.mjs');
 const SAMPLE_BASE = '65460a7f136d32b15d0d4398f0f4976273c51c9d';
 
-await test('allowlist remains frozen to the six pure web-host paths', () => {
+await test('allowlist remains frozen to the seven pure web-host paths', () => {
   assert.deepEqual(
     [...WEB_HOST_ONLY_ALLOWLIST],
     [
       'packages/frontend/hosts/web/src/idb-storage.js',
+      'packages/frontend/hosts/web/desktop/boot.js',
       'packages/frontend/hosts/web/desktop/start.js',
       'packages/frontend/hosts/web/desktop/index.html',
       'packages/frontend/hosts/web/tests/idb-storage.test.mjs',

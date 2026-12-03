@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomFillSync } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { deflateSync } from 'node:zlib';
 
@@ -11,6 +13,7 @@ import {
   openDesktopStore,
   startDesktop,
 } from '../desktop/start.js';
+import { verifyZeroThirdPartyJs } from '../scripts/verify-zero-third-party-js.mjs';
 import {
   createIdbWorkspaceStorage,
   openWorkspaceIdb,
@@ -19,19 +22,202 @@ import { createBroadcastBus, createMemoryIdbFactory } from './memory-idb.mjs';
 
 globalThis.BroadcastChannel = createBroadcastBus();
 
-void test('both desktop URLs load the desktop host and Wasm module from the same paths', async () => {
-  const html = await readFile(
-    new URL('../desktop/index.html', import.meta.url),
-    'utf8'
+const desktopHtml = new URL('../desktop/index.html', import.meta.url);
+const desktopBoot = new URL('../desktop/boot.js', import.meta.url);
+
+void test('the desktop CSP permits the boot module, Wasm, the preview wheel bridge, and blob workers', async () => {
+  const html = await readFile(desktopHtml, 'utf8');
+  assert.match(
+    html,
+    /script-src 'self' 'wasm-unsafe-eval' 'sha256-[\w+/]{43}=';/
   );
-  const imports = [...html.matchAll(/(?:from |import\()'([^']+)'/g)].map(
+  assert.match(html, /worker-src 'self' blob:;/);
+  assert.deepEqual(
+    [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].map(
+      ([, attributes, body]) => [attributes.trim(), body.trim()]
+    ),
+    [
+      ['id="affine-desktop-manifest" type="application/json"', '{}'],
+      ['type="module" src="/desktop/boot.js"', ''],
+    ]
+  );
+});
+
+void test('both desktop URLs load the same boot module and imports', async () => {
+  const html = await readFile(desktopHtml, 'utf8');
+  const bootTag = html.match(/<script type="module" src="([^"]+)"><\/script>/);
+  assert.ok(bootTag);
+  const boot = await readFile(desktopBoot, 'utf8');
+  const imports = [...boot.matchAll(/(?:from |import\()'([^']+)'/g)].map(
     match => match[1]
   );
   for (const path of ['/desktop', '/desktop/']) {
+    const bootUrl = new URL(bootTag[1], 'https://example.org' + path);
+    assert.equal(bootUrl.pathname, '/desktop/boot.js');
     assert.deepEqual(
-      imports.map(url => new URL(url, 'https://example.org' + path).pathname),
-      ['/desktop/start.js', '/preview-workers.js', '/pkg/affine_desktop.js']
+      imports.map(specifier => new URL(specifier, bootUrl).pathname),
+      ['/preview-workers.js', '/desktop/start.js', '/pkg/affine_desktop.js']
     );
+  }
+});
+
+void test('the static gate rejects Desktop inline scripts, extra CSP sources, and third-party boot imports', async t => {
+  const webRoot = await mkdtemp(join(tmpdir(), 'affine-desktop-csp-'));
+  t.after(() => rm(webRoot, { recursive: true, force: true }));
+  await mkdir(join(webRoot, 'desktop'));
+  const html = await readFile(desktopHtml, 'utf8');
+  const wrongHash = html
+    .match(/'sha256-([\w+/]{43}=)'/)[1]
+    .replace(/^./, char => (char === 'A' ? 'B' : 'A'));
+  await writeFile(
+    join(webRoot, 'desktop/index.html'),
+    html
+      .replace("script-src 'self'", "script-src 'self' 'unsafe-inline' blob:")
+      .replace(/'sha256-[\w+/]{43}='/, `'sha256-${wrongHash}'`)
+      .replace('</body>', '<script type="module">start()</script></body>')
+  );
+  await writeFile(join(webRoot, 'desktop/boot.js'), "import 'third-party';\n");
+  const { violations } = verifyZeroThirdPartyJs({
+    webRoot,
+    hostsRoot: webRoot,
+  });
+  assert.ok(
+    violations.some(v => v.includes('desktop/index.html: inline executable'))
+  );
+  for (const token of ["'unsafe-inline'", 'blob:', `'sha256-${wrongHash}'`]) {
+    assert.ok(
+      violations.some(v =>
+        v.includes(
+          `desktop/index.html: forbidden CSP script-src token "${token}"`
+        )
+      )
+    );
+  }
+  assert.ok(
+    violations.some(v =>
+      v.includes('desktop/index.html: CSP script-src must include')
+    )
+  );
+  assert.ok(
+    violations.some(v =>
+      v.includes(
+        'desktop/boot.js: bare or external static import "third-party"'
+      )
+    )
+  );
+});
+
+void test('desktop boot applies the manifest before preview init and falls back to legacy or default assets', async t => {
+  const boot = await readFile(desktopBoot, 'utf8');
+  const fonts = {
+    arabic: '/arabic',
+    hebrew: '/hebrew',
+    latin: '/latin',
+    mono: '/mono',
+    monoBold: '/mono-bold',
+    monoBoldItalic: '/mono-bold-italic',
+    monoItalic: '/mono-italic',
+  };
+  const workers = {
+    math: { script: '/math.js', wasm: '/math.wasm' },
+    mermaid: { script: '/mermaid.js', wasm: '/mermaid.wasm' },
+    pdf: { script: '/pdf.js', wasm: '/pdf.wasm' },
+    typst: { script: '/typst.js', wasm: '/typst.wasm' },
+  };
+  const legacyWorkers = { mathScript: '/legacy-math.js' };
+  const cases = [
+    {
+      name: 'release manifest',
+      manifest: { fonts, workers },
+      legacyFonts: ['/legacy-font'],
+      legacyWorkers,
+      expectedFonts: [
+        '/latin',
+        '/mono',
+        '/mono-bold',
+        '/mono-italic',
+        '/mono-bold-italic',
+        '/arabic',
+        '/hebrew',
+      ],
+      expectedWorkers: {
+        mathScript: '/math.js',
+        mathWasm: '/math.wasm',
+        mermaidScript: '/mermaid.js',
+        mermaidWasm: '/mermaid.wasm',
+        pdfScript: '/pdf.js',
+        pdfWasm: '/pdf.wasm',
+        typstScript: '/typst.js',
+        typstWasm: '/typst.wasm',
+      },
+    },
+    { name: 'empty manifest', manifest: {} },
+    { name: 'missing manifest' },
+    {
+      name: 'incomplete fonts and empty workers use legacy overrides',
+      manifest: { fonts: { latin: '/latin' }, workers: {} },
+      legacyFonts: ['/legacy-font'],
+      legacyWorkers,
+      expectedFonts: ['/legacy-font'],
+      expectedWorkers: legacyWorkers,
+    },
+  ];
+  const moduleUrl = source =>
+    'data:text/javascript,' + encodeURIComponent(source);
+  for (const entry of cases) {
+    await t.test(entry.name, async () => {
+      const fixtures = moduleUrl(`
+        export const calls = [];
+        export const window = {
+          __AFFINE_FONT_ASSETS__: ${JSON.stringify(entry.legacyFonts)},
+          __AFFINE_WORKER_ASSETS__: ${JSON.stringify(entry.legacyWorkers)},
+          __playgroundPreview: {},
+        };
+        export const document = {
+          getElementById: id => id === 'affine-desktop-manifest'
+            ? ${JSON.stringify(entry.manifest && { textContent: JSON.stringify(entry.manifest) }) ?? 'null'}
+            : null,
+        };
+        export const location = { origin: 'https://example.org', search: '?doc=a' };
+        export const matchMedia = () => ({ matches: true });
+        export function installPlaygroundPreviewBridge(wasm, base) {
+          calls.push(['preview', wasm.name, base, window.__AFFINE_WORKER_ASSETS__]);
+        }
+        export function startDesktop(wasm, fonts, query, dark, preview) {
+          calls.push(['start', wasm.name, fonts, query, dark, preview]);
+          return 'store';
+        }
+        export function flushDesktopOnHide(wasm, store, target) {
+          calls.push(['flush', wasm.name, store, target === window]);
+        }
+        export const name = 'desktop-wasm';
+      `);
+      const source =
+        `import { window, document, location, matchMedia } from ${JSON.stringify(fixtures)};\n` +
+        boot
+          .replace("'../preview-workers.js'", JSON.stringify(fixtures))
+          .replace("'./start.js'", JSON.stringify(fixtures))
+          .replace("'/pkg/affine_desktop.js'", JSON.stringify(fixtures));
+      await import(moduleUrl(source));
+      const { calls, window } = await import(fixtures);
+      assert.deepEqual(calls, [
+        [
+          'preview',
+          'desktop-wasm',
+          'https://example.org/',
+          entry.expectedWorkers,
+        ],
+        [
+          'start',
+          'desktop-wasm',
+          entry.expectedFonts,
+          '?doc=a',
+          true,
+          window.__playgroundPreview,
+        ],
+        ['flush', 'desktop-wasm', 'store', true],
+      ]);
+    });
   }
 });
 
