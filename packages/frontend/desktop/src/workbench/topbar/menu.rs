@@ -543,7 +543,13 @@ pub(in crate::workbench) fn render_header_overlay(
                 );
         }
         OverlayKind::Info => {
-            let tags = entry.meta.tags.join(", ");
+            let tags = entry
+                .meta
+                .tags
+                .iter()
+                .map(|tag| shell.state.store.tag_label(tag))
+                .collect::<Vec<_>>()
+                .join(", ");
             let mut details = div()
                 .id("desktop.header.info.details")
                 .min_h_0()

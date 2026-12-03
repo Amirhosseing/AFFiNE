@@ -1,6 +1,7 @@
 //! Desktop settings navigation and its responsive modal.
 
 mod controls;
+mod font_size;
 mod pages;
 
 use affine_store::directory::DocMode;
@@ -11,7 +12,7 @@ use ui::{
 use ui_tokens::FONT_SANS;
 
 pub(crate) use controls::page_width_picker;
-use controls::{button, navigation, scroll_area};
+use controls::{button, focus_stop, navigation, scroll_area};
 use pages::Page;
 
 use crate::{
@@ -78,6 +79,16 @@ impl RenderOnce for SettingsModal {
         let palette = self.palette;
         let shell = self.shell.downgrade();
         let theme = crate::theme_tokens_for(mode);
+        let mut stops = Vec::new();
+        let nav = navigation(
+            compact,
+            page,
+            &selection,
+            (palette, mode),
+            &mut stops,
+            window,
+            app,
+        );
         let body = div()
             .flex()
             .flex_col()
@@ -86,10 +97,13 @@ impl RenderOnce for SettingsModal {
             .flex_shrink(0.0)
             .p(px(if compact { 16.0 } else { 24.0 }))
             .pt(px(if compact { 20.0 } else { 40.0 }))
-            .child(self.render_page(page, width < 800.0, app));
+            .child(self.render_page(page, width < 800.0, &mut stops, window, app));
         let pane = scroll_area("desktop.settings.scroll", page.id(), body, window, app)
             .flex_1()
             .min_w_0();
+        let close_focus = focus_stop("desktop.settings.close", &mut stops, window, app);
+        let close_down = close_focus.clone();
+        let close_key_shell = shell.clone();
         let modal = div()
             .id(MODAL_ID)
             .snapshot(MODAL_ID, Some("desktop.shell.root"))
@@ -97,6 +111,27 @@ impl RenderOnce for SettingsModal {
             .w(px(width))
             .h(px(height))
             .track_focus(&self.focus)
+            .capture_key_down(move |event, window, app| {
+                let m = &event.keystroke.modifiers;
+                if event.keystroke.key == "tab"
+                    && !m.control
+                    && !m.alt
+                    && !m.platform
+                    && !stops.is_empty()
+                {
+                    let current = stops.iter().position(|handle| handle.is_focused(window));
+                    let next = if m.shift {
+                        current.map_or(stops.len() - 1, |i| {
+                            if i == 0 { stops.len() - 1 } else { i - 1 }
+                        })
+                    } else {
+                        current.map_or(0, |i| (i + 1) % stops.len())
+                    };
+                    window.focus(&stops[next], app);
+                    window.prevent_default();
+                    app.stop_propagation();
+                }
+            })
             .occlude()
             .overflow_hidden()
             .rounded(px(12.0))
@@ -129,17 +164,32 @@ impl RenderOnce for SettingsModal {
                 } else {
                     modal.flex_row()
                 })
-                .child(navigation(compact, page, &selection, palette, window, app))
+                .child(nav)
                 .child(pane)
                 .child(
                     button("desktop.settings.close")
+                        .track_focus(&close_focus)
+                        .snapshot_focused(close_focus.is_focused(window))
                         .hover(move |style| style.bg(palette.hover_overlay))
                         .absolute()
                         .top(px(12.0))
                         .right(px(12.0))
                         .size(px(28.0))
                         .justify_center()
+                        .on_mouse_down(ui::MouseButton::Left, move |_, window, app| {
+                            window.focus(&close_down, app);
+                        })
                         .on_click(dismiss(shell))
+                        .on_key_down(move |event, window, app| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                && !event.keystroke.modifiers.modified()
+                            {
+                                let _ = close_key_shell
+                                    .update(app, |view, cx| view.dismiss_modal(window, cx));
+                                window.prevent_default();
+                                app.stop_propagation();
+                            }
+                        })
                         .child(
                             svg()
                                 .data(CLOSE_ICON_SVG)

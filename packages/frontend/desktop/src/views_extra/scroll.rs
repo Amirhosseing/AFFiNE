@@ -104,11 +104,18 @@ pub(super) struct DocRowKey {
 }
 
 impl DocRowKey {
-    pub(super) fn explorer(doc: &DesktopDocMeta) -> Self {
+    pub(super) fn explorer(
+        doc: &DesktopDocMeta,
+        store: &crate::doc_store::DesktopDocStore,
+    ) -> Self {
+        let mut tags = DefaultHasher::new();
+        for tag in &doc.tags {
+            (tag, store.tag_label(tag)).hash(&mut tags);
+        }
         Self::new(
             doc,
             (
-                &doc.tags,
+                tags.finish(),
                 &doc.summary,
                 doc.default_mode == affine_store::directory::DocMode::Page,
             ),

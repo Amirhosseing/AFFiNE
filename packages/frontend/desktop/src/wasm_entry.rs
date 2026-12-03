@@ -9,7 +9,7 @@ use ui_tokens::ThemeMode;
 
 use crate::{
     split_view::{DesktopRoute, DocViewMode, SplitLayout},
-    state::ThemePreference,
+    state::{EditorFontPreferences, ThemePreference},
     workbench::{DesktopAppState, StoredWorkspaces},
 };
 
@@ -19,6 +19,7 @@ pub struct WebDesktopMountOptions {
     pub theme: ThemeMode,
     pub theme_preference: ThemePreference,
     pub default_doc_mode: DocMode,
+    pub editor_font: EditorFontPreferences,
     pub initial_workspace_id: Option<String>,
     pub initial_doc_id: Option<String>,
     pub initial_doc_mode: Option<DocMode>,
@@ -32,6 +33,7 @@ impl Default for WebDesktopMountOptions {
             theme: ThemeMode::Light,
             theme_preference: ThemePreference::System,
             default_doc_mode: DocMode::Page,
+            editor_font: EditorFontPreferences::default(),
             initial_workspace_id: None,
             initial_doc_id: None,
             initial_doc_mode: None,
@@ -42,6 +44,20 @@ impl Default for WebDesktopMountOptions {
 }
 
 impl WebDesktopMountOptions {
+    /// Read persisted editor font preferences from key-value storage.
+    pub fn editor_font_from_storage(
+        mut get: impl FnMut(&str) -> Option<String>,
+    ) -> EditorFontPreferences {
+        let mut font = EditorFontPreferences::default();
+        if let Some(style) = get(EDITOR_FONT_STYLE_KEY) {
+            font.style = playground::EditorFontStyle::from_key(&style);
+        }
+        if let Some(size) = get(EDITOR_FONT_SIZE_KEY).and_then(|value| value.parse().ok()) {
+            font.set_size(size);
+        }
+        font
+    }
+
     /// Build a ready-to-render [`DesktopAppState`] from mount options.
     ///
     /// With `stored` workspaces, opens the workspaces they hold (and seeds the ones they do
@@ -62,6 +78,7 @@ impl WebDesktopMountOptions {
             ),
         };
         state.default_doc_mode = self.default_doc_mode;
+        state.editor_font = self.editor_font;
         state.set_theme_preference(self.theme_preference);
         if let Some(index) = self
             .initial_workspace_id
@@ -107,6 +124,23 @@ impl WebDesktopMountOptions {
             state.open_split_edgeless_for_active_doc();
         }
         Ok((state, sessions))
+    }
+}
+
+const EDITOR_FONT_STYLE_KEY: &str = "affine.desktop.editorFontStyle";
+const EDITOR_FONT_SIZE_KEY: &str = "affine.desktop.editorFontSize";
+
+pub(crate) fn save_editor_font(before: EditorFontPreferences, font: EditorFontPreferences) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (before, font);
+    #[cfg(target_arch = "wasm32")]
+    {
+        if before.style != font.style {
+            web_local_storage_set(EDITOR_FONT_STYLE_KEY, font.style.as_key());
+        }
+        if before.size() != font.size() {
+            web_local_storage_set(EDITOR_FONT_SIZE_KEY, &font.size().to_string());
+        }
     }
 }
 
@@ -365,6 +399,7 @@ pub fn wasm_desktop_main(
 
     let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(now_ms));
     let options = WebDesktopMountOptions {
+        editor_font: WebDesktopMountOptions::editor_font_from_storage(web_local_storage_get),
         theme: system_theme(dark),
         theme_preference: match host
             .as_ref()
@@ -563,6 +598,38 @@ mod tests {
                     .unwrap();
                 assert_eq!(properties.primary_mode.as_deref(), Some(primary.as_str()));
             }
+        }
+    }
+
+    #[test]
+    fn cold_desktop_mount_restores_editor_font_and_validates_storage() {
+        use playground::EditorFontStyle::{Mono, Sans, Serif};
+
+        for (style, size, expected_style, expected_size) in [
+            (Some("serif"), Some("20"), Serif, 20),
+            (Some("mono"), Some("12"), Mono, 12),
+            (Some("sans"), Some("24"), Sans, 24),
+            (Some("unknown"), Some("25"), Sans, 16),
+            (Some("unknown"), Some("11"), Sans, 16),
+            (Some("unknown"), Some("NaN"), Sans, 16),
+            (None, None, Sans, 16),
+        ] {
+            let editor_font = WebDesktopMountOptions::editor_font_from_storage(|key| {
+                match key {
+                    super::EDITOR_FONT_STYLE_KEY => style,
+                    super::EDITOR_FONT_SIZE_KEY => size,
+                    _ => panic!("Unexpected key {key}"),
+                }
+                .map(str::to_owned)
+            });
+            let (state, _) = WebDesktopMountOptions {
+                editor_font,
+                ..Default::default()
+            }
+            .build_state(None, 0)
+            .unwrap();
+            assert_eq!(state.editor_font.style, expected_style);
+            assert_eq!(state.editor_font.size(), expected_size);
         }
     }
 

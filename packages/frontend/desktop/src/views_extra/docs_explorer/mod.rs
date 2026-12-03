@@ -359,6 +359,8 @@ impl RenderOnce for DocsExplorer {
         if !overview && !matches!(on_route, DesktopRoute::AllDocs) {
             root = root.child(
                 div()
+                    .snapshot("desktop.explorer.heading", Some("desktop.workbench"))
+                    .snapshot_text(self.heading.clone())
                     .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.heading),
@@ -435,7 +437,12 @@ impl RenderOnce for DocsExplorer {
                     .all_tags_with_counts()
                     .into_iter()
                     .map(|(tag, _, count)| {
-                        (tag.clone(), count, DesktopRoute::Tag(tag), TAG_ICON_SVG)
+                        (
+                            store.tag_label(&tag),
+                            count,
+                            DesktopRoute::Tag(tag),
+                            TAG_ICON_SVG,
+                        )
                     })
                     .collect(),
                 Destination::Docs => Vec::new(),
@@ -499,14 +506,23 @@ impl RenderOnce for DocsExplorer {
             root.child(virtual_scroll(
                 scroll_key,
                 controls.location.key("desktop.explorer.scroll"),
-                docs.into_iter().map(DocRowKey::explorer).collect(),
+                docs.into_iter()
+                    .map(|doc| DocRowKey::explorer(doc, store))
+                    .collect(),
                 style,
                 move |keys, app| doc_row(keys, grid, writable, palette, &render_controls, app),
             ))
         };
         if let Some(popup) = &state.popup {
             let tags = if matches!(popup.menu, Menu::Tag) {
-                store.all_tags_with_counts()
+                store
+                    .all_tags_with_counts()
+                    .into_iter()
+                    .map(|(tag, _, _)| {
+                        let label = store.tag_label(&tag);
+                        (tag, label)
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };

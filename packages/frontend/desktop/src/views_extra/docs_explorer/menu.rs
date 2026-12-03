@@ -1,7 +1,7 @@
 use affine_store::directory::DocMode;
 use ui::{
-    Div, InteractiveElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, div, prelude::FluentBuilder as _, px,
+    Div, ElementId, InteractiveElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 
 use ui_tokens::ThemeMode;
@@ -17,7 +17,7 @@ pub(super) fn render_menu(
     controls: &Controls,
     palette: DesktopPalette,
     (writable, can_split): (bool, bool),
-    tags: Vec<(String, u32, usize)>,
+    tags: Vec<(String, String)>,
     selected: Vec<String>,
     theme: ThemeMode,
 ) -> Stateful<Div> {
@@ -114,8 +114,18 @@ pub(super) fn render_menu(
                     div()
                         .flex()
                         .flex_col()
-                        .children(tags.into_iter().map(|(tag, _, _)| {
-                            option(tag.clone().into(), writable).when(writable, |button| {
+                        .children(tags.into_iter().map(|(tag, label)| {
+                            let mut row = button(
+                                ElementId::NamedInteger(
+                                    SharedString::new_static("explorer-tag-option"),
+                                    ui::hash(&tag),
+                                ),
+                                label,
+                                palette,
+                                writable,
+                            );
+                            row.style().justify_content = Some(ui::JustifyContent::FlexStart);
+                            row.w_full().when(writable, |button| {
                                 button.on_click(
                                     controls.doc_action(selected.clone(), DocAction::Tag(tag)),
                                 )

@@ -126,7 +126,9 @@ impl DesktopShellView {
         cx: &mut Context<Self>,
     ) {
         if let Some(focus) = modal {
-            self.focus_modal(&focus, window, cx);
+            if !focus.contains_focused(window, cx) {
+                self.focus_modal(&focus, window, cx);
+            }
         } else if let Some(restore) = self.modal_return_focus.take() {
             window.focus(&restore, cx);
         } else if window.focused(cx).is_none() {
@@ -285,6 +287,16 @@ impl DesktopShellView {
                 cx.stop_propagation();
             }
         } else if matches!(self.state.modal, Some(DesktopModal::Settings)) {
+            let m = &event.keystroke.modifiers;
+            let plain = !m.control && !m.alt && !m.platform;
+            if (matches!(
+                event.keystroke.key.as_str(),
+                "left" | "down" | "right" | "up" | "home" | "end" | "enter" | "space"
+            ) && !m.modified())
+                || (event.keystroke.key == "tab" && plain)
+            {
+                return;
+            }
             if event.keystroke.key == "escape" {
                 self.dismiss_modal(window, cx);
             }
@@ -307,7 +319,10 @@ impl DesktopShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if capture_trash_confirm_key(self, event, window, cx) || self.state.quick_search.open {
+        if capture_trash_confirm_key(self, event, window, cx)
+            || self.state.quick_search.open
+            || matches!(self.state.modal, Some(DesktopModal::Settings))
+        {
             return;
         }
         let key = event.keystroke.key.as_str();

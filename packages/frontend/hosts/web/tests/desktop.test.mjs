@@ -109,7 +109,23 @@ void test('the static gate rejects Desktop inline scripts, extra CSP sources, an
 
 void test('desktop boot applies the manifest before preview init and falls back to legacy or default assets', async t => {
   const boot = await readFile(desktopBoot, 'utf8');
+  const serif = '/assets/fonts/SourceSerif4-VariableFont_opsz,wght.ttf';
+  const serifItalic =
+    '/assets/fonts/SourceSerif4-Italic-VariableFont_opsz,wght.ttf';
+  const fallbackFonts = [
+    'Inter-VariableFont_slnt,wght.ttf',
+    'IBMPlexMono-Regular.ttf',
+    'IBMPlexMono-Bold.ttf',
+    'IBMPlexMono-Italic.ttf',
+    'IBMPlexMono-BoldItalic.ttf',
+    'NotoSansArabic-Regular.ttf',
+    'NotoSansHebrew-Regular.ttf',
+  ]
+    .map(name => '/assets/fonts/' + name)
+    .concat(serif, serifItalic);
   const fonts = {
+    serif: '/assets/fonts/serif-hash.ttf',
+    serifItalic: '/assets/fonts/serif-italic-hash.ttf',
     arabic: '/arabic',
     hebrew: '/hebrew',
     latin: '/latin',
@@ -139,6 +155,8 @@ void test('desktop boot applies the manifest before preview init and falls back 
         '/mono-bold-italic',
         '/arabic',
         '/hebrew',
+        fonts.serif,
+        fonts.serifItalic,
       ],
       expectedWorkers: {
         mathScript: '/math.js',
@@ -151,14 +169,29 @@ void test('desktop boot applies the manifest before preview init and falls back 
         typstWasm: '/typst.wasm',
       },
     },
-    { name: 'empty manifest', manifest: {} },
-    { name: 'missing manifest' },
+    {
+      name: 'older release manifest without serif assets',
+      manifest: {
+        fonts: { ...fonts, serif: undefined, serifItalic: undefined },
+      },
+      expectedFonts: [
+        '/latin',
+        '/mono',
+        '/mono-bold',
+        '/mono-italic',
+        '/mono-bold-italic',
+        '/arabic',
+        '/hebrew',
+      ],
+    },
+    { name: 'empty manifest', manifest: {}, expectedFonts: fallbackFonts },
+    { name: 'missing manifest', expectedFonts: fallbackFonts },
     {
       name: 'incomplete fonts and empty workers use legacy overrides',
       manifest: { fonts: { latin: '/latin' }, workers: {} },
-      legacyFonts: ['/legacy-font'],
+      legacyFonts: ['/legacy-font', serif, serif],
       legacyWorkers,
-      expectedFonts: ['/legacy-font'],
+      expectedFonts: ['/legacy-font', serif, serifItalic],
       expectedWorkers: legacyWorkers,
     },
   ];
@@ -167,6 +200,7 @@ void test('desktop boot applies the manifest before preview init and falls back 
   for (const entry of cases) {
     await t.test(entry.name, async () => {
       const fixtures = moduleUrl(`
+        export { desktopFontUrls } from ${JSON.stringify(new URL('../desktop/start.js', import.meta.url).href)};
         export const calls = [];
         export const window = {
           __AFFINE_FONT_ASSETS__: ${JSON.stringify(entry.legacyFonts)},

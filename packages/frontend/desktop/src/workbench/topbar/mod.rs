@@ -370,8 +370,10 @@ pub(super) fn render_detail_header(
                 ),
             )
         } else {
+            let title = shell.state.route_title(route);
+            header = header.snapshot_text(title.clone());
             content
-                .child(title_label(shell.state.route_title(route)))
+                .child(title_label(title))
                 .children(readonly.then(readonly_badge))
         };
         return header

@@ -1,5 +1,5 @@
 import { installPlaygroundPreviewBridge } from '../preview-workers.js';
-import { flushDesktopOnHide, startDesktop } from './start.js';
+import { desktopFontUrls, flushDesktopOnHide, startDesktop } from './start.js';
 
 try {
   const manifest = JSON.parse(
@@ -18,18 +18,10 @@ try {
     };
   }
 
-  const fonts = [
-    'latin',
-    'mono',
-    'monoBold',
-    'monoItalic',
-    'monoBoldItalic',
-    'arabic',
-    'hebrew',
-  ].map(key => manifest?.fonts?.[key]);
-  const fontAssets = fonts.every(url => typeof url === 'string' && url.length)
-    ? fonts
-    : window.__AFFINE_FONT_ASSETS__;
+  const fontAssets = desktopFontUrls(
+    manifest?.fonts,
+    window.__AFFINE_FONT_ASSETS__
+  );
 
   const wasm = await import('/pkg/affine_desktop.js');
   installPlaygroundPreviewBridge(wasm, location.origin + '/');

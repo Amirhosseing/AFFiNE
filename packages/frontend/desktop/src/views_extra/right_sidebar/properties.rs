@@ -131,7 +131,8 @@ impl RenderOnce for Properties {
             }
         };
         for tag in &meta.tags {
-            let chip = tag_chip(tag, resolve_tag_color(tag, store, theme), palette);
+            let label = store.tag_label(tag);
+            let chip = tag_chip(&label, resolve_tag_color(tag, store, theme), palette);
             tags = tags.child(if writable {
                 chip.child(
                     button(
@@ -235,7 +236,8 @@ impl RenderOnce for Properties {
                             .rounded(px(3.0))
                             .bg(ui::rgb(color & 0x00ff_ffff)),
                     );
-                    options = options.child(option.child(tag.clone()).on_click(change(tag, true)));
+                    let label = store.tag_label(&tag);
+                    options = options.child(option.child(label).on_click(change(tag, true)));
                 }
             }
             if !has_options {

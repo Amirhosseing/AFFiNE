@@ -113,6 +113,15 @@ function staticFile(pkgDir, urlPath) {
       .filter(rel => rel.endsWith('.ttf'))
       .map(rel => [basename(rel), join(FONTS_DIR, rel)])
   );
+  const serifDir = join(
+    REPO_ROOT,
+    'packages/frontend/component/src/fonts/source-serif-4'
+  );
+  for (const name of readdirSync(serifDir).filter(name =>
+    name.endsWith('.ttf')
+  )) {
+    fonts.set(name, join(serifDir, name));
+  }
   if (urlPath === '/desktop' || urlPath === '/desktop/')
     return join(WEB_ROOT, 'desktop/index.html');
   if (urlPath === '/preview-workers.js') return PREVIEW_BRIDGE;

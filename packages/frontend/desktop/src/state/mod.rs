@@ -53,12 +53,43 @@ impl ThemePreference {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditorFontPreferences {
+    pub style: playground::EditorFontStyle,
+    size: u8,
+}
+
+impl Default for EditorFontPreferences {
+    fn default() -> Self {
+        Self {
+            style: playground::EditorFontStyle::Sans,
+            size: playground::EDITOR_FONT_SIZE_DEFAULT as u8,
+        }
+    }
+}
+
+impl EditorFontPreferences {
+    pub const SIZES: std::ops::RangeInclusive<u8> =
+        playground::EDITOR_FONT_SIZE_MIN as u8..=playground::EDITOR_FONT_SIZE_MAX as u8;
+
+    pub fn size(self) -> u8 {
+        self.size
+    }
+
+    pub fn set_size(&mut self, size: u8) {
+        if Self::SIZES.contains(&size) {
+            self.size = size;
+        }
+    }
+}
+
 /// Complete deterministic state of the AFFiNE Desktop shell.
 pub struct DesktopAppState {
     pub theme: ThemeMode,
     pub theme_preference: ThemePreference,
     pub system_theme: ThemeMode,
     pub default_doc_mode: DocMode,
+    pub editor_font: EditorFontPreferences,
     pub today_date: String,
     pub logical_clock_ms: i64,
     pub store: DesktopDocStore,
@@ -208,6 +239,7 @@ impl DesktopAppState {
             theme_preference,
             system_theme: theme,
             default_doc_mode: DocMode::Page,
+            editor_font: EditorFontPreferences::default(),
             today_date: today_date.to_string(),
             logical_clock_ms: 1_764_301_000,
             store,
@@ -677,7 +709,7 @@ impl DesktopAppState {
                 .find(|c| c.id == *id)
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| "Collection".to_string()),
-            DesktopRoute::Tag(tag) => format!("#{tag}"),
+            DesktopRoute::Tag(tag) => self.store.tag_label(tag),
             DesktopRoute::Trash => "Trash".to_string(),
         }
     }

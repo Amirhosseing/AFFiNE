@@ -341,6 +341,48 @@ impl Render for DesktopShellView {
         self.editor_host.retain_panes(&active_pane_ids, cx);
         self.editor_host.begin_html_embed_frame();
 
+        self.editor_host
+            .sync_editor_font(self.state.editor_font, cx);
+        let palette = palette_for(self.state.theme);
+        let mut root = div()
+            .id("desktop.shell.root")
+            .snapshot("desktop.shell.root", None)
+            .track_focus(&self.focus_handle)
+            .capture_any_mouse_down(reference_modifiers(
+                self.editor_host.reference_shift.clone(),
+            ))
+            .capture_any_mouse_up(reference_modifiers(
+                self.editor_host.reference_shift.clone(),
+            ))
+            .relative()
+            .w_full()
+            .h_full()
+            .bg(palette.bg_canvas)
+            .font_family(FONT_SANS)
+            .flex()
+            .flex_col()
+            .items_stretch();
+
+        if let Some(editor) = self.editor_host.presentation_stage(&self.state, window, cx) {
+            self.editor_host.sync_html_embeds(false, cx);
+            let stage = editor.clone();
+            return root
+                .capture_key_down(move |event, window, app| {
+                    if event.keystroke.key == "escape"
+                        && stage.update(app, |view, cx| {
+                            view.dismiss_transient_on_escape(event, window, cx)
+                        })
+                    {
+                        window.prevent_default();
+                        app.stop_propagation();
+                    }
+                })
+                .child(editor);
+        }
+
+        root = root
+            .capture_key_down(cx.listener(Self::capture_header_key))
+            .on_key_down(cx.listener(Self::workbench_key));
         let quick_search_open = self.state.quick_search.open;
         let settings_open =
             !quick_search_open && matches!(self.state.modal, Some(DesktopModal::Settings));
@@ -364,7 +406,6 @@ impl Render for DesktopShellView {
         }
         self.sync_search_input();
 
-        let palette = palette_for(self.state.theme);
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
@@ -532,26 +573,6 @@ impl Render for DesktopShellView {
             .bg(palette.bg_canvas)
             .child(panes_row);
 
-        let mut root = div()
-            .id("desktop.shell.root")
-            .snapshot("desktop.shell.root", None)
-            .track_focus(&self.focus_handle)
-            .capture_any_mouse_down(reference_modifiers(
-                self.editor_host.reference_shift.clone(),
-            ))
-            .capture_any_mouse_up(reference_modifiers(
-                self.editor_host.reference_shift.clone(),
-            ))
-            .capture_key_down(cx.listener(Self::capture_header_key))
-            .on_key_down(cx.listener(Self::workbench_key))
-            .relative()
-            .w_full()
-            .h_full()
-            .bg(palette.bg_canvas)
-            .font_family(FONT_SANS)
-            .flex()
-            .flex_col()
-            .items_stretch();
         if !self.state.web_chrome {
             root = root.child(render_app_tabs(self, palette, cx));
         }

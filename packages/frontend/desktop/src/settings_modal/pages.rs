@@ -1,7 +1,11 @@
 //! Settings category pages rendered inside `SettingsModal`.
 
 use affine_store::directory::DocMode;
-use ui::{App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+use playground::EditorFontStyle::{Mono, Sans, Serif};
+use ui::{
+    App, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled,
+    Window, div, px,
+};
 use ui_tokens::icons;
 
 use super::{
@@ -73,7 +77,9 @@ impl SettingsModal {
         &self,
         page: Page,
         stacked: bool,
-        app: &App,
+        stops: &mut Vec<FocusHandle>,
+        window: &mut Window,
+        app: &mut App,
     ) -> impl IntoElement + use<> {
         use DocMode::{Edgeless, Page as PageMode};
         let palette = self.palette;
@@ -89,48 +95,103 @@ impl SettingsModal {
             Page::Appearance => (
                 "Appearance settings",
                 "Customize your AFFiNE appearance",
-                self.appearance(stacked),
+                self.appearance(stacked, stops, window, app),
             ),
-            Page::Editor => (
-                "Editor settings",
-                "Preferences for creating and editing documents",
-                vec![
-                    control_section(
-                        "General",
-                        "New Doc Default Mode",
-                        "Choose how new documents open.",
-                        picker(
-                            &self.shell,
-                            palette,
+            Page::Editor => {
+                let default_mode = new_doc_default_mode(self.shell.read(app).state());
+                let font_style = self.shell.read(app).state().editor_font.style;
+                let font_size = self.shell.read(app).state().editor_font.size();
+                let full_width = self.shell.read(app).state().full_width_layout();
+                (
+                    "Editor settings",
+                    "Preferences for creating and editing documents",
+                    vec![
+                        section(
+                            Some("General"),
                             [
-                                ("desktop.settings.mode.page", "Page", PageMode),
-                                ("desktop.settings.mode.edgeless", "Edgeless", Edgeless),
+                                control_row(
+                                    "New Doc Default Mode",
+                                    "Choose how new documents open.",
+                                    picker(
+                                        &self.shell,
+                                        palette,
+                                        [
+                                            ("desktop.settings.mode.page", "Page", PageMode),
+                                            (
+                                                "desktop.settings.mode.edgeless",
+                                                "Edgeless",
+                                                Edgeless,
+                                            ),
+                                        ],
+                                        default_mode,
+                                        |state, mode| state.default_doc_mode = mode,
+                                        stops,
+                                        window,
+                                        app,
+                                    ),
+                                    stacked,
+                                    palette,
+                                ),
+                                control_row(
+                                    "Font Style",
+                                    "Choose the typeface for document text.",
+                                    picker(
+                                        &self.shell,
+                                        palette,
+                                        [
+                                            ("desktop.settings.font.sans", "Sans", Sans),
+                                            ("desktop.settings.font.serif", "Serif", Serif),
+                                            ("desktop.settings.font.mono", "Mono", Mono),
+                                        ],
+                                        font_style,
+                                        |state, style| state.editor_font.style = style,
+                                        stops,
+                                        window,
+                                        app,
+                                    ),
+                                    stacked,
+                                    palette,
+                                ),
+                                control_row(
+                                    "Font Size",
+                                    "Choose the base size for document text.",
+                                    super::font_size::slider(
+                                        &self.shell,
+                                        font_size,
+                                        palette,
+                                        stops,
+                                        window,
+                                        app,
+                                    ),
+                                    stacked,
+                                    palette,
+                                ),
                             ],
-                            new_doc_default_mode(self.shell.read(app).state()),
-                            |state, mode| state.default_doc_mode = mode,
-                        ),
-                        stacked,
-                        palette,
-                    ),
-                    control_section(
-                        "Page",
-                        "Default page width",
-                        "Choose the default width for pages.",
-                        picker(
-                            &self.shell,
                             palette,
-                            [
-                                ("desktop.settings.page_width.standard", "Standard", false),
-                                ("desktop.settings.page_width.full", "Full width", true),
-                            ],
-                            self.shell.read(app).state().full_width_layout(),
-                            crate::DesktopAppState::set_full_width_layout,
                         ),
-                        stacked,
-                        palette,
-                    ),
-                ],
-            ),
+                        control_section(
+                            "Page",
+                            "Default page width",
+                            "Choose the default width for pages.",
+                            picker(
+                                &self.shell,
+                                palette,
+                                [
+                                    ("desktop.settings.page_width.standard", "Standard", false),
+                                    ("desktop.settings.page_width.full", "Full width", true),
+                                ],
+                                full_width,
+                                crate::DesktopAppState::set_full_width_layout,
+                                stops,
+                                window,
+                                app,
+                            ),
+                            stacked,
+                            palette,
+                        ),
+                    ],
+                )
+            }
             Page::Shortcuts => (
                 "Keyboard shortcuts",
                 "Shortcuts for the workbench and editor",
@@ -191,7 +252,13 @@ impl SettingsModal {
             .children(sections)
     }
 
-    fn appearance(&self, stacked: bool) -> Vec<Div> {
+    fn appearance(
+        &self,
+        stacked: bool,
+        stops: &mut Vec<FocusHandle>,
+        window: &mut Window,
+        app: &mut App,
+    ) -> Vec<Div> {
         use ThemePreference::{Dark, Light, System};
         let palette = self.palette;
         let scheme = [
@@ -199,9 +266,16 @@ impl SettingsModal {
             ("desktop.settings.theme.dark", "Dark", Dark),
             ("desktop.settings.theme.system", "System", System),
         ];
-        let scheme = picker(&self.shell, palette, scheme, self.pref, |state, pref| {
-            state.set_theme_preference(pref)
-        });
+        let scheme = picker(
+            &self.shell,
+            palette,
+            scheme,
+            self.pref,
+            |state, pref| state.set_theme_preference(pref),
+            stops,
+            window,
+            app,
+        );
         let rows = div()
             .flex()
             .flex_col()

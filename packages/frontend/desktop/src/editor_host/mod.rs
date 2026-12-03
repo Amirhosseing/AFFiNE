@@ -7,6 +7,7 @@
 
 mod blobs;
 mod directory;
+mod presentation;
 mod references;
 
 pub(crate) use references::{open_inline_reference, reference_modifiers};
@@ -30,6 +31,7 @@ use crate::{
     doc_store::DesktopDocStore,
     playground_theme_for,
     split_view::{DocViewMode, PaneId},
+    state::EditorFontPreferences,
     workbench::{DesktopShellView, LocalWorkspaces},
 };
 
@@ -63,6 +65,8 @@ pub struct DesktopEditorHost {
     rendered_panes_this_frame: Vec<PaneId>,
     peek_rendered_this_frame: bool,
     syncing: bool,
+    editor_font: EditorFontPreferences,
+    stage: Option<presentation::Stage>,
 }
 
 fn to_pg_mode(mode: DocViewMode) -> PlaygroundMode {
@@ -158,6 +162,23 @@ fn apply_update_to_playground(
 impl DesktopEditorHost {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn sync_editor_font(
+        &mut self,
+        font: EditorFontPreferences,
+        cx: &mut Context<DesktopShellView>,
+    ) {
+        if self.editor_font == font {
+            return;
+        }
+        self.editor_font = font;
+        for mounted in self.pane_editors.values().chain(self.peek_editor.iter()) {
+            mounted.entity.update(cx, |view, cx| {
+                view.set_editor_font_style(font.style, cx);
+                view.set_editor_font_size(f32::from(font.size()), cx);
+            });
+        }
     }
 
     /// Synchronize any local edits made in any mounted `Entity<PlaygroundView>` back into
@@ -335,9 +356,17 @@ impl DesktopEditorHost {
             )
         });
         let pending_open_cb = pending_open_doc.clone();
+        let fullscreen_changed = Rc::new(Cell::new(false));
+        let fullscreen_callback = fullscreen_changed.clone();
+        let font = self.editor_font;
         let (view_rev, view_sv) = entity.update(cx, |view, cx| {
             view.set_block_link_origin(origin);
             view.set_embedded_bounds(width, height);
+            view.set_editor_font_style(font.style, cx);
+            view.set_editor_font_size(f32::from(font.size()), cx);
+            if pane_id.is_some() {
+                view.set_on_presentation_fullscreen_change(move |_| fullscreen_callback.set(true));
+            }
             view.set_doc_directory(Box::new(directory.clone()));
             view.set_on_active_doc_changed(Box::new(move |target_doc| {
                 *pending_open_cb.borrow_mut() =
@@ -367,7 +396,19 @@ impl DesktopEditorHost {
         });
         let last_mode_obs = last_synced_mode.clone();
         let observed_workspace = workspace_id.clone();
+        let was_presenting = Cell::new(false);
         let subscription = cx.observe(&entity, move |this: &mut DesktopShellView, view, cx| {
+            if pane_id.is_some() {
+                use blocksuite_editor::edgeless::{EdgelessTool, EdgelessToolbarHost};
+                let presenting = view.read(cx).edgeless_active_tool() == EdgelessTool::Present;
+                if presenting != was_presenting.replace(presenting) && presenting {
+                    view.update(cx, |view, cx| view.set_presentation_fullscreen(true, cx));
+                    cx.notify();
+                }
+            }
+            if fullscreen_changed.replace(false) {
+                cx.notify();
+            }
             if let Some((target_doc, peek)) = pending_open_doc.borrow_mut().take() {
                 if observed_workspace == this.state.store.active_workspace().id {
                     this.open_editor_reference(pane_id, &target_doc, None, peek, cx);
@@ -673,6 +714,8 @@ impl DesktopEditorHost {
     }
 }
 
+#[cfg(test)]
+mod desktop_ui_tests;
 #[cfg(test)]
 mod workspace_data;
 
@@ -2443,7 +2486,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn add_presentation_frames(
+    pub(super) fn add_presentation_frames(
         view: &mut playground::PlaygroundView,
         cx: &mut ui::Context<playground::PlaygroundView>,
     ) {
@@ -2613,6 +2656,7 @@ pub(crate) mod tests {
             click(&format!("{CONTROL}.stop"));
             click("chrome.edgeless_toolbar.present");
             assert_progress("1 / 2");
+            click(&format!("{CONTROL}.fullscreen"));
             click("desktop.topbar.present");
             app.update(|cx| {
                 handle

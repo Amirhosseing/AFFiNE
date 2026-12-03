@@ -523,6 +523,7 @@ fn render_tab_range(
                     }),
                 )
                 .track_focus(&focus.title)
+                .snapshot_text(title.clone())
                 .snapshot_focused(focus.title.is_focused(window))
                 .flex_1()
                 .flex_shrink(1.0)

@@ -1,0 +1,143 @@
+//! Font size control for the editor settings.
+
+use std::{cell::Cell, rc::Rc};
+
+use ui::{
+    App, AppContext, Bounds, Entity, FocusHandle, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Render, Styled, WeakEntity, Window, canvas, div, px,
+};
+
+use super::controls::focus_stop;
+use crate::{DesktopFlexExt, DesktopPalette, DesktopShellView, state::EditorFontPreferences};
+
+const SLIDER_ID: &str = "desktop.settings.font.size";
+const THUMB: f32 = 12.0;
+
+struct FontSizeDrag;
+
+impl Render for FontSizeDrag {
+    fn render(&mut self, _: &mut ui::Window, _: &mut ui::Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+pub(super) fn slider(
+    shell: &Entity<DesktopShellView>,
+    size: u8,
+    palette: DesktopPalette,
+    stops: &mut Vec<FocusHandle>,
+    window: &mut Window,
+    app: &mut App,
+) -> impl IntoElement + use<> {
+    let focus = focus_stop(SLIDER_ID, stops, window, app);
+    let pointer_focus = focus.clone();
+    let range = EditorFontPreferences::SIZES;
+    let fraction = f32::from(size - range.start()) / f32::from(range.end() - range.start());
+    let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let pointer_bounds = bounds.clone();
+    let pointer_shell = shell.downgrade();
+    let drag_shell = shell.downgrade();
+    let keyboard_shell = shell.downgrade();
+    let mut thumb = div()
+        .snapshot("desktop.settings.font.size.thumb", Some(SLIDER_ID))
+        .absolute()
+        .left(ui::relative(fraction))
+        .top(px(8.0))
+        .size(px(THUMB))
+        .rounded(px(THUMB / 2.0))
+        .bg(palette.accent);
+    thumb.style().margin.left = Some(px(-THUMB * fraction).into());
+    let mut track = div()
+        .id(SLIDER_ID)
+        .snapshot(SLIDER_ID, Some(super::MODAL_ID))
+        .track_focus(&focus)
+        .snapshot_focused(focus.is_focused(window))
+        .relative()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .h(px(28.0))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, window, app| {
+            window.focus(&pointer_focus, app);
+            set_from_pointer(&pointer_shell, pointer_bounds.get(), event.position.x, app);
+        })
+        .on_drag_move::<FontSizeDrag>(move |event, _, app| {
+            set_from_pointer(&drag_shell, event.bounds, event.event.position.x, app);
+        })
+        .on_key_down(move |event, _, app| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let range = EditorFontPreferences::SIZES;
+            let next = match event.keystroke.key.as_str() {
+                "left" | "down" => size.saturating_sub(1),
+                "right" | "up" => size.saturating_add(1),
+                "home" => *range.start(),
+                "end" => *range.end(),
+                _ => return,
+            };
+            apply_size(&keyboard_shell, next, app);
+            app.stop_propagation();
+        })
+        .child(
+            div()
+                .w_full()
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(palette.bg_pill)
+                .child(
+                    div()
+                        .w(ui::relative(fraction))
+                        .h_full()
+                        .rounded(px(2.0))
+                        .bg(palette.accent),
+                ),
+        )
+        .child(thumb)
+        .child(
+            canvas(move |area, _, _| bounds.set(area), |_, (), _, _| {})
+                .absolute()
+                .size_full(),
+        );
+    track
+        .interactivity()
+        .on_drag(FontSizeDrag, |_, _, _, app| app.new(|_| FontSizeDrag));
+
+    let mut row = div().w(px(250.0));
+    row.style().max_size.width = Some(ui::relative(1.0).into());
+    row.flex().items_center().gap(px(12.0)).child(track).child(
+        div()
+            .w(px(40.0))
+            .text_color(palette.text_secondary)
+            .child(format!("{size}px")),
+    )
+}
+
+fn set_from_pointer(
+    shell: &WeakEntity<DesktopShellView>,
+    bounds: Bounds<Pixels>,
+    x: Pixels,
+    app: &mut App,
+) {
+    let width = f32::from(bounds.size.width) - THUMB;
+    if width > 0.0 {
+        let fraction = ((f32::from(x - bounds.origin.x) - THUMB / 2.0) / width).clamp(0.0, 1.0);
+        let range = EditorFontPreferences::SIZES;
+        let size =
+            range.start() + (fraction * f32::from(range.end() - range.start())).round() as u8;
+        apply_size(shell, size, app);
+    }
+}
+
+fn apply_size(shell: &WeakEntity<DesktopShellView>, size: u8, app: &mut App) {
+    let _ = shell.update(app, |shell, cx| {
+        let before = shell.state.editor_font;
+        shell.state.editor_font.set_size(size);
+        if shell.state.editor_font != before {
+            shell.save_editor_font_preference(before);
+            cx.notify();
+        }
+    });
+}

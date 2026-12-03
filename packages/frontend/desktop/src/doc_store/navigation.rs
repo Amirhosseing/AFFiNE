@@ -420,6 +420,62 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn tag_route_uses_live_label_in_tab_topbar_and_explorer() {
+        use crate::{editor_host::tests::open_test_shell, split_view::DesktopRoute};
+
+        let id = "tag-9f8a-internal";
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+        assert!(
+            state
+                .store
+                .edit_navigation(NavigationEdit::CreateTag(WorkspaceTag {
+                    id: id.into(),
+                    name: "Design System".into(),
+                    color: "#0b79d0".into(),
+                }))
+        );
+        state
+            .store
+            .docs
+            .get_mut("doc-arch")
+            .unwrap()
+            .meta
+            .tags
+            .push(id.into());
+        state.store.touch_meta();
+        state.navigate_active_pane(DesktopRoute::Tag(id.into()));
+        let (platform, app, handle, window) = open_test_shell(state, 1280, 800);
+        for label in ["Design System", "Core UI"] {
+            window.request_frame();
+            platform.run_until_parked();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| {
+                        let elements = &window.frame_snapshot().elements;
+                        for surface in [
+                            "desktop.app_tabs.tab.0",
+                            "desktop.workbench.topbar",
+                            "desktop.explorer.heading",
+                        ] {
+                            assert_eq!(elements[surface].text.as_deref(), Some(label), "{surface}");
+                        }
+                        assert!(elements.contains_key("desktop.list.doc.doc-arch"));
+                        assert!(
+                            !elements
+                                .values()
+                                .any(|element| element.text.as_deref() == Some(id))
+                        );
+                        if label == "Design System" {
+                            assert!(shell.state.store.rename_tag(id, "Core UI"));
+                            cx.notify();
+                        }
+                    })
+                    .unwrap();
+            });
+        }
+    }
+
+    #[test]
     fn tag_colors_use_current_theme_and_preserve_custom_rgb() {
         for (color, light, dark) in [
             ("var(--affine-tag-blue)", 0xe1eeff, 0x084388),

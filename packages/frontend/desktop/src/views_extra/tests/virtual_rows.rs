@@ -33,7 +33,10 @@ fn virtual_rows_keep_spacers_and_anchor_after_height_order_and_document_changes(
     let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
     append_rows(&mut state, 8, ROW_TIME, false);
     let docs = state.store.visible_docs();
-    let keys: Vec<_> = docs.into_iter().map(DocRowKey::explorer).collect();
+    let keys: Vec<_> = docs
+        .into_iter()
+        .map(|doc| DocRowKey::explorer(doc, &state.store))
+        .collect();
     let geometry = |width| RowGeometry {
         width: px(width),
         rem: px(16.0),
@@ -356,4 +359,17 @@ fn explorer_list_and_grid_draw_unhydrated_peer_tags_in_the_inspector_fallback_co
             assert!(dot, "grid {grid}: no tag dot of #{rgb:06x}");
         }
     }
+}
+
+#[test]
+fn explorer_row_key_invalidates_when_attached_tag_is_renamed() {
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+    let before = DocRowKey::explorer(&state.store.get_doc("doc-arch").unwrap().meta, &state.store);
+    assert!(
+        state
+            .store
+            .rename_tag("architecture", "Longer Design System Label")
+    );
+    let after = DocRowKey::explorer(&state.store.get_doc("doc-arch").unwrap().meta, &state.store);
+    assert!(before != after);
 }

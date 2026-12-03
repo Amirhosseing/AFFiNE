@@ -10,6 +10,34 @@ const defaultFonts = [
   'NotoSansHebrew-Regular.ttf',
 ].map(name => '/assets/fonts/' + name);
 
+const serifFonts = {
+  serif: '/assets/fonts/SourceSerif4-VariableFont_opsz,wght.ttf',
+  serifItalic: '/assets/fonts/SourceSerif4-Italic-VariableFont_opsz,wght.ttf',
+};
+
+export function desktopFontUrls(manifest, legacyFonts) {
+  const base = [
+    'latin',
+    'mono',
+    'monoBold',
+    'monoItalic',
+    'monoBoldItalic',
+    'arabic',
+    'hebrew',
+  ].map(key => manifest?.[key]);
+  const hasManifest = base.every(url => typeof url === 'string' && url.length);
+  const urls = hasManifest ? base : [...(legacyFonts ?? defaultFonts)];
+  for (const [key, fallback] of Object.entries(serifFonts)) {
+    const url = manifest?.[key];
+    if (typeof url === 'string' && url.length) {
+      urls.push(url);
+    } else if (!hasManifest) {
+      urls.push(fallback);
+    }
+  }
+  return [...new Set(urls)];
+}
+
 async function fetchFont(url) {
   const response = await fetch(url);
   if (!response.ok)
@@ -285,7 +313,7 @@ function desktopHost(env, params, media) {
 
 export async function startDesktop(
   wasm,
-  fontUrls = defaultFonts,
+  fontUrls = desktopFontUrls(),
   search,
   prefersDark,
   preview,

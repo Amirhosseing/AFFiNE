@@ -570,6 +570,96 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cloud-sync")]
+    #[test]
+    fn tied_folder_drop_skips_in_place_writes_and_replays_an_insertion() {
+        use affine_store::workspace_db::WorkspaceDb;
+
+        use crate::{HostKind, organize::FolderDrop, session_ops::RowProof};
+
+        let table = WorkspaceDbTableName::Folders;
+        let mut session = WorkspaceSession::new(
+            "workspace",
+            "user",
+            42,
+            HostKind::Native,
+            "server",
+            "https://example.com",
+            1_000,
+        )
+        .unwrap();
+        for (id, parent, index) in [
+            ("parent", None, "a0"),
+            ("A", Some("parent"), "a1"),
+            ("B", Some("parent"), "a1"),
+            ("C", Some("parent"), "a1"),
+            ("D", None, "a2"),
+        ] {
+            session
+                .upsert_folder_row(
+                    &FolderRow {
+                        index: index.into(),
+                        ..row(id, parent, "folder")
+                    },
+                    1_010,
+                )
+                .unwrap();
+        }
+        let base = {
+            let dir = session.directory().lock_directory();
+            dir.db()
+                .db_table(table)
+                .unwrap()
+                .encode_update_v1()
+                .unwrap()
+        };
+        session.drain_stamped_persist_updates();
+        for drop in [FolderDrop::After("A"), FolderDrop::Before("C")] {
+            assert_eq!(
+                session.move_folder_row("B", drop, 1_020).unwrap(),
+                Some(vec![])
+            );
+            assert_eq!(session.pending_persist_count(), 0);
+            let dir = session.directory().lock_directory();
+            let folders = dir.db().db_table(table).unwrap();
+            for id in ["A", "B", "C"] {
+                assert_eq!(
+                    folders.get_row::<FolderRow>(id).unwrap().unwrap().index,
+                    "a1"
+                );
+            }
+        }
+
+        assert!(
+            session
+                .move_folder_row("D", FolderDrop::After("A"), 1_030)
+                .unwrap()
+                .is_some()
+        );
+        let updates = session.drain_stamped_persist_updates();
+        let [(update, stamp)] = updates.as_slice() else {
+            panic!("Expected one folder update, got {}", updates.len());
+        };
+        assert_eq!(update.doc_id, table.local_doc_id());
+        assert!(matches!(stamp.proof, RowProof::Pushed(_)));
+
+        let mut peer = WorkspaceDb::new("workspace", "user", 43);
+        peer.load_db_table(table, &base).unwrap();
+        peer.load_db_table(table, &update.update).unwrap();
+        let mut rows = peer
+            .db_table(table)
+            .unwrap()
+            .list_rows::<FolderRow>()
+            .unwrap();
+        rows.retain(|row| row.parent_id.as_deref() == Some("parent"));
+        rows.sort_unstable_by(|a, b| (&a.index, &a.id).cmp(&(&b.index, &b.id)));
+        assert!(
+            rows.iter()
+                .map(|row| row.id.as_str())
+                .eq(["A", "D", "B", "C"])
+        );
+    }
+
     fn row(id: &str, parent_id: Option<&str>, folder_type: &str) -> FolderRow {
         FolderRow {
             id: id.into(),

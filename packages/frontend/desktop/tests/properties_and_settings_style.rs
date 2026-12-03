@@ -137,6 +137,22 @@ fn page_width_radio_groups_match_web_geometry_colors_and_hover() -> Result<()> {
 }
 
 #[test]
+fn reselecting_the_effective_page_width_preserves_inheritance() -> Result<()> {
+    let shell = Shell::new(state(ThemeMode::Light, false, false))?;
+    let explicit_width =
+        |state: &DesktopAppState| state.store.get_doc(DOC).unwrap().meta.page_width;
+    assert_eq!(shell.frame_state(explicit_width)?, None);
+    shell.click("desktop.inspector.page_width.standard")?;
+    assert_eq!(shell.frame_state(explicit_width)?, None);
+    shell.click("desktop.inspector.page_width.full")?;
+    assert_eq!(
+        shell.frame_state(explicit_width)?,
+        Some(affine_desktop::doc_store::PageWidth::Full)
+    );
+    Ok(())
+}
+
+#[test]
 fn settings_close_and_inspector_link_rows_hover_with_the_layer_overlay() -> Result<()> {
     for theme in [ThemeMode::Light, ThemeMode::Dark] {
         let overlay = palette_for(theme).hover_overlay;

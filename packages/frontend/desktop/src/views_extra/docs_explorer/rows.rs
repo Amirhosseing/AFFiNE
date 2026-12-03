@@ -30,12 +30,13 @@ pub(super) fn doc_row(
     let store = &shell.state.store;
     let theme = shell.state.theme;
     let tag_color = |tag: &str| resolve_tag_color(tag, store, theme);
+    let tag_label = |tag: &str| store.tag_label(tag);
     let state = controls.state.read(app);
     let mut cards = keys.iter().filter_map(|key| {
         let doc = &store.get_doc(&key.id)?.meta;
         Some(doc_item(
             doc,
-            &tag_color,
+            (&tag_label, &tag_color),
             grid,
             (
                 state.selecting && writable,
@@ -78,7 +79,7 @@ pub(super) fn empty(label: &'static str, palette: DesktopPalette) -> Div {
 
 fn doc_item(
     doc: &DesktopDocMeta,
-    tag_color: &impl Fn(&str) -> u32,
+    (tag_label, tag_color): (&impl Fn(&str) -> String, &impl Fn(&str) -> u32),
     grid: bool,
     (selecting, selected): (bool, bool),
     palette: DesktopPalette,
@@ -175,7 +176,7 @@ fn doc_item(
     let tags = div().flex().flex_wrap().gap(px(4.0)).min_w_0().children(
         doc.tags
             .iter()
-            .map(|tag| tag_chip(tag, tag_color(tag), palette)),
+            .map(|tag| tag_chip(&tag_label(tag), tag_color(tag), palette)),
     );
     let timestamp = div()
         .flex_shrink(0.0)

@@ -4,8 +4,9 @@ use std::{cell::Cell, rc::Rc};
 
 use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
-    App, ClickEvent, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Stateful, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, svg,
+    App, Div, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, div, px, svg,
 };
 
 use super::{MODAL_ID, Page, SIDEBAR_WIDTH};
@@ -105,17 +106,43 @@ impl ui::Element for ScrollBody {
     }
 }
 
+pub(super) fn focus_stop(
+    id: &'static str,
+    stops: &mut Vec<FocusHandle>,
+    window: &mut Window,
+    app: &mut App,
+) -> FocusHandle {
+    let key = ElementId::NamedInteger(
+        SharedString::new_static("desktop.settings.focus"),
+        ui::hash(&id),
+    );
+    let handle = window
+        .use_keyed_state(key, app, |_, cx| cx.focus_handle())
+        .read(app)
+        .clone();
+    stops.push(handle.clone());
+    handle
+}
+
 pub(super) fn navigation(
     compact: bool,
     page: Page,
     selection: &Entity<Page>,
-    palette: DesktopPalette,
+    (palette, mode): (DesktopPalette, ui_tokens::ThemeMode),
+    stops: &mut Vec<FocusHandle>,
     window: &mut Window,
     app: &mut App,
-) -> impl IntoElement {
-    let item = |tab: Page| {
-        let selection = selection.clone();
+) -> impl IntoElement + use<> {
+    let tokens = crate::theme_tokens_for(mode);
+    let icon_color = crate::theme_color(tokens, "--affine-v2-icon-primary", tokens.text_primary);
+    let mut item = |tab: Page| {
+        let focus = focus_stop(tab.id(), stops, window, app);
+        let click_focus = focus.clone();
+        let selection_click = selection.clone();
+        let selection_key = selection.clone();
         let button = button(tab.id())
+            .track_focus(&focus)
+            .snapshot_focused(focus.is_focused(window))
             .bg(if page == tab {
                 palette.bg_pill
             } else {
@@ -127,13 +154,30 @@ pub(super) fn navigation(
             .flex_shrink(0.0)
             .text_size(px(if compact { 13.0 } else { 14.0 }))
             .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, move |_, window, app| {
+                window.focus(&click_focus, app);
+            })
             .on_click(move |_, _, app| {
-                selection.update(app, |selection, cx| {
+                selection_click.update(app, |selection, cx| {
                     if *selection != tab {
                         *selection = tab;
                         cx.notify();
                     }
                 });
+            })
+            .on_key_down(move |event, window, app| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    && !event.keystroke.modifiers.modified()
+                {
+                    selection_key.update(app, |selection, cx| {
+                        if *selection != tab {
+                            *selection = tab;
+                            cx.notify();
+                        }
+                    });
+                    window.prevent_default();
+                    app.stop_propagation();
+                }
             });
         (if compact {
             button
@@ -143,7 +187,7 @@ pub(super) fn navigation(
                 svg()
                     .data(icon.svg.as_bytes())
                     .size(px(16.0))
-                    .text_color(palette.text_secondary),
+                    .text_color(icon_color),
             )
         })
         .child(tab.labels().0)
@@ -169,11 +213,11 @@ pub(super) fn navigation(
                     .flex_row()
                     .flex_wrap()
                     .gap(px(4.0))
-                    .children(Page::ALL.into_iter().map(item)),
+                    .children(Page::ALL.into_iter().map(&mut item)),
             )
             .into_any_element()
     } else {
-        let group = |label, tabs: &[Page]| {
+        let mut group = |label, tabs: &[Page]| {
             div()
                 .flex()
                 .flex_col()
@@ -187,17 +231,20 @@ pub(super) fn navigation(
                         .text_color(palette.text_secondary)
                         .child(label),
                 )
-                .children(tabs.iter().copied().map(item))
+                .children(tabs.iter().copied().map(&mut item))
         };
+        let general = group("General", &Page::GENERAL);
+        let workspace = group("Workspace", &Page::WORKSPACE);
+        let about = item(Page::About);
         let body = nav
             .min_h(ui::relative(1.0))
             .pt(px(18.0))
             .gap(px(16.0))
             .child(title)
-            .child(group("General", &Page::GENERAL))
-            .child(group("Workspace", &Page::WORKSPACE))
+            .child(general)
+            .child(workspace)
             .child(div().flex_1())
-            .child(item(Page::About));
+            .child(about);
         scroll_area(
             "desktop.settings.navigation",
             "desktop.settings.navigation.state",
@@ -221,28 +268,40 @@ pub(super) fn button(id: &'static str) -> Stateful<Div> {
         .cursor_pointer()
 }
 
-pub(super) fn picker<T: Copy + PartialEq + 'static>(
+pub(super) fn picker<T, C, F>(
     shell: &Entity<DesktopShellView>,
     _palette: DesktopPalette,
-    choices: impl IntoIterator<Item = (&'static str, &'static str, T)>,
+    choices: C,
     selected: T,
-    apply: impl Fn(&mut DesktopAppState, T) + Copy + 'static,
-) -> impl IntoElement {
+    apply: F,
+    stops: &mut Vec<FocusHandle>,
+    window: &mut Window,
+    app: &mut App,
+) -> impl IntoElement + use<T, C, F>
+where
+    T: Copy + PartialEq + 'static,
+    C: IntoIterator<Item = (&'static str, &'static str, T)>,
+    F: Fn(&mut DesktopAppState, T) + Copy + 'static,
+{
     let items = choices
         .into_iter()
         .map(|(id, label, value)| {
+            let focus = focus_stop(id, stops, window, app);
             let shell: WeakEntity<DesktopShellView> = shell.downgrade();
             SwitchItem {
                 id,
                 label,
                 selected: selected == value,
-                on_click: Some(Box::new(move |_, _, app| {
+                focus: Some(focus),
+                activate: Some(Rc::new(move |app| {
                     let _ = shell.update(app, |view, cx| {
                         let before = (view.state.default_doc_mode, view.state.theme_preference);
                         let before_full_width = view.state.full_width_layout();
+                        let before_font = view.state.editor_font;
                         apply(&mut view.state, value);
                         view.save_preferences(before);
                         view.save_full_width_preference(before_full_width);
+                        view.save_editor_font_preference(before_font);
                         cx.notify();
                     });
                 })),
@@ -274,23 +333,24 @@ pub(crate) fn page_width_picker(
     ]
     .into_iter()
     .map(|(id, label, width)| {
-        let on_click: Option<ClickHandler> = writable.then(|| {
+        let activate: Option<ActivateHandler> = writable.then(|| {
             let shell = shell.downgrade();
             let doc_id = doc_id.to_owned();
             let workspace = workspace.to_owned();
-            Box::new(move |_: &ClickEvent, _: &mut Window, app: &mut App| {
+            Rc::new(move |app: &mut App| {
                 let _ = shell.update(app, |shell, cx| {
                     if shell.state.store.active_workspace().id == workspace {
                         shell.apply_doc_page_width(&doc_id, width, cx);
                     }
                 });
-            }) as ClickHandler
+            }) as ActivateHandler
         });
         SwitchItem {
             id,
             label,
             selected: (width == PageWidth::Full) == full_width,
-            on_click,
+            focus: None,
+            activate,
         }
     })
     .collect();
@@ -426,7 +486,7 @@ pub(super) fn readonly_select(
         )
 }
 
-type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+type ActivateHandler = Rc<dyn Fn(&mut App)>;
 
 /// Track inset around the options of a Web `RadioGroup`.
 const SWITCH_PADDING: f32 = 2.0;
@@ -464,8 +524,9 @@ struct SwitchItem {
     id: &'static str,
     label: &'static str,
     selected: bool,
+    focus: Option<FocusHandle>,
     /// `None` renders the option read-only.
-    on_click: Option<ClickHandler>,
+    activate: Option<ActivateHandler>,
 }
 
 /// Web `RadioGroup` in the `--affine-v2-switch-*` colors of the current theme.
@@ -479,7 +540,7 @@ struct SwitchGroup {
 }
 
 impl RenderOnce for SwitchGroup {
-    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         let mode = self.shell.read(app).state().theme;
         let tokens = crate::theme_tokens_for(mode);
         let color = |token| crate::theme_color(tokens, token, tokens.text_primary);
@@ -518,13 +579,13 @@ impl RenderOnce for SwitchGroup {
                     pill.bg(active)
                         .shadow(crate::theme_shadow(mode, "--affine-button-shadow"))
                         .text_color(text_selected)
-                } else if item.on_click.is_some() {
+                } else if item.activate.is_some() {
                     pill.text_color(text)
                         .group_hover(SWITCH_GROUP, move |style| style.bg(hover))
                 } else {
                     pill.text_color(text)
                 };
-                let option = div()
+                let mut option = div()
                     .id(item.id)
                     .snapshot(item.id, parent)
                     .group(SWITCH_GROUP)
@@ -533,8 +594,32 @@ impl RenderOnce for SwitchGroup {
                     .min_w_0()
                     .items_center()
                     .child(pill);
-                match item.on_click {
-                    Some(on_click) => option.cursor_pointer().on_click(on_click),
+                if let Some(focus) = item.focus {
+                    let down_focus = focus.clone();
+                    option = option
+                        .track_focus(&focus)
+                        .snapshot_focused(focus.is_focused(window))
+                        .on_mouse_down(MouseButton::Left, move |_, window, app| {
+                            window.focus(&down_focus, app);
+                        });
+                }
+                match item.activate {
+                    Some(_) if item.selected => option.cursor_pointer(),
+                    Some(activate) => {
+                        let click_activate = activate.clone();
+                        option
+                            .cursor_pointer()
+                            .on_click(move |_, _, app| click_activate(app))
+                            .on_key_down(move |event, window, app| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                    && !event.keystroke.modifiers.modified()
+                                {
+                                    activate(app);
+                                    window.prevent_default();
+                                    app.stop_propagation();
+                                }
+                            })
+                    }
                     None => option.cursor(ui::CursorStyle::Arrow).opacity(0.6),
                 }
             }))

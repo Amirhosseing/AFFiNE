@@ -352,6 +352,13 @@ pub fn plan_folder_drop(
     let lower = before.last().map(|row| row.index.as_str());
     let upper = after.first().map(|row| row.index.as_str());
     let parent_id = parent.map(str::to_owned);
+    let key = (&source.index, &source.id);
+    if source.parent_id == parent_id
+        && before.last().is_none_or(|row| (&row.index, &row.id) < key)
+        && after.first().is_none_or(|row| key < (&row.index, &row.id))
+    {
+        return Some(Vec::new());
+    }
     if let Some(tied) = lower.filter(|lower| Some(*lower) == upper) {
         let start = before.partition_point(|row| row.index.as_str() < tied);
         let end = after.partition_point(|row| row.index.as_str() == tied);
@@ -376,13 +383,6 @@ pub fn plan_folder_drop(
         );
     }
 
-    let key = (&source.index, &source.id);
-    if source.parent_id == parent_id
-        && before.last().is_none_or(|row| (&row.index, &row.id) < key)
-        && after.first().is_none_or(|row| key < (&row.index, &row.id))
-    {
-        return Some(Vec::new());
-    }
     let index = generate_key_between(lower, upper).ok()?;
     Some(vec![FolderRow {
         parent_id,

@@ -3,7 +3,10 @@
 use affine_store::directory::DocMode;
 
 use super::DesktopShellView;
-use crate::{doc_store::PageWidth, state::ThemePreference};
+use crate::{
+    doc_store::PageWidth,
+    state::{EditorFontPreferences, ThemePreference},
+};
 
 impl DesktopShellView {
     #[cfg(target_arch = "wasm32")]
@@ -18,6 +21,10 @@ impl DesktopShellView {
         let _ = before;
         #[cfg(target_arch = "wasm32")]
         self.save_host_preferences(before);
+    }
+
+    pub(crate) fn save_editor_font_preference(&self, before: EditorFontPreferences) {
+        crate::wasm_entry::save_editor_font(before, self.state.editor_font);
     }
 
     pub(crate) fn save_full_width_preference(&self, before: bool) {

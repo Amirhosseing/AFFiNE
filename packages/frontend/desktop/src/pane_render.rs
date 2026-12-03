@@ -168,7 +168,7 @@ pub(crate) fn render_pane_content(
         }
         DesktopRoute::Tag(tag) => render_doc_list_view(
             pane_idx,
-            &format!("#{tag}"),
+            &store.tag_label(&tag),
             "Documents carrying this workspace tag.",
             store.docs_for_tag(&tag),
             scroll_y,
