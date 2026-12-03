@@ -121,7 +121,7 @@ struct IosHostS3SmokeTest {
     do {
       smokeLog("START [1/7]: PDFKit geometry and guards")
       try testPdfKitFourPageGeometryAndGuards()
-      smokeLog("START [2/7]: touch ownership and readonly positions")
+      smokeLog("START [2/7]: touch ownership and readonly positions pid=\(getpid())")
       testTouchOwnershipPartitionAndReadonlyDocPositions()
       smokeLog("START [3/7]: keyboard avoidance")
       testKeyboardAvoidancePerFrameSlideOverAndBackgroundResume()
@@ -323,7 +323,8 @@ struct IosHostS3SmokeTest {
   /// 2. Single-owner `UITextInteractionDelegate` touch partition & side-effect-free document `UITextPosition` model.
   @MainActor
   static func testTouchOwnershipPartitionAndReadonlyDocPositions() {
-    let vc = MetalHostViewController()
+    IosHostStartupTiming.enabled = true
+    let vc = IosHostStartupTiming.measure("MetalHostViewController") { MetalHostViewController() }
     smokeLog("[2/7] Constructed MetalHostViewController")
     vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
     smokeLog("[2/7] Accessed the view and set its frame")
@@ -334,7 +335,10 @@ struct IosHostS3SmokeTest {
       requireS3(false, "hostPointer must be initialized")
       return
     }
-    _ = affine_ios_host_render_frame(handle, 1.0)
+    IosHostStartupTiming.measure("first frame") {
+      _ = affine_ios_host_render_frame(handle, 1.0)
+    }
+    IosHostStartupTiming.enabled = false
     smokeLog("[2/7] Rendered the first frame")
     let textInteraction = vc.textHostView.interactions.compactMap { $0 as? UITextInteraction }.first
     smokeLog("[2/7] Read the text interaction")
@@ -1311,6 +1315,21 @@ struct IosHostS3SmokeTest {
       markerOccurrences == 1,
       "Idempotent retry after checkpoint failure must insert text EXACTLY once, got \(markerOccurrences) in \(snapAfterRetry)"
     )
+    if Bundle.main.bundleIdentifier == nil {
+      let defaultManifest = try! ShareExtensionBridge().stageItem(
+        ShareInboxItem(
+          id: "ios-share-default-1",
+          documentId: "share-doc-default",
+          title: "Default share inbox",
+          content: ShareInboxContent(kind: .text, url: nil, text: "Default share inbox")
+        )
+      )
+      let count = ShareExtensionBridge().drainAndIngestIntoHost(handle, workspace: shareWs2)
+      requireS3(
+        count == 1 && !FileManager.default.fileExists(atPath: defaultManifest.path),
+        "A new default bridge must consume the staged share"
+      )
+    }
     shareCoord2.closeAll()
 
     // 3) StoreKit 2 expiration & revocation reconciliation (`0.27.5` `PricingConfiguration` IDs):
@@ -1417,6 +1436,21 @@ struct IosHostS3SmokeTest {
         && paywall2.activeEntitlements.keys.sorted() == ["tx-ios-1"],
       "Unknown product must never mask valid subscription or enter activeEntitlements (got \(coexistingJson))"
     )
+
+    if Bundle.main.bundleIdentifier == nil {
+      let defaultPaywall = AffinePaywallBridge()
+      requireS3(
+        defaultPaywall.applyVerifiedTransactionUpdate(activeSnap, host: handle, now: fixedNow),
+        "The default paywall must persist the entitlement"
+      )
+      let restartedPaywall = AffinePaywallBridge()
+      restartedPaywall.attach(host: vcFreshPaywall.hostPointer!, now: fixedNow)
+      requireS3(
+        restartedPaywall.activeEntitlements.keys.sorted() == ["tx-ios-1"],
+        "A new default paywall must restore the entitlement"
+      )
+      try! FileManager.default.removeItem(at: ShareExtensionBridge.unbundledStorageDirectory)
+    }
 
     // Disk persistence failure rollback: pointing entitlementFileUrl at an existing directory causes atomic write
     // to fail and MUST leave both Swift memory and Rust paywall state untouched.

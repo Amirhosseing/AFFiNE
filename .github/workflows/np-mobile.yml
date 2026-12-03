@@ -596,6 +596,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/frontend -> target
+          shared-key: ios-device-check
           key: np-mobile-ios-device-v1
 
       - name: Check affine-ios-host and ui for iOS device target
@@ -628,6 +629,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/frontend -> target
+          shared-key: ios-sim-host
           key: np-mobile-ios-host-v5
 
       - name: Build affine-ios-host staticlib for iOS Simulator
@@ -641,80 +643,20 @@ jobs:
           IOS_LIB_BYTES=$(stat -f '%z' target/aarch64-apple-ios-sim/debug/libaffine_ios_host.a)
           echo "iOS staticlib libaffine_ios_host.a bytes: ${IOS_LIB_BYTES}"
           test "$IOS_LIB_BYTES" -le 650000000
+          echo "$(date -u +%FT%TZ) Rust staticlib ready"
 
       - name: Link zero-CocoaPods Swift iOS host and run 7/7 Simulator smoke tests
         shell: bash
         run: |
-          monotonic_ms() {
-            python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
-          }
-
           run_timed() {
-            local label="$1" started rc=0
+            local label="$1" started=$SECONDS rc=0
             shift
-            started=$(monotonic_ms)
-            echo "Start $label at ${started}ms"
+            echo "$(date -u +%FT%TZ) Start $label"
             "$@" || rc=$?
-            echo "End $label after $(( $(monotonic_ms) - started ))ms (status $rc)"
+            echo "$(date -u +%FT%TZ) End $label after $(( SECONDS - started ))s (status $rc)"
             return "$rc"
           }
 
-          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          SMOKE_SOURCES=()
-          for f in packages/frontend/hosts/ios/Sources/*.swift; do
-            case "$(basename "$f")" in
-              AppDelegate.swift|SceneDelegate.swift|main.swift) continue ;;
-            esac
-            SMOKE_SOURCES+=("$f")
-          done
-
-          run_timed AffineIosHost swiftc -emit-executable \
-            -sdk "$SDK" \
-            -target arm64-apple-ios16.0-simulator \
-            -import-objc-header packages/frontend/hosts/ios/include/affine_mobile_host.h \
-            -L packages/frontend/target/aarch64-apple-ios-sim/debug \
-            -laffine_ios_host \
-            -framework UIKit \
-            -framework QuartzCore \
-            -framework Metal \
-            -framework WebKit \
-            -framework PDFKit \
-            -framework CoreText \
-            -framework CoreGraphics \
-            -framework CoreVideo \
-            -framework CoreFoundation \
-            -framework Foundation \
-            -framework UniformTypeIdentifiers \
-            -framework StoreKit \
-            -framework AuthenticationServices \
-            -o /tmp/AffineIosHost \
-            packages/frontend/hosts/ios/Sources/*.swift
-
-          run_timed IosHostS3SmokeTest swiftc -emit-executable \
-            -sdk "$SDK" \
-            -target arm64-apple-ios16.0-simulator \
-            -import-objc-header packages/frontend/hosts/ios/include/affine_mobile_host.h \
-            -L packages/frontend/target/aarch64-apple-ios-sim/debug \
-            -laffine_ios_host \
-            -framework UIKit \
-            -framework QuartzCore \
-            -framework Metal \
-            -framework WebKit \
-            -framework PDFKit \
-            -framework CoreText \
-            -framework CoreGraphics \
-            -framework CoreVideo \
-            -framework CoreFoundation \
-            -framework Foundation \
-            -framework UniformTypeIdentifiers \
-            -framework StoreKit \
-            -framework AuthenticationServices \
-            -o /tmp/IosHostS3SmokeTest \
-            "${SMOKE_SOURCES[@]}" \
-            packages/frontend/hosts/ios/tests/IosHostS3SmokeTest.swift
-
-          test -s /tmp/AffineIosHost
-          test -s /tmp/IosHostS3SmokeTest
           SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
           data = json.load(sys.stdin)["devices"]
@@ -728,18 +670,218 @@ jobs:
           sys.exit(1)
           ')
           echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
-          boot_rc=0
-          boot_output=$(xcrun simctl boot "$SIM_UDID" 2>&1) || boot_rc=$?
-          if [ "$boot_rc" -ne 0 ]; then
-            printf '%s\n' "$boot_output" >&2
-            if ! grep -Fxq 'Unable to boot device in current state: Booted' <<< "$boot_output"; then
-              exit "$boot_rc"
+
+          smoke_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/ios-host.XXXXXXXX")
+          trap 'rm -rf "$smoke_dir"' EXIT
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          SMOKE_SOURCES=()
+          for f in packages/frontend/hosts/ios/Sources/*.swift; do
+            case "$(basename "$f")" in
+              AppDelegate.swift|SceneDelegate.swift|main.swift) continue ;;
+            esac
+            SMOKE_SOURCES+=("$f")
+          done
+
+          swift_flags=(
+            -emit-executable
+            -sdk "$SDK"
+            -target arm64-apple-ios16.0-simulator
+            -import-objc-header packages/frontend/hosts/ios/include/affine_mobile_host.h
+            -L packages/frontend/target/aarch64-apple-ios-sim/debug
+            -laffine_ios_host
+            -framework UIKit
+            -framework QuartzCore
+            -framework Metal
+            -framework WebKit
+            -framework PDFKit
+            -framework CoreText
+            -framework CoreGraphics
+            -framework CoreVideo
+            -framework CoreFoundation
+            -framework Foundation
+            -framework UniformTypeIdentifiers
+            -framework StoreKit
+            -framework AuthenticationServices
+          )
+
+          prepare_simulator() {
+            local state boot_output boot_rc=0
+            state=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          for devices in json.load(sys.stdin)["devices"].values():
+              for device in devices:
+                  if device["udid"] == sys.argv[1]:
+                      print(device["state"])
+                      sys.exit(0)
+          sys.exit(1)
+          ' "$SIM_UDID") || return $?
+
+            case "$state" in
+              Shutdown)
+                boot_output=$(xcrun simctl boot "$SIM_UDID" 2>&1) || boot_rc=$?
+                if [ "$boot_rc" -ne 0 ]; then
+                  printf '%s\n' "$boot_output" >&2
+                  if ! grep -Exq 'Unable to boot device in current state: (Booted|Booting)' <<< "$boot_output"; then
+                    return "$boot_rc"
+                  fi
+                fi
+                ;;
+              Booted|Booting) ;;
+              *) echo "Unexpected Simulator state $state for $SIM_UDID" >&2; return 1 ;;
+            esac
+            xcrun simctl bootstatus "$SIM_UDID" -b || return $?
+            echo "$(date -u +%FT%TZ) Simulator ready: $SIM_UDID"
+          }
+
+          # Each task reports when it finishes so failures appear in completion order.
+          mkfifo "$smoke_dir/completed"
+          exec 3<>"$smoke_dir/completed"
+          run_parallel() {
+            set +m
+            local label="$1" rc=0
+            run_timed "$@" > "$smoke_dir/$label.log" 2>&1 || rc=$?
+            printf '%s\n' "$label" >&3
+            return "$rc"
+          }
+
+          # Give each task a process group so cancellation reaches its child processes.
+          set -m
+          run_parallel AffineIosHost swiftc "${swift_flags[@]}" \
+            -o "$smoke_dir/AffineIosHost" packages/frontend/hosts/ios/Sources/*.swift &
+          host_pid=$!
+          run_parallel IosHostS3SmokeTest swiftc "${swift_flags[@]}" \
+            -o "$smoke_dir/IosHostS3SmokeTest" "${SMOKE_SOURCES[@]}" \
+            packages/frontend/hosts/ios/tests/IosHostS3SmokeTest.swift &
+          smoke_link_pid=$!
+          run_parallel Simulator prepare_simulator &
+          simulator_pid=$!
+          set +m
+
+          parallel_rc=0
+          for _ in 1 2 3; do
+            read -r label <&3
+            case "$label" in
+              AffineIosHost) pid=$host_pid ;;
+              IosHostS3SmokeTest) pid=$smoke_link_pid ;;
+              Simulator) pid=$simulator_pid ;;
+            esac
+            rc=0
+            wait "$pid" || rc=$?
+            cat "$smoke_dir/$label.log"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::$label failed with status $rc"
+              parallel_rc=$rc
+              break
             fi
+          done
+          exec 3>&-
+          if [ "$parallel_rc" -ne 0 ]; then
+            task_groups=("-$host_pid" "-$smoke_link_pid" "-$simulator_pid")
+            kill -TERM -- "${task_groups[@]}" 2>/dev/null || true
+            sleep 0.1
+            kill -KILL -- "${task_groups[@]}" 2>/dev/null || true
+            wait "$host_pid" "$smoke_link_pid" "$simulator_pid" || true
+            exit "$parallel_rc"
           fi
+
+          test -s "$smoke_dir/AffineIosHost"
+          test -s "$smoke_dir/IosHostS3SmokeTest"
+          # Allow the host to sample the Simulator test process.
+          cat > "$smoke_dir/smoke-entitlements.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.get-task-allow</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign --force --sign - --entitlements "$smoke_dir/smoke-entitlements.plist" "$smoke_dir/IosHostS3SmokeTest"
           echo "Running iOS smoke tests on Simulator UDID: $SIM_UDID"
-          run_timed "Simulator bootstatus" xcrun simctl bootstatus "$SIM_UDID" -b
-          if SIMCTL_CHILD_NSUnbufferedIO=YES xcrun simctl spawn "$SIM_UDID" /tmp/IosHostS3SmokeTest; then
-            :
+          run_smoke() {
+            SIMCTL_CHILD_NSUnbufferedIO=YES python3 - "$SIM_UDID" "$smoke_dir/IosHostS3SmokeTest" <<'PYTHON'
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          from pathlib import Path
+
+          construction_done = threading.Event()
+          smoke = subprocess.Popen(
+              ["xcrun", "simctl", "spawn", sys.argv[1], sys.argv[2]],
+              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+          )
+
+          def main_thread_stack(path):
+              in_graph = False
+              stack = []
+              thread_header = re.compile(r"^ {4}\d+ Thread_")
+              with path.open(errors="replace") as report:
+                  for line in report:
+                      if line.startswith("Call graph:"):
+                          in_graph = True
+                      elif in_graph and thread_header.match(line):
+                          if stack:
+                              break
+                          if "com.apple.main-thread" in line:
+                              stack.append(line.rstrip())
+                      elif stack:
+                          if not line.strip():
+                              break
+                          if len(stack) == 120:
+                              stack.append("Main thread stack truncated after 120 lines.")
+                              break
+                          stack.append(line.rstrip())
+                      elif in_graph and not line.startswith(" "):
+                          break
+              return "\n".join(["Call graph:", *stack]) if stack else ""
+
+          def sample_slow_construction(pid):
+              if construction_done.wait(timeout=5):
+                  return
+              print(f"Controller construction exceeds 5s. Sample smoke PID {pid}.", flush=True)
+              try:
+                  with tempfile.TemporaryDirectory() as directory:
+                      path = Path(directory) / "smoke.sample"
+                      result = subprocess.run(
+                          ["sample", pid, "1", "-mayDie", "-file", str(path)],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace", timeout=60,
+                      )
+                      if result.returncode:
+                          print(f"Smoke stack sample failed ({result.returncode}): {result.stdout.strip()}", flush=True)
+                          return
+                      stack = main_thread_stack(path)
+                      if stack:
+                          sys.stdout.write(stack + "\n")
+                          sys.stdout.flush()
+                      else:
+                          print("Smoke stack sample has no main thread stack.", flush=True)
+              except (OSError, subprocess.TimeoutExpired) as exc:
+                  print(f"Smoke stack sample failed: {exc}", flush=True)
+
+          sampler = None
+          with smoke.stdout:
+              for line in smoke.stdout:
+                  if "[2/7] Constructed MetalHostViewController" in line:
+                      construction_done.set()
+                  print(line, end="", flush=True)
+                  start = re.search(r"START \[2/7\].* pid=([1-9][0-9]*)$", line)
+                  if start and sampler is None:
+                      sampler = threading.Thread(target=sample_slow_construction, args=(start[1],))
+                      sampler.start()
+          construction_done.set()
+          if sampler is not None:
+              sampler.join()
+          status = smoke.wait()
+          sys.exit(status if status >= 0 else 128 - status)
+          PYTHON
+          }
+
+          if run_timed "Seven iOS smoke tests" run_smoke; then
+            echo "$(date -u +%FT%TZ) Seven iOS smoke tests passed"
           else
             rc=$?
             echo "::warning::IosHostS3SmokeTest exited with status $rc; collecting last 2m Simulator WebKit logs" >&2
@@ -755,7 +897,10 @@ jobs:
         if: always() && env.SIM_UDID != ''
         timeout-minutes: 1
         continue-on-error: true
-        run: xcrun simctl shutdown "$SIM_UDID" || true
+        run: |
+          echo "$(date -u +%FT%TZ) Shut down Simulator $SIM_UDID"
+          xcrun simctl shutdown "$SIM_UDID"
+          echo "$(date -u +%FT%TZ) Simulator shut down"
 
       - name: Remove iOS host archives before cache save
         working-directory: packages/frontend/target/aarch64-apple-ios-sim/debug

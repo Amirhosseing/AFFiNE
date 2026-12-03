@@ -101,6 +101,9 @@ final class AffinePaywallBridge {
   init(entitlementFileUrl: URL? = nil) {
     if let entitlementFileUrl {
       self.entitlementFileUrl = entitlementFileUrl
+    } else if Bundle.main.bundleIdentifier == nil {
+      self.entitlementFileUrl = ShareExtensionBridge.unbundledStorageDirectory
+        .appendingPathComponent("affine-paywall-entitlements.json")
     } else if let appSupport = FileManager.default.urls(
       for: .applicationSupportDirectory,
       in: .userDomainMask

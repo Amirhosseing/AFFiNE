@@ -1,6 +1,29 @@
+import Darwin
 import QuartzCore
 import UIKit
 import UniformTypeIdentifiers
+
+@MainActor
+struct IosHostStartupTiming {
+  static var enabled = false
+
+  private let wallStart = DispatchTime.now().uptimeNanoseconds
+  private let cpuStart = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+
+  func finish(_ label: String) {
+    let cpuMs = Double(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - cpuStart) / 1_000_000
+    let wallMs = Double(DispatchTime.now().uptimeNanoseconds - wallStart) / 1_000_000
+    print(String(format: "iOS startup %@ wall_ms=%.3f cpu_ms=%.3f", label, wallMs, cpuMs))
+    fflush(stdout)
+  }
+
+  static func measure<Value>(_ label: String, _ makeValue: () -> Value) -> Value {
+    let timing = enabled ? Self() : nil
+    let value = makeValue()
+    timing?.finish(label)
+    return value
+  }
+}
 
 private let affineBlocksuiteSnapshotUti = "pro.affine.blocksuite-snapshot"
 private let affineMarkdownUti = "net.daringfireball.markdown"
@@ -446,7 +469,9 @@ final class MetalHostView: UIView, UITextInput {
   private(set) var lastCopiedText: String?
   private(set) var editorInputNotificationCount: Int = 0
 
-  private let emptyInputView = UIView(frame: .zero)
+  private let emptyInputView = IosHostStartupTiming.measure("empty input UIView") {
+    UIView(frame: .zero)
+  }
   private var lastPresentedSystemKeyboard = false
   private var lastWantsCodeInput = false
   private(set) var isInsideImeMutation = false
@@ -1814,11 +1839,17 @@ final class MetalHostViewController:
   private let hostView = MetalHostView()
   private let keyboardAvoidanceCoordinator = KeyboardAvoidanceCoordinator()
   private let pdfRendererBridge = PdfRendererBridge()
-  private let textRenderingBridge = TextRenderingBridge()
+  private let textRenderingBridge = IosHostStartupTiming.measure("TextRenderingBridge") {
+    TextRenderingBridge()
+  }
   private let hapticsBridge = HapticsBridge()
   private let bootstrapCoordinator = HostBootstrapCoordinator()
-  private let shareExtensionBridge = ShareExtensionBridge()
-  private let paywallBridge = AffinePaywallBridge()
+  private let shareExtensionBridge = IosHostStartupTiming.measure("ShareExtensionBridge") {
+    ShareExtensionBridge()
+  }
+  private let paywallBridge = IosHostStartupTiming.measure("AffinePaywallBridge") {
+    AffinePaywallBridge()
+  }
   private let onboardingSignInBridge = OnboardingSignInBridge()
   private var editorMetalLayer: CAMetalLayer?
   private var textInteraction: UITextInteraction?
@@ -1928,12 +1959,14 @@ final class MetalHostViewController:
   }
 
   override func loadView() {
-    let root = UIView()
+    let root = IosHostStartupTiming.measure("root UIView") { UIView() }
     root.backgroundColor = .white
     view = root
   }
 
   override func viewDidLoad() {
+    let timing = IosHostStartupTiming.enabled ? IosHostStartupTiming() : nil
+    defer { timing?.finish("viewDidLoad") }
     super.viewDidLoad()
     view.backgroundColor = .white
     hostView.isMultipleTouchEnabled = true

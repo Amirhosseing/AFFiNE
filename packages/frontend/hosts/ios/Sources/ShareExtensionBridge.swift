@@ -169,6 +169,9 @@ private struct ShareIngestOutcomePayload: Decodable {
 /// (`blobs` + `updates` + `clocks` + `db$docProperties` + `share_ingest_receipts`).
 final class ShareExtensionBridge: @unchecked Sendable {
   static let appGroupIdentifier = "group.app.affine.pro"
+  static let unbundledStorageDirectory = FileManager.default.temporaryDirectory
+    .appendingPathComponent("affine-ios-\(UUID().uuidString)", isDirectory: true)
+
   static let inboxDirectoryName = "ShareInbox"
   static let attachmentsDirectoryName = "Attachments"
   static let invalidDirectoryName = "Invalid"
@@ -211,6 +214,9 @@ final class ShareExtensionBridge: @unchecked Sendable {
   init(inboxDirectory: URL? = nil) {
     if let inboxDirectory {
       self.inboxDirectory = inboxDirectory
+    } else if Bundle.main.bundleIdentifier == nil {
+      self.inboxDirectory = Self.unbundledStorageDirectory
+        .appendingPathComponent(Self.inboxDirectoryName, isDirectory: true)
     } else if let groupUrl = FileManager.default.containerURL(
       forSecurityApplicationGroupIdentifier: Self.appGroupIdentifier
     ) {
