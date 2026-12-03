@@ -16,6 +16,7 @@ mod order;
 mod overlay;
 mod overlay_label;
 mod overlay_outline;
+mod present;
 mod quick_connect;
 mod quick_connect_preview;
 mod remote_presence;
@@ -98,3 +99,5 @@ use canvas::{
     prepare_surface_block,
 };
 use quick_connect::build_connector_preview;
+
+pub use present::{NavigatorMode, PresentationFrame, presentation_frames, presentation_mask};

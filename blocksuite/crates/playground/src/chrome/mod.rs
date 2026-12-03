@@ -385,6 +385,10 @@ impl PlaygroundView {
         if viewport_width > 0.0 && viewport_height > 0.0 {
             self.edgeless.ensure_camera_initialized(&snapshot, vp_size);
         }
+        let presenting = self.edgeless.authoring.tool == edgeless::EdgelessTool::Present;
+        if presenting {
+            self.update_presentation_camera(vp_size);
+        }
         let now_ms = self.now_ms(cx);
         self.edgeless.authoring.last_frame_now_ms = now_ms;
         self.step_edgeless_fling(now_ms, window);
@@ -458,14 +462,18 @@ impl PlaygroundView {
             };
             edgeless::prepare_edgeless_scene(&mut self.edgeless, &prep_input, window)
         };
-        let (zoom_controls, mut toolbar) = self.step_edgeless_controls_and_toolbar(
-            vp_origin,
-            vp_size,
-            viewport_width,
-            palette,
-            window,
-            cx,
-        );
+        let (canvas_controls, mut toolbar) = if presenting {
+            self.presentation_controls(vp_size, palette, cx)
+        } else {
+            self.step_edgeless_controls_and_toolbar(
+                vp_origin,
+                vp_size,
+                viewport_width,
+                palette,
+                window,
+                cx,
+            )
+        };
         if self.active_note_touch_table_bar(viewport_width) {
             toolbar = None;
         }
@@ -508,10 +516,11 @@ impl PlaygroundView {
             toolbar.is_none(),
             caption_elements
                 .into_iter()
-                .chain([zoom_controls])
+                .chain([canvas_controls])
                 .chain(toolbar),
         );
-        let needs_text_input = !self.has_non_text_modal_open()
+        let needs_text_input = !presenting
+            && !self.has_non_text_modal_open()
             && (self.edgeless.authoring.inline_edit.is_some()
                 || self.overlays.active_text_field().is_some()
                 || !self.edgeless_readonly);
@@ -550,25 +559,15 @@ impl PlaygroundView {
             .on_pinch(cx.listener(Self::on_edgeless_pinch))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
-                    if this.edgeless_caption_mouse_down(event, window, cx) {
-                        return;
-                    }
-                    if this.try_click_edgeless_note_latex(
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        event.click_count,
-                        window,
-                        cx,
-                    ) {
-                        return;
-                    }
-                    this.on_edgeless_left_down(event, window, cx);
-                }),
+                cx.listener(Self::on_edgeless_canvas_press),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(Self::edgeless_right_mouse_down),
+                cx.listener(|this, event, window, cx| {
+                    if this.edgeless.authoring.tool != edgeless::EdgelessTool::Present {
+                        this.edgeless_right_mouse_down(event, window, cx);
+                    }
+                }),
             )
             .on_mouse_down(
                 MouseButton::Middle,

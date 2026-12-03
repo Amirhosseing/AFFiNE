@@ -636,6 +636,22 @@ impl DesktopEditorHost {
         self.pane_editors.get(&pane_id).map(|m| m.entity.clone())
     }
 
+    pub(crate) fn toggle_pane_presentation(
+        &self,
+        pane_id: PaneId,
+        doc_id: &str,
+        window: &mut ui::Window,
+        cx: &mut Context<DesktopShellView>,
+    ) {
+        if let Some(mounted) = self.pane_editors.get(&pane_id)
+            && mounted.doc_id == doc_id
+        {
+            mounted
+                .entity
+                .update(cx, |view, cx| view.toggle_presentation(window, cx));
+        }
+    }
+
     /// Heading at the reading position of the Page editor of `pane_id` while it shows
     /// `doc_id`. `None` means the document title, above the first heading.
     pub(crate) fn active_outline_heading<'a>(
@@ -2421,6 +2437,336 @@ pub(crate) mod tests {
                         assert_eq!(pane.active_mode(), DocViewMode::Edgeless);
                         let editor = shell.editor_host().pane_entity(pane.id).unwrap();
                         assert_eq!(editor.read(cx).mode(), PlaygroundMode::Edgeless);
+                    })
+                    .unwrap();
+            });
+        }
+    }
+
+    fn add_presentation_frames(
+        view: &mut playground::PlaygroundView,
+        cx: &mut ui::Context<playground::PlaygroundView>,
+    ) {
+        view.edit_document(cx, |doc| {
+            let page = doc.workspace.page_mut("doc-board").unwrap();
+            page.add_surface_element(
+                "surface-board",
+                "shape-overview",
+                "a6",
+                blocksuite_playground_doc::schema::SurfaceElementSpec::Shape {
+                    shape_type: "rect".into(),
+                    xywh: "[155,380,220,66]".into(),
+                    filled: true,
+                    seed: 104,
+                    text: Some("Spatial canvas".into()),
+                },
+                4_999,
+            )
+            .unwrap();
+            for (id, title, index, xywh, children) in [
+                (
+                    "frame-intro",
+                    "Overview",
+                    "a0",
+                    [0.0, 45.0, 530.0, 465.0],
+                    &["note-board", "shape-overview"][..],
+                ),
+                (
+                    "frame-flow",
+                    "Route flow",
+                    "a5",
+                    [565.0, 55.0, 340.0, 350.0],
+                    &["shape-sidebar", "shape-workbench", "conn-flow"][..],
+                ),
+            ] {
+                page.add_frame_with_children(
+                    Some("surface-board"),
+                    id,
+                    title,
+                    index,
+                    xywh,
+                    children,
+                    5_000,
+                )
+                .unwrap();
+            }
+        });
+        view.set_edgeless_camera(-95.0, -155.0, 0.85, cx);
+    }
+
+    fn save_presentation_evidence(window: &ui::Window, theme: ThemeMode, stage: &str) {
+        let Some(dir) = std::env::var_os("PRESENT_EVIDENCE_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let theme = match theme {
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        };
+        window
+            .render_to_image()
+            .unwrap()
+            .save(dir.join(format!("{stage}-{theme}.png")))
+            .unwrap();
+    }
+
+    #[test]
+    fn presentation_header_and_controls_use_the_mounted_editor() {
+        const CONTROL: &str = "chrome.edgeless_toolbar.presentation";
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+            state.open_doc_in_active_pane("doc-board");
+            let (platform, app, handle, window) = open_test_shell(state, 1280, 800);
+            let frame = || {
+                window.request_frame();
+                platform.run_until_parked();
+            };
+            frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, _, cx| {
+                        let pane = shell.state.split.active();
+                        let editor = shell.editor_host().pane_entity(pane.id).unwrap();
+                        editor.update(cx, add_presentation_frames);
+                    })
+                    .unwrap();
+            });
+            frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        save_presentation_evidence(window, theme, "after");
+                    })
+                    .unwrap();
+            });
+            let click = |id: &str| {
+                let position = app.update(|cx| {
+                    handle
+                        .update(cx, |_, window, _| {
+                            let b = window.frame_snapshot().elements[id].bounds;
+                            point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0))
+                        })
+                        .unwrap()
+                });
+                window.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+                window.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                }));
+                frame();
+            };
+            let assert_progress = |count: &str| {
+                app.update(|cx| {
+                    handle
+                        .update(cx, |_, window, _| {
+                            let elements = &window.frame_snapshot().elements;
+                            assert_eq!(
+                                elements[&format!("{CONTROL}.current")].text.as_deref(),
+                                Some(count)
+                            );
+                        })
+                        .unwrap();
+                });
+            };
+
+            click("desktop.topbar.present");
+            assert_progress("1 / 2");
+            app.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        save_presentation_evidence(window, theme, "present")
+                    })
+                    .unwrap();
+            });
+            click(&format!("{CONTROL}.order"));
+            click(&format!("{CONTROL}.order_menu.frame.1"));
+            assert_progress("2 / 2");
+            click(&format!("{CONTROL}.previous"));
+            click(&format!("{CONTROL}.settings"));
+            click(&format!("{CONTROL}.black"));
+            app.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        let image = window.render_to_image().unwrap();
+                        let viewport = window.frame_snapshot().elements["edgeless.viewport"].bounds;
+                        let pixel = image.get_pixel(
+                            (viewport.x + 3.0) as u32,
+                            (viewport.y + viewport.height / 2.0) as u32,
+                        );
+                        assert_eq!(pixel.0, [0, 0, 0, 255]);
+                        save_presentation_evidence(window, theme, "present-settings");
+                    })
+                    .unwrap();
+            });
+            click(&format!("{CONTROL}.hide"));
+            click(&format!("{CONTROL}.show"));
+            assert_progress("1 / 2");
+            click(&format!("{CONTROL}.stop"));
+            click("chrome.edgeless_toolbar.present");
+            assert_progress("1 / 2");
+            click("desktop.topbar.present");
+            app.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        assert!(!window.frame_snapshot().elements.contains_key(CONTROL));
+                    })
+                    .unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn present_starts_from_the_toolbar_in_a_narrow_split_pane() {
+        use crate::split_view::DocViewMode;
+        use blocksuite_editor::edgeless::{EdgelessTool, EdgelessToolbarHost};
+
+        for width in [700, 768] {
+            for theme in [ThemeMode::Light, ThemeMode::Dark] {
+                let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+                state.sidebar.open = true;
+                state.sidebar.width = 248.0;
+                state.open_doc_in_active_pane("doc-arch");
+                state.split.active_mut().set_mode(DocViewMode::Page);
+                state.open_doc_in_split_with_mode("doc-board".into(), DocViewMode::Edgeless);
+                let left = state.split.panes[0].id;
+                let right = state.split.panes[1].id;
+                let (platform, app, handle, window) = open_test_shell(state, width, 800);
+                let frame = || {
+                    window.request_frame();
+                    platform.run_until_parked();
+                };
+                frame();
+                app.update(|cx| {
+                    handle
+                        .update(cx, |shell, _, cx| {
+                            let editor = shell.editor_host().pane_entity(right).unwrap();
+                            editor.update(cx, add_presentation_frames);
+                        })
+                        .unwrap();
+                });
+                frame();
+                let center = app.update(|cx| {
+                    handle
+                        .update(cx, |shell, window, cx| {
+                            let elements = &window.frame_snapshot().elements;
+                            assert!(!elements.contains_key("desktop.topbar.1.present"));
+                            assert_eq!(elements["desktop.sidebar"].bounds.width, 248.0);
+                            let host = shell.editor_host();
+                            let pg = host.pane_entity(right).unwrap();
+                            let (origin, viewport) = pg.read(cx).canvas_rect(window);
+                            let left_pg = host.pane_entity(left).unwrap();
+                            let (left_origin, _) = left_pg.read(cx).canvas_rect(window);
+                            assert_eq!(f32::from(left_origin.x), 248.0);
+                            let pane_width = f32::from(viewport.width);
+                            assert!((220.0..=260.0).contains(&pane_width), "{pane_width}");
+                            let pane_x = f32::from(origin.x);
+                            assert!(pane_x > f32::from(left_origin.x));
+                            let present = &elements["chrome.edgeless_toolbar.present"];
+                            let bounds = present.bounds;
+                            assert!(present.interactive);
+                            assert_eq!((bounds.width, bounds.height), (36.0, 28.0));
+                            assert!(bounds.x >= pane_x + 8.0, "{width}: {bounds:?}");
+                            assert!(
+                                bounds.x + bounds.width <= pane_x + pane_width - 8.0,
+                                "{width}: {bounds:?}, right pane {pane_x} + {pane_width}"
+                            );
+                            if width == 768 {
+                                save_presentation_evidence(window, theme, "split-after");
+                            }
+                            point(
+                                px(bounds.x + bounds.width / 2.0),
+                                px(bounds.y + bounds.height / 2.0),
+                            )
+                        })
+                        .unwrap()
+                });
+                window.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: center,
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+                window.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: center,
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                }));
+                frame();
+                app.update(|cx| {
+                    handle
+                        .update(cx, |shell, window, cx| {
+                            let host = shell.editor_host();
+                            for (pane, tool) in
+                                [(left, EdgelessTool::Select), (right, EdgelessTool::Present)]
+                            {
+                                let pg = host.pane_entity(pane).unwrap();
+                                assert_eq!(pg.read(cx).edgeless_active_tool(), tool);
+                            }
+                            if width == 768 {
+                                save_presentation_evidence(window, theme, "split-present");
+                            }
+                        })
+                        .unwrap();
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn escape_stops_presentation_before_closing_center_peek() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        state.open_doc_in_active_pane("doc-arch");
+        state.open_peek_view("doc-board");
+        let (platform, app, handle, window) = open_test_shell(state, 1280, 800);
+        window.request_frame();
+        platform.run_until_parked();
+        app.update(|cx| {
+            handle
+                .update(cx, |shell, window, cx| {
+                    let editor = shell.editor_host().peek_entity().unwrap();
+                    editor.update(cx, |view, cx| view.toggle_presentation(window, cx));
+                })
+                .unwrap();
+        });
+        const TOOLBAR: &str = "chrome.edgeless_toolbar.presentation.current";
+        window.request_frame();
+        platform.run_until_parked();
+        app.update(|cx| {
+            handle
+                .update(cx, |_, window, _| {
+                    assert_eq!(
+                        window.frame_snapshot().elements[TOOLBAR].text.as_deref(),
+                        Some("0 / 0")
+                    );
+                })
+                .unwrap();
+        });
+        for stays_open in [true, false] {
+            app.update(|cx| {
+                ui::AnyWindowHandle::from(handle)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(ui::Keystroke::parse("escape").unwrap(), cx);
+                    })
+                    .unwrap();
+            });
+            window.request_frame();
+            platform.run_until_parked();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, _| {
+                        assert_eq!(shell.state.peek_view.is_open(), stays_open);
+                        assert!(!window.frame_snapshot().elements.contains_key(TOOLBAR));
                     })
                     .unwrap();
             });

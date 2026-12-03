@@ -118,6 +118,10 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if tool == EdgelessTool::Present {
+            self.toggle_presentation(window, cx);
+            return;
+        }
         if self.edgeless_readonly {
             return;
         }
@@ -215,6 +219,9 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.dismiss_presentation(cx) {
+            return true;
+        }
         if self.edgeless.authoring.custom_color_editing
             && self.edgeless_element_color_picker.is_some()
         {
@@ -270,6 +277,16 @@ impl PlaygroundView {
         let m = e.keystroke.modifiers;
         let cmd = m.secondary(cx);
         let key = e.keystroke.key.as_str();
+
+        if self.edgeless.authoring.tool == EdgelessTool::Present {
+            if matches!(key, "tab" | "enter") {
+                return false;
+            }
+            if !cmd && !m.alt && !m.control && !m.shift {
+                self.presentation_key_down(key, cx);
+            }
+            return true;
+        }
 
         // Custom `#RRGGBB` input inside the element toolbar color picker.
         if self.edgeless.authoring.custom_color_editing

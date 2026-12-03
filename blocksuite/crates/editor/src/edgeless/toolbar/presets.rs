@@ -73,8 +73,8 @@ pub(super) struct ToolButtonSpec {
     pub(super) shortcut: Option<&'static str>,
 }
 
-/// Ordered creation-bar tool specs matching BlockSuite 0.27.5 (`default`..`frame`).
-pub(super) const TOOL_SPECS: [ToolButtonSpec; 9] = [
+/// Ordered creation-bar tool specs matching BlockSuite 0.27.5.
+pub(super) const TOOL_SPECS: [ToolButtonSpec; 10] = [
     ToolButtonSpec {
         id: "select",
         label: "Select",
@@ -119,6 +119,11 @@ pub(super) const TOOL_SPECS: [ToolButtonSpec; 9] = [
         id: "frame",
         label: "Frame",
         shortcut: Some("F"),
+    },
+    ToolButtonSpec {
+        id: "present",
+        label: "Present",
+        shortcut: None,
     },
 ];
 

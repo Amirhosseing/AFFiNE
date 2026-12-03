@@ -70,6 +70,7 @@ impl ShapePreset {
 
 /// Host callbacks required by the Edgeless creation toolbar.
 pub trait EdgelessToolbarHost: 'static + Sized {
+    fn edgeless_present_icon() -> &'static [u8];
     fn edgeless_active_tool(&self) -> EdgelessTool;
     fn edgeless_active_shape_type(&self) -> ShapePreset;
     fn edgeless_toggle_shape_picker(&mut self, window: &mut Window, cx: &mut Context<Self>);
@@ -108,6 +109,7 @@ pub enum EdgelessTool {
     Highlighter,
     Text,
     Frame,
+    Present,
 }
 
 impl EdgelessTool {
@@ -126,8 +128,52 @@ pub struct ShapePickerVisualState {
     pub interactive: bool,
 }
 
-pub(super) const TOOLBAR_TOTAL_W: f32 = 9.0 * 28.0 + 8.0 * 2.0 + 2.0 * 4.0;
-pub(super) const TOOLBAR_TOTAL_H: f32 = 28.0 + 2.0 * 4.0;
+const BAR_MARGIN: f32 = 12.0;
+const BAR_INNER_INSET: f32 = 4.0;
+const BAR_PAD: f32 = BAR_INNER_INSET - 1.0;
+const BAR_RADIUS: f32 = 8.0;
+const BAR_INSET: f32 = 8.0;
+const BTN_SIZE: f32 = 28.0;
+const PRESENT_WIDTH: f32 = 36.0;
+const BTN_RADIUS: f32 = 4.0;
+const BTN_GAP: f32 = 2.0;
+const TOOLS_PER_COMPACT_ROW: usize = 5;
+const TOOL_COUNT: usize = 10;
+
+struct ToolbarLayout {
+    left: f32,
+    height: f32,
+    button_gap: f32,
+    button_scale: f32,
+    tools_per_row: usize,
+}
+
+impl ToolbarLayout {
+    fn for_viewport(viewport_width: f32) -> Self {
+        let available = (viewport_width - 2.0 * BAR_INSET - 2.0 * BAR_INNER_INSET).max(0.0);
+        let single_row = (TOOL_COUNT - 1) as f32 * BTN_SIZE + PRESENT_WIDTH;
+        let (tools_per_row, button_gap, button_scale, height) = if available >= single_row {
+            let gap = ((available - single_row) / (TOOL_COUNT - 1) as f32).min(BTN_GAP);
+            (TOOL_COUNT, gap, 1.0, BTN_SIZE)
+        } else {
+            let compact_row = (TOOLS_PER_COMPACT_ROW - 1) as f32 * BTN_SIZE + PRESENT_WIDTH;
+            let gap = BTN_GAP.min(available / (2 * TOOLS_PER_COMPACT_ROW) as f32);
+            let scale =
+                ((available - (TOOLS_PER_COMPACT_ROW - 1) as f32 * gap) / compact_row).min(1.0);
+            (TOOLS_PER_COMPACT_ROW, gap, scale, 2.0 * BTN_SIZE + BTN_GAP)
+        };
+        let width = ((tools_per_row - 1) as f32 * BTN_SIZE + PRESENT_WIDTH) * button_scale
+            + (tools_per_row - 1) as f32 * button_gap
+            + 2.0 * BAR_INNER_INSET;
+        Self {
+            left: ((viewport_width - width) * 0.5).round().max(BAR_INSET),
+            height: height + 2.0 * BAR_INNER_INSET,
+            button_gap,
+            button_scale,
+            tools_per_row,
+        }
+    }
+}
 
 fn active_pill_opacity(theme: PlaygroundTheme) -> f32 {
     if theme == PlaygroundTheme::Dark {
@@ -150,13 +196,6 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
     theme: PlaygroundTheme,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    const BAR_MARGIN: f32 = 12.0;
-    const BAR_PAD: f32 = 4.0;
-    const BAR_RADIUS: f32 = 8.0;
-    const BTN_SIZE: f32 = 28.0;
-    const BTN_RADIUS: f32 = 4.0;
-    const BTN_GAP: f32 = 2.0;
-
     let motion = chrome_motion_for_view(cx);
     let shape_picker_open = shape_picker_state.as_ref().is_some_and(|s| s.interactive);
     motion.update(cx, |s, cx| {
@@ -164,7 +203,7 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
     });
 
     let shadows = theme.shadows("--affine-toolbar-shadow");
-    let tools: [(&'static str, &'static str, &'static str, EdgelessTool); 9] = [
+    let tools: [(&'static str, &'static str, &'static str, EdgelessTool); TOOL_COUNT] = [
         (
             "edgeless-tool-select",
             "select",
@@ -214,14 +253,20 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
             "FrameIcon",
             EdgelessTool::Frame,
         ),
+        (
+            "edgeless-tool-present",
+            "present",
+            "",
+            EdgelessTool::Present,
+        ),
     ];
 
-    let bar_w = tools.len() as f32 * BTN_SIZE + (tools.len() - 1) as f32 * BTN_GAP + 2.0 * BAR_PAD;
-    let bar_left = ((viewport_width - bar_w) * 0.5).max(8.0).round();
-
+    let layout = ToolbarLayout::for_viewport(viewport_width);
+    let row = || div().flex().items_center().gap(px(layout.button_gap));
+    let mut tool_row = row();
     let mut bar = div()
         .absolute()
-        .left(px(bar_left))
+        .left(px(layout.left))
         .bottom(px(BAR_MARGIN))
         .p(px(BAR_PAD))
         .rounded(px(BAR_RADIUS))
@@ -230,22 +275,29 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
         .border_color(palette.border)
         .cursor_default()
         .flex()
+        .flex_col()
         .items_center()
         .gap(px(BTN_GAP))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .snapshot("chrome.edgeless_toolbar", Some(EDGELESS_VIEWPORT_ID));
 
     for (idx, (el_id, snap_suffix, icon_name, target_tool)) in tools.into_iter().enumerate() {
+        if idx == layout.tools_per_row {
+            bar = bar.child(tool_row);
+            tool_row = row();
+        }
         let active = match (tool, target_tool) {
             (EdgelessTool::Shape(_), EdgelessTool::Shape(_)) => true,
             (a, b) => a == b,
         };
+        let is_present = target_tool == EdgelessTool::Present;
+        let button_width = if is_present { PRESENT_WIDTH } else { BTN_SIZE } * layout.button_scale;
         let target = ChromeHoverTarget::Tool(idx);
         let m_down = motion.clone();
         let icon_color = if active { palette.brand } else { palette.icon };
         let mut btn = div()
             .id(el_id)
-            .w(px(BTN_SIZE))
+            .w(px(button_width))
             .h(px(BTN_SIZE))
             .rounded(px(BTN_RADIUS))
             .flex()
@@ -274,29 +326,36 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
                     this.edgeless_select_tool(chosen, window, cx);
                 }),
             )
-            .child(
+            .child(if is_present {
+                ui::svg()
+                    .data(V::edgeless_present_icon())
+                    .size(px(24.0_f32.min(button_width)))
+                    .text_color(icon_color)
+                    .into_any_element()
+            } else {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
                         IconPaint::named(icon_name).paint(bounds, icon_color, window, cx);
                     },
                 )
-                .w(px(18.0))
-                .h(px(18.0)),
-            );
+                .size(px(18.0_f32.min(button_width)))
+                .into_any_element()
+            });
         if active {
             btn = btn.bg(palette.brand.opacity(active_pill_opacity(theme)));
         }
         btn = bind_chrome_button(btn, target, &motion, cx, active, palette, theme);
-        bar = bar.child(btn);
+        tool_row = tool_row.child(btn);
     }
+    bar = bar.child(tool_row);
 
     if !shadows.is_empty() {
         bar = bar.shadow(shadows.clone().into());
     }
 
     let zoom_stacked = zoom_bar_stacks_above_toolbar(viewport_width, touch_mode, true);
-    let base_bottom = BAR_MARGIN + TOOLBAR_TOTAL_H + 8.0;
+    let base_bottom = BAR_MARGIN + layout.height + 8.0;
     let target_bottom = if zoom_stacked {
         base_bottom + zoom_bar_height(touch_mode) + 8.0
     } else {
@@ -372,7 +431,7 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
         ];
         let sub_w = variants.len() as f32 * BTN_SIZE
             + (variants.len() - 1) as f32 * BTN_GAP
-            + 2.0 * BAR_PAD;
+            + 2.0 * BAR_INNER_INSET;
         let sub_left = ((viewport_width - sub_w) * 0.5).max(8.0).round();
         let mut sub = div()
             .absolute()
@@ -450,8 +509,8 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
     });
 
     let fallback_anchor = FlowRect::new(
-        bar_left + BAR_PAD,
-        (720.0 - BAR_MARGIN - TOOLBAR_TOTAL_H).max(8.0),
+        layout.left + BAR_INNER_INSET,
+        (720.0 - BAR_MARGIN - layout.height).max(8.0),
         BTN_SIZE,
         BTN_SIZE,
     );
@@ -526,6 +585,10 @@ mod tests {
     }
 
     impl EdgelessToolbarHost for ToolbarView {
+        fn edgeless_present_icon() -> &'static [u8] {
+            ui_tokens::icons::FRAME.svg.as_bytes()
+        }
+
         fn edgeless_active_tool(&self) -> EdgelessTool {
             self.tool
         }
@@ -559,8 +622,9 @@ mod tests {
     }
 
     impl Render for ToolbarView {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let palette = self.theme.palette();
+            let width = f32::from(window.viewport_size().width);
             div()
                 .size_full()
                 .bg(palette.panel)
@@ -572,7 +636,7 @@ mod tests {
                         interactive: true,
                     }),
                     (brush_panel::DEFAULT_BRUSH_COLOR, BRUSH_LINE_WIDTHS[0]),
-                    800.0,
+                    width,
                     false,
                     &palette,
                     self.theme,
@@ -580,7 +644,7 @@ mod tests {
                 ))
                 .child(build_zoom_controls(
                     1.0,
-                    800.0,
+                    width,
                     true,
                     false,
                     ui::Direction::Ltr,
@@ -594,6 +658,76 @@ mod tests {
                     |_, _, _, _| {},
                     cx,
                 ))
+        }
+    }
+
+    #[test]
+    fn creation_toolbar_fits_and_stacks_with_zoom_at_narrow_widths() {
+        const TOOLS: [&str; 10] = [
+            "select",
+            "hand",
+            "note",
+            "shape",
+            "connector",
+            "brush",
+            "highlighter",
+            "text",
+            "frame",
+            "present",
+        ];
+        for width in [160, 226, 260, 311, 312, 320, 800] {
+            let platform = HeadlessPlatform::new(width, 240, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|cx| {
+                crate::register_bundled_fonts(cx).unwrap();
+            });
+            let handle = app.update(|cx| {
+                cx.open_window(ui::WindowOptions::default(), |_, cx| {
+                    cx.new(|_| ToolbarView {
+                        theme: PlaygroundTheme::Light,
+                        tool: EdgelessTool::Shape(ShapePreset::Rect),
+                    })
+                })
+                .unwrap()
+            });
+            platform.windows()[0].request_frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        let elements = &window.frame_snapshot().elements;
+                        let bar = elements["chrome.edgeless_toolbar"].bounds;
+                        let zoom = elements["chrome.edgeless_zoom"].bounds;
+                        let shape = elements["chrome.edgeless_toolbar.shape_picker"].bounds;
+                        for (index, tool) in TOOLS.into_iter().enumerate() {
+                            let button = &elements[&format!("chrome.edgeless_toolbar.{tool}")];
+                            let bounds = button.bounds;
+                            assert!(button.interactive, "{width}: {tool}");
+                            assert!(bounds.x >= 8.0, "{width}: {tool} at {bounds:?}");
+                            assert!(
+                                bounds.x + bounds.width <= width as f32 - 8.0,
+                                "{width}: {tool} at {bounds:?}"
+                            );
+                            assert_eq!(
+                                bounds.y,
+                                bar.y + 4.0 + if width < 312 && index >= 5 { 30.0 } else { 0.0 },
+                                "{width}: {tool}"
+                            );
+                        }
+                        if width <= 320 {
+                            assert!(
+                                zoom.y + zoom.height <= bar.y,
+                                "{width}: zoom overlaps tools"
+                            );
+                            assert!(
+                                shape.y + shape.height <= zoom.y,
+                                "{width}: shape overlaps zoom"
+                            );
+                        } else {
+                            assert!(zoom.x + zoom.width <= bar.x);
+                            assert!(shape.y + shape.height <= bar.y);
+                        }
+                    })
+                    .unwrap();
+            });
         }
     }
 

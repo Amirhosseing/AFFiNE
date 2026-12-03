@@ -17,6 +17,27 @@ use super::{
 };
 
 impl PlaygroundView {
+    pub(crate) fn on_edgeless_canvas_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edgeless.authoring.tool != EdgelessTool::Present
+            && (self.edgeless_caption_mouse_down(event, window, cx)
+                || self.try_click_edgeless_note_latex(
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    event.click_count,
+                    window,
+                    cx,
+                ))
+        {
+            return;
+        }
+        self.on_edgeless_left_down(event, window, cx);
+    }
+
     pub(crate) fn on_edgeless_left_down(
         &mut self,
         event: &MouseDownEvent,
@@ -24,6 +45,7 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         self.editor_focus.focus(window, cx);
+        self.close_presentation_menu(cx);
         if self.dismiss_edgeless_element_popovers() {
             cx.notify();
         }
@@ -43,6 +65,13 @@ impl PlaygroundView {
         let wx = f32::from(world_pt.x);
         let wy = f32::from(world_pt.y);
 
+        if self.edgeless.authoring.tool == EdgelessTool::Present
+            && !self.edgeless.authoring.space_pan
+            && !self.form_factor.is_touch_form_factor()
+        {
+            return;
+        }
+
         let mindmap_button =
             self.edgeless
                 .authoring
@@ -54,7 +83,10 @@ impl PlaygroundView {
         // Mobile read-only Edgeless mode (`enable_mobile_edgeless_editing == false`), Hand tool,
         // or Space-hold pans smoothly with left/single-finger drag and makes zero CRDT edits.
         if self.edgeless_readonly
-            || self.edgeless.authoring.tool == EdgelessTool::Hand
+            || matches!(
+                self.edgeless.authoring.tool,
+                EdgelessTool::Hand | EdgelessTool::Present
+            )
             || self.edgeless.authoring.space_pan
         {
             self.edgeless_camera_transition = None;
@@ -381,7 +413,7 @@ impl PlaygroundView {
             EdgelessTool::Text => {
                 self.create_edgeless_text_at(wx, wy, window, cx);
             }
-            EdgelessTool::Hand => {}
+            EdgelessTool::Hand | EdgelessTool::Present => {}
         }
     }
 }

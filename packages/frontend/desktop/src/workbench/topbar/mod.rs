@@ -523,6 +523,39 @@ pub(super) fn render_detail_header(
     if !journal && !hide_share {
         header = header.child(share_button(id("share"), target.clone(), palette, cx));
     }
+    if !journal && !entry.meta.trashed && mode == DocViewMode::Edgeless && width >= 400.0 {
+        let present_target = target.clone();
+        let present_id = if index == 0 {
+            id("present")
+        } else {
+            format!("desktop.topbar.{index}.present").into()
+        };
+        header = header.child(
+            button(
+                present_id,
+                false,
+                palette,
+                cx.listener(move |this, _, window, cx| {
+                    if present_target.activate(this) {
+                        this.editor_host.toggle_pane_presentation(
+                            present_target.pane,
+                            &present_target.doc,
+                            window,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }),
+            )
+            .size(px(24.0))
+            .child(
+                svg()
+                    .data(playground::edgeless::PRESENTATION_ICON)
+                    .size(px(24.0))
+                    .text_color(palette.text_secondary),
+            ),
+        );
+    }
     let menu_target = target.clone();
     let controls_from_more = u8::from(show_doc_actions) + u8::from(last) + u8::from(split_visible);
     let menu_offset = f32::from(controls_from_more) * control_width
@@ -623,7 +656,7 @@ mod tests {
         0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
     }
 
-    struct TestHeader(Entity<DesktopShellView>);
+    struct TestHeader(Entity<DesktopShellView>, f32);
 
     impl Render for TestHeader {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -635,8 +668,8 @@ mod tests {
                         first: true,
                         last: true,
                         split_visible: false,
-                        width: 640.0,
-                        right: 640.0,
+                        width: self.1,
+                        right: self.1,
                         bottom: HEADER_HEIGHT,
                     },
                     crate::palette_for(ThemeMode::Light),
@@ -646,14 +679,14 @@ mod tests {
         }
     }
 
-    fn render_header(state: DesktopAppState) -> ui::FrameSnapshot {
-        let platform = HeadlessPlatform::new(640, 80, 1.0);
+    fn render_header(state: DesktopAppState, width: u32) -> ui::FrameSnapshot {
+        let platform = HeadlessPlatform::new(width, 80, 1.0);
         let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
         let header = app.update(|cx| {
             register_desktop_fonts(cx).unwrap();
             cx.open_window(WindowOptions::default(), |_, cx| {
                 let shell = cx.new(|cx| DesktopShellView::new(state, cx));
-                cx.new(|_| TestHeader(shell))
+                cx.new(|_| TestHeader(shell, width as f32))
             })
             .unwrap()
         });
@@ -666,14 +699,31 @@ mod tests {
     }
 
     #[test]
-    fn edgeless_header_keeps_mode_controls_without_the_fullscreen_button() {
-        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
-        state.navigate_active_pane(DesktopRoute::Doc("doc-board".into()));
-        assert_eq!(state.split.active().active_mode(), DocViewMode::Edgeless);
-        let frame = render_header(state);
-        assert!(frame.elements.contains_key("desktop.topbar.mode.edgeless"));
-        assert!(frame.elements.contains_key("desktop.topbar.more"));
-        assert!(!frame.elements.contains_key("desktop.topbar.present"));
+    fn present_requires_edgeless_and_at_least_400_pixels_in_the_pane() {
+        for (mode, width, trashed, visible) in [
+            (DocViewMode::Page, 1280, false, false),
+            (DocViewMode::Edgeless, 399, false, false),
+            (DocViewMode::Edgeless, 400, false, true),
+            (DocViewMode::Edgeless, 1280, false, true),
+            (DocViewMode::Edgeless, 1280, true, false),
+        ] {
+            let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+            state.navigate_active_pane(DesktopRoute::Doc("doc-board".into()));
+            state.split.active_mut().set_mode(mode);
+            if trashed {
+                assert!(state.store.trash_doc("doc-board", 1_000));
+            }
+            let frame = render_header(state, width);
+            assert_eq!(
+                frame.elements.contains_key("desktop.topbar.present"),
+                visible
+            );
+            if visible {
+                let present = &frame.elements["desktop.topbar.present"];
+                assert_eq!((present.bounds.width, present.bounds.height), (24.0, 24.0));
+                assert!(present.interactive);
+            }
+        }
     }
 
     #[test]
@@ -681,7 +731,7 @@ mod tests {
         let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
         state.navigate_active_pane(DesktopRoute::Doc("doc-journal-today".into()));
         assert!(state.store.trash_doc("doc-journal-today", 1_000));
-        let frame = render_header(state);
+        let frame = render_header(state, 640);
         assert!(frame.elements.contains_key("desktop.topbar.doc_info"));
         assert!(!frame.elements.contains_key("desktop.topbar.journal_week"));
         assert!(!frame.elements.contains_key("desktop.topbar.today"));

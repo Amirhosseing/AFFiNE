@@ -37,7 +37,7 @@ pub fn canvas_tool_cursor(
         | EdgelessTool::Highlighter
         | EdgelessTool::Text
         | EdgelessTool::Frame => Some(ui::CursorStyle::Crosshair),
-        EdgelessTool::Select | EdgelessTool::Hand => None,
+        EdgelessTool::Select | EdgelessTool::Hand | EdgelessTool::Present => None,
     }
 }
 

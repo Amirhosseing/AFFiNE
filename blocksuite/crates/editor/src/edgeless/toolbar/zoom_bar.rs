@@ -7,7 +7,7 @@ use super::motion::{
 };
 use super::presets::{ChromeHoverTarget, TooltipOwner};
 use super::{
-    EDGELESS_VIEWPORT_ID, FlowRect, Palette, PlaygroundTheme, TOOLBAR_TOTAL_H, TOOLBAR_TOTAL_W,
+    BAR_MARGIN, EDGELESS_VIEWPORT_ID, FlowRect, Palette, PlaygroundTheme, ToolbarLayout,
     ZOOM_BAR_MARGIN, ZOOM_BAR_PAD, ZOOM_BAR_RADIUS, ZOOM_BTN_HEIGHT, ZOOM_BTN_RADIUS,
 };
 
@@ -17,11 +17,11 @@ pub(super) fn zoom_bar_width(touch_mode: bool) -> f32 {
     } else {
         (28.0, 48.0, 28.0)
     };
-    w_fit + w_step + w_reset + w_step + 3.0 * 4.0 + 2.0 * ZOOM_BAR_PAD
+    w_fit + w_step + w_reset + w_step + 3.0 * 4.0 + 2.0 * (ZOOM_BAR_PAD + 1.0)
 }
 
 pub(super) fn zoom_bar_height(touch_mode: bool) -> f32 {
-    (if touch_mode { 44.0 } else { ZOOM_BTN_HEIGHT }) + 2.0 * ZOOM_BAR_PAD
+    (if touch_mode { 44.0 } else { ZOOM_BTN_HEIGHT }) + 2.0 * (ZOOM_BAR_PAD + 1.0)
 }
 
 pub(super) fn zoom_bar_stacks_above_toolbar(
@@ -32,15 +32,14 @@ pub(super) fn zoom_bar_stacks_above_toolbar(
     if !toolbar_visible {
         return false;
     }
-    let toolbar_left = ((viewport_width - TOOLBAR_TOTAL_W) * 0.5).max(8.0).round();
+    let toolbar_left = ToolbarLayout::for_viewport(viewport_width).left;
     let zoom_right = ZOOM_BAR_MARGIN + zoom_bar_width(touch_mode) + 8.0;
     zoom_right > toolbar_left
 }
 
 /// Build the logical bottom-left screen-space zoom control bar (`chrome.edgeless_zoom`):
 /// LTR bottom-left, RTL automatically mirrored to bottom-right, ordered `[FitIcon] [−] [100%] [+]`.
-/// On narrow viewports (`viewport_width < 660.0`) when `toolbar_visible` is `true`, stacks cleanly
-/// above `chrome.edgeless_toolbar` so the two screen-space bars never overlap or clip.
+/// If the bars would overlap, place the zoom bar above the creation toolbar.
 #[allow(clippy::too_many_arguments)]
 pub fn build_zoom_controls<V: 'static>(
     zoom: f32,
@@ -131,7 +130,7 @@ pub fn build_zoom_controls<V: 'static>(
 
     let zoom_bottom = if zoom_bar_stacks_above_toolbar(viewport_width, touch_mode, toolbar_visible)
     {
-        ZOOM_BAR_MARGIN + safe_bottom + TOOLBAR_TOTAL_H + 8.0
+        BAR_MARGIN + safe_bottom + ToolbarLayout::for_viewport(viewport_width).height + 8.0
     } else {
         ZOOM_BAR_MARGIN + safe_bottom
     };

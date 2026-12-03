@@ -47,6 +47,8 @@ mod paste;
 pub(crate) mod paste_convert;
 mod paste_url;
 pub(crate) use paste_url::linked_card_url;
+mod present;
+mod present_toolbar;
 mod quick_connect;
 mod remote_presence;
 mod shape_picker;
@@ -54,6 +56,8 @@ mod ungroup_ops;
 
 pub use blocksuite_editor::edgeless::*;
 pub(crate) use element_toolbar_media_actions::EdgelessHostRuntime;
+pub use present::PRESENTATION_ICON;
+pub(crate) use present::Presentation;
 
 pub(crate) use commands::find_surface_element;
 use commands::{
@@ -61,6 +65,10 @@ use commands::{
 };
 
 impl EdgelessToolbarHost for crate::PlaygroundView {
+    fn edgeless_present_icon() -> &'static [u8] {
+        PRESENTATION_ICON
+    }
+
     fn edgeless_active_tool(&self) -> EdgelessTool {
         self.edgeless.authoring.tool
     }
@@ -118,6 +126,18 @@ impl EdgelessToolbarHost for crate::PlaygroundView {
 }
 
 impl crate::PlaygroundView {
+    pub(crate) fn reset_document_canvas(&mut self) {
+        self.reset_presentation();
+        self.edgeless = EdgelessCanvasState::new();
+        self.edgeless_camera_transition = None;
+        self.edgeless_shape_picker_presence = None;
+        self.edgeless_element_color_picker = None;
+        self.page_scroll_fling = None;
+        self.code_scroll_fling = None;
+        self.popover_scroll_fling = None;
+        self.edgeless_pan_fling = None;
+    }
+
     /// True when Edgeless canvas writes and authoring mutations are disabled.
     pub(crate) fn is_edgeless_write_readonly(&self) -> bool {
         self.edgeless_readonly

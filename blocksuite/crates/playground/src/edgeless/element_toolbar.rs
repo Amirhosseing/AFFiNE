@@ -122,6 +122,7 @@ impl EdgelessElementToolbarHost for PlaygroundView {
 
 impl PlaygroundView {
     pub(crate) fn reset_canvas_tool_panels(&mut self) {
+        self.reset_presentation();
         self.dismiss_edgeless_element_popovers();
         self.edgeless.authoring.element_panel_anchor = None;
         self.edgeless.authoring.shape_picker_open = false;

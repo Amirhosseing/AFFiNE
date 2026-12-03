@@ -212,6 +212,7 @@ pub struct PlaygroundView {
     /// Window size of the latest frame, in logical pixels.
     pub(crate) window_size: (f32, f32),
     pub(crate) edgeless: edgeless::EdgelessCanvasState,
+    pub(crate) edgeless_presentation: edgeless::Presentation,
     pub(crate) edgeless_camera_transition: Option<edgeless::CameraTransition>,
     pub(crate) edgeless_shape_picker_presence: Option<edgeless::ShapePickerPresence>,
     pub(crate) edgeless_element_color_picker:
@@ -397,6 +398,7 @@ impl PlaygroundView {
             max_scroll: 0.0,
             window_size: (0.0, 0.0),
             edgeless: edgeless::EdgelessCanvasState::new(),
+            edgeless_presentation: edgeless::Presentation::default(),
             edgeless_camera_transition: None,
             edgeless_shape_picker_presence: None,
             edgeless_element_color_picker: None,
@@ -535,6 +537,25 @@ impl PlaygroundView {
     /// Active 0-based PDF preview page index for an attachment block.
     pub fn attachment_pdf_page_index(&self, block_id: &str) -> Option<usize> {
         self.pdf_previews.get(block_id).map(|p| p.page_index)
+    }
+
+    pub(crate) fn reset_document_interaction(&mut self) {
+        self.reset_document_canvas();
+        self.scroll_axis_latch.reset();
+        self.active_touch_owner = touch_interaction::TouchStrokeOwner::None;
+        self.modal_touch_target = touch_interaction::ModalTouchTarget::None;
+        self.touch_long_press_anchor = None;
+        self.touch_selection_menu_open = false;
+        self.edgeless_readonly_selection_target = None;
+        self.caret_blink_task = None;
+        self.scrollbar_drag = None;
+        self.context_toast_timer = None;
+        self.context_paste_task = None;
+        self.context_menu_target = None;
+        self.pending_media_pick = None;
+        self.image_resize_drag = None;
+        self.keyboard_toolbar_dismissed = false;
+        self.ime_insets = chrome::ImeInsetsState::default();
     }
 
     pub fn edgeless_camera(&self) -> edgeless::EdgelessCamera {
