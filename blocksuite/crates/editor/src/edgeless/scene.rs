@@ -1,6 +1,9 @@
 //! Single-pass Edgeless scene preparation: cached note/text/surface layout and paint-order hit-test metadata.
 
-use std::rc::Rc;
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 use blocksuite_playground_doc::read::{
     BlockContent, BlockNode, NoteDisplayMode, SurfaceElementKind,
@@ -8,18 +11,18 @@ use blocksuite_playground_doc::read::{
 use ui::Window;
 
 use crate::{
+    PlaygroundTheme,
     block_flow::{BlockFlow, FlowInput},
-    surface::{SurfaceLayout, layout_surface_in_doc},
+    surface::{SurfaceLayout, SurfaceSceneInput, WorldBounds},
 };
 
 use super::canvas::edgeless_text_color_override;
 use super::{
-    CachedNoteFlow, CachedSurfaces, EdgelessCanvasState, EdgelessRenderInput, Layers,
-    NOTE_CARD_PADDING, PaintEdgelessText, PaintFrame, PaintItem, PaintNote, PaintSurfaceBlock,
-    SpatialItemInfo, SpatialItemKind, WorldRect, is_spatial_surface_block, note_border_radius,
-    note_border_style, note_collapse, note_scale, note_shadow_type, parse_xywh,
-    prepare_surface_block, prop_bool, prop_f32, resolve_edgeless_color, rotated_bounds,
-    spatial_blocks, world_bounds, world_rect,
+    CachedNoteFlow, EdgelessCanvasState, EdgelessRenderInput, Layers, NOTE_CARD_PADDING,
+    PaintEdgelessText, PaintFrame, PaintItem, PaintNote, PaintSurfaceBlock, SpatialItemInfo,
+    SpatialItemKind, WorldRect, is_spatial_surface_block, note_border_radius, note_border_style,
+    note_collapse, note_scale, note_shadow_type, parse_xywh, prepare_surface_block, prop_bool,
+    prop_f32, resolve_edgeless_color, rotated_bounds, spatial_blocks, world_bounds, world_rect,
 };
 
 /// Collects child element ids listed as `true` in a frame block's `prop:childElementIds`.
@@ -34,6 +37,15 @@ pub fn collect_frame_children(node: &BlockNode) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub(super) struct CachedSurfaces {
+    key: (u64, PlaygroundTheme, u64),
+    doc_id: String,
+    external: BTreeMap<String, WorldBounds>,
+    pub(super) layouts: Rc<[SurfaceLayout]>,
+    order: Rc<[PaintItem]>,
+    painted_items: Rc<[SpatialItemInfo]>,
 }
 
 pub struct PreparedEdgelessScene {
@@ -365,96 +377,73 @@ pub fn prepare_edgeless_scene(
 
     let key = (input.doc_rev, input.theme, input.env_rev);
     let has_live_overrides = !live_overrides.is_empty();
+    let external_geometry = || {
+        frames
+            .iter()
+            .map(|f| (f.id.as_str(), world_bounds(f.rect, 0.)))
+            .chain(
+                notes
+                    .iter()
+                    .map(|n| (n.id.as_str(), world_bounds(n.rect, 0.))),
+            )
+            .chain(
+                texts
+                    .iter()
+                    .map(|t| (t.id.as_str(), world_bounds(t.rect, t.rotate_deg))),
+            )
+            .chain(
+                surface_blocks
+                    .iter()
+                    .map(|b| (b.id.as_str(), world_bounds(b.rect, b.rotate_deg))),
+            )
+    };
     let (surfaces, order, painted_items) = match &state.surfaces {
-        Some(cached) if cached.key == key && !has_live_overrides => (
-            Rc::clone(&cached.layouts),
-            Rc::clone(&cached.order),
-            Rc::clone(&cached.painted_items),
-        ),
+        Some(cached)
+            if cached.key == key
+                && !has_live_overrides
+                && cached.doc_id == input.snapshot.doc_id
+                && cached.external.len() == spatial_order.len()
+                && external_geometry()
+                    .all(|(id, bounds)| cached.external.get(id) == Some(&bounds)) =>
+        {
+            (
+                Rc::clone(&cached.layouts),
+                Rc::clone(&cached.order),
+                Rc::clone(&cached.painted_items),
+            )
+        }
         _ => {
-            let external = frames
-                .iter()
-                .map(|f| (f.id.clone(), world_bounds(f.rect, 0.)))
-                .chain(
-                    notes
-                        .iter()
-                        .map(|n| (n.id.clone(), world_bounds(n.rect, 0.))),
-                )
-                .chain(
-                    texts
-                        .iter()
-                        .map(|t| (t.id.clone(), world_bounds(t.rect, t.rotate_deg))),
-                )
-                .chain(
-                    surface_blocks
-                        .iter()
-                        .map(|b| (b.id.clone(), world_bounds(b.rect, b.rotate_deg))),
-                )
+            let external = external_geometry()
+                .map(|(id, bounds)| (id.to_owned(), bounds))
                 .collect();
-            let layouts: Rc<[SurfaceLayout]> = input
+            let previous = state
+                .surfaces
+                .as_ref()
+                .filter(|cached| (cached.key.1, cached.key.2) == (key.1, key.2))
+                .map_or(&[][..], |cached| cached.layouts.as_ref());
+            let surface_input = SurfaceSceneInput {
+                doc_id: &input.snapshot.doc_id,
+                root: input.snapshot.root.as_ref(),
+                external: &external,
+                overrides: &live_overrides,
+                theme: input.theme,
+                window,
+            };
+            let surface_nodes = input
                 .snapshot
                 .root
                 .iter()
                 .flat_map(|root| &root.children)
                 .filter_map(|node| match &node.content {
                     BlockContent::Surface { elements, .. } => {
-                        if has_live_overrides {
-                            let mut patched = elements.clone();
-                            for el in &mut patched {
-                                if let Some(ov) = live_overrides.get(&el.id) {
-                                    if let Some(r) = ov.rotate_deg {
-                                        el.rotate = r as f64;
-                                    }
-                                    let xywh = [
-                                        ov.rect.x as f64,
-                                        ov.rect.y as f64,
-                                        ov.rect.w as f64,
-                                        ov.rect.h as f64,
-                                    ];
-                                    match &mut el.kind {
-                                        SurfaceElementKind::Shape(s) => s.xywh = xywh,
-                                        SurfaceElementKind::Text(t) => t.xywh = xywh,
-                                        SurfaceElementKind::Brush(b)
-                                        | SurfaceElementKind::Highlighter(b) => b.xywh = xywh,
-                                        SurfaceElementKind::Connector(c) => {
-                                            let (dx, dy) = (ov.delta.0 as f64, ov.delta.1 as f64);
-                                            if c.source.id.is_none()
-                                                && let Some([sx, sy]) = c.source.position
-                                            {
-                                                c.source.position = Some([sx + dx, sy + dy]);
-                                            }
-                                            if c.target.id.is_none()
-                                                && let Some([tx, ty]) = c.target.position
-                                            {
-                                                c.target.position = Some([tx + dx, ty + dy]);
-                                            }
-                                            if let Some([lx, ly, lw, lh]) = c.label_xywh {
-                                                c.label_xywh = Some([lx + dx, ly + dy, lw, lh]);
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            Some(layout_surface_in_doc(
-                                input.snapshot.root.as_ref(),
-                                &patched,
-                                &external,
-                                input.theme,
-                                window,
-                            ))
-                        } else {
-                            Some(layout_surface_in_doc(
-                                input.snapshot.root.as_ref(),
-                                elements,
-                                &external,
-                                input.theme,
-                                window,
-                            ))
-                        }
+                        Some((node.id.as_str(), elements.as_slice()))
                     }
                     _ => None,
                 })
+                .collect::<Vec<_>>();
+            let layouts: Rc<[SurfaceLayout]> = surface_nodes
+                .iter()
+                .map(|(id, elements)| surface_input.layout(id, elements, previous))
                 .collect();
             let order: Rc<[PaintItem]> = input
                 .snapshot
@@ -479,19 +468,15 @@ pub fn prepare_edgeless_scene(
             state.authoring.image_ids.clear();
             state.authoring.mindmap_branches.clear();
             let mut built_items = Vec::with_capacity(order.len());
-            let surface_nodes: Vec<(&str, &[blocksuite_playground_doc::read::SurfaceElement])> =
-                input
-                    .snapshot
-                    .root
-                    .iter()
-                    .flat_map(|root| &root.children)
-                    .filter_map(|node| match &node.content {
-                        BlockContent::Surface { elements, .. } => {
-                            Some((node.id.as_str(), elements.as_slice()))
-                        }
-                        _ => None,
-                    })
-                    .collect();
+            let surface_elements = surface_nodes
+                .iter()
+                .map(|(_, elements)| {
+                    elements
+                        .iter()
+                        .map(|e| (e.id.as_str(), e))
+                        .collect::<HashMap<_, _>>()
+                })
+                .collect::<Vec<_>>();
             let mut direct_parent_group: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             let mut mindmap_of_node: std::collections::HashMap<&str, (&str, bool)> =
@@ -645,20 +630,12 @@ pub fn prepare_edgeless_scene(
                         });
                     }
                     PaintItem::Surface(l, i) => {
-                        let Some(id) = surfaces_item_id(&layouts, l, i) else {
+                        let id = layouts[l].item_id(i);
+                        let (surface_id, _) = surface_nodes[l];
+                        let Some(el) = surface_elements[l].get(id) else {
                             continue;
                         };
-                        let Some((surface_id, elements)) = surface_nodes.get(l) else {
-                            continue;
-                        };
-                        let Some(el) = elements.iter().find(|e| e.id == id) else {
-                            continue;
-                        };
-                        let bounds_rect = layouts[l]
-                            .bounds()
-                            .find(|(bid, _)| *bid == id)
-                            .map(|(_, b)| world_rect(b))
-                            .unwrap_or_default();
+                        let bounds_rect = world_rect(layouts[l].item_bounds(i));
                         let [lx, ly, lw, lh] = layouts[l].item_local_xywh(i);
                         let local_rect = WorldRect::new(lx as f32, ly as f32, lw as f32, lh as f32);
                         let (kind, rect) = match &el.kind {
@@ -699,7 +676,7 @@ pub fn prepare_edgeless_scene(
                                 SurfaceElementKind::Shape(s) => Some(s.shape_type),
                                 _ => None,
                             },
-                            surface_id: Some((*surface_id).to_string()),
+                            surface_id: Some(surface_id.to_string()),
                             rect: final_rect,
                             rotate_deg: final_rot,
                             index: el.index.clone(),
@@ -726,6 +703,8 @@ pub fn prepare_edgeless_scene(
             if !has_live_overrides {
                 state.surfaces = Some(CachedSurfaces {
                     key,
+                    doc_id: input.snapshot.doc_id.clone(),
+                    external,
                     layouts: Rc::clone(&layouts),
                     order: Rc::clone(&order),
                     painted_items: Rc::clone(&painted_items),
@@ -788,8 +767,4 @@ pub fn prepare_edgeless_scene(
         surfaces,
         order,
     }
-}
-
-fn surfaces_item_id(layouts: &[SurfaceLayout], l: usize, i: usize) -> Option<&str> {
-    layouts.get(l).and_then(|lay| lay.item_ids().nth(i))
 }

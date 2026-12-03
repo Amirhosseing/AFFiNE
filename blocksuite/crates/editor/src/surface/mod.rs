@@ -1,5 +1,7 @@
 //! World-space geometry and paint layout for BlockSuite surface elements.
 mod connector;
+mod incremental;
+mod labels;
 pub mod mindmap;
 #[cfg(test)]
 mod oracle;
@@ -16,7 +18,7 @@ pub use mindmap::{
     compute_mindmap_layout, mindmap_connectors, resolve_surface_element_bounds,
 };
 pub use paint::{SurfaceLayout, layout_surface, paint_surface, surface_element};
-pub(crate) use paint::{layout_surface_in_doc, paint_surface_transformed};
+pub(crate) use paint::{SurfaceSceneInput, layout_surface_in_doc, paint_surface_transformed};
 pub use rtl::is_gfx_text_rtl;
 use ui::{Bounds, Pixels, Point, point, px, size};
 

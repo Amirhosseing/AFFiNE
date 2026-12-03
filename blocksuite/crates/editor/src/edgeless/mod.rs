@@ -93,10 +93,9 @@ pub use toolbar::{
 };
 
 use canvas::{
-    CachedNoteFlow, CachedSurfaces, FRAME_RADIUS, FRAME_TITLE_GAP, FRAME_TITLE_HEIGHT,
-    PaintEdgelessText, PaintFrame, PaintNote, PaintSurfaceBlock, ZOOM_BAR_MARGIN, ZOOM_BAR_PAD,
-    ZOOM_BAR_RADIUS, ZOOM_BTN_HEIGHT, ZOOM_BTN_RADIUS, is_spatial_surface_block,
-    prepare_surface_block,
+    CachedNoteFlow, FRAME_RADIUS, FRAME_TITLE_GAP, FRAME_TITLE_HEIGHT, PaintEdgelessText,
+    PaintFrame, PaintNote, PaintSurfaceBlock, ZOOM_BAR_MARGIN, ZOOM_BAR_PAD, ZOOM_BAR_RADIUS,
+    ZOOM_BTN_HEIGHT, ZOOM_BTN_RADIUS, is_spatial_surface_block, prepare_surface_block,
 };
 use quick_connect::build_connector_preview;
 

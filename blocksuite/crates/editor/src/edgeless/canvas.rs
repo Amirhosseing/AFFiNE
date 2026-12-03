@@ -18,9 +18,7 @@ use crate::{
     theme::{Palette, PlaygroundTheme},
 };
 
-use super::{
-    EdgelessAuthoringState, EdgelessCamera, PaintItem, SpatialItemInfo, WorldRect, parse_xywh,
-};
+use super::{EdgelessAuthoringState, EdgelessCamera, WorldRect, parse_xywh};
 
 pub const EDGELESS_VIEWPORT_ID: &str = "edgeless.viewport";
 /// Inner padding of an `affine:note` card on the Edgeless canvas (world px).
@@ -82,13 +80,6 @@ impl CachedNoteFlow {
     }
 }
 
-pub(super) struct CachedSurfaces {
-    pub(super) key: (u64, PlaygroundTheme, u64),
-    pub(super) layouts: Rc<[SurfaceLayout]>,
-    pub(super) order: Rc<[PaintItem]>,
-    pub(super) painted_items: Rc<[SpatialItemInfo]>,
-}
-
 pub fn world_rect(b: Bounds<Pixels>) -> WorldRect {
     WorldRect::new(
         b.origin.x.into(),
@@ -116,7 +107,7 @@ pub struct EdgelessCanvasState {
     pub authoring: EdgelessAuthoringState,
     /// Remote collaborators' Edgeless cursors and selections derived from room awareness.
     pub remote_peers: Vec<super::EdgelessRemotePeer>,
-    pub(super) surfaces: Option<CachedSurfaces>,
+    pub(super) surfaces: Option<super::scene::CachedSurfaces>,
     pub(super) note_flows: HashMap<String, CachedNoteFlow>,
     pub(super) text_flows: HashMap<String, CachedNoteFlow>,
     pub(super) surface_block_flows: HashMap<String, CachedNoteFlow>,
