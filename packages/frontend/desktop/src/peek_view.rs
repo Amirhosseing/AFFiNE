@@ -2,9 +2,8 @@
 
 use playground::PlaygroundView;
 use ui::{
-    App, AppContext, BoxShadow, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, StatefulInteractiveElement, Styled, WeakFocusHandle, Window, div,
-    hsla, px, svg,
+    App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, StatefulInteractiveElement, Styled, WeakFocusHandle, Window, div, px, svg,
 };
 
 use crate::{
@@ -280,7 +279,8 @@ struct PeekModal {
 }
 
 impl RenderOnce for PeekModal {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        let theme = self.shell.read(app).state.theme;
         let viewport = window.viewport_size();
         let vw = f32::from(viewport.width);
         let vh = f32::from(viewport.height);
@@ -366,10 +366,7 @@ impl RenderOnce for PeekModal {
             .inset_0()
             .child(backdrop(
                 "desktop.peek.backdrop",
-                DesktopPalette {
-                    scrim: hsla(0.0, 0.0, 0.0, 0.70),
-                    ..palette
-                },
+                palette,
                 move |_, _, app| {
                     shell.update(app, |shell, cx| {
                         shell.sync_editors(cx);
@@ -391,12 +388,7 @@ impl RenderOnce for PeekModal {
                     .on_click(|_, _, app| app.stop_propagation())
                     .rounded(px(12.0))
                     .bg(palette.bg_canvas)
-                    .shadow(
-                        [BoxShadow::new(px(0.0), px(8.0), hsla(0.0, 0.0, 0.0, 0.2))
-                            .blur_radius(px(28.0))]
-                        .into_iter()
-                        .collect(),
-                    )
+                    .shadow(crate::theme_shadow(theme, "--affine-shadow-3"))
                     .child(
                         div()
                             .id("desktop.peek.card")
@@ -485,7 +477,11 @@ impl ui::Render for ControlTooltip {
 
 #[cfg(test)]
 mod tests {
-    use ui::{Application, Bounds, HeadlessPlatform, WindowBounds, WindowOptions, point, size};
+    use anyhow::{Context as _, Result};
+    use ui::{
+        Application, ApplicationHandle, Background, Bounds, HeadlessPlatform, HeadlessWindow,
+        WindowBounds, WindowHandle, WindowOptions, point, size,
+    };
     use ui_tokens::ThemeMode;
 
     use crate::{DesktopAppState, register_desktop_fonts};
@@ -504,74 +500,126 @@ mod tests {
         }
     }
 
+    fn open_peek(
+        width: u32,
+        height: u32,
+        theme: ThemeMode,
+    ) -> Result<(
+        ApplicationHandle,
+        WindowHandle<DesktopShellView>,
+        HeadlessWindow,
+    )> {
+        let platform = HeadlessPlatform::new(width, height, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            register_desktop_fonts(cx)?;
+            let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+            state.open_peek_view("doc-sync");
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(width as f32), px(height as f32)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+            )
+        })?;
+        let window = platform
+            .windows()
+            .into_iter()
+            .next()
+            .context("get the headless window")?;
+        window.request_frame();
+        Ok((app, handle, window))
+    }
+
     #[test]
-    fn peek_view_backdrop_dismisses_only_outside_the_preview() {
-        for (width, height) in [(1280, 800), (640, 800), (390, 844)] {
-            let platform = HeadlessPlatform::new(width, height, 1.0);
-            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
-            let handle = app.update(|cx| {
-                register_desktop_fonts(cx).expect("desktop fonts");
-                let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
-                state.open_peek_view("doc-sync");
-                cx.open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            point(px(0.0), px(0.0)),
-                            size(px(width as f32), px(height as f32)),
-                        ))),
-                        ..WindowOptions::default()
-                    },
-                    |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
-                )
-                .expect("desktop window")
-            });
-            let window = platform
-                .windows()
-                .into_iter()
-                .next()
-                .expect("headless window");
-            window.request_frame();
+    fn peek_view_renders_the_theme_backdrop_and_card_shadow() -> Result<()> {
+        for (theme, scrim_alpha, shadow_rgb, shadow_alpha) in [
+            (ThemeMode::Light, 178.0 / 255.0, 0x424149, 0.22),
+            (ThemeMode::Dark, 133.0 / 255.0, 0x000000, 0.32),
+        ] {
+            let shadow_color = ui::Hsla::from(ui::rgb(shadow_rgb)).opacity(shadow_alpha);
+            let (app, handle, _) = open_peek(1440, 900, theme)?;
             app.update(|cx| {
-                handle
-                    .update(cx, |shell, window, _| {
-                        assert!(shell.state.peek_view.is_open());
-                        let frame = window.frame_snapshot();
-                        let modal = frame.elements["desktop.peek.modal"].bounds;
-                        let close = frame.elements["desktop.peek.close"].bounds;
-                        assert_eq!(close.width, 32.0);
-                        assert!(close.x + close.width <= width as f32);
-                        if width >= 640 {
-                            assert!(close.x >= modal.x + modal.width + CONTROL_GAP);
-                            assert!(frame.elements.contains_key("desktop.peek.open_split"));
-                        } else {
-                            assert!(close.x < modal.x + modal.width);
-                            assert!(!frame.elements.contains_key("desktop.peek.open_split"));
-                        }
-                    })
-                    .expect("desktop view");
-            });
+                handle.update(cx, |_, window, _| {
+                    let frame = window.frame_snapshot();
+                    let card = frame.elements["desktop.peek.card"].bounds;
+                    assert_eq!(card, frame.elements["desktop.peek.modal"].bounds);
+                    let card_bounds = Bounds::new(
+                        point(px(card.x), px(card.y)),
+                        size(px(card.width), px(card.height)),
+                    )
+                    .scale(1.0);
+                    let backdrop = Background::from(ui::hsla(0.0, 0.0, 0.0, scrim_alpha));
+                    let viewport =
+                        Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()).scale(1.0);
+                    let scene = window.rendered_scene();
+                    assert!(
+                        scene
+                            .quads
+                            .iter()
+                            .any(|quad| { quad.bounds == viewport && quad.background == backdrop }),
+                        "{theme:?}: missing the modal backdrop"
+                    );
+                    assert!(
+                        scene.shadows.iter().any(|shadow| {
+                            shadow.element_bounds == card_bounds
+                                && shadow.bounds == card_bounds
+                                && shadow.blur_radius == px(20.0).scale(1.0)
+                                && shadow.color == shadow_color
+                                && shadow.inset == 0
+                        }),
+                        "{theme:?}: missing the card shadow"
+                    );
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peek_view_backdrop_dismisses_only_outside_the_preview() -> Result<()> {
+        for (width, height) in [(1280, 800), (640, 800), (390, 844)] {
+            let (app, handle, window) = open_peek(width, height, ThemeMode::Light)?;
+            app.update(|cx| {
+                handle.update(cx, |shell, window, _| {
+                    assert!(shell.state.peek_view.is_open());
+                    let frame = window.frame_snapshot();
+                    let modal = frame.elements["desktop.peek.modal"].bounds;
+                    let close = frame.elements["desktop.peek.close"].bounds;
+                    assert_eq!(close.width, 32.0);
+                    assert!(close.x + close.width <= width as f32);
+                    if width >= 640 {
+                        assert!(close.x >= modal.x + modal.width + CONTROL_GAP);
+                        assert!(frame.elements.contains_key("desktop.peek.open_split"));
+                    } else {
+                        assert!(close.x < modal.x + modal.width);
+                        assert!(!frame.elements.contains_key("desktop.peek.open_split"));
+                    }
+                })
+            })?;
 
             window.simulate_click(point(px(width as f32 / 2.0), px(height as f32 / 2.0)));
             app.update(|cx| {
-                handle
-                    .update(cx, |shell, _, _| assert!(shell.state.peek_view.is_open()))
-                    .expect("desktop view");
-            });
+                handle.update(cx, |shell, _, _| assert!(shell.state.peek_view.is_open()))
+            })?;
             window.simulate_click(point(px(4.0), px(4.0)));
             window.request_frame();
             app.update(|cx| {
-                handle
-                    .update(cx, |shell, window, _| {
-                        assert!(!shell.state.peek_view.is_open());
-                        assert!(
-                            !window
-                                .frame_snapshot()
-                                .elements
-                                .contains_key("desktop.peek.modal")
-                        );
-                    })
-                    .expect("desktop view");
-            });
+                handle.update(cx, |shell, window, _| {
+                    assert!(!shell.state.peek_view.is_open());
+                    assert!(
+                        !window
+                            .frame_snapshot()
+                            .elements
+                            .contains_key("desktop.peek.modal")
+                    );
+                })
+            })?;
         }
+        Ok(())
     }
 }
