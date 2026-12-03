@@ -1,0 +1,290 @@
+//! Web `0.27.5` parity of the document `Page width` property radio group, the
+//! Settings segmented choices and close button, and the inspector link rows.
+
+use affine_desktop::{
+    DesktopAppState, DesktopRoute, DesktopShellView, DocInspectorTab, palette_for,
+    register_desktop_fonts, sqlite_loader::SqliteLazyBacking,
+};
+use anyhow::{Context as _, Result};
+use ui::{
+    AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform, HeadlessWindow, Hsla,
+    MouseMoveEvent, PlatformInput, Rgba, SnapshotRect, Window, WindowBounds, WindowHandle,
+    WindowOptions, point, px, size,
+};
+use ui_tokens::ThemeMode;
+
+const DOC: &str = "doc-sync";
+const AWAY: (f32, f32) = (1278.0, 798.0);
+
+/// Switch colors of Web `RadioGroup`: track, checked option, and the
+/// `--affine-v2-switch-buttonBackground-hover` overlay of an unchecked option.
+fn switch_colors(theme: ThemeMode) -> ([u8; 3], [u8; 3], Hsla) {
+    match theme {
+        ThemeMode::Light => (
+            [243; 3],
+            [255; 3],
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 13.0 / 255.0,
+            }
+            .into(),
+        ),
+        ThemeMode::Dark => (
+            [37; 3],
+            [65; 3],
+            Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 13.0 / 255.0,
+            }
+            .into(),
+        ),
+    }
+}
+
+#[test]
+fn page_width_radio_groups_match_web_geometry_colors_and_hover() -> Result<()> {
+    // (option ids, option width, hit height, pill height, gap, opens settings, readonly)
+    let cases = [
+        (
+            [
+                "desktop.inspector.page_width.standard",
+                "desktop.inspector.page_width.full",
+            ],
+            93.0,
+            24.0,
+            20,
+            4.0,
+            false,
+            false,
+        ),
+        (
+            [
+                "desktop.inspector.page_width.standard",
+                "desktop.inspector.page_width.full",
+            ],
+            93.0,
+            24.0,
+            20,
+            4.0,
+            false,
+            true,
+        ),
+        (
+            [
+                "desktop.settings.page_width.standard",
+                "desktop.settings.page_width.full",
+            ],
+            122.0,
+            32.0,
+            28,
+            2.0,
+            true,
+            false,
+        ),
+    ];
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let (track, active, hover) = switch_colors(theme);
+        for ([selected, other], width, hit, pill, gap, settings, readonly) in cases {
+            let shell = Shell::new(state(theme, settings, readonly))?;
+            if settings {
+                shell.click("desktop.settings.editor")?;
+            }
+            let label = format!("{theme:?} {selected} readonly={readonly}");
+            let (a, b) = (shell.bounds(selected)?, shell.bounds(other)?);
+            for option in [a, b] {
+                assert_eq!((option.width, option.height), (width, hit), "{label}");
+            }
+            assert_eq!(b.x - (a.x + a.width), gap, "{label}: option gap");
+
+            let x = (a.x + 10.0) as u32;
+            if !readonly {
+                assert_eq!(
+                    shell.column_run(x, a, active)?,
+                    pill,
+                    "{label}: pill height"
+                );
+                check_rgb(shell.pixel(x, a.y as u32 + hit as u32 / 2)?, active, &label);
+            }
+            let (bx, by) = ((b.x + 10.0) as u32, (b.y + hit / 2.0) as u32);
+            let rest = shell.pixel(bx, by)?;
+            if !readonly {
+                check_rgb(rest, track, &label);
+            }
+            shell.hover(bx as f32 + 0.5, by as f32 + 0.5);
+            let hovered = shell.pixel(bx, by)?;
+            if readonly {
+                assert_eq!(hovered, rest, "{label}: read-only option hover");
+            } else {
+                check_rgb(hovered, blend(hover, rest), &label);
+            }
+
+            shell.click(other)?;
+            let full = shell.frame_state(|state| {
+                if settings {
+                    state.full_width_layout()
+                } else {
+                    state.effective_page_full_width(DOC)
+                }
+            })?;
+            assert_eq!(full, !readonly, "{label}: click applies the width");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_close_and_inspector_link_rows_hover_with_the_layer_overlay() -> Result<()> {
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let overlay = palette_for(theme).hover_overlay;
+        let shell = Shell::new(state(theme, true, false))?;
+        let close = shell.bounds("desktop.settings.close")?;
+        shell.check_hover(close, 4.0, overlay)?;
+
+        let shell = Shell::new(state(theme, false, false))?;
+        let row = shell.bounds("desktop.inspector.backlink.doc-arch")?;
+        shell.check_hover(row, row.width * 0.85, overlay)?;
+    }
+    Ok(())
+}
+
+fn state(theme: ThemeMode, settings: bool, readonly: bool) -> DesktopAppState {
+    let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+    state.navigate_active_pane(DesktopRoute::Doc(DOC.into()));
+    state.inspector_tab = Some(DocInspectorTab::Info);
+    if readonly {
+        state.store.sqlite_backing = Some(SqliteLazyBacking::new(
+            "readonly-preview.affine",
+            "preview",
+            0,
+        ));
+    }
+    if settings {
+        state.open_settings();
+    }
+    state
+}
+
+fn blend(color: Hsla, under: [u8; 4]) -> [u8; 3] {
+    let color = Rgba::from(color);
+    let mut out = [0; 3];
+    for (i, source) in [color.r, color.g, color.b].into_iter().enumerate() {
+        let mixed = source * 255.0 * color.a + f32::from(under[i]) * (1.0 - color.a);
+        out[i] = mixed.round() as u8;
+    }
+    out
+}
+
+fn check_rgb(pixel: [u8; 4], expected: [u8; 3], label: &str) {
+    assert_eq!(pixel[3], 255, "{label}: surface alpha");
+    for (actual, expected) in pixel.into_iter().zip(expected) {
+        assert!(
+            actual.abs_diff(expected) <= 1,
+            "{label}: channel {actual}, expected {expected}, pixel {pixel:?}"
+        );
+    }
+}
+
+struct Shell {
+    app: ApplicationHandle,
+    handle: WindowHandle<DesktopShellView>,
+    window: HeadlessWindow,
+}
+
+impl Shell {
+    fn new(state: DesktopAppState) -> Result<Self> {
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            register_desktop_fonts(cx)?;
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(1280.0), px(800.0)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+            )
+        })?;
+        let window = platform
+            .windows()
+            .into_iter()
+            .next()
+            .context("desktop window")?;
+        window.request_frame();
+        Ok(Self {
+            app,
+            handle,
+            window,
+        })
+    }
+
+    fn frame<T>(&self, read: impl FnOnce(&Window) -> Result<T>) -> Result<T> {
+        self.app
+            .update(|cx| self.handle.update(cx, |_, window, _| read(window)))?
+    }
+
+    fn frame_state<T>(&self, read: impl FnOnce(&DesktopAppState) -> T) -> Result<T> {
+        self.app
+            .update(|cx| self.handle.update(cx, |view, _, _| read(&view.state)))
+    }
+
+    fn bounds(&self, id: &str) -> Result<SnapshotRect> {
+        self.frame(|window| {
+            window
+                .frame_snapshot()
+                .elements
+                .get(id)
+                .map(|element| element.bounds)
+                .with_context(|| format!("find {id}"))
+        })
+    }
+
+    fn click(&self, id: &str) -> Result<()> {
+        let b = self.bounds(id)?;
+        self.window
+            .simulate_click(point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0)));
+        self.window.request_frame();
+        Ok(())
+    }
+
+    fn hover(&self, x: f32, y: f32) {
+        self.window
+            .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                ..Default::default()
+            }));
+        self.window.request_frame();
+    }
+
+    fn pixel(&self, x: u32, y: u32) -> Result<[u8; 4]> {
+        self.frame(|window| Ok(window.render_to_image()?.get_pixel(x, y).0))
+    }
+
+    /// Counts the rows of column `x` inside `bounds` that have color `rgb`.
+    fn column_run(&self, x: u32, bounds: SnapshotRect, rgb: [u8; 3]) -> Result<u32> {
+        self.frame(|window| {
+            let image = window.render_to_image()?;
+            let rows = bounds.y as u32..(bounds.y + bounds.height) as u32;
+            Ok(rows
+                .filter(|&y| image.get_pixel(x, y).0[..3] == rgb)
+                .count() as u32)
+        })
+    }
+
+    fn check_hover(&self, bounds: SnapshotRect, dx: f32, color: Hsla) -> Result<()> {
+        let (x, y) = (bounds.x + dx, bounds.y + bounds.height / 2.0);
+        self.hover(AWAY.0, AWAY.1);
+        let before = self.pixel(x as u32, y as u32)?;
+        self.hover(x + 0.5, y + 0.5);
+        let after = self.pixel(x as u32, y as u32)?;
+        assert_ne!(after, before, "hover must change the background");
+        check_rgb(after, blend(color, before), "hover overlay");
+        Ok(())
+    }
+}

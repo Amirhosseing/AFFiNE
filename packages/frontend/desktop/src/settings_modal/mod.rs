@@ -8,7 +8,7 @@ use ui::{
     App, ClickEvent, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
     RenderOnce, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, svg,
 };
-use ui_tokens::{FONT_SANS, ThemeMode};
+use ui_tokens::FONT_SANS;
 
 pub(crate) use controls::page_width_picker;
 use controls::{button, navigation, scroll_area};
@@ -65,7 +65,7 @@ fn dismiss(
 }
 
 impl RenderOnce for SettingsModal {
-    fn render(mut self, window: &mut Window, app: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         let viewport = window.viewport_size();
         let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
         let compact = vw < 720.0;
@@ -75,12 +75,7 @@ impl RenderOnce for SettingsModal {
             window.use_keyed_state("desktop.settings.selection", app, |_, _| Page::Appearance);
         let page = *selection.read(app);
         let mode = self.shell.read(app).state().theme;
-        let dark = mode == ThemeMode::Dark;
-        let mut palette = self.palette;
-        // Keep secondary text readable on both the pane and the segmented control.
-        palette.text_muted = ui::hsla(0.0, 0.0, if dark { 0.62 } else { 0.42 }, 1.0);
-        palette.bg_elevated.l = palette.bg_elevated.l.max(0.25);
-        self.palette = palette;
+        let palette = self.palette;
         let shell = self.shell.downgrade();
         let theme = crate::theme_tokens_for(mode);
         let body = div()
@@ -138,7 +133,7 @@ impl RenderOnce for SettingsModal {
                 .child(pane)
                 .child(
                     button("desktop.settings.close")
-                        .hover(move |style| style.bg(palette.bg_pill))
+                        .hover(move |style| style.bg(palette.hover_overlay))
                         .absolute()
                         .top(px(12.0))
                         .right(px(12.0))

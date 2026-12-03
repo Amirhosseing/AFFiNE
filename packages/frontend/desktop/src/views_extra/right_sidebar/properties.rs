@@ -188,7 +188,7 @@ impl RenderOnce for Properties {
             .child(
                 property(
                     "Page width",
-                    page_width_picker(
+                    div().child(page_width_picker(
                         &self.shell,
                         &self.doc,
                         &self.workspace,
@@ -202,7 +202,7 @@ impl RenderOnce for Properties {
                         state_ref.state.effective_page_full_width(&self.doc),
                         writable,
                         palette,
-                    ),
+                    )),
                     palette,
                 )
                 .items_center(),
@@ -382,7 +382,7 @@ impl Properties {
             .text_size(px(13.0))
             .text_color(palette.text_primary)
             .cursor_pointer()
-            .hover(move |style| style.bg(palette.bg_hover))
+            .hover(move |style| style.bg(palette.hover_overlay))
             .child(
                 svg()
                     .data(DOC_ICON_SVG)

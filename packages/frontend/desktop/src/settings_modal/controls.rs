@@ -4,8 +4,8 @@ use std::{cell::Cell, rc::Rc};
 
 use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
-    App, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, svg,
+    App, ClickEvent, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, Stateful, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, svg,
 };
 
 use super::{MODAL_ID, Page, SIDEBAR_WIDTH};
@@ -143,7 +143,7 @@ pub(super) fn navigation(
                 svg()
                     .data(icon.svg.as_bytes())
                     .size(px(16.0))
-                    .text_color(palette.text_muted),
+                    .text_color(palette.text_secondary),
             )
         })
         .child(tab.labels().0)
@@ -184,7 +184,7 @@ pub(super) fn navigation(
                         .px(px(8.0))
                         .text_size(px(14.0))
                         .line_height(px(22.0))
-                        .text_color(palette.text_muted)
+                        .text_color(palette.text_secondary)
                         .child(label),
                 )
                 .children(tabs.iter().copied().map(item))
@@ -223,29 +223,41 @@ pub(super) fn button(id: &'static str) -> Stateful<Div> {
 
 pub(super) fn picker<T: Copy + PartialEq + 'static>(
     shell: &Entity<DesktopShellView>,
-    palette: DesktopPalette,
+    _palette: DesktopPalette,
     choices: impl IntoIterator<Item = (&'static str, &'static str, T)>,
     selected: T,
     apply: impl Fn(&mut DesktopAppState, T) + Copy + 'static,
-) -> Div {
-    segmented(
-        choices.into_iter().map(|(id, label, value)| {
+) -> impl IntoElement {
+    let items = choices
+        .into_iter()
+        .map(|(id, label, value)| {
             let shell: WeakEntity<DesktopShellView> = shell.downgrade();
-            segment(id, label, selected == value, true, palette).on_click(move |_, _, app| {
-                let _ = shell.update(app, |view, cx| {
-                    let before = (view.state.default_doc_mode, view.state.theme_preference);
-                    let before_full_width = view.state.full_width_layout();
-                    apply(&mut view.state, value);
-                    view.save_preferences(before);
-                    view.save_full_width_preference(before_full_width);
-                    cx.notify();
-                });
-            })
-        }),
-        palette,
-    )
+            SwitchItem {
+                id,
+                label,
+                selected: selected == value,
+                on_click: Some(Box::new(move |_, _, app| {
+                    let _ = shell.update(app, |view, cx| {
+                        let before = (view.state.default_doc_mode, view.state.theme_preference);
+                        let before_full_width = view.state.full_width_layout();
+                        apply(&mut view.state, value);
+                        view.save_preferences(before);
+                        view.save_full_width_preference(before_full_width);
+                        cx.notify();
+                    });
+                })),
+            }
+        })
+        .collect();
+    ui::ViewElement::new(SwitchGroup {
+        shell: shell.clone(),
+        metrics: SETTINGS_SWITCH,
+        parent: Some(MODAL_ID),
+        items,
+    })
 }
 
+/// Renders the document `Page width` property as the Web `PropertyRadioGroup`.
 pub(crate) fn page_width_picker(
     shell: &Entity<DesktopShellView>,
     doc_id: &str,
@@ -253,40 +265,48 @@ pub(crate) fn page_width_picker(
     ids: ([&'static str; 2], Option<&'static str>),
     full_width: bool,
     writable: bool,
-    palette: DesktopPalette,
-) -> Div {
+    _palette: DesktopPalette,
+) -> impl IntoElement + use<> {
     let ([standard, full], parent) = ids;
-    segmented(
-        [
-            (standard, "Standard", PageWidth::Standard),
-            (full, "Full width", PageWidth::Full),
-        ]
-        .map(|(id, label, width)| {
-            let selected = (width == PageWidth::Full) == full_width;
-            let item = segment(id, label, selected, writable, palette).snapshot(id, parent);
-            if !writable {
-                return item;
-            }
+    let items = [
+        (standard, "Standard", PageWidth::Standard),
+        (full, "Full width", PageWidth::Full),
+    ]
+    .into_iter()
+    .map(|(id, label, width)| {
+        let on_click: Option<ClickHandler> = writable.then(|| {
             let shell = shell.downgrade();
             let doc_id = doc_id.to_owned();
             let workspace = workspace.to_owned();
-            item.on_click(move |_, _, app| {
+            Box::new(move |_: &ClickEvent, _: &mut Window, app: &mut App| {
                 let _ = shell.update(app, |shell, cx| {
                     if shell.state.store.active_workspace().id == workspace {
                         shell.apply_doc_page_width(&doc_id, width, cx);
                     }
                 });
-            })
-        }),
-        palette,
-    )
+            }) as ClickHandler
+        });
+        SwitchItem {
+            id,
+            label,
+            selected: (width == PageWidth::Full) == full_width,
+            on_click,
+        }
+    })
+    .collect();
+    ui::ViewElement::new(SwitchGroup {
+        shell: shell.clone(),
+        metrics: PROPERTY_SWITCH,
+        parent,
+        items,
+    })
 }
 
 pub(super) fn description_text(text: &'static str, palette: DesktopPalette) -> Div {
     div()
         .text_size(px(12.0))
         .line_height(px(20.0))
-        .text_color(palette.text_muted)
+        .text_color(palette.text_secondary)
         .child(text)
 }
 
@@ -306,7 +326,7 @@ pub(super) fn section(
             div()
                 .text_size(px(14.0))
                 .line_height(px(22.0))
-                .text_color(palette.text_muted)
+                .text_color(palette.text_secondary)
                 .font_weight(FontWeight::MEDIUM)
                 .child(title)
         }))
@@ -320,7 +340,7 @@ pub(super) fn value_row(
 ) -> Div {
     let mut value = div()
         .min_w_0()
-        .text_color(palette.text_muted)
+        .text_color(palette.text_secondary)
         .child(value.into());
     value.style().max_size.width = Some(ui::relative(1.0).into());
     div()
@@ -402,45 +422,121 @@ pub(super) fn readonly_select(
                 .data(ui_tokens::icons::ARROW_DOWN_SMALL.svg.as_bytes())
                 .size(px(16.0))
                 .flex_shrink(0.0)
-                .text_color(palette.text_muted),
+                .text_color(palette.text_secondary),
         )
 }
 
-fn segmented(children: impl IntoIterator<Item = Stateful<Div>>, palette: DesktopPalette) -> Div {
-    let mut track = div().w(px(250.0));
-    track.style().max_size.width = Some(ui::relative(1.0).into());
-    track
-        .flex()
-        .flex_shrink(0.0)
-        .rounded(px(10.0))
-        .bg(palette.bg_pill)
-        .p(px(2.0))
-        .gap(px(2.0))
-        .children(children)
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// Track inset around the options of a Web `RadioGroup`.
+const SWITCH_PADDING: f32 = 2.0;
+const SWITCH_GROUP: &str = "desktop.switch.option";
+
+/// Geometry of a Web `RadioGroup` variant.
+#[derive(Clone, Copy)]
+struct SwitchMetrics {
+    width: f32,
+    item_height: f32,
+    radius: f32,
+    gap: f32,
+    weight: FontWeight,
 }
 
-fn segment(
+/// Settings segmented choices: 28 px options in a 250 px track.
+const SETTINGS_SWITCH: SwitchMetrics = SwitchMetrics {
+    width: 250.0,
+    item_height: 28.0,
+    radius: 10.0,
+    gap: 2.0,
+    weight: FontWeight::SEMIBOLD,
+};
+
+/// Web `PropertyRadioGroup`: 20 px regular-weight options in a 194 px track.
+const PROPERTY_SWITCH: SwitchMetrics = SwitchMetrics {
+    width: 194.0,
+    item_height: 20.0,
+    radius: 8.0,
+    gap: 4.0,
+    weight: FontWeight::NORMAL,
+};
+
+struct SwitchItem {
     id: &'static str,
     label: &'static str,
     selected: bool,
-    writable: bool,
-    palette: DesktopPalette,
-) -> Stateful<Div> {
-    let fill = palette
-        .bg_elevated
-        .opacity(if selected { 1.0 } else { 0.0 });
-    let item = button(id)
-        .flex_1()
-        .justify_center()
-        .bg(fill)
-        .h(px(28.0))
-        .text_size(px(12.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(palette.text_primary)
-        .child(label);
-    if writable {
-        item.hover(move |style| style.bg(if selected { fill } else { palette.bg_hover }))
-    } else {
-        item.cursor(ui::CursorStyle::Arrow).opacity(0.6)
+    /// `None` renders the option read-only.
+    on_click: Option<ClickHandler>,
+}
+
+/// Web `RadioGroup` in the `--affine-v2-switch-*` colors of the current theme.
+/// Each option takes the full track height as its hit target and paints its
+/// pill inside the track padding.
+struct SwitchGroup {
+    shell: Entity<DesktopShellView>,
+    metrics: SwitchMetrics,
+    parent: Option<&'static str>,
+    items: Vec<SwitchItem>,
+}
+
+impl RenderOnce for SwitchGroup {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        let mode = self.shell.read(app).state().theme;
+        let tokens = crate::theme_tokens_for(mode);
+        let color = |token| crate::theme_color(tokens, token, tokens.text_primary);
+        let track = color("--affine-v2-switch-switchBackground-background");
+        let active = color("--affine-v2-switch-buttonBackground-active");
+        let hover = color("--affine-v2-switch-buttonBackground-hover");
+        let text = color("--affine-v2-switch-fontColor-tertiary");
+        let text_selected = color("--affine-v2-switch-fontColor-primary");
+        let m = self.metrics;
+        let parent = self.parent;
+        let mut group = div().w(px(m.width));
+        group.style().max_size.width = Some(ui::relative(1.0).into());
+        group
+            .flex()
+            .flex_shrink(0.0)
+            .h(px(m.item_height + 2.0 * SWITCH_PADDING))
+            .px(px(SWITCH_PADDING))
+            .gap(px(m.gap))
+            .rounded(px(m.radius))
+            .bg(track)
+            .children(self.items.into_iter().map(|item| {
+                let pill = div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(m.item_height))
+                    .items_center()
+                    .justify_center()
+                    .px(px(8.0))
+                    .rounded(px(m.radius - SWITCH_PADDING))
+                    .text_size(px(12.0))
+                    .font_weight(m.weight)
+                    .whitespace_nowrap()
+                    .child(item.label);
+                let pill = if item.selected {
+                    pill.bg(active)
+                        .shadow(crate::theme_shadow(mode, "--affine-button-shadow"))
+                        .text_color(text_selected)
+                } else if item.on_click.is_some() {
+                    pill.text_color(text)
+                        .group_hover(SWITCH_GROUP, move |style| style.bg(hover))
+                } else {
+                    pill.text_color(text)
+                };
+                let option = div()
+                    .id(item.id)
+                    .snapshot(item.id, parent)
+                    .group(SWITCH_GROUP)
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .child(pill);
+                match item.on_click {
+                    Some(on_click) => option.cursor_pointer().on_click(on_click),
+                    None => option.cursor(ui::CursorStyle::Arrow).opacity(0.6),
+                }
+            }))
     }
 }
