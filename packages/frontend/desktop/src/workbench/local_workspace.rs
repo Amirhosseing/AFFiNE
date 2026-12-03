@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -81,19 +81,107 @@ struct LocalSession {
     session: Arc<Mutex<WorkspaceSession>>,
     pending: PendingUpdates,
     blobs: RefCell<LocalBlobs>,
-    deferred: RefCell<Vec<DocWrites>>,
+    // Document writes that wait for the media writes of the workspace, one entry per
+    // document in the order of its first write.
+    deferred: RefCell<Vec<DeferredDoc>>,
 }
 
-struct DocWrites {
+/// A queued deletion followed by the updates that came after it.
+struct DeferredDoc {
+    doc_id: String,
+    delete: bool,
+    // Each chunk holds a power of two updates. A zero count marks a merge failure.
+    updates: Vec<(u32, Vec<u8>)>,
+}
+
+impl DeferredDoc {
+    fn push_update(&mut self, update: Vec<u8>) {
+        self.updates.push((1, update));
+        while let [.., (left_count, left), (right_count, right)] = self.updates.as_mut_slice() {
+            if *left_count == 0 || left_count != right_count {
+                break;
+            }
+            let Some(count) = left_count.checked_add(*right_count) else {
+                break;
+            };
+            match merge_frames(&[&*left, &*right]) {
+                Ok(merged) => {
+                    *left_count = count;
+                    *left = merged;
+                    self.updates.pop();
+                }
+                Err(_) => {
+                    *left_count = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn drain_updates(updates: &mut [(u32, Vec<u8>)]) -> impl Iterator<Item = Vec<u8>> + '_ {
+        updates
+            .chunk_by_mut(|(left, _), (right, _)| *left != 0 && *right != 0)
+            .flat_map(|chunks| {
+                let mut frames: Vec<_> = chunks
+                    .iter_mut()
+                    .map(|(_, frame)| std::mem::take(frame))
+                    .collect();
+                if frames.len() > 1
+                    && let Ok(merged) = merge_frames(&frames)
+                {
+                    frames.clear();
+                    frames.push(merged);
+                }
+                frames
+            })
+    }
+}
+
+/// Add the updates and then the deletions of one save to `deferred`.
+fn defer_writes(
+    deferred: &mut Vec<DeferredDoc>,
     updates: Vec<PendingDocUpdate>,
     deleted: Vec<String>,
+) {
+    fn entry(deferred: &mut Vec<DeferredDoc>, doc_id: String) -> &mut DeferredDoc {
+        let index = match deferred.iter().position(|doc| doc.doc_id == doc_id) {
+            Some(index) => index,
+            None => {
+                deferred.push(DeferredDoc {
+                    doc_id,
+                    delete: false,
+                    updates: Vec::new(),
+                });
+                deferred.len() - 1
+            }
+        };
+        &mut deferred[index]
+    }
+    for PendingDocUpdate { doc_id, update } in updates {
+        entry(deferred, doc_id).push_update(update);
+    }
+    for doc_id in deleted {
+        let doc = entry(deferred, doc_id);
+        doc.delete = true;
+        doc.updates.clear();
+    }
 }
 
 struct LocalBlobs {
-    // The host may still have this data in its write queue.
-    submitted: StoredBlobs,
+    // The host may still have this data in its write queue. The editor host keeps the
+    // current bytes of each source, so a replaced or dropped buffer is freed at once.
+    submitted: BTreeMap<String, Weak<Vec<u8>>>,
     pending: StoredBlobs,
     paused: bool,
+}
+
+impl LocalBlobs {
+    fn submitted(&self, id: &str, bytes: &Arc<Vec<u8>>) -> bool {
+        self.submitted
+            .get(id)
+            .and_then(Weak::upgrade)
+            .is_some_and(|submitted| submitted == *bytes)
+    }
 }
 
 /// The sessions of the local workspaces and the store that keeps them.
@@ -115,39 +203,46 @@ impl LocalWorkspaces {
     fn save_queued(&self, flush: bool) {
         let now_ms = (self.now_ms)();
         for (workspace_id, local) in &self.sessions {
-            let writes = {
+            let (updates, deleted) = {
                 let mut session = local.session.lock().unwrap_or_else(|e| e.into_inner());
                 if merge_pending_updates(&local.pending, &mut session, now_ms).is_err() {
                     continue;
                 }
-                DocWrites {
-                    updates: session.drain_persist_updates(),
-                    deleted: session.drain_pending_deleted_docs(),
+                (
+                    session.drain_persist_updates(),
+                    session.drain_pending_deleted_docs(),
+                )
+            };
+
+            // A flush or new media can retry a failed media write.
+            let paused = {
+                let mut blobs = local.blobs.borrow_mut();
+                if !blobs.paused || flush {
+                    blobs.paused = !self.submit_blobs(workspace_id, &mut blobs);
                 }
+                blobs.paused
             };
             let mut deferred = local.deferred.borrow_mut();
-            let has_new_docs = !writes.updates.is_empty() || !writes.deleted.is_empty();
-            if has_new_docs {
-                deferred.push(writes);
-            }
-
-            let mut blobs = local.blobs.borrow_mut();
-            if blobs.paused && !flush && !has_new_docs {
+            if paused {
+                defer_writes(&mut deferred, updates, deleted);
                 continue;
             }
-            blobs.paused = !self.submit_blobs(workspace_id, &mut blobs);
-            if blobs.paused {
-                continue;
-            }
-            drop(blobs);
-
-            for writes in deferred.drain(..) {
-                for update in writes.updates {
-                    self.store
-                        .push_update(workspace_id, &update.doc_id, update.update);
+            if deferred.is_empty() {
+                for PendingDocUpdate { doc_id, update } in updates {
+                    self.store.push_update(workspace_id, &doc_id, update);
                 }
-                for doc_id in &writes.deleted {
-                    self.store.delete_doc(workspace_id, doc_id);
+                for doc_id in deleted {
+                    self.store.delete_doc(workspace_id, &doc_id);
+                }
+            } else {
+                defer_writes(&mut deferred, updates, deleted);
+                for mut doc in deferred.drain(..) {
+                    if doc.delete {
+                        self.store.delete_doc(workspace_id, &doc.doc_id);
+                    }
+                    for update in DeferredDoc::drain_updates(&mut doc.updates) {
+                        self.store.push_update(workspace_id, &doc.doc_id, update);
+                    }
                 }
             }
         }
@@ -156,11 +251,11 @@ impl LocalWorkspaces {
     fn submit_blobs(&self, workspace_id: &str, blobs: &mut LocalBlobs) -> bool {
         let mut failed = StoredBlobs::new();
         for (id, bytes) in std::mem::take(&mut blobs.pending) {
-            if blobs.submitted.get(&id) == Some(&bytes) {
+            if blobs.submitted(&id, &bytes) {
                 continue;
             }
             if self.store.put_blob(workspace_id, &id, &bytes).is_ok() {
-                blobs.submitted.insert(id, bytes);
+                blobs.submitted.insert(id, Arc::downgrade(&bytes));
             } else {
                 failed.insert(id, bytes);
             }
@@ -172,12 +267,11 @@ impl LocalWorkspaces {
     pub(crate) fn record_blob(&self, workspace_id: &str, blob_id: String, bytes: Arc<Vec<u8>>) {
         if let Some(local) = self.sessions.get(workspace_id) {
             let mut blobs = local.blobs.borrow_mut();
-            if blobs
-                .pending
-                .get(&blob_id)
-                .or_else(|| blobs.submitted.get(&blob_id))
-                == Some(&bytes)
-            {
+            let queued = match blobs.pending.get(&blob_id) {
+                Some(pending) => *pending == bytes,
+                None => blobs.submitted(&blob_id, &bytes),
+            };
+            if queued {
                 return;
             }
             blobs.pending.insert(blob_id, bytes);
@@ -208,9 +302,11 @@ pub(super) struct LocalBinding {
 }
 
 /// Merge the stored frames of one document into one update.
-fn merge_frames(frames: &[Vec<u8>]) -> Result<Vec<u8>> {
+fn merge_frames<T: AsRef<[u8]>>(frames: &[T]) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    tests::record_merge(frames);
     match frames {
-        [single] => Ok(single.clone()),
+        [single] => Ok(single.as_ref().to_vec()),
         many => y_octo::merge_updates_v1(many)
             .and_then(|update| update.encode_v1())
             .map_err(|err| anyhow!("{err}")),
@@ -438,7 +534,10 @@ impl DesktopShellView {
                         session: Arc::new(Mutex::new(session)),
                         pending: PendingUpdates::default(),
                         blobs: RefCell::new(LocalBlobs {
-                            submitted,
+                            submitted: submitted
+                                .iter()
+                                .map(|(source, bytes)| (source.clone(), Arc::downgrade(bytes)))
+                                .collect(),
                             pending: StoredBlobs::new(),
                             paused: false,
                         }),
@@ -543,7 +642,7 @@ impl DesktopShellView {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use affine_store::directory::DocMode;
     use blocksuite_playground_doc::read::BlockContent;
@@ -551,6 +650,16 @@ mod tests {
 
     use super::*;
     use crate::showcase::SHOWCASE_WORKSPACE_IDS;
+
+    thread_local! {
+        static MERGE_WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn record_merge<T: AsRef<[u8]>>(frames: &[T]) {
+        let bytes: usize = frames.iter().map(|frame| frame.as_ref().len()).sum();
+        let (calls, input_bytes) = MERGE_WORK.get();
+        MERGE_WORK.set((calls + 1, input_bytes + bytes));
+    }
 
     fn mounted_editors(shell: &DesktopShellView) -> Vec<Entity<playground::PlaygroundView>> {
         shell
@@ -1480,6 +1589,260 @@ mod tests {
             assert_eq!(sidebar(&reopened.store), seeded, "{order:?}");
             reopened.switch_workspace(1);
             assert!(reopened.store.visible_docs().is_empty(), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn paused_media_write_holds_merged_doc_edits_until_a_flush_while_another_workspace_saves() {
+        const DOC: &str = "doc-arch";
+        const EDITS: usize = 512;
+        const SAMPLE: usize = 64;
+        let local = Rc::new(MemoryStore::default());
+        let app =
+            Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
+        let (state, sessions) = open(&local);
+        let frames = |workspace: &str, doc: &str| {
+            local.workspaces.borrow()[workspace]
+                .get(doc)
+                .map_or(0, Vec::len)
+        };
+        let lines: Vec<String> = (0..EDITS).map(|i| format!("Paused line {i}")).collect();
+        let image = Arc::new(vec![9; 8]);
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut shell = DesktopShellView::new(state, cx);
+                let bound = shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                let stored_frames = frames(SHOWCASE_WORKSPACE_ID, DOC);
+                local.fail_blob.set(true);
+                bound.record_blob(SHOWCASE_WORKSPACE_ID, "image".into(), image.clone());
+                shell.save_local_workspaces();
+                assert_eq!(local.blob_attempts.get(), 1);
+
+                let mut first = Duration::ZERO;
+                let mut last = Duration::ZERO;
+                let mut first_bytes = 0;
+                let mut last_bytes = 0;
+                for (i, line) in lines.iter().enumerate() {
+                    let now = shell.state.logical_clock_ms + i as i64;
+                    assert!(shell.state.store.append_paragraph(DOC, line, now).is_some());
+                    MERGE_WORK.set((0, 0));
+                    let started = ui::clock_now();
+                    shell.save_local_workspaces();
+                    let elapsed = started.elapsed();
+                    let (_, bytes) = MERGE_WORK.get();
+                    if i < SAMPLE {
+                        first += elapsed;
+                        first_bytes += bytes;
+                    } else if i >= EDITS - SAMPLE {
+                        last += elapsed;
+                        last_bytes += bytes;
+                    }
+                    let deferred = bound.sessions[SHOWCASE_WORKSPACE_ID].deferred.borrow();
+                    let doc = deferred.iter().find(|doc| doc.doc_id == DOC).unwrap();
+                    assert!(doc.updates.len() <= 9, "edit {}", i + 1);
+                }
+                eprintln!(
+                    "Paused saves, first and last {SAMPLE}: {} and {} ms, {first_bytes} and {last_bytes} merge input bytes",
+                    first.as_millis(),
+                    last.as_millis()
+                );
+                // The final sample includes the carry through all nine levels.
+                assert!(first_bytes > 0 && last_bytes <= 5 * first_bytes);
+                assert!(shell.state.store.permanently_delete_doc("doc-legacy-draft"));
+                shell.save_local_workspaces();
+                assert_eq!(local.blob_attempts.get(), 1, "doc edits never retry media");
+                assert_eq!(frames(SHOWCASE_WORKSPACE_ID, DOC), stored_frames);
+                assert!(local.holds(SHOWCASE_WORKSPACE_ID, "doc-legacy-draft"));
+                {
+                    let deferred = bound.sessions[SHOWCASE_WORKSPACE_ID].deferred.borrow();
+                    let ids: Vec<_> = deferred.iter().map(|doc| doc.doc_id.as_str()).collect();
+                    assert!(ids.contains(&DOC), "{ids:?}");
+                    for doc in deferred.iter() {
+                        assert_eq!(ids.iter().filter(|id| **id == doc.doc_id).count(), 1);
+                        assert!(doc.updates.len() <= 1, "`{}` is merged", doc.doc_id);
+                    }
+                }
+
+                shell.state.switch_workspace(1);
+                shell.save_local_workspaces();
+                let scratch = shell.state.create_new_doc(DocMode::Page);
+                shell.save_local_workspaces();
+                assert!(local.holds(SCRATCH, &scratch), "a healthy workspace saves");
+                assert_eq!(local.blob_attempts.get(), 1);
+
+                local.fail_blob.set(false);
+                bound.save();
+                assert_eq!(local.blob_attempts.get(), 2);
+                assert_eq!(local.load_blobs(SHOWCASE_WORKSPACE_ID)["image"], image);
+                assert_eq!(frames(SHOWCASE_WORKSPACE_ID, DOC), stored_frames + 1);
+                assert!(!local.holds(SHOWCASE_WORKSPACE_ID, "doc-legacy-draft"));
+                assert!(
+                    bound.sessions[SHOWCASE_WORKSPACE_ID]
+                        .deferred
+                        .borrow()
+                        .is_empty()
+                );
+                shell
+            })
+        });
+        assert_eq!(Arc::strong_count(&image), 1, "submitted media is not held");
+
+        let (reopened, _) = open(&local);
+        let texts = body_texts(&reopened.store, DOC);
+        assert!(texts.ends_with(&lines));
+        assert!(reopened.store.get_doc("doc-legacy-draft").is_none());
+    }
+
+    #[test]
+    fn healthy_workspace_saves_one_batch_of_256_updates_without_merging() {
+        const DOC: &str = "doc-arch";
+        const EDITS: usize = 256;
+        let local = Rc::new(MemoryStore::default());
+        let app =
+            Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
+        let (state, sessions) = open(&local);
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut shell = DesktopShellView::new(state, cx);
+                let bound = shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                let stored_frames = local.workspaces.borrow()[SHOWCASE_WORKSPACE_ID][DOC].len();
+                for i in 0..EDITS {
+                    let now = shell.state.logical_clock_ms + i as i64;
+                    assert!(
+                        shell
+                            .state
+                            .store
+                            .append_paragraph(DOC, &format!("Healthy line {i}"), now)
+                            .is_some()
+                    );
+                }
+                MERGE_WORK.set((0, 0));
+                let started = ui::clock_now();
+                shell.save_local_workspaces();
+                eprintln!(
+                    "Healthy save of {EDITS} edits: {} ms",
+                    started.elapsed().as_millis()
+                );
+                assert_eq!(MERGE_WORK.get(), (0, 0));
+                assert_eq!(
+                    local.workspaces.borrow()[SHOWCASE_WORKSPACE_ID][DOC].len(),
+                    stored_frames + EDITS
+                );
+                assert!(
+                    bound.sessions[SHOWCASE_WORKSPACE_ID]
+                        .deferred
+                        .borrow()
+                        .is_empty()
+                );
+                shell
+            })
+        });
+    }
+
+    #[test]
+    fn deferred_doc_writes_merge_per_doc_and_keep_deletions_before_later_updates() {
+        use y_octo::{Doc, DocOptions};
+
+        let update = |client: u64, text: &str| {
+            let doc = Doc::with_options(DocOptions::from_identity(client, String::new()));
+            doc.get_or_create_text("content")
+                .unwrap()
+                .insert(0, text)
+                .unwrap();
+            doc.encode_update_v1().unwrap()
+        };
+        let (a1, a2, a3, b1) = (
+            update(1, "a1"),
+            update(2, "a2"),
+            update(3, "a3"),
+            update(4, "b1"),
+        );
+        let a12 = merge_frames(&[a1.clone(), a2.clone()]).unwrap();
+        let a123 = merge_frames(&[&a12, &a3]).unwrap();
+        let bad = vec![0xff, 0xff, 0xff, 0x80];
+        let write = |doc: &str, bytes: &Vec<u8>| PendingDocUpdate {
+            doc_id: doc.to_owned(),
+            update: bytes.clone(),
+        };
+        type Batch = (Vec<PendingDocUpdate>, Vec<&'static str>);
+        type Expected = (&'static str, bool, Vec<Vec<u8>>);
+        let cases: [(&str, Vec<Batch>, Vec<Expected>); 6] = [
+            (
+                "updates of one doc merge",
+                vec![
+                    (vec![write("a", &a1)], vec![]),
+                    (vec![write("a", &a2)], vec![]),
+                ],
+                vec![("a", false, vec![a12.clone()])],
+            ),
+            (
+                "flush merges chunks of different sizes",
+                vec![(
+                    vec![write("a", &a1), write("a", &a2), write("a", &a3)],
+                    vec![],
+                )],
+                vec![("a", false, vec![a123])],
+            ),
+            (
+                "a deletion drops earlier updates and stays before later ones",
+                vec![
+                    (vec![write("a", &a1), write("b", &b1)], vec![]),
+                    (vec![], vec!["a"]),
+                    (vec![write("a", &a2)], vec![]),
+                ],
+                vec![
+                    ("a", true, vec![a2.clone()]),
+                    ("b", false, vec![b1.clone()]),
+                ],
+            ),
+            (
+                "a deletion in the same save follows its updates",
+                vec![(vec![write("a", &a1)], vec!["a"])],
+                vec![("a", true, vec![])],
+            ),
+            (
+                "updates that do not merge stay in order",
+                vec![
+                    (vec![write("a", &bad)], vec![]),
+                    (vec![write("a", &a1)], vec![]),
+                ],
+                vec![("a", false, vec![bad.clone(), a1.clone()])],
+            ),
+            (
+                "a bad frame after a merged chunk stays before a later update",
+                vec![(
+                    vec![
+                        write("a", &a1),
+                        write("a", &a2),
+                        write("a", &bad),
+                        write("a", &a3),
+                    ],
+                    vec![],
+                )],
+                vec![("a", false, vec![a12, bad.clone(), a3.clone()])],
+            ),
+        ];
+        for (name, batches, expected) in cases {
+            let mut deferred = Vec::new();
+            for (updates, deleted) in batches {
+                defer_writes(
+                    &mut deferred,
+                    updates,
+                    deleted.into_iter().map(str::to_owned).collect(),
+                );
+            }
+            let actual: Vec<_> = deferred
+                .into_iter()
+                .map(|mut doc| {
+                    let updates: Vec<_> = DeferredDoc::drain_updates(&mut doc.updates).collect();
+                    (doc.doc_id, doc.delete, updates)
+                })
+                .collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(id, delete, updates)| (id.to_owned(), delete, updates))
+                .collect();
+            assert_eq!(actual, expected, "{name}");
         }
     }
 
