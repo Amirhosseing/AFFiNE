@@ -1,8 +1,13 @@
-use ui::{Modifiers, MouseButton};
+use ui::{
+    AppContext, Application, Bounds, HeadlessPlatform, Modifiers, MouseButton, WindowBounds,
+    WindowOptions, point, px, size,
+};
 use ui_tokens::ThemeMode;
 
 use super::Shell;
-use crate::{DesktopAppState, DesktopRoute, DocInspectorTab};
+use crate::{
+    DesktopAppState, DesktopRoute, DesktopShellView, DocInspectorTab, register_desktop_fonts,
+};
 
 const TRASHED: &str = "doc-legacy-draft";
 
@@ -34,6 +39,46 @@ fn inspector_shell(doc: &str) -> Shell {
 }
 
 impl Shell {
+    fn with_size(width: u32, height: u32, state: DesktopAppState) -> Self {
+        let platform = HeadlessPlatform::new(width, height, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            register_desktop_fonts(cx).expect("desktop fonts");
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(width as f32), px(height as f32)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+            )
+            .expect("desktop window")
+        });
+        let window = platform
+            .windows()
+            .into_iter()
+            .next()
+            .expect("headless window");
+        window.request_frame();
+        Self {
+            app,
+            handle,
+            window,
+        }
+    }
+
+    fn evidence(&self, file: &str) {
+        let Some(dir) = std::env::var_os("DESKTOP_25E_EVIDENCE") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = self.update(|_, window, _| window.render_to_image().unwrap());
+        image.save(dir.join(file)).unwrap();
+    }
+
     /// Tabs of the first pane, which holds the app tabs.
     fn tab_count(&self) -> usize {
         self.update(|shell, _, _| shell.state.split.panes[0].tabs.len())
@@ -471,5 +516,207 @@ fn copying_a_tag_query_preserves_the_candidate_highlight() {
         );
         app.key("enter");
         assert_eq!(app.doc_tags(DOC), ["rust", "release", "architecture"]);
+    }
+}
+
+#[test]
+fn trash_footer_buttons_focus_activate_by_keyboard_and_show_tooltips_inside_narrow_windows() {
+    const RESTORE: &str = "desktop.trash.footer.restore";
+    const DELETE: &str = "desktop.trash.footer.delete";
+    let open = format!("desktop.trash.open.{TRASHED}");
+    let open_preview = |width, modifiers, click_body| {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        state.navigate_active_pane(DesktopRoute::Trash);
+        let app = Shell::with_size(width, 800, state);
+        app.press(&open, MouseButton::Left, modifiers);
+        assert_eq!(app.route(), DesktopRoute::Doc(TRASHED.into()));
+        assert_eq!(app.active_editor_readonly(), Some(true));
+        if click_body {
+            app.click("page.block.p-init-doc-legacy-draft");
+            assert!(app.update(|shell, window, cx| {
+                shell
+                    .editor_host()
+                    .pane_entity(shell.state.split.active().id)
+                    .is_some_and(|editor| editor.read(cx).editor_input_is_focused(window))
+            }));
+        }
+        app
+    };
+    let assert_tooltip_visible = |app: &Shell, button_id: &str, tooltip_id: &str, label: &str| {
+        assert!(app.contains(tooltip_id), "{tooltip_id}");
+        let (button, tooltip, text) = app.update(|_, window, _| {
+            let elements = &window.frame_snapshot().elements;
+            let tip = &elements[tooltip_id];
+            (elements[button_id].bounds, tip.bounds, tip.text.clone())
+        });
+        assert_eq!(text.as_deref(), Some(label), "{tooltip_id}");
+        assert!(
+            tooltip.x >= 0.0 && tooltip.x + tooltip.width <= app.bounds("desktop.shell.root").width,
+            "{tooltip_id} {tooltip:?} outside window width"
+        );
+        assert!(
+            tooltip.y >= 0.0 && tooltip.bottom() <= button.y,
+            "{tooltip_id} {tooltip:?} should sit above {button:?}"
+        );
+    };
+
+    for (width, modifiers, panes) in [(1280, Modifiers::default(), 1), (700, shift(), 2)] {
+        for click_body in [false, true] {
+            for key in ["enter", "space"] {
+                let app = open_preview(width, modifiers, click_body);
+                assert_eq!(app.pane_count(), panes);
+                app.key("tab");
+                assert!(app.is_highlighted(RESTORE), "{width} {click_body} Tab");
+                assert_tooltip_visible(
+                    &app,
+                    RESTORE,
+                    "desktop.trash.footer.restore.tooltip",
+                    "Restore it",
+                );
+                app.key("tab");
+                assert!(app.is_highlighted(DELETE), "{width} {click_body} Tab");
+                app.key("shift-tab");
+                assert!(
+                    app.is_highlighted(RESTORE),
+                    "{width} {click_body} Shift+Tab"
+                );
+                app.key(key);
+                assert_eq!(app.trashed(TRASHED), Some(false), "restore {key}");
+                assert!(!app.contains("desktop.trash.footer"), "restore {key}");
+                assert_eq!(app.active_editor_readonly(), Some(false), "restore {key}");
+
+                let app = open_preview(width, modifiers, click_body);
+                let before = app.root_update();
+                app.key("shift-tab");
+                assert!(app.is_highlighted(DELETE), "{width} {click_body} Shift+Tab");
+                assert_tooltip_visible(
+                    &app,
+                    DELETE,
+                    "desktop.trash.footer.delete.tooltip",
+                    "Delete permanently",
+                );
+                app.key(key);
+                assert!(app.contains("desktop.trash.confirm"), "delete {key}");
+                app.key("escape");
+                assert!(!app.contains("desktop.trash.confirm"), "escape {key}");
+                assert_eq!(app.root_update(), before, "escape {key}");
+                assert_eq!(app.trashed(TRASHED), Some(true), "escape {key}");
+                assert_eq!(
+                    app.route(),
+                    DesktopRoute::Doc(TRASHED.into()),
+                    "escape {key}"
+                );
+            }
+        }
+    }
+
+    for (theme, tag) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+        state.navigate_active_pane(DesktopRoute::Trash);
+        let app = Shell::with_size(700, 800, state);
+        app.press(&open, MouseButton::Left, shift());
+        app.key("tab");
+        assert!(app.is_highlighted(RESTORE));
+        app.key("tab");
+        assert!(app.is_highlighted(DELETE));
+        assert_tooltip_visible(
+            &app,
+            "desktop.trash.footer.delete",
+            "desktop.trash.footer.delete.tooltip",
+            "Delete permanently",
+        );
+        app.evidence(&format!("after-r2-700x800-trash-footer-focus-{tag}.png"));
+
+        for (button_id, tooltip_id, label) in [
+            (
+                "desktop.trash.footer.restore",
+                "desktop.trash.footer.restore.tooltip",
+                "Restore it",
+            ),
+            (
+                "desktop.trash.footer.delete",
+                "desktop.trash.footer.delete.tooltip",
+                "Delete permanently",
+            ),
+        ] {
+            app.hover(button_id);
+            assert_tooltip_visible(&app, button_id, tooltip_id, label);
+        }
+        app.evidence(&format!("after-r2-700x800-trash-footer-hover-{tag}.png"));
+    }
+}
+
+#[test]
+fn page_information_tag_candidates_stay_fully_visible_across_short_windows() {
+    const DOC: &str = "doc-sync";
+    for (width, height) in [(640, 400), (700, 480), (800, 320)] {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        state.open_doc_in_active_pane(DOC);
+        for index in 0..28 {
+            assert!(state.store.create_tag(&format!("Match {index:02}")));
+        }
+        let attached = &state.store.get_doc(DOC).unwrap().meta.tags;
+        let mut options = vec![(
+            "desktop.header.info.tag.create".to_owned(),
+            "Match".to_owned(),
+        )];
+        options.extend(
+            state
+                .store
+                .all_tags_with_counts()
+                .into_iter()
+                .filter(|(id, _, _)| !attached.contains(id))
+                .filter(|(id, _, _)| state.store.tag_label(id).to_lowercase().contains("match"))
+                .map(|(id, _, _)| {
+                    let label = state.store.tag_label(&id);
+                    (format!("desktop.header.info.tag.option.{id}"), label)
+                }),
+        );
+        assert_eq!(options.len(), 29, "{width}x{height}");
+
+        let app = Shell::with_size(width, height, state);
+        app.open_page_information();
+        app.click("desktop.header.info.tag.add");
+        app.set_query("", "Match");
+
+        let assert_fully_visible = |step: &str, id: &str| {
+            assert!(app.is_highlighted(id), "{width}x{height} {step} {id}");
+            let (bounds, mask, dialog) = app.update(|_, window, _| {
+                let elements = &window.frame_snapshot().elements;
+                let row = &elements[id];
+                let dialog = elements["desktop.header.dialog"].bounds;
+                (row.bounds, row.content_mask, dialog)
+            });
+            let vis_top = bounds.y.max(mask.y).max(dialog.y);
+            let vis_bottom = bounds.bottom().min(mask.bottom()).min(dialog.bottom());
+            let visible_height = (vis_bottom - vis_top).max(0.0);
+            assert!(
+                (visible_height - 28.0).abs() < 0.5,
+                "{width}x{height} {step} {id}: visible_height={visible_height}, bounds={bounds:?}, mask={mask:?}, dialog={dialog:?}"
+            );
+        };
+
+        assert_fully_visible("query", &options[0].0);
+        for step in 1..=26 {
+            app.key("down");
+            assert_fully_visible(&format!("down-{step}"), &options[step].0);
+        }
+        if (width, height) == (640, 400) {
+            app.evidence("after-640x400-page-info-down26.png");
+        }
+        for step in (0..26).rev() {
+            app.key("up");
+            assert_fully_visible(&format!("up-{step}"), &options[step].0);
+        }
+        for step in 1..=26 {
+            app.key("down");
+            assert_fully_visible(&format!("select-down-{step}"), &options[step].0);
+        }
+        app.key("enter");
+        assert_eq!(
+            app.doc_tags(DOC).last().map(String::as_str),
+            Some(options[26].1.as_str()),
+            "{width}x{height}"
+        );
     }
 }

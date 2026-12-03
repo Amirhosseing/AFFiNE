@@ -13,7 +13,7 @@ use ui::{
     Window, canvas, div, fill, point, px, size,
 };
 
-use super::{PropertiesLocation, TagEdit, Tags, apply_tag_edit};
+use super::{PropertiesLocation, PropertiesScrollState, TagEdit, Tags, apply_tag_edit};
 use crate::{DesktopPalette, doc_store::DesktopDocStore, workbench::DesktopShellView};
 
 const PLACEHOLDER: &str = "Search or create tag…";
@@ -67,6 +67,7 @@ pub(super) struct TagInput {
     list_offset: f32,
     shell: Entity<DesktopShellView>,
     picker: WeakEntity<Tags>,
+    scroll: WeakEntity<PropertiesScrollState>,
     doc: String,
     workspace: String,
     location: PropertiesLocation,
@@ -77,6 +78,7 @@ impl TagInput {
         focus: FocusHandle,
         shell: Entity<DesktopShellView>,
         picker: WeakEntity<Tags>,
+        scroll: WeakEntity<PropertiesScrollState>,
         doc: String,
         workspace: String,
         location: PropertiesLocation,
@@ -91,6 +93,7 @@ impl TagInput {
             list_offset: 0.0,
             shell,
             picker,
+            scroll,
             doc,
             workspace,
             location,
@@ -122,10 +125,24 @@ impl TagInput {
         self.highlighted = (!self.buffer.text().trim().is_empty()).then_some(0);
         self.focused_tag = None;
         self.list_offset = 0.0;
+        if let Some(index) = self.highlighted {
+            self.reveal_highlighted_in_outer(index, cx);
+        }
         window.notify_text_input_changed(&self.focus);
         window.notify_text_selection_changed(&self.focus);
         cx.notify();
         self.notify_picker(cx);
+    }
+
+    fn reveal_highlighted_in_outer(&self, index: usize, cx: &mut Context<Self>) {
+        let row_top_in_list = index as f32 * TAG_ROW_STRIDE - self.list_offset;
+        if let Some(scroll) = self.scroll.upgrade() {
+            scroll.update(cx, |state, cx| {
+                if state.reveal_tag_row(row_top_in_list, TAG_ROW_HEIGHT) {
+                    cx.notify();
+                }
+            });
+        }
     }
 
     fn notify_picker(&self, cx: &mut Context<Self>) {
@@ -251,6 +268,7 @@ impl TagInput {
                     let top = index as f32 * TAG_ROW_STRIDE;
                     let bottom = top + TAG_ROW_HEIGHT;
                     self.list_offset = offset.max(bottom - height).min(top);
+                    self.reveal_highlighted_in_outer(index, cx);
                 }
                 cx.notify();
                 self.notify_picker(cx);

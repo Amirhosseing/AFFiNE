@@ -1,3 +1,4 @@
+mod links;
 mod tag_input;
 
 use std::{cell::Cell, rc::Rc};
@@ -6,23 +7,19 @@ use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
     App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement,
     IntoElement, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, canvas, div, px, svg,
+    WeakEntity, Window, canvas, div, px,
 };
-use ui_kit::{VirtualList, VirtualWindow};
+use ui_kit::VirtualList;
 
 use super::{
     button, created_at, display_time, resolve_tag_color, section_title, tag_chip, update_tag,
 };
 use crate::{
-    DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, doc_store::DesktopDocMeta,
-    settings_modal::page_width_picker, state::DesktopAppState, workbench::DesktopShellView,
+    DesktopFlexExt, DesktopPalette, settings_modal::page_width_picker, state::DesktopAppState,
+    workbench::DesktopShellView,
 };
+use links::backlinks_height;
 use tag_input::{TAG_ROW_GAP, TAG_ROW_HEIGHT, TAG_ROW_STRIDE, TagInput, TagOption, tag_options};
-
-const LINK_ROW_HEIGHT: f32 = 28.0;
-const LINK_ROW_GAP: f32 = 2.0;
-const LINK_ROW_STRIDE: f32 = LINK_ROW_HEIGHT + LINK_ROW_GAP;
-const BACKLINKS_OVERSCAN: f32 = 60.0;
 
 #[derive(Clone)]
 pub(super) enum PropertiesLocation {
@@ -31,7 +28,7 @@ pub(super) enum PropertiesLocation {
 }
 
 impl PropertiesLocation {
-    fn parent_snapshot(&self) -> &'static str {
+    pub(super) fn parent_snapshot(&self) -> &'static str {
         match self {
             Self::Inspector => "desktop.inspector",
             Self::PageInformation(_) => "desktop.header.dialog",
@@ -172,23 +169,42 @@ fn create_doc_tag(state: &mut DesktopAppState, doc: &str, name: &str) -> bool {
 }
 
 #[derive(Default)]
-struct PropertiesScrollState {
-    offset: f32,
-    viewport_height: Rc<Cell<Option<f32>>>,
-    backlinks_top: Rc<Cell<Option<f32>>>,
-    non_backlinks_height: Rc<Cell<Option<f32>>>,
+pub(super) struct PropertiesScrollState {
+    pub(super) offset: f32,
+    pub(super) viewport_height: Rc<Cell<Option<f32>>>,
+    pub(super) max_offset: Rc<Cell<Option<f32>>>,
+    pub(super) tag_list_top: Rc<Cell<Option<f32>>>,
+    pub(super) backlinks_top: Rc<Cell<Option<f32>>>,
+    pub(super) non_backlinks_height: Rc<Cell<Option<f32>>>,
 }
 
-fn backlinks_window(
-    count: usize,
-    scroll_y: f32,
-    viewport_height: f32,
-    backlinks_top: f32,
-) -> VirtualWindow {
-    let vis_top = (scroll_y - backlinks_top).max(0.0);
-    let vis_bottom = (scroll_y + viewport_height - backlinks_top).max(0.0);
-    let vis_height = (vis_bottom - vis_top).max(0.0);
-    VirtualList::fixed(count, LINK_ROW_STRIDE).window(vis_height, vis_top, BACKLINKS_OVERSCAN)
+impl PropertiesScrollState {
+    pub(super) fn reveal_tag_row(&mut self, row_top_in_list: f32, row_height: f32) -> bool {
+        let (Some(list_top), Some(viewport_height)) =
+            (self.tag_list_top.get(), self.viewport_height.get())
+        else {
+            return false;
+        };
+        if viewport_height <= 0.0 {
+            return false;
+        }
+        let row_top = list_top + row_top_in_list;
+        let row_bottom = row_top + row_height;
+        let mut target = self
+            .offset
+            .max(row_bottom - viewport_height)
+            .min(row_top)
+            .max(0.0);
+        if let Some(limit) = self.max_offset.get() {
+            target = target.min(limit);
+        }
+        if (self.offset - target).abs() > 0.01 {
+            self.offset = target;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl RenderOnce for Properties {
@@ -272,6 +288,7 @@ impl RenderOnce for Properties {
         }
         if writable {
             let picker = picker.clone();
+            let scroll = scroll.downgrade();
             let shell = self.shell.clone();
             let (doc, workspace) = (self.doc.clone(), self.workspace.clone());
             let location = self.location.clone();
@@ -291,6 +308,7 @@ impl RenderOnce for Properties {
                                     focus,
                                     shell.clone(),
                                     weak,
+                                    scroll.clone(),
                                     doc.clone(),
                                     workspace.clone(),
                                     location.clone(),
@@ -311,6 +329,32 @@ impl RenderOnce for Properties {
         if meta.tags.is_empty() && !writable {
             tags = tags.child(div().text_color(palette.text_muted).child("Empty"));
         }
+        let outgoing = meta
+            .outgoing_refs
+            .iter()
+            .filter_map(|id| store.get_doc(id).map(|entry| &entry.meta));
+        let backlinks = store.backlinks_for(&self.doc);
+        let backlinks_height = backlinks_height(backlinks.len());
+
+        let scroll_read = scroll.read(app);
+        let raw_offset = scroll_read.offset;
+        let measured_viewport = scroll_read.viewport_height.get();
+        let measured_backlinks_top = scroll_read.backlinks_top.get();
+        let measured_non_backlinks = scroll_read.non_backlinks_height.get();
+        let viewport_cell = Rc::clone(&scroll_read.viewport_height);
+        let max_offset_cell = Rc::clone(&scroll_read.max_offset);
+        let tag_list_top_cell = Rc::clone(&scroll_read.tag_list_top);
+        let backlinks_top_cell = Rc::clone(&scroll_read.backlinks_top);
+        let non_backlinks_cell = Rc::clone(&scroll_read.non_backlinks_height);
+
+        let offset = match (measured_viewport, measured_non_backlinks) {
+            (Some(vp), Some(non_bl)) => raw_offset.min((non_bl + backlinks_height - vp).max(0.0)),
+            _ => raw_offset,
+        };
+        let viewport_height = measured_viewport
+            .unwrap_or_else(|| f32::from(window.viewport_size().height).max(800.0));
+        let backlinks_top = measured_backlinks_top.unwrap_or(0.0);
+
         let mut properties = div()
             .flex()
             .flex_col()
@@ -330,7 +374,17 @@ impl RenderOnce for Properties {
             .child(property("Tags", tags, palette));
         let state = picker.read(app);
         if let Some(input) = state.input.clone().filter(|_| writable) {
-            properties = properties.child(self.tag_picker(&input, &picker, &meta.tags, app));
+            properties = properties.child(self.tag_picker(
+                &input,
+                &picker,
+                &meta.tags,
+                offset,
+                &viewport_cell,
+                &tag_list_top_cell,
+                app,
+            ));
+        } else {
+            tag_list_top_cell.set(None);
         }
         if state.error {
             properties = properties.child(
@@ -358,34 +412,6 @@ impl RenderOnce for Properties {
         if matches!(self.location, PropertiesLocation::Inspector) {
             properties = properties.p(px(16.0));
         }
-        let outgoing = meta
-            .outgoing_refs
-            .iter()
-            .filter_map(|id| store.get_doc(id).map(|entry| &entry.meta));
-        let backlinks = store.backlinks_for(&self.doc);
-        let backlinks_count = backlinks.len();
-        let backlinks_height = if backlinks_count == 0 {
-            0.0
-        } else {
-            backlinks_count as f32 * LINK_ROW_STRIDE - LINK_ROW_GAP
-        };
-
-        let scroll_read = scroll.read(app);
-        let raw_offset = scroll_read.offset;
-        let measured_viewport = scroll_read.viewport_height.get();
-        let measured_backlinks_top = scroll_read.backlinks_top.get();
-        let measured_non_backlinks = scroll_read.non_backlinks_height.get();
-        let viewport_cell = Rc::clone(&scroll_read.viewport_height);
-        let backlinks_top_cell = Rc::clone(&scroll_read.backlinks_top);
-        let non_backlinks_cell = Rc::clone(&scroll_read.non_backlinks_height);
-
-        let offset = match (measured_viewport, measured_non_backlinks) {
-            (Some(vp), Some(non_bl)) => raw_offset.min((non_bl + backlinks_height - vp).max(0.0)),
-            _ => raw_offset,
-        };
-        let viewport_height = measured_viewport
-            .unwrap_or_else(|| f32::from(window.viewport_size().height).max(800.0));
-        let backlinks_top = measured_backlinks_top.unwrap_or(0.0);
 
         properties = properties
             .child(self.links("Outgoing links", outgoing, palette))
@@ -412,6 +438,7 @@ impl RenderOnce for Properties {
                 viewport_cell.set(Some(visible_height));
                 let limit = (content_height - visible_height).max(0.0);
                 measured_limit.set(limit);
+                max_offset_cell.set(Some(limit));
                 if raw_offset > limit {
                     window.defer(app, move |_, app| {
                         scroll_for_limit.update(app, |state, cx| {
@@ -462,11 +489,15 @@ impl RenderOnce for Properties {
 }
 
 impl Properties {
+    #[allow(clippy::too_many_arguments)]
     fn tag_picker(
         &self,
         input: &Entity<TagInput>,
         picker: &Entity<Tags>,
         attached: &[String],
+        outer_offset: f32,
+        viewport_cell: &Rc<Cell<Option<f32>>>,
+        tag_list_top_cell: &Rc<Cell<Option<f32>>>,
         app: &App,
     ) -> Div {
         let palette = self.palette;
@@ -560,6 +591,7 @@ impl Properties {
             }));
         }
         let list = if count == 0 {
+            tag_list_top_cell.set(None);
             div()
                 .px(px(8.0))
                 .py(px(4.0))
@@ -568,15 +600,36 @@ impl Properties {
                 .into_any_element()
         } else {
             let field = input.clone();
+            let viewport_cell = Rc::clone(viewport_cell);
+            let tag_list_top_cell = Rc::clone(tag_list_top_cell);
+            let measure_list = canvas(
+                move |bounds, window, _| {
+                    let mask = window.content_mask().bounds;
+                    let actual_top =
+                        f32::from(bounds.origin.y) - f32::from(mask.origin.y) + outer_offset;
+                    let actual_viewport = f32::from(mask.size.height);
+                    tag_list_top_cell.set(Some(actual_top));
+                    viewport_cell.set(Some(actual_viewport));
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0();
             div()
-                .id(list_snapshot)
-                .snapshot(list_snapshot, Some(self.location.parent_snapshot()))
-                .h(px(height))
-                .overflow_hidden()
-                .on_scroll(move |event, _, app| {
-                    field.update(app, |field, cx| field.scroll_list(event, count, cx));
-                })
-                .child(rows)
+                .relative()
+                .w_full()
+                .child(
+                    div()
+                        .id(list_snapshot)
+                        .snapshot(list_snapshot, Some(self.location.parent_snapshot()))
+                        .h(px(height))
+                        .overflow_hidden()
+                        .on_scroll(move |event, _, app| {
+                            field.update(app, |field, cx| field.scroll_list(event, count, cx));
+                        })
+                        .child(rows),
+                )
+                .child(measure_list)
                 .into_any_element()
         };
         div()
@@ -592,177 +645,6 @@ impl Properties {
             .child(input.clone())
             .child(list)
     }
-
-    fn link_row(
-        &self,
-        title: &'static str,
-        doc: &DesktopDocMeta,
-        palette: DesktopPalette,
-    ) -> ui::Stateful<Div> {
-        let shell = self.shell.clone();
-        let workspace = self.workspace.clone();
-        let id = doc.id.clone();
-        let label: SharedString = doc.title.clone().into();
-        let in_dialog = matches!(self.location, PropertiesLocation::PageInformation(_));
-        let row = div()
-            .id(ElementId::NamedInteger(
-                SharedString::new_static("inspector-link"),
-                ui::hash(&(title, id.as_str())),
-            ))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .min_h(px(LINK_ROW_HEIGHT))
-            .px(px(6.0))
-            .rounded(px(6.0))
-            .text_size(px(13.0))
-            .text_color(palette.text_primary)
-            .cursor_pointer()
-            .hover(move |style| style.bg(palette.hover_overlay))
-            .child(
-                svg()
-                    .data(DOC_ICON_SVG)
-                    .size(px(16.0))
-                    .flex_shrink(0.0)
-                    .text_color(palette.text_muted),
-            )
-            .child(div().min_w_0().truncate().child(label.clone()))
-            .on_click(move |event, window, app| {
-                let modifiers = event.modifiers();
-                shell.update(app, |shell, cx| {
-                    if shell.state.store.active_workspace().id != workspace {
-                        return;
-                    }
-                    if in_dialog {
-                        shell.close_header_overlay(window, cx);
-                    }
-                    if modifiers.shift {
-                        shell.state.open_peek_view_with_mode(&id, None);
-                    } else if modifiers.platform || modifiers.control {
-                        shell.state.open_header_doc_in_new_tab(&id);
-                    } else {
-                        shell.state.open_doc_in_active_pane(&id);
-                    }
-                    cx.notify();
-                });
-            });
-        let prefix = match (&self.location, title) {
-            (PropertiesLocation::Inspector, "Backlinks") => "desktop.inspector.backlink.",
-            (PropertiesLocation::Inspector, _) => "desktop.inspector.outgoing.",
-            (PropertiesLocation::PageInformation(_), "Backlinks") => {
-                "desktop.header.info.backlink."
-            }
-            (PropertiesLocation::PageInformation(_), _) => "desktop.header.info.outgoing.",
-        };
-        let id = &doc.id;
-        row.snapshot(
-            ui::snap_id!("{prefix}{id}"),
-            Some(self.location.parent_snapshot()),
-        )
-        .snapshot_text(label)
-    }
-
-    fn links<'a>(
-        &self,
-        title: &'static str,
-        docs: impl Iterator<Item = &'a DesktopDocMeta>,
-        palette: DesktopPalette,
-    ) -> Div {
-        let mut section = links_section_shell(title, palette);
-        let mut empty = true;
-        for doc in docs.filter(|doc| !doc.trashed) {
-            empty = false;
-            section = section.child(self.link_row(title, doc, palette));
-        }
-        if empty {
-            section = section.child(empty_links_label(palette));
-        }
-        section
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn backlinks_section(
-        &self,
-        backlinks: &[&DesktopDocMeta],
-        offset: f32,
-        viewport_height: f32,
-        backlinks_top: f32,
-        scroll: &Entity<PropertiesScrollState>,
-        viewport_cell: &Rc<Cell<Option<f32>>>,
-        backlinks_top_cell: &Rc<Cell<Option<f32>>>,
-        palette: DesktopPalette,
-    ) -> Div {
-        let section = links_section_shell("Backlinks", palette);
-        let count = backlinks.len();
-        if count == 0 {
-            backlinks_top_cell.set(None);
-            return section.child(empty_links_label(palette));
-        }
-        let slice = backlinks_window(count, offset, viewport_height, backlinks_top);
-        let rendered_range = slice.visible_range.clone();
-        let mut items = div().relative().flex().flex_col().w_full();
-        if slice.leading_spacer > 0.0 {
-            items = items.child(div().h(px(slice.leading_spacer)).flex_shrink(0.0));
-        }
-        for (idx_in_slice, doc) in backlinks[slice.visible_range.clone()].iter().enumerate() {
-            let index = slice.visible_range.start + idx_in_slice;
-            let mut row = self.link_row("Backlinks", doc, palette);
-            if index + 1 < count {
-                row = row.mb(px(LINK_ROW_GAP));
-            }
-            items = items.child(row);
-        }
-        let trailing_spacer = if slice.visible_range.end < count {
-            ((count - slice.visible_range.end) as f32 * LINK_ROW_STRIDE - LINK_ROW_GAP).max(0.0)
-        } else {
-            0.0
-        };
-        if trailing_spacer > 0.0 {
-            items = items.child(div().h(px(trailing_spacer)).flex_shrink(0.0));
-        }
-
-        let scroll_for_top = scroll.clone();
-        let viewport_cell = Rc::clone(viewport_cell);
-        let backlinks_top_cell = Rc::clone(backlinks_top_cell);
-        let measure_top = canvas(
-            move |bounds, window, app| {
-                let mask = window.content_mask().bounds;
-                let actual_top = f32::from(bounds.origin.y) - f32::from(mask.origin.y) + offset;
-                let actual_viewport = f32::from(mask.size.height);
-                backlinks_top_cell.set(Some(actual_top));
-                viewport_cell.set(Some(actual_viewport));
-                let new_range =
-                    backlinks_window(count, offset, actual_viewport, actual_top).visible_range;
-                if new_range != rendered_range {
-                    window.defer(app, move |_, app| {
-                        scroll_for_top.update(app, |_, cx| cx.notify());
-                    });
-                }
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .inset_0();
-        section.child(items.child(measure_top))
-    }
-}
-
-fn links_section_shell(title: &'static str, palette: DesktopPalette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .pt(px(12.0))
-        .border_t_1()
-        .border_color(palette.border)
-        .child(section_title(title, palette))
-}
-
-fn empty_links_label(palette: DesktopPalette) -> Div {
-    div()
-        .text_size(px(12.0))
-        .text_color(palette.text_muted)
-        .child("None")
 }
 
 fn property(label: &'static str, value: Div, palette: DesktopPalette) -> Div {

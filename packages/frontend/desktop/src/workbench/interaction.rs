@@ -302,6 +302,28 @@ impl DesktopShellView {
             }
             window.prevent_default();
             cx.stop_propagation();
+        } else if event.keystroke.key == "tab"
+            && event.keystroke.modifiers.number_of_modifiers()
+                == u8::from(event.keystroke.modifiers.shift)
+            && !self.state.peek_view.is_open()
+        {
+            let pane = self.state.split.active();
+            let from_preview = window.focused(cx).is_none()
+                || self.focus_handle.is_focused(window)
+                || self.peek_focus.active_pane_focus.is_focused(window)
+                || self
+                    .editor_host
+                    .pane_entity(pane.id)
+                    .is_some_and(|editor| editor.read(cx).editor_input_is_focused(window));
+            if self.move_trash_footer_focus(
+                event.keystroke.modifiers.shift,
+                from_preview,
+                window,
+                cx,
+            ) {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
         } else if self.docked_sidebar_open.is_some()
             && self.state.sidebar.open
             && event.keystroke.key == "escape"
