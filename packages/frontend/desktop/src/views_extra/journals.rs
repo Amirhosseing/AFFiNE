@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use affine_client::nav::{LocationChoice, LocationRef};
 use blocksuite_editor::{block_flow::civil_from_days, database::parse_date_input_ms};
 use ui::{
-    App, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    div, px, svg,
+    App, ClickEvent, Context, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, SnapshotId, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, px, svg,
 };
 use ui_tokens::FONT_SANS;
 
@@ -313,9 +313,8 @@ impl RenderOnce for CalendarView {
         let palette = self.palette;
         let (_, month_number, _) = civil_from_days(day);
         let select = |target| {
-            let date = iso_date(target);
             journal_action(&self.shell, &location, move |state| {
-                state.select_journal_date(&date)
+                state.select_journal_date(&iso_date(target))
             })
         };
         let browse = |target| {
@@ -327,9 +326,8 @@ impl RenderOnce for CalendarView {
                 });
             }
         };
-        let control = |name: &str, label, enabled| {
-            let id = SharedString::from(format!("{prefix}.{name}"));
-            button(id.clone(), label, palette, enabled).snapshot(id, None)
+        let control = |id: ElementId, snapshot: SnapshotId, label, enabled| {
+            button(id, label, palette, enabled).snapshot(snapshot, None)
         };
         if let CalendarKind::Week { show_doc_today, .. } = self.kind {
             let show_today = if placeholder {
@@ -359,33 +357,50 @@ impl RenderOnce for CalendarView {
                 }
             };
             let week = div()
-                .id(SharedString::from(format!("{prefix}.journal_week")))
-                .snapshot(format!("{prefix}.journal_week"), None)
+                .id(("calendar-week", index))
+                .snapshot(ui::snap_id!("{prefix}.journal_week"), None)
                 .flex()
                 .items_center()
                 .gap(px(gap))
                 .child(
-                    control("journal_previous", "‹", true)
-                        .px(px(0.0))
-                        .w(px(arrow_width))
-                        .on_click(browse(browse_step(-1))),
+                    control(
+                        "calendar-back".into(),
+                        ui::snap_id!("{prefix}.journal_previous"),
+                        "‹",
+                        true,
+                    )
+                    .px(px(0.0))
+                    .w(px(arrow_width))
+                    .on_click(browse(browse_step(-1))),
                 )
                 .children((first..first + count).map(|target| {
                     let label =
                         &WEEKDAYS[weekday(target)][..if cell_width >= 30.0 { 3 } else { 1 }];
                     let date = civil_from_days(target).2;
-                    day_button(&prefix, target, selected, today, true, palette)
-                        .w(px(cell_width))
-                        .h(px(38.0))
-                        .child(div().text_size(px(10.0)).child(label))
-                        .child(date.to_string())
-                        .on_click(select(target))
+                    day_button(
+                        ui::snap_id!("{prefix}.day.{}", iso_date(target)),
+                        target,
+                        selected,
+                        today,
+                        true,
+                        palette,
+                    )
+                    .w(px(cell_width))
+                    .h(px(38.0))
+                    .child(div().text_size(px(10.0)).child(label))
+                    .child(date.to_string())
+                    .on_click(select(target))
                 }))
                 .child(
-                    control("journal_next", "›", true)
-                        .px(px(0.0))
-                        .w(px(arrow_width))
-                        .on_click(browse(browse_step(1))),
+                    control(
+                        "calendar-forward".into(),
+                        ui::snap_id!("{prefix}.journal_next"),
+                        "›",
+                        true,
+                    )
+                    .px(px(0.0))
+                    .w(px(arrow_width))
+                    .on_click(browse(browse_step(1))),
                 );
             let mut row = div()
                 .min_w_0()
@@ -400,9 +415,14 @@ impl RenderOnce for CalendarView {
                         .state
                         .journal_doc_id(&shell.state.today_date)
                         .is_some();
-                let today_button = control("today", "Today", enabled)
-                    .px(px(0.0))
-                    .w(px(today_width));
+                let today_button = control(
+                    ("calendar-week-today", index).into(),
+                    ui::snap_id!("{prefix}.today"),
+                    "Today",
+                    enabled,
+                )
+                .px(px(0.0))
+                .w(px(today_width));
                 row = row.child(if enabled {
                     today_button.on_click(journal_action(&self.shell, &location, move |state| {
                         if placeholder {
@@ -451,14 +471,36 @@ impl RenderOnce for CalendarView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(control("previous", "‹", true).on_click(browse(previous)))
                     .child(
-                        control("today", "Today", true).on_click(move |event, window, app| {
+                        control(
+                            "calendar-month-back".into(),
+                            ui::snap_id!("desktop.inspector.journal.previous"),
+                            "‹",
+                            true,
+                        )
+                        .on_click(browse(previous)),
+                    )
+                    .child(
+                        control(
+                            "calendar-month-today".into(),
+                            ui::snap_id!("desktop.inspector.journal.today"),
+                            "Today",
+                            true,
+                        )
+                        .on_click(move |event, window, app| {
                             reset_month(event, window, app);
                             select_today(event, window, app);
                         }),
                     )
-                    .child(control("next", "›", true).on_click(browse(next))),
+                    .child(
+                        control(
+                            "calendar-month-forward".into(),
+                            ui::snap_id!("desktop.inspector.journal.next"),
+                            "›",
+                            true,
+                        )
+                        .on_click(browse(next)),
+                    ),
             )
             .child(div().flex().gap(px(4.0)).children(WEEKDAYS.map(|label| {
                 div()
@@ -477,21 +519,29 @@ impl RenderOnce for CalendarView {
                     .children((week..week + 7).map(|target| {
                         let (_, target_month, number) = civil_from_days(target);
                         let in_month = target_month == month_number;
-                        let has_doc = dates.contains(iso_date(target).as_str());
-                        day_button(&prefix, target, selected, today, in_month, palette)
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(36.0))
-                            .child(number.to_string())
-                            .gap(px(2.0))
-                            .child(div().size(px(4.0)).rounded(px(2.0)).bg(if !has_doc {
-                                ui::transparent_black()
-                            } else if target == selected {
-                                ui::white()
-                            } else {
-                                palette.accent
-                            }))
-                            .on_click(select(target))
+                        let date = iso_date(target);
+                        let has_doc = dates.contains(date.as_str());
+                        day_button(
+                            ui::snap_id!("desktop.inspector.journal.day.{date}"),
+                            target,
+                            selected,
+                            today,
+                            in_month,
+                            palette,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(36.0))
+                        .child(number.to_string())
+                        .gap(px(2.0))
+                        .child(div().size(px(4.0)).rounded(px(2.0)).bg(if !has_doc {
+                            ui::transparent_black()
+                        } else if target == selected {
+                            ui::white()
+                        } else {
+                            palette.accent
+                        }))
+                        .on_click(select(target))
                     }))
             }))
             .into_any_element()
@@ -499,17 +549,16 @@ impl RenderOnce for CalendarView {
 }
 
 fn day_button(
-    prefix: &str,
+    snapshot: SnapshotId,
     day: i64,
     selected: i64,
     today: i64,
     in_month: bool,
     palette: DesktopPalette,
 ) -> Stateful<Div> {
-    let id = SharedString::from(format!("{prefix}.day.{}", iso_date(day)));
     div()
-        .id(id.clone())
-        .snapshot(id, None)
+        .id(("calendar-date", day as u64))
+        .snapshot(snapshot, None)
         .flex()
         .flex_col()
         .items_center()

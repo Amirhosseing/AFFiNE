@@ -27,6 +27,19 @@ const DESKTOP_PREFIXES = [
   'desktop.qs.cmd.',
 ];
 
+const NEW_DESKTOP_PREFIXES = [
+  'desktop.qs.collection.',
+  'desktop.qs.tag.',
+  'desktop.sidebar.workspace.',
+  'desktop.explorer.doc_menu.',
+  'desktop.outline.rail.tick.',
+  'desktop.outline.rail.open.',
+  'desktop.inspector.backlink.',
+  'desktop.trash.restore.',
+  'desktop.trash.delete.',
+  'desktop.inspector.journal.day.',
+];
+
 /**
  * Encodes an unsigned integer as LEB128.
  *
@@ -125,16 +138,16 @@ test('rejects bare snapshot container IDs in Wasm Data segments', () => {
   }
 });
 
-test('verifies all 55 live prefixes including desktop production sources', () => {
-  assert.equal(ZERO_IN_PRODUCTION.length, 55);
+test('verifies all 65 live prefixes including desktop production sources', () => {
+  assert.equal(ZERO_IN_PRODUCTION.length, 65);
   const result = verifySourcePrefixes();
   assert.equal(
     result.ok,
     true,
     `Missing prefixes in repo: ${result.missing.join(', ')}`
   );
-  assert.equal(Object.keys(result.counts).length, 55);
-  for (const prefix of DESKTOP_PREFIXES) {
+  assert.equal(Object.keys(result.counts).length, 65);
+  for (const prefix of [...DESKTOP_PREFIXES, ...NEW_DESKTOP_PREFIXES]) {
     assert.ok(
       result.counts[prefix] >= 1,
       `Expected ${prefix} to appear in production Rust sources`
@@ -203,7 +216,7 @@ test('ignores desktop prefixes that appear only inside #[cfg(test)] modules', ()
 });
 
 test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code sections', () => {
-  for (const prefix of DESKTOP_PREFIXES) {
+  for (const prefix of [...DESKTOP_PREFIXES, ...NEW_DESKTOP_PREFIXES]) {
     const wasm = buildWasm([buildPassiveDataSection([`${prefix}item-1`])]);
     const result = scanWasmDataPrefixes(wasm);
     assert.equal(result.ok, false, prefix);
@@ -242,14 +255,22 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
           ...nonDataPayload,
           0x0b,
         ]),
-        buildPassiveDataSection(['clean desktop payload']),
+        buildPassiveDataSection([
+          'desktop.inspector.outline.empty',
+          'desktop.trash.restore_selected',
+          'desktop.trash.delete_selected',
+          'desktop.pane.1.topbar.day.2026-12-01',
+          'desktop.settings.appearance.title',
+          'desktop.settings.appearance',
+          'desktop.collections.add',
+        ]),
       ])
     );
     const passRun = spawnSync(process.execPath, [SCRIPT_PATH, cleanWasm], {
       encoding: 'utf8',
     });
     assert.equal(passRun.status, 0, passRun.stderr);
-    assert.match(passRun.stdout, /55\/55 prefixes at 0/);
+    assert.match(passRun.stdout, /65\/65 prefixes at 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

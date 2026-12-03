@@ -75,6 +75,16 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'desktop.inspector.heading.',
   'desktop.qs.doc.',
   'desktop.qs.cmd.',
+  'desktop.qs.collection.',
+  'desktop.qs.tag.',
+  'desktop.sidebar.workspace.',
+  'desktop.explorer.doc_menu.',
+  'desktop.outline.rail.tick.',
+  'desktop.outline.rail.open.',
+  'desktop.inspector.backlink.',
+  'desktop.trash.restore.',
+  'desktop.trash.delete.',
+  'desktop.inspector.journal.day.',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);

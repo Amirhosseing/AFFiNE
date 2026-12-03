@@ -51,6 +51,7 @@ impl Page {
         self.labels().1
     }
 
+    #[cfg(test)]
     pub(super) fn title_id(self) -> String {
         format!("{}.title", self.id())
     }
@@ -169,7 +170,7 @@ impl SettingsModal {
         let mut content = div().w_full();
         content.style().max_size.width = Some(px(560.0).into());
         let title = div()
-            .snapshot(page.title_id(), Some(MODAL_ID))
+            .snapshot(ui::snap_id!("{}.title", page.id()), Some(MODAL_ID))
             .text_size(px(16.0))
             .line_height(px(24.0))
             .font_weight(FontWeight::SEMIBOLD)
