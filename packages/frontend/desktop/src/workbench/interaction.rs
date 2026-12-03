@@ -449,7 +449,7 @@ pub(super) enum ResizeTarget {
 
 #[derive(Clone, Copy)]
 pub(super) struct ResizeDrag {
-    target: ResizeTarget,
+    pub(super) target: ResizeTarget,
     pointer_x: f32,
     start: f32,
 }
@@ -478,6 +478,29 @@ impl ResizeDrag {
     }
 }
 
+impl DesktopShellView {
+    pub(super) fn start_resize(
+        &mut self,
+        target: ResizeTarget,
+        x: f32,
+        event: &ui::MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let start = match target {
+            ResizeTarget::Sidebar => x,
+            ResizeTarget::FloatingSidebar => self.state.sidebar.width,
+            ResizeTarget::Split(_) => self.state.split.split_ratio,
+        };
+        self.resize = Some(ResizeDrag {
+            target,
+            pointer_x: event.position.x.into(),
+            start,
+        });
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
 pub(super) fn resize_handle(
     target: ResizeTarget,
     x: f32,
@@ -485,13 +508,41 @@ pub(super) fn resize_handle(
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement + use<> {
-    let id = match target {
-        ResizeTarget::Sidebar | ResizeTarget::FloatingSidebar => "desktop.sidebar.resize",
-        ResizeTarget::Split(_) => "desktop.split.resize",
+    resize_handle_with_state(target, x, top, false, palette, cx)
+}
+
+pub(super) fn resize_handle_with_state(
+    target: ResizeTarget,
+    x: f32,
+    top: f32,
+    resizing: bool,
+    palette: DesktopPalette,
+    cx: &mut Context<DesktopShellView>,
+) -> impl IntoElement + use<> {
+    const GROUP: &str = "sidebar-resize";
+    const HIT_WIDTH: f32 = 8.0;
+
+    let accent = palette.accent;
+    let line_width = if resizing { 4.0 } else { 2.0 };
+    let line = div()
+        .absolute()
+        .top_0()
+        .bottom(px(0.0))
+        .left(px((HIT_WIDTH - line_width) / 2.0))
+        .w(px(line_width))
+        .rounded(px(line_width));
+    let line = if resizing {
+        line.bg(accent)
+    } else {
+        line.group_hover(GROUP, move |style| style.bg(accent))
     };
     div()
-        .id(id)
-        .snapshot(id, Some("desktop.shell.root"))
+        .id(0x5349_4445_4241_5201u64)
+        .snapshot(
+            ui::snap_id!("desktop.sidebar.resize"),
+            Some("desktop.shell.root"),
+        )
+        .group(GROUP)
         .absolute()
         .top(px(top))
         .bottom(px(if matches!(target, ResizeTarget::FloatingSidebar) {
@@ -499,26 +550,15 @@ pub(super) fn resize_handle(
         } else {
             0.0
         }))
-        .left(px((x - 4.0).max(0.0)))
-        .w(px(8.0))
+        .left(px((x - HIT_WIDTH / 2.0).max(0.0)))
+        .w(px(HIT_WIDTH))
         .occlude()
         .cursor(CursorStyle::ResizeColumn)
-        .hover(move |style| style.bg(palette.accent_soft))
+        .child(line)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &ui::MouseDownEvent, _, cx| {
-                let start = match target {
-                    ResizeTarget::Sidebar => x,
-                    ResizeTarget::FloatingSidebar => this.state.sidebar.width,
-                    ResizeTarget::Split(_) => this.state.split.split_ratio,
-                };
-                this.resize = Some(ResizeDrag {
-                    target,
-                    pointer_x: event.position.x.into(),
-                    start,
-                });
-                cx.stop_propagation();
-                cx.notify();
+                this.start_resize(target, x, event, cx);
             }),
         )
 }
@@ -609,4 +649,91 @@ pub(super) mod sidebar_width_preference {
 #[cfg(not(target_arch = "wasm32"))]
 mod sidebar_width_preference {
     pub(super) fn save(_: f32) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DesktopAppState, palette_for};
+    use anyhow::{Context as _, Result};
+    use ui::{
+        AppContext, Application, Bounds, Entity, HeadlessPlatform, Render, WindowBounds,
+        WindowOptions, point, size,
+    };
+    use ui_tokens::ThemeMode;
+
+    struct SidebarHandle {
+        shell: Entity<DesktopShellView>,
+        target: ResizeTarget,
+        palette: DesktopPalette,
+    }
+
+    impl Render for SidebarHandle {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let handle = self.shell.update(cx, |_, cx| {
+                resize_handle_with_state(self.target, 40.0, 8.0, true, self.palette, cx)
+            });
+            div().size_full().bg(self.palette.bg_canvas).child(handle)
+        }
+    }
+
+    #[test]
+    fn sidebar_resize_state_draws_a_centered_four_pixel_line_without_hover() -> Result<()> {
+        for (theme, name, accent) in [
+            (ThemeMode::Light, "light", [30, 150, 235, 255]),
+            (ThemeMode::Dark, "dark", [28, 158, 228, 255]),
+        ] {
+            for (target, kind) in [
+                (ResizeTarget::Sidebar, "fixed"),
+                (ResizeTarget::FloatingSidebar, "floating"),
+            ] {
+                let platform = HeadlessPlatform::new(80, 80, 1.0);
+                let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+                let window = app.update(|cx| {
+                    cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(0.0), px(0.0)),
+                                size(px(80.0), px(80.0)),
+                            ))),
+                            ..WindowOptions::default()
+                        },
+                        |_, cx| {
+                            let shell = cx.new(|cx| {
+                                DesktopShellView::new(
+                                    DesktopAppState::seed_showcase(theme, "2026-12-02"),
+                                    cx,
+                                )
+                            });
+                            cx.new(|_| SidebarHandle {
+                                shell,
+                                target,
+                                palette: palette_for(theme),
+                            })
+                        },
+                    )
+                })?;
+                platform
+                    .windows()
+                    .first()
+                    .context("sidebar fixture")?
+                    .request_frame();
+                let image =
+                    app.update(|cx| window.update(cx, |_, window, _| window.render_to_image()))??;
+                for x in 32..48 {
+                    assert_eq!(
+                        image.get_pixel(x, 40).0 == accent,
+                        (38..42).contains(&x),
+                        "{name} {kind} at x={x}"
+                    );
+                }
+                assert_ne!(image.get_pixel(38, 8).0, accent, "{name} {kind} corner");
+                if let Some(dir) = std::env::var_os("RESIZE_EVIDENCE_DIR") {
+                    let dir = std::path::PathBuf::from(dir);
+                    image.save(dir.join(format!("{name}-{kind}-active.png")))?;
+                }
+            }
+        }
+        Ok(())
+    }
 }

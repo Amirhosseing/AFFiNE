@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     APP_TABS_HEIGHT, ControlId, DesktopPalette, DesktopShellView, button, icon_button,
-    interaction::{ResizeTarget, close_tab_button, resize_handle},
+    interaction::{ResizeTarget, close_tab_button},
     sidebar_switch,
 };
 
@@ -570,7 +570,8 @@ fn render_tab_range(
 }
 
 const SPLIT_RESIZE_GROUPS: [&str; 2] = ["split-resize-0", "split-resize-1"];
-const RESIZE_HIT_WIDTH: f32 = 8.0;
+const RESIZE_HIT_WIDTH: f32 = 10.0;
+const SPLIT_RESIZE_ID: u64 = 0x5350_4c49_5400_0000;
 const RESIZE_LINE_WIDTH: f32 = 3.0;
 
 #[derive(Clone, Copy)]
@@ -590,81 +591,93 @@ impl ThreePaneDrag {
     }
 }
 
+fn split_divider(
+    center: f32,
+    top: f32,
+    group: &'static str,
+    primary: ui::Hsla,
+    resizing: bool,
+) -> ui::Div {
+    let glow = BoxShadow::new(px(0.0), px(12.0), primary.opacity(0.15))
+        .blur_radius(px(21.0))
+        .spread_radius(px(4.0));
+    let shadow = [glow].into_iter().collect();
+    let line = div()
+        .absolute()
+        .top_0()
+        .bottom(px(0.0))
+        .left(px((RESIZE_HIT_WIDTH - RESIZE_LINE_WIDTH) / 2.0))
+        .w(px(RESIZE_LINE_WIDTH))
+        .rounded(px(RESIZE_LINE_WIDTH / 2.0));
+    let line = if resizing {
+        line.bg(primary).shadow(shadow)
+    } else {
+        line.group_hover(group, move |style| style.bg(primary).shadow(shadow))
+    };
+    div()
+        .group(group)
+        .absolute()
+        .top(px(top))
+        .bottom(px(0.0))
+        .left(px((center - RESIZE_HIT_WIDTH / 2.0).max(0.0)))
+        .w(px(RESIZE_HIT_WIDTH))
+        .occlude()
+        .cursor(CursorStyle::ResizeColumn)
+        .child(line)
+}
+
 pub(in crate::workbench) fn render_split_dividers(
     shell: &DesktopShellView,
     x: f32,
     top: f32,
     width: f32,
-    palette: DesktopPalette,
+    _palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> Vec<ui::AnyElement> {
-    if width <= 0.0 {
+    let pane_count = shell.state.split.panes.len();
+    if width <= 0.0 || !matches!(pane_count, 2 | 3) {
         return Vec::new();
     }
     let widths = shell.state.split.pane_fractions();
-    if shell.state.split.panes.len() == 2 {
-        return vec![
-            resize_handle(
-                ResizeTarget::Split(width),
-                x + width * widths[0],
-                top,
-                palette,
-                cx,
-            )
-            .into_any_element(),
-        ];
-    }
-    if shell.state.split.panes.len() != 3 {
-        return Vec::new();
-    }
-    // The web split view shows a 3px `button/primary` line with a soft glow on hover and while
-    // it resizes.
     let primary = crate::theme_color(
         crate::theme_tokens_for(shell.state.theme),
         "--affine-v2-button-primary",
         Rgba::new(30, 150, 235, 255),
     );
-    let glow = BoxShadow::new(px(0.0), px(12.0), primary.opacity(0.15))
-        .blur_radius(px(21.0))
-        .spread_radius(px(4.0));
+    if pane_count == 2 {
+        let center = x + width * widths[0];
+        let resizing = shell
+            .resize
+            .is_some_and(|drag| matches!(drag.target, ResizeTarget::Split(_)));
+        return vec![
+            split_divider(center, top, "split-resize", primary, resizing)
+                .id(SPLIT_RESIZE_ID)
+                .snapshot(
+                    ui::snap_id!("desktop.split.resize"),
+                    Some("desktop.shell.root"),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |shell, event: &ui::MouseDownEvent, _, cx| {
+                        shell.start_resize(ResizeTarget::Split(width), center, event, cx);
+                    }),
+                )
+                .into_any_element(),
+        ];
+    }
     let mut elements = Vec::new();
     for (index, ratio) in [widths[0], widths[0] + widths[1]].into_iter().enumerate() {
         let center = x + width * ratio;
-        let group = SPLIT_RESIZE_GROUPS[index];
         let resizing = shell
             .three_pane_drag
             .is_some_and(|drag| drag.index == index);
-        let line = div()
-            .absolute()
-            .top(px(0.0))
-            .bottom(px(0.0))
-            .left(px((RESIZE_HIT_WIDTH - RESIZE_LINE_WIDTH) / 2.0))
-            .w(px(RESIZE_LINE_WIDTH))
-            .rounded(px(RESIZE_LINE_WIDTH / 2.0))
-            .map(|line| {
-                let shadow = [glow.clone()].into_iter().collect();
-                if resizing {
-                    line.bg(primary).shadow(shadow)
-                } else {
-                    line.group_hover(group, move |s| s.bg(primary).shadow(shadow))
-                }
-            });
         elements.push(
-            div()
-                .id(("desktop.split.resize", index))
+            split_divider(center, top, SPLIT_RESIZE_GROUPS[index], primary, resizing)
+                .id(SPLIT_RESIZE_ID + 1 + index as u64)
                 .snapshot(
                     ui::snap_id!("desktop.split.resize.{index}"),
                     Some("desktop.shell.root"),
                 )
-                .group(group)
-                .absolute()
-                .top(px(top))
-                .bottom(px(0.0))
-                .left(px((center - RESIZE_HIT_WIDTH / 2.0).max(0.0)))
-                .w(px(RESIZE_HIT_WIDTH))
-                .occlude()
-                .cursor(CursorStyle::ResizeColumn)
-                .child(line)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, event: &ui::MouseDownEvent, _, cx| {
@@ -1377,6 +1390,7 @@ mod tests {
             assert_eq!(state.split.panes.len(), 3);
             let shell = Shell::with_state(state);
             let handle = shell.bounds("desktop.split.resize.0").expect("divider");
+            assert_eq!(handle.width, RESIZE_HIT_WIDTH);
             let row = handle.y + 200.0;
             let center = point(px(handle.x + handle.width / 2.0), px(row));
             let pixel = |image: &image::RgbaImage, x: f32| image.get_pixel(x as u32, row as u32).0;
@@ -1384,13 +1398,14 @@ mod tests {
                 |p: [u8; 4]| (0..3).all(|i| (f32::from(p[i]) - PRIMARY[i]).abs() <= 3.0);
             // Columns of the divider hit area that show the primary color.
             let line = |image: &image::RgbaImage, left: f32| {
-                (0..8)
+                (0..RESIZE_HIT_WIDTH as u32)
                     .filter(|&dx| is_primary(pixel(image, left + dx as f32)))
                     .count()
             };
             // Whether the glow tints the column `dx` pixels past the hit area.
             let glow = |rest: &image::RgbaImage, image: &image::RgbaImage, left: f32, dx: f32| {
-                let (a, b) = (pixel(rest, left + 8.0 + dx), pixel(image, left + 8.0 + dx));
+                let x = left + RESIZE_HIT_WIDTH + dx;
+                let (a, b) = (pixel(rest, x), pixel(image, x));
                 (0..3).any(|i| a[i] != b[i])
             };
             let changed = |a: &image::RgbaImage, b: &image::RgbaImage, left: f32| {
