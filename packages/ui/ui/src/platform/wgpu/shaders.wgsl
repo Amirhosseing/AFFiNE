@@ -1125,36 +1125,64 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
 
 // --- path rasterization --- //
 
-struct PathRasterizationVertex {
+// A vertex of a path's triangles, in the path's own logical pixels, as the
+// path pool keeps it.
+struct PathVertex {
     xy_position: vec2<f32>,
     st_position: vec2<f32>,
-    color: Background,
-    bounds: Bounds,
-    local_position: vec2<f32>,
-    local_content_mask: Bounds,
 }
 
-
+// How one path's triangles are drawn.
+struct PathInstance {
+    color: Background,
+    bounds: Bounds,
+    local_content_mask: Bounds,
+    transformation: TransformationMatrix,
+    scale_factor: f32,
+    // The pool vertex of the first vertex the path draws.
+    first: u32,
+    // The pool vertex of the first screen position the CPU placed, or
+    // 0xffffffffu for the GPU to place the vertices.
+    placed: u32,
+    pad: u32,
+}
 
 struct PathRasterizationVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) st_position: vec2<f32>,
-    @location(1) @interpolate(flat) vertex_id: u32,
+    @location(1) @interpolate(flat) path_id: u32,
     @location(2) local_clip_distances: vec4<f32>,
     //TODO: use `clip_distance` once Naga supports it
     @location(3) clip_distances: vec4<f32>,
 }
 
 @vertex
-fn vs_path_rasterization(@builtin(vertex_index) vertex_id: u32) -> PathRasterizationVarying {
+fn vs_path_rasterization(
+    @builtin(vertex_index) vertex_id: u32,
+    @builtin(instance_index) path_id: u32,
+) -> PathRasterizationVarying {
     let v = load_path_vertex(vertex_id);
+    let path = load_path_instance(path_id);
+    let local_position = v.xy_position * path.scale_factor;
+    var position: vec2<f32>;
+    if (path.placed != 0xffffffffu) {
+        position = load_path_vertex(path.placed + vertex_id - path.first).xy_position;
+    } else {
+        // Without rotation or skew, the order of operations of
+        // `TransformationMatrix::apply_scaled` gives the CPU's `f32`.
+        let m = path.transformation.rotation_scale;
+        position = vec2<f32>(
+            m[0][0] * local_position.x + m[0][1] * local_position.y + path.transformation.translation.x,
+            m[1][0] * local_position.x + m[1][1] * local_position.y + path.transformation.translation.y,
+        );
+    }
 
     var out = PathRasterizationVarying();
-    out.position = to_device_position_impl(v.xy_position);
+    out.position = to_device_position_impl(position);
     out.st_position = v.st_position;
-    out.vertex_id = vertex_id;
-    out.local_clip_distances = distance_from_clip_rect_impl(v.local_position, v.local_content_mask);
-    out.clip_distances = distance_from_clip_rect_impl(v.xy_position, v.bounds);
+    out.path_id = path_id;
+    out.local_clip_distances = distance_from_clip_rect_impl(local_position, path.local_content_mask);
+    out.clip_distances = distance_from_clip_rect_impl(position, path.bounds);
     return out;
 }
 
@@ -1166,9 +1194,9 @@ fn fs_path_rasterization(input: PathRasterizationVarying) -> @location(0) vec4<f
         return vec4<f32>(0.0);
     }
 
-    let v = load_path_vertex(input.vertex_id);
-    let background = v.color;
-    let bounds = v.bounds;
+    let path = load_path_instance(input.path_id);
+    let background = path.color;
+    let bounds = path.bounds;
 
     var alpha: f32;
     if (length(vec2<f32>(dx.x, dy.x)) < 0.001) {

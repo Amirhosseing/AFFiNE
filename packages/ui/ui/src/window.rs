@@ -17,8 +17,8 @@ use crate::{
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
     RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    ScaledPixels, Scene, Shadow, SharedString, Size, StrikethroughStyle, Style, SubpixelSprite,
-    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+    ScaledPixels, Scene, ScenePath, Shadow, SharedString, Size, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
@@ -4602,16 +4602,12 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask();
         let transformation = self.active_gpu_transformation();
-        let local_content_mask = self.active_local_content_mask();
-        let opacity = self.element_opacity();
         let color: Background = color.into();
-        let mut scaled =
-            path.borrow()
-                .scale_transformed(scale_factor, transformation, local_content_mask);
-        scaled.content_mask = content_mask.scale(scale_factor);
-        scaled.color = color.scale(scale_factor).opacity(opacity);
+        let mut scaled = ScenePath::new(path.borrow(), scale_factor, transformation);
+        scaled.local_content_mask = self.active_local_content_mask();
+        scaled.content_mask = self.content_mask().scale(scale_factor);
+        scaled.color = color.scale(scale_factor).opacity(self.element_opacity());
         self.next_frame.scene.insert_primitive(scaled);
     }
 

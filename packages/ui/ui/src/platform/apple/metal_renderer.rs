@@ -1,7 +1,7 @@
 use crate::platform::apple::metal_atlas::MetalAtlas;
 use crate::{
-    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
+    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, ScaledPixels, Scene,
+    ScenePath, Size, point, size,
 };
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
@@ -148,6 +148,7 @@ pub struct MetalRenderer {
     pub(crate) unit_vertices: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub(crate) instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     pub(crate) sprite_atlas: Arc<MetalAtlas>,
+    pub(crate) path_pool: crate::platform::apple::fast::paths::PathPool,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     pub(crate) path_intermediate_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     pub(crate) path_intermediate_msaa_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -157,21 +158,6 @@ pub struct MetalRenderer {
     #[cfg(any(test, feature = "harness"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
-
-#[repr(C)]
-pub struct PathRasterizationVertex {
-    pub xy_position: Point<ScaledPixels>,
-    pub st_position: Point<f32>,
-    pub color: Background,
-    pub bounds: Bounds<ScaledPixels>,
-    pub local_position: Point<ScaledPixels>,
-    pub local_content_mask: ContentMask<ScaledPixels>,
-}
-
-const _: () = assert!(
-    std::mem::size_of::<PathRasterizationVertex>() == 128
-        && std::mem::size_of::<PathRasterizationVertex>().is_multiple_of(16)
-);
 
 impl MetalRenderer {
     /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
@@ -431,6 +417,7 @@ impl MetalRenderer {
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
+            path_pool: Default::default(),
             core_video_texture_cache,
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
@@ -882,200 +869,15 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        if let Some(command_buffer) =
-            crate::platform::apple::fast::paths::draw_primitives_to_texture(
-                self,
-                scene,
-                instance_bindings,
-                writer,
-                texture,
-                viewport_size,
-                surface_textures,
-            )?
-        {
-            return Ok(command_buffer);
-        }
-        let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue
-            .commandBuffer()
-            .context("creating command buffer")?;
-        let alpha = if self.opaque { 1. } else { 0. };
-
-        let mut command_encoder = new_command_encoder_for_texture(
-            &command_buffer,
+        crate::platform::apple::fast::paths::draw_primitives_to_texture(
+            self,
+            scene,
+            instance_bindings,
+            writer,
             texture,
             viewport_size,
-            Some(MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            }),
-        )?;
-
-        for batch in scene.batches() {
-            match batch {
-                PrimitiveBatch::Shadows(range) => {
-                    self.draw_shadows(range, instance_bindings, viewport_size, &command_encoder)
-                }
-                PrimitiveBatch::Quads(range) => {
-                    self.draw_quads(range, instance_bindings, viewport_size, &command_encoder)
-                }
-                PrimitiveBatch::Paths(range) => {
-                    let paths = &scene.paths[range];
-                    command_encoder.endEncoding();
-
-                    let did_draw = self.draw_paths_to_intermediate(
-                        paths,
-                        writer,
-                        viewport_size,
-                        &command_buffer,
-                    )?;
-
-                    command_encoder = new_command_encoder_for_texture(
-                        &command_buffer,
-                        texture,
-                        viewport_size,
-                        None,
-                    )?;
-
-                    if did_draw {
-                        if let Err(error) = self.draw_paths_from_intermediate(
-                            paths,
-                            writer,
-                            viewport_size,
-                            &command_encoder,
-                        ) {
-                            command_encoder.endEncoding();
-                            return Err(error);
-                        }
-                    }
-                }
-                PrimitiveBatch::Underlines(range) => {
-                    self.draw_underlines(range, instance_bindings, viewport_size, &command_encoder)
-                }
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => self
-                    .draw_monochrome_sprites(
-                        texture_id,
-                        range,
-                        instance_bindings,
-                        viewport_size,
-                        &command_encoder,
-                    ),
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => self
-                    .draw_polychrome_sprites(
-                        texture_id,
-                        range,
-                        instance_bindings,
-                        viewport_size,
-                        &command_encoder,
-                    ),
-                PrimitiveBatch::Surfaces(range) => {
-                    if let Err(error) = self.draw_surfaces(
-                        &scene.surfaces[range.clone()],
-                        range.start,
-                        instance_bindings,
-                        viewport_size,
-                        &command_encoder,
-                        surface_textures,
-                    ) {
-                        command_encoder.endEncoding();
-                        return Err(error);
-                    }
-                }
-                PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
-            }
-        }
-
-        command_encoder.endEncoding();
-
-        Ok(command_buffer)
-    }
-
-    pub(crate) fn draw_paths_to_intermediate(
-        &self,
-        paths: &[Path<ScaledPixels>],
-        writer: &mut InstanceBufferWriter,
-        viewport_size: Size<DevicePixels>,
-        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-    ) -> Result<bool> {
-        if paths.is_empty() {
-            return Ok(false);
-        }
-        let intermediate_texture = self
-            .path_intermediate_texture
-            .as_ref()
-            .context("missing path intermediate texture")?;
-
-        let mut vertices = Vec::new();
-        for path in paths {
-            vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
-                xy_position: v.xy_position,
-                st_position: v.st_position,
-                color: path.color,
-                bounds: path.bounds.intersect(&path.content_mask.bounds),
-                local_position: v.local_position,
-                local_content_mask: path.local_content_mask,
-            }));
-        }
-        let vertex_instance_bindings = writer.write(&vertices)?;
-
-        let render_pass_descriptor = MTLRenderPassDescriptor::new();
-        // SAFETY: Index zero is within the render pass's color attachment array.
-        let color_attachment = unsafe {
-            render_pass_descriptor
-                .colorAttachments()
-                .objectAtIndexedSubscript(0)
-        };
-        color_attachment.setLoadAction(MTLLoadAction::Clear);
-        color_attachment.setClearColor(MTLClearColor {
-            red: 0.,
-            green: 0.,
-            blue: 0.,
-            alpha: 0.,
-        });
-
-        if let Some(msaa_texture) = &self.path_intermediate_msaa_texture {
-            color_attachment.setTexture(Some(msaa_texture));
-            color_attachment.setResolveTexture(Some(intermediate_texture));
-            color_attachment.setStoreAction(MTLStoreAction::MultisampleResolve);
-        } else {
-            color_attachment.setTexture(Some(intermediate_texture));
-            color_attachment.setStoreAction(MTLStoreAction::Store);
-        }
-
-        let command_encoder = command_buffer
-            .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
-            .context("creating path render command encoder")?;
-        command_encoder.setRenderPipelineState(&self.paths_rasterization_pipeline_state);
-        // SAFETY: The binding contains vertices.len() shader-compatible vertices at an aligned offset.
-        // Metal retains the buffer, and writer.finish publishes CPU writes before submission.
-        // The viewport bytes are copied from a live value into the matching shader slot.
-        unsafe {
-            command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&vertex_instance_bindings.buffer),
-                vertex_instance_bindings.offset,
-                PathRasterizationInputIndex::Vertices as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                PathRasterizationInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&vertex_instance_bindings.buffer),
-                vertex_instance_bindings.offset,
-                PathRasterizationInputIndex::Vertices as usize,
-            );
-            command_encoder.drawPrimitives_vertexStart_vertexCount(
-                MTLPrimitiveType::Triangle,
-                0,
-                vertices.len(),
-            );
-        }
-
-        command_encoder.endEncoding();
-        Ok(true)
+            surface_textures,
+        )
     }
 
     pub(crate) fn draw_shadows(
@@ -1170,7 +972,7 @@ impl MetalRenderer {
 
     pub(crate) fn draw_paths_from_intermediate(
         &self,
-        paths: &[Path<ScaledPixels>],
+        paths: &[ScenePath],
         writer: &mut InstanceBufferWriter,
         viewport_size: Size<DevicePixels>,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -1923,6 +1725,7 @@ enum SurfaceInputIndex {
 pub(crate) enum PathRasterizationInputIndex {
     Vertices = 0,
     ViewportSize = 1,
+    Paths = 2,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

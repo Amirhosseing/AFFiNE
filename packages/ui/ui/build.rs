@@ -67,8 +67,7 @@ mod apple_build {
             "Uniforms".into(),
             "AtlasTile".into(),
             "PathRasterizationInputIndex".into(),
-            "PathVertex_ScaledPixels".into(),
-            "PathRasterizationVertex".into(),
+            "PathInstance".into(),
             "ShadowInputIndex".into(),
             "Shadow".into(),
             "QuadInputIndex".into(),
@@ -90,6 +89,7 @@ mod apple_build {
         let mut builder = cbindgen::Builder::new();
         let src_paths = [
             crate_dir.join("src/scene.rs"),
+            crate_dir.join("src/path.rs"),
             crate_dir.join("src/geometry.rs"),
             crate_dir.join("src/color.rs"),
             crate_dir.join("src/window.rs"),

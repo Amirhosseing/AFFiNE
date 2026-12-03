@@ -820,7 +820,7 @@ fragment float4 polychrome_sprite_fragment(
 struct PathRasterizationVertexOutput {
   float4 position [[position]];
   float2 st_position;
-  uint vertex_id [[flat]];
+  uint path_id [[flat]];
   float4 local_clip_distance;
   float clip_rect_distance [[clip_distance]][4];
 };
@@ -828,46 +828,68 @@ struct PathRasterizationVertexOutput {
 struct PathRasterizationFragmentInput {
   float4 position [[position]];
   float2 st_position;
-  uint vertex_id [[flat]];
+  uint path_id [[flat]];
   float4 local_clip_distance;
 };
 
+// Each vertex of the path pool is its position in the path's logical pixels
+// (xy) and its position on the curve (zw).
 vertex PathRasterizationVertexOutput path_rasterization_vertex(
   uint vertex_id [[vertex_id]],
-  constant PathRasterizationVertex *vertices [[buffer(PathRasterizationInputIndex_Vertices)]],
-  constant Size_DevicePixels *atlas_size [[buffer(PathRasterizationInputIndex_ViewportSize)]]
+  uint path_id [[instance_id]],
+  constant float4 *vertices [[buffer(PathRasterizationInputIndex_Vertices)]],
+  constant Size_DevicePixels *atlas_size [[buffer(PathRasterizationInputIndex_ViewportSize)]],
+  constant PathInstance *paths [[buffer(PathRasterizationInputIndex_Paths)]]
 ) {
-  PathRasterizationVertex v = vertices[vertex_id];
-  float2 vertex_position = float2(v.xy_position.x, v.xy_position.y);
+  // Round every product and sum on its own, as the CPU does: fast math
+  // would otherwise fuse them and move edges by a unit in the last place.
+  #pragma clang fp contract(off)
+  #pragma clang fp reassociate(off)
+  float4 v = vertices[vertex_id];
+  PathInstance path = paths[path_id];
+  float2 local_position = v.xy * path.scale_factor;
+  float2 vertex_position;
+  if (path.placed != 0xffffffffu) {
+    vertex_position = vertices[path.placed + vertex_id - path.first].xy;
+  } else {
+    // Without rotation or skew, the order of operations of
+    // `TransformationMatrix::apply_scaled` gives the CPU's `f32`.
+    TransformationMatrix t = path.transformation;
+    vertex_position = float2(
+      t.rotation_scale[0][0] * local_position.x + t.rotation_scale[0][1] * local_position.y + t.translation[0],
+      t.rotation_scale[1][0] * local_position.x + t.rotation_scale[1][1] * local_position.y + t.translation[1]
+    );
+  }
   float4 position = float4(
     vertex_position * float2(2. / atlas_size->width, -2. / atlas_size->height) + float2(-1., 1.),
     0.,
     1.
   );
-  Bounds_ScaledPixels lm = v.local_content_mask.bounds;
+  Bounds_ScaledPixels lm = path.local_content_mask.bounds;
   float4 local_clip = float4(
-    v.local_position.x - lm.origin.x,
-    lm.origin.x + lm.size.width - v.local_position.x,
-    v.local_position.y - lm.origin.y,
-    lm.origin.y + lm.size.height - v.local_position.y
+    local_position.x - lm.origin.x,
+    lm.origin.x + lm.size.width - local_position.x,
+    local_position.y - lm.origin.y,
+    lm.origin.y + lm.size.height - local_position.y
   );
+  Bounds_ScaledPixels bounds = path.bounds;
   return PathRasterizationVertexOutput{
       position,
-      float2(v.st_position.x, v.st_position.y),
-      vertex_id,
+      v.zw,
+      path_id,
       local_clip,
       {
-        v.xy_position.x - v.bounds.origin.x,
-        v.bounds.origin.x + v.bounds.size.width - v.xy_position.x,
-        v.xy_position.y - v.bounds.origin.y,
-        v.bounds.origin.y + v.bounds.size.height - v.xy_position.y
+        vertex_position.x - bounds.origin.x,
+        bounds.origin.x + bounds.size.width - vertex_position.x,
+        vertex_position.y - bounds.origin.y,
+        bounds.origin.y + bounds.size.height - vertex_position.y
       }
   };
 }
 
 fragment float4 path_rasterization_fragment(
   PathRasterizationFragmentInput input [[stage_in]],
-  constant PathRasterizationVertex *vertices [[buffer(PathRasterizationInputIndex_Vertices)]]
+  constant PathInstance *paths [[buffer(PathRasterizationInputIndex_Paths)]]
 ) {
   float2 dx = dfdx(input.st_position);
   float2 dy = dfdy(input.st_position);
@@ -875,9 +897,9 @@ fragment float4 path_rasterization_fragment(
     return float4(0.0);
   }
 
-  PathRasterizationVertex v = vertices[input.vertex_id];
-  Background background = v.color;
-  Bounds_ScaledPixels path_bounds = v.bounds;
+  PathInstance path = paths[input.path_id];
+  Background background = path.color;
+  Bounds_ScaledPixels path_bounds = path.bounds;
   float alpha;
   if (length(float2(dx.x, dy.x)) < 0.001) {
     alpha = 1.0;

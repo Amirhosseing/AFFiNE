@@ -7,7 +7,9 @@
 
 @group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
 @group(1) @binding(0) var<storage, read> b_shadows: array<Shadow>;
-@group(1) @binding(0) var<storage, read> b_path_vertices: array<PathRasterizationVertex>;
+@group(1) @binding(0) var<storage, read> b_path_instances: array<PathInstance>;
+// The path pool, beside the instances of the path rasterization pipeline.
+@group(2) @binding(0) var<storage, read> b_path_vertices: array<PathVertex>;
 @group(1) @binding(0) var<storage, read> b_path_sprites: array<PathSprite>;
 @group(1) @binding(0) var<storage, read> b_underlines: array<Underline>;
 @group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
@@ -21,8 +23,12 @@ fn load_shadow(instance_id: u32) -> Shadow {
     return b_shadows[instance_id];
 }
 
-fn load_path_vertex(vertex_id: u32) -> PathRasterizationVertex {
+fn load_path_vertex(vertex_id: u32) -> PathVertex {
     return b_path_vertices[vertex_id];
+}
+
+fn load_path_instance(path_id: u32) -> PathInstance {
+    return b_path_instances[path_id];
 }
 
 fn load_path_sprite(instance_id: u32) -> PathSprite {

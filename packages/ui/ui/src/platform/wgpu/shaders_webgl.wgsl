@@ -1,4 +1,7 @@
 @group(1) @binding(0) var t_instances: texture_2d<u32>;
+// The path pool, one texel a vertex, beside the instances of the path
+// rasterization pipeline.
+@group(2) @binding(0) var t_path_vertices: texture_2d<u32>;
 
 // Each texel of `t_instances` packs four 32-bit words of instance data. Most
 // records are read strictly front to back through a cursor that keeps the
@@ -221,15 +224,24 @@ fn load_shadow(instance_id: u32) -> Shadow {
     );
 }
 
-fn load_path_vertex(vertex_id: u32) -> PathRasterizationVertex {
-    var cursor = instance_cursor(vertex_id * 32u);
-    return PathRasterizationVertex(
-        read_vec2_f32(&cursor),
-        read_vec2_f32(&cursor),
+fn load_path_vertex(vertex_id: u32) -> PathVertex {
+    let width = textureDimensions(t_path_vertices).x;
+    let texel = textureLoad(t_path_vertices, vec2<i32>(i32(vertex_id % width), i32(vertex_id / width)), 0);
+    let values = bitcast<vec4<f32>>(texel);
+    return PathVertex(values.xy, values.zw);
+}
+
+fn load_path_instance(path_id: u32) -> PathInstance {
+    var cursor = instance_cursor(path_id * 36u);
+    return PathInstance(
         read_background(&cursor),
         read_bounds(&cursor),
-        read_vec2_f32(&cursor),
         read_bounds(&cursor),
+        read_transformation(&cursor),
+        read_f32(&cursor),
+        read_word(&cursor),
+        read_word(&cursor),
+        read_word(&cursor),
     );
 }
 

@@ -13,9 +13,7 @@ mod pasteboard;
 use crate::platform::apple::metal_renderer as renderer;
 
 pub mod metal_renderer {
-    pub use crate::platform::apple::metal_renderer::{
-        PathRasterizationVertex, PathSprite, SurfaceBounds,
-    };
+    pub use crate::platform::apple::metal_renderer::{PathSprite, SurfaceBounds};
 
     #[cfg(any(test, feature = "harness"))]
     pub use crate::platform::apple::metal_renderer::MetalHeadlessRenderer;

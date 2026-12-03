@@ -14,6 +14,8 @@ pub mod headless;
 pub mod ios;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod path_tests;
 #[cfg(target_family = "wasm")]
 pub mod web;
 #[cfg(all(test, not(target_family = "wasm")))]

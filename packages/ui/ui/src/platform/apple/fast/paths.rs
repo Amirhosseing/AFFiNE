@@ -13,27 +13,33 @@
 //! Here, as in `gpui_wgpu`'s `fast::frame`, consecutive path batches that don't
 //! come near each other share one rasterization pass, and the first group's
 //! pass runs before the main pass begins, so a frame whose path batches don't
-//! overlap is encoded in two passes. The vertices of every path in the frame
-//! are written to the instance buffer once, and each group draws its range of
-//! them. Each batch's pixels in the intermediate texture are then the same as
-//! if it had been rasterized alone into the cleared texture, so the image is
-//! the same as upstream's.
+//! overlap is encoded in two passes. Each batch's pixels in the intermediate
+//! texture are then the same as if it had been rasterized alone into the
+//! cleared texture, so the image is the same as upstream's.
+//!
+//! Path triangles stay in a pool from one frame to the next (see
+//! `crate::fast::resident_paths`): a frame uploads only the triangles that no
+//! earlier frame drew, and draws each path from the pool with its own
+//! `PathInstance`, which places the triangles on the GPU.
 
 use std::{mem, ops::Range, ptr};
 
-use crate::{Bounds, DevicePixels, PrimitiveBatch, ScaledPixels, Scene, Size};
+use crate::fast::resident_paths::ResidentPaths;
+use crate::{Bounds, DevicePixels, PrimitiveBatch, ScaledPixels, Scene, ScenePath, Size};
 use anyhow::{Context as _, Result};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVMetalTexture;
+use objc2_foundation::NSRange;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLLoadAction,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLStoreAction, MTLTexture,
+    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
+    MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLResourceOptions, MTLStoreAction, MTLTexture,
 };
 
 use crate::platform::apple::metal_renderer::{
-    InstanceBinding, InstanceBindings, InstanceBufferWriter, MetalRenderer,
-    PathRasterizationInputIndex, PathRasterizationVertex, new_command_encoder_for_texture,
+    InstanceBindings, InstanceBufferWriter, MetalRenderer, PathRasterizationInputIndex,
+    new_command_encoder_for_texture,
 };
 
 /// How far apart, in device pixels, path batches must be to share the
@@ -46,20 +52,112 @@ const PATH_BATCH_MARGIN: f32 = 2.;
 /// none of them costs more than the render passes it would save.
 const MAX_GROUP_PATH_BATCHES: usize = 64;
 
-/// A non-empty `PrimitiveBatch::Paths`: its paths, its vertices in the frame's
-/// path vertices, and the bounds everything it draws stays within.
+/// The most vertices a path pool holds: 256 MiB of them.
+const MAX_POOL_VERTICES: u32 = 1 << 24;
+
+/// The bytes of a pool vertex.
+const VERTEX_SIZE: usize = 16;
+
+/// The path triangles a renderer keeps, in a buffer of `PathVertex`es.
+#[derive(Default)]
+pub(crate) struct PathPool {
+    resident: ResidentPaths,
+    buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+}
+
+impl PathPool {
+    /// Starts a frame and uploads the triangles of the paths of `scene`, and
+    /// of the scenes it clips, that the pool lacks. After an error the pool
+    /// starts over: the next frame uploads all it draws.
+    fn place(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        unified_memory: bool,
+        scene: &Scene,
+    ) -> Result<()> {
+        let mut paths = Vec::new();
+        scene_paths(scene, &mut paths);
+        let placed = self.upload(device, unified_memory, &paths);
+        if placed.is_err() {
+            self.resident.reset();
+            self.buffer = None;
+        }
+        placed
+    }
+
+    fn upload(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        unified_memory: bool,
+        paths: &[&ScenePath],
+    ) -> Result<()> {
+        let upload = self.resident.place_paths(paths, MAX_POOL_VERTICES)?;
+        if let Some(vertices) = upload.new_pool {
+            let options = if unified_memory {
+                MTLResourceOptions::StorageModeShared
+                    | MTLResourceOptions::CPUCacheModeWriteCombined
+            } else {
+                MTLResourceOptions::StorageModeManaged
+            };
+            let length = vertices as usize * VERTEX_SIZE;
+            self.buffer = Some(
+                device
+                    .newBufferWithLength_options(length, options)
+                    .with_context(|| format!("allocating a {length}-byte path pool"))?,
+            );
+        }
+        if upload.vertices.is_empty() {
+            return Ok(());
+        }
+        let buffer = self.buffer.as_ref().context("no path pool to upload to")?;
+        let offset = upload.first as usize * VERTEX_SIZE;
+        let length = mem::size_of_val(upload.vertices);
+        // SAFETY: The pool holds the `vertices` slots from `first`, which no
+        // frame drew from, and `PathVertex<Pixels>` is plain `f32` data.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                upload.vertices.as_ptr().cast::<u8>(),
+                buffer.contents().as_ptr().cast::<u8>().add(offset),
+                length,
+            );
+        }
+        if !unified_memory {
+            buffer.didModifyRange(NSRange {
+                location: offset,
+                length,
+            });
+        }
+        Ok(())
+    }
+
+    fn range(&self, path: &ScenePath) -> Range<u32> {
+        self.resident.range(&path.vertices)
+    }
+}
+
+/// The paths of `scene` and of the scenes it clips with rounded clips.
+fn scene_paths<'a>(scene: &'a Scene, paths: &mut Vec<&'a ScenePath>) {
+    paths.extend(&scene.paths);
+    for frame in &scene.layers.frames {
+        if let Some(child) = frame.content.scene().filter(|_| frame.tile_size == 0) {
+            scene_paths(child, paths);
+        }
+    }
+}
+
+/// A non-empty `PrimitiveBatch::Paths`: its paths, and the bounds everything
+/// it draws stays within.
 struct PathBatch {
     paths: Range<usize>,
-    vertices: Range<usize>,
     bounds: Bounds<ScaledPixels>,
-    /// For the first batch of a group, the vertices of the whole group,
+    /// For the first batch of a group, the paths of the whole group,
     /// rasterized together before the batch is drawn.
     group: Option<Range<usize>>,
 }
 
-/// Forwarded to by `MetalRenderer::draw_primitives_to_texture`. Encodes the
-/// frame and returns its command buffer, or returns `None` for upstream to
-/// encode a frame without paths, which has no pass to save.
+/// Forwarded to by `MetalRenderer::draw_primitives_to_texture`. Places the
+/// frame's path triangles, then encodes the frame and returns its command
+/// buffer.
 pub(crate) fn draw_primitives_to_texture(
     renderer: &mut MetalRenderer,
     scene: &Scene,
@@ -68,7 +166,10 @@ pub(crate) fn draw_primitives_to_texture(
     texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
     surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-) -> Result<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>> {
+) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+    renderer
+        .path_pool
+        .place(&renderer.device, renderer.is_unified_memory, scene)?;
     if crate::platform::apple::fast::rounded_clip::has_groups(scene) {
         return crate::platform::apple::fast::rounded_clip::draw(
             renderer,
@@ -78,14 +179,9 @@ pub(crate) fn draw_primitives_to_texture(
             texture,
             viewport_size,
             surface_textures,
-        )
-        .map(Some);
-    }
-    if scene.paths.is_empty() {
-        return Ok(None);
+        );
     }
     let path_batches = plan_paths(scene);
-    let vertices = write_vertices(scene, &path_batches, writer)?;
 
     let command_queue = renderer.command_queue.clone();
     let command_buffer = command_queue
@@ -95,11 +191,11 @@ pub(crate) fn draw_primitives_to_texture(
 
     // The first group is rasterized before the main pass, which saves ending
     // the main pass for it.
-    let mut rasterized = match path_batches.first() {
-        Some(first) => rasterize_group(
+    let mut rasterized = match path_batches.first().and_then(|first| first.group.clone()) {
+        Some(group) => rasterize_paths(
             renderer,
-            vertices.as_ref(),
-            first.group.clone(),
+            &scene.paths[group],
+            writer,
             viewport_size,
             &command_buffer,
         )?,
@@ -134,12 +230,14 @@ pub(crate) fn draw_primitives_to_texture(
                 let Some((index, path_batch)) = path_batches.next() else {
                     continue;
                 };
-                if index > 0 && path_batch.group.is_some() {
+                if index > 0
+                    && let Some(group) = path_batch.group.clone()
+                {
                     command_encoder.endEncoding();
-                    rasterized = rasterize_group(
+                    rasterized = rasterize_paths(
                         renderer,
-                        vertices.as_ref(),
-                        path_batch.group.clone(),
+                        &scene.paths[group],
+                        writer,
                         viewport_size,
                         &command_buffer,
                     )?;
@@ -150,9 +248,10 @@ pub(crate) fn draw_primitives_to_texture(
                         None,
                     )?;
                 }
-                // A batch without vertices left its bounds in the cleared
+                // A batch without triangles left its bounds in the cleared
                 // texture transparent: compositing them draws nothing.
-                if !rasterized || path_batch.vertices.is_empty() {
+                let paths = &scene.paths[path_batch.paths.clone()];
+                if !rasterized || !has_triangles(renderer, paths) {
                     continue;
                 }
                 if let Err(error) = renderer.draw_paths_from_intermediate(
@@ -197,20 +296,18 @@ pub(crate) fn draw_primitives_to_texture(
                     return Err(error);
                 }
             }
-            PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+            PrimitiveBatch::SubpixelSprites { .. } => {}
         }
     }
 
     command_encoder.endEncoding();
 
-    Ok(Some(command_buffer))
+    Ok(command_buffer)
 }
 
-/// Lays out every path batch's rasterization vertices, in the order of the
-/// scene's batches, and groups the batches.
+/// Groups the scene's path batches, in the order of the scene's batches.
 fn plan_paths(scene: &Scene) -> Vec<PathBatch> {
     let mut path_batches: Vec<PathBatch> = Vec::new();
-    let mut vertex_count = 0usize;
     let mut group_start = 0;
     for batch in scene.batches() {
         let PrimitiveBatch::Paths(range) = batch else {
@@ -221,11 +318,9 @@ fn plan_paths(scene: &Scene) -> Vec<PathBatch> {
             continue;
         };
 
-        let first_vertex = vertex_count;
         let mut union = first_path.clipped_bounds();
         for path in paths {
             union = union.union(&path.clipped_bounds());
-            vertex_count += path.vertices.len();
         }
 
         let near = union.dilate(ScaledPixels(PATH_BATCH_MARGIN));
@@ -239,7 +334,6 @@ fn plan_paths(scene: &Scene) -> Vec<PathBatch> {
         }
         path_batches.push(PathBatch {
             paths: range,
-            vertices: first_vertex..vertex_count,
             bounds: union,
             group: None,
         });
@@ -248,92 +342,48 @@ fn plan_paths(scene: &Scene) -> Vec<PathBatch> {
     path_batches
 }
 
-/// Gives the first batch of `group` the vertices of all of it.
+/// Gives the first batch of `group` the paths of all of it.
 fn close_group(group: &mut [PathBatch]) {
-    if let Some(end) = group.last().map(|last| last.vertices.end)
+    if let Some(end) = group.last().map(|last| last.paths.end)
         && let Some(first) = group.first_mut()
     {
-        first.group = Some(first.vertices.start..end);
+        first.group = Some(first.paths.start..end);
     }
 }
 
-/// Writes the rasterization vertices of every planned batch into the instance
-/// buffer in one allocation, as upstream's `draw_paths_to_intermediate` builds
-/// them for each batch. Returns `None` when no path has vertices.
-fn write_vertices(
-    scene: &Scene,
-    path_batches: &[PathBatch],
-    writer: &mut InstanceBufferWriter,
-) -> Result<Option<InstanceBinding>> {
-    let count = path_batches.last().map_or(0, |last| last.vertices.end);
-    if count == 0 {
-        return Ok(None);
-    }
-    let vertices = path_batches
+/// Whether any of `paths` has triangles in the pool.
+fn has_triangles(renderer: &MetalRenderer, paths: &[ScenePath]) -> bool {
+    paths
         .iter()
-        .flat_map(|batch| &scene.paths[batch.paths.clone()])
-        .flat_map(|path| {
-            let bounds = path.bounds.intersect(&path.content_mask.bounds);
-            let local_content_mask = path.local_content_mask;
-            path.vertices.iter().map(move |v| PathRasterizationVertex {
-                xy_position: v.xy_position,
-                st_position: v.st_position,
-                color: path.color,
-                bounds,
-                local_position: v.local_position,
-                local_content_mask,
-            })
-        });
-    // The plan counted these same vertices, so the iterator yields exactly
-    // `count` of them and every reserved slot is written.
-    let binding = writer.write_iter(Counted {
-        inner: vertices,
-        remaining: count,
-    })?;
-    Ok(Some(binding))
+        .any(|path| !renderer.path_pool.range(path).is_empty())
 }
 
-/// An iterator whose length is known ahead, which `write_iter` needs to
-/// reserve its slots.
-struct Counted<I> {
-    inner: I,
-    remaining: usize,
-}
-
-impl<I: Iterator> Iterator for Counted<I> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<I::Item> {
-        let item = self.inner.next()?;
-        self.remaining = self.remaining.saturating_sub(1);
-        Some(item)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl<I: Iterator> ExactSizeIterator for Counted<I> {}
-
-/// Rasterizes a group's range of the frame's path vertices into the cleared
-/// intermediate texture, in an encoder of its own, as upstream's
-/// `draw_paths_to_intermediate` does for a batch. Returns false if there is
+/// Rasterizes `paths` into the cleared intermediate texture, in an encoder of
+/// its own, as upstream's `draw_paths_to_intermediate` does for a batch: one
+/// draw a path, of its triangles in the pool. Returns false if there is
 /// nothing to rasterize.
-fn rasterize_group(
+pub(crate) fn rasterize_paths(
     renderer: &MetalRenderer,
-    vertices: Option<&InstanceBinding>,
-    group: Option<Range<usize>>,
+    paths: &[ScenePath],
+    writer: &mut InstanceBufferWriter,
     viewport_size: Size<DevicePixels>,
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
 ) -> Result<bool> {
-    let (Some(vertices), Some(group)) = (vertices, group.filter(|group| !group.is_empty())) else {
+    let Some(pool) = renderer.path_pool.buffer.as_ref() else {
         return Ok(false);
     };
+    if !has_triangles(renderer, paths) {
+        return Ok(false);
+    }
     let intermediate_texture = renderer
         .path_intermediate_texture
         .as_ref()
         .context("missing path intermediate texture")?;
+    let instances = writer.write_iter(
+        paths
+            .iter()
+            .map(|path| renderer.path_pool.resident.instance(path)),
+    )?;
 
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -363,14 +413,15 @@ fn rasterize_group(
         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
         .context("creating path render command encoder")?;
     command_encoder.setRenderPipelineState(&renderer.paths_rasterization_pipeline_state);
-    // SAFETY: The binding holds the frame's path vertices, written at an aligned
-    // offset; the group's range lies within them. Metal retains the buffer, and
-    // `writer.finish` publishes CPU writes before submission. The viewport bytes
-    // are copied from a live value into the matching shader slot.
+    // SAFETY: The pool holds every drawn range of triangles, and the instance
+    // binding holds one `PathInstance` a path, at an aligned offset. Metal
+    // retains both buffers, and `writer.finish` publishes CPU writes before
+    // submission. The viewport bytes are copied from a live value into the
+    // matching shader slot.
     unsafe {
         command_encoder.setVertexBuffer_offset_atIndex(
-            Some(&vertices.buffer),
-            vertices.offset,
+            Some(pool),
+            0,
             PathRasterizationInputIndex::Vertices as usize,
         );
         command_encoder.setVertexBytes_length_atIndex(
@@ -378,18 +429,28 @@ fn rasterize_group(
             mem::size_of_val(&viewport_size),
             PathRasterizationInputIndex::ViewportSize as usize,
         );
+        command_encoder.setVertexBuffer_offset_atIndex(
+            Some(&instances.buffer),
+            instances.offset,
+            PathRasterizationInputIndex::Paths as usize,
+        );
         command_encoder.setFragmentBuffer_offset_atIndex(
-            Some(&vertices.buffer),
-            vertices.offset,
-            PathRasterizationInputIndex::Vertices as usize,
+            Some(&instances.buffer),
+            instances.offset,
+            PathRasterizationInputIndex::Paths as usize,
         );
-        // The shaders index the vertices by `vertex_id`, which counts from the
-        // group's first vertex.
-        command_encoder.drawPrimitives_vertexStart_vertexCount(
-            MTLPrimitiveType::Triangle,
-            group.start,
-            group.end - group.start,
-        );
+        for (index, path) in paths.iter().enumerate() {
+            let vertices = renderer.path_pool.range(path);
+            if !vertices.is_empty() {
+                command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType::Triangle,
+                    vertices.start as usize,
+                    vertices.len(),
+                    1,
+                    index,
+                );
+            }
+        }
     }
     command_encoder.endEncoding();
     Ok(true)

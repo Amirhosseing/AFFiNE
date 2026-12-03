@@ -71,11 +71,10 @@ struct Slot {
 /// What a thread's kept shapes did since it began, and hold now, for
 /// benchmarks and tests. Counts are per thread.
 
-/// What keeping `path` under `key` weighs: the memory its key (exactly its
-/// length) and its triangles (their capacity) own, not the memory around them.
+/// What keeping `path` under `key` weighs: the memory its key and its
+/// triangles own, not the memory around them.
 fn weight(key: &[u32], path: &Path<Pixels>) -> usize {
-    std::mem::size_of_val(key)
-        + path.vertices.capacity() * std::mem::size_of::<PathVertex<Pixels>>()
+    std::mem::size_of_val(key) + std::mem::size_of_val::<[PathVertex<Pixels>]>(&path.vertices)
 }
 
 impl KeptPaths {
@@ -237,10 +236,9 @@ fn moved(path: &Path<Pixels>, offset: Point<Pixels>) -> Path<Pixels> {
     moved.vertices = path
         .vertices
         .iter()
-        .map(|vertex| {
-            let mut vertex = vertex.clone();
-            vertex.xy_position = vertex.xy_position + offset;
-            vertex
+        .map(|vertex| PathVertex {
+            xy_position: vertex.xy_position + offset,
+            st_position: vertex.st_position,
         })
         .collect();
     moved.bounds = Bounds {

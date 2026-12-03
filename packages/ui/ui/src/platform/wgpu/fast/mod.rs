@@ -4,6 +4,8 @@ pub(crate) mod emoji_fonts;
 pub(crate) mod frame;
 pub(crate) mod globals;
 pub(crate) mod pass_state;
+pub(crate) mod path_geometry;
 pub(crate) mod rounded_clip;
+pub(crate) mod texels;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod wgpu_context;

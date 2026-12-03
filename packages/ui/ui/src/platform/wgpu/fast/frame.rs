@@ -17,9 +17,10 @@
 //! most of the renderer's CPU time. A frame with six path batches (six
 //! sparklines) had thirteen render passes.
 //!
-//! With storage buffers all of the frame's instance data, path vertices and
-//! path sprites included, goes through one staging buffer; bind groups are kept by
-//! [`BindGroupCache`]; pass state is set only when it changes; and path
+//! With storage buffers all of the frame's instance data, path instances and
+//! sprites included, goes through one staging buffer, while path triangles
+//! stay on the GPU from frame to frame ([`PathGeometry`]); bind groups are
+//! kept by [`BindGroupCache`]; pass state is set only when it changes; and path
 //! batches are rasterized in groups: consecutive batches that don't come near
 //! each other share one rasterization pass, the first group's before the main
 //! pass begins. Each batch's pixels in the intermediate texture are then the
@@ -34,16 +35,17 @@
 
 use std::ops::Range;
 
-use crate::{AtlasTextureId, Bounds, PrimitiveBatch, ScaledPixels, Scene};
+use crate::path::PathInstance;
+use crate::{AtlasTextureId, Bounds, PrimitiveBatch, ScaledPixels, Scene, ScenePath};
 use anyhow::{Context as _, Result};
 
 use crate::platform::wgpu::WgpuAtlas;
 use crate::platform::wgpu::fast::bind_groups::BindGroupCache;
 use crate::platform::wgpu::fast::globals::UploadedGlobals;
 use crate::platform::wgpu::fast::pass_state::PassState;
+use crate::platform::wgpu::fast::path_geometry::PathGeometry;
 use crate::platform::wgpu::wgpu_renderer::{
-    InstanceData, PathRasterizationVertex, PathSprite, WgpuBindGroupLayouts, WgpuPipelines,
-    WgpuRendererCore,
+    InstanceData, PathSprite, WgpuBindGroupLayouts, WgpuPipelines, WgpuRendererCore,
 };
 
 /// How far apart, in device pixels, path batches must be to share the
@@ -61,7 +63,11 @@ const MAX_GROUP_PATH_BATCHES: usize = 64;
 pub(crate) struct FrameState {
     pub(crate) bind_groups: BindGroupCache,
     pub(crate) globals: UploadedGlobals,
-    vertices: Vec<PathRasterizationVertex>,
+    /// The path triangles kept on the GPU.
+    pub(crate) paths: PathGeometry,
+    /// What the last frame wrote to the instance data, in bytes and calls.
+    pub(crate) instance_uploads: (u64, u64),
+    instances: Vec<PathInstance>,
     sprites: Vec<PathSprite>,
     path_batches: Vec<PathBatch>,
 }
@@ -105,14 +111,14 @@ pub(crate) trait FrameHost {
     /// Makes the instance buffer hold at least `size` bytes.
     fn reserve_instance_data(&mut self, size: u64) -> Result<()>;
     fn target(&self) -> Result<FrameTarget<'_>>;
-    fn write_instance_texture(&self, _offset: u64, _data: &[u8]) {
-        unreachable!("the storage-buffer host does not write an instance texture")
-    }
+    /// Writes `data` at byte `offset` of the instance texture, if the host
+    /// has one, and returns the `write_texture` calls.
+    fn write_instance_texture(&self, offset: u64, data: &[u8]) -> usize;
 }
 
 impl FrameHost for WgpuRendererCore {
-    fn write_instance_texture(&self, offset: u64, data: &[u8]) {
-        WgpuRendererCore::write_instance_texture(self.resources(), offset, data);
+    fn write_instance_texture(&self, offset: u64, data: &[u8]) -> usize {
+        WgpuRendererCore::write_instance_texture(self.resources(), offset, data)
     }
 
     fn frame_state(&mut self) -> &mut FrameState {
@@ -158,13 +164,13 @@ impl FrameHost for WgpuRendererCore {
     }
 }
 
-/// A non-empty `PrimitiveBatch::Paths`: its vertices and sprites in the
+/// A non-empty `PrimitiveBatch::Paths`: its paths and sprites in the
 /// frame's path uploads, and the bounds everything it draws stays within.
 pub(crate) struct PathBatch {
-    vertices: Range<u32>,
+    paths: Range<u32>,
     sprites: Range<u32>,
     bounds: Bounds<ScaledPixels>,
-    /// For the first batch of a group, the vertices of the whole group,
+    /// For the first batch of a group, the paths of the whole group,
     /// rasterized together before the batch is drawn.
     group: Option<Range<u32>>,
 }
@@ -184,10 +190,10 @@ struct InstanceBinding {
     first: u32,
 }
 
-/// Where the frame's path vertices and sprites, those of every scene it
+/// Where the frame's path instances and sprites, those of every scene it
 /// draws, landed in the instance buffer.
 pub(crate) struct PathUpload {
-    vertices: InstanceBinding,
+    instances: InstanceBinding,
     sprites: InstanceBinding,
 }
 
@@ -211,7 +217,7 @@ pub(crate) struct DrawGraph<'a> {
 fn plan_scene<'a>(
     scene: &'a Scene,
     scenes: &mut Vec<PlannedScene<'a>>,
-    vertices: &mut Vec<PathRasterizationVertex>,
+    paths: &mut Vec<&'a ScenePath>,
     sprites: &mut Vec<PathSprite>,
     mut path_batches: Vec<PathBatch>,
 ) -> usize {
@@ -223,13 +229,13 @@ fn plan_scene<'a>(
             continue;
         };
         let child = frame.content.scene().expect("rounded clip content");
-        let content = plan_scene(child, scenes, vertices, sprites, Vec::new());
+        let content = plan_scene(child, scenes, paths, sprites, Vec::new());
         groups.push(GroupPlan {
             texture: sprite.tile.texture_id.index,
             content,
         });
     }
-    plan_paths(scene, vertices, sprites, &mut path_batches);
+    plan_paths(scene, paths, sprites, &mut path_batches);
     let index = scenes.len();
     scenes.push(PlannedScene {
         scene,
@@ -239,20 +245,10 @@ fn plan_scene<'a>(
     index
 }
 
-/// Forwarded to by `WgpuRendererCore::record_frame`, which draws both the
-/// windows' frames and the headless renderer's. Records and submits the
-/// frame. The storage-buffer and WebGL instance-texture transports share the
-/// scene graph and path planning, including rounded clip scopes.
-pub(crate) fn record_frame(
-    renderer: &mut WgpuRendererCore,
-    scene: &Scene,
-    frame_view: &wgpu::TextureView,
-    clear_color: wgpu::Color,
-) -> Result<Option<wgpu::SubmissionIndex>> {
-    record_into(renderer, scene, frame_view, clear_color).map(Some)
-}
-
-/// Records `scene` into `frame_view`, cleared to `clear` first, and submits it.
+/// Records `scene` into `frame_view`, cleared to `clear` first, and submits
+/// it: both the windows' frames and the headless renderer's. The
+/// storage-buffer and WebGL instance-texture transports share the scene
+/// graph and path planning, including rounded clip scopes.
 pub(crate) fn record_into(
     host: &mut impl FrameHost,
     scene: &Scene,
@@ -279,22 +275,23 @@ fn record_with(
 ) -> Result<wgpu::SubmissionIndex> {
     state.bind_groups.begin_frame();
 
-    let mut vertices = std::mem::take(&mut state.vertices);
+    let mut instances = std::mem::take(&mut state.instances);
     let mut sprites = std::mem::take(&mut state.sprites);
     let mut scenes = Vec::with_capacity(1);
+    let mut paths = Vec::new();
     let path_batches = std::mem::take(&mut state.path_batches);
-    plan_scene(
-        scene,
-        &mut scenes,
-        &mut vertices,
-        &mut sprites,
-        path_batches,
-    );
+    plan_scene(scene, &mut scenes, &mut paths, &mut sprites, path_batches);
 
-    let result = upload(host, &state.bind_groups, &scenes, &vertices, &sprites)
+    let result = host
+        .target()
+        .and_then(|target| state.paths.place(&target, &paths))
+        .and_then(|()| {
+            instances.extend(paths.iter().map(|path| state.paths.instance(path)));
+            upload(host, state, &scenes, &instances, &sprites)
+        })
         .with_context(|| {
             format!(
-                "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites, {} layer tiles to rasterize",
+                "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
                 scene.paths.len(),
                 scene.shadows.len(),
                 scene.quads.len(),
@@ -302,12 +299,11 @@ fn record_with(
                 scene.monochrome_sprites.len(),
                 scene.subpixel_sprites.len(),
                 scene.polychrome_sprites.len(),
-                0usize,
             )
         })
         .and_then(|(uploads, paths)| {
             let target = host.target()?;
-                        Ok(record(
+            Ok(record(
                 &target, state, scene, frame_view, clear, &scenes, &uploads, &paths,
             ))
         });
@@ -316,21 +312,21 @@ fn record_with(
         .pop()
         .map(|main| main.path_batches)
         .unwrap_or_default();
-    vertices.clear();
+    instances.clear();
     sprites.clear();
     path_batches.clear();
-    state.vertices = vertices;
+    state.instances = instances;
     state.sprites = sprites;
     state.path_batches = path_batches;
     result
 }
 
-/// Collects every path batch's rasterization vertices and sprites, as
-/// upstream's `draw_paths_to_intermediate` and `draw_paths_from_intermediate`
-/// build them, and groups the batches.
-fn plan_paths(
-    scene: &Scene,
-    vertices: &mut Vec<PathRasterizationVertex>,
+/// Collects every path batch's paths and sprites, as upstream's
+/// `draw_paths_to_intermediate` and `draw_paths_from_intermediate` draw
+/// them, and groups the batches.
+fn plan_paths<'a>(
+    scene: &'a Scene,
+    planned: &mut Vec<&'a ScenePath>,
     sprites: &mut Vec<PathSprite>,
     path_batches: &mut Vec<PathBatch>,
 ) {
@@ -347,21 +343,12 @@ fn plan_paths(
             continue;
         };
 
-        let first_vertex = vertices.len() as u32;
+        let first = planned.len() as u32;
         let mut union = first_path.clipped_bounds();
         for path in paths {
-            let bounds = path.clipped_bounds();
-            let local_content_mask = path.local_content_mask;
-            union = union.union(&bounds);
-            vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
-                xy_position: v.xy_position,
-                st_position: v.st_position,
-                color: path.color,
-                bounds,
-                local_position: v.local_position,
-                local_content_mask,
-            }));
+            union = union.union(&path.clipped_bounds());
         }
+        planned.extend(paths);
 
         let first_sprite = sprites.len() as u32;
         if paths.last().map(|p| &p.order) == Some(&first_path.order) {
@@ -382,7 +369,7 @@ fn plan_paths(
             group_start = path_batches.len();
         }
         path_batches.push(PathBatch {
-            vertices: first_vertex..vertices.len() as u32,
+            paths: first..planned.len() as u32,
             sprites: first_sprite..sprites.len() as u32,
             bounds: union,
             group: None,
@@ -391,12 +378,12 @@ fn plan_paths(
     close_group(&mut path_batches[group_start..]);
 }
 
-/// Gives the first batch of `group` the vertices of all of it.
+/// Gives the first batch of `group` the paths of all of it.
 fn close_group(group: &mut [PathBatch]) {
-    if let Some(end) = group.last().map(|last| last.vertices.end)
+    if let Some(end) = group.last().map(|last| last.paths.end)
         && let Some(first) = group.first_mut()
     {
-        first.group = Some(first.vertices.start..end);
+        first.group = Some(first.paths.start..end);
     }
 }
 
@@ -405,9 +392,9 @@ fn close_group(group: &mut [PathBatch]) {
 /// so its shaders can index them absolutely through the instance texture.
 fn upload(
     host: &mut impl FrameHost,
-    bind_groups: &BindGroupCache,
+    state: &mut FrameState,
     scenes: &[PlannedScene],
-    vertices: &[PathRasterizationVertex],
+    instances: &[PathInstance],
     sprites: &[PathSprite],
 ) -> Result<(Vec<SceneUpload>, PathUpload)> {
     const SCENE_ARRAYS: usize = 6;
@@ -426,7 +413,7 @@ fn upload(
                 bytes_of(&scene.polychrome_sprites),
             ]);
         }
-        arrays.extend([bytes_of(vertices), bytes_of(sprites)]);
+        arrays.extend([bytes_of(instances), bytes_of(sprites)]);
     }
 
     let alignment = host.instance_data_alignment();
@@ -440,10 +427,7 @@ fn upload(
         size_of::<crate::PolychromeSprite>(),
     ]
     .repeat(scenes.len());
-    strides.extend([
-        size_of::<PathRasterizationVertex>(),
-        size_of::<PathSprite>(),
-    ]);
+    strides.extend([size_of::<PathInstance>(), size_of::<PathSprite>()]);
     let mut offsets = Vec::with_capacity(arrays.len());
     let mut end = 0u64;
     for (data, &stride) in arrays.iter().zip(&strides) {
@@ -482,10 +466,11 @@ fn upload(
         }
     }
 
+    let mut writes = u64::from(matches!(target.instance_data, InstanceSource::Storage(_)));
     let texture_binding = if let InstanceSource::Texture(view) = target.instance_data {
         for (&offset, data) in offsets.iter().zip(&arrays) {
             if !data.is_empty() {
-                host.write_instance_texture(offset, data);
+                writes += host.write_instance_texture(offset, data) as u64;
             }
         }
         Some(target.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -500,6 +485,9 @@ fn upload(
         None
     };
 
+    let bytes = arrays.iter().map(|data| data.len() as u64).sum();
+    state.instance_uploads = (bytes, writes);
+    let bind_groups = &state.bind_groups;
     let bind = |index: usize, label: &str| {
         if let Some(group) = &texture_binding {
             return InstanceBinding {
@@ -537,7 +525,7 @@ fn upload(
         .collect();
     let paths = scenes.len() * SCENE_ARRAYS;
     let paths = PathUpload {
-        vertices: bind(paths, "path_rasterization_bind_group"),
+        instances: bind(paths, "path_rasterization_bind_group"),
         sprites: bind(paths + 1, "path_sprites_bind_group"),
     };
     Ok((uploads, paths))
@@ -771,6 +759,7 @@ pub(crate) fn draw_scene(
             encoder,
             draw.path_targets,
             draw.paths,
+            &state.paths,
             step.path_group.clone(),
         )
         .then_some(step.path_key())
@@ -819,6 +808,7 @@ pub(crate) fn draw_scene(
                         encoder,
                         draw.path_targets,
                         draw.paths,
+                        &state.paths,
                         step.path_group.clone(),
                     )
                     .then_some(path_key);
@@ -826,7 +816,7 @@ pub(crate) fn draw_scene(
                     bound.forget();
                     pass.set_bind_group(3, clip_binding, &[clip_offset]);
                 }
-                if rasterized_group.is_none() || batch.vertices.is_empty() {
+                if rasterized_group.is_none() || !has_triangles(&state.paths, &batch.paths) {
                     continue;
                 }
                 let Some(intermediate) = &intermediate else {
@@ -885,7 +875,7 @@ pub(crate) fn draw_scene(
                 );
             }
             PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                let Some(texture) = polychrome_bind_group(target, &texture_bind_group, texture_id)
+                let Some(texture) = atlas_bind_group(target.atlas, &texture_bind_group, texture_id)
                 else {
                     continue;
                 };
@@ -920,17 +910,6 @@ fn atlas_bind_group(
         "atlas_texture_bind_group",
         &texture_info.view,
     ))
-}
-
-/// The bind group of a polychrome batch's texture: a dynamic texture's own,
-/// or the atlas texture's. A dynamic texture the frame's device does not hold
-/// is skipped like a released atlas texture, never looked up in the atlas.
-fn polychrome_bind_group(
-    target: &FrameTarget,
-    texture_bind_group: &impl Fn(&str, &wgpu::TextureView) -> wgpu::BindGroup,
-    texture_id: AtlasTextureId,
-) -> Option<wgpu::BindGroup> {
-    atlas_bind_group(target.atlas, texture_bind_group, texture_id)
 }
 
 /// Begins a pass that draws into `view`, cleared to `clear` if one is given.
@@ -994,21 +973,32 @@ fn path_store_op(resolve_target: Option<&wgpu::TextureView>) -> wgpu::StoreOp {
     }
 }
 
-/// Rasterizes a group's range of the frame's path vertices into the cleared
-/// intermediate texture, in a pass of its own, as upstream's
-/// `draw_paths_to_intermediate` does for a batch. Returns false if there is
-/// nothing to rasterize or no intermediate texture to rasterize into.
+/// Whether any of the frame's `paths` has triangles.
+fn has_triangles(geometry: &PathGeometry, paths: &Range<u32>) -> bool {
+    geometry
+        .ranges()
+        .get(paths.start as usize..paths.end as usize)
+        .is_some_and(|ranges| ranges.iter().any(|vertices| !vertices.is_empty()))
+}
+
+/// Rasterizes a group of the frame's paths into the cleared intermediate
+/// texture, in a pass of its own, as upstream's `draw_paths_to_intermediate`
+/// does for a batch: one draw a path, of its triangles in the path pool.
+/// Returns false if there is nothing to rasterize or no intermediate texture
+/// to rasterize into.
 fn rasterize_group(
     target: &FrameTarget,
     encoder: &mut wgpu::CommandEncoder,
     targets: PathTargets,
     paths: &PathUpload,
-    vertices: Option<Range<u32>>,
+    geometry: &PathGeometry,
+    group: Option<Range<u32>>,
 ) -> bool {
-    let Some(vertices) = vertices.filter(|vertices| !vertices.is_empty()) else {
+    let Some(group) = group.filter(|group| has_triangles(geometry, group)) else {
         return false;
     };
-    let Some(path_intermediate_view) = targets.intermediate else {
+    let (Some(path_intermediate_view), Some(pool)) = (targets.intermediate, geometry.bind_group())
+    else {
         return false;
     };
     let (target_view, resolve_target) = match targets.msaa {
@@ -1031,15 +1021,19 @@ fn rasterize_group(
     });
     pass.set_pipeline(&target.pipelines.path_rasterization);
     pass.set_bind_group(0, targets.globals, &[]);
-    pass.set_bind_group(1, &paths.vertices.group, &[]);
+    pass.set_bind_group(1, &paths.instances.group, &[]);
+    pass.set_bind_group(2, pool, &[]);
     pass.set_bind_group(
         3,
         &target.bind_group_layouts.fast_rounded_clip.unmasked,
         &[0],
     );
-    pass.draw(
-        (paths.vertices.first + vertices.start)..(paths.vertices.first + vertices.end),
-        0..1,
-    );
+    let ranges = &geometry.ranges()[group.start as usize..group.end as usize];
+    for (path, vertices) in group.zip(ranges) {
+        if !vertices.is_empty() {
+            let instance = paths.instances.first + path;
+            pass.draw(vertices.clone(), instance..instance + 1);
+        }
+    }
     true
 }

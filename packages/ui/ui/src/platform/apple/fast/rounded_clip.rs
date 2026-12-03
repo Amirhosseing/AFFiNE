@@ -215,8 +215,9 @@ fn encode(
             PrimitiveBatch::Paths(range) => {
                 encoder.endEncoding();
                 let paths = &scene.paths[range];
-                let drawn =
-                    renderer.draw_paths_to_intermediate(paths, writer, viewport, commands)?;
+                let drawn = crate::platform::apple::fast::paths::rasterize_paths(
+                    renderer, paths, writer, viewport, commands,
+                )?;
                 encoder = new_command_encoder_for_texture(commands, texture, viewport, None)?;
                 bind(&encoder, clips, &renderer.device);
                 if drawn {
