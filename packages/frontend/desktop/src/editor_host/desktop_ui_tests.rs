@@ -189,8 +189,38 @@ fn settings_apply_editor_font_to_both_split_panes_and_center_peek() {
     }
 }
 
+fn count_pixels(
+    image: &image::RgbaImage,
+    bounds: ui::SnapshotRect,
+    height_limit: Option<f32>,
+    predicate: impl Fn([u8; 4]) -> bool,
+) -> usize {
+    let x0 = (bounds.x.floor() as i32).max(0) as u32;
+    let y0 = (bounds.y.floor() as i32).max(0) as u32;
+    let h = height_limit.map_or(bounds.height, |limit| bounds.height.min(limit));
+    let x1 = ((bounds.x + bounds.width).ceil() as u32).min(image.width());
+    let y1 = ((bounds.y + h).ceil() as u32).min(image.height());
+    let mut matches = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if predicate(image.get_pixel(x, y).0) {
+                matches += 1;
+            }
+        }
+    }
+    matches
+}
+
+fn is_accent([r, g, b, a]: [u8; 4]) -> bool {
+    a > 200 && b > r.saturating_add(100) && b > g.saturating_add(40)
+}
+
+fn is_pure_white([r, g, b, a]: [u8; 4]) -> bool {
+    a == 255 && r >= 252 && g >= 252 && b >= 252
+}
+
 #[test]
-fn settings_editor_font_can_be_configured_by_keyboard_alone() {
+fn settings_modal_keyboard_navigation_shows_focus_rings_and_configures_editor_font() {
     let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
     state.sidebar.open = true;
     state.open_doc_in_active_pane("doc-arch");
@@ -200,8 +230,28 @@ fn settings_editor_font_can_be_configured_by_keyboard_alone() {
     desktop.key("tab");
     desktop.key("tab");
     desktop.inspect(|_, window, _| {
-        assert!(window.frame_snapshot().elements["desktop.settings.editor"].focused);
+        let image = window.render_to_image().unwrap();
+        let elements = &window.frame_snapshot().elements;
+        assert!(elements["desktop.settings.editor"].focused);
+        assert!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.editor"].bounds,
+                None,
+                is_accent
+            ) > 40
+        );
+        assert_eq!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.appearance"].bounds,
+                None,
+                is_accent,
+            ),
+            0
+        );
     });
+    desktop.evidence("after-settings-focus-editor-light.png");
     desktop.key("enter");
 
     // Tab across Shortcuts, Preference, Storage, About, Page, Edgeless, Sans -> Serif.
@@ -209,16 +259,83 @@ fn settings_editor_font_can_be_configured_by_keyboard_alone() {
         desktop.key("tab");
     }
     desktop.inspect(|_, window, _| {
-        assert!(window.frame_snapshot().elements["desktop.settings.font.serif"].focused);
+        let image = window.render_to_image().unwrap();
+        let elements = &window.frame_snapshot().elements;
+        assert!(elements["desktop.settings.font.serif"].focused);
+        // Serif shows a visible keyboard focus ring while Sans visibly retains its active pill.
+        assert!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.font.serif"].bounds,
+                None,
+                is_accent,
+            ) > 40
+        );
+        assert_eq!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.font.sans"].bounds,
+                None,
+                is_accent,
+            ),
+            0
+        );
+        assert!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.font.sans"].bounds,
+                None,
+                is_pure_white,
+            ) > 400
+        );
+        assert_eq!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.font.mono"].bounds,
+                None,
+                is_pure_white,
+            ),
+            0
+        );
+        assert_eq!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.font.size"].bounds,
+                Some(4.0),
+                is_accent,
+            ),
+            0
+        );
+        assert_eq!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.close"].bounds,
+                None,
+                is_accent,
+            ),
+            0
+        );
     });
+    desktop.evidence("after-settings-focus-serif-light.png");
     desktop.key("enter");
     desktop.assert_font(Serif, 16);
 
     desktop.key("tab");
     desktop.key("tab");
     desktop.inspect(|_, window, _| {
-        assert!(window.frame_snapshot().elements["desktop.settings.font.size"].focused);
+        let image = window.render_to_image().unwrap();
+        let elements = &window.frame_snapshot().elements;
+        assert!(elements["desktop.settings.font.size"].focused);
+        assert!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.font.size"].bounds,
+                Some(4.0),
+                is_accent,
+            ) > 100
+        );
     });
+    desktop.evidence("after-settings-focus-slider-light.png");
     for _ in 0..4 {
         desktop.key("right");
     }
@@ -233,6 +350,70 @@ fn settings_editor_font_can_be_configured_by_keyboard_alone() {
     desktop.assert_font(Serif, 12);
     desktop.key("end");
     desktop.assert_font(Serif, 24);
+
+    // Tab across Standard, Full width -> Close button, verify focus ring, and dismiss with Enter.
+    for _ in 0..3 {
+        desktop.key("tab");
+    }
+    desktop.inspect(|_, window, _| {
+        let image = window.render_to_image().unwrap();
+        let elements = &window.frame_snapshot().elements;
+        assert!(elements["desktop.settings.close"].focused);
+        assert!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.close"].bounds,
+                None,
+                is_accent
+            ) > 20
+        );
+    });
+    desktop.evidence("after-settings-focus-close-light.png");
+    desktop.key("enter");
+    desktop.inspect(|_, window, _| {
+        assert!(
+            !window
+                .frame_snapshot()
+                .elements
+                .contains_key("desktop.settings.modal")
+        );
+    });
+
+    // Mouse focus suppresses focus-visible rings; Dark mode keyboard Tab renders them cleanly.
+    desktop.change(|state| state.set_theme_preference(ThemePreference::Dark));
+    desktop.click("desktop.sidebar.settings");
+    desktop.click("desktop.settings.editor");
+    desktop.inspect(|_, window, _| {
+        let image = window.render_to_image().unwrap();
+        let elements = &window.frame_snapshot().elements;
+        assert!(elements["desktop.settings.editor"].focused);
+        assert_eq!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.editor"].bounds,
+                None,
+                is_accent
+            ),
+            0
+        );
+    });
+    for _ in 0..7 {
+        desktop.key("tab");
+    }
+    desktop.inspect(|_, window, _| {
+        let image = window.render_to_image().unwrap();
+        let elements = &window.frame_snapshot().elements;
+        assert!(elements["desktop.settings.font.sans"].focused);
+        assert!(
+            count_pixels(
+                &image,
+                elements["desktop.settings.font.sans"].bounds,
+                None,
+                is_accent,
+            ) > 40
+        );
+    });
+    desktop.evidence("after-settings-focus-sans-dark.png");
 }
 
 const PRESENT: &str = "chrome.edgeless_toolbar.present";

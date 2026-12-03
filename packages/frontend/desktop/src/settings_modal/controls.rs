@@ -140,16 +140,20 @@ pub(super) fn navigation(
         let click_focus = focus.clone();
         let selection_click = selection.clone();
         let selection_key = selection.clone();
+        let accent = palette.accent;
         let button = button(tab.id())
             .track_focus(&focus)
             .snapshot_focused(focus.is_focused(window))
+            .border_1()
+            .border_color(ui::transparent_black())
+            .focus_visible(move |style| style.border_color(accent))
             .bg(if page == tab {
                 palette.bg_pill
             } else {
                 ui::transparent_black()
             })
             .hover(move |style| style.bg(palette.bg_pill))
-            .px(px(if compact { 6.0 } else { 8.0 }))
+            .px(px(if compact { 5.0 } else { 7.0 }))
             .h(px(30.0))
             .flex_shrink(0.0)
             .text_size(px(if compact { 13.0 } else { 14.0 }))
@@ -549,6 +553,8 @@ impl RenderOnce for SwitchGroup {
         let hover = color("--affine-v2-switch-buttonBackground-hover");
         let text = color("--affine-v2-switch-fontColor-tertiary");
         let text_selected = color("--affine-v2-switch-fontColor-primary");
+        let accent = crate::palette_for(mode).accent;
+        let keyboard = window.last_input_was_keyboard();
         let m = self.metrics;
         let parent = self.parent;
         let mut group = div().w(px(m.width));
@@ -562,7 +568,12 @@ impl RenderOnce for SwitchGroup {
             .rounded(px(m.radius))
             .bg(track)
             .children(self.items.into_iter().map(|item| {
-                let pill = div()
+                let focus_ring = keyboard
+                    && item
+                        .focus
+                        .as_ref()
+                        .is_some_and(|focus| focus.is_focused(window));
+                let mut pill = div()
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -575,6 +586,13 @@ impl RenderOnce for SwitchGroup {
                     .font_weight(m.weight)
                     .whitespace_nowrap()
                     .child(item.label);
+                if item.focus.is_some() {
+                    pill = pill.border_1().border_color(if focus_ring {
+                        accent
+                    } else {
+                        ui::transparent_black()
+                    });
+                }
                 let pill = if item.selected {
                     pill.bg(active)
                         .shadow(crate::theme_shadow(mode, "--affine-button-shadow"))

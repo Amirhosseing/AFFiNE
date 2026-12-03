@@ -47,11 +47,14 @@ pub(super) fn slider(
         .rounded(px(THUMB / 2.0))
         .bg(palette.accent);
     thumb.style().margin.left = Some(px(-THUMB * fraction).into());
+    let focus_ring = focus.is_focused(window) && window.last_input_was_keyboard();
     let mut track = div()
         .id(SLIDER_ID)
         .snapshot(SLIDER_ID, Some(super::MODAL_ID))
         .track_focus(&focus)
         .snapshot_focused(focus.is_focused(window))
+        .rounded(px(6.0))
+        .focus_visible(move |style| style.bg(palette.hover_overlay))
         .relative()
         .flex()
         .flex_1()
@@ -95,12 +98,24 @@ pub(super) fn slider(
                         .bg(palette.accent),
                 ),
         )
-        .child(thumb)
-        .child(
-            canvas(move |area, _, _| bounds.set(area), |_, (), _, _| {})
+        .child(thumb);
+    if focus_ring {
+        track = track.child(
+            div()
                 .absolute()
-                .size_full(),
+                .top_0()
+                .left_0()
+                .size_full()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(palette.accent),
         );
+    }
+    track = track.child(
+        canvas(move |area, _, _| bounds.set(area), |_, (), _, _| {})
+            .absolute()
+            .size_full(),
+    );
     track
         .interactivity()
         .on_drag(FontSizeDrag, |_, _, _, app| app.new(|_| FontSizeDrag));
