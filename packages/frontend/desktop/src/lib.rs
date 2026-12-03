@@ -30,7 +30,7 @@ use std::borrow::Cow;
 
 use blocksuite_editor::theme::PlaygroundTheme;
 use ui::{App, Hsla, Styled};
-use ui_tokens::{DARK_THEME, LIGHT_THEME, Rgba, ThemeMode};
+use ui_tokens::{DARK_THEME, LIGHT_THEME, Rgba, ThemeMode, ThemeTokens};
 #[cfg(not(target_arch = "wasm32"))]
 use ui_tokens::{bundled_font_bytes, bundled_script_font_bytes};
 
@@ -125,11 +125,38 @@ pub fn playground_theme_for(mode: ThemeMode) -> PlaygroundTheme {
     }
 }
 
-pub fn palette_for(mode: ThemeMode) -> DesktopPalette {
-    let t = match mode {
+pub(crate) fn theme_tokens_for(mode: ThemeMode) -> &'static ThemeTokens {
+    match mode {
         ThemeMode::Light => &LIGHT_THEME,
         ThemeMode::Dark => &DARK_THEME,
-    };
+    }
+}
+
+pub(crate) fn theme_shadow<S: FromIterator<ui::BoxShadow>>(mode: ThemeMode, token: &str) -> S {
+    theme_tokens_for(mode)
+        .shadow(token)
+        .into_iter()
+        .flatten()
+        .map(|layer| {
+            ui::BoxShadow::new(
+                ui::px(layer.offset_x),
+                ui::px(layer.offset_y),
+                ui::Rgba {
+                    r: layer.r,
+                    g: layer.g,
+                    b: layer.b,
+                    a: layer.a,
+                }
+                .into(),
+            )
+            .blur_radius(ui::px(layer.blur_radius))
+            .spread_radius(ui::px(layer.spread_radius))
+        })
+        .collect()
+}
+
+pub fn palette_for(mode: ThemeMode) -> DesktopPalette {
+    let t = theme_tokens_for(mode);
     let is_dark = mode == ThemeMode::Dark;
     DesktopPalette {
         bg_canvas: rgba_to_hsla(t.background_primary),
@@ -185,11 +212,9 @@ pub fn palette_for(mode: ThemeMode) -> DesktopPalette {
             ui::hsla(0.0, 0.76, 0.56, 0.10)
         },
         success: ui::hsla(0.39, 0.62, 0.44, 1.0),
-        scrim: if is_dark {
-            ui::hsla(0.0, 0.0, 0.0, 0.58)
-        } else {
-            ui::hsla(0.0, 0.0, 0.08, 0.34)
-        },
+        scrim: t
+            .color("--affine-v2-layer-background-modal")
+            .map_or_else(|| rgba_to_hsla(t.background_modal), rgba_to_hsla),
     }
 }
 

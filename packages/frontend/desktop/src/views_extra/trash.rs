@@ -5,7 +5,7 @@ use ui::{
     IntoElement, KeyDownEvent, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
     WeakEntity, Window, div, px, svg,
 };
-use ui_tokens::FONT_SANS;
+use ui_tokens::{FONT_SANS, ThemeMode};
 
 use super::{
     PaneLocation, button, button_with_fill, display_time, max_width,
@@ -186,7 +186,8 @@ impl RenderOnce for TrashView {
             selection,
         };
         let palette = self.palette;
-        let store = &self.shell.read(app).state.store;
+        let shell = self.shell.read(app);
+        let store = &shell.state.store;
         let docs = store.trashed_docs();
         let writable = !store.is_readonly_sqlite();
         let state = controls.selection.read(app);
@@ -335,7 +336,7 @@ impl RenderOnce for TrashView {
             ))
         };
         if let Some((count, empty_trash)) = request
-            && self.pane_idx == self.shell.read(app).state.split.active_pane
+            && self.pane_idx == shell.state.split.active_pane
             && app.has_global::<TrashConfirmations>()
             && app
                 .global::<TrashConfirmations>()
@@ -345,6 +346,7 @@ impl RenderOnce for TrashView {
                 window.viewport_size(),
                 &controls,
                 palette,
+                shell.state.theme,
                 count,
                 empty_trash,
                 writable,
@@ -470,6 +472,7 @@ fn confirmation(
     viewport: ui::Size<ui::Pixels>,
     controls: &TrashControls,
     palette: DesktopPalette,
+    theme: ThemeMode,
     count: usize,
     empty_trash: bool,
     writable: bool,
@@ -516,6 +519,7 @@ fn confirmation(
                 .snapshot("desktop.trash.confirm", Some("desktop.shell.root"))
                 .relative().flex().flex_col().gap(px(16.0)).w_full()
                 .p(px(24.0)).rounded(px(12.0)).bg(palette.bg_elevated)
+                .shadow(crate::theme_shadow(theme, "--affine-popover-shadow"))
                 .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD)
                     .child(if empty_trash { "Empty Trash?" } else { "Delete permanently?" }))
                 .child(div().text_size(px(14.0)).text_color(palette.text_secondary)

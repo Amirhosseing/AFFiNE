@@ -227,7 +227,8 @@ impl RenderOnce for DocsExplorer {
         };
         let state = controls.state.read(app);
         let palette = self.palette;
-        let store = &self.shell.read(app).state.store;
+        let shell = self.shell.read(app);
+        let store = &shell.state.store;
         let on_route = &controls.location.route;
         let destination = match on_route {
             DesktopRoute::Collection(_) => Destination::Collections,
@@ -517,6 +518,7 @@ impl RenderOnce for DocsExplorer {
                     (writable, window.viewport_size().width >= px(640.0)),
                     tags,
                     selected,
+                    shell.state.theme,
                 ),
             )));
         }

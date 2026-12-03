@@ -5,11 +5,10 @@ mod pages;
 
 use affine_store::directory::DocMode;
 use ui::{
-    App, BoxShadow, ClickEvent, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
-    svg,
+    App, ClickEvent, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, svg,
 };
-use ui_tokens::{DARK_THEME, FONT_SANS, LIGHT_THEME, ThemeMode};
+use ui_tokens::{FONT_SANS, ThemeMode};
 
 use controls::{button, navigation, scroll_area};
 use pages::Page;
@@ -74,14 +73,15 @@ impl RenderOnce for SettingsModal {
         let selection =
             window.use_keyed_state("desktop.settings.selection", app, |_, _| Page::Appearance);
         let page = *selection.read(app);
-        let dark = self.shell.read(app).state().theme == ThemeMode::Dark;
+        let mode = self.shell.read(app).state().theme;
+        let dark = mode == ThemeMode::Dark;
         let mut palette = self.palette;
         // Keep secondary text readable on both the pane and the segmented control.
         palette.text_muted = ui::hsla(0.0, 0.0, if dark { 0.62 } else { 0.42 }, 1.0);
         palette.bg_elevated.l = palette.bg_elevated.l.max(0.25);
         self.palette = palette;
         let shell = self.shell.downgrade();
-        let theme = if dark { &DARK_THEME } else { &LIGHT_THEME };
+        let theme = crate::theme_tokens_for(mode);
         let body = div()
             .flex()
             .flex_col()
@@ -94,8 +94,6 @@ impl RenderOnce for SettingsModal {
         let pane = scroll_area("desktop.settings.scroll", page.id(), body, window, app)
             .flex_1()
             .min_w_0();
-        let mut colors = palette;
-        colors.scrim = rgba_to_hsla(theme.background_modal);
         let modal = div()
             .id(MODAL_ID)
             .snapshot(MODAL_ID, Some("desktop.shell.root"))
@@ -109,28 +107,7 @@ impl RenderOnce for SettingsModal {
             .bg(rgba_to_hsla(theme.background_overlay_panel))
             .border_1()
             .border_color(palette.border)
-            .shadow(
-                theme
-                    .shadow("--affine-popover-shadow")
-                    .into_iter()
-                    .flatten()
-                    .map(|layer| {
-                        BoxShadow::new(
-                            px(layer.offset_x),
-                            px(layer.offset_y),
-                            ui::Rgba {
-                                r: layer.r,
-                                g: layer.g,
-                                b: layer.b,
-                                a: layer.a,
-                            }
-                            .into(),
-                        )
-                        .blur_radius(px(layer.blur_radius))
-                        .spread_radius(px(layer.spread_radius))
-                    })
-                    .collect(),
-            )
+            .shadow(crate::theme_shadow(mode, "--affine-popover-shadow"))
             .font_family(FONT_SANS)
             .text_color(palette.text_primary)
             .flex();
@@ -144,7 +121,10 @@ impl RenderOnce for SettingsModal {
             .justify_center()
             .child(backdrop(
                 "desktop.settings.backdrop",
-                colors,
+                DesktopPalette {
+                    scrim: rgba_to_hsla(theme.background_modal),
+                    ..palette
+                },
                 dismiss(shell.clone()),
             ))
             .child(

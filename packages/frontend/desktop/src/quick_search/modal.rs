@@ -9,11 +9,11 @@ use blocksuite_editor::{
     match_exact_substring_utf16,
 };
 use ui::{
-    App, BoxShadow, Context, CursorStyle, ElementId, FocusHandle, FontWeight, HighlightStyle,
+    App, Context, CursorStyle, ElementId, FocusHandle, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, MouseButton, ParentElement, RenderOnce,
-    StatefulInteractiveElement, Styled, StyledText, Window, div, hsla, px, svg,
+    StatefulInteractiveElement, Styled, StyledText, Window, div, px, svg,
 };
-use ui_tokens::{DARK_THEME, FONT_SANS, LIGHT_THEME};
+use ui_tokens::FONT_SANS;
 
 use crate::{
     DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG, JOURNAL_ICON_SVG,
@@ -325,12 +325,8 @@ impl RenderOnce for QuickSearchModal {
             modal_top(vp_h)
         };
         let max_scroll = (content_height - height).max(0.0);
-        let theme = if palette.bg_canvas.l < 0.5 {
-            DARK_THEME
-        } else {
-            LIGHT_THEME
-        };
-        let panel = rgba_to_hsla(theme.background_overlay_panel);
+        let mode = state.theme;
+        let panel = rgba_to_hsla(crate::theme_tokens_for(mode).background_overlay_panel);
         let scroll_y = qs.scroll_y.clamp(0.0, max_scroll);
         let row_origin = scroll_y.round();
         let scroll_shell = self.shell.clone();
@@ -365,12 +361,7 @@ impl RenderOnce for QuickSearchModal {
                     .bg(panel)
                     .border_1()
                     .border_color(palette.border)
-                    .shadow(
-                        [BoxShadow::new(px(0.0), px(16.0), hsla(0.0, 0.0, 0.0, 0.22))
-                            .blur_radius(px(64.0))]
-                        .into_iter()
-                        .collect(),
-                    )
+                    .shadow(crate::theme_shadow(mode, "--affine-cmd-shadow"))
                     .font_family(FONT_SANS)
                     .child(input)
                     .child(

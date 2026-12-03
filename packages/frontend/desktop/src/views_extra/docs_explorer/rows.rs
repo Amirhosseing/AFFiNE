@@ -24,13 +24,22 @@ pub(super) fn doc_row(
     controls: &Controls,
     app: &App,
 ) -> AnyElement {
-    let store = &controls.shell.read(app).state.store;
+    let shell = controls.shell.read(app);
+    let store = &shell.state.store;
+    let tokens = crate::theme_tokens_for(shell.state.theme);
+    let views = store.views();
+    let tag_color = |tag: &str| {
+        views
+            .tag(tag)
+            .map(|definition| definition.color(tokens))
+            .or_else(|| store.tag_colors.get(tag).copied())
+    };
     let state = controls.state.read(app);
     let mut cards = keys.iter().filter_map(|key| {
         let doc = &store.get_doc(&key.id)?.meta;
         Some(doc_item(
             doc,
-            &store.tag_colors,
+            &tag_color,
             grid,
             (
                 state.selecting && writable,
@@ -72,7 +81,7 @@ pub(super) fn empty(label: &'static str, palette: DesktopPalette) -> Div {
 
 fn doc_item(
     doc: &DesktopDocMeta,
-    colors: &std::collections::BTreeMap<String, u32>,
+    tag_color: &impl Fn(&str) -> Option<u32>,
     grid: bool,
     (selecting, selected): (bool, bool),
     palette: DesktopPalette,
@@ -171,7 +180,7 @@ fn doc_item(
     let tags = div().flex().flex_wrap().gap(px(4.0)).min_w_0().children(
         doc.tags
             .iter()
-            .map(|tag| tag_chip(tag, colors.get(tag).copied(), palette)),
+            .map(|tag| tag_chip(tag, tag_color(tag), palette)),
     );
     let timestamp = div()
         .flex_shrink(0.0)
@@ -213,4 +222,113 @@ fn doc_item(
             .child(more)
     }
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use affine_store::workspace_db::{NavigationEdit, WorkspaceTag};
+    use anyhow::{Context as _, Result};
+    use ui::{
+        AppContext, Application, Background, Bounds, HeadlessPlatform, WindowBounds, WindowOptions,
+        point, px, size,
+    };
+    use ui_tokens::ThemeMode;
+
+    use crate::{DesktopAppState, DesktopRoute, DesktopShellView, register_desktop_fonts};
+
+    #[test]
+    fn all_docs_list_and_grid_use_theme_tag_colors_and_keep_literal_rgb() -> Result<()> {
+        for (mode, semantic) in [(ThemeMode::Light, 0xe1eeff), (ThemeMode::Dark, 0x084388)] {
+            let mut state = DesktopAppState::seed_showcase(mode, "2026-12-02");
+            let store = &mut state.store;
+            for (id, color) in [
+                ("semantic", "var(--affine-tag-blue)"),
+                ("literal", "#D04796"),
+            ] {
+                store
+                    .directory
+                    .db_mut()
+                    .edit_navigation(
+                        &NavigationEdit::CreateTag(WorkspaceTag {
+                            id: id.into(),
+                            name: id.into(),
+                            color: color.into(),
+                        }),
+                        1_764_300_950,
+                    )?
+                    .context("create the tag")?;
+            }
+            store.load_navigation();
+            store
+                .docs
+                .get_mut("doc-sync")
+                .context("get the showcase document")?
+                .meta
+                .tags
+                .extend(["semantic".into(), "literal".into()]);
+            store.touch_meta();
+            state.navigate_active_pane(DesktopRoute::AllDocs);
+
+            let platform = HeadlessPlatform::new(1440, 900, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+            let handle = app.update(|cx| {
+                register_desktop_fonts(cx)?;
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(1440.0), px(900.0)),
+                        ))),
+                        ..WindowOptions::default()
+                    },
+                    |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+                )
+            })?;
+            let headless = platform
+                .windows()
+                .into_iter()
+                .next()
+                .context("get the window")?;
+
+            for grid in [false, true] {
+                headless.request_frame();
+                let toggle = app.update(|cx| {
+                    handle.update(cx, |_, window, _| {
+                        let frame = window.frame_snapshot();
+                        let row = &frame.elements["desktop.list.doc.doc-sync"].bounds;
+                        assert!(if grid {
+                            row.height >= 148.0
+                        } else {
+                            row.height < 148.0
+                        });
+                        for rgb in [semantic, 0xd04796] {
+                            let color = Background::from(ui::rgb(rgb));
+                            assert!(
+                                window.rendered_scene().quads.iter().any(|quad| {
+                                    let bounds = quad.bounds;
+                                    bounds.size.width.0 == 6.0
+                                        && bounds.size.height.0 == 6.0
+                                        && bounds.origin.x.0 >= row.x
+                                        && bounds.origin.x.0 < row.x + row.width
+                                        && bounds.origin.y.0 >= row.y
+                                        && bounds.origin.y.0 < row.y + row.height
+                                        && quad.background == color
+                                }),
+                                "{mode:?}, grid={grid}: missing tag dot {rgb:06x}"
+                            );
+                        }
+                        let bounds = &frame.elements["desktop.explorer.grid"].bounds;
+                        point(
+                            px(bounds.x + bounds.width / 2.0),
+                            px(bounds.y + bounds.height / 2.0),
+                        )
+                    })
+                })?;
+                if !grid {
+                    headless.simulate_click(toggle);
+                }
+            }
+        }
+        Ok(())
+    }
 }

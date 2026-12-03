@@ -5,9 +5,10 @@ use std::{cell::Cell, rc::Rc};
 use affine_store::directory::DocMode;
 use ui::{
     Bounds, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Stateful,
-    StatefulInteractiveElement, Styled, anchored, canvas, deferred, div, point,
+    StatefulInteractiveElement, Styled, anchored, canvas, deferred, div,
     prelude::FluentBuilder as _, px, svg,
 };
+use ui_tokens::ThemeMode;
 
 use super::{SidebarState, TreeMenu, close_drawer};
 use crate::{
@@ -352,6 +353,11 @@ pub(super) fn popup_panel(
     trigger: Option<PopupTriggerBounds>,
     cx: &Context<DesktopShellView>,
 ) -> Stateful<ui::Div> {
+    let mode = if palette.bg_canvas.l < 0.5 {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
     div()
         .id(id)
         .snapshot(id, Some("desktop.sidebar"))
@@ -365,17 +371,7 @@ pub(super) fn popup_panel(
         .bg(palette.bg_elevated)
         .border_1()
         .border_color(palette.border)
-        .shadow(
-            [ui::BoxShadow {
-                color: ui::hsla(0.0, 0.0, 0.0, 0.14),
-                offset: point(px(0.0), px(4.0)),
-                blur_radius: px(16.0),
-                spread_radius: px(0.0),
-                inset: false,
-            }]
-            .into_iter()
-            .collect(),
-        )
+        .shadow(crate::theme_shadow(mode, "--affine-menu-shadow"))
         .on_mouse_down_out(cx.listener(move |this, event: &ui::MouseDownEvent, _, cx| {
             if !trigger
                 .as_ref()

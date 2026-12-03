@@ -210,6 +210,10 @@ pub(in crate::workbench) fn render_header_overlay(
             .border_1()
             .border_color(palette.border)
             .bg(palette.bg_elevated)
+            .shadow(crate::theme_shadow(
+                shell.state.theme,
+                "--affine-menu-shadow",
+            ))
             .occlude();
         let rows = [
             (
@@ -354,6 +358,10 @@ pub(in crate::workbench) fn render_header_overlay(
         .p(px(20.0))
         .rounded(px(12.0))
         .bg(palette.bg_elevated)
+        .shadow(crate::theme_shadow(
+            shell.state.theme,
+            "--affine-popover-shadow",
+        ))
         .text_color(palette.text_primary)
         .occlude()
         .child(heading);

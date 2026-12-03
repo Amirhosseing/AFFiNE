@@ -4,6 +4,8 @@ use ui::{
     Styled, div, prelude::FluentBuilder as _, px,
 };
 
+use ui_tokens::ThemeMode;
+
 use super::{Controls, DocAction, Menu, Popup};
 use crate::{
     DesktopPalette,
@@ -17,6 +19,7 @@ pub(super) fn render_menu(
     (writable, can_split): (bool, bool),
     tags: Vec<(String, u32, usize)>,
     selected: Vec<String>,
+    theme: ThemeMode,
 ) -> Stateful<Div> {
     let state = controls.state.clone();
     let mut menu = div()
@@ -30,7 +33,8 @@ pub(super) fn render_menu(
         .rounded(px(8.0))
         .border_1()
         .border_color(palette.border)
-        .bg(palette.bg_elevated);
+        .bg(palette.bg_elevated)
+        .shadow(crate::theme_shadow(theme, "--affine-menu-shadow"));
     menu.interactivity().on_mouse_down_out(move |_, _, app| {
         state.update(app, |state, cx| {
             state.popup = None;
