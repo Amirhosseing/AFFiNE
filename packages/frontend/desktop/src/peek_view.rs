@@ -1,10 +1,12 @@
 //! Center Peek shell for the live document preview.
 
+use std::{cell::Cell, rc::Rc};
+
 use playground::PlaygroundView;
 use ui::{
-    App, AppContext, Context, Entity, FocusHandle, Hsla, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, StatefulInteractiveElement, Styled, WeakFocusHandle, Window, div,
-    px, svg,
+    Anchor, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Pixels, RenderOnce, StatefulInteractiveElement, Styled,
+    WeakFocusHandle, Window, anchored, canvas, div, point, px, svg,
 };
 
 use crate::{
@@ -384,23 +386,37 @@ impl RenderOnce for PeekModal {
                 .into_any_element()
         };
 
+        let mut control = |id: &'static str, label, icon: &'static [u8], action| {
+            let anchor = window.use_keyed_state(
+                (ui::ElementId::from("peek-control-anchor"), id),
+                app,
+                |_, _| Rc::new(Cell::new(Bounds::default())),
+            );
+            control(
+                &self.shell,
+                id,
+                icon,
+                action,
+                palette,
+                button_bg,
+                ControlTooltip {
+                    label,
+                    theme,
+                    anchor: anchor.read(app).clone(),
+                },
+            )
+        };
         let close = control(
-            &self.shell,
             "desktop.peek.close",
             "Close",
             CLOSE_ICON_SVG,
             PeekAction::Close,
-            palette,
-            button_bg,
         );
         let expand = control(
-            &self.shell,
             "desktop.peek.open_current",
             "Expand to full page",
             ui_tokens::icons::EXPAND_FULL.svg.as_bytes(),
             PeekAction::OpenInCurrentPane,
-            palette,
-            button_bg,
         );
         let controls = if layout.compact {
             div()
@@ -426,13 +442,10 @@ impl RenderOnce for PeekModal {
                 .child(close)
                 .child(expand)
                 .child(control(
-                    &self.shell,
                     "desktop.peek.open_split",
                     "Open in split view",
                     SPLIT_ICON_SVG,
                     PeekAction::OpenInSplitView,
-                    palette,
-                    button_bg,
                 ))
         };
 
@@ -482,17 +495,19 @@ impl RenderOnce for PeekModal {
 fn control(
     shell: &Entity<DesktopShellView>,
     id: &'static str,
-    label: &'static str,
     icon: &'static [u8],
     action: PeekAction,
     palette: DesktopPalette,
     background: Hsla,
+    tooltip: ControlTooltip,
 ) -> impl IntoElement + use<> {
     let shell = shell.clone();
     let hover_bg = overlay_over(background, palette.hover_overlay);
+    let anchor = tooltip.anchor.clone();
     let mut button = div()
         .id(id)
         .snapshot(id, Some("desktop.peek.modal"))
+        .relative()
         .w(px(CONTROL_SIZE))
         .h(px(CONTROL_SIZE))
         .rounded(px(8.0))
@@ -516,25 +531,62 @@ fn control(
                 .size(px(20.0))
                 .text_color(palette.text_secondary),
         );
+    // Use the button bounds with the native tooltip timer.
+    button = button.child(
+        canvas(move |bounds, _, _| anchor.set(bounds), |_, (), _, _| {})
+            .absolute()
+            .inset_0(),
+    );
     button
         .interactivity()
-        .tooltip(move |_, app| app.new(|_| ControlTooltip(label, palette)).into());
+        .tooltip(move |_, app| app.new(|_| tooltip.clone()).into());
     button
 }
 
-struct ControlTooltip(&'static str, DesktopPalette);
+#[derive(Clone)]
+struct ControlTooltip {
+    label: &'static str,
+    theme: ui_tokens::ThemeMode,
+    anchor: Rc<Cell<Bounds<Pixels>>>,
+}
 
 impl ui::Render for ControlTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(4.0))
-            .bg(self.1.bg_elevated)
-            .text_color(self.1.text_primary)
-            .text_size(px(12.0))
-            .child(self.0)
+        anchored()
+            .anchor(Anchor::BottomCenter)
+            .attach(self.anchor.get(), Anchor::TopCenter)
+            .offset(point(px(0.0), px(-TOOLTIP_GAP)))
+            .child(
+                tooltip_bubble(self.label, self.theme)
+                    .snapshot("desktop.peek.control.tooltip", Some("desktop.peek.modal"))
+                    .snapshot_text(self.label),
+            )
     }
+}
+
+pub(crate) const TOOLTIP_GAP: f32 = 5.0;
+
+pub(crate) fn tooltip_bubble(label: &'static str, theme: ui_tokens::ThemeMode) -> Div {
+    let tokens = crate::theme_tokens_for(theme);
+    div()
+        .px(px(12.0))
+        .py(px(5.0))
+        .rounded(px(4.0))
+        .bg(crate::theme_color(
+            tokens,
+            "--affine-v2-tooltips-background",
+            tokens.background_primary,
+        ))
+        .text_color(crate::theme_color(
+            tokens,
+            "--affine-v2-tooltips-foreground",
+            tokens.text_primary,
+        ))
+        .font_family(ui_tokens::FONT_SANS)
+        .text_size(px(14.0))
+        .line_height(px(22.0))
+        .whitespace_nowrap()
+        .child(label)
 }
 
 #[cfg(test)]

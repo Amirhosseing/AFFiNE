@@ -7,11 +7,16 @@ use ui::{
     InteractiveElement, IntoElement, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
     WeakEntity, Window, anchored, deferred, div, point, px, svg,
 };
-use ui_tokens::{FONT_SANS, ThemeMode};
+use ui_tokens::FONT_SANS;
 
-use super::{DeleteRequest, TrashConfirmations, TrashControls, TrashSelection, confirmation};
+use super::{
+    DeleteRequest, TrashConfirmations, TrashControls, TrashSelection, confirmation,
+    is_activation_key,
+};
 use crate::{
-    DesktopFlexExt, DesktopPalette, TRASH_ICON_SVG, views_extra::PaneLocation,
+    DesktopFlexExt, DesktopPalette, TRASH_ICON_SVG,
+    peek_view::{TOOLTIP_GAP, tooltip_bubble},
+    views_extra::PaneLocation,
     workbench::DesktopShellView,
 };
 
@@ -116,30 +121,6 @@ struct TrashFooter {
     doc: String,
     palette: DesktopPalette,
     shell: Entity<DesktopShellView>,
-}
-
-fn tooltip_bubble(
-    id: &'static str,
-    label: &'static str,
-    palette: DesktopPalette,
-    theme: ThemeMode,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .snapshot(id, Some("desktop.shell.root"))
-        .snapshot_text(label)
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.bg_elevated)
-        .shadow(crate::theme_shadow(theme, "--affine-popover-shadow"))
-        .text_color(palette.text_primary)
-        .text_size(px(12.0))
-        .line_height(px(16.0))
-        .whitespace_nowrap()
-        .child(label)
 }
 
 impl RenderOnce for TrashFooter {
@@ -267,12 +248,12 @@ impl RenderOnce for TrashFooter {
                         button = button
                             .on_click(move |event, window, app| on_click(event, window, app))
                             .on_key_down(move |event, window, app| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
-                                    && !event.keystroke.modifiers.modified()
-                                {
-                                    on_key(&ClickEvent::default(), window, app);
+                                if is_activation_key(event) {
                                     window.prevent_default();
                                     app.stop_propagation();
+                                    if !event.is_held {
+                                        on_key(&ClickEvent::default(), window, app);
+                                    }
                                 } else if event.keystroke.key == "tab"
                                     && event.keystroke.modifiers.number_of_modifiers() == 0
                                 {
@@ -287,12 +268,21 @@ impl RenderOnce for TrashFooter {
                 }
                 if active_tooltip == Some(kind) {
                     button = button.child(
-                        div().absolute().top_0().right(px(0.0)).child(deferred(
-                            anchored()
-                                .anchor(Anchor::BottomRight)
-                                .offset(point(px(0.0), px(-8.0)))
-                                .child(tooltip_bubble(tooltip_id, label, palette, theme)),
-                        )),
+                        div()
+                            .absolute()
+                            .top(px(-2.0))
+                            .left(ui::relative(0.5))
+                            .child(deferred(
+                                anchored()
+                                    .anchor(Anchor::BottomCenter)
+                                    .offset(point(px(0.0), px(-TOOLTIP_GAP)))
+                                    .child(
+                                        tooltip_bubble(label, theme)
+                                            .id(tooltip_id)
+                                            .snapshot(tooltip_id, Some("desktop.shell.root"))
+                                            .snapshot_text(label),
+                                    ),
+                            )),
                     );
                 }
                 button
@@ -379,15 +369,7 @@ impl RenderOnce for TrashFooter {
                     .child(delete),
             );
         if show_confirm {
-            footer = footer.child(confirmation(
-                window.viewport_size(),
-                &controls,
-                palette,
-                theme,
-                1,
-                false,
-                writable,
-            ));
+            footer = footer.child(confirmation(window, app, &controls, palette));
         }
         footer.into_any_element()
     }

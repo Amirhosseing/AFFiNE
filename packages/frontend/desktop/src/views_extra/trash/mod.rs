@@ -1,11 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 
 use ui::{
-    AnyElement, App, Context, Div, Entity, EntityId, FontWeight, Global, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, RenderOnce, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, div, px, svg,
+    AnyElement, App, Context, Div, Entity, EntityId, FocusHandle, Focusable, FontWeight, Global,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, RenderOnce,
+    StatefulInteractiveElement, Styled, WeakEntity, WeakFocusHandle, Window, div, px, svg,
 };
-use ui_tokens::{FONT_SANS, ThemeMode};
+use ui_tokens::FONT_SANS;
 
 mod footer;
 
@@ -41,6 +41,7 @@ pub(crate) fn render_trash_view(
 struct TrashSelection {
     selected: BTreeSet<String>,
     pending: Option<DeleteRequest>,
+    confirmation_focus: Option<ConfirmationFocus>,
     failed: bool,
 }
 
@@ -58,7 +59,7 @@ impl TrashConfirmations {
 }
 
 pub(crate) fn capture_trash_confirm_key(
-    shell: &DesktopShellView,
+    shell: &mut DesktopShellView,
     event: &KeyDownEvent,
     window: &mut Window,
     cx: &mut Context<DesktopShellView>,
@@ -81,17 +82,80 @@ pub(crate) fn capture_trash_confirm_key(
         cx.global_mut::<TrashConfirmations>().0.remove(&shell_id);
         return false;
     };
-    if event.keystroke.key == "escape" {
-        selection.update(cx, |state, cx| {
-            state.dismiss();
-            cx.notify();
-        });
-        cx.global_mut::<TrashConfirmations>().0.remove(&shell_id);
-        cx.notify();
-    }
     window.prevent_default();
     cx.stop_propagation();
+
+    let writable = !shell.state.store.is_readonly_sqlite();
+    let focus = selection.read(cx).confirmation_focus.clone();
+    match event.keystroke.key.as_str() {
+        "escape" => resolve_confirmation(shell, &selection, false, window, cx),
+        "tab"
+            if event.keystroke.modifiers.number_of_modifiers()
+                == u8::from(event.keystroke.modifiers.shift) =>
+        {
+            if let Some(focus) = focus {
+                let next = if writable && focus.cancel.is_focused(window) {
+                    &focus.delete
+                } else {
+                    &focus.cancel
+                };
+                window.focus(next, cx);
+            }
+        }
+        _ if is_activation_key(event) && !event.is_held => {
+            if let Some(focus) = focus {
+                if focus.cancel.is_focused(window) {
+                    resolve_confirmation(shell, &selection, false, window, cx);
+                } else if writable && focus.delete.is_focused(window) {
+                    resolve_confirmation(shell, &selection, true, window, cx);
+                }
+            }
+        }
+        _ => {}
+    }
     true
+}
+
+fn is_activation_key(event: &KeyDownEvent) -> bool {
+    matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
+        && !event.keystroke.modifiers.modified()
+}
+
+#[derive(Clone)]
+struct ConfirmationFocus {
+    cancel: FocusHandle,
+    delete: FocusHandle,
+    return_focus: Option<WeakFocusHandle>,
+}
+
+fn resolve_confirmation(
+    shell: &mut DesktopShellView,
+    selection: &Entity<TrashSelection>,
+    confirm: bool,
+    window: &mut Window,
+    cx: &mut Context<DesktopShellView>,
+) {
+    if confirm && shell.state.store.is_readonly_sqlite() {
+        return;
+    }
+    let return_focus = selection.update(cx, |selection, cx| {
+        let focus = selection.confirmation_focus.take();
+        if confirm {
+            selection.confirm(&mut shell.state);
+        } else {
+            selection.dismiss();
+        }
+        cx.notify();
+        focus.and_then(|focus| focus.return_focus)
+    });
+    let shell_id = cx.entity_id();
+    cx.global_mut::<TrashConfirmations>().0.remove(&shell_id);
+    let target = return_focus
+        .filter(|_| !confirm)
+        .and_then(|focus| focus.upgrade())
+        .unwrap_or_else(|| shell.focus_handle(cx));
+    window.focus(&target, cx);
+    cx.notify();
 }
 
 struct DeleteRequest {
@@ -165,7 +229,7 @@ impl TrashControls {
         action: TrashAction,
     ) -> impl Fn(&ui::ClickEvent, &mut Window, &mut App) + 'static {
         let this = self.clone();
-        move |_, _, app| {
+        move |_, window, app| {
             this.shell.update(app, |shell, cx| {
                 let Some(pane_index) = this.location.pane_index(shell) else {
                     return;
@@ -175,6 +239,15 @@ impl TrashControls {
                 }
                 let pending = this.selection.update(cx, |selection, cx| {
                     action(selection, &mut shell.state, ids.clone());
+                    if selection.pending.is_some() && selection.confirmation_focus.is_none() {
+                        let focus = ConfirmationFocus {
+                            cancel: cx.focus_handle(),
+                            delete: cx.focus_handle(),
+                            return_focus: window.focused(cx).map(|focus| focus.downgrade()),
+                        };
+                        window.focus(&focus.delete, cx);
+                        selection.confirmation_focus = Some(focus);
+                    }
                     cx.notify();
                     selection.pending.is_some()
                 });
@@ -187,14 +260,23 @@ impl TrashControls {
                         shell_id,
                         (this.location.clone(), this.selection.downgrade()),
                     );
-                } else if cx.has_global::<TrashConfirmations>()
-                    && cx
-                        .global::<TrashConfirmations>()
-                        .owns(shell_id, &this.selection)
-                {
-                    cx.global_mut::<TrashConfirmations>().0.remove(&shell_id);
                 }
                 cx.notify();
+            });
+        }
+    }
+
+    fn resolve(&self, confirm: bool) -> impl Fn(&ui::ClickEvent, &mut Window, &mut App) + 'static {
+        let this = self.clone();
+        move |_, window, app| {
+            this.shell.update(app, |shell, cx| {
+                if this.location.pane_index(shell) == Some(shell.state.split.active_pane)
+                    && cx
+                        .global::<TrashConfirmations>()
+                        .owns(cx.entity_id(), &this.selection)
+                {
+                    resolve_confirmation(shell, &this.selection, confirm, window, cx);
+                }
             });
         }
     }
@@ -269,12 +351,16 @@ impl RenderOnce for TrashView {
                             }
                         },
                     )))
-                    .child(empty.on_click(controls.action(all, |selection, _, ids| {
-                        selection.pending = Some(DeleteRequest {
-                            ids,
-                            empty_trash: true,
-                        });
-                    })))
+                    .child(confirmation_trigger(
+                        empty,
+                        palette,
+                        controls.action(all, |selection, _, ids| {
+                            selection.pending = Some(DeleteRequest {
+                                ids,
+                                empty_trash: true,
+                            });
+                        }),
+                    ))
             } else {
                 heading.child(select_all).child(empty)
             };
@@ -327,10 +413,7 @@ impl RenderOnce for TrashView {
             );
         }
 
-        let request = state
-            .pending
-            .as_ref()
-            .map(|request| (request.ids.len(), request.empty_trash));
+        let pending = state.pending.is_some();
         let scroll_key = controls.location.key("desktop.trash.scroll");
         root = if has_rows {
             let render_controls = controls.clone();
@@ -363,22 +446,14 @@ impl RenderOnce for TrashView {
                     .child("Trash is empty."),
             ))
         };
-        if let Some((count, empty_trash)) = request
+        if pending
             && self.pane_idx == shell.state.split.active_pane
             && app.has_global::<TrashConfirmations>()
             && app
                 .global::<TrashConfirmations>()
                 .owns(self.shell.entity_id(), &controls.selection)
         {
-            root = root.child(confirmation(
-                window.viewport_size(),
-                &controls,
-                palette,
-                shell.state.theme,
-                count,
-                empty_trash,
-                writable,
-            ));
+            root = root.child(confirmation(window, app, &controls, palette));
         }
         root.into_any_element()
     }
@@ -495,36 +570,64 @@ fn delete_button(
     if !writable {
         return button;
     }
-    button.on_click(controls.action(ids, |selection, _, ids| {
-        selection.pending = Some(DeleteRequest {
-            ids,
-            empty_trash: false,
-        });
-    }))
+    confirmation_trigger(
+        button,
+        palette,
+        controls.action(ids, |selection, _, ids| {
+            selection.pending = Some(DeleteRequest {
+                ids,
+                empty_trash: false,
+            });
+        }),
+    )
+}
+
+fn confirmation_trigger(
+    button: ui::Stateful<Div>,
+    palette: DesktopPalette,
+    action: impl Fn(&ui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> ui::Stateful<Div> {
+    let action = std::rc::Rc::new(action);
+    let on_click = action.clone();
+    button
+        .tab_index(0)
+        .focus_visible(move |style| style.bg(palette.hover_color))
+        .on_click(move |event, window, app| on_click(event, window, app))
+        .on_key_down(move |event, window, app| {
+            if is_activation_key(event) {
+                window.prevent_default();
+                app.stop_propagation();
+                if !event.is_held {
+                    action(&ui::ClickEvent::default(), window, app);
+                }
+            }
+        })
 }
 
 fn confirmation(
-    viewport: ui::Size<ui::Pixels>,
+    window: &mut Window,
+    app: &mut App,
     controls: &TrashControls,
     palette: DesktopPalette,
-    theme: ThemeMode,
-    count: usize,
-    empty_trash: bool,
-    writable: bool,
 ) -> AnyElement {
-    let cancel = |controls: &TrashControls| {
-        let selection = controls.selection.clone();
-        let shell_id = controls.shell.entity_id();
-        move |_: &ui::ClickEvent, _: &mut Window, app: &mut App| {
-            app.default_global::<TrashConfirmations>()
-                .0
-                .remove(&shell_id);
-            selection.update(app, |selection, cx| {
-                selection.dismiss();
-                cx.notify();
-            });
-        }
+    let state = controls.selection.read(app);
+    let (Some(request), Some(focus)) = (&state.pending, &state.confirmation_focus) else {
+        return div().into_any_element();
     };
+    let count = request.ids.len();
+    let title = if request.empty_trash {
+        "Empty Trash?"
+    } else {
+        "Delete permanently?"
+    };
+    let shell = controls.shell.read(app);
+    let writable = !shell.state.store.is_readonly_sqlite();
+    let theme = shell.state.theme;
+    let focus = focus.clone();
+    if !writable && !focus.cancel.is_focused(window) {
+        window.focus(&focus.cancel, app);
+    }
+    let viewport = window.viewport_size();
     let confirm = button_with_fill(
         "desktop.trash.confirm.delete",
         "Delete permanently",
@@ -535,40 +638,105 @@ fn confirmation(
     .snapshot(
         "desktop.trash.confirm.delete",
         Some("desktop.trash.confirm"),
-    );
+    )
+    .border_2()
+    .border_color(ui::transparent_black());
     let confirm = if writable {
         confirm
-            .on_click(controls.action(Vec::new(), |selection, state, _| selection.confirm(state)))
+            .track_focus(&focus.delete)
+            .snapshot_focused(focus.delete.is_focused(window))
+            .focus(move |style| style.border_color(palette.text_primary))
+            .on_click(controls.resolve(true))
     } else {
         confirm
     };
-    let dialog = div()
-        .w(viewport.width).h(viewport.height).relative().flex().items_center().justify_center().p(px(16.0))
-        .font_family(FONT_SANS).text_color(palette.text_primary)
-        .child(
-            div().id("desktop.trash.confirm.backdrop").absolute().inset_0().occlude()
-                .bg(palette.scrim).on_click(cancel(controls)),
+    let cancel = button("desktop.trash.confirm.cancel", "Cancel", palette, true)
+        .snapshot(
+            "desktop.trash.confirm.cancel",
+            Some("desktop.trash.confirm"),
         )
+        .track_focus(&focus.cancel)
+        .snapshot_focused(focus.cancel.is_focused(window))
+        .border_2()
+        .border_color(ui::transparent_black())
+        .focus(move |style| style.border_color(palette.text_primary))
+        .on_click(controls.resolve(false));
+    let description = if count == 1 {
+        "This document will be permanently deleted. This action cannot be undone.".to_string()
+    } else {
+        format!(
+            "These {count} documents will be permanently deleted. This action cannot be undone."
+        )
+    };
+    let body = div()
+        .snapshot("desktop.trash.confirm.body", Some("desktop.trash.confirm"))
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(vertical_scroll(
+            "desktop.trash.confirm.scroll",
+            div()
+                .snapshot(
+                    "desktop.trash.confirm.description",
+                    Some("desktop.trash.confirm"),
+                )
+                .line_height(px(22.0))
+                .text_size(px(14.0))
+                .text_color(palette.text_secondary)
+                .child(description),
+        ));
+    let mut footer = div()
+        .flex()
+        .flex_wrap()
+        .flex_shrink(0.0)
+        .mt(px(40.0))
+        .gap(px(20.0))
+        .child(cancel)
+        .child(confirm);
+    footer.style().justify_content = Some(ui::JustifyContent::FlexEnd);
+    let mut card = max_width(div().id("desktop.trash.confirm").occlude(), px(440.0))
+        .snapshot("desktop.trash.confirm", Some("desktop.shell.root"))
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .py(px(20.0))
+        .px(px(24.0))
+        .rounded(px(12.0))
+        .bg(palette.bg_elevated)
+        .shadow(crate::theme_shadow(theme, "--affine-popover-shadow"))
         .child(
-            max_width(div().id("desktop.trash.confirm").occlude(), px(440.0))
-                .snapshot("desktop.trash.confirm", Some("desktop.shell.root"))
-                .relative().flex().flex_col().gap(px(16.0)).w_full()
-                .p(px(24.0)).rounded(px(12.0)).bg(palette.bg_elevated)
-                .shadow(crate::theme_shadow(theme, "--affine-popover-shadow"))
-                .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD)
-                    .child(if empty_trash { "Empty Trash?" } else { "Delete permanently?" }))
-                .child(div().text_size(px(14.0)).text_color(palette.text_secondary)
-                    .child(if count == 1 {
-                        "This document will be permanently deleted. This action cannot be undone.".to_string()
-                    } else {
-                        format!("These {count} documents will be permanently deleted. This action cannot be undone.")
-                    }))
-                .child(div().flex().flex_wrap().gap(px(8.0)).child(div().flex_1())
-                    .child(button("desktop.trash.confirm.cancel", "Cancel", palette, true)
-                        .snapshot("desktop.trash.confirm.cancel", Some("desktop.trash.confirm"))
-                        .on_click(cancel(controls)))
-                    .child(confirm)),
-        );
+            div()
+                .flex_shrink(0.0)
+                .text_size(px(18.0))
+                .line_height(px(26.0))
+                .mb(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(body)
+        .child(footer);
+    card.style().max_size.height = Some((viewport.height - px(32.0)).max(px(0.0)).into());
+    let dialog = div()
+        .w(viewport.width)
+        .h(viewport.height)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(16.0))
+        .font_family(FONT_SANS)
+        .text_color(palette.text_primary)
+        .child(
+            div()
+                .id("desktop.trash.confirm.backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(palette.scrim)
+                .on_click(controls.resolve(false)),
+        )
+        .child(card);
     ui::deferred(
         ui::anchored()
             .position(ui::point(px(0.0), px(0.0)))

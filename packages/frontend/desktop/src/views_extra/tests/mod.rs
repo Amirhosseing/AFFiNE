@@ -235,7 +235,7 @@ fn trash_confirmation_blocks_shortcuts_and_escape_leaves_the_trash_unchanged() {
     ] {
         app.click(&button);
         assert!(app.contains("desktop.trash.confirm"));
-        for key in ["ctrl-k", "cmd-k", "ctrl-n", "enter"] {
+        for key in ["ctrl-k", "cmd-k", "ctrl-n", "ctrl-enter"] {
             app.key(key);
             assert!(app.contains("desktop.trash.confirm"), "{key}");
             app.update(|shell, _, _| assert!(!shell.state.quick_search.open, "{key}"));
