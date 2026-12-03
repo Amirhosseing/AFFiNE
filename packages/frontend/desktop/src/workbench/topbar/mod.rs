@@ -179,6 +179,7 @@ pub(super) fn render_detail_header(
         .gap(px(if narrow { 4.0 } else { 8.0 }))
         .px(px(inset))
         .bg(palette.bg_canvas)
+        .text_color(palette.text_primary)
         .border_b(px(0.5))
         .border_color(palette.border);
     if first && !shell.state.sidebar.open {
@@ -247,9 +248,17 @@ pub(super) fn render_detail_header(
     } else {
         None
     };
+    let title_label = |name: String| {
+        div()
+            .truncate()
+            .text_size(px(16.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.text_primary)
+            .child(name)
+    };
     let Some(entry) = route.doc_id().and_then(|id| shell.state.store.get_doc(id)) else {
         return header
-            .child(div().truncate().child(shell.state.route_title(route)))
+            .child(title_label(shell.state.route_title(route)))
             .child(div().flex_1())
             .children(close_split);
     };
@@ -304,13 +313,7 @@ pub(super) fn render_detail_header(
     {
         title = title.flex_1().child(edit.input.clone());
     } else {
-        let name = shell.state.route_title(route);
-        let label = div()
-            .truncate()
-            .text_size(px(16.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.text_primary)
-            .child(name);
+        let label = title_label(shell.state.route_title(route));
         title = if writable {
             let target = target.clone();
             let original = entry.meta.title.clone();
@@ -499,6 +502,7 @@ mod tests {
     use std::path::PathBuf;
 
     use affine_store::directory::DocMode;
+    use image::GenericImageView;
     use ui::{
         AppContext, Application, Bounds, HeadlessPlatform, WindowBounds, WindowHandle,
         WindowOptions, point, size,
@@ -509,6 +513,92 @@ mod tests {
     use crate::{
         DesktopAppState, DesktopRoute, register_desktop_fonts, sqlite_loader::SqliteLazyBacking,
     };
+
+    fn relative_luminance([r, g, b, _]: [u8; 4]) -> f32 {
+        let linear = |channel: u8| {
+            let channel = f32::from(channel) / 255.0;
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    #[test]
+    fn non_document_topbar_titles_have_contrast_in_dark_theme() {
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let shell = app.update(|cx| {
+            register_desktop_fonts(cx).expect("desktop fonts");
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(1280.0), px(800.0)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut state =
+                            DesktopAppState::seed_showcase(ThemeMode::Dark, "2026-12-02");
+                        state.web_chrome = true;
+                        DesktopShellView::new(state, cx)
+                    })
+                },
+            )
+            .expect("desktop window")
+        });
+        let window = platform.windows().pop().expect("headless window");
+
+        for route in [
+            DesktopRoute::Trash,
+            DesktopRoute::AllDocs,
+            DesktopRoute::Journals,
+        ] {
+            app.update(|cx| {
+                shell
+                    .update(cx, |view, _, cx| {
+                        view.state.navigate_active_pane(route.clone());
+                        cx.notify();
+                    })
+                    .expect("navigate to route");
+            });
+            window.request_frame();
+            platform.run_until_parked();
+
+            app.update(|cx| {
+                shell
+                    .update(cx, |_, window, _| {
+                        let header =
+                            window.frame_snapshot().elements["desktop.workbench.topbar"].bounds;
+                        assert_eq!(header.y, 0.0);
+                        let sidebar_width = header.x as u32;
+                        assert!(sidebar_width > 0);
+                        let frame = window.render_to_image().expect("offscreen frame");
+                        assert_eq!(frame.dimensions(), (1280, 800));
+
+                        // Sample the canvas to the right of the title.
+                        let background =
+                            relative_luminance(frame.get_pixel(sidebar_width + 160, 26).0);
+                        let title_pixels = frame.view(sidebar_width + 12, 12, 148, 28);
+                        let bright_pixels = title_pixels
+                            .pixels()
+                            .filter(|(_, _, pixel)| {
+                                (relative_luminance(pixel.0) + 0.05) / (background + 0.05) >= 4.5
+                            })
+                            .count();
+                        assert!(
+                            bright_pixels >= 20,
+                            "{route:?} title has only {bright_pixels} pixels with 4.5:1 contrast"
+                        );
+                    })
+                    .expect("read topbar frame");
+            });
+        }
+    }
 
     fn legacy_today_button_disabled(
         store: &crate::doc_store::DesktopDocStore,
