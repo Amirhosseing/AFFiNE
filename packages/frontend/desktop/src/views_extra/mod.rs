@@ -100,7 +100,7 @@ fn button_with_fill(
             .cursor_pointer()
             .hover(move |style| match fill {
                 Some(fill) => style.bg(fill).opacity(0.9),
-                None => style.bg(palette.bg_hover),
+                None => style.bg(palette.hover_color),
             })
     } else {
         element.opacity(0.55)

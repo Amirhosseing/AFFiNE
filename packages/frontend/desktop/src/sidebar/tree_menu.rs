@@ -2,17 +2,17 @@
 
 use affine_store::directory::DocMode;
 use ui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
-    prelude::FluentBuilder as _,
+    AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Point, Stateful, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
+    prelude::FluentBuilder as _, px, svg,
 };
 
 use super::{
     Popup, SidebarSection, SidebarState, close_drawer, controls::popup_panel, name_input::NameInput,
 };
 use crate::{
-    DOC_ICON_SVG, DesktopPalette, FOLDER_ICON_SVG, PLUS_ICON_SVG, TRASH_ICON_SVG,
-    sidebar_tree::nav_row, split_view::DesktopRoute, workbench::DesktopShellView,
+    DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, FOLDER_ICON_SVG, PLUS_ICON_SVG, TRASH_ICON_SVG,
+    split_view::DesktopRoute, workbench::DesktopShellView,
 };
 
 #[derive(Clone, Debug)]
@@ -143,9 +143,8 @@ pub(super) fn tree_popup(
             let target = tree.target.clone();
             let enabled = !readonly || matches!(command, Command::OpenGroup);
             menu = menu.child(
-                nav_row(label, icon, label, false, palette)
+                tree_menu_row(label, icon, palette, enabled)
                     .snapshot(label, Some("desktop.sidebar.tree_menu"))
-                    .when(!enabled, |el| el.cursor_default().opacity(0.3))
                     .when(enabled, |el| {
                         el.on_click(cx.listener(move |this, _, window, cx| {
                             command.run(this, &target, window, cx);
@@ -157,6 +156,47 @@ pub(super) fn tree_popup(
     }
     Some(deferred(anchored().position(tree.position).child(menu)))
 }
+
+fn tree_menu_row(
+    label: &'static str,
+    icon: &'static [u8],
+    palette: DesktopPalette,
+    enabled: bool,
+) -> Stateful<Div> {
+    div()
+        .id(label)
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .h(px(30.0))
+        .flex_shrink(0.0)
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .overflow_hidden()
+        .child(
+            svg()
+                .data(icon)
+                .size(px(20.0))
+                .flex_shrink(0.0)
+                .text_color(palette.text_secondary),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(14.0))
+                .text_color(palette.text_primary)
+                .child(label),
+        )
+        .when(enabled, |row| {
+            row.cursor_pointer()
+                .hover(move |s| s.bg(palette.hover_color))
+        })
+        .when(!enabled, |row| row.cursor_default().opacity(0.3))
+}
+
 #[derive(Clone, Copy)]
 enum Command {
     OpenGroup,

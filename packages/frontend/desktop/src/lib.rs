@@ -64,26 +64,26 @@ pub use workbench::{
     LocalWorkspaces, StoredDocs, StoredWorkspaces,
 };
 
-pub(crate) const SIDEBAR_TOGGLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><rect x="2.5" y="3.5" width="15" height="13" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M7.5 3.5V16.5" stroke="currentColor" stroke-width="1.5"/></svg>"#;
-pub(crate) const SEARCH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>"#;
-pub(crate) const PLUS_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M10 4.5V15.5M4.5 10H15.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>"#;
-pub(crate) const DOC_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M5.5 3.5H11.5L15 7V16.5H5.5V3.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11 3.5V7.5H15" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>"#;
-pub(crate) const EDGELESS_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><rect x="3.5" y="4" width="6.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><circle cx="14" cy="13.5" r="3" stroke="currentColor" stroke-width="1.5"/><path d="M10 7H14V10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-pub(crate) const STAR_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M10 3L12.1 7.3L16.8 8L13.4 11.3L14.2 16L10 13.8L5.8 16L6.6 11.3L3.2 8L7.9 7.3L10 3Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>"#;
-pub(crate) const STAR_FILLED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"><path d="M10 2.5L12.3 7.2L17.5 7.9L13.7 11.6L14.6 16.8L10 14.3L5.4 16.8L6.3 11.6L2.5 7.9L7.7 7.2L10 2.5Z"/></svg>"#;
-pub(crate) const JOURNAL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><rect x="3.5" y="4.5" width="13" height="12" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 8.5H16.5M7 2.8V5.2M13 2.8V5.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>"#;
-pub(crate) const FOLDER_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M3 5.5H8L9.6 7.5H17V15.5H3V5.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>"#;
-pub(crate) const COLLECTION_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><rect x="3.5" y="3.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="11" y="3.5" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="3.5" y="11" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="11" y="11" width="5.5" height="5.5" rx="1.2" stroke="currentColor" stroke-width="1.5"/></svg>"#;
-pub(crate) const TAG_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M3.5 10.2V4.5H9.2L16.5 11.8L10.8 17.5L3.5 10.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="7" cy="7.8" r="1" fill="currentColor"/></svg>"#;
-pub(crate) const TRASH_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M4.5 6H15.5M7.5 6V4.2H12.5V6M6 6L6.7 16H13.3L14 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-pub(crate) const SETTINGS_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="2.6" stroke="currentColor" stroke-width="1.5"/><path d="M10 3.2V5M10 15V16.8M3.2 10H5M15 10H16.8M5.2 5.2L6.5 6.5M13.5 13.5L14.8 14.8M14.8 5.2L13.5 6.5M6.5 13.5L5.2 14.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>"#;
-pub(crate) const SPLIT_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M10 4V16" stroke="currentColor" stroke-width="1.5"/></svg>"#;
-pub(crate) const INFO_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="6.8" stroke="currentColor" stroke-width="1.5"/><path d="M10 9V13.5M10 6.7V6.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>"#;
-pub(crate) const CHEVRON_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-pub(crate) const CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-pub(crate) const CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M4 6L8 10L12 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
-pub(crate) const CLOSE_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>"#;
-pub(crate) const PEEK_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5"/><rect x="6.5" y="7" width="7" height="6" rx="1" stroke="currentColor" stroke-width="1.4"/></svg>"#;
+pub(crate) const SIDEBAR_TOGGLE_SVG: &[u8] = ui_tokens::icons::SIDEBAR.svg.as_bytes();
+pub(crate) const SEARCH_ICON_SVG: &[u8] = ui_tokens::icons::SEARCH.svg.as_bytes();
+pub(crate) const PLUS_ICON_SVG: &[u8] = ui_tokens::icons::PLUS.svg.as_bytes();
+pub(crate) const DOC_ICON_SVG: &[u8] = ui_tokens::icons::PAGE.svg.as_bytes();
+pub(crate) const EDGELESS_ICON_SVG: &[u8] = ui_tokens::icons::EDGELESS.svg.as_bytes();
+pub(crate) const STAR_ICON_SVG: &[u8] = ui_tokens::icons::FAVORITE.svg.as_bytes();
+pub(crate) const STAR_FILLED_SVG: &[u8] = ui_tokens::icons::FAVORITED.svg.as_bytes();
+pub(crate) const JOURNAL_ICON_SVG: &[u8] = ui_tokens::icons::TODAY.svg.as_bytes();
+pub(crate) const FOLDER_ICON_SVG: &[u8] = ui_tokens::icons::FOLDER.svg.as_bytes();
+pub(crate) const COLLECTION_ICON_SVG: &[u8] = ui_tokens::icons::VIEW_LAYERS.svg.as_bytes();
+pub(crate) const TAG_ICON_SVG: &[u8] = ui_tokens::icons::TAG.svg.as_bytes();
+pub(crate) const TRASH_ICON_SVG: &[u8] = ui_tokens::icons::DELETE.svg.as_bytes();
+pub(crate) const SETTINGS_ICON_SVG: &[u8] = ui_tokens::icons::SETTINGS.svg.as_bytes();
+pub(crate) const SPLIT_ICON_SVG: &[u8] = ui_tokens::icons::SPLIT_VIEW.svg.as_bytes();
+pub(crate) const INFO_ICON_SVG: &[u8] = ui_tokens::icons::INFORMATION.svg.as_bytes();
+pub(crate) const CHEVRON_LEFT_SVG: &[u8] = ui_tokens::icons::ARROW_LEFT_SMALL.svg.as_bytes();
+pub(crate) const CHEVRON_RIGHT_SVG: &[u8] = ui_tokens::icons::ARROW_RIGHT_SMALL.svg.as_bytes();
+pub(crate) const CHEVRON_DOWN_SVG: &[u8] = ui_tokens::icons::ARROW_DOWN_SMALL.svg.as_bytes();
+pub(crate) const CLOSE_ICON_SVG: &[u8] = ui_tokens::icons::CLOSE.svg.as_bytes();
+pub(crate) const PEEK_ICON_SVG: &[u8] = ui_tokens::icons::CENTER_PEEK.svg.as_bytes();
 
 /// Resolved color palette for the AFFiNE Web Desktop shell.
 #[derive(Clone, Copy, Debug)]

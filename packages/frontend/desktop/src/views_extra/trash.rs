@@ -390,7 +390,7 @@ fn trash_row(
         .gap(px(8.0))
         .py(px(5.0))
         .rounded(px(6.0))
-        .hover(move |style| style.bg(palette.bg_hover))
+        .hover(move |style| style.bg(palette.hover_overlay))
         .child(select)
         .child(
             div()

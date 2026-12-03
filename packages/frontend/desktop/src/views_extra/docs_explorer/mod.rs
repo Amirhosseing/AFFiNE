@@ -465,7 +465,7 @@ impl RenderOnce for DocsExplorer {
                         .px(px(8.0))
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .hover(move |style| style.bg(palette.bg_hover))
+                        .hover(move |style| style.bg(palette.hover_overlay))
                         .child(
                             svg()
                                 .data(icon)

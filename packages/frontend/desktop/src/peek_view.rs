@@ -222,7 +222,6 @@ fn focus_editor(editor: &Entity<PlaygroundView>, window: &mut Window, cx: &mut A
     });
 }
 
-const EXPAND_FULL_ICON_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none"><path d="M12 4h4v4m0-4-5 5M8 16H4v-4m0 4 5-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#;
 const CONTROL_SIZE: f32 = 32.0;
 const CONTROL_GAP: f32 = 8.0;
 const COMPACT_HEADER_HEIGHT: f32 = 48.0;
@@ -338,7 +337,7 @@ impl RenderOnce for PeekModal {
             &self.shell,
             "desktop.peek.open_current",
             "Expand to full page",
-            EXPAND_FULL_ICON_SVG,
+            ui_tokens::icons::EXPAND_FULL.svg.as_bytes(),
             PeekAction::OpenInCurrentPane,
             palette,
             button_bg,

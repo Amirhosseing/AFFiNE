@@ -84,6 +84,7 @@ pub(super) fn render_menu(
             menu = menu
                 .child(
                     option("Open in center peek".into(), true)
+                        .snapshot("desktop.explorer.menu.peek", Some("desktop.explorer.menu"))
                         .on_click(controls.doc_action(vec![id.clone()], DocAction::Peek)),
                 )
                 .when(can_split, |menu| {

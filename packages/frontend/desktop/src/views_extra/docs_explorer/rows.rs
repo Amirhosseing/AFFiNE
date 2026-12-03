@@ -102,7 +102,7 @@ fn doc_item(
         .min_w_0()
         .rounded(px(6.0))
         .cursor_pointer()
-        .hover(move |style| style.bg(palette.bg_hover))
+        .hover(move |style| style.bg(palette.hover_overlay))
         .bg(if selected {
             palette.bg_active
         } else {
@@ -121,6 +121,10 @@ fn doc_item(
         .on_aux_click(controls.open_popup(move || Menu::Row(aux_id.clone())));
     let more = div()
         .id(("DesktopExplorerMenu", identity))
+        .snapshot(
+            ui::snap_id!("desktop.explorer.doc_menu.{id}"),
+            Some("desktop.workbench"),
+        )
         .size(px(28.0))
         .flex_shrink(0.0)
         .flex()

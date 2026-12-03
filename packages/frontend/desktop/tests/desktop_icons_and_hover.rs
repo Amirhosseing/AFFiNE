@@ -1,0 +1,210 @@
+use std::{fs, path::Path};
+
+use affine_desktop::{
+    DesktopAppState, DesktopRoute, DesktopShellView, palette_for, register_desktop_fonts,
+    sqlite_loader::SqliteLazyBacking,
+};
+use anyhow::{Context as _, Result};
+use ui::{
+    AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform, HeadlessWindow, Hsla,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, Rgba,
+    SnapshotRect, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
+};
+use ui_tokens::ThemeMode;
+
+#[test]
+fn desktop_rust_sources_use_shared_svg_assets() -> Result<()> {
+    let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                assert!(
+                    !fs::read_to_string(&path)?.contains("<svg"),
+                    "inline SVG in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sidebar_tree_menu_hover_uses_menu_color_only_when_enabled() -> Result<()> {
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        for readonly in [false, true] {
+            let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+            if readonly {
+                state.store.sqlite_backing = Some(SqliteLazyBacking::new(
+                    "readonly-preview.affine",
+                    "preview",
+                    0,
+                ));
+            }
+            let shell = Shell::new(state)?;
+            let color = (!readonly).then_some(palette_for(theme).hover_color);
+            for (trigger, label) in [
+                ("desktop.sidebar.fav.doc-arch", "Rename"),
+                ("desktop.sidebar.folder.f-eng", "New Page"),
+            ] {
+                shell.right_click(trigger)?;
+                shell.bounds("desktop.sidebar.tree_menu")?;
+                shell.check_hover(label, 0.85, color)?;
+                shell.click("desktop.sidebar.all_docs")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explorer_list_and_row_menu_use_their_own_hover_colors() -> Result<()> {
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let palette = palette_for(theme);
+        let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+        state.navigate_active_pane(DesktopRoute::AllDocs);
+        let shell = Shell::new(state)?;
+        shell.check_hover(
+            "desktop.list.doc.doc-sync",
+            0.5,
+            Some(palette.hover_overlay),
+        )?;
+        shell.click("desktop.explorer.doc_menu.doc-sync")?;
+        shell.bounds("desktop.explorer.menu")?;
+        shell.check_hover(
+            "desktop.explorer.menu.peek",
+            0.85,
+            Some(palette.hover_color),
+        )?;
+    }
+    Ok(())
+}
+
+struct Shell {
+    app: ApplicationHandle,
+    handle: WindowHandle<DesktopShellView>,
+    window: HeadlessWindow,
+}
+
+impl Shell {
+    fn new(state: DesktopAppState) -> Result<Self> {
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            register_desktop_fonts(cx)?;
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(1280.0), px(800.0)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+            )
+        })?;
+        let window = platform
+            .windows()
+            .into_iter()
+            .next()
+            .context("desktop window")?;
+        window.request_frame();
+        Ok(Self {
+            app,
+            handle,
+            window,
+        })
+    }
+
+    fn frame<T>(&self, read: impl FnOnce(&Window) -> Result<T>) -> Result<T> {
+        self.app
+            .update(|cx| self.handle.update(cx, |_, window, _| read(window)))?
+    }
+
+    fn bounds(&self, id: &str) -> Result<SnapshotRect> {
+        self.frame(|window| {
+            window
+                .frame_snapshot()
+                .elements
+                .get(id)
+                .map(|element| element.bounds)
+                .with_context(|| format!("find {id}"))
+        })
+    }
+
+    fn center(&self, id: &str) -> Result<Point<Pixels>> {
+        let b = self.bounds(id)?;
+        Ok(point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0)))
+    }
+
+    fn click(&self, id: &str) -> Result<()> {
+        self.window.simulate_click(self.center(id)?);
+        self.window.request_frame();
+        Ok(())
+    }
+
+    fn right_click(&self, id: &str) -> Result<()> {
+        let position = self.center(id)?;
+        self.hover(position);
+        self.window
+            .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Right,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }));
+        self.window
+            .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Right,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }));
+        self.window.request_frame();
+        Ok(())
+    }
+
+    fn hover(&self, position: Point<Pixels>) {
+        self.window
+            .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            }));
+        self.window.request_frame();
+    }
+
+    fn pixel(&self, x: u32, y: u32) -> Result<[u8; 4]> {
+        self.frame(|window| Ok(window.render_to_image()?.get_pixel(x, y).0))
+    }
+
+    fn check_hover(&self, id: &str, sample_x: f32, color: Option<Hsla>) -> Result<()> {
+        let bounds = self.bounds(id)?;
+        // Sample the interior away from text, row controls, and rounded edges.
+        let x = (bounds.x + bounds.width * sample_x) as u32;
+        let y = (bounds.y + bounds.height / 2.0) as u32;
+        self.hover(point(px(1278.0), px(798.0)));
+        let before = self.pixel(x, y)?;
+        self.hover(point(px(x as f32 + 0.5), px(y as f32 + 0.5)));
+        let after = self.pixel(x, y)?;
+        if let Some(color) = color {
+            let color = Rgba::from(color);
+            let expected = [color.r, color.g, color.b].map(|channel| channel * 255.0);
+            for (i, source) in expected.into_iter().enumerate() {
+                let expected = (source * color.a + f32::from(before[i]) * (1.0 - color.a)).round();
+                assert!(
+                    (f32::from(after[i]) - expected).abs() <= 1.0,
+                    "{id} channel {i}: {before:?} became {after:?}, expected {expected}"
+                );
+            }
+            assert_eq!(after[3], before[3], "{id}: surface alpha");
+            assert_ne!(after, before, "{id}: hover must change the background");
+        } else {
+            assert_eq!(after, before, "{id}: disabled hover background");
+        }
+        Ok(())
+    }
+}
