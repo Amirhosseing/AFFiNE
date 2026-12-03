@@ -7,6 +7,8 @@ mod memo;
 
 #[cfg(test)]
 mod active_note_tests;
+#[cfg(test)]
+mod desktop_hover_tests;
 
 use blocksuite_editor::clipboard::sanitize::sanitize_url;
 use ui::{Bounds, Context, Window, point, px};
@@ -240,37 +242,23 @@ impl PlaygroundView {
         }));
     }
 
-    fn resolve_ref_title(&self, page_id: &str, fallback: &str) -> String {
-        self.page_titles
-            .get(page_id)
-            .filter(|t| !t.is_empty())
-            .cloned()
-            .unwrap_or_else(|| {
-                if fallback.is_empty() {
-                    "Untitled".to_string()
-                } else {
-                    fallback.to_string()
-                }
-            })
-    }
-
     /// How many times the calling thread read the CRDT text of a block to resolve the link
     /// or the reference under a pointer. Text without one under the pointer adds nothing.
     pub fn link_hit_text_reads() -> u64 {
         LINK_HIT_TEXT_READS.with(std::cell::Cell::get)
     }
 
-    /// CRDT text of `block_id`, which locates the link or the reference under a pointer.
+    /// Read the text in the coordinate space of the hit layout.
     fn link_hit_text(&self, block_id: &str) -> Option<blocksuite_playground_doc::read::RichText> {
         LINK_HIT_TEXT_READS.with(|reads| reads.set(reads.get() + 1));
-        Some(self.page()?.read_editable_text(block_id).ok()?.0)
+        self.popup_layout_text(block_id)
     }
 
     /// The link or the reference under world `(wx, wy)` in `block`, with the line segment of
     /// its decoration under the pointer. A decoration that names `known` gives it again
     /// without a read of the text. The flag tells whether a new read found a target that names
     /// its decoration, which a later hover may reuse.
-    fn link_or_ref_in_block(
+    pub(crate) fn link_or_ref_in_block(
         &self,
         block: &FlowBlock,
         wx: f32,
@@ -305,32 +293,7 @@ impl PlaygroundView {
             let target = match &deco.kind {
                 DecorationKind::ReferenceChip(r) if !r.page_id.is_empty() => {
                     let doc_text = self.link_hit_text(&block.block_id)?;
-                    let match_ref = |o: usize| {
-                        reference_at(&doc_text, o)
-                            .filter(|(_, pid)| pid == &r.page_id)
-                            .map(|(pos, _)| pos)
-                    };
-                    let off = match_ref(deco_start).or_else(|| {
-                        let hit = block.hit_text(wx, wy)?;
-                        let o = hit.utf16_offset as usize;
-                        match_ref(o).or_else(|| o.checked_sub(1).and_then(match_ref))
-                    })?;
-                    let title =
-                        self.resolve_ref_title(&r.page_id, r.title.as_deref().unwrap_or(""));
-                    let (can_convert, can_embed) = self.reference_conversion_flags(
-                        &block.block_id,
-                        &r.page_id,
-                        &doc_text,
-                        off,
-                    );
-                    LinkPopupTarget::Reference {
-                        block_id: block.block_id.clone(),
-                        utf16_offset: off,
-                        page_id: r.page_id.clone(),
-                        title,
-                        can_convert,
-                        can_embed,
-                    }
+                    self.reference_popup_target(&doc_text, &block.block_id, deco_start, &r.page_id)?
                 }
                 DecorationKind::Link(url) if !url.is_empty() => {
                     let doc_text = self.link_hit_text(&block.block_id)?;
@@ -431,8 +394,8 @@ impl PlaygroundView {
         y: f32,
         window: &Window,
     ) -> Option<(LinkPopupTarget, FlowRect)> {
-        self.link_popup_target_at(x, y, window, None)
-            .map(|(target, anchor, _)| (target, anchor))
+        let (target, anchor, _) = self.link_popup_target_at(x, y, window, None)?;
+        Some((self.map_target_for_preedit_commit(target)?, anchor))
     }
 
     fn link_popup_target_at(
@@ -488,8 +451,7 @@ impl PlaygroundView {
         if self.form_factor != FormFactor::Desktop || pressed {
             return;
         }
-        let mode = self.mode;
-        if mode == PlaygroundMode::Edgeless && self.active_link_note_id().is_none() {
+        if self.mode == PlaygroundMode::Edgeless && self.active_link_note_id().is_none() {
             self.link_hover_pending = None;
             self.link_hover_timer = None;
             return;
@@ -502,6 +464,8 @@ impl PlaygroundView {
         {
             return;
         }
+        self.link_hover_state().pointer =
+            (window.mouse_position() == point(px(x), px(y))).then_some(window.mouse_position());
         let now_ms = self.now_ms(cx);
         if self.overlays.has_live_or_closing_link_popup(now_ms)
             && let Some((snapshot, layout, transform)) = self.active_overlay_target()
@@ -571,61 +535,23 @@ impl PlaygroundView {
             Some(LinkHoverTransition::Enter(..)) => LINK_HOVER_DELAY_MS,
             Some(LinkHoverTransition::Leave) => super::HOVER_LEAVE_DELAY_MS,
             None => {
-                self.link_hover_state().transition = None;
-                self.link_hover_timer = None;
+                if self.link_hover_state().transition.take().is_some() {
+                    self.link_hover_timer = None;
+                    cx.notify();
+                }
                 return;
             }
         };
+        let was_watching = self.has_desktop_link_hover_watch();
         self.link_hover_state().transition = next;
-        // Replacing the task cancels the previous one, so only the latest transition fires.
-        let note_id = self.active_link_note_id().map(str::to_owned);
-        self.link_hover_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(delay_ms as u64))
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let transition = this.link_hover_state().transition.take();
-                if this.mode != mode || this.active_link_note_id() != note_id.as_deref() {
-                    return;
-                }
-                let now_ms = this.now_ms(cx);
-                match transition {
-                    Some(LinkHoverTransition::Enter(target, anchor)) => {
-                        let (target, anchor) = if note_id.is_some() {
-                            // The camera or viewport can move while the pointer stays still.
-                            let p = window.mouse_position();
-                            let key = this.link_read_key();
-                            let known = this
-                                .link_hover_pending
-                                .as_ref()
-                                .and_then(|state| kept(&state.hover, key.as_ref()));
-                            let Some((current, anchor, _)) =
-                                this.link_popup_target_at(p.x.into(), p.y.into(), window, known)
-                            else {
-                                return;
-                            };
-                            if current != target {
-                                return;
-                            }
-                            (current, anchor)
-                        } else {
-                            (target, anchor)
-                        };
-                        this.overlays.open_link_popup(target, anchor, true, now_ms);
-                    }
-                    Some(LinkHoverTransition::Leave)
-                        if this.overlays.link_popup().is_some_and(|p| p.from_hover) =>
-                    {
-                        this.overlays.close_link_popup(now_ms);
-                    }
-                    _ => return,
-                }
-                cx.notify();
-            });
-        }));
+        self.schedule_link_hover(delay_ms, cx);
+        if !was_watching {
+            self.link_hover_state().hitbox.set(None);
+            cx.notify();
+        }
     }
 
-    /// Revalidate the open hover popup before it is painted.
+    /// Revalidate the open popup before it is painted.
     pub(crate) fn sync_hover_link_popup(&mut self, now_ms: f64) {
         if self.mode == PlaygroundMode::Edgeless && self.active_link_note_id().is_none() {
             self.link_hover_pending = None;
@@ -633,15 +559,17 @@ impl PlaygroundView {
             self.overlays.close_link_popup(now_ms);
             return;
         }
-        self.confirm_hover_link_popup(now_ms);
+        self.record_popup_preedit();
+        self.confirm_link_popup(now_ms);
     }
 
     /// Sync the caret popup when a collapsed caret lands on a link or chip.
     pub(crate) fn sync_link_popup_for_caret(&mut self, layout: &FlowLayout, now_ms: f64) {
-        self.sync_hover_link_popup(now_ms);
         if self.mode != PlaygroundMode::Page {
             return;
         }
+        self.record_popup_preedit();
+        self.confirm_link_popup(now_ms);
         let page_rev = self.page().map_or(0, |p| p.revision());
         let Some(sel) = self.editor.selection.as_ref().filter(|s| s.empty()) else {
             self.last_link_popup_caret = None;
@@ -712,7 +640,10 @@ impl PlaygroundView {
                 .and_then(|o| reference_at(&doc_text, o))
         }) {
             if auto_open {
-                let title = self.resolve_ref_title(&page_id, "");
+                let title = self.resolve_ref_title(
+                    &page_id,
+                    &memo::reference_override(&doc_text, ref_off, &page_id),
+                );
                 let (can_convert, can_embed) =
                     self.reference_conversion_flags(block_id, &page_id, &doc_text, ref_off);
                 self.overlays.open_link_popup(

@@ -3,9 +3,8 @@
 //! non-editable media/embed block selection, inline link/`@ref` clicks, and text carets.
 
 use blocksuite_editor::{
-    block_flow::{FlowBlock, FlowKind, FlowRect},
+    block_flow::{FlowKind, FlowRect},
     overlays::{LinkPopupTarget, OverlayEvent},
-    rich_text::DecorationKind,
 };
 use ui::{Context, MouseDownEvent, Window};
 
@@ -313,62 +312,7 @@ impl PlaygroundView {
             .blocks
             .iter()
             .find(|b| b.rect().contains(flow_x, flow_y))?;
-        self.active_note_link_in_block(block, flow_x, flow_y)
-    }
-
-    fn active_note_link_in_block(
-        &self,
-        block: &FlowBlock,
-        flow_x: f32,
-        flow_y: f32,
-    ) -> Option<(LinkPopupTarget, FlowRect)> {
-        let text = block.body.text.as_ref()?;
-        let lx = flow_x - (block.x + text.x);
-        let ly = flow_y - (block.y + text.y);
-        for deco in text.layout.decorations() {
-            let b = deco.bounds;
-            let bx = f32::from(b.origin.x);
-            let by = f32::from(b.origin.y);
-            let bw = f32::from(b.size.width);
-            let bh = f32::from(b.size.height);
-            if lx < bx || lx > bx + bw || ly < by || ly > by + bh {
-                continue;
-            }
-            let anchor = FlowRect::new(block.x + text.x + bx, block.y + text.y + by, bw, bh);
-            match &deco.kind {
-                DecorationKind::Link(url) => {
-                    return Some((
-                        LinkPopupTarget::Link {
-                            block_id: block.block_id.clone(),
-                            start_utf16: deco.source_utf16.start as usize,
-                            end_utf16: deco.source_utf16.end as usize,
-                            url: url.clone(),
-                        },
-                        anchor,
-                    ));
-                }
-                DecorationKind::ReferenceChip(inline_ref) => {
-                    let page_id = inline_ref.page_id.clone();
-                    let title = self
-                        .page_titles
-                        .get(&page_id)
-                        .cloned()
-                        .unwrap_or_else(|| "Untitled".to_string());
-                    return Some((
-                        LinkPopupTarget::Reference {
-                            block_id: block.block_id.clone(),
-                            utf16_offset: deco.source_utf16.start as usize,
-                            page_id,
-                            title,
-                            can_convert: true,
-                            can_embed: true,
-                        },
-                        anchor,
-                    ));
-                }
-                _ => {}
-            }
-        }
-        None
+        let (target, anchor, _) = self.link_or_ref_in_block(block, flow_x, flow_y, None)?;
+        Some((self.map_target_for_preedit_commit(target)?, anchor))
     }
 }

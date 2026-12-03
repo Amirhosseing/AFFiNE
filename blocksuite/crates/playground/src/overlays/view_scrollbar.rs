@@ -350,6 +350,10 @@ impl PlaygroundView {
             cx,
         ));
         elements.push(Self::image_resize_pointer_capture(cx));
+        if self.has_desktop_link_hover_watch() {
+            // Put the hitbox above the popup menus and below the modal layers.
+            elements.push(self.desktop_link_hover_watch(cx));
+        }
         elements
     }
 
