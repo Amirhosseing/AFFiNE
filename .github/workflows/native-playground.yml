@@ -487,7 +487,7 @@ jobs:
         run: |
           t0=$(date +%s)
           cargo test --locked -p affine-desktop
-          cargo test --locked -p affine-desktop --features harness
+          cargo test --locked -p affine-desktop --features harness --bin desktop-harness
           cargo check --locked -p affine-desktop --all-targets --features harness
           echo "Desktop tests (default + harness)	$(( $(date +%s) - t0 ))" >> /tmp/np-headless-timings.tsv
 
@@ -502,7 +502,8 @@ jobs:
         if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: |
           t0=$(date +%s)
-          cargo test --locked --workspace --features harness
+          cargo test --locked -p ui --features harness --test bidi_multiline_controls --test touch_dispatch
+          cargo test --locked --workspace --features harness --bin bs-harness --bin desktop-harness --bin mobile-harness
           echo "Workspace tests (harness)	$(( $(date +%s) - t0 ))" >> /tmp/np-headless-timings.tsv
 
       - name: Deterministic headless render, audit, 4-fps check, and 30-frame bench
@@ -699,7 +700,9 @@ jobs:
         if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: |
           cargo test --locked -p ui-tokens -p ui -p ui-kit -p blocksuite-playground-doc -p blocksuite-editor -p playground
-          cargo test --locked -p ui-tokens -p ui -p ui-kit -p blocksuite-playground-doc -p blocksuite-editor -p playground --features harness
+          cargo test --locked -p ui --features harness --test bidi_multiline_controls --test touch_dispatch --test metal_atlas_fence
+          cargo test --locked -p playground --features harness --bin bs-harness
+          cargo check --locked -p ui-tokens -p ui -p ui-kit -p blocksuite-playground-doc -p blocksuite-editor -p playground --all-targets --features harness
 
       - name: Test Desktop on macOS
         if: needs.changes.outputs.desktop-leaf-only == 'true'

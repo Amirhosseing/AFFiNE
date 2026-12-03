@@ -52,6 +52,55 @@ PY
 echo "Client workspace members:"
 echo "$MEMBER_LINES"
 
+echo "==> Checking test targets that require the harness feature"
+WORKSPACE_JSON="$WORKSPACE_JSON" REPO_ROOT="$REPO_ROOT" python3 - <<'PY'
+import json
+import os
+import re
+from pathlib import Path
+
+meta = json.loads(os.environ["WORKSPACE_JSON"])
+repo_root = Path(os.environ["REPO_ROOT"]).resolve()
+members = set(meta["workspace_members"])
+target_kinds = {"bin", "test", "example", "bench"}
+cfg_attribute = re.compile(r"#\s*!?\s*\[\s*cfg\s*\((.*?)\)\s*\]", re.DOTALL)
+harness_feature = re.compile(r'\bfeature\s*=\s*"harness"')
+test_alternative = re.compile(r"\bany\s*\(\s*test\s*,")
+
+targets = set()
+integration_tests = set()
+for pkg in meta["packages"]:
+    if pkg["id"] not in members:
+        continue
+    for target in pkg["targets"]:
+        if target_kinds.intersection(target["kind"]) and "harness" in target.get("required-features", []):
+            targets.add(target["name"])
+    test_dir = Path(pkg["manifest_path"]).parent / "tests"
+    for path in test_dir.rglob("*.rs"):
+        if any(
+            harness_feature.search(cfg) and not test_alternative.search(cfg)
+            for cfg in cfg_attribute.findall(path.read_text(encoding="utf-8"))
+        ):
+            integration_tests.add(path.relative_to(repo_root).as_posix())
+
+expected_targets = {"bs-harness", "desktop-harness", "mobile-harness"}
+expected_integration_tests = {
+    "packages/ui/ui/tests/bidi_multiline_controls.rs",
+    "packages/ui/ui/tests/metal_atlas_fence.rs",
+    "packages/ui/ui/tests/touch_dispatch.rs",
+}
+if targets != expected_targets or integration_tests != expected_integration_tests:
+    for label, actual, expected in (
+        ("Cargo targets", targets, expected_targets),
+        ("integration test files", integration_tests, expected_integration_tests),
+    ):
+        for entry in sorted(actual - expected):
+            print(f"ERROR: Added harness {label}: {entry}")
+        for entry in sorted(expected - actual):
+            print(f"ERROR: Removed harness {label}: {entry}")
+    raise SystemExit("Update the harness test commands in .github/workflows/native-playground.yml and these lists.")
+PY
+
 echo "==> Checking four-domain toolchain, rustfmt, and AGENTS.md alignment and legacy guards"
 CLIENT_TREES=(
   "$REPO_ROOT/packages/frontend"
