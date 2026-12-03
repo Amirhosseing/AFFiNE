@@ -273,14 +273,16 @@ impl RenderOnce for TrashView {
                     .gap(px(8.0))
                     .child(format!("{} selected", selected.len()))
                     .child(restore_button(
-                        "desktop.trash.restore_selected".into(),
+                        "desktop.trash.restore_selected",
+                        ui::snap_id!("desktop.trash.restore_selected"),
                         selected.clone(),
                         palette,
                         writable,
                         &controls,
                     ))
                     .child(delete_button(
-                        "desktop.trash.delete_selected".into(),
+                        "desktop.trash.delete_selected",
+                        ui::snap_id!("desktop.trash.delete_selected"),
                         selected,
                         palette,
                         writable,
@@ -402,14 +404,16 @@ fn trash_row(
                 .child(display_time(Some(doc.updated_at_ms))),
         )
         .child(restore_button(
-            format!("desktop.trash.restore.{}", doc.id),
+            "restore",
+            ui::snap_id!("desktop.trash.restore.{}", doc.id),
             vec![doc.id.clone()],
             palette,
             writable,
             controls,
         ))
         .child(delete_button(
-            format!("desktop.trash.delete.{}", doc.id),
+            "delete",
+            ui::snap_id!("desktop.trash.delete.{}", doc.id),
             vec![doc.id.clone()],
             palette,
             writable,
@@ -419,13 +423,15 @@ fn trash_row(
 }
 
 fn restore_button(
-    id: String,
+    id: &'static str,
+    snapshot: ui::SnapshotId,
     ids: Vec<String>,
     palette: DesktopPalette,
     writable: bool,
     controls: &TrashControls,
 ) -> ui::Stateful<Div> {
-    let button = button(id, "Restore", palette, writable);
+    let button =
+        button(id, "Restore", palette, writable).snapshot(snapshot, Some("desktop.trash.view"));
     if !writable {
         return button;
     }
@@ -439,14 +445,15 @@ fn restore_button(
 }
 
 fn delete_button(
-    id: String,
+    id: &'static str,
+    snapshot: ui::SnapshotId,
     ids: Vec<String>,
     palette: DesktopPalette,
     writable: bool,
     controls: &TrashControls,
 ) -> ui::Stateful<Div> {
-    let button = button(id.clone(), "Delete permanently", palette, writable)
-        .snapshot(id, Some("desktop.trash.view"))
+    let button = button(id, "Delete permanently", palette, writable)
+        .snapshot(snapshot, Some("desktop.trash.view"))
         .text_color(palette.danger);
     if !writable {
         return button;
@@ -577,5 +584,61 @@ mod tests {
             assert!(state.store.get_doc(&active_id).is_some());
             assert!(selection.pending.is_none());
         }
+    }
+
+    #[test]
+    fn row_restore_button_restores_the_targeted_document() {
+        use ui::AppContext as _;
+
+        let mut state = DesktopAppState::seed_showcase(ui_tokens::ThemeMode::Light, "2026-12-02");
+        let id = state.store.trashed_docs()[0].id.clone();
+        state.navigate_active_pane(crate::split_view::DesktopRoute::Trash);
+
+        let platform = ui::HeadlessPlatform::new(1280, 800, 1.0);
+        let app = ui::Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let handle = app.update(|cx| {
+            crate::register_desktop_fonts(cx).expect("desktop fonts");
+            cx.open_window(
+                ui::WindowOptions {
+                    window_bounds: Some(ui::WindowBounds::Windowed(ui::Bounds::new(
+                        ui::point(px(0.0), px(0.0)),
+                        ui::size(px(1280.0), px(800.0)),
+                    ))),
+                    ..ui::WindowOptions::default()
+                },
+                |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+            )
+            .expect("desktop window")
+        });
+        let window = platform.windows().into_iter().next().expect("window");
+        window.request_frame();
+
+        let center = app.update(|cx| {
+            handle
+                .update(cx, |_, window, _| {
+                    let elements = &window.frame_snapshot().elements;
+                    assert!(elements.contains_key(&format!("desktop.trash.row.{id}")));
+                    assert!(elements.contains_key(&format!("desktop.trash.delete.{id}")));
+                    let b = elements[&format!("desktop.trash.restore.{id}")].bounds;
+                    ui::point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0))
+                })
+                .unwrap()
+        });
+        window.simulate_click(center);
+        window.request_frame();
+
+        app.update(|cx| {
+            handle
+                .update(cx, |shell, window, _| {
+                    assert!(!shell.state.store.get_doc(&id).unwrap().meta.trashed);
+                    assert!(
+                        !window
+                            .frame_snapshot()
+                            .elements
+                            .contains_key(&format!("desktop.trash.restore.{id}"))
+                    );
+                })
+                .unwrap();
+        });
     }
 }

@@ -70,7 +70,7 @@ pub(super) fn workspace_header(
 }
 
 fn workspace_card(
-    id: ui::SharedString,
+    id: ui::ElementId,
     workspace: &DesktopWorkspace,
     palette: DesktopPalette,
 ) -> Stateful<ui::Div> {
@@ -150,30 +150,34 @@ fn workspace_list(
             .filter(|(_, w)| w.kind == kind)
         {
             let selected = store.active_workspace_idx == index;
-            let workspace_id = workspace.id.clone();
-            let row_id =
-                ui::SharedString::from(format!("desktop.sidebar.workspace.{workspace_id}"));
             list = list.child(
-                workspace_card(row_id.clone(), workspace, palette)
-                    .snapshot(row_id, Some("desktop.sidebar.workspace_menu"))
-                    .flex_shrink(0.0)
-                    .when(selected, |el| {
-                        el.child(div().text_color(palette.text_primary).child("✓"))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if index != this.state.store.active_workspace_idx {
-                            this.sync_editors(cx);
-                            #[cfg(not(target_family = "wasm"))]
-                            if this.disconnect_workspace().is_err() {
-                                return;
-                            }
-                            this.state.switch_workspace(index);
-                            this.save_local_workspaces();
-                            this.state.sidebar.expanded_groups.clear();
+                workspace_card(
+                    (ui::SharedString::from(workspace.id.clone()), 0usize).into(),
+                    workspace,
+                    palette,
+                )
+                .snapshot(
+                    ui::snap_id!("desktop.sidebar.workspace.{}", workspace.id),
+                    Some("desktop.sidebar.workspace_menu"),
+                )
+                .flex_shrink(0.0)
+                .when(selected, |el| {
+                    el.child(div().text_color(palette.text_primary).child("✓"))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if index != this.state.store.active_workspace_idx {
+                        this.sync_editors(cx);
+                        #[cfg(not(target_family = "wasm"))]
+                        if this.disconnect_workspace().is_err() {
+                            return;
                         }
-                        close_drawer(&mut this.state.sidebar, window);
-                        cx.notify();
-                    })),
+                        this.state.switch_workspace(index);
+                        this.save_local_workspaces();
+                        this.state.sidebar.expanded_groups.clear();
+                    }
+                    close_drawer(&mut this.state.sidebar, window);
+                    cx.notify();
+                })),
             );
         }
     }
