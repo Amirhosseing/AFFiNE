@@ -31,7 +31,7 @@ export function desktopFontUrls(manifest, legacyFonts) {
     const url = manifest?.[key];
     if (typeof url === 'string' && url.length) {
       urls.push(url);
-    } else if (!hasManifest) {
+    } else if (!hasManifest && legacyFonts == null) {
       urls.push(fallback);
     }
   }

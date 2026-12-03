@@ -9,7 +9,7 @@ impl PlaygroundView {
 
     pub fn set_editor_font_style(&mut self, style: EditorFontStyle, cx: &mut Context<Self>) {
         if style != self.editor_font_style() {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
             if style == EditorFontStyle::Serif {
                 register_editor_serif(cx);
             }
@@ -33,7 +33,7 @@ impl PlaygroundView {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
 fn register_editor_serif(cx: &ui::App) {
     use std::borrow::Cow;
 
