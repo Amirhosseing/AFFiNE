@@ -295,6 +295,101 @@ const DUPLICATE_COLLECTION_UPDATE: &[u8] = &[
 ];
 
 #[test]
+fn same_name_rename_merges_duplicate_collection_members() -> StoreResult<()> {
+    for (_, initial) in collection_before_and_after_migration(ARRAY_ALLOW_LIST, &[]) {
+        let mut doc = fork(10, &initial);
+        let rename = NavigationEdit::RenameCollection {
+            id: "c".into(),
+            name: "Original".into(),
+        };
+        assert!(doc.edit_workspace_navigation(&rename, 42)?.is_none());
+        doc.apply_remote_update(DUPLICATE_COLLECTION_UPDATE)?;
+        let projected = doc
+            .navigation_collections()?
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == "c")
+            .unwrap();
+        assert_eq!(
+            doc.collection_allow_list("c")?,
+            Some(projected.allow_list.clone())
+        );
+        assert_eq!(doc.collection_allow_list("missing")?, None);
+        assert_eq!(projected.allow_list, ["old", "other"]);
+
+        assert!(doc.edit_workspace_navigation(&rename, 42)?.is_some());
+        let collections = TypeTarget::Path(TypePath::root("setting").key("collections"));
+        assert_eq!(doc.root.read_array(&collections).unwrap().len(), 1);
+        assert_eq!(doc.navigation_collections()?, Some(vec![projected]));
+        assert!(doc.edit_workspace_navigation(&rename, 43)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn share_destinations_validates_targets_and_appends_only_new_tags() -> StoreResult<()> {
+    for initial_tags in [
+        SessionValue::Array(vec![
+            SessionValue::Any(Any::String("existing".into())),
+            SessionValue::Any(Any::String("existing".into())),
+        ]),
+        SessionValue::Any(Any::True),
+    ] {
+        let mut doc = fork(10, ARRAY_ALLOW_LIST);
+        doc.create_page(PageIdSource::Explicit("page-one"), "First", 1)?;
+        doc.define_tag("existing", "Existing", "", 1)?;
+        doc.define_tag("new", "New", "", 1)?;
+        let target = doc.find_page_map_target("page-one")?.unwrap();
+        doc.with_tx(|root| {
+            root.map_set(&target, "tags".into(), initial_tags)
+                .map(drop)
+                .map_err(y_error)
+        })?;
+        let tags_before = doc.root.get_map_value(&target, "tags").unwrap();
+        let before = doc.encode_update_v1()?;
+        assert!(matches!(
+            doc.apply_share_destinations("missing", &[], Some("c"), true),
+            Err(StoreError::DocNotFound(id)) if id == "missing"
+        ));
+        assert!(matches!(
+            doc.apply_share_destinations("page-one", &["missing".into()], Some("c"), true),
+            Err(StoreError::InvalidProtocol(_))
+        ));
+        assert_eq!(doc.encode_update_v1()?, before);
+
+        assert!(
+            doc.apply_share_destinations("page-one", &[" ".into()], Some("c"), true)?
+                .is_some()
+        );
+        assert_eq!(
+            doc.root.get_map_value(&target, "tags").unwrap(),
+            tags_before
+        );
+        assert_eq!(
+            doc.collection_allow_list("c")?,
+            Some(vec!["old".into(), "page-one".into()])
+        );
+        let requested = ["existing".into(), " new ".into(), "new".into()];
+        assert!(
+            doc.apply_share_destinations("page-one", &requested, Some("c"), true)?
+                .is_some()
+        );
+        assert_eq!(doc.get_page("page-one")?.unwrap().tags, ["existing", "new"]);
+        if let Some(SessionReadValue::Array(id)) = tags_before {
+            assert_eq!(
+                doc.root.get_map_value(&target, "tags").unwrap(),
+                Some(SessionReadValue::Array(id))
+            );
+        }
+        assert!(
+            doc.apply_share_destinations("page-one", &requested, Some("c"), true)?
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn delayed_duplicate_keeps_concurrent_collection_rename_and_share() {
     let mut seed = fork(1, ARRAY_ALLOW_LIST);
     seed.create_page(PageIdSource::Explicit("page-one"), "First", 1)

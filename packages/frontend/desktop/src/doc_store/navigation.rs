@@ -721,7 +721,13 @@ pub(super) mod tests {
                 let members = (members.as_ptr(), members.len());
                 let revision = store.derived.meta_rev;
 
+                let calls_before = WorkspaceRootDoc::navigation_collections_calls();
                 assert!(!store.rename_collection("empty", "Empty"));
+                assert_eq!(
+                    WorkspaceRootDoc::navigation_collections_calls().wrapping_sub(calls_before),
+                    0,
+                    "connected={connected}"
+                );
 
                 let layout = store.collections.as_slice();
                 assert_eq!((layout.as_ptr(), layout.len()), collections);

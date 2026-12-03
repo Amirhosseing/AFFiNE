@@ -1,6 +1,7 @@
 //! `0.27.5` `ImportClipperService` destination metadata support (`meta.properties.tags.options`,
 //! `meta.pages[doc].tags`, and `setting.collections[id].allowList`) for [`WorkspaceRootDoc`].
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use y_octo::{Any, DocSession, SessionReadValue, SessionValue, TypePath, TypeTarget};
@@ -54,6 +55,10 @@ pub enum NavigationEdit {
 
 const TAGS: &[&str] = &["properties", "tags", "options"];
 const COLLECTIONS: &[&str] = &["collections"];
+
+thread_local! {
+    static NAVIGATION_COLLECTIONS_CALLS: Cell<usize> = const { Cell::new(0) };
+}
 
 impl WorkspaceRootDoc {
     /// Convert legacy navigation lists to shared arrays and return their V1 update.
@@ -113,6 +118,7 @@ impl WorkspaceRootDoc {
 
     /// Read collection definitions without writing back to the root.
     pub fn navigation_collections(&self) -> StoreResult<Option<Vec<WorkspaceCollection>>> {
+        NAVIGATION_COLLECTIONS_CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
         let root = &self.root;
         let Some(items) = find_list(root, "setting", COLLECTIONS)
             .map(|list| array_values(root, list))
@@ -159,6 +165,11 @@ impl WorkspaceRootDoc {
         Ok(Some(collections.collect()))
     }
 
+    #[doc(hidden)]
+    pub fn navigation_collections_calls() -> usize {
+        NAVIGATION_COLLECTIONS_CALLS.with(Cell::get)
+    }
+
     fn read_navigation<T>(
         &self,
         name: &str,
@@ -194,12 +205,17 @@ impl WorkspaceRootDoc {
 
     /// Return the explicitly included documents of an existing collection.
     pub fn collection_allow_list(&self, collection_id: &str) -> StoreResult<Option<Vec<String>>> {
-        Ok(self
-            .navigation_collections()?
-            .into_iter()
-            .flatten()
-            .find(|collection| collection.id == collection_id)
-            .map(|collection| collection.allow_list))
+        let Some(list) = find_list(&self.root, "setting", COLLECTIONS) else {
+            return Ok(None);
+        };
+        let Some(items) = array_values(&self.root, list)? else {
+            return Ok(None);
+        };
+        let matches = matching_items(&self.root, &items, collection_id);
+        Ok(
+            merge_collection(&self.root, matches.into_iter().map(|(_, item)| item))
+                .map(|record| record.allow_list),
+        )
     }
 
     pub(super) fn edit_workspace_navigation(
@@ -234,16 +250,16 @@ impl WorkspaceRootDoc {
                 ListEdit::Insert(collection_record(collection))
             }
             NavigationEdit::RenameCollection { name, .. } => {
+                if let [(_, item)] = matches.as_slice()
+                    && field_string(&self.root, item, "name").as_deref() == Some(name)
+                {
+                    return Ok(None);
+                }
                 let Some(record) =
                     merge_collection(&self.root, matches.iter().map(|(_, item)| *item))
                 else {
                     return Ok(None);
                 };
-                if matches.len() == 1
-                    && field_string(&self.root, record.winner, "name").as_deref() == Some(name)
-                {
-                    return Ok(None);
-                }
                 let next_date =
                     now_ms.max(record.update_date.map_or(1, |date| date.saturating_add(1)));
                 ListEdit::Replace(record.into_value(&self.root, Some((name, next_date)))?)
@@ -302,7 +318,11 @@ impl WorkspaceRootDoc {
             return Ok(None);
         }
 
-        let defined_tags = self.defined_tag_ids()?;
+        let defined_tags = if dedup_tags.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.defined_tag_ids()?
+        };
         if require_destinations_exist {
             for tag_id in &dedup_tags {
                 if !defined_tags.contains(tag_id) {
@@ -340,25 +360,32 @@ impl WorkspaceRootDoc {
             }
         }
 
-        let Some(page_target) = self.find_page_map_target(page_id)? else {
+        let Some(page_target) = self
+            .find_page_map_target(page_id)?
+            .filter(|_| !page_id.is_empty())
+        else {
             return Err(StoreError::DocNotFound(page_id.to_string()));
         };
-        let page_meta = self
-            .get_page(page_id)?
-            .ok_or_else(|| StoreError::DocNotFound(page_id.to_string()))?;
-        let existing_page_tags: BTreeSet<String> = page_meta.tags.into_iter().collect();
-        let tags_to_append: Vec<String> = dedup_tags
-            .into_iter()
-            .filter(|id| !existing_page_tags.contains(id) && defined_tags.contains(id))
-            .collect();
-
-        let existing_tags_arr = match self
-            .root
-            .get_map_value(&page_target, "tags")
-            .map_err(|e| StoreError::YOcto(e.to_string()))?
-        {
-            Some(SessionReadValue::Array(arr_id)) => Some(TypeTarget::Identity(arr_id)),
-            _ => None,
+        let (tags_to_append, existing_tags_arr) = if dedup_tags.is_empty() {
+            (Vec::new(), None)
+        } else {
+            let tags = self
+                .root
+                .get_map_value(&page_target, "tags")
+                .map_err(y_error)?;
+            let (existing_tags, target) = match tags {
+                Some(SessionReadValue::Array(id)) => {
+                    let target = TypeTarget::Identity(id.clone());
+                    let tags = self.read_page_tags(SessionReadValue::Array(id))?;
+                    (tags.into_iter().collect::<BTreeSet<_>>(), Some(target))
+                }
+                _ => (BTreeSet::new(), None),
+            };
+            let added = dedup_tags
+                .into_iter()
+                .filter(|id| !existing_tags.contains(id) && defined_tags.contains(id))
+                .collect::<Vec<_>>();
+            (added, target)
         };
 
         if tags_to_append.is_empty() && col_mutation.is_none() {
