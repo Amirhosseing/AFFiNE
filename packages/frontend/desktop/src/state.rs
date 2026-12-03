@@ -743,6 +743,7 @@ impl DesktopAppState {
                 }
             }
             QuickSearchItem::Command(cmd) => self.execute_quick_command(cmd),
+            group => self.open_search_group(group, open_in_split),
         }
         true
     }

@@ -1,12 +1,15 @@
 //! Quick Search results, commands, and keyboard selection.
 
+use std::collections::HashSet;
+
 use affine_client::Scope;
 use affine_store::directory::DocMode;
 use ui::{Bounds, Context, Pixels, Window};
 
 use crate::{
+    DesktopAppState,
     doc_store::{DesktopDocStore, QUICK_SEARCH_DOC_LIMIT},
-    split_view::SplitLayout,
+    split_view::{DesktopRoute, DocViewMode, SplitLayout},
     workbench::DesktopShellView,
 };
 
@@ -68,6 +71,16 @@ pub enum QuickSearchItem {
         is_edgeless: bool,
         recent: bool,
     },
+    Collection {
+        collection_id: String,
+        name: String,
+        doc_count: usize,
+    },
+    /// The tag name is the route key. Read the display name from the tag definition.
+    Tag {
+        tag_name: String,
+        doc_count: usize,
+    },
     Command(QuickCommandId),
 }
 
@@ -76,6 +89,8 @@ impl QuickSearchItem {
         match self {
             Self::Doc { recent: true, .. } => "Recent",
             Self::Doc { .. } => "Docs",
+            Self::Collection { .. } => "Collections",
+            Self::Tag { .. } => "Tags",
             Self::Command(_) => "Actions",
         }
     }
@@ -128,11 +143,7 @@ impl QuickSearchState {
             return self.items(store);
         }
 
-        let scope = Scope::new(
-            "local-user",
-            "https://app.affine.pro",
-            &store.active_workspace().id,
-        );
+        let scope = workspace_scope(store);
         let active = split.active();
         let active_doc = active.active_route().doc_id().filter(|_| {
             active
@@ -164,7 +175,9 @@ impl QuickSearchState {
 
     fn items_with_recent(&self, store: &DesktopDocStore, recent: &[&str]) -> Vec<QuickSearchItem> {
         let query = self.query.trim();
-        let (text_hits, tag_hits) = if let Some(name) = query.strip_prefix('#') {
+        let tag_query = query.strip_prefix('#').map(str::trim);
+        let (collections, tags) = group_matches(store, query, tag_query);
+        let (text_hits, tag_hits) = if let Some(name) = tag_query {
             (
                 Vec::new(),
                 store.search_tag_docs(name, QUICK_SEARCH_DOC_LIMIT),
@@ -188,8 +201,22 @@ impl QuickSearchState {
             )
             .filter(|(id, _)| !recent.contains(id))
             .map(|(id, tags)| (id, tags, false));
-        let mut out: Vec<_> = visited
+        let tagged_docs = if tag_query == Some("") {
+            let views = store.views();
+            let tagged: HashSet<_> = views.tags.iter().flat_map(|tag| &tag.docs).collect();
+            views
+                .visible
+                .iter()
+                .filter(|id| tagged.contains(id))
+                .take(QUICK_SEARCH_DOC_LIMIT)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let docs = visited
             .chain(matched)
+            .chain(tagged_docs.iter().map(|id| (id.as_str(), &[][..], false)))
             .filter_map(|(doc_id, tags, recent)| {
                 let entry = store.get_doc(doc_id)?;
                 let summary = if tags.is_empty() {
@@ -208,8 +235,16 @@ impl QuickSearchState {
                     recent,
                 })
             })
-            .take(QUICK_SEARCH_DOC_LIMIT)
-            .collect();
+            .take(QUICK_SEARCH_DOC_LIMIT);
+        let mut out = Vec::new();
+        if tag_query.is_some() {
+            out.extend(tags);
+            out.extend(docs);
+        } else {
+            out.extend(docs);
+            out.extend(collections);
+            out.extend(tags);
+        }
         let q = query.to_ascii_lowercase();
         for cmd in QuickCommandId::ALL {
             if !q.is_empty() && matches!(cmd, QuickCommandId::NewPage | QuickCommandId::NewEdgeless)
@@ -234,6 +269,88 @@ impl QuickSearchState {
         }
         let cur = self.selected_index.min(total - 1) as isize;
         self.selected_index = (cur + delta).rem_euclid(total as isize) as usize;
+    }
+}
+
+fn group_matches(
+    store: &DesktopDocStore,
+    query: &str,
+    tag_query: Option<&str>,
+) -> (Vec<QuickSearchItem>, Vec<QuickSearchItem>) {
+    if query.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let views = store.views();
+    let query = tag_query.unwrap_or(query).to_lowercase();
+    let rank = |name: &str| {
+        let name = name.to_lowercase();
+        name.find(&query).map(|offset| (offset != 0, name))
+    };
+    let mut collections = Vec::new();
+    if tag_query.is_none() {
+        collections.extend(
+            store
+                .collections
+                .iter()
+                .zip(&views.collection_counts)
+                .filter_map(|(collection, &doc_count)| {
+                    Some((
+                        rank(&collection.name)?,
+                        QuickSearchItem::Collection {
+                            collection_id: collection.id.clone(),
+                            name: collection.name.clone(),
+                            doc_count,
+                        },
+                    ))
+                }),
+        );
+        collections.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    let mut tags: Vec<_> = views
+        .tags
+        .iter()
+        .filter_map(|tag| {
+            Some((
+                rank(&tag.definition.name)?,
+                QuickSearchItem::Tag {
+                    tag_name: tag.definition.id.clone(),
+                    doc_count: tag.docs.len(),
+                },
+            ))
+        })
+        .collect();
+    tags.sort_by(|a, b| a.0.cmp(&b.0));
+    (
+        collections.into_iter().map(|(_, item)| item).collect(),
+        tags.into_iter().map(|(_, item)| item).collect(),
+    )
+}
+
+fn workspace_scope(store: &DesktopDocStore) -> Scope {
+    Scope::new(
+        "local-user",
+        "https://app.affine.pro",
+        &store.active_workspace().id,
+    )
+}
+
+impl DesktopAppState {
+    pub(crate) fn open_search_group(&mut self, item: QuickSearchItem, split: bool) {
+        let route = match item {
+            QuickSearchItem::Collection { collection_id, .. } => {
+                DesktopRoute::Collection(collection_id)
+            }
+            QuickSearchItem::Tag { tag_name, .. } => DesktopRoute::Tag(tag_name),
+            _ => return,
+        };
+        if split {
+            self.split
+                .open_in_split(workspace_scope(&self.store), route, DocViewMode::Page);
+        } else {
+            self.navigate_active_pane(route);
+        }
     }
 }
 
@@ -345,6 +462,76 @@ mod tests {
     use crate::split_view::{DesktopRoute, DocViewMode};
 
     use super::*;
+
+    #[test]
+    fn group_results_match_names_rank_prefixes_and_keep_route_keys() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        assert!(store.rename_collection("col-whiteboards", "Archived Rust Boards"));
+        assert!(store.rename_tag("architecture", "Archived Rust Architecture"));
+        let mut search = QuickSearchState::default();
+
+        assert!(search.items(&store).iter().all(|item| {
+            matches!(
+                item,
+                QuickSearchItem::Doc { .. } | QuickSearchItem::Command(_)
+            )
+        }));
+
+        search.set_query("RuSt");
+        let results = search.items(&store);
+        let mut groups: Vec<_> = results.iter().map(QuickSearchItem::group).collect();
+        groups.dedup();
+        assert_eq!(groups, ["Docs", "Collections", "Tags", "Actions"]);
+        let destinations: Vec<_> = results
+            .iter()
+            .filter_map(|item| match item {
+                QuickSearchItem::Collection {
+                    collection_id,
+                    doc_count,
+                    ..
+                } => Some((collection_id.as_str(), *doc_count)),
+                QuickSearchItem::Tag {
+                    tag_name,
+                    doc_count,
+                } => Some((tag_name.as_str(), *doc_count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            destinations,
+            [
+                ("col-rust-core", 2),
+                ("col-whiteboards", 1),
+                ("rust", 2),
+                ("architecture", 2)
+            ]
+        );
+
+        search.set_query("#ARCH");
+        let results = search.items(&store);
+        assert_eq!(
+            results.first(),
+            Some(&QuickSearchItem::Tag {
+                tag_name: "architecture".into(),
+                doc_count: 2,
+            })
+        );
+        let mut groups: Vec<_> = results.iter().map(QuickSearchItem::group).collect();
+        groups.dedup();
+        assert_eq!(groups, ["Tags", "Docs", "Actions"]);
+
+        search.set_query("#");
+        let results = search.items(&store);
+        let tag_count = results
+            .iter()
+            .take_while(|item| item.group() == "Tags")
+            .count();
+        assert_eq!(tag_count, store.views().tags.len());
+        assert!(matches!(
+            results.get(tag_count),
+            Some(QuickSearchItem::Doc { .. })
+        ));
+    }
 
     fn recent_titles(store: &DesktopDocStore, split: &SplitLayout) -> Vec<String> {
         QuickSearchState::default()

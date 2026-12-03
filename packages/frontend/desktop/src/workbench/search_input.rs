@@ -3,8 +3,8 @@ use std::ops::Range;
 use blocksuite_editor::inline_input::{Utf16ImeBuffer, sanitize_input, utf16_len, utf16_to_byte};
 use ui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, FocusHandle, Hsla, IntoElement,
-    KeyDownEvent, MouseDownEvent, Pixels, Point, ShapedLine, SharedString, Styled, TextAlign,
-    TextRun, UTF16Selection, Window, canvas, fill, point, px, size,
+    KeyDownEvent, Modifiers, MouseDownEvent, Pixels, Point, ShapedLine, SharedString, Styled,
+    TextAlign, TextRun, UTF16Selection, Window, canvas, fill, point, px, size,
 };
 
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     quick_search::{QUICK_SEARCH_HEIGHT, QuickSearchItem},
 };
 
-use super::{DesktopShellView, interaction::modal_size};
+use super::{DesktopShellView, SPLIT_BREAKPOINT, interaction::modal_size};
 
 struct SearchLine {
     line: ShapedLine,
@@ -172,16 +172,8 @@ impl DesktopShellView {
                 let qs = &self.state.quick_search;
                 let items = qs.items_with_split(&self.state.store, &self.state.split);
                 let index = qs.selected_index.min(items.len().saturating_sub(1));
-                let selected = items.into_iter().nth(index);
-                self.sync_editors(cx);
-                match selected {
-                    Some(QuickSearchItem::Doc { doc_id, .. }) => {
-                        self.open_search_result(&doc_id, command, window, cx);
-                    }
-                    Some(QuickSearchItem::Command(cmd)) => {
-                        self.submit_search_command(cmd, window, cx);
-                    }
-                    None => {}
+                if let Some(item) = items.into_iter().nth(index) {
+                    self.submit_search_item(item, modifiers, window, cx);
                 }
             }
             "c" | "x" if command => {
@@ -215,6 +207,37 @@ impl DesktopShellView {
             }
         }
         true
+    }
+
+    pub(crate) fn submit_search_item(
+        &mut self,
+        item: QuickSearchItem,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_editors(cx);
+        let split = (modifiers.shift || modifiers.platform || modifiers.control)
+            && window.viewport_size().width >= px(SPLIT_BREAKPOINT);
+        match item {
+            QuickSearchItem::Doc { doc_id, .. } => {
+                if modifiers.alt {
+                    self.dismiss_modal(window, cx);
+                    self.state.open_peek_view(&doc_id);
+                } else {
+                    self.open_search_result(&doc_id, split, window, cx);
+                }
+            }
+            QuickSearchItem::Command(command) => self.submit_search_command(command, window, cx),
+            group => {
+                self.state.open_search_group(group, split);
+                if self.docked_sidebar_open.is_some() {
+                    self.state.sidebar.open = false;
+                }
+                self.modal_return_focus = Some(self.peek_focus.active_pane_focus.clone());
+                self.dismiss_modal(window, cx);
+            }
+        }
     }
 }
 
@@ -704,6 +727,109 @@ mod tests {
     }
 
     #[test]
+    fn quick_search_document_enter_modifiers_open_split_peek_or_current_pane() {
+        use crate::DocViewMode;
+
+        for (width, key, split, peek) in [
+            (1280, "enter", false, false),
+            (640, "shift-enter", true, false),
+            (639, "shift-enter", false, false),
+            (1280, "ctrl-enter", true, false),
+            (1280, "alt-enter", false, true),
+        ] {
+            let app = TestShell::new(width, 800);
+            app.shell(|shell, window, cx| shell.open_search(window, cx));
+            app.frame();
+            app.input(|input| input.replace_text_in_range(None, "Release Spatial Board"));
+            app.key(key);
+            app.shell(|shell, window, cx| {
+                assert!(!shell.state.quick_search.open, "{key}");
+                assert_eq!(shell.state.split.is_split(), split, "{key}");
+                assert_eq!(shell.state.split.active_pane, usize::from(split), "{key}");
+                if peek {
+                    assert_eq!(shell.state.peek_view.doc_id.as_deref(), Some("doc-board"));
+                    assert!(shell.peek_focus.editor_scope.contains_focused(window, cx));
+                    let editor = shell.editor_host().peek_entity().expect("Peek editor");
+                    assert_eq!(editor.read(cx).mode(), playground::PlaygroundMode::Edgeless);
+                } else {
+                    assert!(!shell.state.peek_view.is_open());
+                    let active = shell.state.split.active();
+                    assert_eq!(active.active_route().doc_id(), Some("doc-board"), "{key}");
+                    assert_eq!(active.active_mode(), DocViewMode::Edgeless, "{key}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn quick_search_group_rows_navigate_by_id_and_focus_the_destination_pane() {
+        use crate::DesktopRoute;
+
+        for (query, row, key, route, pane) in [
+            (
+                "#diagrams",
+                "desktop.qs.tag.architecture",
+                Some("enter"),
+                DesktopRoute::Tag("architecture".into()),
+                0,
+            ),
+            (
+                "#diagrams",
+                "desktop.qs.tag.architecture",
+                Some("shift-enter"),
+                DesktopRoute::Tag("architecture".into()),
+                1,
+            ),
+            (
+                "Rust Native Core",
+                "desktop.qs.collection.col-rust-core",
+                Some("ctrl-enter"),
+                DesktopRoute::Collection("col-rust-core".into()),
+                1,
+            ),
+            (
+                "Rust Native Core",
+                "desktop.qs.collection.col-rust-core",
+                None,
+                DesktopRoute::Collection("col-rust-core".into()),
+                0,
+            ),
+        ] {
+            let app = TestShell::new(1280, 800);
+            app.shell(|shell, window, cx| {
+                assert!(shell.state.store.rename_tag("architecture", "Diagrams"));
+                shell.open_search(window, cx);
+            });
+            app.frame();
+            app.input(|input| input.replace_text_in_range(None, query));
+            if let Some(key) = key {
+                app.key(key);
+            } else {
+                app.click(row);
+            }
+            app.shell(|shell, window, _| {
+                assert!(!shell.state.quick_search.open);
+                assert_eq!(shell.state.split.active().active_route(), &route);
+                assert_eq!(shell.state.split.active_pane, pane);
+                assert!(shell.peek_focus.active_pane_focus.is_focused(window));
+                let docs = match &route {
+                    DesktopRoute::Tag(id) => shell.state.store.docs_for_tag(id),
+                    DesktopRoute::Collection(id) => shell.state.store.docs_for_collection(id),
+                    _ => unreachable!(),
+                };
+                assert!(docs.iter().any(|doc| doc.id == "doc-arch"));
+                assert!(
+                    window
+                        .frame_snapshot()
+                        .elements
+                        .contains_key(format!("desktop.pane.{pane}").as_str())
+                );
+                assert!(!shell.quick_search_focus.is_focused(window));
+            });
+        }
+    }
+
+    #[test]
     fn quick_search_clips_a_partial_row_and_its_visible_area_opens_the_document() {
         let app = TestShell::new(1280, 800);
         app.click("desktop.sidebar.all_docs");
@@ -756,6 +882,7 @@ mod tests {
                 .map(|(index, item)| match item {
                     QuickSearchItem::Doc { doc_id, .. } => format!("desktop.qs.doc.{doc_id}"),
                     QuickSearchItem::Command(_) => format!("desktop.qs.cmd.{index}"),
+                    other => panic!("unexpected result for an empty query: {other:?}"),
                 })
                 .collect::<Vec<_>>()
         });

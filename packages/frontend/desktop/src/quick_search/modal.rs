@@ -16,8 +16,8 @@ use ui::{
 use ui_tokens::FONT_SANS;
 
 use crate::{
-    DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG, JOURNAL_ICON_SVG,
-    PLUS_ICON_SVG, SEARCH_ICON_SVG, SIDEBAR_TOGGLE_SVG, SPLIT_ICON_SVG,
+    COLLECTION_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG,
+    JOURNAL_ICON_SVG, PLUS_ICON_SVG, SIDEBAR_TOGGLE_SVG, SPLIT_ICON_SVG, TAG_ICON_SVG,
     doc_store::DesktopDocStore,
     rgba_to_hsla,
     workbench::{DesktopShellView, search_input_handler},
@@ -69,11 +69,12 @@ impl RenderOnce for QuickSearchModal {
         let selected_bg = rgba_to_hsla(tokens.background_secondary);
         let keycap_bg = rgba_to_hsla(tokens.background_tertiary);
         let selected = qs.selected_index.min(items.len().saturating_sub(1));
-        let command_modifier = if app.platform_info().is_mac() {
-            "⌘"
-        } else {
-            "Ctrl+"
-        };
+        let is_mac = app.platform_info().is_mac();
+        let command_modifier = if is_mac { "⌘" } else { "Ctrl+" };
+        let viewport = window.viewport_size();
+        let vp_w = f32::from(viewport.width);
+        let vp_h = f32::from(viewport.height);
+        let compact = vp_w < 640.0;
         let query = qs.query.trim();
         let needle = query.strip_prefix('#').unwrap_or(query).trim();
         let mut rows = Vec::new();
@@ -135,6 +136,29 @@ impl RenderOnce for QuickSearchModal {
                             .unwrap_or_default(),
                     )
                 }
+                QuickSearchItem::Collection {
+                    collection_id,
+                    name,
+                    doc_count,
+                } => (
+                    ElementId::from(("quick-search-collection", index)),
+                    ui::snap_id!("desktop.qs.collection.{collection_id}"),
+                    COLLECTION_ICON_SVG,
+                    name.clone(),
+                    String::new(),
+                    doc_count_label(*doc_count),
+                ),
+                QuickSearchItem::Tag {
+                    tag_name,
+                    doc_count,
+                } => (
+                    ElementId::from(("quick-search-tag", index)),
+                    ui::snap_id!("desktop.qs.tag.{tag_name}"),
+                    TAG_ICON_SVG,
+                    store.tag_label(tag_name),
+                    String::new(),
+                    doc_count_label(*doc_count),
+                ),
                 QuickSearchItem::Command(cmd) => {
                     let mode = match cmd {
                         QuickCommandId::NewPage => "Page",
@@ -146,17 +170,10 @@ impl RenderOnce for QuickSearchModal {
                     } else {
                         cmd.label().into()
                     };
-                    let icon = match cmd {
-                        QuickCommandId::NewPage | QuickCommandId::NewEdgeless => PLUS_ICON_SVG,
-                        QuickCommandId::OpenTodayJournal => JOURNAL_ICON_SVG,
-                        QuickCommandId::ToggleSidebar => SIDEBAR_TOGGLE_SVG,
-                        QuickCommandId::SplitView => SPLIT_ICON_SVG,
-                        QuickCommandId::ToggleTheme => SEARCH_ICON_SVG,
-                    };
                     (
                         ElementId::from(("quick-search-command", index)),
                         ui::snap_id!("desktop.qs.cmd.{index}"),
-                        icon,
+                        command_icon(*cmd),
                         title,
                         String::new(),
                         if mode.is_empty() || query.is_empty() {
@@ -169,7 +186,8 @@ impl RenderOnce for QuickSearchModal {
             };
             let title = highlighted(title, needle, palette);
             let subtitle = (!subtitle.is_empty()).then(|| highlighted(subtitle, needle, palette));
-            let is_doc = matches!(item, QuickSearchItem::Doc { .. });
+            let is_command = matches!(item, QuickSearchItem::Command(_));
+            let show_doc_keys = index == selected && matches!(item, QuickSearchItem::Doc { .. });
             let shell = self.shell.clone();
             rows.push((
                 offset,
@@ -192,17 +210,9 @@ impl RenderOnce for QuickSearchModal {
                     })
                     .cursor_pointer()
                     .hover(move |s| s.bg(selected_bg))
-                    .on_click(move |_, window, app| {
+                    .on_click(move |event, window, app| {
                         shell.update(app, |shell, cx| {
-                            shell.sync_editors(cx);
-                            match &item {
-                                QuickSearchItem::Doc { doc_id, .. } => {
-                                    shell.open_search_result(doc_id, false, window, cx);
-                                }
-                                QuickSearchItem::Command(command) => {
-                                    shell.submit_search_command(*command, window, cx);
-                                }
-                            }
+                            shell.submit_search_item(item.clone(), event.modifiers(), window, cx);
                         });
                     })
                     .child(
@@ -235,17 +245,40 @@ impl RenderOnce for QuickSearchModal {
                                     .child(text)
                             })),
                     )
-                    .children((!detail.is_empty()).then(|| {
+                    .children((!show_doc_keys && !detail.is_empty()).then(|| {
                         let detail = div()
                             .flex_shrink(0.0)
                             .text_size(px(11.0))
                             .text_color(palette.text_secondary)
                             .child(detail);
-                        if is_doc {
-                            detail
-                        } else {
+                        if is_command {
                             detail.bg(keycap_bg).px(px(4.0)).rounded(px(4.0))
+                        } else {
+                            detail
                         }
+                    }))
+                    .children(show_doc_keys.then(|| {
+                        let keycap = |label| {
+                            div()
+                                .bg(keycap_bg)
+                                .px(px(4.0))
+                                .rounded(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(palette.text_secondary)
+                                .child(label)
+                        };
+                        let peek = match (is_mac, !compact) {
+                            (true, true) => "⌥↵ Peek",
+                            (false, true) => "Alt+↵ Peek",
+                            (true, false) => "⌥↵",
+                            (false, false) => "Alt+↵",
+                        };
+                        div()
+                            .flex()
+                            .flex_shrink(0.0)
+                            .gap(px(4.0))
+                            .children((!compact).then(|| keycap("⇧↵ Split")))
+                            .child(keycap(peek))
                     }))
                     .into_any_element(),
             ));
@@ -313,10 +346,6 @@ impl RenderOnce for QuickSearchModal {
             )
             .into_any_element();
 
-        let viewport = window.viewport_size();
-        let vp_w = f32::from(viewport.width);
-        let vp_h = f32::from(viewport.height);
-        let compact = vp_w < 640.0;
         let width = if compact {
             self.width
         } else {
@@ -428,6 +457,24 @@ fn updated_time(timestamp_ms: i64) -> String {
     format_database_created_time(timestamp_ms, 0)
 }
 
+fn command_icon(command: QuickCommandId) -> &'static [u8] {
+    match command {
+        QuickCommandId::NewPage | QuickCommandId::NewEdgeless => PLUS_ICON_SVG,
+        QuickCommandId::OpenTodayJournal => JOURNAL_ICON_SVG,
+        QuickCommandId::ToggleSidebar => SIDEBAR_TOGGLE_SVG,
+        QuickCommandId::SplitView => SPLIT_ICON_SVG,
+        QuickCommandId::ToggleTheme => ui_tokens::icons::BRUSH.svg.as_bytes(),
+    }
+}
+
+fn doc_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 doc".into()
+    } else {
+        format!("{count} docs")
+    }
+}
+
 fn highlighted(text: String, query: &str, palette: DesktopPalette) -> StyledText {
     let spans = if query.is_empty() {
         Vec::new()
@@ -462,6 +509,13 @@ mod tests {
     use crate::{DesktopAppState, register_desktop_fonts};
 
     use super::*;
+
+    #[test]
+    fn toggle_theme_uses_the_appearance_brush() {
+        let icon = command_icon(QuickCommandId::ToggleTheme);
+        assert_eq!(icon, ui_tokens::icons::BRUSH.svg.as_bytes());
+        assert_ne!(icon, crate::SEARCH_ICON_SVG);
+    }
 
     #[test]
     fn quick_search_restricts_tag_queries_and_appends_named_create_actions() {
@@ -583,6 +637,7 @@ mod tests {
                                 format!("desktop.qs.doc.{doc_id}")
                             }
                             QuickSearchItem::Command(_) => format!("desktop.qs.cmd.{index}"),
+                            other => panic!("unexpected result for Toggle Sidebar: {other:?}"),
                         };
                         let elements = &window.frame_snapshot().elements;
                         let scaled = |id: &str| {

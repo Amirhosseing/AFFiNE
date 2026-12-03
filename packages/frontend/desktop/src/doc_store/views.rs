@@ -563,7 +563,7 @@ mod tests {
                     assert_eq!(summary, "#New name");
                     Some(doc_id)
                 }
-                QuickSearchItem::Command(_) => None,
+                _ => None,
             })
             .collect();
         let full = store.search_docs("New name", 0);
