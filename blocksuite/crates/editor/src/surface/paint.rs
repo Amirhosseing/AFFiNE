@@ -459,7 +459,6 @@ fn layout_items(
                     slant: &s.font_style,
                     align: s.text_align,
                 };
-                item.label_clip = Some(b);
                 if let Some((layout, _)) = style.layout(&s.text, w, theme, window.text_system()) {
                     item.label(Label {
                         layout: Rc::new(layout),
