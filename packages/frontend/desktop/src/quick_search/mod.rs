@@ -357,13 +357,13 @@ impl DesktopAppState {
 pub(crate) const QUICK_SEARCH_HEIGHT: f32 = 422.0;
 const INPUT_HEIGHT: f32 = 66.0;
 const RESULT_ROW: f32 = 44.0;
-const SECTION_HEADER: f32 = 28.0;
+const SECTION_HEADER: f32 = 36.0;
 const LIST_PAD: f32 = 8.0;
 const RECENT_COUNT: usize = 3;
 const MAX_LIST_HEIGHT: f32 = 330.0;
 
 fn row_ends(items: &[QuickSearchItem]) -> Vec<f32> {
-    let mut end = LIST_PAD;
+    let mut end = 0.0;
     let mut previous = "";
     items
         .iter()
@@ -417,7 +417,6 @@ impl QuickSearchState {
         let visible = list_height(&ends, content_height, vw, vh, modal_height);
         self.scroll_y = self
             .scroll_y
-            .round()
             .min(bottom - RESULT_ROW)
             .max(bottom - visible)
             .clamp(0.0, (content_height - visible).max(0.0));

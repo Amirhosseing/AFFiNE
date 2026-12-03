@@ -77,17 +77,30 @@ impl RenderOnce for QuickSearchModal {
         let compact = vp_w < 640.0;
         let query = qs.query.trim();
         let needle = query.strip_prefix('#').unwrap_or(query).trim();
-        let mut rows = Vec::new();
         let ends = row_ends(&items);
-        let content_height = ends.last().copied().unwrap_or(LIST_PAD + RESULT_ROW);
-        let mut last_group = "";
-        for (index, item) in items.into_iter().enumerate() {
-            let group = item.group();
-            let offset = ends[index] - RESULT_ROW;
-            if group != last_group {
+        let content_height = ends.last().copied().unwrap_or(RESULT_ROW);
+        let height = list_height(&ends, content_height, vp_w, vp_h, self.height);
+        let max_scroll = (content_height - height).max(0.0);
+        let scroll_y = qs.scroll_y.clamp(0.0, max_scroll);
+        let viewport_end = scroll_y + height;
+        let first = if height > 0.0 {
+            ends.partition_point(|&end| end <= scroll_y)
+        } else {
+            items.len()
+        };
+
+        let mut rows = Vec::new();
+        for (index, item) in items.into_iter().enumerate().skip(first) {
+            let end = ends[index];
+            let offset = end - RESULT_ROW;
+            let group_top = if index == 0 { 0.0 } else { ends[index - 1] };
+            if group_top >= viewport_end {
+                break;
+            }
+            if group_top < offset && offset > scroll_y {
                 rows.push((
-                    offset - SECTION_HEADER,
-                    SECTION_HEADER,
+                    group_top,
+                    offset,
                     div()
                         .h(px(SECTION_HEADER))
                         .flex_shrink(0.0)
@@ -97,10 +110,12 @@ impl RenderOnce for QuickSearchModal {
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.text_muted)
-                        .child(group)
+                        .child(item.group())
                         .into_any_element(),
                 ));
-                last_group = group;
+            }
+            if offset >= viewport_end {
+                break;
             }
             let (id, snapshot, icon, title, subtitle, detail) = match &item {
                 QuickSearchItem::Doc {
@@ -191,7 +206,7 @@ impl RenderOnce for QuickSearchModal {
             let shell = self.shell.clone();
             rows.push((
                 offset,
-                RESULT_ROW,
+                end,
                 div()
                     .id(id)
                     .snapshot(snapshot, Some("desktop.qs.modal"))
@@ -219,6 +234,7 @@ impl RenderOnce for QuickSearchModal {
                         svg()
                             .data(icon)
                             .size(px(20.0))
+                            .mr(px(4.0))
                             .flex_shrink(0.0)
                             .text_color(palette.text_secondary),
                     )
@@ -284,12 +300,13 @@ impl RenderOnce for QuickSearchModal {
             ));
         }
 
-        if rows.is_empty() {
+        if ends.is_empty() && height > 0.0 {
             rows.push((
-                LIST_PAD,
+                0.0,
                 RESULT_ROW,
                 div()
                     .h(px(RESULT_ROW))
+                    .flex_shrink(0.0)
                     .flex()
                     .items_center()
                     .px(px(12.0))
@@ -351,16 +368,14 @@ impl RenderOnce for QuickSearchModal {
         } else {
             self.width.min(vp_w - 50.0)
         };
-        let height = list_height(&ends, content_height, vp_w, vp_h, self.height);
         let top = if compact {
             ((vp_h - INPUT_HEIGHT - height - LIST_PAD - 2.0) * 0.5).max(0.0)
         } else {
             modal_top(vp_h)
         };
-        let max_scroll = (content_height - height).max(0.0);
         let panel = rgba_to_hsla(tokens.background_overlay_panel);
-        let scroll_y = qs.scroll_y.clamp(0.0, max_scroll);
-        let row_origin = scroll_y.round();
+        let before = rows.first().map_or(0.0, |(start, _, _)| *start);
+        let after = content_height - rows.last().map_or(0.0, |(_, end, _)| *end);
         let scroll_shell = self.shell.clone();
         let shell = self.shell;
         div()
@@ -400,7 +415,7 @@ impl RenderOnce for QuickSearchModal {
                         div()
                             .id("desktop.qs.results")
                             .relative()
-                            .mx(px(6.0))
+                            .mx(px(5.0))
                             .mb(px(LIST_PAD))
                             .h(px(height))
                             .overflow_hidden()
@@ -415,20 +430,16 @@ impl RenderOnce for QuickSearchModal {
                                 }
                                 app.stop_propagation();
                             })
-                            .children(
-                                rows.into_iter()
-                                    .filter(|(offset, row_height, _)| {
-                                        let top = offset - row_origin;
-                                        top + row_height > 0.0 && top < height
-                                    })
-                                    .map(|(offset, _, row)| {
-                                        div()
-                                            .absolute()
-                                            .top(px(offset - row_origin))
-                                            .w_full()
-                                            .pr(px(6.0))
-                                            .child(row)
-                                    }),
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(-scroll_y))
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().h(px(before)).flex_shrink(0.0))
+                                    .children(rows.into_iter().map(|(_, _, row)| row))
+                                    .child(div().h(px(after)).flex_shrink(0.0)),
                             )
                             .children((max_scroll > 0.0 && height > 0.0).then(|| {
                                 let thumb = (height * height / content_height)
@@ -499,14 +510,18 @@ fn highlighted(text: String, query: &str, palette: DesktopPalette) -> StyledText
 
 #[cfg(test)]
 mod tests {
-    use affine_store::directory::DocMode;
+    use affine_store::{
+        directory::DocMode,
+        workspace_db::{NavigationEdit, WorkspaceTag},
+    };
     use ui::{
-        AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform, HeadlessWindow,
+        AnyWindowHandle, AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform,
+        HeadlessWindow, Keystroke, PlatformInput, PlatformWindow, ScrollDelta, ScrollEvent,
         WindowBounds, WindowHandle, WindowOptions, point, size,
     };
     use ui_tokens::ThemeMode;
 
-    use crate::{DesktopAppState, register_desktop_fonts};
+    use crate::{DesktopAppState, DesktopRoute, register_desktop_fonts};
 
     use super::*;
 
@@ -548,6 +563,16 @@ mod tests {
         WindowHandle<DesktopShellView>,
         HeadlessWindow,
     ) {
+        open_test_shell_with_state(DesktopAppState::seed_showcase(theme, "2026-12-02"))
+    }
+
+    fn open_test_shell_with_state(
+        state: DesktopAppState,
+    ) -> (
+        ApplicationHandle,
+        WindowHandle<DesktopShellView>,
+        HeadlessWindow,
+    ) {
         let platform = HeadlessPlatform::new(1280, 800, 1.0);
         let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
         let handle = app.update(|cx| {
@@ -560,12 +585,7 @@ mod tests {
                     ))),
                     ..WindowOptions::default()
                 },
-                |_, cx| {
-                    cx.new(|cx| {
-                        let state = DesktopAppState::seed_showcase(theme, "2026-12-02");
-                        DesktopShellView::new(state, cx)
-                    })
-                },
+                |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
             )
             .expect("desktop window")
         });
@@ -740,6 +760,266 @@ mod tests {
                     })
                     .expect("desktop view");
             });
+        }
+    }
+
+    const SCALE_TAGS: u32 = 1024;
+
+    fn scale_search_state(theme: ThemeMode) -> DesktopAppState {
+        let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+        let store = &mut state.store;
+        let mut active = String::new();
+        store.docs.clear();
+        for index in 0..SCALE_TAGS {
+            let tag = format!("scale-{index:04}");
+            assert!(
+                store
+                    .directory
+                    .db_mut()
+                    .edit_navigation(
+                        &NavigationEdit::CreateTag(WorkspaceTag {
+                            id: tag.clone(),
+                            name: format!("Scale {index:04}"),
+                            color: String::new(),
+                        }),
+                        1,
+                    )
+                    .expect("create scale tag")
+                    .is_some()
+            );
+            let id = store.create_doc(
+                format!("Scale Doc {index:04}"),
+                DocMode::Page,
+                None,
+                1_764_400_000_000 + i64::from(index),
+            );
+            store.docs.get_mut(&id).expect("scale doc").meta.tags = vec![tag];
+            if index == 0 {
+                active = id;
+            }
+        }
+        store.reindex_all();
+        state.navigate_active_pane(DesktopRoute::Doc(active));
+        state
+    }
+
+    #[test]
+    fn thousand_tag_results_mount_only_viewport_rows_and_click_the_visible_half() {
+        let (app, handle, mut window) =
+            open_test_shell_with_state(scale_search_state(ThemeMode::Light));
+        app.update(|cx| {
+            handle
+                .update(cx, |shell, window, cx| shell.open_search(window, cx))
+                .expect("desktop view");
+        });
+        window.request_frame();
+        let mut input = window.take_input_handler().expect("search input");
+        input.replace_text_in_range(None, "#scale");
+        window.set_input_handler(input);
+        window.request_frame();
+        app.update(|cx| {
+            handle
+                .update(cx, |shell, _, _| {
+                    let items = shell.state.quick_search.items(&shell.state.store);
+                    assert_eq!(
+                        items.iter().filter(|item| item.group() == "Tags").count(),
+                        SCALE_TAGS as usize
+                    );
+                })
+                .expect("desktop view");
+        });
+        let bounds = |id: &str| {
+            app.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        window.frame_snapshot().elements[id].bounds
+                    })
+                    .expect("desktop view")
+            })
+        };
+        let modal = bounds("desktop.qs.modal");
+        let list_top = bounds("desktop.qs.input").y + 66.0;
+        let scroll = |delta| {
+            window.dispatch_input(PlatformInput::Scroll(ScrollEvent {
+                position: point(px(modal.x + 24.0), px(list_top + 12.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                touch_phase: ui::TouchPhase::Moved,
+                ..ScrollEvent::default()
+            }));
+            window.request_frame();
+        };
+        let middle = 36.0 + 512.0 * 44.0 + 22.0;
+        for (delta, expected_count, first_tag) in [
+            (0.0, 6, Some(0)),
+            (-middle, 8, Some(512)),
+            (-100_000.0, 6, None),
+            (100_000.0, 6, Some(0)),
+            (-middle, 8, Some(512)),
+        ] {
+            scroll(delta);
+            app.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        let rows: Vec<_> = window
+                            .frame_snapshot()
+                            .elements
+                            .iter()
+                            .filter(|(id, _)| {
+                                ["desktop.qs.tag.", "desktop.qs.doc.", "desktop.qs.cmd."]
+                                    .iter()
+                                    .any(|prefix| id.starts_with(prefix))
+                            })
+                            .collect();
+                        assert_eq!(rows.len(), expected_count, "{delta}");
+                        assert!(rows.iter().all(|(_, row)| {
+                            row.bounds.x == modal.x + 6.0
+                                && row.bounds.width == 628.0
+                                && row.bounds.height == 44.0
+                        }));
+                        if let Some(first_tag) = first_tag {
+                            for tag in first_tag..first_tag + expected_count {
+                                let id = format!("desktop.qs.tag.scale-{tag:04}");
+                                assert!(rows.iter().any(|(row, _)| row.as_str() == id));
+                            }
+                        } else {
+                            assert!(
+                                rows.iter()
+                                    .all(|(id, _)| !id.starts_with("desktop.qs.tag."))
+                            );
+                            assert!(rows.iter().any(|(id, _)| id.starts_with("desktop.qs.cmd.")));
+                        }
+                    })
+                    .expect("desktop view");
+            });
+        }
+
+        let row = bounds("desktop.qs.tag.scale-0512");
+        assert_eq!(row.y, list_top - 22.0);
+        window.simulate_click(point(px(row.x + 24.0), px(list_top - 1.0)));
+        app.update(|cx| {
+            handle
+                .update(cx, |shell, _, _| assert!(shell.state.quick_search.open))
+                .expect("desktop view");
+        });
+        window.simulate_click(point(px(row.x + 24.0), px(list_top + 1.0)));
+        app.update(|cx| {
+            handle
+                .update(cx, |shell, _, _| {
+                    assert!(!shell.state.quick_search.open);
+                    assert_eq!(
+                        shell.state.split.active().active_route(),
+                        &DesktopRoute::Tag("scale-0512".into())
+                    );
+                })
+                .expect("desktop view");
+        });
+    }
+
+    #[test]
+    fn thousand_tag_results_reveal_documents_for_enter_split_and_peek_after_preedit() {
+        let (app, handle, mut window) =
+            open_test_shell_with_state(scale_search_state(ThemeMode::Light));
+        let key = |window: &HeadlessWindow, key| {
+            app.update(|cx| {
+                AnyWindowHandle::from(handle)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_event(
+                            PlatformInput::KeyDown(ui::KeyDownEvent {
+                                keystroke: Keystroke::parse(key).expect("key"),
+                                is_held: false,
+                                prefer_character_input: false,
+                            }),
+                            cx,
+                        );
+                    })
+                    .expect("desktop window");
+            });
+            window.request_frame();
+        };
+        for (enter, split, peek) in [
+            ("enter", false, false),
+            ("alt-enter", false, true),
+            ("shift-enter", true, false),
+        ] {
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| shell.open_search(window, cx))
+                    .expect("desktop view");
+            });
+            window.request_frame();
+            let mut input = window.take_input_handler().expect("search input");
+            input.replace_and_mark_text_in_range(None, "#scale", Some(6..6));
+            window.set_input_handler(input);
+            key(&window, "down");
+            key(&window, "enter");
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, _, _| {
+                        assert_eq!(shell.state.quick_search.selected_index, 0);
+                        assert_eq!(shell.state.quick_search.query, "#scale");
+                        assert!(shell.state.quick_search.open);
+                    })
+                    .expect("desktop view");
+            });
+            let mut input = window.take_input_handler().expect("search input");
+            input.unmark_text();
+            window.set_input_handler(input);
+            let target = app.update(|cx| {
+                handle
+                    .update(cx, |shell, _, cx| {
+                        let qs = &mut shell.state.quick_search;
+                        let items = qs.items(&shell.state.store);
+                        let index = SCALE_TAGS as usize;
+                        let QuickSearchItem::Doc { doc_id, .. } = &items[index] else {
+                            panic!("first document follows the tag group");
+                        };
+                        qs.selected_index = index - 1;
+                        cx.notify();
+                        doc_id.clone()
+                    })
+                    .expect("desktop view")
+            });
+            key(&window, "down");
+            key(&window, "up");
+            key(&window, "down");
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, _| {
+                        assert_eq!(shell.state.quick_search.selected_index, SCALE_TAGS as usize);
+                        assert!(shell.state.quick_search.scroll_y > 40_000.0);
+                        let id = format!("desktop.qs.doc.{target}");
+                        let row = &window.frame_snapshot().elements[id.as_str()];
+                        assert!(row.bounds.y >= row.content_mask.y);
+                        assert!(
+                            row.bounds.y + row.bounds.height
+                                <= row.content_mask.y + row.content_mask.height
+                        );
+                    })
+                    .expect("desktop view");
+            });
+            key(&window, enter);
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, _, _| {
+                        assert!(!shell.state.quick_search.open);
+                        assert_eq!(shell.state.split.is_split(), split);
+                        if peek {
+                            assert_eq!(
+                                shell.state.peek_view.doc_id.as_deref(),
+                                Some(target.as_str())
+                            );
+                        } else {
+                            assert_eq!(
+                                shell.state.split.active().active_route().doc_id(),
+                                Some(target.as_str())
+                            );
+                        }
+                    })
+                    .expect("desktop view");
+            });
+            if peek {
+                key(&window, "escape");
+            }
         }
     }
 }
