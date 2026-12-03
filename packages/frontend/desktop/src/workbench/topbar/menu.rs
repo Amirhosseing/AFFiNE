@@ -101,6 +101,7 @@ impl DesktopShellView {
 #[derive(Clone, Copy)]
 enum MenuAction {
     Favorite,
+    Info,
     Peek,
     Split,
     Duplicate,
@@ -143,6 +144,10 @@ fn run_menu_action(
                 window,
                 cx,
             );
+            return;
+        }
+        MenuAction::Info => {
+            shell.show_header_overlay(HeaderOverlay::info(target.clone()), window, cx);
             return;
         }
         MenuAction::Share => {
@@ -201,7 +206,7 @@ pub(in crate::workbench) fn render_header_overlay(
             .left(px(
                 (right - menu_width).clamp(8.0, (width - menu_width - 8.0).max(8.0))
             ))
-            .top(px(top.min((height - 208.0).max(0.0))))
+            .top(px(top.min((height - 248.0).max(0.0))))
             .w(px(menu_width))
             .flex()
             .flex_col()
@@ -234,6 +239,14 @@ pub(in crate::workbench) fn render_header_overlay(
                 },
                 STAR_ICON_SVG,
                 locked,
+                true,
+            ),
+            (
+                MenuAction::Info,
+                "doc_info",
+                "View info",
+                INFO_ICON_SVG,
+                false,
                 true,
             ),
             (

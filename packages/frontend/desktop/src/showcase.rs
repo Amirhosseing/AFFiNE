@@ -698,6 +698,15 @@ fn seed_surface_diagram(session: &mut PageDocSession, surface_id: &str, base_ms:
         y_octo::SessionValue::Any(color("#7c3aed", "#a78bfa")),
         base_ms + 13,
     );
+    for (offset, id) in [(14, "shape-sidebar"), (15, "shape-workbench")] {
+        let _ = session.set_surface_element_field(
+            surface_id,
+            id,
+            "color",
+            y_octo::SessionValue::Any(color("#0f172a", "#f8fafc")),
+            base_ms + offset,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -726,6 +735,29 @@ mod tests {
                 view.save_local_workspaces();
             });
         });
+    }
+
+    #[test]
+    fn showcase_surface_shapes_store_text_colors_for_both_themes() {
+        use blocksuite_playground_doc::read::BlockContent;
+
+        let store = DesktopDocStore::seed_showcase(DATE);
+        for (doc_id, surface_id) in [("doc-arch", "surface-arch"), ("doc-board", "surface-board")] {
+            let surface = store.docs[doc_id].snapshot.block(surface_id).unwrap();
+            let BlockContent::Surface { elements, .. } = &surface.content else {
+                panic!("expected a surface block");
+            };
+            for shape_id in ["shape-sidebar", "shape-workbench"] {
+                let shape = elements
+                    .iter()
+                    .find(|element| element.id == shape_id)
+                    .unwrap();
+                assert_eq!(
+                    shape.props["color"],
+                    serde_json::json!({"light": "#0f172a", "dark": "#f8fafc"})
+                );
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use affine_client::Scope;
+use affine_client::{
+    Scope,
+    nav::{LocationChoice, LocationRef, Origin},
+};
 use affine_store::directory::DocMode;
 use ui_tokens::ThemeMode;
 
@@ -15,11 +18,12 @@ use crate::{
     split_view::{DesktopRoute, DocViewMode, SplitLayout},
 };
 
-/// Active tab of the right docked Document Info / Outline inspector.
+/// Active tab of the right inspector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocInspectorTab {
     Outline,
     Info,
+    Journal,
 }
 
 /// Active top-level modal overlay.
@@ -314,9 +318,23 @@ impl DesktopAppState {
                 .retain_doc_routes(&scope, |id| is_openable_doc(&self.store, id));
             self.doc_routes_revision = Some(revision);
         }
+        for index in 0..self.split.panes.len() {
+            let pane = &self.split.panes[index];
+            if pane.active_route() == &DesktopRoute::Journals
+                && let Some(id) = self
+                    .journal_doc_id(self.journal_date(pane))
+                    .map(str::to_owned)
+            {
+                self.open_journal_doc(index, id, true);
+            }
+        }
     }
 
     pub fn navigate_active_pane(&mut self, route: DesktopRoute) {
+        if route == DesktopRoute::Journals {
+            self.select_journal_date(&self.today_date.clone());
+            return;
+        }
         let mode = if let Some(doc_id) = route.doc_id() {
             let Some(mode) = self.openable_doc_mode(doc_id) else {
                 return;
@@ -485,27 +503,94 @@ impl DesktopAppState {
         id
     }
 
-    pub fn open_today_journal(&mut self) -> String {
-        let date = self.today_date.clone();
-        if self.store.is_readonly_sqlite() {
-            if let Some(existing) = self
-                .store
-                .journal_docs()
-                .into_iter()
-                .find(|d| d.journal_date.as_deref() == Some(date.as_str()))
-            {
-                let id = existing.id.clone();
-                self.open_doc_in_active_pane(&id);
-                return id;
-            }
-            return String::new();
+    pub(crate) fn journal_doc_id(&self, date: &str) -> Option<&str> {
+        // The store iterates its BTreeMap in document ID order.
+        self.store
+            .docs
+            .values()
+            .find(|entry| !entry.meta.trashed && entry.meta.journal_date.as_deref() == Some(date))
+            .map(|entry| entry.meta.id.as_str())
+    }
+
+    pub(crate) fn select_journal_date(&mut self, date: &str) {
+        if let Some(id) = self.journal_doc_id(date).map(str::to_owned) {
+            self.open_journal_doc(self.split.active_pane, id, false);
+            return;
         }
-        let now = self.tick_ms();
-        let id = self.store.open_or_create_journal(&date, now);
+        let scope = self.current_scope();
+        let pane = self.split.active_mut();
+        let pick = Some(LocationChoice::Location(LocationRef::JournalDate(
+            date.to_owned(),
+        )));
+        let route = DesktopRoute::Journals;
+        if pane.active_route() != &route {
+            pane.navigate(scope, route, None);
+            if let Some(entry) = pane.history.current() {
+                pane.history.pick_location(entry.seq, pick);
+            }
+        } else if pane
+            .history
+            .current()
+            .is_none_or(|entry| entry.pick != pick)
+        {
+            pane.history
+                .push(scope, route.to_nav_target(), Origin::Journal, pick);
+            pane.scroll_y = 0.0;
+        }
+    }
+
+    fn open_journal_doc(&mut self, index: usize, id: String, replace: bool) {
+        let pane = &self.split.panes[index];
+        let replace = replace
+            || (pane.active_route() == &DesktopRoute::Journals
+                && self
+                    .store
+                    .get_doc(&id)
+                    .and_then(|entry| entry.meta.journal_date.as_deref())
+                    == Some(self.journal_date(pane)));
+        let mode = self.openable_doc_mode(&id);
+        let scope = self.current_scope();
+        let pane = &mut self.split.panes[index];
+        let route = DesktopRoute::Doc(id);
+        if replace {
+            pane.history
+                .replace_current(scope, route.to_nav_target(), Origin::Journal, None);
+            pane.active_tab_mut().route = route;
+            pane.edgeless.camera_initialized = false;
+            if let Some(mode) = mode {
+                pane.set_mode(mode);
+            }
+            pane.scroll_y = 0.0;
+        } else if pane.active_route() != &route {
+            pane.navigate(scope, route, mode);
+        }
+    }
+
+    pub(crate) fn create_journal(&mut self, date: &str) -> String {
+        self.open_or_create_journal(date, false)
+    }
+
+    pub(crate) fn replace_with_today_journal(&mut self) {
+        self.open_or_create_journal(&self.today_date.clone(), true);
+    }
+
+    fn open_or_create_journal(&mut self, date: &str, replace: bool) -> String {
+        let id = if let Some(id) = self.journal_doc_id(date) {
+            id.to_owned()
+        } else if self.store.is_readonly_sqlite() {
+            return String::new();
+        } else {
+            let now = self.tick_ms();
+            self.store.open_or_create_journal(date, now)
+        };
         if !id.is_empty() {
-            self.open_doc_in_active_pane(&id);
+            self.open_journal_doc(self.split.active_pane, id.clone(), replace);
         }
         id
+    }
+
+    pub fn open_today_journal(&mut self) -> String {
+        self.create_journal(&self.today_date.clone())
     }
 
     pub fn create_folder(&mut self, name: &str, parent_id: Option<String>) -> String {

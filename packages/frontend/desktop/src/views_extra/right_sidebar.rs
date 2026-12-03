@@ -9,7 +9,7 @@ use ui_tokens::{DARK_THEME, FONT_SANS, LIGHT_THEME, ThemeMode, icons::BULLETED_L
 
 use super::{button, created_at, display_time, max_width, tag_chip, update_tag, vertical_scroll};
 use crate::{
-    CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, INFO_ICON_SVG,
+    CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, INFO_ICON_SVG, JOURNAL_ICON_SVG,
     doc_store::{DesktopDocMeta, DesktopDocStore, OutlineHeading},
     workbench::{DesktopShellView, DocInspectorTab},
 };
@@ -42,6 +42,9 @@ pub(crate) fn render_doc_inspector(
                 workspace: store.active_workspace().id.clone(),
                 palette,
             }));
+        }
+        (DocInspectorTab::Journal, _) => {
+            body = body.child(super::journals::journal_month_picker(palette, cx));
         }
         (_, None) => {}
     }
@@ -88,6 +91,15 @@ pub(crate) fn render_doc_inspector(
                     palette,
                     cx,
                 ))
+                .child(inspector_tab_btn(
+                    "desktop.inspector.tab.journal",
+                    "Journal",
+                    JOURNAL_ICON_SVG,
+                    tab,
+                    DocInspectorTab::Journal,
+                    palette,
+                    cx,
+                ))
                 .child(div().flex_1())
                 .child(
                     button("desktop.inspector.close", "", palette, true)
@@ -117,6 +129,8 @@ fn inspector_tab_btn(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .snapshot(id, Some("desktop.inspector"))
+        .tab_stop(true)
         .flex()
         .items_center()
         .gap(px(6.0))

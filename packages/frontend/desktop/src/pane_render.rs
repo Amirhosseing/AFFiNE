@@ -13,24 +13,6 @@ use crate::{
     workbench::DesktopShellView,
 };
 
-pub(crate) fn render_readonly_sqlite_badge(
-    id: ui::SharedString,
-    palette: DesktopPalette,
-) -> AnyElement {
-    div()
-        .id(id.clone())
-        .snapshot(id, Some("desktop.workbench.topbar"))
-        .flex_shrink(0.0)
-        .rounded(px(4.0))
-        .px(px(8.0))
-        .py(px(2.0))
-        .bg(palette.bg_pill)
-        .text_size(px(12.0))
-        .text_color(palette.text_secondary)
-        .child("Read-only")
-        .into_any_element()
-}
-
 /// Render the body of one workbench pane (live interactive `Entity<PlaygroundView>` or scrollable list).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_pane_content(

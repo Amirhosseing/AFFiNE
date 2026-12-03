@@ -16,8 +16,8 @@ use ui::{
 use super::{DesktopShellView, backdrop, interaction};
 use crate::{
     CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG, INFO_ICON_SVG,
-    SIDEBAR_TOGGLE_SVG, STAR_FILLED_SVG,
-    split_view::{DocViewMode, PaneId},
+    SIDEBAR_TOGGLE_SVG, STAR_FILLED_SVG, STAR_ICON_SVG,
+    split_view::{DesktopRoute, DocViewMode, PaneId},
 };
 
 pub(super) const HEADER_HEIGHT: f32 = 52.0;
@@ -108,6 +108,22 @@ fn icon_button(
         .child(glyph(icon, palette.text_secondary))
 }
 
+fn render_readonly_sqlite_badge(id: SharedString, palette: DesktopPalette) -> impl IntoElement {
+    div()
+        .id(id.clone())
+        .snapshot(id, Some("desktop.workbench.topbar"))
+        .flex_shrink(0.0)
+        .rounded(px(4.0))
+        .px(px(8.0))
+        .py(px(2.0))
+        .bg(palette.bg_pill)
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .line_height(px(20.0))
+        .text_color(palette.text_secondary)
+        .child("Read-only")
+}
+
 pub(super) fn sidebar_switch(
     id: &'static str,
     palette: DesktopPalette,
@@ -153,7 +169,13 @@ pub(super) fn render_detail_header(
     let pane = &shell.state.split.panes[index];
     let mode = pane.active_mode();
     let route = pane.active_route();
+    let doc_entry = route.doc_id().and_then(|id| shell.state.store.get_doc(id));
+    let journal = doc_entry.is_some_and(|entry| entry.meta.journal_date.is_some());
     let narrow = width < 500.0;
+    let hide_share = split_visible || width < 500.0;
+    let compact_journal = journal && width < 360.0;
+    let hide_doc_actions = width < 300.0;
+    let show_sidebar_switch = first && !shell.state.sidebar.open;
     let inset = if width < 360.0 { 8.0 } else { 16.0 };
     let id = |name: &str| -> SharedString {
         if index == 0 {
@@ -176,13 +198,19 @@ pub(super) fn render_detail_header(
         .w_full()
         .h(px(HEADER_HEIGHT))
         .flex_shrink(0.0)
-        .gap(px(if narrow { 4.0 } else { 8.0 }))
+        .gap(px(if compact_journal {
+            3.0
+        } else if narrow {
+            4.0
+        } else {
+            8.0
+        }))
         .px(px(inset))
         .bg(palette.bg_canvas)
         .text_color(palette.text_primary)
         .border_b(px(0.5))
         .border_color(palette.border);
-    if first && !shell.state.sidebar.open {
+    if show_sidebar_switch {
         header = header.child(sidebar_switch("desktop.topbar.sidebar_toggle", palette, cx));
     }
     let close_split = if split_visible {
@@ -256,25 +284,66 @@ pub(super) fn render_detail_header(
             .text_color(palette.text_primary)
             .child(name)
     };
-    let Some(entry) = route.doc_id().and_then(|id| shell.state.store.get_doc(id)) else {
+    let inspector_toggle = last.then(|| {
+        icon_button(
+            id("inspector_toggle"),
+            SIDEBAR_TOGGLE_SVG,
+            false,
+            palette,
+            cx.listener(|this, _, _, cx| {
+                this.state.toggle_inspector();
+                cx.notify();
+            }),
+        )
+    });
+    let outer_controls = u8::from(show_sidebar_switch) + u8::from(split_visible) + u8::from(last);
+    let control_width = if narrow { 36.0 } else { 40.0 };
+    let remaining = width - 2.0 * inset - control_width * f32::from(outer_controls);
+    let readonly = shell.state.store.is_readonly_sqlite();
+    let readonly_badge = || render_readonly_sqlite_badge(id("readonly_sqlite_badge"), palette);
+    let badge_width = if readonly { 84.0 } else { 0.0 };
+    let Some(entry) = doc_entry else {
+        let content = div().min_w_0().flex_1().flex().items_center().gap(px(8.0));
+        let content = if route == &DesktopRoute::Journals {
+            content.children(readonly.then(readonly_badge)).child(
+                div().min_w_0().flex_1().flex().justify_center().child(
+                    DesktopShellView::journal_week_picker(
+                        index,
+                        remaining - badge_width,
+                        false,
+                        palette,
+                        cx,
+                    ),
+                ),
+            )
+        } else {
+            content
+                .child(title_label(shell.state.route_title(route)))
+                .children(readonly.then(readonly_badge))
+        };
         return header
-            .child(title_label(shell.state.route_title(route)))
-            .child(div().flex_1())
+            .child(content)
+            .children(inspector_toggle)
             .children(close_split);
     };
+    let share_width = if hide_share { 0.0 } else { 76.0 };
+    let mode_width = if compact_journal { 54.0 } else { 80.0 };
+    let calendar_width = remaining - badge_width - share_width - mode_width;
+    let needs_today = journal && shell.state.journal_date(pane) != shell.state.today_date;
+    let show_doc_actions = !hide_doc_actions
+        && (!readonly || !needs_today || calendar_width >= 3.0 * control_width + 54.0);
     let target = DocTarget {
         workspace: shell.state.store.active_workspace().id.clone(),
         pane: pane.id,
         tab: pane.active_tab().id,
         doc: entry.meta.id.clone(),
     };
-    let readonly = shell.state.store.is_readonly_sqlite();
     let writable = !readonly && !entry.meta.trashed && entry.is_hydrated();
     let mut modes = div()
         .id(id("mode_switch"))
         .snapshot(id("mode_switch"), Some("desktop.workbench.topbar"))
-        .p(px(4.0))
-        .gap(px(8.0))
+        .p(px(if compact_journal { 2.0 } else { 4.0 }))
+        .gap(px(if compact_journal { 2.0 } else { 8.0 }))
         .flex()
         .flex_shrink(0.0)
         .rounded(px(8.0))
@@ -307,116 +376,87 @@ pub(super) fn render_detail_header(
         modes = modes.child(btn);
     }
     header = header.child(modes);
-    let mut title = div().flex().items_center().min_w_0().gap(px(4.0));
-    if let Some(edit) = &shell.title_edit
-        && edit.target == target
-    {
-        title = title.flex_1().child(edit.input.clone());
-    } else {
-        let label = title_label(shell.state.route_title(route));
-        title = if writable {
-            let target = target.clone();
-            let original = entry.meta.title.clone();
-            title.child(
-                button(
-                    id("title"),
-                    false,
-                    palette,
-                    cx.listener(move |this, _, window, cx| {
-                        this.begin_title_edit(
-                            target.clone(),
-                            original.clone(),
-                            palette,
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .flex_shrink(1.0)
-                .min_w_0()
-                .px(px(4.0))
-                .child(label),
-            )
+    if !journal {
+        let mut title = div().flex().items_center().min_w_0().gap(px(4.0));
+        if let Some(edit) = &shell.title_edit
+            && edit.target == target
+        {
+            title = title.flex_1().child(edit.input.clone());
         } else {
-            title.child(label)
-        };
+            let label = title_label(shell.state.route_title(route));
+            title = if writable {
+                let target = target.clone();
+                let original = entry.meta.title.clone();
+                title.child(
+                    button(
+                        id("title"),
+                        false,
+                        palette,
+                        cx.listener(move |this, _, window, cx| {
+                            this.begin_title_edit(
+                                target.clone(),
+                                original.clone(),
+                                palette,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .px(px(4.0))
+                    .child(label),
+                )
+            } else {
+                title.child(label)
+            };
+        }
+        header = header.child(title);
     }
-    header = header.child(title);
-    if readonly {
-        header = header.child(crate::pane_render::render_readonly_sqlite_badge(
-            id("readonly_sqlite_badge"),
-            palette,
+    header = header.children(readonly.then(readonly_badge));
+    if journal {
+        let controls = control_width * if show_doc_actions { 3.0 } else { 1.0 };
+        header = header.child(div().min_w_0().flex_1().flex().items_center().child(
+            DesktopShellView::journal_week_picker(
+                index,
+                calendar_width - controls,
+                !hide_doc_actions,
+                palette,
+                cx,
+            ),
         ));
     }
-    if let Some(date) = &entry.meta.journal_date {
-        header = header.child(
-            div()
-                .flex_shrink(0.0)
-                .text_size(px(12.0))
-                .text_color(palette.text_secondary)
-                .child(if date == &shell.state.today_date {
-                    "Today".into()
-                } else {
-                    date.clone()
-                }),
-        );
-        if date != &shell.state.today_date {
-            let target = target.clone();
-            let today_disabled = today_journal_button_disabled(
-                &shell.state.store,
-                shell.state.today_date.as_str(),
-                readonly,
-            );
-            header = header.child(
-                button(
-                    id("today"),
-                    today_disabled,
-                    palette,
-                    cx.listener(move |this, _, _, cx| {
-                        if target.activate(this) {
-                            this.sync_editors(cx);
-                            this.state.open_today_journal();
-                            cx.notify();
-                        }
-                    }),
-                )
-                .px(px(4.0))
-                .text_size(px(12.0))
-                .text_color(palette.accent)
-                .child("Today"),
-            );
-        }
-    }
-    if entry.meta.is_favorite && !narrow {
-        header = header.child(glyph(STAR_FILLED_SVG, palette.accent));
-    }
-    header = header.child(div().flex_1().min_w_0());
-    if !narrow {
-        header = header.child(share_button(id("share"), target.clone(), palette, cx));
-    }
-    if mode == DocViewMode::Edgeless {
+    if show_doc_actions {
+        let favorite = entry.meta.is_favorite;
         let target = target.clone();
         header = header.child(
             button(
-                id("present"),
-                false,
+                id("favorite"),
+                readonly || entry.meta.trashed,
                 palette,
-                cx.listener(move |this, _, window, cx| {
+                cx.listener(move |this, _, _, cx| {
                     if target.activate(this) {
-                        window.toggle_fullscreen();
+                        this.state.store.toggle_favorite(&target.doc);
                         cx.notify();
                     }
                 }),
             )
-            .px(px(6.0))
-            .text_size(px(13.0))
-            .text_color(palette.text_secondary)
-            .child("Present"),
+            .w(px(32.0))
+            .child(if favorite {
+                glyph(STAR_FILLED_SVG, palette.accent)
+            } else {
+                glyph(STAR_ICON_SVG, palette.text_secondary)
+            }),
         );
     }
+    if !journal {
+        header = header.child(div().flex_1().min_w_0());
+    }
+    if !hide_share {
+        header = header.child(share_button(id("share"), target.clone(), palette, cx));
+    }
     let menu_target = target.clone();
-    let control_width = if narrow { 36.0 } else { 40.0 };
-    let controls_from_more = 1 + u8::from(last) + u8::from(split_visible);
+    let controls_from_more = u8::from(show_doc_actions) + u8::from(last) + u8::from(split_visible);
     let menu_right = right - inset - control_width * f32::from(controls_from_more);
     header = header.child(icon_button(
         id("more"),
@@ -426,49 +466,27 @@ pub(super) fn render_detail_header(
         cx.listener(move |this, _, window, cx| {
             if menu_target.activate(this) {
                 this.show_header_overlay(
-                    HeaderOverlay::menu(menu_target.clone(), menu_right, bottom, narrow),
+                    HeaderOverlay::menu(menu_target.clone(), menu_right, bottom, hide_share),
                     window,
                     cx,
                 );
             }
         }),
     ));
-    let info_target = target;
-    header = header.child(icon_button(
-        id("doc_info"),
-        INFO_ICON_SVG,
-        false,
-        palette,
-        cx.listener(move |this, _, window, cx| {
-            if info_target.activate(this) {
-                this.show_header_overlay(HeaderOverlay::info(info_target.clone()), window, cx);
-            }
-        }),
-    ));
-    if last {
+    if show_doc_actions {
         header = header.child(icon_button(
-            id("inspector_toggle"),
-            SIDEBAR_TOGGLE_SVG,
+            id("doc_info"),
+            INFO_ICON_SVG,
             false,
             palette,
-            cx.listener(|this, _, _, cx| {
-                this.state.toggle_inspector();
-                cx.notify();
+            cx.listener(move |this, _, window, cx| {
+                if target.activate(this) {
+                    this.show_header_overlay(HeaderOverlay::info(target.clone()), window, cx);
+                }
             }),
         ));
     }
-    header.children(close_split)
-}
-
-fn today_journal_button_disabled(
-    store: &crate::doc_store::DesktopDocStore,
-    today_date: &str,
-    readonly: bool,
-) -> bool {
-    readonly
-        && !store.docs.values().any(|entry| {
-            !entry.meta.trashed && entry.meta.journal_date.as_deref() == Some(today_date)
-        })
+    header.children(inspector_toggle).children(close_split)
 }
 
 fn share_button(
@@ -499,20 +517,15 @@ fn share_button(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use affine_store::directory::DocMode;
     use image::GenericImageView;
     use ui::{
-        AppContext, Application, Bounds, HeadlessPlatform, WindowBounds, WindowHandle,
+        AppContext, Application, Bounds, Entity, HeadlessPlatform, Render, WindowBounds,
         WindowOptions, point, size,
     };
     use ui_tokens::ThemeMode;
 
     use super::*;
-    use crate::{
-        DesktopAppState, DesktopRoute, register_desktop_fonts, sqlite_loader::SqliteLazyBacking,
-    };
+    use crate::{DesktopAppState, register_desktop_fonts};
 
     fn relative_luminance([r, g, b, _]: [u8; 4]) -> f32 {
         let linear = |channel: u8| {
@@ -524,6 +537,60 @@ mod tests {
             }
         };
         0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    #[test]
+    fn edgeless_header_keeps_mode_controls_without_the_fullscreen_button() {
+        struct EdgelessHeader(Entity<DesktopShellView>);
+
+        impl Render for EdgelessHeader {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.update(cx, |shell, cx| {
+                    assert_eq!(
+                        shell.state.split.active().active_mode(),
+                        DocViewMode::Edgeless
+                    );
+                    render_detail_header(
+                        shell,
+                        HeaderPosition {
+                            index: 0,
+                            first: true,
+                            last: true,
+                            split_visible: false,
+                            width: 640.0,
+                            right: 640.0,
+                            bottom: HEADER_HEIGHT,
+                        },
+                        crate::palette_for(ThemeMode::Light),
+                        cx,
+                    )
+                })
+            }
+        }
+
+        let platform = HeadlessPlatform::new(640, 80, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let header = app.update(|cx| {
+            register_desktop_fonts(cx).unwrap();
+            cx.open_window(WindowOptions::default(), |_, cx| {
+                let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                state.navigate_active_pane(DesktopRoute::Doc("doc-board".into()));
+                let shell = cx.new(|cx| DesktopShellView::new(state, cx));
+                cx.new(|_| EdgelessHeader(shell))
+            })
+            .unwrap()
+        });
+        platform.windows().pop().unwrap().request_frame();
+        app.update(|cx| {
+            header
+                .update(cx, |_, window, _| {
+                    let frame = window.frame_snapshot();
+                    assert!(frame.elements.contains_key("desktop.topbar.mode.edgeless"));
+                    assert!(frame.elements.contains_key("desktop.topbar.more"));
+                    assert!(!frame.elements.contains_key("desktop.topbar.present"));
+                })
+                .unwrap();
+        });
     }
 
     #[test]
@@ -553,11 +620,7 @@ mod tests {
         });
         let window = platform.windows().pop().expect("headless window");
 
-        for route in [
-            DesktopRoute::Trash,
-            DesktopRoute::AllDocs,
-            DesktopRoute::Journals,
-        ] {
+        for route in [DesktopRoute::Trash, DesktopRoute::AllDocs] {
             app.update(|cx| {
                 shell
                     .update(cx, |view, _, cx| {
@@ -596,230 +659,6 @@ mod tests {
                         );
                     })
                     .expect("read topbar frame");
-            });
-        }
-    }
-
-    fn legacy_today_button_disabled(
-        store: &crate::doc_store::DesktopDocStore,
-        today_date: &str,
-        readonly: bool,
-    ) -> bool {
-        let today_exists = store
-            .journal_docs()
-            .iter()
-            .any(|doc| doc.journal_date.as_deref() == Some(today_date));
-        readonly && !today_exists
-    }
-
-    #[test]
-    fn topbar_today_journal_predicate_matches_legacy_and_skips_view_builds() {
-        let cases = [
-            (
-                "ordinary_page",
-                Some(DesktopRoute::Doc("doc-arch".into())),
-                false,
-                false,
-            ),
-            (
-                "ordinary_page_ro",
-                Some(DesktopRoute::Doc("doc-arch".into())),
-                true,
-                false,
-            ),
-            ("past_journal_no_today", None, false, false),
-            ("past_journal_no_today_ro", None, true, true),
-            ("past_journal_with_today", None, true, false),
-            ("trash_route", Some(DesktopRoute::Trash), true, false),
-            ("empty_workspace", None, true, true),
-        ];
-
-        for (label, route_override, readonly, expect_disabled_on_past) in cases {
-            let mut state = if label == "empty_workspace" {
-                let mut s = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
-                s.store.docs.clear();
-                s
-            } else {
-                DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02")
-            };
-
-            if label.starts_with("past_journal_no_today") {
-                let today_ids: Vec<String> = state
-                    .store
-                    .docs
-                    .iter()
-                    .filter(|(_, e)| e.meta.journal_date.as_deref() == Some("2026-12-02"))
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in today_ids {
-                    state.store.docs.remove(&id);
-                }
-                state.store.create_doc(
-                    "Journal 2026-12-01",
-                    DocMode::Page,
-                    Some("2026-12-01".into()),
-                    1_000,
-                );
-            } else if label == "past_journal_with_today" {
-                state.store.create_doc(
-                    "Journal 2026-12-01",
-                    DocMode::Page,
-                    Some("2026-12-01".into()),
-                    1_000,
-                );
-            }
-
-            if readonly {
-                state.store.sqlite_backing = Some(SqliteLazyBacking::new(
-                    PathBuf::from("readonly.affine"),
-                    "ws-ro",
-                    0,
-                ));
-            }
-            if let Some(route) = route_override {
-                state.navigate_active_pane(route);
-            }
-
-            let builds_before = state.store.derived_work().view_builds;
-            let actual = today_journal_button_disabled(
-                &state.store,
-                state.today_date.as_str(),
-                state.store.is_readonly_sqlite(),
-            );
-            assert_eq!(
-                state.store.derived_work().view_builds,
-                builds_before,
-                "{label}: zero-alloc predicate must not build derived views"
-            );
-
-            let expected = legacy_today_button_disabled(
-                &state.store,
-                state.today_date.as_str(),
-                state.store.is_readonly_sqlite(),
-            );
-            assert_eq!(actual, expected, "{label}");
-            if label.starts_with("past_journal") || label == "empty_workspace" {
-                assert_eq!(actual, expect_disabled_on_past, "{label}");
-            }
-        }
-    }
-
-    #[test]
-    fn topbar_today_button_and_journals_view_open_same_smallest_id_doc() {
-        for readonly in [false, true] {
-            let platform = HeadlessPlatform::new(1280, 800, 1.0);
-            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
-            let mut yesterday_id = String::new();
-            let mut older_today_id = String::new();
-            let shell: WindowHandle<DesktopShellView> = app.update(|cx| {
-                register_desktop_fonts(cx).expect("desktop fonts");
-                cx.open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            point(px(0.0), px(0.0)),
-                            size(px(1280.0), px(800.0)),
-                        ))),
-                        ..WindowOptions::default()
-                    },
-                    |_, cx| {
-                        cx.new(|cx| {
-                            let mut state =
-                                DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
-                            state
-                                .store
-                                .docs
-                                .get_mut("doc-journal-today")
-                                .expect("seeded today journal")
-                                .meta
-                                .updated_at_ms = 9_999_999_999_000;
-                            yesterday_id = state.store.create_doc(
-                                "Journal 2026-12-01",
-                                DocMode::Page,
-                                Some("2026-12-01".into()),
-                                1_000,
-                            );
-                            older_today_id = state.store.create_doc(
-                                "Journal 2026-12-02 Older",
-                                DocMode::Page,
-                                Some("2026-12-02".into()),
-                                1_000,
-                            );
-                            assert_eq!(older_today_id, "doc-102");
-                            assert!(older_today_id.as_str() < "doc-journal-today");
-                            if readonly {
-                                state.store.sqlite_backing = Some(SqliteLazyBacking::new(
-                                    PathBuf::from("readonly.affine"),
-                                    "ws-ro",
-                                    0,
-                                ));
-                            }
-                            state.navigate_active_pane(DesktopRoute::Journals);
-                            DesktopShellView::new(state, cx)
-                        })
-                    },
-                )
-                .expect("desktop window")
-            });
-            let window = platform.windows().pop().expect("headless window");
-            window.request_frame();
-
-            let journals_open_center = app.update(|cx| {
-                shell
-                    .update(cx, |_, window, _| {
-                        let open_btn = &window.frame_snapshot().elements["desktop.journals.open"];
-                        assert_eq!(open_btn.text.as_deref(), Some("Journal 2026-12-02 Older"));
-                        let bounds = open_btn.bounds;
-                        point(
-                            px(bounds.x + bounds.width * 0.5),
-                            px(bounds.y + bounds.height * 0.5),
-                        )
-                    })
-                    .expect("journals view")
-            });
-            window.simulate_click(journals_open_center);
-            window.request_frame();
-
-            let topbar_today_center = app.update(|cx| {
-                shell
-                    .update(cx, |shell, _, cx| {
-                        assert_eq!(
-                            shell.state.split.active().active_route().doc_id(),
-                            Some("doc-102")
-                        );
-                        shell
-                            .state
-                            .navigate_active_pane(DesktopRoute::Doc(yesterday_id.clone()));
-                        cx.notify();
-                    })
-                    .expect("navigate yesterday");
-            });
-            window.request_frame();
-            let _ = topbar_today_center;
-            let today_btn_center = app.update(|cx| {
-                shell
-                    .update(cx, |_, window, _| {
-                        let today_btn = &window.frame_snapshot().elements["desktop.topbar.today"];
-                        assert!(today_btn.interactive);
-                        let bounds = today_btn.bounds;
-                        point(
-                            px(bounds.x + bounds.width * 0.5),
-                            px(bounds.y + bounds.height * 0.5),
-                        )
-                    })
-                    .expect("topbar today")
-            });
-            window.simulate_click(today_btn_center);
-            window.request_frame();
-
-            app.update(|cx| {
-                shell
-                    .update(cx, |shell, _, _| {
-                        assert_eq!(
-                            shell.state.split.active().active_route().doc_id(),
-                            Some("doc-102")
-                        );
-                    })
-                    .expect("topbar result");
             });
         }
     }
