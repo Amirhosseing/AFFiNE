@@ -5,7 +5,7 @@ use blocksuite_editor::{block_flow::civil_from_days, database::parse_date_input_
 use ui::{
     App, ClickEvent, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    div, prelude::FluentBuilder, px, svg,
+    div, px, svg,
 };
 use ui_tokens::FONT_SANS;
 
@@ -329,15 +329,19 @@ impl RenderOnce for CalendarView {
             button(id.clone(), label, palette, enabled).snapshot(id, None)
         };
         if let CalendarKind::Week { show_doc_today, .. } = self.kind {
-            let show_today = selected != today
-                && if placeholder {
-                    width >= 120.0
-                } else {
-                    show_doc_today
-                };
-            let cell_width = if width >= 300.0 { 34.0 } else { 24.0 };
-            let reserve = if show_today { 108.0 } else { 54.0 };
-            let count = (((width - reserve) / (cell_width + 2.0)) as i64).clamp(1, 7);
+            let show_today = if placeholder {
+                selected != today && width >= 120.0
+            } else {
+                show_doc_today
+            };
+            let size_factor = ((width - 180.0) / 180.0).clamp(0.0, 1.0);
+            let cell_width = (20.0 + 14.0 * size_factor).floor();
+            let arrow_width = (14.0 + 10.0 * size_factor).floor();
+            let today_width = (46.0 + 8.0 * size_factor).floor();
+            let gap = 2.0;
+            let reserve =
+                2.0 * arrow_width + gap + if show_today { today_width + gap } else { 0.0 };
+            let count = (((width - reserve) / (cell_width + gap)) as i64).clamp(1, 7);
             let start = week_start(day);
             let first = (day - count / 2).clamp(start, start + 7 - count);
             let browse_step = |direction: i64| {
@@ -356,11 +360,16 @@ impl RenderOnce for CalendarView {
                 .snapshot(format!("{prefix}.journal_week"), None)
                 .flex()
                 .items_center()
-                .gap(px(2.0))
-                .child(control("journal_previous", "‹", true).on_click(browse(browse_step(-1))))
+                .gap(px(gap))
+                .child(
+                    control("journal_previous", "‹", true)
+                        .px(px(0.0))
+                        .w(px(arrow_width))
+                        .on_click(browse(browse_step(-1))),
+                )
                 .children((first..first + count).map(|target| {
                     let label =
-                        &WEEKDAYS[weekday(target)][..if cell_width == 34.0 { 3 } else { 1 }];
+                        &WEEKDAYS[weekday(target)][..if cell_width >= 30.0 { 3 } else { 1 }];
                     let date = civil_from_days(target).2;
                     day_button(&prefix, target, selected, today, true, palette)
                         .w(px(cell_width))
@@ -369,13 +378,18 @@ impl RenderOnce for CalendarView {
                         .child(date.to_string())
                         .on_click(select(target))
                 }))
-                .child(control("journal_next", "›", true).on_click(browse(browse_step(1))));
+                .child(
+                    control("journal_next", "›", true)
+                        .px(px(0.0))
+                        .w(px(arrow_width))
+                        .on_click(browse(browse_step(1))),
+                );
             let mut row = div()
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(2.0))
-                .when(!show_today || width >= 128.0, |row| row.child(week));
+                .gap(px(gap))
+                .child(week);
             if show_today {
                 let enabled = placeholder
                     || !shell.state.store.is_readonly_sqlite()
@@ -383,7 +397,9 @@ impl RenderOnce for CalendarView {
                         .state
                         .journal_doc_id(&shell.state.today_date)
                         .is_some();
-                let today_button = control("today", "Today", enabled);
+                let today_button = control("today", "Today", enabled)
+                    .px(px(0.0))
+                    .w(px(today_width));
                 row = row.child(if enabled {
                     today_button.on_click(journal_action(&self.shell, &location, move |state| {
                         if placeholder {
@@ -813,27 +829,165 @@ mod tests {
     }
 
     #[test]
-    fn document_header_hides_today_below_300_pixels() {
-        for (width, readonly) in [(299, false), (300, false), (300, true)] {
+    fn journal_header_controls_fit_the_pane_and_keep_actions_available() {
+        for readonly in [false, true] {
+            for (width, sidebar_width) in [
+                (299, 0),
+                (300, 0),
+                (320, 0),
+                (359, 0),
+                (360, 0),
+                (390, 0),
+                (499, 0),
+                (500, 0),
+                (504, 0),
+                (524, 0),
+                (768, 240),
+                (768, 248),
+                (1280, 248),
+            ] {
+                let case =
+                    format!("window {width}px, sidebar {sidebar_width}px, readonly {readonly}");
+                let mut state = seeded(false);
+                if sidebar_width > 0 {
+                    state.sidebar.width = sidebar_width as f32;
+                }
+                let yesterday = state.store.create_doc(
+                    "Yesterday",
+                    DocMode::Page,
+                    Some(YESTERDAY.into()),
+                    1_000,
+                );
+                if readonly {
+                    mark_readonly(&mut state);
+                }
+                state.navigate_active_pane(DesktopRoute::Doc(yesterday));
+                let shell = TestShell::open(state, width);
+                let frame = shell.frame();
+                let elements = &frame.elements;
+                let pane = elements["desktop.workbench.topbar"].bounds;
+                assert_eq!(pane.x, sidebar_width as f32, "{case}");
+                assert_eq!(pane.width, (width - sidebar_width) as f32, "{case}");
+
+                for id in [
+                    "desktop.topbar.journal_previous",
+                    "desktop.topbar.journal_next",
+                    "desktop.topbar.more",
+                    "desktop.topbar.inspector_toggle",
+                ] {
+                    assert!(
+                        elements.get(id).is_some_and(|el| el.interactive),
+                        "{id}: {case}"
+                    );
+                }
+                for (id, visible) in [
+                    ("desktop.topbar.today", width >= 300),
+                    ("desktop.topbar.sidebar_toggle", sidebar_width == 0),
+                    ("desktop.topbar.share", width - sidebar_width >= 500),
+                ] {
+                    assert_eq!(
+                        elements.get(id).map(|el| el.interactive),
+                        visible.then_some(true),
+                        "{id}: {case}"
+                    );
+                }
+                assert_eq!(
+                    elements.contains_key("desktop.topbar.readonly_sqlite_badge"),
+                    readonly,
+                    "{case}"
+                );
+                for id in ["desktop.topbar.favorite", "desktop.topbar.doc_info"] {
+                    assert!(!elements.contains_key(id), "{id}: {case}");
+                }
+                let fits = |outer: ui::SnapshotRect, inner: ui::SnapshotRect| {
+                    inner.x >= outer.x - 0.5 && inner.right() <= outer.right() + 0.5
+                };
+                let week = elements["desktop.topbar.journal_week"].bounds;
+                let days: Vec<_> = elements
+                    .values()
+                    .filter(|el| el.id.starts_with("desktop.topbar.day."))
+                    .collect();
+                assert!((1..=7).contains(&days.len()), "{case}");
+                for day in days {
+                    assert!(
+                        day.interactive && fits(week, day.bounds),
+                        "{}: {case}",
+                        day.id
+                    );
+                }
+                let mut controls = Vec::new();
+                for el in elements
+                    .values()
+                    .filter(|el| el.id.starts_with("desktop.topbar."))
+                {
+                    assert!(fits(pane, el.bounds), "{} {:?}: {case}", el.id, el.bounds);
+                    assert!(
+                        fits(el.content_mask, el.bounds),
+                        "{} {:?} clipped by {:?}: {case}",
+                        el.id,
+                        el.bounds,
+                        el.content_mask
+                    );
+                    if !matches!(
+                        el.id.as_str(),
+                        "desktop.topbar.mode_switch" | "desktop.topbar.journal_week"
+                    ) {
+                        controls.push(el);
+                    }
+                }
+                controls.sort_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x));
+                for pair in controls.windows(2) {
+                    assert!(
+                        pair[0].bounds.x + pair[0].bounds.width <= pair[1].bounds.x + 0.5,
+                        "{} overlaps {}: {case}",
+                        pair[0].id,
+                        pair[1].id,
+                    );
+                }
+
+                if width >= 300 {
+                    shell.click("desktop.topbar.today");
+                    assert_doc(&shell, "doc-journal-today");
+                }
+                shell.click("desktop.topbar.more");
+                let menu = shell.frame();
+                assert!(
+                    menu.elements.contains_key("desktop.header.menu.favorite"),
+                    "{case}"
+                );
+                assert!(
+                    menu.elements.contains_key("desktop.header.menu.doc_info"),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn today_opens_the_first_journal_from_another_document_on_the_same_date() {
+        for readonly in [false, true] {
             let mut state = seeded(false);
-            let yesterday =
+            let other =
                 state
                     .store
-                    .create_doc("Yesterday", DocMode::Page, Some(YESTERDAY.into()), 1_000);
+                    .create_doc("Another journal", DocMode::Page, Some(TODAY.into()), 1_000);
+            let mut ids = ["doc-journal-today", &other];
+            ids.sort_unstable();
+            assert_eq!(state.journal_doc_id(TODAY), Some(ids[0]));
             if readonly {
                 mark_readonly(&mut state);
             }
-            state.navigate_active_pane(DesktopRoute::Doc(yesterday));
-            let shell = TestShell::open(state, width);
-            let frame = shell.frame();
-            assert_eq!(
-                frame.elements.contains_key("desktop.topbar.today"),
-                width == 300
-            );
-            if width == 300 {
-                shell.click("desktop.topbar.today");
-                assert_doc(&shell, "doc-journal-today");
-            }
+            state.navigate_active_pane(DesktopRoute::AllDocs);
+            state.navigate_active_pane(DesktopRoute::Doc(ids[1].into()));
+            let shell = TestShell::open(state, 500);
+            shell.click("desktop.topbar.today");
+            assert_doc(&shell, ids[0]);
+            shell.click("desktop.topbar.today");
+            assert_doc(&shell, ids[0]);
+            shell.state(|state| {
+                assert!(state.split.active_mut().go_back());
+                assert_eq!(state.split.active().active_route(), &DesktopRoute::AllDocs);
+            });
         }
     }
 
