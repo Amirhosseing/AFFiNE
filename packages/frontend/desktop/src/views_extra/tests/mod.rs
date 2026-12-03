@@ -1,4 +1,6 @@
+mod explorer_menus;
 mod inspector_outline;
+mod journal_panel;
 mod outline_rail;
 mod trash_and_tags;
 mod virtual_rows;

@@ -1,17 +1,24 @@
+mod confirm;
+mod header;
 mod menu;
+mod new_tab;
 mod rows;
+mod tag_search;
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, rc::Rc};
 
 use affine_store::directory::DocMode;
 use ui::{
-    App, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Point, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder as _, px, svg,
+    App, ClickEvent, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Point, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use ui_tokens::FONT_SANS;
 
+pub(super) use confirm::{TrashPrompt, render_trash_prompt};
+use header::{new_doc_button, tag_breadcrumb};
 use menu::render_menu;
+pub(super) use new_tab::open_in_new_tab;
 use rows::{doc_row, empty};
 
 use super::{
@@ -57,6 +64,8 @@ enum Menu {
     Order,
     Filter,
     Tag,
+    TagSwitch(String, Entity<tag_search::TagSearch>),
+    NewDoc,
 }
 
 struct Popup {
@@ -72,6 +81,8 @@ struct ExplorerState {
     filter: Option<DocMode>,
     selecting: bool,
     selected: BTreeSet<String>,
+    /// The row that the last selection click toggled. `Shift+Click` selects from it.
+    anchor: Option<String>,
     popup: Option<Popup>,
 }
 
@@ -89,6 +100,8 @@ struct Controls {
     location: PaneLocation,
     state: Entity<ExplorerState>,
     overview: Entity<Destination>,
+    focus: FocusHandle,
+    prompt: Entity<TrashPrompt>,
 }
 
 impl Controls {
@@ -97,8 +110,10 @@ impl Controls {
         action: impl Fn(&mut ExplorerState, &ClickEvent) + 'static,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let state = self.state.clone();
-        move |event, _, app| {
+        let focus = self.focus.clone();
+        move |event, window, app| {
             app.stop_propagation();
+            window.focus(&focus, app);
             state.update(app, |state, cx| {
                 action(state, event);
                 cx.notify();
@@ -130,12 +145,12 @@ impl Controls {
                     shell.state.split.focus_pane(index);
                     if let Some(destination) = overview {
                         this.overview.write(cx, destination);
-                        this.state.update(cx, |state, cx| {
-                            state.selected.clear();
-                            state.popup = None;
-                            cx.notify();
-                        });
                     }
+                    this.state.update(cx, |state, cx| {
+                        state.leave_selection();
+                        state.popup = None;
+                        cx.notify();
+                    });
                     shell.state.navigate_active_pane(route.clone());
                     cx.notify();
                 }
@@ -149,49 +164,157 @@ impl Controls {
         action: DocAction,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let this = self.clone();
-        move |event, _, app| {
+        move |_, _, app| {
             app.stop_propagation();
-            this.shell.update(app, |shell, cx| {
-                let Some(index) = this.location.pane_index(shell) else {
-                    return;
-                };
-                shell.state.split.focus_pane(index);
-                let mut completed = Vec::new();
-                for id in &ids {
-                    if shell
-                        .state
-                        .store
-                        .get_doc(id)
-                        .is_none_or(|doc| doc.meta.trashed)
-                    {
-                        continue;
+            this.run(&ids, &action, app);
+        }
+    }
+
+    fn run(&self, ids: &[String], action: &DocAction, app: &mut App) {
+        self.shell.update(app, |shell, cx| {
+            let Some(index) = self.location.pane_index(shell) else {
+                return;
+            };
+            shell.state.split.focus_pane(index);
+            let mut completed = Vec::new();
+            for id in ids {
+                if shell
+                    .state
+                    .store
+                    .get_doc(id)
+                    .is_none_or(|doc| doc.meta.trashed)
+                {
+                    continue;
+                }
+                if matches!(action, DocAction::NewTab) {
+                    open_in_new_tab(shell, id);
+                    continue;
+                }
+                let state = &mut shell.state;
+                match action {
+                    DocAction::Open | DocAction::NewTab => state.open_doc_in_active_pane(id),
+                    DocAction::Peek => state.open_peek_view(id),
+                    DocAction::Split => state.open_doc_in_split(id),
+                    DocAction::Duplicate => {
+                        state.duplicate_header_doc(id);
                     }
-                    match &action {
-                        DocAction::Open if event.modifiers().shift => {
-                            shell.state.open_peek_view(id)
+                    DocAction::Favorite => {
+                        if !state.store.is_readonly_sqlite() {
+                            state.store.toggle_favorite(id);
                         }
-                        DocAction::Open => shell.state.open_doc_in_active_pane(id),
-                        DocAction::Peek => shell.state.open_peek_view(id),
-                        DocAction::Split => shell.state.open_doc_in_split(id),
-                        DocAction::Trash => {
-                            if shell.state.trash_doc(id) {
-                                completed.push(id);
-                            }
-                        }
-                        DocAction::Tag(tag) => {
-                            if update_tag(&mut shell.state, id, tag, true) {
-                                completed.push(id);
-                            }
+                    }
+                    DocAction::Tag(tag) => {
+                        if update_tag(state, id, tag, true) {
+                            completed.push(id);
                         }
                     }
                 }
-                this.state.update(cx, |state, cx| {
-                    for id in completed {
-                        state.selected.remove(id);
+            }
+            self.state.update(cx, |state, cx| {
+                for id in completed {
+                    state.selected.remove(id);
+                }
+                state.popup = None;
+                cx.notify();
+            });
+            cx.notify();
+        });
+    }
+
+    fn trash(&self, ids: Vec<String>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let this = self.clone();
+        move |_, window, app| {
+            app.stop_propagation();
+            this.state.update(app, |state, cx| {
+                state.popup = None;
+                cx.notify();
+            });
+            TrashPrompt::open(
+                &this.prompt,
+                ids.clone(),
+                Some(this.focus.clone()),
+                window,
+                app,
+            );
+        }
+    }
+
+    /// A primary click on a row: toggles the row while selecting, enters selection on
+    /// `Shift+Click`, opens a new tab on `Cmd/Ctrl+Click`, and opens the document otherwise.
+    fn row_click(
+        &self,
+        id: String,
+        order: Rc<Vec<String>>,
+        writable: bool,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let this = self.clone();
+        move |event, window, app| {
+            app.stop_propagation();
+            let modifiers = event.modifiers();
+            let selecting = this.state.read(app).selecting;
+            if writable && (selecting || modifiers.shift) {
+                window.focus(&this.focus, app);
+                this.state.update(app, |state, cx| {
+                    if !state.selecting {
+                        state.selecting = true;
+                        state.selected.clear();
+                        state.anchor = None;
+                        state.toggle(&id);
+                    } else if modifiers.shift {
+                        state.select_range(&order, &id);
+                    } else {
+                        state.toggle(&id);
                     }
                     state.popup = None;
                     cx.notify();
                 });
+            } else if modifiers.platform || modifiers.control {
+                this.run(std::slice::from_ref(&id), &DocAction::NewTab, app);
+            } else {
+                this.run(std::slice::from_ref(&id), &DocAction::Open, app);
+            }
+        }
+    }
+
+    /// A secondary click: the middle button opens a new tab, and the right button or a long
+    /// press opens the row menu.
+    fn row_aux_click(&self, id: String) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let this = self.clone();
+        let menu = self.open_popup({
+            let id = id.clone();
+            move || Menu::Row(id.clone())
+        });
+        move |event, window, app| match event {
+            ClickEvent::Mouse(click) if click.down.button == ui::MouseButton::Middle => {
+                app.stop_propagation();
+                this.run(std::slice::from_ref(&id), &DocAction::NewTab, app);
+            }
+            // The browser back and forward buttons keep their navigation meaning.
+            ClickEvent::Mouse(click) if click.down.button != ui::MouseButton::Right => {}
+            _ => menu(event, window, app),
+        }
+    }
+
+    fn new_doc(
+        &self,
+        mode: Option<DocMode>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let this = self.clone();
+        move |_, _, app| {
+            app.stop_propagation();
+            this.state.update(app, |state, cx| {
+                state.popup = None;
+                cx.notify();
+            });
+            this.shell.update(app, |shell, cx| {
+                let Some(index) = this.location.pane_index(shell) else {
+                    return;
+                };
+                shell.sync_editors(cx);
+                shell.state.split.focus_pane(index);
+                let mode = mode
+                    .unwrap_or_else(|| crate::settings_modal::new_doc_default_mode(&shell.state));
+                shell.state.create_new_doc(mode);
                 cx.notify();
             });
         }
@@ -200,9 +323,11 @@ impl Controls {
 
 enum DocAction {
     Open,
+    NewTab,
     Peek,
     Split,
-    Trash,
+    Duplicate,
+    Favorite,
     Tag(String),
 }
 
@@ -219,11 +344,18 @@ impl RenderOnce for DocsExplorer {
             app,
             |_, _| Destination::Docs,
         );
+        let focus = window.use_keyed_state(location.key("desktop.explorer.focus"), app, |_, cx| {
+            cx.focus_handle()
+        });
+        let focus = focus.read(app).clone();
+        let prompt = TrashPrompt::keyed(location.key("desktop.explorer.trash_prompt"), window, app);
         let controls = Controls {
             shell: self.shell.clone(),
             location,
             state,
             overview,
+            focus,
+            prompt,
         };
         let state = controls.state.read(app);
         let palette = self.palette;
@@ -283,7 +415,32 @@ impl RenderOnce for DocsExplorer {
             Vec::new()
         };
         let writable = !store.is_readonly_sqlite();
+        let escape = {
+            let state = controls.state.clone();
+            move |event: &ui::KeyDownEvent, window: &mut Window, app: &mut App| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                let handled = state.update(app, |state, cx| {
+                    // A first Escape closes the open menu, and a second one ends the selection.
+                    let handled = state.popup.take().is_some() || {
+                        let selecting = state.selecting;
+                        state.leave_selection();
+                        selecting
+                    };
+                    cx.notify();
+                    handled
+                });
+                if handled {
+                    window.prevent_default();
+                    app.stop_propagation();
+                }
+            }
+        };
         let mut root = div()
+            .id("desktop.explorer")
+            .track_focus(&controls.focus)
+            .on_key_down(escape)
             .relative()
             .flex()
             .flex_col()
@@ -348,15 +505,75 @@ impl RenderOnce for DocsExplorer {
                     .snapshot("desktop.explorer.select", Some("desktop.workbench"))
                     .when(writable, |button| {
                         button.on_click(controls.change(|state, _| {
-                            state.selecting = !state.selecting;
-                            state.selected.clear();
+                            if state.selecting {
+                                state.leave_selection();
+                            } else {
+                                state.selecting = true;
+                            }
                             state.popup = None;
                         }))
                     }),
-                );
+                )
+                .when(*on_route == DesktopRoute::AllDocs, |header| {
+                    header.child(
+                        div()
+                            .pl(px(8.0))
+                            .child(new_doc_button(&controls, palette, writable)),
+                    )
+                });
+        }
+        let mut tag_menu = None;
+        let mut popup_menu = None;
+        let mut position = ui::point(px(0.0), px(0.0));
+        if let Some(popup) = &state.popup {
+            let tags = if matches!(popup.menu, Menu::Tag | Menu::TagSwitch(..)) {
+                store
+                    .all_tags_with_counts()
+                    .into_iter()
+                    .map(|(tag, _, _)| {
+                        let label = store.tag_label(&tag);
+                        let color = super::resolve_tag_color(&tag, store, shell.state.theme);
+                        (tag, label, color)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let favorite = match &popup.menu {
+                Menu::Row(id) => store.get_doc(id).is_some_and(|doc| doc.meta.is_favorite),
+                _ => false,
+            };
+            let menu = render_menu(
+                popup,
+                &controls,
+                palette,
+                (
+                    writable,
+                    window.viewport_size().width >= px(640.0),
+                    favorite,
+                ),
+                tags,
+                selected.clone(),
+                shell.state.theme,
+                app,
+            );
+            position = popup.position;
+            if matches!(popup.menu, Menu::TagSwitch(..)) {
+                tag_menu = Some(menu);
+            } else {
+                popup_menu = Some((&popup.menu, menu));
+            }
         }
         root = root.child(header);
-        if !overview && !matches!(on_route, DesktopRoute::AllDocs) {
+        if let DesktopRoute::Tag(tag) = on_route {
+            root = root.child(tag_breadcrumb(
+                tag,
+                &controls,
+                (palette, shell.state.theme),
+                store,
+                tag_menu,
+            ));
+        } else if !overview && !matches!(on_route, DesktopRoute::AllDocs) {
             root = root.child(
                 div()
                     .snapshot("desktop.explorer.heading", Some("desktop.workbench"))
@@ -379,7 +596,13 @@ impl RenderOnce for DocsExplorer {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
-                    .child(format!("{} selected", selected.len()))
+                    .child({
+                        let label = format!("{} selected", selected.len());
+                        div()
+                            .snapshot("desktop.explorer.selected", Some("desktop.workbench"))
+                            .snapshot_text(label.clone())
+                            .child(label)
+                    })
                     .child(
                         button(
                             "desktop.explorer.select_all",
@@ -412,7 +635,7 @@ impl RenderOnce for DocsExplorer {
                         )
                         .snapshot("desktop.explorer.trash", Some("desktop.workbench"))
                         .when(!selected.is_empty(), |button| {
-                            button.on_click(controls.doc_action(selected.clone(), DocAction::Trash))
+                            button.on_click(controls.trash(selected.clone()))
                         }),
                     ),
             );
@@ -504,6 +727,7 @@ impl RenderOnce for DocsExplorer {
                 RowStyle::List { selecting }
             };
             let views = store.views();
+            let order = Rc::new(docs.iter().map(|doc| doc.id.clone()).collect::<Vec<_>>());
             root.child(virtual_scroll(
                 scroll_key,
                 controls.location.key("desktop.explorer.scroll"),
@@ -511,33 +735,43 @@ impl RenderOnce for DocsExplorer {
                     .map(|doc| DocRowKey::explorer(doc, &views))
                     .collect(),
                 style,
-                move |keys, app| doc_row(keys, grid, writable, palette, &render_controls, app),
+                move |keys, app| {
+                    doc_row(
+                        keys,
+                        (grid, writable),
+                        &order,
+                        palette,
+                        &render_controls,
+                        app,
+                    )
+                },
             ))
         };
-        if let Some(popup) = &state.popup {
-            let tags = if matches!(popup.menu, Menu::Tag) {
-                store
-                    .all_tags_with_counts()
-                    .into_iter()
-                    .map(|(tag, _, _)| {
-                        let label = store.tag_label(&tag);
-                        (tag, label)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            root = root.child(ui::deferred(ui::anchored().position(popup.position).child(
-                render_menu(
-                    popup,
-                    &controls,
-                    palette,
-                    (writable, window.viewport_size().width >= px(640.0)),
-                    tags,
-                    selected,
-                    shell.state.theme,
-                ),
-            )));
+        if let Some((popup, menu)) = popup_menu {
+            if !matches!(popup, Menu::TagSwitch(..)) {
+                root = root.child(ui::deferred(ui::anchored().position(position).child(menu)));
+            }
+        }
+        let on_trashed = {
+            let state = controls.state.clone();
+            move |trashed: &[String], app: &mut App| {
+                state.update(app, |state, cx| {
+                    for id in trashed {
+                        state.selected.remove(id);
+                    }
+                    cx.notify();
+                });
+            }
+        };
+        if let Some(prompt) = render_trash_prompt(
+            &controls.prompt,
+            &self.shell,
+            (palette, shell.state.theme),
+            window,
+            app,
+            on_trashed,
+        ) {
+            root = root.child(prompt);
         }
         root.into_any_element()
     }

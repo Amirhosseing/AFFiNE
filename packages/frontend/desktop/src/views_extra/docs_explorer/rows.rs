@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use affine_store::directory::DocMode;
 use ui::{
     AnyElement, App, BoxShadow, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -6,9 +8,10 @@ use ui::{
 };
 use ui_tokens::{ThemeMode, icons::MORE_VERTICAL};
 
-use super::{Controls, DocAction, Menu};
+use super::{Controls, DocAction, ExplorerState};
 use crate::{
-    DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG,
+    DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG, STAR_FILLED_SVG,
+    STAR_ICON_SVG,
     doc_store::{DesktopDocMeta, DocViews},
     theme_color, theme_tokens_for,
     views_extra::{
@@ -18,10 +21,47 @@ use crate::{
     },
 };
 
+impl ExplorerState {
+    pub(super) fn leave_selection(&mut self) {
+        self.selecting = false;
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    /// Toggle every row from the anchor to `id` except the anchor itself, then move the anchor to
+    /// `id`. Without an anchor in `order`, toggle `id` alone.
+    pub(super) fn select_range(&mut self, order: &[String], id: &str) {
+        let anchor = self
+            .anchor
+            .as_deref()
+            .and_then(|anchor| order.iter().position(|row| row == anchor));
+        let (Some(anchor), Some(target)) = (anchor, order.iter().position(|row| row == id)) else {
+            self.toggle(id);
+            return;
+        };
+        for row in &order[anchor.min(target)..=anchor.max(target)] {
+            if *row == order[anchor] {
+                continue;
+            }
+            if !self.selected.remove(row) {
+                self.selected.insert(row.clone());
+            }
+        }
+        self.anchor = Some(id.to_owned());
+    }
+
+    pub(super) fn toggle(&mut self, id: &str) {
+        if !self.selected.remove(id) {
+            self.selected.insert(id.to_owned());
+        }
+        self.anchor = Some(id.to_owned());
+    }
+}
+
 pub(super) fn doc_row(
     keys: &[DocRowKey],
-    grid: bool,
-    writable: bool,
+    (grid, writable): (bool, bool),
+    order: &Rc<Vec<String>>,
     palette: DesktopPalette,
     controls: &Controls,
     app: &App,
@@ -37,14 +77,13 @@ pub(super) fn doc_row(
         Some(doc_item(
             doc,
             (&views, &tag_color),
-            grid,
+            (grid, writable),
             (
                 state.selecting && writable,
                 state.selected.contains(&doc.id),
             ),
-            palette,
-            theme,
-            controls,
+            (palette, theme),
+            (controls, order),
         ))
     });
     let Some(first) = cards.next() else {
@@ -80,16 +119,12 @@ pub(super) fn empty(label: &'static str, palette: DesktopPalette) -> Div {
 fn doc_item(
     doc: &DesktopDocMeta,
     (views, tag_color): (&DocViews, &impl Fn(&str) -> u32),
-    grid: bool,
+    (grid, writable): (bool, bool),
     (selecting, selected): (bool, bool),
-    palette: DesktopPalette,
-    theme: ThemeMode,
-    controls: &Controls,
+    (palette, theme): (DesktopPalette, ThemeMode),
+    (controls, order): (&Controls, &Rc<Vec<String>>),
 ) -> AnyElement {
     let id = doc.id.clone();
-    let menu_id = id.clone();
-    let check_id = id.clone();
-    let aux_id = id.clone();
     let identity = doc_identity(&id);
     let group: SharedString = format!("desktop.explorer.hover.{identity}").into();
     let icon = if doc.default_mode == DocMode::Edgeless {
@@ -106,17 +141,52 @@ fn doc_item(
         .group(group.clone())
         .min_w_0()
         .cursor_pointer();
-    let mut base = if selecting {
-        base.on_click(controls.change(move |state, _| {
-            if !state.selected.remove(&check_id) {
-                state.selected.insert(check_id.clone());
-            }
-        }))
-    } else {
-        base.on_click(controls.doc_action(vec![id.clone()], DocAction::Open))
-    };
+    let mut base = base.on_click(controls.row_click(id.clone(), order.clone(), writable));
     base.interactivity()
-        .on_aux_click(controls.open_popup(move || Menu::Row(aux_id.clone())));
+        .on_aux_click(controls.row_aux_click(id.clone()));
+    let hover_only = |mut element: ui::Stateful<Div>| {
+        element.style().visibility = Some(ui::Visibility::Hidden);
+        element.group_hover(group.clone(), |mut style| {
+            style.visibility = Some(ui::Visibility::Visible);
+            style
+        })
+    };
+    let star = div()
+        .id(("DesktopExplorerFavorite", identity))
+        .snapshot(
+            ui::snap_id!("desktop.explorer.favorite.{id}"),
+            Some("desktop.workbench"),
+        )
+        .size(px(28.0))
+        .flex_shrink(0.0)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .when(writable, |star| {
+            star.cursor_pointer()
+                .hover(move |style| style.bg(palette.hover_overlay))
+                .on_click(controls.doc_action(vec![id.clone()], DocAction::Favorite))
+        })
+        .child(
+            svg()
+                .data(if doc.is_favorite {
+                    STAR_FILLED_SVG
+                } else {
+                    STAR_ICON_SVG
+                })
+                .size(px(18.0))
+                .text_color(if doc.is_favorite {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                }),
+        );
+    let star = if doc.is_favorite {
+        star
+    } else {
+        hover_only(star)
+    };
     let more = div()
         .id(("DesktopExplorerMenu", identity))
         .snapshot(
@@ -131,19 +201,17 @@ fn doc_item(
         .rounded(px(4.0))
         .cursor_pointer()
         .hover(move |style| style.bg(palette.hover_overlay))
-        .group_hover(group, |mut style| {
-            style.visibility = Some(ui::Visibility::Visible);
-            style
-        })
-        .on_click(controls.open_popup(move || Menu::Row(menu_id.clone())))
+        .on_click(controls.open_popup({
+            let id = id.clone();
+            move || super::Menu::Row(id.clone())
+        }))
         .child(
             svg()
                 .data(MORE_VERTICAL.svg.as_bytes())
                 .size(px(18.0))
                 .text_color(palette.text_secondary),
         );
-    let mut more = more;
-    more.style().visibility = Some(ui::Visibility::Hidden);
+    let more = hover_only(more);
     let title = if doc.title.is_empty() {
         "Untitled".to_string()
     } else {
@@ -155,7 +223,17 @@ fn doc_item(
         .gap(px(8.0))
         .min_w_0()
         .when(selecting, |row| {
-            row.child(selection_icon(selected, palette))
+            row.child(
+                div()
+                    .flex_shrink(0.0)
+                    .when(selected, |icon| {
+                        icon.snapshot(
+                            ui::snap_id!("desktop.explorer.selected.{id}"),
+                            Some("desktop.workbench"),
+                        )
+                    })
+                    .child(selection_icon(selected, palette)),
+            )
         })
         .child(
             svg()
@@ -227,7 +305,7 @@ fn doc_item(
                     .border_color(hover_border)
                     .shadow([hover_shadow].into_iter().collect())
             })
-            .child(title_row.child(more))
+            .child(title_row.child(star).child(more))
             .child(
                 div()
                     .flex_1()
@@ -257,6 +335,7 @@ fn doc_item(
             .child(title_row.flex_1().min_w(px(96.0)))
             .child(tags)
             .child(timestamp)
+            .child(star)
             .child(more)
     }
     .into_any_element()

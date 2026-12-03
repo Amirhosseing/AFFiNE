@@ -1,6 +1,6 @@
 use affine_store::directory::DocMode;
 use image::GenericImageView;
-use ui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, px};
+use ui::px;
 use ui_tokens::ThemeMode;
 
 use super::{
@@ -107,34 +107,16 @@ fn virtual_rows_keep_spacers_and_anchor_after_height_order_and_document_changes(
 }
 
 #[test]
-fn explorer_shift_click_and_row_menu_keep_the_document_identity() {
+fn explorer_row_menu_keeps_the_document_identity_after_scrolling() {
     let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
     let docs = append_rows(&mut state, 60, ROW_TIME, false);
     state.navigate_active_pane(DesktopRoute::AllDocs);
     let app = Shell::with_state(1280, state);
     let target = docs.last().unwrap();
     let row = format!("desktop.list.doc.{target}");
-    let position = app.position(&row);
-    let modifiers = ui::Modifiers {
-        shift: true,
-        ..Default::default()
-    };
-    app.window
-        .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position,
-            modifiers,
-            click_count: 1,
-            ..Default::default()
-        }));
-    app.window
-        .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
-            button: MouseButton::Left,
-            position,
-            modifiers,
-            click_count: 1,
-        }));
-    app.window.request_frame();
+
+    app.right_click(&row);
+    app.click("desktop.explorer.menu.peek");
     assert!(app.contains("desktop.peek.modal"));
     app.click("desktop.peek.close");
 
@@ -144,6 +126,7 @@ fn explorer_shift_click_and_row_menu_keep_the_document_identity() {
     assert!(!app.contains(&row));
     assert!(app.contains("desktop.list.doc.doc-sync"));
     app.click("desktop.explorer.menu.trash");
+    app.click("desktop.trash_prompt.confirm");
     app.update(|shell, _, _| {
         assert!(shell.state.store.get_doc(target).unwrap().meta.trashed);
         assert!(!shell.state.store.get_doc(&docs[0]).unwrap().meta.trashed);
@@ -171,6 +154,7 @@ fn explorer_select_all_includes_every_document_in_the_collection() {
     app.click("desktop.explorer.select");
     app.click("desktop.explorer.select_all");
     app.click("desktop.explorer.trash");
+    app.click("desktop.trash_prompt.confirm");
     app.update(|shell, _, _| {
         for (index, id) in docs.iter().enumerate() {
             assert_eq!(
