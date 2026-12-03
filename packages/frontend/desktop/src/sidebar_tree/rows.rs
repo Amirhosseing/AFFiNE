@@ -72,10 +72,14 @@ pub(super) fn render_row(
             folder_id,
             doc_id,
             depth,
+            ..
         } => presentation.document(
-            format!("desktop.sidebar.fdoc.{folder_id}.{doc_id}"),
+            format!(
+                "desktop.sidebar.fdoc.{}.{doc_id}",
+                folder_id.as_deref().unwrap_or("")
+            ),
             store.get_doc(doc_id).map(|doc| &doc.meta),
-            Some(folder_id.clone()),
+            folder_id.clone(),
             *depth,
         ),
         SidebarRow::GroupDoc { group, doc_id } => presentation.document(

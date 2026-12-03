@@ -102,6 +102,7 @@ impl PeekFocus {
             .peek_view
             .mode
             .or_else(|| state.openable_doc_mode(doc_id))?;
+        let full_width = state.effective_page_full_width(doc_id);
         let workspace = &state.store.active_workspace().id;
         let source = state.split.active();
         if self
@@ -144,6 +145,12 @@ impl PeekFocus {
             &mut state.store,
             cx,
         )?;
+        if editor.read(cx).is_current_page_full_width() != full_width {
+            editor.update(cx, |view, cx| {
+                view.set_page_full_width(doc_id, full_width);
+                cx.notify();
+            });
+        }
         if changed {
             focus_editor(&editor, window, cx);
             session.target = Some(doc_id.to_owned());

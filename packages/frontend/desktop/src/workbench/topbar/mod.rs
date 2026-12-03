@@ -1,5 +1,6 @@
 //! Document headers and window-level desktop controls.
 
+mod doc_link;
 mod menu;
 mod tabs;
 mod title;

@@ -303,6 +303,33 @@ void test('the desktop registers fonts in order, then, under the start lock, ope
   }
 });
 
+void test('a desktop share link passes its decoded target and supported mode to Wasm', async () => {
+  for (const [queryMode, initialDocMode] of [
+    ['page', 'page'],
+    ['edgeless', 'edgeless'],
+    ['foo', undefined],
+  ]) {
+    const wasm = {
+      default() {},
+      web_desktop_workspace_ids: () => [],
+      wasm_desktop_main(_dark, split, workspace, doc, _store, _now, host) {
+        assert.equal(split, false);
+        assert.equal(workspace, 'a/b &');
+        assert.equal(doc, '文?#+%');
+        assert.equal(host.initialDocMode, initialDocMode);
+      },
+    };
+    await startDesktop(
+      wasm,
+      [],
+      `?workspace=a%2Fb%20%26&doc=%E6%96%87%3F%23%2B%25&mode=${queryMode}`,
+      false,
+      {},
+      async () => null
+    );
+  }
+});
+
 void test('desktop restores saved preferences after a cold mount and forwards live system changes', async () => {
   const media = new EventTarget();
   media.matches = false;
@@ -373,7 +400,7 @@ void test('closing the final split removes only split from the desktop URL', () 
   const state = { scroll: 24 };
   const env = {
     location: {
-      href: 'https://example.com/desktop/?workspace=ws&doc=page&theme=dark&split=1&split=true#block',
+      href: 'https://example.com/desktop/?workspace=ws&doc=page&theme=dark&mode=edgeless&split=1&split=true#block',
     },
     history: {
       state,
@@ -391,7 +418,7 @@ void test('closing the final split removes only split from the desktop URL', () 
   assert.equal(env.history.calls, 1);
   assert.equal(
     env.location.href,
-    'https://example.com/desktop/?workspace=ws&doc=page&theme=dark#block'
+    'https://example.com/desktop/?workspace=ws&doc=page&theme=dark&mode=edgeless#block'
   );
 });
 
@@ -1168,15 +1195,15 @@ void test('a failed IDB blob request leaves no committed data and can be retried
   }
 });
 
-void test('desktop replaces the stale cold URL with the route selected by Wasm', async () => {
+void test('desktop keeps a cold URL mode only for the matching route selected by Wasm', async () => {
   const indexedDB = createMemoryIdbFactory();
   const initial = await openDesktopStore(['ws'], { indexedDB });
   initial.pushUpdate('ws', 'trashed-page', Uint8Array.of(1));
   await initial.flush();
 
-  for (const doc of ['visible-page', undefined]) {
+  for (const doc of ['trashed-page', 'visible-page', undefined]) {
     const location = {
-      href: 'https://example.com/desktop/?theme=dark&workspace=ws&doc=trashed-page',
+      href: 'https://example.com/desktop/?theme=dark&workspace=ws&doc=trashed-page&mode=edgeless',
     };
     const history = {
       state: { keep: true },
@@ -1205,6 +1232,11 @@ void test('desktop replaces the stale cold URL with the route selected by Wasm',
       ids => openDesktopStore(ids, { indexedDB, location, history })
     );
     assert.equal(new URL(location.href).searchParams.get('theme'), 'dark');
-    assert.equal(new URL(location.href).searchParams.get('doc'), doc ?? null);
+    const params = new URL(location.href).searchParams;
+    assert.equal(params.get('doc'), doc ?? null);
+    assert.equal(
+      params.get('mode'),
+      doc === 'trashed-page' ? 'edgeless' : null
+    );
   }
 });

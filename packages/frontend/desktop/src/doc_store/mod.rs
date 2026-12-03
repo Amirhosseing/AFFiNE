@@ -21,7 +21,9 @@ use blocksuite_playground_doc::{
 pub(crate) use load::{LoadedWorkspace, load_workspace};
 pub(crate) use skeleton::{build_basic_doc_session, populate_note_and_surface_ids};
 pub use views::DerivedWork;
-pub(crate) use views::{DerivedCache, DocViews, QUICK_SEARCH_DOC_LIMIT, SidebarFolderTree};
+pub(crate) use views::{
+    DerivedCache, DocViews, FolderChild, QUICK_SEARCH_DOC_LIMIT, SidebarFolderTree,
+};
 pub use writer::{PendingUpdates, SessionWriter, merge_pending_updates};
 
 /// Local vs Cloud workspace sync flavour.
@@ -489,6 +491,7 @@ mod load;
 mod mutations;
 mod navigation;
 mod properties;
+mod reorder;
 #[cfg(test)]
 pub(crate) use navigation::tests::LocalUpdates;
 mod skeleton;

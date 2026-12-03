@@ -38,15 +38,21 @@ pub struct DerivedWork {
 /// Folder rows in sidebar order, built once per revision from the sanitized folder forest.
 #[derive(Debug, Default)]
 pub(crate) struct SidebarFolderTree {
-    roots: Vec<String>,
+    roots: Vec<FolderChild>,
     nodes: HashMap<String, FolderNode>,
 }
 
 #[derive(Debug, Default)]
 struct FolderNode {
     name: String,
-    folders: Vec<String>,
+    children: Vec<FolderChild>,
     docs: Vec<String>,
+}
+
+#[derive(Debug)]
+pub(crate) enum FolderChild {
+    Folder(String),
+    Doc { link: String, doc: String },
 }
 
 impl SidebarFolderTree {
@@ -67,48 +73,59 @@ impl SidebarFolderTree {
                 )
             })
             .collect();
-        let mut roots = Vec::new();
+        let mut linked = BTreeMap::<Option<&str>, Vec<(&str, &str, FolderChild)>>::new();
         for row in &folders {
-            match row.parent_id.as_deref() {
-                None => roots.push(row.id.clone()),
-                Some(parent) => {
-                    if let Some(node) = nodes.get_mut(parent) {
-                        node.folders.push(row.id.clone());
-                    }
-                }
-            }
+            linked.entry(row.parent_id.as_deref()).or_default().push((
+                &row.index,
+                &row.id,
+                FolderChild::Folder(row.id.clone()),
+            ));
         }
-        let mut placed: BTreeMap<&str, Vec<(&str, &str, &str)>> = BTreeMap::new();
         for entry in store.docs.values().filter(|e| !e.meta.trashed) {
             for placement in forest.placements_for_doc(&entry.meta.id) {
-                if let Some(parent) = placement.ancestors.last() {
-                    placed.entry(parent.folder_id.as_str()).or_default().push((
-                        placement.leaf_index.as_str(),
-                        placement.link_id.as_str(),
-                        entry.meta.id.as_str(),
-                    ));
-                }
+                let parent = placement
+                    .ancestors
+                    .last()
+                    .map(|segment| segment.folder_id.as_str());
+                linked.entry(parent).or_default().push((
+                    &placement.leaf_index,
+                    &placement.link_id,
+                    FolderChild::Doc {
+                        link: placement.link_id.clone(),
+                        doc: entry.meta.id.clone(),
+                    },
+                ));
             }
         }
-        for (folder_id, mut docs) in placed {
-            docs.sort_unstable();
-            if let Some(node) = nodes.get_mut(folder_id) {
-                node.docs = docs.into_iter().map(|(_, _, id)| id.to_owned()).collect();
+        let mut roots = Vec::new();
+        for (parent, mut children) in linked {
+            children.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            let children: Vec<_> = children.into_iter().map(|(_, _, child)| child).collect();
+            if let Some(parent) = parent {
+                if let Some(node) = nodes.get_mut(parent) {
+                    node.docs
+                        .extend(children.iter().filter_map(|child| match child {
+                            FolderChild::Doc { doc, .. } => Some(doc.clone()),
+                            FolderChild::Folder(_) => None,
+                        }));
+                    node.children = children;
+                }
+            } else {
+                roots = children;
             }
         }
         Self { roots, nodes }
-    }
-
-    pub(crate) fn roots(&self) -> &[String] {
-        &self.roots
     }
 
     pub(crate) fn name(&self, folder_id: &str) -> Option<&str> {
         self.nodes.get(folder_id).map(|n| n.name.as_str())
     }
 
-    pub(crate) fn child_folders(&self, folder_id: &str) -> &[String] {
-        self.nodes.get(folder_id).map_or(&[], |n| &n.folders)
+    pub(crate) fn children(&self, parent: Option<&str>) -> &[FolderChild] {
+        match parent {
+            Some(id) => self.nodes.get(id).map_or(&[], |node| &node.children),
+            None => &self.roots,
+        }
     }
 
     pub(crate) fn docs(&self, folder_id: &str) -> &[String] {

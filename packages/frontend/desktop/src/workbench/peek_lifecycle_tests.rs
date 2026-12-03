@@ -267,7 +267,7 @@ fn trashed_reference_rejects_normal_and_shift_click_without_changing_the_target(
 }
 
 #[derive(Default)]
-struct MemoryStore(RefCell<StoredWorkspaces>);
+pub(super) struct MemoryStore(pub(super) RefCell<StoredWorkspaces>);
 
 impl LocalDocStore for MemoryStore {
     fn push_update(&self, workspace_id: &str, doc_id: &str, update: Vec<u8>) {
@@ -859,5 +859,34 @@ mod table_cell_escape {
 
         ui.shell(|shell, _, _| assert!(!shell.state.peek_view.is_open()));
         assert_eq!(ui.input(|input| input.focus_id()), Some(source_focus));
+    }
+}
+
+#[test]
+fn center_peek_follows_page_width_changes_while_open() {
+    use crate::doc_store::PageWidth;
+
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, DATE);
+    assert!(state.store.set_doc_page_width(TARGET, PageWidth::Full));
+    state.open_peek_view(TARGET);
+    let ui = Workbench::new(state);
+    let assert_width = |full_width| {
+        ui.shell(|shell, window, cx| {
+            let entity = shell.editor_host.peek_entity().expect("Peek editor");
+            let editor = entity.read(cx);
+            assert_eq!(editor.is_current_page_full_width(), full_width);
+            let (_, size) = editor.canvas_rect(window);
+            let column = page_geometry_with_full_width(size.width.into(), full_width);
+            assert_eq!(
+                editor.flow_layout().expect("Peek layout").width,
+                column.column_width
+            );
+        });
+    };
+    assert_width(true);
+    for (setting, full_width) in [(PageWidth::Standard, false), (PageWidth::Full, true)] {
+        ui.shell(|shell, _, cx| shell.apply_doc_page_width(TARGET, setting, cx));
+        ui.frame();
+        assert_width(full_width);
     }
 }

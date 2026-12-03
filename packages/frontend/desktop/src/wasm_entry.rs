@@ -21,6 +21,7 @@ pub struct WebDesktopMountOptions {
     pub default_doc_mode: DocMode,
     pub initial_workspace_id: Option<String>,
     pub initial_doc_id: Option<String>,
+    pub initial_doc_mode: Option<DocMode>,
     pub split_view: bool,
     pub today_date: String,
 }
@@ -33,6 +34,7 @@ impl Default for WebDesktopMountOptions {
             default_doc_mode: DocMode::Page,
             initial_workspace_id: None,
             initial_doc_id: None,
+            initial_doc_mode: None,
             split_view: false,
             today_date: "2026-11-28".to_string(),
         }
@@ -94,6 +96,12 @@ impl WebDesktopMountOptions {
                 .is_some_and(|doc| !doc.meta.trashed)
         {
             state.navigate_active_pane(DesktopRoute::Doc(doc_id.clone()));
+            if let Some(mode) = self.initial_doc_mode {
+                state.split.active_mut().set_mode(match mode {
+                    DocMode::Page => DocViewMode::Page,
+                    DocMode::Edgeless => DocViewMode::Edgeless,
+                });
+            }
         }
         if self.split_view {
             state.open_split_edgeless_for_active_doc();
@@ -261,6 +269,9 @@ extern "C" {
     #[wasm_bindgen(method, getter, js_name = defaultDocMode)]
     fn default_doc_mode(this: &WebDesktopHost) -> String;
 
+    #[wasm_bindgen(method, getter, js_name = initialDocMode)]
+    fn initial_doc_mode(this: &WebDesktopHost) -> Option<String>;
+
     #[wasm_bindgen(method, js_name = savePreferences)]
     pub(crate) fn save_preferences(
         this: &WebDesktopHost,
@@ -292,8 +303,18 @@ extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn web_local_storage_get(key: &str) -> Option<String> {
+    get_storage_item(key).ok().flatten()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn web_local_storage_set(key: &str, value: &str) {
+    let _ = set_storage_item(key, value);
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn save_full_width_layout(full_width: bool) {
-    let _ = set_storage_item(FULL_WIDTH_LAYOUT_KEY, &full_width.to_string());
+    web_local_storage_set(FULL_WIDTH_LAYOUT_KEY, &full_width.to_string());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -364,6 +385,15 @@ pub fn wasm_desktop_main(
         },
         initial_workspace_id: workspace_id,
         initial_doc_id: doc_id,
+        initial_doc_mode: match host
+            .as_ref()
+            .and_then(WebDesktopHost::initial_doc_mode)
+            .as_deref()
+        {
+            Some("page") => Some(DocMode::Page),
+            Some("edgeless") => Some(DocMode::Edgeless),
+            _ => None,
+        },
         split_view,
         today_date: format!(
             "{:04}-{:02}-{:02}",
@@ -399,10 +429,7 @@ pub fn wasm_desktop_main(
         }
     };
     state.set_full_width_layout(matches!(
-        get_storage_item(FULL_WIDTH_LAYOUT_KEY)
-            .ok()
-            .flatten()
-            .as_deref(),
+        web_local_storage_get(FULL_WIDTH_LAYOUT_KEY).as_deref(),
         Some("true")
     ));
     let platform = std::rc::Rc::new(ui::WebPlatform::new(false));
@@ -464,6 +491,80 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn explicit_cold_doc_mode_changes_only_the_primary_pane_view() {
+        use affine_store::workspace_db::{DocPropertiesRow, WorkspaceDbTableName};
+
+        let table = WorkspaceDbTableName::DocProperties;
+        let (_, sessions) = DesktopAppState::open_local(
+            &StoredWorkspaces::default(),
+            ThemeMode::Light,
+            "2026-11-28",
+            100,
+        )
+        .unwrap();
+        let mut stored = StoredWorkspaces::default();
+        for (workspace, mut session) in sessions {
+            if workspace == crate::showcase::SHOWCASE_WORKSPACE_ID {
+                session
+                    .set_doc_primary_mode("doc-arch", "page", 101)
+                    .unwrap();
+            }
+            let docs = stored.entry(workspace).or_default();
+            for frame in session.drain_persist_updates() {
+                docs.entry(frame.doc_id).or_default().push(frame.update);
+            }
+        }
+        for (doc_id, primary, initial, expected) in [
+            (
+                "doc-arch",
+                DocMode::Page,
+                Some(DocMode::Edgeless),
+                DocViewMode::Edgeless,
+            ),
+            (
+                "doc-board",
+                DocMode::Edgeless,
+                Some(DocMode::Page),
+                DocViewMode::Page,
+            ),
+            ("doc-arch", DocMode::Page, None, DocViewMode::Page),
+            ("doc-board", DocMode::Edgeless, None, DocViewMode::Edgeless),
+        ] {
+            for split_view in [false, true] {
+                let options = WebDesktopMountOptions {
+                    default_doc_mode: DocMode::Edgeless,
+                    initial_doc_id: Some(doc_id.into()),
+                    initial_doc_mode: initial,
+                    split_view,
+                    ..Default::default()
+                };
+                let (state, sessions) = options.build_state(Some(&stored), 102).unwrap();
+                let pane = &state.split.panes[0];
+                assert_eq!(pane.active_route().doc_id(), Some(doc_id));
+                assert_eq!(pane.active_mode(), expected);
+                assert_eq!(
+                    state.store.get_doc(doc_id).unwrap().meta.default_mode,
+                    primary
+                );
+                let session = sessions
+                    .iter()
+                    .find(|(id, _)| *id == state.store.active_workspace().id)
+                    .map(|(_, session)| session)
+                    .unwrap();
+                let dir = session.directory().lock_directory();
+                let properties = dir
+                    .db()
+                    .db_table(table)
+                    .unwrap()
+                    .get_row::<DocPropertiesRow>(doc_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(properties.primary_mode.as_deref(), Some(primary.as_str()));
+            }
+        }
+    }
 
     #[test]
     fn cold_desktop_mount_restores_preferences_and_uses_the_latest_system_theme() {

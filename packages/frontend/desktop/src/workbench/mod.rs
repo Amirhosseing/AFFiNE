@@ -75,6 +75,14 @@ pub struct DesktopShellView {
 
 impl DesktopShellView {
     pub fn new(state: DesktopAppState, cx: &mut Context<Self>) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let state = {
+            let mut state = state;
+            if let Some(width) = interaction::sidebar_width_preference::load() {
+                state.sidebar.set_width(width);
+            }
+            state
+        };
         Self {
             state,
             editor_host: DesktopEditorHost::new(),
@@ -382,6 +390,7 @@ impl Render for DesktopShellView {
             }
             _ => {}
         }
+        self.sidebar_rows.drag_rows = Default::default();
         self.update_sidebar_hover_availability(vp_w);
         let drawer_open = compact && self.state.sidebar.open;
         let sidebar_w = if self.state.sidebar.open && !compact {
@@ -594,7 +603,6 @@ impl Render for DesktopShellView {
                 cx,
             ));
         }
-        root = root.child(pointer_capture(self.resize.is_some(), cx));
 
         if inspector_floating && let Some(tab) = self.state.inspector_tab {
             root = root.child(
@@ -632,14 +640,22 @@ impl Render for DesktopShellView {
         }
 
         if self.state.sidebar.hover_floating {
-            root = root.child(self.render_floating_sidebar(
-                &active_route,
-                native_tabs_h + HEADER_HEIGHT,
-                vp_h,
-                palette,
-                cx,
-            ));
+            let top = native_tabs_h + HEADER_HEIGHT;
+            root = root
+                .child(self.render_floating_sidebar(&active_route, top, vp_h, palette, cx))
+                .child(resize_handle(
+                    ResizeTarget::FloatingSidebar,
+                    4.0 + self.state.sidebar.width,
+                    top,
+                    palette,
+                    cx,
+                ));
         }
+        root = root.child(pointer_capture(
+            self.resize.is_some(),
+            native_tabs_h + HEADER_HEIGHT,
+            cx,
+        ));
 
         if drawer_open {
             let sidebar = self.render_sidebar_panel(

@@ -58,11 +58,12 @@ impl DesktopShellView {
     fn move_sidebar_pointer(
         &mut self,
         event: &MouseMoveEvent,
+        top: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let position = event.position;
-        if position.x > px(52.0) {
+        if position.x > px(56.0) || position.y > px(top) {
             self.sidebar_prevent_hover = false;
         }
         let sidebar = &mut self.state.sidebar;
@@ -73,7 +74,7 @@ impl DesktopShellView {
         {
             sidebar.hover_floating = false;
             cx.notify();
-        } else if position.x <= px(6.0) && position.y >= px(52.0) {
+        } else if position.x <= px(6.0) && position.y >= px(top) {
             self.hover_sidebar(event, window, cx);
         }
     }
@@ -202,12 +203,79 @@ impl DesktopShellView {
         self.dismiss_modal(window, cx);
     }
 
+    fn move_organize_pointer(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.sidebar_rows.drag.as_mut() else {
+            return false;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.sidebar_rows.drag = None;
+            cx.notify();
+            return false;
+        }
+        if drag.canceled {
+            return true;
+        }
+        let was_active = drag.active;
+        if !drag.cross_threshold(event.position) {
+            return false;
+        }
+        let candidate = self.sidebar_rows.drag_rows.target_at(event.position);
+        if candidate != drag.target || !was_active {
+            drag.target = candidate.filter(|target| {
+                drag.belongs_to(&self.state.store)
+                    && self
+                        .state
+                        .store
+                        .can_drop_folder_row(&drag.source, target.placement())
+            });
+            cx.notify();
+        }
+        true
+    }
+
+    fn drop_organize_pointer(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.sidebar_rows.drag.take() else {
+            return false;
+        };
+        if !drag.active && !drag.canceled {
+            return false;
+        }
+        if !drag.canceled
+            && drag.belongs_to(&self.state.store)
+            && let Some(target) = self.sidebar_rows.drag_rows.target_at(event.position)
+        {
+            let placement = target.placement();
+            self.sync_editors(cx);
+            if self.state.store.drop_folder_row(&drag.source, placement) {
+                if let Some(folder) = placement.expanded_folder() {
+                    self.state
+                        .sidebar
+                        .expanded_folders
+                        .insert(folder.to_owned());
+                }
+                self.flush_persistence();
+            }
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn capture_modal_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key == "escape"
+            && let Some(drag) = self.sidebar_rows.drag.as_mut()
+        {
+            drag.canceled = true;
+            drag.target = None;
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if capture_trash_confirm_key(self, event, window, cx) {
             return;
         }
@@ -360,6 +428,7 @@ pub(super) fn close_tab_button(
 #[derive(Clone, Copy)]
 pub(super) enum ResizeTarget {
     Sidebar,
+    FloatingSidebar,
     Split(f32),
 }
 
@@ -371,10 +440,21 @@ pub(super) struct ResizeDrag {
 }
 
 impl ResizeDrag {
+    fn save(self, shell: &DesktopShellView) {
+        if matches!(
+            self.target,
+            ResizeTarget::Sidebar | ResizeTarget::FloatingSidebar
+        ) {
+            sidebar_width_preference::save(shell.state.sidebar.width);
+        }
+    }
+
     fn apply(self, position: f32, shell: &mut DesktopShellView) {
         let delta = position - self.pointer_x;
         match self.target {
-            ResizeTarget::Sidebar => shell.state.sidebar.set_width(self.start + delta),
+            ResizeTarget::Sidebar | ResizeTarget::FloatingSidebar => {
+                shell.state.sidebar.set_width(self.start + delta);
+            }
             ResizeTarget::Split(width) => shell
                 .state
                 .split
@@ -391,7 +471,7 @@ pub(super) fn resize_handle(
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement + use<> {
     let id = match target {
-        ResizeTarget::Sidebar => "desktop.sidebar.resize",
+        ResizeTarget::Sidebar | ResizeTarget::FloatingSidebar => "desktop.sidebar.resize",
         ResizeTarget::Split(_) => "desktop.split.resize",
     };
     div()
@@ -399,7 +479,11 @@ pub(super) fn resize_handle(
         .snapshot(id, Some("desktop.shell.root"))
         .absolute()
         .top(px(top))
-        .bottom(px(0.0))
+        .bottom(px(if matches!(target, ResizeTarget::FloatingSidebar) {
+            8.0
+        } else {
+            0.0
+        }))
         .left(px((x - 4.0).max(0.0)))
         .w(px(8.0))
         .occlude()
@@ -410,6 +494,7 @@ pub(super) fn resize_handle(
             cx.listener(move |this, event: &ui::MouseDownEvent, _, cx| {
                 let start = match target {
                     ResizeTarget::Sidebar => x,
+                    ResizeTarget::FloatingSidebar => this.state.sidebar.width,
                     ResizeTarget::Split(_) => this.state.split.split_ratio,
                 };
                 this.resize = Some(ResizeDrag {
@@ -425,26 +510,33 @@ pub(super) fn resize_handle(
 
 pub(super) fn pointer_capture(
     active: bool,
+    sidebar_top: f32,
     cx: &Context<DesktopShellView>,
 ) -> impl IntoElement + use<> {
-    let on_move = cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+    let on_move = cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
         if let Some(drag) = this.resize {
             if event.pressed_button == Some(MouseButton::Left) {
                 drag.apply(event.position.x.into(), this);
             } else {
                 this.resize = None;
+                drag.save(this);
             }
             cx.stop_propagation();
             cx.notify();
+        } else if this.move_organize_pointer(event, cx) {
+            cx.stop_propagation();
         } else {
-            this.move_sidebar_pointer(event, window, cx);
+            this.move_sidebar_pointer(event, sidebar_top, window, cx);
         }
     });
     let on_up = cx.listener(|this, event: &MouseUpEvent, _, cx| {
         if let Some(drag) = this.resize.take() {
             drag.apply(event.position.x.into(), this);
+            drag.save(this);
             cx.stop_propagation();
             cx.notify();
+        } else if this.drop_organize_pointer(event, cx) {
+            cx.stop_propagation();
         }
     });
     div()
@@ -481,4 +573,25 @@ pub(super) fn pointer_capture(
             )
             .absolute(),
         )
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) mod sidebar_width_preference {
+    use crate::wasm_entry::{web_local_storage_get, web_local_storage_set};
+
+    const KEY: &str = "affine.desktop.sidebarWidth";
+
+    pub(in crate::workbench) fn load() -> Option<f32> {
+        let width: f32 = web_local_storage_get(KEY)?.parse().ok()?;
+        width.is_finite().then_some(width)
+    }
+
+    pub(in crate::workbench) fn save(width: f32) {
+        web_local_storage_set(KEY, &width.to_string());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod sidebar_width_preference {
+    pub(super) fn save(_: f32) {}
 }

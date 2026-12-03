@@ -14,6 +14,7 @@ use std::{
 };
 
 use affine_store::workspace_db::FolderRow;
+use blocksuite_playground_doc::fractional_index::{generate_key_between, generate_n_keys_between};
 use serde::{Deserialize, Serialize};
 
 /// Hard depth limit when walking folder ancestor chains.
@@ -259,6 +260,135 @@ impl FolderForest {
         });
         out
     }
+}
+
+/// Place a folder or document link relative to a row in the organization tree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FolderDrop<'a> {
+    Before(&'a str),
+    After(&'a str),
+    Inside(&'a str),
+    Root,
+}
+
+impl<'a> FolderDrop<'a> {
+    pub fn expanded_folder(self) -> Option<&'a str> {
+        match self {
+            Self::Inside(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// Return the changed rows for a valid drop. A drop that keeps the current order can be empty.
+pub fn plan_folder_drop(
+    rows: &[FolderRow],
+    id: &str,
+    drop: FolderDrop<'_>,
+) -> Option<Vec<FolderRow>> {
+    let by_id: HashMap<&str, &FolderRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+    let source = *by_id.get(id)?;
+    if !matches!(source.folder_type.as_str(), "folder" | "doc") {
+        return None;
+    }
+    let (parent, anchor) = match drop {
+        FolderDrop::Before(target) | FolderDrop::After(target) => {
+            let row = by_id.get(target)?;
+            if id == target || !matches!(row.folder_type.as_str(), "folder" | "doc") {
+                return None;
+            }
+            (row.parent_id.as_deref(), Some(target))
+        }
+        FolderDrop::Inside(target) => (Some(target), None),
+        FolderDrop::Root => (None, None),
+    };
+    if parent.is_none() && source.folder_type != "folder" {
+        return None;
+    }
+    if let Some(parent) = parent {
+        let chain = resolve_folder_chain(parent, &by_id)?;
+        if chain.iter().any(|segment| segment.folder_id == id) || chain.len() >= MAX_FOLDER_DEPTH {
+            return None;
+        }
+        if source.folder_type == "folder" {
+            let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+            for row in rows {
+                if let Some(parent) = row.parent_id.as_deref() {
+                    children.entry(parent).or_default().push(&row.id);
+                }
+            }
+            let mut pending = vec![(id, chain.len() + 1)];
+            let mut seen = HashSet::new();
+            while let Some((node, depth)) = pending.pop() {
+                if depth > MAX_FOLDER_DEPTH || !seen.insert(node) {
+                    return None;
+                }
+                if let Some(nodes) = children.get(node) {
+                    pending.extend(nodes.iter().map(|node| (*node, depth + 1)));
+                }
+            }
+        }
+    }
+    let mut siblings: Vec<_> = rows
+        .iter()
+        .filter(|row| row.parent_id.as_deref() == parent && row.id != id)
+        .collect();
+    if source.folder_type == "doc"
+        && siblings
+            .iter()
+            .any(|row| row.folder_type == "doc" && row.data == source.data)
+    {
+        return None;
+    }
+    siblings.sort_unstable_by(|a, b| (&a.index, &a.id).cmp(&(&b.index, &b.id)));
+    let at = match anchor {
+        Some(anchor) => {
+            let at = siblings.iter().position(|row| row.id == anchor)?;
+            at + usize::from(matches!(drop, FolderDrop::After(_)))
+        }
+        None => siblings.len(),
+    };
+    let (before, after) = siblings.split_at(at);
+    let lower = before.last().map(|row| row.index.as_str());
+    let upper = after.first().map(|row| row.index.as_str());
+    let parent_id = parent.map(str::to_owned);
+    if let Some(tied) = lower.filter(|lower| Some(*lower) == upper) {
+        let start = before.partition_point(|row| row.index.as_str() < tied);
+        let end = after.partition_point(|row| row.index.as_str() == tied);
+        let lower = before[..start].last().map(|row| row.index.as_str());
+        let upper = after.get(end).map(|row| row.index.as_str());
+        let keys = generate_n_keys_between(lower, upper, at - start + end + 1).ok()?;
+        let ordered = before[start..]
+            .iter()
+            .copied()
+            .chain(std::iter::once(source))
+            .chain(after[..end].iter().copied());
+        return Some(
+            ordered
+                .zip(keys)
+                .filter(|(row, index)| row.index != *index || row.parent_id != parent_id)
+                .map(|(row, index)| FolderRow {
+                    index,
+                    parent_id: parent_id.clone(),
+                    ..row.clone()
+                })
+                .collect(),
+        );
+    }
+
+    let key = (&source.index, &source.id);
+    if source.parent_id == parent_id
+        && before.last().is_none_or(|row| (&row.index, &row.id) < key)
+        && after.first().is_none_or(|row| key < (&row.index, &row.id))
+    {
+        return Some(Vec::new());
+    }
+    let index = generate_key_between(lower, upper).ok()?;
+    Some(vec![FolderRow {
+        parent_id,
+        index,
+        ..source.clone()
+    }])
 }
 
 /// Revision-keyed cache avoiding redundant forest sanitization when `db$folders` has not changed.

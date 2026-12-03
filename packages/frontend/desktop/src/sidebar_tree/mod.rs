@@ -7,13 +7,16 @@ use ui_kit::{VirtualList, VirtualWindow};
 
 use crate::{
     DesktopPalette,
-    doc_store::{DesktopDocMeta, DesktopDocStore, SidebarFolderTree},
+    doc_store::{DesktopDocMeta, DesktopDocStore, FolderChild, SidebarFolderTree},
     sidebar::{SidebarSection, SidebarState},
     split_view::DesktopRoute,
     workbench::DesktopShellView,
 };
 
+mod drag;
 mod rows;
+pub(crate) use drag::SidebarDrag;
+use drag::{DragRows, drop_row};
 pub(crate) use rows::nav_row;
 use rows::render_row;
 
@@ -32,7 +35,8 @@ pub(crate) enum SidebarRow {
         depth: usize,
     },
     FolderDoc {
-        folder_id: String,
+        folder_id: Option<String>,
+        link_id: String,
         doc_id: String,
         depth: usize,
     },
@@ -73,6 +77,8 @@ pub struct SidebarRowIndex {
     viewport_height: f32,
     builds: u64,
     last_window: Option<VirtualWindow>,
+    pub(crate) drag: Option<SidebarDrag>,
+    pub(crate) drag_rows: DragRows,
 }
 
 impl SidebarRowIndex {
@@ -205,44 +211,39 @@ fn push_group_docs(rows: &mut Vec<SidebarRow>, group: &TreeGroup, docs: Vec<&Des
 }
 
 fn push_folder_rows(rows: &mut Vec<SidebarRow>, tree: &SidebarFolderTree, sidebar: &SidebarState) {
-    enum Visit<'a> {
-        Folder(&'a str, usize),
-        ChildrenDocs(&'a str, usize),
-    }
     let mut pending = Vec::new();
-    pending.extend(tree.roots().iter().rev().map(|id| Visit::Folder(id, 0)));
-    while let Some(visit) = pending.pop() {
-        match visit {
-            Visit::Folder(id, depth) => {
+    pending.extend(
+        tree.children(None)
+            .iter()
+            .rev()
+            .map(|child| (None, child, 0)),
+    );
+    while let Some((parent, child, depth)) = pending.pop() {
+        match child {
+            FolderChild::Folder(id) => {
                 rows.push(SidebarRow::Folder {
-                    id: id.to_owned(),
+                    id: id.clone(),
                     depth,
                 });
                 if sidebar.expanded_folders.contains(id) {
-                    let child_folders = tree.child_folders(id);
-                    if child_folders.is_empty() && tree.docs(id).is_empty() {
+                    let children = tree.children(Some(id));
+                    if children.is_empty() {
                         rows.push(SidebarRow::Empty("Empty", depth + 1));
                     }
-                    pending.push(Visit::ChildrenDocs(id, depth + 1));
                     pending.extend(
-                        child_folders
+                        children
                             .iter()
                             .rev()
-                            .map(|child| Visit::Folder(child, depth + 1)),
+                            .map(|child| (Some(id.as_str()), child, depth + 1)),
                     );
                 }
             }
-            Visit::ChildrenDocs(folder_id, depth) => {
-                rows.extend(
-                    tree.docs(folder_id)
-                        .iter()
-                        .map(|doc_id| SidebarRow::FolderDoc {
-                            folder_id: folder_id.to_owned(),
-                            doc_id: doc_id.clone(),
-                            depth,
-                        }),
-                );
-            }
+            FolderChild::Doc { link, doc } => rows.push(SidebarRow::FolderDoc {
+                folder_id: parent.map(str::to_owned),
+                link_id: link.clone(),
+                doc_id: doc.clone(),
+                depth,
+            }),
         }
     }
 }
@@ -258,6 +259,7 @@ pub(crate) fn render_tree_rows(
     cx: &mut Context<DesktopShellView>,
 ) -> ui::Div {
     index.sync(sidebar, store);
+    index.drag_rows = DragRows::default();
     index.viewport_height = viewport_height;
     sidebar.scroll_y = sidebar.scroll_y.clamp(0.0, index.max_scroll());
     let Some(list) = &index.list else {
@@ -277,15 +279,8 @@ pub(crate) fn render_tree_rows(
         col = col.child(div().w_full().h(px(window.leading_spacer - ROW_GAP)));
     }
     for row in &index.rows[window.visible_range.clone()] {
-        col = col.child(render_row(
-            row,
-            sidebar,
-            store,
-            &views,
-            active_route,
-            palette,
-            cx,
-        ));
+        let element = render_row(row, sidebar, store, &views, active_route, palette, cx);
+        col = col.child(drop_row(row, element, index, store, palette, cx));
     }
     if window.visible_range.end < index.rows.len() {
         col = col.child(div().w_full().h(px(window.trailing_spacer - ROW_GAP)));
@@ -386,14 +381,16 @@ mod tests {
         }
         let deepest = parent.expect("deepest folder");
         store.move_doc_to_folder("doc-arch", Some(&deepest));
-        let leaf = SidebarRow::FolderDoc {
-            folder_id: deepest.clone(),
-            doc_id: "doc-arch".into(),
-            depth: 6,
+        let leaf_is_mounted = |sidebar: &SidebarState| {
+            build_rows(sidebar, &store).iter().any(|row| {
+                matches!(row,
+                SidebarRow::FolderDoc { folder_id: Some(id), doc_id, depth: 6, .. }
+                    if id == &deepest && doc_id == "doc-arch")
+            })
         };
-        assert!(build_rows(&sidebar, &store).contains(&leaf));
+        assert!(leaf_is_mounted(&sidebar));
         sidebar.toggle_folder(&deepest);
-        assert!(!build_rows(&sidebar, &store).contains(&leaf));
+        assert!(!leaf_is_mounted(&sidebar));
     }
 
     #[test]

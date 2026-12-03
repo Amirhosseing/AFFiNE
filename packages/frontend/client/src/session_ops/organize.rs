@@ -1,7 +1,7 @@
 //! Page tags in `meta.pages`, and journal binding, favorites, and folder placement in the
 //! `db$docProperties` and `db$folders` workspace tables.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 
@@ -170,6 +170,57 @@ impl WorkspaceSession {
         self.push_db_table_update(WorkspaceDbTableName::Folders, diff, now_ms)
     }
 
+    /// Move a live folder row and queue all affected indices in one update.
+    pub fn move_folder_row(
+        &mut self,
+        id: &str,
+        drop: crate::organize::FolderDrop<'_>,
+        now_ms: i64,
+    ) -> ClientResult<Option<Vec<FolderRow>>> {
+        let table = WorkspaceDbTableName::Folders;
+        let (changed, diff) = {
+            let mut dir = self.directory.lock_directory();
+            let db = dir.db_mut();
+            let Some(folders) = db.db_table(table) else {
+                return Ok(None);
+            };
+            let rows = folders.list_rows::<FolderRow>()?;
+            let Some(changed) = crate::organize::plan_folder_drop(&rows, id, drop) else {
+                return Ok(None);
+            };
+            if changed.is_empty() {
+                return Ok(Some(changed));
+            }
+            let originals: HashMap<_, _> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
+            let patches: Vec<_> = changed
+                .iter()
+                .filter_map(|row| {
+                    let previous = originals.get(row.id.as_str())?;
+                    let mut fields = Vec::new();
+                    if row.parent_id != previous.parent_id {
+                        fields.push((
+                            "parentId",
+                            Some(row.parent_id.as_deref().map_or(Value::Null, Value::from)),
+                        ));
+                    }
+                    if row.index != previous.index {
+                        fields.push(("index", Some(Value::from(row.index.as_str()))));
+                    }
+                    Some((row.id.as_str(), fields))
+                })
+                .collect();
+            let diff = db.patch_db_rows_fields(
+                table,
+                patches.iter().map(|(id, fields)| (*id, fields.as_slice())),
+            )?;
+            (changed, diff)
+        };
+        if let Some(diff) = diff {
+            self.push_db_table_update(table, diff, now_ms)?;
+        }
+        Ok(Some(changed))
+    }
+
     /// Persist a document's favorite flag in `db$docProperties` (`custom_fields["favorite"]`)
     /// while preserving all existing properties on that row, and queue for sync/WAL.
     pub fn set_doc_favorite(
@@ -319,6 +370,203 @@ mod tests {
             assert!(matches!(stamp.proof, RowProof::Pushed(_)));
             assert!(!set(&mut session, id, value, 1_030).unwrap());
             assert_eq!(session.pending_persist_count(), 0);
+        }
+    }
+
+    #[cfg(feature = "cloud-sync")]
+    #[test]
+    fn folder_drop_stamps_changes_skips_noops_and_restores_order_from_updates() {
+        use affine_store::workspace_db::WorkspaceDb;
+
+        use crate::{HostKind, organize::FolderDrop, session_ops::RowProof};
+
+        let mut session = WorkspaceSession::new(
+            "workspace",
+            "user",
+            42,
+            HostKind::Native,
+            "server",
+            "https://example.com",
+            1_000,
+        )
+        .unwrap();
+        let table = WorkspaceDbTableName::Folders;
+        for mut row in [
+            row("first", None, "folder"),
+            row("second", None, "folder"),
+            row("child", Some("first"), "folder"),
+            row("link", Some("first"), "doc"),
+            row("existing", Some("second"), "folder"),
+        ] {
+            row.index = match row.id.as_str() {
+                "second" | "link" => "a1",
+                _ => "a0",
+            }
+            .into();
+            session.upsert_folder_row(&row, 1_010).unwrap();
+        }
+        let dir = session.directory().lock_directory();
+        let base = dir
+            .db()
+            .db_table(table)
+            .unwrap()
+            .encode_update_v1()
+            .unwrap();
+        drop(dir);
+        session.drain_stamped_persist_updates();
+
+        for drop in [
+            FolderDrop::Inside("first"),
+            FolderDrop::Inside("child"),
+            FolderDrop::Before("child"),
+        ] {
+            assert!(
+                session
+                    .move_folder_row("first", drop, 1_020)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for drop in [
+            FolderDrop::Root,
+            FolderDrop::Before("second"),
+            FolderDrop::After("second"),
+        ] {
+            assert!(
+                session
+                    .move_folder_row("link", drop, 1_020)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(session.pending_persist_count(), 0);
+
+        let mut reopened = WorkspaceDb::new("workspace", "user", 43);
+        reopened.load_db_table(table, &base).unwrap();
+        for (id, drop, parent) in [
+            ("link", FolderDrop::Inside("second"), Some("second")),
+            ("link", FolderDrop::Before("existing"), Some("second")),
+            ("link", FolderDrop::After("existing"), Some("second")),
+            ("child", FolderDrop::Root, None),
+        ] {
+            let changed = session.move_folder_row(id, drop, 1_030).unwrap().unwrap();
+            let [result] = changed.as_slice() else {
+                panic!("Expected one changed row, got {}", changed.len());
+            };
+            assert_eq!(result.parent_id.as_deref(), parent);
+            let updates = session.drain_stamped_persist_updates();
+            let [(update, stamp)] = updates.as_slice() else {
+                panic!("Expected one folder update, got {}", updates.len());
+            };
+            assert_eq!(update.doc_id, table.local_doc_id());
+            assert!(matches!(stamp.proof, RowProof::Pushed(_)));
+            reopened.load_db_table(table, &update.update).unwrap();
+            let folders = reopened.db_table(table).unwrap();
+            let stored: FolderRow = folders.get_row(id).unwrap().unwrap();
+            let existing: FolderRow = folders.get_row("existing").unwrap().unwrap();
+            assert_eq!(&stored, result);
+            match drop {
+                FolderDrop::Before(_) => assert!(stored.index < existing.index),
+                FolderDrop::Inside(_) | FolderDrop::After(_) => {
+                    assert!(stored.index > existing.index)
+                }
+                FolderDrop::Root => assert!(stored.parent_id.is_none()),
+            }
+            assert_eq!(
+                session.move_folder_row(id, drop, 1_040).unwrap(),
+                Some(Vec::new())
+            );
+            assert_eq!(session.pending_persist_count(), 0);
+        }
+    }
+
+    #[cfg(feature = "cloud-sync")]
+    #[test]
+    fn offline_sibling_ties_emit_one_proven_update_and_keep_outer_rows_and_fields() {
+        use affine_store::workspace_db::WorkspaceDb;
+        use blocksuite_playground_doc::fractional_index::generate_key_between;
+
+        use crate::{
+            HostKind,
+            organize::{FolderDrop, plan_folder_drop},
+            session_ops::RowProof,
+        };
+
+        let table = WorkspaceDbTableName::Folders;
+        for drop in [FolderDrop::After("A"), FolderDrop::Before("B")] {
+            let mut session = WorkspaceSession::new(
+                "workspace",
+                "user",
+                42,
+                HostKind::Native,
+                "server",
+                "https://example.com",
+                1_000,
+            )
+            .unwrap();
+            let update_for = |client, id| {
+                let mut db = WorkspaceDb::new("workspace", "user", client);
+                let mut folder = row(id, None, "folder");
+                folder.index = generate_key_between(Some("a0"), None).unwrap();
+                assert_eq!(folder.index, "a1");
+                let mut data = serde_json::to_value(folder).unwrap();
+                data["extra"] = json!(id);
+                db.upsert_db_row(table, &data).unwrap()
+            };
+            let offline = [update_for(43, "A"), update_for(44, "B")];
+            for (id, index) in [("left", "a0"), ("right", "a2"), ("C", "a3")] {
+                session
+                    .upsert_folder_row(
+                        &FolderRow {
+                            index: index.into(),
+                            ..row(id, None, "folder")
+                        },
+                        1_010,
+                    )
+                    .unwrap();
+            }
+            let base = {
+                let mut dir = session.directory().lock_directory();
+                let db = dir.db_mut();
+                for frame in &offline {
+                    db.load_db_table(table, frame).unwrap();
+                }
+                let table = db.db_table(table).unwrap();
+                let rows = table.list_rows::<FolderRow>().unwrap();
+                assert!(plan_folder_drop(&rows, "C", drop).is_some());
+                table.encode_update_v1().unwrap()
+            };
+            session.drain_stamped_persist_updates();
+            let changed = session.move_folder_row("C", drop, 1_020).unwrap().unwrap();
+            assert!(
+                changed
+                    .iter()
+                    .all(|row| ["A", "B", "C"].contains(&row.id.as_str()))
+            );
+            let writes = session.drain_stamped_persist_updates();
+            let [(update, stamp)] = writes.as_slice() else {
+                panic!("Expected one folder update, got {}", writes.len());
+            };
+            assert_eq!(update.doc_id, table.local_doc_id());
+            assert!(matches!(stamp.proof, RowProof::Pushed(_)));
+            let mut peer = WorkspaceDb::new("workspace", "user", 45);
+            peer.load_db_table(table, &base).unwrap();
+            peer.load_db_table(table, &update.update).unwrap();
+            let dir = session.directory().lock_directory();
+            for db in [dir.db(), &peer] {
+                let folders = db.db_table(table).unwrap();
+                let mut rows = folders.list_rows::<FolderRow>().unwrap();
+                rows.sort_unstable_by(|a, b| (&a.index, &a.id).cmp(&(&b.index, &b.id)));
+                let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+                assert_eq!(ids, ["left", "A", "C", "B", "right"]);
+                assert!(rows.windows(2).all(|pair| pair[0].index < pair[1].index));
+                assert_eq!(rows[0].index, "a0");
+                assert_eq!(rows[4].index, "a2");
+                for id in ["A", "B"] {
+                    let stored = folders.get_row::<Value>(id).unwrap().unwrap();
+                    assert_eq!(stored["extra"], id);
+                }
+            }
         }
     }
 

@@ -288,10 +288,17 @@ impl WorkspaceDb {
         primary_key: &str,
         patches: &[(&str, Option<JsonValue>)],
     ) -> StoreResult<Option<Vec<u8>>> {
+        self.patch_db_rows_fields(table, [(primary_key, patches)])
+    }
+
+    /// Patch existing rows in one table transaction and record its update.
+    pub fn patch_db_rows_fields<'a>(
+        &mut self,
+        table: WorkspaceDbTableName,
+        rows: impl IntoIterator<Item = (&'a str, &'a [(&'a str, Option<JsonValue>)])>,
+    ) -> StoreResult<Option<Vec<u8>>> {
         let doc_id = table.local_doc_id();
-        let diff = self
-            .db_table_mut(table)
-            .patch_row_fields(primary_key, patches)?;
+        let diff = self.db_table_mut(table).patch_rows_fields(rows)?;
         if let Some(ref bytes) = diff {
             self.record_update(doc_id, bytes.clone());
         }

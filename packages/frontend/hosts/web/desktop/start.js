@@ -216,6 +216,12 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     setRoute(workspaceId, docId) {
       if (!env.location || !env.history) return;
       const url = new URL(env.location.href);
+      if (
+        url.searchParams.get('workspace') !== workspaceId ||
+        url.searchParams.get('doc') !== (docId ?? null)
+      ) {
+        url.searchParams.delete('mode');
+      }
       url.searchParams.set('workspace', workspaceId);
       if (docId) url.searchParams.set('doc', docId);
       else url.searchParams.delete('doc');
@@ -251,7 +257,9 @@ function desktopHost(env, params, media) {
   };
   const theme = read(THEME_KEY);
   const queryTheme = params.get('theme');
+  const mode = params.get('mode');
   return {
+    initialDocMode: mode === 'page' || mode === 'edgeless' ? mode : undefined,
     defaultDocMode: read(DOC_MODE_KEY) === 'edgeless' ? 'edgeless' : 'page',
     themePreference: ['light', 'dark', 'system'].includes(theme)
       ? theme

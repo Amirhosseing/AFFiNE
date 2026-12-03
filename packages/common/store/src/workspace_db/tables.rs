@@ -436,31 +436,43 @@ impl YjsTableDoc {
         primary_key: &str,
         patches: &[(&str, Option<JsonValue>)],
     ) -> StoreResult<Option<Vec<u8>>> {
-        let Ok(map) = self.doc.get_map(primary_key) else {
-            return Ok(None);
-        };
-        if is_map_deleted(&map) {
+        self.patch_rows_fields([(primary_key, patches)])
+    }
+
+    pub(super) fn patch_rows_fields<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = (&'a str, &'a [(&'a str, Option<JsonValue>)])>,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter_map(|(key, patches)| {
+                let map = self.doc.get_map(key).ok()?;
+                (!is_map_deleted(&map)).then_some((map, patches))
+            })
+            .collect();
+        if rows.is_empty() {
             return Ok(None);
         }
-
         let key_field = self.key_field;
         self.capture_local_mutation(|doc| {
             let mut mutated = false;
             doc.transact_mut(None, |tx| {
-                let mut mw = tx.map(&map)?;
-                for (field, value) in patches {
-                    if *field == key_field || *field == DELETED_FLAG_KEY {
-                        continue;
-                    }
-                    match value {
-                        Some(val) => {
-                            mw.insert((*field).to_string(), Value::Any(json_to_any(val)))?;
-                            mutated = true;
+                for (map, patches) in rows {
+                    let mut mw = tx.map(&map)?;
+                    for (field, value) in patches {
+                        if *field == key_field || *field == DELETED_FLAG_KEY {
+                            continue;
                         }
-                        None => {
-                            if mw.get(field).is_some() {
-                                mw.remove(field);
+                        match value {
+                            Some(val) => {
+                                mw.insert((*field).to_string(), Value::Any(json_to_any(val)))?;
                                 mutated = true;
+                            }
+                            None => {
+                                if mw.get(field).is_some() {
+                                    mw.remove(field);
+                                    mutated = true;
+                                }
                             }
                         }
                     }

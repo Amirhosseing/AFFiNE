@@ -449,3 +449,312 @@ fn workbench_shortcuts_and_sidebar_use_the_selected_default_mode() {
         });
     }
 }
+
+#[test]
+fn floating_sidebar_resizes_and_recovers_hover_after_vertical_exit() {
+    let app = Workbench::new(1280, 800);
+    app.key("ctrl-/");
+    let top = super::topbar::APP_TABS_HEIGHT + super::topbar::HEADER_HEIGHT;
+    let move_to = |x, y, pressed_button| {
+        app.window
+            .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button,
+                modifiers: Modifiers::default(),
+            }));
+        app.window.request_frame();
+    };
+    move_to(2.0, top - 1.0, None);
+    app.shell(|view, _, _| assert!(!view.state.sidebar.hover_floating));
+    move_to(2.0, top + 1.0, None);
+    app.shell(|view, _, _| assert!(view.state.sidebar.hover_floating));
+    let handle = app.bounds("desktop.sidebar.resize").center();
+    app.down(handle);
+    move_to(800.0, handle.y.into(), Some(MouseButton::Left));
+    app.shell(|view, _, _| {
+        assert!(view.state.sidebar.hover_floating);
+        assert_eq!(view.state.sidebar.width, SidebarState::MAX_WIDTH);
+    });
+    move_to(4.0, handle.y.into(), Some(MouseButton::Left));
+    app.up(point(px(4.0), handle.y));
+    app.shell(|view, _, _| {
+        assert!(view.state.sidebar.hover_floating);
+        assert_eq!(view.state.sidebar.width, SidebarState::MIN_WIDTH);
+    });
+    move_to(800.0, handle.y.into(), None);
+    app.shell(|view, _, _| assert!(!view.state.sidebar.hover_floating));
+}
+
+#[test]
+fn organize_drag_resolves_drop_position_and_escape_cancels() {
+    let app = Workbench::new(1280, 800);
+    let (a, b, c) = app.shell(|view, _, cx| {
+        let state = &mut view.state;
+        state.store.folder_rows.clear();
+        state.store.folders_changed();
+        let a = state.store.create_folder("Alpha", None);
+        let b = state.store.create_folder("Beta", None);
+        let c = state.store.create_folder("Gamma", Some(b.clone()));
+        state.sidebar.expanded_folders.insert(a.clone());
+        state.sidebar.expanded_folders.insert(b.clone());
+        state.store.move_doc_to_folder("doc-arch", Some(&a));
+        cx.notify();
+        (a, b, c)
+    });
+    app.window.request_frame();
+    let drag = |from: &str, to: Point<Pixels>, cancel| {
+        app.down(app.bounds(from).center());
+        app.window
+            .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: to,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }));
+        app.window.request_frame();
+        if cancel {
+            app.key("escape");
+        }
+        app.up(to);
+    };
+    let alpha = format!("desktop.sidebar.folder.{a}");
+    let beta = format!("desktop.sidebar.folder.{b}");
+    let gamma = format!("desktop.sidebar.folder.{c}");
+    let link = format!("desktop.sidebar.fdoc.{a}.doc-arch");
+    drag(&link, app.bounds(&beta).center(), true);
+    app.shell(|view, _, _| assert_eq!(view.state.store.docs_in_folder(&a)[0].id, "doc-arch"));
+    drag(&link, app.bounds(&beta).center(), false);
+    app.shell(|view, _, _| {
+        assert!(view.state.store.docs_in_folder(&a).is_empty());
+        assert_eq!(view.state.store.docs_in_folder(&b)[0].id, "doc-arch");
+    });
+    drag(&beta, app.bounds(&gamma).center(), false);
+    app.shell(|view, _, _| {
+        assert_eq!(
+            view.state
+                .store
+                .folder_rows
+                .iter()
+                .find(|r| r.id == b)
+                .unwrap()
+                .parent_id,
+            None
+        )
+    });
+    for (fraction, before) in [(0.1, true), (0.9, false)] {
+        let bounds = app.bounds(&alpha);
+        drag(
+            &beta,
+            point(
+                bounds.center().x,
+                bounds.top() + bounds.size.height * fraction,
+            ),
+            false,
+        );
+        assert_eq!(app.bounds(&beta).top() < app.bounds(&alpha).top(), before);
+    }
+    let root = app.bounds("desktop.sidebar.sec.folders").center();
+    drag(&format!("desktop.sidebar.fdoc.{b}.doc-arch"), root, false);
+    app.shell(|view, _, _| {
+        assert_eq!(view.state.store.docs_in_folder(&b)[0].id, "doc-arch");
+    });
+    drag(&gamma, root, false);
+    app.shell(|view, _, _| {
+        let moved = view
+            .state
+            .store
+            .folder_rows
+            .iter()
+            .find(|row| row.id == c)
+            .unwrap();
+        assert!(moved.parent_id.is_none());
+    });
+}
+
+#[test]
+fn local_workspace_reopens_organize_after_cross_folder_drop() {
+    use std::rc::Rc;
+
+    use affine_client::organize::FolderDrop;
+
+    use super::peek_lifecycle_tests::MemoryStore;
+
+    let disk = Rc::new(MemoryStore::default());
+    let now = 1_764_400_000_000;
+    let date = "2026-12-02";
+    let open =
+        || DesktopAppState::open_local(&disk.0.borrow(), ThemeMode::Light, date, now).unwrap();
+    let (state, sessions) = open();
+    let (_, app, handle, window) = crate::editor_host::tests::open_test_shell(state, 1280, 800);
+    let app = Workbench {
+        app,
+        handle,
+        window,
+    };
+    let (left, right, link, anchor) = app.shell(|shell, _, cx| {
+        shell.bind_local_workspaces(sessions, disk.clone(), now, cx);
+        let store = &mut shell.state.store;
+        let left = store.create_folder("Left", None);
+        let right = store.create_folder("Right", None);
+        let anchor = store.create_folder("Anchor", Some(right.clone()));
+        store.move_doc_to_folder("doc-sync", Some(&left));
+        let link = store
+            .folder_rows
+            .iter()
+            .find(|row| row.parent_id.as_deref() == Some(&left) && row.data == "doc-sync")
+            .unwrap()
+            .id
+            .clone();
+        assert!(store.drop_folder_row(&link, FolderDrop::Before(&anchor)));
+        shell.flush_persistence();
+        (left, right, link, anchor)
+    });
+
+    let (restored, _) = open();
+    assert!(restored.store.docs_in_folder(&left).is_empty());
+    assert_eq!(restored.store.docs_in_folder(&right)[0].id, "doc-sync");
+    let rows = &restored.store.folder_rows;
+    let moved = rows.iter().find(|row| row.id == link).unwrap();
+    let anchor = rows.iter().find(|row| row.id == anchor).unwrap();
+    assert_eq!(moved.parent_id.as_deref(), Some(right.as_str()));
+    assert!(moved.index < anchor.index);
+}
+
+#[tokio::test]
+async fn tied_organize_drop_shows_insertion_and_reopens_in_local_workspace_and_sqlite() {
+    use std::rc::Rc;
+
+    use affine_client::{SqliteWorkspaceStore, organize::FolderDrop};
+    use affine_store::workspace_db::{FolderRow, WorkspaceDb, WorkspaceDbTableName};
+
+    use super::{LocalDocStore, peek_lifecycle_tests::MemoryStore};
+
+    let now = 1_764_400_000_000;
+    let date = "2026-12-02";
+    let table = WorkspaceDbTableName::Folders;
+    let folders = table.local_doc_id();
+    let assert_order = |store: &crate::DesktopDocStore, ordered: [&str; 3], strict| {
+        let mut rows: Vec<_> = store
+            .folder_rows
+            .iter()
+            .filter(|row| ordered.contains(&row.id.as_str()))
+            .collect();
+        rows.sort_unstable_by(|a, b| (&a.index, &a.id).cmp(&(&b.index, &b.id)));
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ordered
+        );
+        if strict {
+            assert!(rows.windows(2).all(|pair| pair[0].index < pair[1].index));
+        } else {
+            assert_eq!((&*rows[1].index, &*rows[2].index), ("a1", "a1"));
+        }
+    };
+
+    for (anchor, fraction, placement) in [
+        ("A", 0.9, FolderDrop::After("A")),
+        ("B", 0.1, FolderDrop::Before("B")),
+    ] {
+        let disk = Rc::new(MemoryStore::default());
+        let open =
+            || DesktopAppState::open_local(&disk.0.borrow(), ThemeMode::Light, date, now).unwrap();
+        let (state, sessions) = open();
+        let workspace = state.store.active_workspace().id.clone();
+        let (_, app, handle, _) = crate::editor_host::tests::open_test_shell(state, 1280, 800);
+        app.update(|cx| {
+            handle
+                .update(cx, |shell, _, cx| {
+                    shell.bind_local_workspaces(sessions, disk.clone(), now, cx);
+                    shell.flush_persistence();
+                })
+                .unwrap();
+        });
+        for (client, id, index) in [(98, "C", "a0"), (99, "A", "a1"), (100, "B", "a1")] {
+            let mut offline = WorkspaceDb::new(&workspace, "user", client);
+            let frame = offline
+                .upsert_db_row(
+                    table,
+                    &FolderRow {
+                        id: id.into(),
+                        parent_id: None,
+                        data: id.into(),
+                        folder_type: "folder".into(),
+                        index: index.into(),
+                    },
+                )
+                .unwrap();
+            disk.push_update(&workspace, &folders, frame);
+        }
+
+        let (state, sessions) = open();
+        let (_, app, handle, window) = crate::editor_host::tests::open_test_shell(state, 1280, 800);
+        let app = Workbench {
+            app,
+            handle,
+            window,
+        };
+        app.shell(|shell, _, cx| {
+            shell.bind_local_workspaces(sessions, disk.clone(), now + 1, cx);
+            assert_order(&shell.state.store, ["C", "A", "B"], false);
+        });
+        app.window.request_frame();
+        let a = app.bounds("desktop.sidebar.folder.A");
+        let b = app.bounds("desktop.sidebar.folder.B");
+        assert!(a.top() < b.top());
+        let target = app.bounds(&format!("desktop.sidebar.folder.{anchor}"));
+        let to = point(
+            target.center().x,
+            target.top() + target.size.height * fraction,
+        );
+        app.down(app.bounds("desktop.sidebar.folder.C").center());
+        app.window
+            .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position: to,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }));
+        app.window.request_frame();
+        app.shell(|shell, _, _| {
+            assert_eq!(
+                shell
+                    .sidebar_rows
+                    .drag
+                    .as_ref()
+                    .and_then(|drag| drag.target.as_ref())
+                    .map(|target| target.placement()),
+                Some(placement)
+            );
+        });
+        app.up(to);
+        app.shell(|shell, _, _| {
+            assert_order(&shell.state.store, ["A", "C", "B"], true);
+            shell.flush_persistence();
+        });
+
+        let (reopened, _) = open();
+        assert_order(&reopened.store, ["A", "C", "B"], true);
+
+        let dir = std::env::temp_dir().join(format!(
+            "affine-tied-organize-{}-{anchor}",
+            std::process::id()
+        ));
+        let sqlite = SqliteWorkspaceStore::open(&dir, "workspace", "local", &workspace)
+            .await
+            .unwrap();
+        let documents = disk.0.borrow()[&workspace].clone();
+        for doc_id in [&workspace, &folders] {
+            for frame in &documents[doc_id] {
+                sqlite
+                    .storage()
+                    .push_update(doc_id, frame, now + 2)
+                    .await
+                    .unwrap();
+            }
+        }
+        let path = sqlite.storage().path().to_owned();
+        sqlite.close().await;
+        let (reopened, _) = crate::sqlite_loader::open_sqlite_workspace(path).unwrap();
+        assert_order(&reopened, ["A", "C", "B"], true);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

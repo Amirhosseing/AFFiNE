@@ -13,6 +13,7 @@ use ui_tokens::icons;
 
 use super::{
     DesktopPalette, DesktopShellView, DocTarget, SPLIT_BREAKPOINT, button, button_with_hover,
+    doc_link::{ShareUrlBase, build_share_doc_url},
     glyph, icon_button,
 };
 
@@ -36,7 +37,10 @@ enum OverlayKind {
     },
     Trash,
     Info,
-    Share,
+    Share {
+        choices: bool,
+        copied: bool,
+    },
 }
 
 impl HeaderOverlay {
@@ -61,7 +65,10 @@ impl HeaderOverlay {
     pub(super) fn share(target: DocTarget) -> Self {
         Self {
             target,
-            kind: OverlayKind::Share,
+            kind: OverlayKind::Share {
+                choices: false,
+                copied: false,
+            },
         }
     }
 }
@@ -187,7 +194,7 @@ fn run_menu_action(
             if shell.state.web_chrome {
                 shell.save_local_workspaces();
                 crate::wasm_entry::open_document_tab(
-                    &web_document_query(target),
+                    &build_share_doc_url(ShareUrlBase::Web(""), target, None),
                     "_blank",
                     "noopener",
                 );
@@ -440,7 +447,7 @@ pub(in crate::workbench) fn render_header_overlay(
     let (title, max_width) = match overlay.kind {
         OverlayKind::Trash => ("Move to Trash?", 480.0),
         OverlayKind::Info => ("Page information", 504.0),
-        OverlayKind::Share => ("Share", 480.0),
+        OverlayKind::Share { .. } => ("Share", 480.0),
         OverlayKind::Menu { .. } => return None,
     };
     let heading = div()
@@ -575,23 +582,91 @@ pub(in crate::workbench) fn render_header_overlay(
             details.style().overflow.y = Some(ui::Overflow::Scroll);
             card = card.child(details);
         }
-        OverlayKind::Share => {
-            let link = document_link(shell, target);
-            card = card.child(div().truncate().child(name)).child(
+        OverlayKind::Share { choices, copied } => {
+            let default = (mode == DocViewMode::Edgeless).then_some(mode);
+            let origin = if shell.state.web_chrome {
+                playground::default_block_link_origin()
+            } else {
+                shell
+                    .editor_host
+                    .workspace_origins
+                    .get(&target.workspace)
+                    .cloned()
+                    .unwrap_or_else(playground::default_block_link_origin)
+            };
+            let base = if shell.state.web_chrome {
+                ShareUrlBase::Web(&origin)
+            } else {
+                ShareUrlBase::Native(&origin)
+            };
+            let copy = |id, label, mode| {
+                let link = build_share_doc_url(base, target, mode);
                 button(
-                    "desktop.header.share.copy",
+                    id,
                     false,
                     palette,
-                    cx.listener(move |shell, _, window, cx| {
+                    cx.listener(move |shell, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
-                        shell.close_header_overlay(window, cx);
+                        if let Some(overlay) = &mut shell.header_overlay {
+                            overlay.kind = OverlayKind::Share {
+                                choices: false,
+                                copied: true,
+                            };
+                        }
+                        cx.notify();
                     }),
                 )
                 .px(px(12.0))
                 .text_size(px(14.0))
-                .text_color(palette.accent)
-                .child("Copy link"),
-            );
+                .child(label)
+            };
+            card = card
+                .child(div().truncate().child(name))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.0))
+                        .child(
+                            copy(
+                                "desktop.header.share.copy",
+                                if copied { "Link copied" } else { "Copy link" },
+                                default,
+                            )
+                            .flex_1()
+                            .text_color(palette.accent),
+                        )
+                        .child(icon_button(
+                            "desktop.header.share.modes",
+                            crate::CHEVRON_DOWN_SVG,
+                            false,
+                            palette,
+                            cx.listener(move |shell, _, _, cx| {
+                                if let Some(overlay) = &mut shell.header_overlay {
+                                    overlay.kind = OverlayKind::Share {
+                                        choices: !choices,
+                                        copied: false,
+                                    };
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .children(choices.then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(copy(
+                            "desktop.header.share.page",
+                            "Copy Page link",
+                            Some(DocViewMode::Page),
+                        ))
+                        .child(copy(
+                            "desktop.header.share.edgeless",
+                            "Copy Edgeless link",
+                            Some(DocViewMode::Edgeless),
+                        ))
+                }));
         }
         OverlayKind::Menu { .. } => return None,
     }
@@ -675,49 +750,98 @@ fn info_width_row(
         .child(picker)
 }
 
-fn encode_link_component(value: &str) -> String {
-    use std::fmt::Write;
-    let mut result = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            result.push(char::from(byte));
-        } else {
-            let _ = write!(result, "%{byte:02X}");
-        }
-    }
-    result
-}
-
-fn web_document_query(target: &DocTarget) -> String {
-    format!(
-        "?workspace={}&doc={}",
-        encode_link_component(&target.workspace),
-        encode_link_component(&target.doc)
-    )
-}
-
-fn document_link(shell: &DesktopShellView, target: &DocTarget) -> String {
-    let origin = shell
-        .editor_host
-        .workspace_origins
-        .get(&target.workspace)
-        .cloned()
-        .unwrap_or_else(playground::default_block_link_origin);
-    if shell.state.web_chrome {
-        format!("{origin}/desktop/{}", web_document_query(target))
-    } else {
-        let workspace = encode_link_component(&target.workspace);
-        let doc = encode_link_component(&target.doc);
-        format!("{origin}/workspace/{workspace}/{doc}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use ui_tokens::ThemeMode;
 
     use super::*;
     use crate::{DesktopAppState, editor_host::tests::open_test_shell, palette_for};
+
+    #[test]
+    fn share_dialog_copies_default_and_explicit_modes_on_both_hosts() {
+        for web in [false, true] {
+            for current in [DocViewMode::Page, DocViewMode::Edgeless] {
+                let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                state.web_chrome = web;
+                state.split.active_mut().set_mode(current);
+                let (_, app, handle, window) = open_test_shell(state, 1280, 800);
+                let base = app.update(|app| {
+                    handle
+                        .update(app, |shell, window, cx| {
+                            let pane = shell.state.split.active();
+                            let target = DocTarget {
+                                doc: pane.active_route().doc_id().unwrap().to_owned(),
+                                workspace: shell.state.store.active_workspace().id.clone(),
+                                pane: pane.id,
+                                tab: pane.active_tab().id,
+                            };
+                            let base = if web {
+                                format!(
+                                    "https://app.affine.pro/desktop/?workspace={}&doc={}",
+                                    target.workspace, target.doc
+                                )
+                            } else {
+                                format!(
+                                    "https://app.affine.pro/workspace/{}/{}",
+                                    target.workspace, target.doc
+                                )
+                            };
+                            shell.show_header_overlay(HeaderOverlay::share(target), window, cx);
+                            base
+                        })
+                        .unwrap()
+                });
+                window.request_frame();
+                let click = |id: &str| {
+                    let position = app.update(|app| {
+                        handle
+                            .update(app, |_, window, _| {
+                                let bounds = window.frame_snapshot().elements[id].bounds;
+                                ui::point(
+                                    px(bounds.x + bounds.width / 2.0),
+                                    px(bounds.y + bounds.height / 2.0),
+                                )
+                            })
+                            .unwrap()
+                    });
+                    window.simulate_click(position);
+                    window.request_frame();
+                };
+                let default = (current == DocViewMode::Edgeless).then_some("edgeless");
+                for (action, mode) in [
+                    ("copy", default),
+                    ("page", Some("page")),
+                    ("edgeless", Some("edgeless")),
+                ] {
+                    if action != "copy" {
+                        click("desktop.header.share.modes");
+                    }
+                    click(&format!("desktop.header.share.{action}"));
+                    let query = mode.map_or(String::new(), |mode| {
+                        let separator = if web { '&' } else { '?' };
+                        format!("{separator}mode={mode}")
+                    });
+                    app.update(|app| {
+                        assert_eq!(
+                            app.read_from_clipboard().and_then(|item| item.text()),
+                            Some(format!("{base}{query}"))
+                        );
+                        handle
+                            .update(app, |shell, _, _| {
+                                assert!(matches!(
+                                    shell.header_overlay.as_ref().unwrap().kind,
+                                    OverlayKind::Share {
+                                        choices: false,
+                                        copied: true
+                                    }
+                                ));
+                            })
+                            .unwrap();
+                    });
+                }
+            }
+        }
+    }
 
     #[test]
     fn trashed_documents_cannot_open_an_existing_header_menu() {
