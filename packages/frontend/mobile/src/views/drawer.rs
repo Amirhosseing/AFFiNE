@@ -8,6 +8,7 @@ use ui::{
     StatefulInteractiveElement, Styled, div, px, svg,
 };
 use ui_kit::LogicalStyled;
+use ui_tokens::icons;
 
 use crate::{
     state::{MobileAppState, MobileSheet},
@@ -15,9 +16,7 @@ use crate::{
 };
 
 use super::{
-    A11yBoundsMap, CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, CLOSE_ICON_SVG, MobileFlexExt,
-    MobilePalette, MobileShellView, PLUS_ICON_SVG, SEARCH_ICON_SVG, STAR_ICON_SVG,
-    a11y_bounds_probe, row_dir,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe, row_dir,
 };
 
 /// Format the localized sync status badge label and indicator color.
@@ -117,11 +116,11 @@ pub(super) fn render_workspace_drawer(
         .child(
             svg()
                 .data(if is_tablet {
-                    CLOSE_ICON_SVG
+                    icons::CLOSE.svg.as_bytes()
                 } else if dir.is_rtl() {
-                    CHEVRON_RIGHT_SVG
+                    icons::ARROW_RIGHT_SMALL.svg.as_bytes()
                 } else {
-                    CHEVRON_LEFT_SVG
+                    icons::ARROW_LEFT_SMALL.svg.as_bytes()
                 })
                 .w(px(16.0))
                 .h(px(16.0))
@@ -254,7 +253,7 @@ pub(super) fn render_workspace_drawer(
         .overflow_hidden()
         .child(
             svg()
-                .data(SEARCH_ICON_SVG)
+                .data(icons::SEARCH.svg.as_bytes())
                 .w(px(15.0))
                 .h(px(15.0))
                 .text_color(palette.text_muted),
@@ -287,7 +286,7 @@ pub(super) fn render_workspace_drawer(
         ))
         .child(
             svg()
-                .data(PLUS_ICON_SVG)
+                .data(icons::PLUS.svg.as_bytes())
                 .w(px(16.0))
                 .h(px(16.0))
                 .text_color(ui::white()),
@@ -349,7 +348,7 @@ pub(super) fn render_workspace_drawer(
             if show_star {
                 row = row.child(
                     svg()
-                        .data(STAR_ICON_SVG)
+                        .data(icons::FAVORITED.svg.as_bytes())
                         .w(px(13.0))
                         .h(px(13.0))
                         .text_color(palette.accent),

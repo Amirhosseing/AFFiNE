@@ -6,6 +6,7 @@ use ui::{
     Styled, div, px, svg,
 };
 use ui_kit::{LogicalStyled, bidi_isolate};
+use ui_tokens::icons;
 
 use crate::{
     state::{
@@ -16,8 +17,7 @@ use crate::{
 };
 
 use super::{
-    A11yBoundsMap, CHEVRON_LEFT_SVG, MobileFlexExt, MobilePalette, MobileShellView,
-    a11y_bounds_probe, row_dir,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe, row_dir,
 };
 
 pub(super) fn render_settings(
@@ -52,7 +52,7 @@ pub(super) fn render_settings(
         ))
         .child(
             svg()
-                .data(CHEVRON_LEFT_SVG)
+                .data(icons::ARROW_LEFT_SMALL.svg.as_bytes())
                 .mirror_in_rtl(true)
                 .w(px(15.0))
                 .h(px(15.0))

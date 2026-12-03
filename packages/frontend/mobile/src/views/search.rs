@@ -7,12 +7,13 @@ use ui::{
     ParentElement, StatefulInteractiveElement, Styled, canvas, div, px, svg,
 };
 use ui_kit::LogicalStyled;
+use ui_tokens::icons;
 
 use crate::{state::MobileAppState, strings::MobileStrings};
 
 use super::{
-    A11yBoundsMap, CLOSE_ICON_SVG, MobileFlexExt, MobilePalette, MobileShellView, SEARCH_ICON_SVG,
-    a11y_bounds_probe, row_dir, utf16_to_byte,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe, row_dir,
+    utf16_to_byte,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -157,7 +158,7 @@ pub(super) fn render_search(
                 .gap(px(8.0))
                 .child(
                     svg()
-                        .data(SEARCH_ICON_SVG)
+                        .data(icons::SEARCH.svg.as_bytes())
                         .mirror_in_rtl(true)
                         .w(px(16.0))
                         .h(px(16.0))
@@ -191,7 +192,7 @@ pub(super) fn render_search(
                 ))
                 .child(
                     svg()
-                        .data(CLOSE_ICON_SVG)
+                        .data(icons::CLOSE.svg.as_bytes())
                         .w(px(14.0))
                         .h(px(14.0))
                         .text_color(palette.text_secondary),
@@ -336,7 +337,7 @@ pub(super) fn render_search(
                 .gap(px(10.0))
                 .child(
                     svg()
-                        .data(SEARCH_ICON_SVG)
+                        .data(icons::SEARCH.svg.as_bytes())
                         .mirror_in_rtl(true)
                         .w(px(28.0))
                         .h(px(28.0))

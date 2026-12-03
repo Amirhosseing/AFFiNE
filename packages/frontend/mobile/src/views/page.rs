@@ -10,7 +10,7 @@ use ui_kit::{
     BreadcrumbBarConfig, BreadcrumbBarLayout, BreadcrumbItem, BreadcrumbItemKind,
     BreadcrumbSlotKind, LogicalStyled, MIN_TOUCH_WIDTH, layout_breadcrumb_bar_with_measurer,
 };
-use ui_tokens::FONT_SANS;
+use ui_tokens::{FONT_SANS, icons};
 
 use crate::{
     state::{MobileAppState, MobileBackCoordinator, MobileSheet},
@@ -18,8 +18,7 @@ use crate::{
 };
 
 use super::{
-    A11yBoundsMap, CHEVRON_DOWN_SVG, CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, MENU_ICON_SVG,
-    MORE_ICON_SVG, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
     a11y_bounds_probe_border, drawer::sync_status_badge, row_dir,
 };
 
@@ -78,7 +77,7 @@ pub(super) fn render_page(
                 ))
                 .child(
                     svg()
-                        .data(CHEVRON_LEFT_SVG)
+                        .data(icons::ARROW_LEFT_SMALL.svg.as_bytes())
                         .mirror_in_rtl(true)
                         .w(px(15.0))
                         .h(px(15.0))
@@ -136,7 +135,8 @@ pub(super) fn render_page(
                     ))
                     .child(
                         svg()
-                            .data(MENU_ICON_SVG)
+                            .data(icons::SIDEBAR.svg.as_bytes())
+                            .mirror_in_rtl(true)
                             .w(px(18.0))
                             .h(px(18.0))
                             .text_color(palette.text_secondary),
@@ -168,7 +168,7 @@ pub(super) fn render_page(
                         ))
                         .child(
                             svg()
-                                .data(MORE_ICON_SVG)
+                                .data(icons::MORE_HORIZONTAL.svg.as_bytes())
                                 .w(px(18.0))
                                 .h(px(18.0))
                                 .text_color(palette.text_secondary),
@@ -278,7 +278,7 @@ pub(super) fn render_page(
                         .justify_center()
                         .child(
                             svg()
-                                .data(CHEVRON_RIGHT_SVG)
+                                .data(icons::ARROW_RIGHT_SMALL.svg.as_bytes())
                                 .mirror_in_rtl(true)
                                 .w(px(12.0))
                                 .h(px(12.0))
@@ -351,7 +351,7 @@ pub(super) fn render_page(
                 if slot.kind == BreadcrumbSlotKind::Switcher {
                     pill = pill.child(
                         svg()
-                            .data(CHEVRON_DOWN_SVG)
+                            .data(icons::ARROW_DOWN_SMALL.svg.as_bytes())
                             .w(px(12.0))
                             .h(px(12.0))
                             .text_color(text_color),
@@ -589,7 +589,7 @@ pub(super) fn render_page(
     if !is_ready || !backlinks.items.is_empty() {
         bl_pill = bl_pill.child(
             svg()
-                .data(CHEVRON_RIGHT_SVG)
+                .data(icons::ARROW_RIGHT_SMALL.svg.as_bytes())
                 .mirror_in_rtl(true)
                 .w(px(14.0))
                 .h(px(14.0))

@@ -6,12 +6,12 @@ use ui::{
     Styled, div, px, svg,
 };
 use ui_kit::LogicalStyled;
+use ui_tokens::icons;
 
 use crate::{a11y::derive_explorer_doc_origin, strings::MobileStrings};
 
 use super::{
-    A11yBoundsMap, CHEVRON_LEFT_SVG, MobileFlexExt, MobilePalette, MobileShellView, PLUS_ICON_SVG,
-    a11y_bounds_probe, row_dir,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe, row_dir,
 };
 
 #[derive(Clone, Copy)]
@@ -51,7 +51,7 @@ pub(super) fn new_doc_button(
         ))
         .child(
             svg()
-                .data(PLUS_ICON_SVG)
+                .data(icons::PLUS.svg.as_bytes())
                 .w(px(18.0))
                 .h(px(18.0))
                 .text_color(palette.accent),
@@ -172,7 +172,7 @@ pub(super) fn drilldown_header(
                 ))
                 .child(
                     svg()
-                        .data(CHEVRON_LEFT_SVG)
+                        .data(icons::ARROW_LEFT_SMALL.svg.as_bytes())
                         .mirror_in_rtl(true)
                         .w(px(15.0))
                         .h(px(15.0))

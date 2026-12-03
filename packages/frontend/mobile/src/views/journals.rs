@@ -6,12 +6,13 @@ use ui::{
     Styled, div, px, svg,
 };
 use ui_kit::LogicalStyled;
+use ui_tokens::icons;
 
 use crate::{state::MobileAppState, strings::MobileStrings};
 
 use super::{
-    A11yBoundsMap, CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, MobileFlexExt, MobilePalette,
-    MobileShellView, a11y_bounds_probe, a11y_bounds_probe_border, row_dir,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
+    a11y_bounds_probe_border, row_dir,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -82,7 +83,7 @@ pub(super) fn render_journals(
                 ))
                 .child(
                     svg()
-                        .data(CHEVRON_LEFT_SVG)
+                        .data(icons::ARROW_LEFT_SMALL.svg.as_bytes())
                         .mirror_in_rtl(true)
                         .w(px(15.0))
                         .h(px(15.0))
@@ -120,7 +121,7 @@ pub(super) fn render_journals(
                 ))
                 .child(
                     svg()
-                        .data(CHEVRON_RIGHT_SVG)
+                        .data(icons::ARROW_RIGHT_SMALL.svg.as_bytes())
                         .mirror_in_rtl(true)
                         .w(px(15.0))
                         .h(px(15.0))

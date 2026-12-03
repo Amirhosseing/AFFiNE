@@ -7,6 +7,7 @@ use ui::{
     StatefulInteractiveElement, Styled, div, px, svg,
 };
 use ui_kit::{LogicalStyled, MicroIconKind, evaluate_micro_icon};
+use ui_tokens::icons;
 
 use crate::{
     explorer_model::{fully_visible, row_window_overscan},
@@ -16,9 +17,7 @@ use crate::{
 };
 
 use super::{
-    A11yBoundsMap, CHEVRON_DOWN_SVG, EXPLORER_ICON_SVG, HOME_ICON_SVG, JOURNALS_ICON_SVG,
-    MobileFlexExt, MobilePalette, MobileShellView, PLUS_ICON_SVG, SEARCH_ICON_SVG,
-    SETTINGS_ICON_SVG, STAR_ICON_SVG, a11y_bounds_probe, row_dir,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe, row_dir,
 };
 
 pub(super) fn render_home(
@@ -98,7 +97,7 @@ pub(super) fn render_home(
                 )
                 .child(
                     svg()
-                        .data(CHEVRON_DOWN_SVG)
+                        .data(icons::ARROW_DOWN_SMALL.svg.as_bytes())
                         .w(px(14.0))
                         .h(px(14.0))
                         .flex_shrink(0.0)
@@ -132,7 +131,7 @@ pub(super) fn render_home(
                         ))
                         .child(
                             svg()
-                                .data(PLUS_ICON_SVG)
+                                .data(icons::PLUS.svg.as_bytes())
                                 .w(px(18.0))
                                 .h(px(18.0))
                                 .text_color(palette.accent),
@@ -160,7 +159,7 @@ pub(super) fn render_home(
                         ))
                         .child(
                             svg()
-                                .data(SETTINGS_ICON_SVG)
+                                .data(icons::SETTINGS.svg.as_bytes())
                                 .w(px(18.0))
                                 .h(px(18.0))
                                 .text_color(palette.text_secondary),
@@ -201,7 +200,7 @@ pub(super) fn render_home(
                 .child(a11y_bounds_probe(node_id, a11y_bounds.clone()))
                 .child(
                     svg()
-                        .data(STAR_ICON_SVG)
+                        .data(icons::FAVORITED.svg.as_bytes())
                         .w(px(14.0))
                         .h(px(14.0))
                         .flex_shrink(0.0)
@@ -446,11 +445,11 @@ pub(super) fn render_bottom_tabbar(
             MobileTab::Search => strings.tab_search,
         };
         let icon_bytes = match tab.micro_icon() {
-            MicroIconKind::Home => HOME_ICON_SVG,
-            MicroIconKind::Explorer => EXPLORER_ICON_SVG,
-            MicroIconKind::Journals => JOURNALS_ICON_SVG,
-            MicroIconKind::Search => SEARCH_ICON_SVG,
-            MicroIconKind::SyncSpinner => SETTINGS_ICON_SVG,
+            MicroIconKind::Home => icons::HOME.svg.as_bytes(),
+            MicroIconKind::Explorer => icons::ALL_DOCS.svg.as_bytes(),
+            MicroIconKind::Journals => icons::TODAY.svg.as_bytes(),
+            MicroIconKind::Search => icons::SEARCH.svg.as_bytes(),
+            MicroIconKind::SyncSpinner => icons::SETTINGS.svg.as_bytes(),
         };
         let icon_color = if active {
             Hsla {

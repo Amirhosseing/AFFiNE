@@ -95,6 +95,22 @@ const CORE_ICONS = [
   ['DONE', 'DoneIcon'],
   ['SEARCH', 'SearchIcon'],
   ['COMMENT', 'CommentIcon'],
+  // Shell navigation & workspace icons
+  ['ARROW_LEFT_SMALL', 'ArrowLeftSmallIcon'],
+  ['ARROW_RIGHT_SMALL', 'ArrowRightSmallIcon'],
+  ['CLOSE', 'CloseIcon'],
+  ['FAVORITED', 'FavoritedIcon'],
+  ['FAVORITE', 'FavoriteIcon'],
+  ['SIDEBAR', 'SidebarIcon'],
+  ['TODAY', 'TodayIcon'],
+  ['FOLDER', 'FolderIcon'],
+  ['VIEW_LAYERS', 'ViewLayersIcon'],
+  ['TAG', 'TagIcon'],
+  ['SETTINGS', 'SettingsIcon'],
+  ['SPLIT_VIEW', 'SplitViewIcon'],
+  ['EXPAND_FULL', 'ExpandFullIcon'],
+  ['HOME', 'HomeIcon'],
+  ['ALL_DOCS', 'AllDocsIcon'],
 ];
 
 /**
@@ -1081,6 +1097,16 @@ mod tests {
         assert_eq!(icon_by_name("MoveLeftIcon"), Some(&MOVE_LEFT));
         assert_eq!(icon_by_name("MoveRightIcon"), Some(&MOVE_RIGHT));
         assert_eq!(icon_by_name("InvisibleIcon"), Some(&INVISIBLE));
+        assert_eq!(icon_by_name("ArrowLeftSmallIcon"), Some(&ARROW_LEFT_SMALL));
+        assert_eq!(icon_by_name("ArrowRightSmallIcon"), Some(&ARROW_RIGHT_SMALL));
+        assert_eq!(icon_by_name("AllDocsIcon"), Some(&ALL_DOCS));
+        assert_eq!(icon_by_name("FavoriteIcon"), Some(&FAVORITE));
+        assert_eq!(icon_by_name("FavoritedIcon"), Some(&FAVORITED));
+        assert_eq!(icon_by_name("FolderIcon"), Some(&FOLDER));
+        assert_eq!(icon_by_name("HomeIcon"), Some(&HOME));
+        assert_eq!(icon_by_name("SettingsIcon"), Some(&SETTINGS));
+        assert_eq!(icon_by_name("SidebarIcon"), Some(&SIDEBAR));
+        assert_eq!(icon_by_name("TodayIcon"), Some(&TODAY));
     }
 
     #[test]

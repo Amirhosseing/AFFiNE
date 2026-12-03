@@ -10,6 +10,7 @@ use ui::{
     Styled, div, px, svg,
 };
 use ui_kit::{LogicalStyled, VirtualWindow};
+use ui_tokens::icons;
 
 use crate::{
     explorer_model::{
@@ -21,8 +22,7 @@ use crate::{
 };
 
 use super::{
-    A11yBoundsMap, EXPLORER_ICON_SVG, MobileFlexExt, MobilePalette, MobileShellView,
-    a11y_bounds_probe,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
     explorer_rows::{
         ExplorerEnv, drilldown_header, explorer_compact_meta_cell, explorer_doc_row,
         explorer_meta_row, explorer_scroll_viewport, new_doc_button,
@@ -197,7 +197,7 @@ fn folder_row(
         }))
         .child(
             svg()
-                .data(EXPLORER_ICON_SVG)
+                .data(icons::FOLDER.svg.as_bytes())
                 .mirror_in_rtl(true)
                 .w(px(16.0))
                 .h(px(16.0))
