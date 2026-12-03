@@ -90,7 +90,7 @@ impl RenderOnce for SettingsModal {
             .flex_shrink(0.0)
             .p(px(if compact { 16.0 } else { 24.0 }))
             .pt(px(if compact { 20.0 } else { 40.0 }))
-            .child(self.render_page(page, width < 800.0, compact, app));
+            .child(self.render_page(page, width < 800.0, app));
         let pane = scroll_area("desktop.settings.scroll", page.id(), body, window, app)
             .flex_1()
             .min_w_0();
@@ -304,11 +304,7 @@ mod tests {
                         px(SIDEBAR_WIDTH)
                     );
                 }
-                for page in Page::GENERAL
-                    .into_iter()
-                    .chain(Page::WORKSPACE)
-                    .chain([Page::About])
-                {
+                for page in Page::ALL {
                     let tab = app.bounds(page.id());
                     assert!(tab.left() >= panel.left() && tab.right() <= panel.right());
                     assert!(tab.top() >= panel.top() && tab.bottom() <= panel.bottom());
@@ -342,15 +338,6 @@ mod tests {
                     );
                 }
                 app.click(Page::Appearance.id());
-                if width >= 720 {
-                    for (id, expected) in [
-                        ("desktop.settings.sidebar.hide", false),
-                        ("desktop.settings.sidebar.show", true),
-                    ] {
-                        app.click(id);
-                        app.shell(|view, _, _| assert_eq!(view.state.sidebar.open, expected));
-                    }
-                }
                 let picks = [
                     (
                         "desktop.settings.theme.dark",
@@ -426,5 +413,59 @@ mod tests {
         app.click(Page::Appearance.id());
         app.click(Page::Shortcuts.id());
         assert_eq!(app.bounds(&title_id).top(), before);
+    }
+
+    #[test]
+    fn settings_alignment_pages_and_appearance_controls() {
+        assert_eq!(Page::ALL.len(), 6);
+        assert!(
+            Page::ALL
+                .iter()
+                .all(|page| page.labels().0 != "Language"
+                    && page.id() != "desktop.settings.language")
+        );
+        assert_eq!(
+            Page::GENERAL,
+            [Page::Appearance, Page::Editor, Page::Shortcuts]
+        );
+
+        let app = Session::new(1440, 900, ThemeMode::Light);
+        let panel = app.bounds(MODAL_ID);
+        app.shell(|_, window, _| {
+            let snap = window.frame_snapshot();
+            let settings_violations: Vec<_> = ui::audit_frame_snapshot(snap)
+                .into_iter()
+                .filter(|v| v.element_id.starts_with("desktop.settings."))
+                .collect();
+            assert_eq!(settings_violations, Vec::new());
+            for absent in [
+                "desktop.settings.language",
+                "desktop.settings.sidebar.show",
+                "desktop.settings.sidebar.hide",
+            ] {
+                assert!(
+                    !snap.elements.contains_key(absent),
+                    "unexpected settings element: {absent}"
+                );
+            }
+        });
+        let light = app.bounds("desktop.settings.theme.light");
+        let system = app.bounds("desktop.settings.theme.system");
+        let language = app.bounds("desktop.settings.appearance.language");
+        assert!(language.left() >= panel.left() && language.right() <= panel.right());
+        assert!(language.top() > light.bottom());
+        assert_eq!(language.size.width, px(250.0));
+        assert!((language.right() - (system.right() + px(2.0))).abs() <= px(0.5));
+
+        app.click(Page::Storage.id());
+        app.shell(|_, window, _| {
+            let snap = window.frame_snapshot();
+            let settings_violations: Vec<_> = ui::audit_frame_snapshot(snap)
+                .into_iter()
+                .filter(|v| v.element_id.starts_with("desktop.settings."))
+                .collect();
+            assert_eq!(settings_violations, Vec::new());
+            assert!(snap.elements.contains_key(&Page::Storage.title_id()));
+        });
     }
 }

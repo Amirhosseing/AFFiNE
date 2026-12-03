@@ -161,13 +161,12 @@ pub(super) fn navigation(
         nav.gap(px(6.0))
             .child(title)
             .child(
-                div().flex().flex_row().flex_wrap().gap(px(4.0)).children(
-                    Page::GENERAL
-                        .into_iter()
-                        .chain(Page::WORKSPACE)
-                        .chain([Page::About])
-                        .map(item),
-                ),
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .children(Page::ALL.into_iter().map(item)),
             )
             .into_any_element()
     } else {
@@ -293,8 +292,7 @@ pub(super) fn value_row(
         .child(value)
 }
 
-pub(super) fn control_section(
-    title: &'static str,
+pub(super) fn control_row(
     label: &'static str,
     description: &'static str,
     control: impl IntoElement,
@@ -302,7 +300,7 @@ pub(super) fn control_section(
     palette: DesktopPalette,
 ) -> Div {
     let row = div().flex().gap(px(8.0));
-    let row = (if stacked {
+    (if stacked {
         row.flex_col().items_start()
     } else {
         row.items_start().justify_between()
@@ -316,8 +314,55 @@ pub(super) fn control_section(
             .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
             .child(description_text(description, palette)),
     )
-    .child(control);
-    section(Some(title), [row], palette)
+    .child(control)
+}
+
+pub(super) fn control_section(
+    title: &'static str,
+    label: &'static str,
+    description: &'static str,
+    control: impl IntoElement,
+    stacked: bool,
+    palette: DesktopPalette,
+) -> Div {
+    section(
+        Some(title),
+        [control_row(label, description, control, stacked, palette)],
+        palette,
+    )
+}
+
+pub(super) fn readonly_select(
+    id: &'static str,
+    value: &'static str,
+    palette: DesktopPalette,
+) -> Div {
+    let mut capsule = div().w(px(250.0));
+    capsule.style().max_size.width = Some(ui::relative(1.0).into());
+    capsule
+        .snapshot(id, Some(MODAL_ID))
+        .flex()
+        .flex_shrink(0.0)
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .h(px(32.0))
+        .px(px(12.0))
+        .rounded(px(8.0))
+        .bg(palette.bg_elevated)
+        .border_1()
+        .border_color(palette.border)
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.text_primary)
+        .child(div().min_w_0().child(value))
+        .child(
+            svg()
+                .data(ui_tokens::icons::ARROW_DOWN_SMALL.svg.as_bytes())
+                .size(px(16.0))
+                .flex_shrink(0.0)
+                .text_color(palette.text_muted),
+        )
 }
 
 fn segmented(children: impl IntoIterator<Item = Stateful<Div>>, palette: DesktopPalette) -> Div {

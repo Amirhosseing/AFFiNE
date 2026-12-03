@@ -6,30 +6,34 @@ use ui_tokens::icons;
 
 use super::{
     MODAL_ID, SettingsModal,
-    controls::{control_section, description_text, picker, section, value_row},
+    controls::{
+        control_row, control_section, description_text, picker, readonly_select, section, value_row,
+    },
     new_doc_default_mode,
 };
 use crate::{DesktopFlexExt, DesktopPalette, state::ThemePreference};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Page {
     #[default]
     Appearance,
     Editor,
     Shortcuts,
-    Language,
     Preference,
     Storage,
     About,
 }
 
 impl Page {
-    pub(super) const GENERAL: [Self; 4] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Editor,
         Self::Shortcuts,
-        Self::Language,
+        Self::Preference,
+        Self::Storage,
+        Self::About,
     ];
+    pub(super) const GENERAL: [Self; 3] = [Self::Appearance, Self::Editor, Self::Shortcuts];
     pub(super) const WORKSPACE: [Self; 2] = [Self::Preference, Self::Storage];
 
     pub(super) fn labels(self) -> (&'static str, &'static str) {
@@ -37,7 +41,6 @@ impl Page {
             Self::Appearance => ("Appearance", "desktop.settings.appearance"),
             Self::Editor => ("Editor", "desktop.settings.editor"),
             Self::Shortcuts => ("Shortcuts", "desktop.settings.shortcuts"),
-            Self::Language => ("Language", "desktop.settings.language"),
             Self::Preference => ("Preference", "desktop.settings.preference"),
             Self::Storage => ("Storage", "desktop.settings.storage"),
             Self::About => ("About", "desktop.settings.about"),
@@ -57,7 +60,6 @@ impl Page {
             Self::Appearance => &icons::BRUSH,
             Self::Editor => &icons::PEN,
             Self::Shortcuts => &icons::KEYBOARD,
-            Self::Language => &icons::TEXT,
             Self::Preference => &icons::PAGE,
             Self::Storage => &icons::ATTACHMENT,
             Self::About => &icons::INFORMATION,
@@ -70,7 +72,6 @@ impl SettingsModal {
         &self,
         page: Page,
         stacked: bool,
-        compact: bool,
         app: &App,
     ) -> impl IntoElement + use<> {
         use DocMode::{Edgeless, Page as PageMode};
@@ -87,7 +88,7 @@ impl SettingsModal {
             Page::Appearance => (
                 "Appearance settings",
                 "Customize your AFFiNE appearance",
-                self.appearance(stacked, compact, app),
+                self.appearance(stacked),
             ),
             Page::Editor => (
                 "Editor settings",
@@ -115,11 +116,6 @@ impl SettingsModal {
                 "Shortcuts for the workbench and editor",
                 shortcuts(app.platform_info().is_mac(), palette),
             ),
-            Page::Language => (
-                "Language",
-                "Desktop display language",
-                vec![values(None, &[("Display language", "English")])],
-            ),
             Page::Preference => (
                 "Workspace preference",
                 "Your current workspace and its connection",
@@ -133,20 +129,14 @@ impl SettingsModal {
             ),
             Page::Storage => (
                 "Storage",
-                "Review workspace storage and export availability",
-                vec![
-                    values(
-                        Some("Workspace storage"),
-                        &[
-                            ("Workspace type", self.workspace.access),
-                            ("Documents", &self.workspace.documents.to_string()),
-                        ],
-                    ),
-                    values(
-                        Some("Export"),
-                        &[("Workspace export", "Unavailable in this desktop shell")],
-                    ),
-                ],
+                "Review workspace storage details",
+                vec![values(
+                    Some("Workspace storage"),
+                    &[
+                        ("Workspace type", self.workspace.access),
+                        ("Documents", &self.workspace.documents.to_string()),
+                    ],
+                )],
             ),
             Page::About => (
                 "About AFFiNE",
@@ -181,7 +171,7 @@ impl SettingsModal {
             .children(sections)
     }
 
-    fn appearance(&self, stacked: bool, compact: bool, app: &App) -> Vec<Div> {
+    fn appearance(&self, stacked: bool) -> Vec<Div> {
         use ThemePreference::{Dark, Light, System};
         let palette = self.palette;
         let scheme = [
@@ -192,39 +182,25 @@ impl SettingsModal {
         let scheme = picker(&self.shell, palette, scheme, self.pref, |state, pref| {
             state.set_theme_preference(pref)
         });
-        let mut sections = vec![control_section(
-            "Theme",
-            "Color Scheme",
-            "Choose the color scheme used by AFFiNE.",
-            scheme,
-            stacked,
-            palette,
-        )];
-        if !compact {
-            let show_sidebar = self.shell.read(app).state().sidebar.open;
-            let visibility = [
-                ("desktop.settings.sidebar.show", "Show", true),
-                ("desktop.settings.sidebar.hide", "Hide", false),
-            ];
-            let visibility = picker(
-                &self.shell,
+        let rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(control_row(
+                "Color Scheme",
+                "Choose the color scheme used by AFFiNE.",
+                scheme,
+                stacked,
                 palette,
-                visibility,
-                show_sidebar,
-                |state, visible| {
-                    state.sidebar.open = visible;
-                },
-            );
-            sections.push(control_section(
-                "Sidebar",
-                "Show Sidebar",
-                "Keep the workspace navigation visible.",
-                visibility,
+            ))
+            .child(control_row(
+                "Display language",
+                "Select the language for the interface.",
+                readonly_select("desktop.settings.appearance.language", "English", palette),
                 stacked,
                 palette,
             ));
-        }
-        sections
+        vec![section(Some("Theme"), [rows], palette)]
     }
 }
 
