@@ -3,7 +3,7 @@ mod properties;
 #[cfg(test)]
 mod tests;
 
-pub use properties::render_doc_info_dialog;
+pub(crate) use properties::render_doc_info_body;
 
 use ui::{
     Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Stateful,
@@ -103,8 +103,7 @@ pub(crate) fn render_doc_inspector(
             id.to_owned(),
             store.active_workspace().id.clone(),
             key.into(),
-            16.0,
-            Some("desktop.inspector"),
+            properties::PropertiesLocation::Inspector,
             palette,
         ))
         .into_any_element(),

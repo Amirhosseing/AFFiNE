@@ -322,8 +322,8 @@ impl DesktopEditorHost {
         store: &DesktopDocStore,
         cx: &mut Context<DesktopShellView>,
     ) -> Option<MountedEditor> {
-        let readonly = store.is_readonly_sqlite();
         let entry = store.get_doc(doc_id)?;
+        let readonly = store.is_readonly_sqlite() || entry.meta.trashed;
         let workspace_id = &store.active_workspace().id;
         let directory = self
             .directories
@@ -472,8 +472,8 @@ impl DesktopEditorHost {
         store: &DesktopDocStore,
         cx: &mut Context<DesktopShellView>,
     ) -> Option<Entity<PlaygroundView>> {
-        let readonly = store.is_readonly_sqlite();
         let entry = store.get_doc(doc_id)?;
+        let readonly = store.is_readonly_sqlite() || entry.meta.trashed;
         let workspace_id = &store.active_workspace().id;
         let switched_doc = mounted.doc_id != doc_id;
         let stale = entry.revision > mounted.last_synced_store_rev;

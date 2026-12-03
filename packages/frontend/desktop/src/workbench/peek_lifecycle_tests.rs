@@ -343,8 +343,34 @@ fn trash_and_permanent_delete_clear_peek_panes_parked_tabs_and_history_and_survi
         });
         ui.frame();
         ui.shell(|shell, window, cx| {
+            // Trashing closes the peek view while open panes stay on a read-only preview.
             assert!(!shell.state.peek_view.is_open());
             assert!(shell.editor_host().peek_entity().is_none());
+            assert!(
+                shell
+                    .editor_host()
+                    .pane_entity(visible)
+                    .expect("visible trashed preview")
+                    .read(cx)
+                    .page_readonly()
+            );
+            assert!(shell.editor_host().pane_entity(parked.1).is_some());
+            assert!(shell.focus_handle.is_focused(window));
+            if projected {
+                assert!(shell.state.permanently_delete_doc(TARGET));
+            } else {
+                shell.state.navigate_active_pane(DesktopRoute::Trash);
+            }
+            cx.notify();
+        });
+        if !projected {
+            ui.frame();
+            ui.click("desktop.trash.empty");
+            ui.click("desktop.trash.confirm.delete");
+        }
+        ui.frame();
+        ui.shell(|shell, _, cx| {
+            assert!(shell.state.store.get_doc(TARGET).is_none());
             assert!(shell.editor_host().pane_entity(visible).is_none());
             assert!(shell.editor_host().pane_entity(parked.1).is_none());
             let parked_pane = &shell.state.split.app_tab_split_panes(parked.0)[0];
@@ -360,7 +386,7 @@ fn trash_and_permanent_delete_clear_peek_panes_parked_tabs_and_history_and_survi
                     .split
                     .panes
                     .iter()
-                    .all(|pane| pane.active_route() == &DesktopRoute::AllDocs)
+                    .all(|pane| pane.active_route().doc_id() != Some(TARGET))
             );
             assert!(
                 shell
@@ -369,21 +395,6 @@ fn trash_and_permanent_delete_clear_peek_panes_parked_tabs_and_history_and_survi
                     .history_entries()
                     .all(|entry| entry.target.doc_id() != Some(TARGET))
             );
-            assert!(shell.focus_handle.is_focused(window));
-            if projected {
-                assert!(shell.state.permanently_delete_doc(TARGET));
-            } else {
-                shell.state.navigate_active_pane(DesktopRoute::Trash);
-            }
-            cx.notify();
-        });
-        if !projected {
-            ui.frame();
-            ui.click("desktop.trash.empty");
-            ui.click("desktop.trash.confirm.delete");
-        }
-        ui.shell(|shell, _, cx| {
-            assert!(shell.state.store.get_doc(TARGET).is_none());
             shell.state.navigate_active_pane(DesktopRoute::AllDocs);
             shell
                 .state

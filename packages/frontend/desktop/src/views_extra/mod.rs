@@ -11,10 +11,12 @@ mod trash;
 pub(crate) use docs_explorer::render_doc_list_view;
 pub(crate) use journals::render_journals;
 pub(crate) use outline_rail::render_outline_rail;
-pub(crate) use right_sidebar::render_doc_inspector;
-pub use right_sidebar::{WORKBENCH_SIDEBAR_WIDTH, render_doc_info_dialog};
+pub use right_sidebar::WORKBENCH_SIDEBAR_WIDTH;
+pub(crate) use right_sidebar::{render_doc_info_body, render_doc_inspector};
 use scroll::vertical_scroll;
-pub(crate) use trash::{capture_trash_confirm_key, render_trash_view};
+pub(crate) use trash::{
+    TRASH_FOOTER_HEIGHT, capture_trash_confirm_key, render_trash_footer, render_trash_view,
+};
 
 use ui::{Div, ElementId, InteractiveElement, ParentElement, Stateful, Styled, div, px, svg};
 

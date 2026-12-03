@@ -1,0 +1,475 @@
+use ui::{Modifiers, MouseButton};
+use ui_tokens::ThemeMode;
+
+use super::Shell;
+use crate::{DesktopAppState, DesktopRoute, DocInspectorTab};
+
+const TRASHED: &str = "doc-legacy-draft";
+
+fn platform() -> Modifiers {
+    Modifiers {
+        platform: true,
+        ..Modifiers::default()
+    }
+}
+
+fn shift() -> Modifiers {
+    Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    }
+}
+
+fn trash_shell(width: u32) -> Shell {
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+    state.navigate_active_pane(DesktopRoute::Trash);
+    Shell::with_state(width, state)
+}
+
+fn inspector_shell(doc: &str) -> Shell {
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+    state.open_doc_in_active_pane(doc);
+    state.inspector_tab = Some(DocInspectorTab::Info);
+    Shell::with_state(1280, state)
+}
+
+impl Shell {
+    /// Tabs of the first pane, which holds the app tabs.
+    fn tab_count(&self) -> usize {
+        self.update(|shell, _, _| shell.state.split.panes[0].tabs.len())
+    }
+
+    fn pane_count(&self) -> usize {
+        self.update(|shell, _, _| shell.state.split.panes.len())
+    }
+
+    /// Read-only state of the editor in the active pane.
+    fn active_editor_readonly(&self) -> Option<bool> {
+        self.update(|shell, _, cx| {
+            let pane = shell.state.split.active().id;
+            shell
+                .editor_host()
+                .pane_entity(pane)
+                .map(|editor| editor.read(cx).page_readonly())
+        })
+    }
+
+    fn trashed(&self, id: &str) -> Option<bool> {
+        self.update(|shell, _, _| shell.state.store.get_doc(id).map(|e| e.meta.trashed))
+    }
+
+    fn doc_tags(&self, id: &str) -> Vec<String> {
+        self.update(|shell, _, _| {
+            let store = &shell.state.store;
+            store.get_doc(id).map_or_else(Vec::new, |entry| {
+                entry.meta.tags.iter().map(|t| store.tag_label(t)).collect()
+            })
+        })
+    }
+
+    fn set_query(&self, previous: &str, query: &str) {
+        let len = previous.encode_utf16().count();
+        self.input(|input| input.replace_text_in_range(Some(0..len), query));
+    }
+}
+
+#[test]
+fn trash_row_opens_a_read_only_preview_in_the_pane_split_or_tab_that_its_modifiers_choose() {
+    let open = format!("desktop.trash.open.{TRASHED}");
+    // (width, modifiers, panes after, new app tab)
+    let cases = [
+        (1280, Modifiers::default(), 1, true),
+        (1280, shift(), 2, false),
+        (639, shift(), 1, true),
+        (1280, platform(), 1, true),
+    ];
+    for (width, modifiers, panes, new_tab) in cases {
+        let app = trash_shell(width);
+        let tabs = app.tab_count();
+        assert!(app.contains(&format!("desktop.trash.row.{TRASHED}")));
+        app.press(&open, MouseButton::Left, modifiers);
+        let case = format!("{width} {modifiers:?}");
+        assert_eq!(app.route(), DesktopRoute::Doc(TRASHED.into()), "{case}");
+        assert_eq!(app.pane_count(), panes, "{case}");
+        assert_eq!(app.tab_count(), tabs + usize::from(new_tab), "{case}");
+        assert!(app.contains("desktop.trash.footer"), "{case}");
+        assert_eq!(app.active_editor_readonly(), Some(true), "{case}");
+        assert_eq!(app.trashed(TRASHED), Some(true), "{case}");
+    }
+}
+
+#[test]
+fn trash_footer_restores_the_open_document_or_deletes_it_after_confirmation() {
+    for delete in [false, true] {
+        let app = trash_shell(1280);
+        app.click(&format!("desktop.trash.open.{TRASHED}"));
+        let footer = app.bounds("desktop.trash.footer");
+        assert_eq!(footer.height, 65.0);
+        assert_eq!(footer.y + footer.height, 800.0);
+
+        if !delete {
+            app.click("desktop.trash.footer.restore");
+            assert_eq!(app.trashed(TRASHED), Some(false));
+            assert!(!app.contains("desktop.trash.footer"));
+            assert_eq!(app.route(), DesktopRoute::Doc(TRASHED.into()));
+            assert_eq!(app.active_editor_readonly(), Some(false));
+            continue;
+        }
+
+        let before = app.root_update();
+        app.click("desktop.trash.footer.delete");
+        assert!(app.contains("desktop.trash.confirm"));
+        app.key("escape");
+        assert!(!app.contains("desktop.trash.confirm"));
+        assert_eq!(app.root_update(), before);
+        assert_eq!(app.route(), DesktopRoute::Doc(TRASHED.into()));
+
+        app.click("desktop.trash.footer.delete");
+        app.click("desktop.trash.confirm.delete");
+        assert_eq!(app.trashed(TRASHED), None);
+        assert_eq!(app.route(), DesktopRoute::AllDocs);
+        assert!(!app.contains("desktop.trash.footer"));
+        assert!(!app.contains("desktop.trash.confirm"));
+    }
+}
+
+#[test]
+fn trash_footer_icon_buttons_fit_inside_narrow_split_panes_and_open_delete_confirmation() {
+    let open = format!("desktop.trash.open.{TRASHED}");
+    for width in [700, 768] {
+        let app = trash_shell(width);
+        app.press(&open, MouseButton::Left, shift());
+        assert_eq!(app.pane_count(), 2, "{width}");
+        assert_eq!(app.route(), DesktopRoute::Doc(TRASHED.into()), "{width}");
+
+        let footer = app.bounds("desktop.trash.footer");
+        assert!(footer.x + footer.width <= width as f32 + 0.5, "{width}");
+        let restore = app.bounds("desktop.trash.footer.restore");
+        let delete = app.bounds("desktop.trash.footer.delete");
+        for (id, button) in [
+            ("desktop.trash.footer.restore", restore),
+            ("desktop.trash.footer.delete", delete),
+        ] {
+            assert!(
+                button.x >= footer.x && button.x + button.width <= footer.x + footer.width,
+                "{width} {id} {button:?} outside {footer:?}"
+            );
+            assert!(button.width >= 52.0, "{width} {id} {button:?}");
+            assert_eq!(button.height, 36.0, "{width} {id} {button:?}");
+        }
+        assert!(
+            restore.x + restore.width < delete.x,
+            "{width} {restore:?} overlaps {delete:?}"
+        );
+
+        app.click("desktop.trash.footer.delete");
+        assert!(app.contains("desktop.trash.confirm"), "{width}");
+        app.key("escape");
+        assert!(!app.contains("desktop.trash.confirm"), "{width}");
+    }
+}
+
+#[test]
+fn inspector_tag_picker_filters_tags_creates_a_tag_and_takes_keyboard_and_ime_keys() {
+    const DOC: &str = "doc-sync";
+    let app = inspector_shell(DOC);
+    assert_eq!(app.doc_tags(DOC), ["rust", "release"]);
+    app.click("desktop.inspector.tag.add");
+    assert!(app.contains("desktop.inspector.tag.input"));
+
+    // (query, shows Create, offered tags, hidden tags)
+    let cases: [(&str, bool, &[&str], &[&str]); 4] = [
+        ("ARCH", true, &["architecture"], &["design"]),
+        ("  design ", false, &["design"], &["architecture"]),
+        ("rust", false, &[], &["rust"]),
+        (
+            "",
+            false,
+            &["architecture", "design", "journal"],
+            &["rust", "release"],
+        ),
+    ];
+    let mut previous = String::new();
+    for (query, create, offered, hidden) in cases {
+        app.set_query(&previous, query);
+        previous = query.to_owned();
+        assert_eq!(
+            app.contains("desktop.inspector.tag.create"),
+            create,
+            "{query:?}"
+        );
+        for tag in offered {
+            assert!(
+                app.contains(&format!("desktop.inspector.tag.option.{tag}")),
+                "{query:?} {tag}"
+            );
+        }
+        for tag in hidden {
+            assert!(
+                !app.contains(&format!("desktop.inspector.tag.option.{tag}")),
+                "{query:?} {tag}"
+            );
+        }
+    }
+
+    app.set_query(&previous, " Roadmap ");
+    app.key("enter");
+    assert_eq!(app.doc_tags(DOC), ["rust", "release", "Roadmap"]);
+    assert!(app.contains("desktop.inspector.tag.input"));
+    assert!(!app.contains("desktop.inspector.tag.create"));
+
+    // Rows: Create "a", architecture, journal. `Down` moves past the Create row.
+    app.set_query("", "a");
+    app.key("down");
+    app.key("enter");
+    assert_eq!(
+        app.doc_tags(DOC),
+        ["rust", "release", "Roadmap", "architecture"]
+    );
+
+    app.input(|input| input.replace_and_mark_text_in_range(None, "路", None));
+    app.input(|input| assert_eq!(input.marked_text_range(), Some(0..1)));
+    app.key("escape");
+    assert!(app.contains("desktop.inspector.tag.input"));
+    app.input(|input| {
+        assert_eq!(input.marked_text_range(), None);
+        assert_eq!(input.text_for_range(0..10, &mut None).as_deref(), Some(""));
+    });
+    app.key("escape");
+    assert!(!app.contains("desktop.inspector.tag.input"));
+    assert_eq!(
+        app.doc_tags(DOC),
+        ["rust", "release", "Roadmap", "architecture"]
+    );
+}
+
+#[test]
+fn backlink_rows_open_in_the_pane_peek_or_new_tab_that_their_modifiers_choose() {
+    const DOC: &str = "doc-sync";
+    const SOURCE: &str = "doc-arch";
+    // (modifiers, active route, peek target, new tab)
+    let cases = [
+        (Modifiers::default(), SOURCE, None, false),
+        (shift(), DOC, Some(SOURCE), false),
+        (platform(), SOURCE, None, true),
+    ];
+    for (modifiers, route, peek, new_tab) in cases {
+        let app = inspector_shell(DOC);
+        let tabs = app.tab_count();
+        app.press(
+            &format!("desktop.inspector.backlink.{SOURCE}"),
+            MouseButton::Left,
+            modifiers,
+        );
+        assert_eq!(
+            app.route(),
+            DesktopRoute::Doc(route.into()),
+            "{modifiers:?}"
+        );
+        assert_eq!(
+            app.update(|shell, _, _| shell.state.peek_view.doc_id.clone()),
+            peek.map(str::to_owned),
+            "{modifiers:?}"
+        );
+        assert_eq!(
+            app.tab_count(),
+            tabs + usize::from(new_tab),
+            "{modifiers:?}"
+        );
+    }
+}
+
+impl Shell {
+    fn open_page_information(&self) {
+        self.click("desktop.topbar.more");
+        self.click("desktop.header.menu.doc_info");
+        assert!(self.contains("desktop.header.dialog"));
+    }
+
+    fn is_highlighted(&self, id: &str) -> bool {
+        self.update(|_, window, _| {
+            window
+                .frame_snapshot()
+                .elements
+                .get(id)
+                .is_some_and(|row| row.focused)
+        })
+    }
+}
+
+#[test]
+fn page_information_edits_tags_and_closes_on_escape_or_link_navigation() {
+    let app = inspector_shell("doc-sync");
+    app.open_page_information();
+    app.click("desktop.header.info.tag.add");
+    assert!(!app.contains("desktop.inspector.tag.input"));
+    app.set_query("", "Roadmapp");
+    app.key("backspace");
+    app.key("ctrl-k");
+    app.update(|shell, _, _| assert!(!shell.state.quick_search.open));
+    app.key("enter");
+    assert_eq!(app.doc_tags("doc-sync"), ["rust", "release", "Roadmap"]);
+
+    app.input(|input| input.replace_and_mark_text_in_range(None, "路", None));
+    app.key("escape");
+    assert!(app.contains("desktop.header.info.tag.input"));
+    app.input(|input| assert_eq!(input.marked_text_range(), None));
+    app.key("escape");
+    assert!(!app.contains("desktop.header.info.tag.input"));
+    assert!(app.contains("desktop.header.dialog"));
+    app.key("escape");
+    assert!(!app.contains("desktop.header.dialog"));
+
+    for (id, target) in [
+        ("desktop.header.info.backlink.doc-arch", "doc-arch"),
+        ("desktop.header.info.outgoing.doc-sync", "doc-sync"),
+    ] {
+        app.open_page_information();
+        app.click("desktop.header.info.tag.add");
+        app.click(id);
+        assert!(!app.contains("desktop.header.dialog"), "{id}");
+        assert_eq!(app.route(), DesktopRoute::Doc(target.into()), "{id}");
+    }
+}
+
+#[test]
+fn tag_candidates_scroll_into_view_on_arrow_keys_and_enter_selects_the_highlighted_tag() {
+    const DOC: &str = "doc-sync";
+    const LIST: &str = "desktop.header.info.tag.list";
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+    state.open_doc_in_active_pane(DOC);
+    for index in 0..12 {
+        assert!(state.store.create_tag(&format!("Candidate {index:02}")));
+    }
+    let attached = &state.store.get_doc(DOC).unwrap().meta.tags;
+    let options: Vec<_> = state
+        .store
+        .all_tags_with_counts()
+        .into_iter()
+        .filter(|(id, _, _)| !attached.contains(id))
+        .map(|(id, _, _)| {
+            let label = state.store.tag_label(&id);
+            (format!("desktop.header.info.tag.option.{id}"), label)
+        })
+        .collect();
+    assert!(options.len() >= 12);
+
+    let app = Shell::with_state(1280, state);
+    app.open_page_information();
+    app.click("desktop.header.info.tag.add");
+    let viewport = app.bounds(LIST);
+    assert!(viewport.height < options.len() as f32 * 28.0);
+    let first = &options.first().unwrap().0;
+    let last = &options.last().unwrap().0;
+    assert!(app.contains(first));
+    assert!(!app.contains(last));
+
+    app.scroll(viewport.x + 8.0, viewport.center_y(), -1000.0);
+    assert!(app.contains(last));
+    assert!(!app.contains(first));
+    let check_highlight = |id: &str| {
+        assert!(app.is_highlighted(id), "{id}");
+        let bounds = app.bounds(id);
+        assert!(
+            bounds.y >= viewport.y && bounds.bottom() <= viewport.bottom(),
+            "{id}"
+        );
+    };
+
+    for (id, _) in &options {
+        app.key("down");
+        check_highlight(id);
+    }
+    for (id, _) in options.iter().rev().skip(1) {
+        app.key("up");
+        check_highlight(id);
+    }
+    app.key("enter");
+    assert_eq!(
+        app.doc_tags(DOC).last(),
+        options.first().map(|(_, label)| label)
+    );
+}
+
+#[test]
+fn tag_input_moves_and_removes_attached_tags_only_with_an_empty_query() {
+    const DOC: &str = "doc-sync";
+    const RUST: &str = "desktop.inspector.tag.attached.rust";
+    const RELEASE: &str = "desktop.inspector.tag.attached.release";
+    let app = inspector_shell(DOC);
+    app.click("desktop.inspector.tag.add");
+    app.key("backspace");
+    assert_eq!(app.doc_tags(DOC), ["rust"]);
+    app.set_query("", "release");
+    app.key("enter");
+    assert_eq!(app.doc_tags(DOC), ["rust", "release"]);
+
+    for (key, focused) in [
+        ("left", RELEASE),
+        ("left", RUST),
+        ("right", RELEASE),
+        ("left", RUST),
+    ] {
+        app.key(key);
+        assert!(app.is_highlighted(focused), "{key} {focused}");
+    }
+    app.key("backspace");
+    assert_eq!(app.doc_tags(DOC), ["release"]);
+
+    app.key("left");
+    assert!(app.is_highlighted(RELEASE));
+    app.key("down");
+    assert!(!app.is_highlighted(RELEASE));
+    app.key("left");
+    app.set_query("", "ab");
+    assert!(!app.is_highlighted(RELEASE));
+    for key in ["left", "backspace"] {
+        app.key(key);
+        assert_eq!(app.doc_tags(DOC), ["release"]);
+    }
+    app.input(|input| assert_eq!(input.text_for_range(0..1, &mut None).as_deref(), Some("b")));
+
+    app.set_query("b", "");
+    app.input(|input| input.replace_and_mark_text_in_range(None, "路线", None));
+    for key in ["left", "right", "backspace"] {
+        app.key(key);
+        assert_eq!(app.doc_tags(DOC), ["release"], "{key}");
+    }
+    app.input(|input| {
+        // The host IME applies Backspace to the preedit.
+        assert_eq!(input.marked_text_range(), Some(0..2));
+        input.replace_and_mark_text_in_range(None, "路", None);
+        assert_eq!(input.marked_text_range(), Some(0..1));
+    });
+    assert_eq!(app.doc_tags(DOC), ["release"]);
+}
+
+#[test]
+fn copying_a_tag_query_preserves_the_candidate_highlight() {
+    const DOC: &str = "doc-sync";
+    const MATCH: &str = "desktop.header.info.tag.option.architecture";
+    for (select_all, copy) in [("cmd-a", "cmd-c"), ("ctrl-a", "ctrl-c")] {
+        let app = Shell::new(1280);
+        app.update(|shell, _, cx| {
+            shell.state.open_doc_in_active_pane(DOC);
+            cx.notify();
+        });
+        app.window.request_frame();
+        app.open_page_information();
+        app.click("desktop.header.info.tag.add");
+        app.set_query("", "a");
+        app.key(select_all);
+        app.key("down");
+        assert!(app.is_highlighted(MATCH));
+        app.key(copy);
+        assert!(app.is_highlighted(MATCH), "{copy}");
+        assert_eq!(
+            app.app
+                .update(|app| app.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("a")
+        );
+        app.key("enter");
+        assert_eq!(app.doc_tags(DOC), ["rust", "release", "architecture"]);
+    }
+}

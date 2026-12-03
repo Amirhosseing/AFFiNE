@@ -1,11 +1,13 @@
 mod inspector_outline;
 mod outline_rail;
+mod trash_and_tags;
 mod virtual_rows;
 
 use ui::{
     AnyWindowHandle, AppContext, Application, ApplicationHandle, Bounds, Context, HeadlessPlatform,
-    HeadlessWindow, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput,
-    Point, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size,
+    HeadlessWindow, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, Window, WindowBounds, WindowHandle,
+    WindowOptions, point, px, size,
 };
 use ui_tokens::ThemeMode;
 
@@ -79,22 +81,36 @@ impl Shell {
     }
 
     fn right_click(&self, id: &str) {
+        self.press(id, MouseButton::Right, Modifiers::default());
+    }
+
+    fn press(&self, id: &str, button: MouseButton, modifiers: Modifiers) {
         let position = self.position(id);
         self.window
             .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Right,
+                button,
                 position,
+                modifiers,
                 click_count: 1,
                 ..Default::default()
             }));
         self.window
             .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
-                button: MouseButton::Right,
+                button,
                 position,
+                modifiers,
                 click_count: 1,
-                ..Default::default()
             }));
         self.window.request_frame();
+    }
+
+    fn input<T>(&self, f: impl FnOnce(&mut PlatformInputHandler) -> T) -> T {
+        let mut window = self.window.clone();
+        let mut handler = window.take_input_handler().expect("focused text input");
+        let out = f(&mut handler);
+        window.set_input_handler(handler);
+        self.window.request_frame();
+        out
     }
 
     fn scroll(&self, x: f32, y: f32, delta: f32) {

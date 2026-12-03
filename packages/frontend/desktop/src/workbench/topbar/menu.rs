@@ -6,7 +6,7 @@ use ui::{
 
 use crate::{
     DesktopFlexExt, INFO_ICON_SVG, PEEK_ICON_SVG, TRASH_ICON_SVG, doc_store::PageWidth,
-    settings_modal::page_width_picker, split_view::DocViewMode, state::DocInspectorTab,
+    split_view::DocViewMode, state::DocInspectorTab, views_extra::render_doc_info_body,
 };
 
 use ui_tokens::icons;
@@ -108,11 +108,7 @@ impl DesktopShellView {
         cx.notify();
     }
 
-    pub(in crate::workbench) fn close_header_overlay(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn close_header_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.header_overlay.take().is_some() {
             self.update_shell_focus(None, window, cx);
             cx.notify();
@@ -543,50 +539,13 @@ pub(in crate::workbench) fn render_header_overlay(
                 );
         }
         OverlayKind::Info => {
-            let tags = entry
-                .meta
-                .tags
-                .iter()
-                .map(|tag| shell.state.store.tag_label(tag))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut details = div()
-                .id("desktop.header.info.details")
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(div().truncate().child(name))
-                .child(info_row("Mode", mode.label(), palette))
-                .child(info_width_row(target, full_width, locked, palette, cx));
-            if !tags.is_empty() {
-                details = details.child(info_row("Tags", &tags, palette));
-            }
-            if let Some(date) = &entry.meta.journal_date {
-                details = details.child(info_row("Journal", date, palette));
-            }
-            let links = shell.state.store.backlinks_for(&target.doc);
-            if !links.is_empty() {
-                let names = links
-                    .iter()
-                    .map(|doc| doc.title.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                details = details.child(info_row("Backlinks", &names, palette));
-            }
-            let refs = entry
-                .meta
-                .outgoing_refs
-                .iter()
-                .filter_map(|id| shell.state.store.get_doc(id))
-                .map(|doc| doc.meta.title.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            if !refs.is_empty() {
-                details = details.child(info_row("Outgoing links", &refs, palette));
-            }
-            details.style().overflow.y = Some(ui::Overflow::Scroll);
-            card = card.child(details);
+            card = card.child(render_doc_info_body(
+                cx.entity(),
+                target.doc.clone(),
+                target.workspace.clone(),
+                shell.header_focus.clone(),
+                palette,
+            ));
         }
         OverlayKind::Share { choices, copied } => {
             let default = (mode == DocViewMode::Edgeless).then_some(mode);
@@ -691,69 +650,6 @@ pub(in crate::workbench) fn render_header_overlay(
             .child(card)
             .into_any_element(),
     )
-}
-
-fn info_label(
-    label: &'static str,
-    icon: &'static [u8],
-    palette: DesktopPalette,
-) -> impl IntoElement {
-    div()
-        .w(px(128.0))
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .flex_shrink(0.0)
-        .text_size(px(14.0))
-        .text_color(palette.text_secondary)
-        .child(
-            div()
-                .flex_shrink(0.0)
-                .child(glyph(icon, palette.text_secondary)),
-        )
-        .child(label)
-}
-
-fn info_row(label: &'static str, value: &str, palette: DesktopPalette) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .flex_shrink(0.0)
-        .text_size(px(14.0))
-        .child(info_label(label, INFO_ICON_SVG, palette))
-        .child(div().min_w_0().truncate().child(value.to_owned()))
-}
-
-fn info_width_row(
-    target: &DocTarget,
-    full_width: bool,
-    locked: bool,
-    palette: DesktopPalette,
-    cx: &mut Context<DesktopShellView>,
-) -> impl IntoElement {
-    let picker = page_width_picker(
-        &cx.entity(),
-        &target.doc,
-        &target.workspace,
-        (
-            [
-                "desktop.header.info.page_width.standard",
-                "desktop.header.info.page_width.full",
-            ],
-            Some("desktop.header.dialog"),
-        ),
-        full_width,
-        !locked,
-        palette,
-    );
-    div()
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .flex_wrap()
-        .child(info_label("Page width", PAGE_WIDTH_ICON_SVG, palette))
-        .child(picker)
 }
 
 #[cfg(test)]

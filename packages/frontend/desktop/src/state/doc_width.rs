@@ -34,10 +34,9 @@ impl DesktopAppState {
         is_openable_doc(&self.store, doc_id)
     }
 
+    /// Default view mode of a document that a pane can show. A pane shows a trashed document as
+    /// a read-only preview, so only a document that the workspace no longer holds has none.
     pub(crate) fn openable_doc_mode(&self, doc_id: &str) -> Option<DocViewMode> {
-        if !self.is_openable_doc(doc_id) {
-            return None;
-        }
         self.store
             .get_doc(doc_id)
             .map(|entry| match entry.meta.default_mode {
@@ -59,7 +58,7 @@ impl DesktopAppState {
         if self.doc_routes_revision != Some(revision) {
             let scope = self.current_scope();
             self.split
-                .retain_doc_routes(&scope, |id| is_openable_doc(&self.store, id));
+                .retain_doc_routes(&scope, |id| self.store.get_doc(id).is_some());
             self.doc_routes_revision = Some(revision);
         }
         for index in 0..self.split.panes.len() {

@@ -28,6 +28,7 @@ impl DesktopEditorHost {
             mounted.workspace_id == state.store.active_workspace().id
                 && tab.mode == DocViewMode::Edgeless
                 && tab.route.doc_id() == Some(mounted.doc_id.as_str())
+                && state.is_openable_doc(&mounted.doc_id)
         });
         let active = eligible.map(|mounted| &mounted.entity);
         if let Some(stage) = self.stage.take()

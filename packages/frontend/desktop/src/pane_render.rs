@@ -9,7 +9,10 @@ use crate::{
     doc_store::DesktopDocStore,
     editor_host::{DesktopEditorHost, open_inline_reference},
     split_view::{DesktopRoute, DocViewMode, PaneState},
-    views_extra::{render_doc_list_view, render_journals, render_outline_rail, render_trash_view},
+    views_extra::{
+        TRASH_FOOTER_HEIGHT, render_doc_list_view, render_journals, render_outline_rail,
+        render_trash_footer, render_trash_view,
+    },
     workbench::DesktopShellView,
 };
 
@@ -32,6 +35,14 @@ pub(crate) fn render_pane_content(
     let scroll_y = pane.scroll_y;
     match pane.active_route().clone() {
         DesktopRoute::Doc(doc_id) => {
+            let trashed = store
+                .get_doc(&doc_id)
+                .is_some_and(|entry| entry.meta.trashed);
+            let editor_height = if trashed {
+                (pane_height - TRASH_FOOTER_HEIGHT).max(0.0)
+            } else {
+                pane_height
+            };
             let Some(entity) = editor_host.ensure_pane_editor(
                 pane.id,
                 &doc_id,
@@ -40,7 +51,7 @@ pub(crate) fn render_pane_content(
                 origin_x,
                 origin_y,
                 pane_width,
-                pane_height,
+                editor_height,
                 store,
                 cx,
             ) else {
@@ -77,7 +88,7 @@ pub(crate) fn render_pane_content(
                         &doc_id,
                         store,
                         pane_width,
-                        pane_height,
+                        editor_height,
                         palette,
                         cx,
                     )
@@ -94,7 +105,8 @@ pub(crate) fn render_pane_content(
                 .child(
                     div()
                         .w_full()
-                        .h_full()
+                        .h(px(editor_height))
+                        .flex_shrink(0.0)
                         .capture_any_mouse_down(open_inline_reference(
                             entity.clone(),
                             Some(pane.id),
@@ -103,6 +115,7 @@ pub(crate) fn render_pane_content(
                         .child(entity),
                 )
                 .children(outline_rail)
+                .children(trashed.then(|| render_trash_footer(pane_idx, &doc_id, palette, cx)))
                 .into_any_element()
         }
         DesktopRoute::AllDocs => render_doc_list_view(

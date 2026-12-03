@@ -137,10 +137,13 @@ impl DesktopEditorHost {
         self.pane_entity(id)
     }
 
+    /// Drops the pane editors of deleted documents and the peek editor of a trashed or deleted
+    /// document. A pane keeps showing a trashed document as a read-only preview.
     pub(crate) fn retain_openable_editors(&mut self, state: &DesktopAppState, cx: &App) {
         let workspace = &state.store.active_workspace().id;
         self.pane_editors.retain(|_, mounted| {
-            let keep = &mounted.workspace_id != workspace || state.is_openable_doc(&mounted.doc_id);
+            let keep = &mounted.workspace_id != workspace
+                || state.store.get_doc(&mounted.doc_id).is_some();
             if !keep {
                 mounted.entity.read(cx).clear_wasm_html_embeds();
             }

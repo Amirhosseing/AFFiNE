@@ -7,6 +7,10 @@ use ui::{
 };
 use ui_tokens::{FONT_SANS, ThemeMode};
 
+mod footer;
+
+pub(crate) use footer::{TRASH_FOOTER_HEIGHT, render_trash_footer};
+
 use super::{
     PaneLocation, button, button_with_fill, display_time, max_width,
     scroll::{DocRowKey, RowStyle, doc_identity, virtual_scroll},
@@ -131,6 +135,30 @@ struct TrashControls {
 }
 
 impl TrashControls {
+    /// Opens a trashed document as a read-only preview: `Cmd/Ctrl` in a new tab, `Shift` in a
+    /// split when the window is wide enough, otherwise in this pane.
+    fn open(&self, id: String) -> impl Fn(&ui::ClickEvent, &mut Window, &mut App) + 'static {
+        let this = self.clone();
+        move |event, window, app| {
+            let modifiers = event.modifiers();
+            let split = modifiers.shift && window.viewport_size().width >= px(640.0);
+            this.shell.update(app, |shell, cx| {
+                let Some(pane_index) = this.location.pane_index(shell) else {
+                    return;
+                };
+                shell.state.split.focus_pane(pane_index);
+                if modifiers.platform || modifiers.control {
+                    shell.state.open_header_doc_in_new_tab(&id);
+                } else if split {
+                    shell.state.open_doc_in_split(&id);
+                } else {
+                    shell.state.open_doc_in_active_pane(&id);
+                }
+                cx.notify();
+            });
+        }
+    }
+
     fn action(
         &self,
         ids: Vec<String>,
@@ -394,10 +422,17 @@ fn trash_row(
         .child(select)
         .child(
             div()
+                .id(("DesktopTrashOpen", identity))
+                .snapshot(
+                    ui::snap_id!("desktop.trash.open.{}", doc.id),
+                    Some("desktop.trash.view"),
+                )
                 .flex_1()
                 .min_w(px(100.0))
                 .truncate()
-                .child(doc.title.clone()),
+                .cursor_pointer()
+                .child(doc.title.clone())
+                .on_click(controls.open(doc.id.clone())),
         )
         .child(
             div()

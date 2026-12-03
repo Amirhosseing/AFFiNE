@@ -388,7 +388,7 @@ impl DesktopAppState {
     }
 
     pub(crate) fn open_doc_in_split_with_mode(&mut self, doc_id: String, mode: DocViewMode) {
-        if !self.is_openable_doc(&doc_id) {
+        if self.store.get_doc(&doc_id).is_none() {
             return;
         }
         let scope = self.current_scope();
