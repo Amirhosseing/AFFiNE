@@ -64,6 +64,10 @@ impl RenderOnce for QuickSearchModal {
         let store = &state.store;
         let items = qs.items_with_split(store, &state.split);
         let palette = self.palette;
+        let mode = state.theme;
+        let tokens = crate::theme_tokens_for(mode);
+        let selected_bg = rgba_to_hsla(tokens.background_secondary);
+        let keycap_bg = rgba_to_hsla(tokens.background_tertiary);
         let selected = qs.selected_index.min(items.len().saturating_sub(1));
         let command_modifier = if app.platform_info().is_mac() {
             "⌘"
@@ -182,12 +186,12 @@ impl RenderOnce for QuickSearchModal {
                     .gap(px(12.0))
                     .rounded(px(4.0))
                     .bg(if index == selected {
-                        palette.bg_pill
+                        selected_bg
                     } else {
                         ui::transparent_black()
                     })
                     .cursor_pointer()
-                    .hover(move |s| s.bg(palette.bg_pill))
+                    .hover(move |s| s.bg(selected_bg))
                     .on_click(move |_, window, app| {
                         shell.update(app, |shell, cx| {
                             shell.sync_editors(cx);
@@ -240,7 +244,7 @@ impl RenderOnce for QuickSearchModal {
                         if is_doc {
                             detail
                         } else {
-                            detail.bg(palette.bg_pill).px(px(4.0)).rounded(px(4.0))
+                            detail.bg(keycap_bg).px(px(4.0)).rounded(px(4.0))
                         }
                     }))
                     .into_any_element(),
@@ -325,8 +329,7 @@ impl RenderOnce for QuickSearchModal {
             modal_top(vp_h)
         };
         let max_scroll = (content_height - height).max(0.0);
-        let mode = state.theme;
-        let panel = rgba_to_hsla(crate::theme_tokens_for(mode).background_overlay_panel);
+        let panel = rgba_to_hsla(tokens.background_overlay_panel);
         let scroll_y = qs.scroll_y.clamp(0.0, max_scroll);
         let row_origin = scroll_y.round();
         let scroll_shell = self.shell.clone();
@@ -484,7 +487,9 @@ mod tests {
         assert_eq!(updated_time(1_764_300_950), updated_time(1_764_300_950_000));
     }
 
-    fn open_test_shell() -> (
+    fn open_test_shell(
+        theme: ThemeMode,
+    ) -> (
         ApplicationHandle,
         WindowHandle<DesktopShellView>,
         HeadlessWindow,
@@ -503,7 +508,7 @@ mod tests {
                 },
                 |_, cx| {
                     cx.new(|cx| {
-                        let state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+                        let state = DesktopAppState::seed_showcase(theme, "2026-12-02");
                         DesktopShellView::new(state, cx)
                     })
                 },
@@ -520,7 +525,7 @@ mod tests {
 
     #[test]
     fn quick_search_desktop_modal_uses_640_pixels_and_13_percent_top_inset() {
-        let (app, handle, window) = open_test_shell();
+        let (app, handle, window) = open_test_shell(ThemeMode::Light);
         app.update(|cx| {
             handle
                 .update(cx, |shell, window, cx| shell.open_search(window, cx))
@@ -539,8 +544,85 @@ mod tests {
     }
 
     #[test]
+    fn quick_search_selected_row_and_keycaps_use_secondary_and_tertiary_backgrounds() {
+        use ui::Background;
+        use ui_tokens::Rgba;
+
+        for (theme, selected, keycap) in [
+            (
+                ThemeMode::Light,
+                Rgba::new(244, 244, 245, 255),
+                Rgba::new(238, 238, 238, 255),
+            ),
+            (
+                ThemeMode::Dark,
+                Rgba::new(37, 37, 37, 255),
+                Rgba::new(48, 48, 48, 255),
+            ),
+        ] {
+            let (app, handle, window) = open_test_shell(theme);
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| {
+                        shell.open_search(window, cx);
+                        shell.state.quick_search.set_query("Toggle Sidebar");
+                    })
+                    .expect("desktop view");
+            });
+            window.request_frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, _| {
+                        let state = shell.state();
+                        let items = state
+                            .quick_search
+                            .items_with_split(&state.store, &state.split);
+                        let index = state.quick_search.selected_index;
+                        let id = match &items[index] {
+                            QuickSearchItem::Doc { doc_id, .. } => {
+                                format!("desktop.qs.doc.{doc_id}")
+                            }
+                            QuickSearchItem::Command(_) => format!("desktop.qs.cmd.{index}"),
+                        };
+                        let elements = &window.frame_snapshot().elements;
+                        let scaled = |id: &str| {
+                            let b = elements[id].bounds;
+                            Bounds::new(point(px(b.x), px(b.y)), size(px(b.width), px(b.height)))
+                                .scale(1.0)
+                        };
+                        let quads = &window.rendered_scene().quads;
+                        let row = scaled(&id);
+                        let selected = Background::from(rgba_to_hsla(selected));
+                        assert!(
+                            quads
+                                .iter()
+                                .any(|quad| quad.bounds == row && quad.background == selected),
+                            "{theme:?}: the selected row must paint the secondary background"
+                        );
+                        let command_rows: Vec<_> = elements
+                            .keys()
+                            .filter(|id| id.starts_with("desktop.qs.cmd."))
+                            .map(|id| scaled(id))
+                            .collect();
+                        let keycap = Background::from(rgba_to_hsla(keycap));
+                        assert!(
+                            quads.iter().any(|quad| {
+                                quad.background == keycap
+                                    && command_rows
+                                        .iter()
+                                        .any(|row| row.contains(&quad.bounds.center()))
+                            }),
+                            "{theme:?}: command keycaps must paint the tertiary background"
+                        );
+                    })
+                    .expect("desktop view");
+            });
+        }
+    }
+
+    #[test]
     fn quick_search_submit_and_click_persist_the_query_as_document_title() {
-        let (app, handle, window) = open_test_shell();
+        let (app, handle, window) = open_test_shell(ThemeMode::Light);
         for (click, command, mode) in [
             (false, QuickCommandId::NewPage, DocMode::Page),
             (true, QuickCommandId::NewEdgeless, DocMode::Edgeless),

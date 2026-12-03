@@ -2,7 +2,7 @@
 
 use affine_store::directory::DocMode;
 use ui::{
-    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
 };
 
@@ -186,7 +186,7 @@ impl RowPresentation<'_, '_> {
             .text_color(palette.text_muted)
             .rounded(px(4.0))
             .cursor_pointer()
-            .hover(move |s| s.bg(palette.bg_hover))
+            .hover(move |s| s.bg(palette.hover_overlay))
             .child(label)
             .child(icon_view(arrow, palette).size(px(12.0)))
             .on_click(self.cx.listener(move |this, _, _, cx| {
@@ -273,15 +273,19 @@ impl RowPresentation<'_, '_> {
                 cx.notify();
             }));
         let target = TreeTarget::Group(route.clone());
-        let row = row_shell(row_id.clone().into(), self.active_route == &route, palette)
-            .snapshot(row_id.clone(), Some("desktop.sidebar"))
-            .child(disclosure)
-            .child(title_label(label, palette))
-            .on_click(self.cx.listener(move |this, _, window, cx| {
-                this.state.navigate_active_pane(route.clone());
-                close_drawer(&mut this.state.sidebar, window);
-                cx.notify();
-            }));
+        let row = row_shell(
+            row_id.clone().into(),
+            self.active_route == &route,
+            palette.hover_color,
+        )
+        .snapshot(row_id.clone(), Some("desktop.sidebar"))
+        .child(disclosure)
+        .child(title_label(label, palette))
+        .on_click(self.cx.listener(move |this, _, window, cx| {
+            this.state.navigate_active_pane(route.clone());
+            close_drawer(&mut this.state.sidebar, window);
+            cx.notify();
+        }));
         let row = self.hover_row(row, &row_id);
         self.actions(row, &row_id, target, false).into_any_element()
     }
@@ -296,7 +300,7 @@ impl RowPresentation<'_, '_> {
         active: bool,
     ) -> ui::Stateful<ui::Div> {
         let palette = self.palette;
-        let row = row_shell(id.to_owned().into(), active, palette)
+        let row = row_shell(id.to_owned().into(), active, palette.hover_color)
             .snapshot(id, Some("desktop.sidebar"))
             .pl(px(indent(depth)))
             .child(self.node_icon(id, icon, expanded))
@@ -449,7 +453,9 @@ fn title_label(label: String, palette: DesktopPalette) -> ui::Div {
         })
 }
 
-fn row_shell(id: ui::SharedString, active: bool, palette: DesktopPalette) -> ui::Stateful<ui::Div> {
+/// Web paints hover and the active route with one color: `hoverOverlay` on navigation rows
+/// and `--affine-hover-color` on tree nodes.
+fn row_shell(id: ui::SharedString, active: bool, highlight: Hsla) -> ui::Stateful<ui::Div> {
     div()
         .id(id)
         .flex()
@@ -462,8 +468,8 @@ fn row_shell(id: ui::SharedString, active: bool, palette: DesktopPalette) -> ui:
         .rounded(px(4.0))
         .overflow_hidden()
         .cursor_pointer()
-        .hover(move |s| s.bg(palette.bg_hover))
-        .when(active, |el| el.bg(palette.bg_hover))
+        .hover(move |s| s.bg(highlight))
+        .when(active, |el| el.bg(highlight))
 }
 
 pub(crate) fn nav_row(
@@ -473,7 +479,7 @@ pub(crate) fn nav_row(
     active: bool,
     palette: DesktopPalette,
 ) -> ui::Stateful<ui::Div> {
-    row_shell(id.into(), active, palette)
+    row_shell(id.into(), active, palette.hover_overlay)
         .child(icon_view(icon, palette))
         .child(title_label(label.into(), palette))
 }

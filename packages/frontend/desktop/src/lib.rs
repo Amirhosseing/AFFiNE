@@ -103,9 +103,11 @@ pub struct DesktopPalette {
     pub accent: Hsla,
     pub accent_soft: Hsla,
     pub danger: Hsla,
-    pub danger_soft: Hsla,
-    pub success: Hsla,
     pub scrim: Hsla,
+    /// `--affine-v2-layer-background-hoverOverlay`: sidebar navigation rows.
+    pub hover_overlay: Hsla,
+    /// `--affine-hover-color`: sidebar tree nodes.
+    pub hover_color: Hsla,
 }
 
 fn rgba_to_hsla(c: Rgba) -> Hsla {
@@ -130,6 +132,11 @@ pub(crate) fn theme_tokens_for(mode: ThemeMode) -> &'static ThemeTokens {
         ThemeMode::Light => &LIGHT_THEME,
         ThemeMode::Dark => &DARK_THEME,
     }
+}
+
+/// Resolves a CSS color token, or `fallback` when the theme does not define it.
+pub(crate) fn theme_color(t: &ThemeTokens, css_var: &str, fallback: Rgba) -> Hsla {
+    rgba_to_hsla(t.color(css_var).unwrap_or(fallback))
 }
 
 pub(crate) fn theme_shadow<S: FromIterator<ui::BoxShadow>>(mode: ThemeMode, token: &str) -> S {
@@ -206,15 +213,9 @@ pub fn palette_for(mode: ThemeMode) -> DesktopPalette {
             ui::hsla(0.58, 0.85, 0.52, 0.10)
         },
         danger: ui::hsla(0.0, 0.76, 0.56, 1.0),
-        danger_soft: if is_dark {
-            ui::hsla(0.0, 0.72, 0.52, 0.18)
-        } else {
-            ui::hsla(0.0, 0.76, 0.56, 0.10)
-        },
-        success: ui::hsla(0.39, 0.62, 0.44, 1.0),
-        scrim: t
-            .color("--affine-v2-layer-background-modal")
-            .map_or_else(|| rgba_to_hsla(t.background_modal), rgba_to_hsla),
+        scrim: theme_color(t, "--affine-v2-layer-background-modal", t.background_modal),
+        hover_overlay: theme_color(t, "--affine-v2-layer-background-hoverOverlay", t.hover),
+        hover_color: rgba_to_hsla(t.hover),
     }
 }
 

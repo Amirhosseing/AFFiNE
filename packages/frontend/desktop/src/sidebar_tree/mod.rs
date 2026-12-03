@@ -424,4 +424,146 @@ mod tests {
             assert!(build_rows(&sidebar, &store).contains(&child));
         }
     }
+
+    #[test]
+    fn sidebar_navigation_and_section_rows_use_hover_overlay_and_tree_nodes_use_hover_color()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use ui::{
+            AppContext, Application, Background, Bounds, HeadlessPlatform, Modifiers,
+            MouseMoveEvent, PlatformInput, WindowBounds, WindowOptions, point, size,
+        };
+        use ui_tokens::{Rgba, ThemeMode};
+
+        use crate::{DesktopAppState, register_desktop_fonts, rgba_to_hsla};
+
+        for (theme, overlay, hover_color) in [
+            (
+                ThemeMode::Light,
+                Rgba::new(0, 0, 0, 13),
+                Rgba::new(0, 0, 0, 10),
+            ),
+            (
+                ThemeMode::Dark,
+                Rgba::new(255, 255, 255, 23),
+                Rgba::new(255, 255, 255, 26),
+            ),
+        ] {
+            let platform = HeadlessPlatform::new(1440, 900, 1.0);
+            let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+            let handle = app.update(|cx| {
+                register_desktop_fonts(cx)?;
+                let state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(1440.0), px(900.0)),
+                        ))),
+                        ..WindowOptions::default()
+                    },
+                    |_, cx| cx.new(|cx| DesktopShellView::new(state, cx)),
+                )
+            })?;
+            let window = platform
+                .windows()
+                .into_iter()
+                .next()
+                .context("get the headless window")?;
+            window.request_frame();
+            let favorite = app.update(|cx| {
+                handle.update(cx, |_, window, _| {
+                    window
+                        .frame_snapshot()
+                        .elements
+                        .keys()
+                        .find_map(|id| id.strip_prefix("desktop.sidebar.fav."))
+                        .map(ToOwned::to_owned)
+                })
+            })?;
+            let favorite = favorite.context("a favorite document row")?;
+            let favorite_row = format!("desktop.sidebar.fav.{favorite}");
+            for (route, hovered, row, expected) in [
+                (
+                    DesktopRoute::AllDocs,
+                    None,
+                    "desktop.sidebar.all_docs",
+                    overlay,
+                ),
+                (
+                    DesktopRoute::AllDocs,
+                    Some("desktop.sidebar.journals"),
+                    "desktop.sidebar.journals",
+                    overlay,
+                ),
+                (
+                    DesktopRoute::AllDocs,
+                    Some("desktop.sidebar.sec.favorites"),
+                    "desktop.sidebar.sec.favorites",
+                    overlay,
+                ),
+                (
+                    DesktopRoute::Doc(favorite.clone()),
+                    None,
+                    favorite_row.as_str(),
+                    hover_color,
+                ),
+                (
+                    DesktopRoute::AllDocs,
+                    Some("desktop.sidebar.folder.f-eng"),
+                    "desktop.sidebar.folder.f-eng",
+                    hover_color,
+                ),
+            ] {
+                app.update(|cx| {
+                    handle.update(cx, |shell, _, cx| {
+                        match &route {
+                            DesktopRoute::Doc(id) => shell.state.open_doc_in_active_pane(id),
+                            route => shell.state.navigate_active_pane(route.clone()),
+                        }
+                        cx.notify();
+                    })
+                })?;
+                window.request_frame();
+                let position = app.update(|cx| {
+                    handle.update(cx, |_, window, _| {
+                        let elements = &window.frame_snapshot().elements;
+                        hovered.map_or(point(px(1000.0), px(450.0)), |id| {
+                            let bounds = elements[id].bounds;
+                            point(
+                                px(bounds.x + bounds.width * 0.5),
+                                px(bounds.y + bounds.height * 0.5),
+                            )
+                        })
+                    })
+                })?;
+                window.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }));
+                window.request_frame();
+                app.update(|cx| {
+                    handle.update(cx, |_, window, _| {
+                        let bounds = window.frame_snapshot().elements[row].bounds;
+                        let bounds = Bounds::new(
+                            point(px(bounds.x), px(bounds.y)),
+                            size(px(bounds.width), px(bounds.height)),
+                        )
+                        .scale(1.0);
+                        let background = Background::from(rgba_to_hsla(expected));
+                        assert!(
+                            window
+                                .rendered_scene()
+                                .quads
+                                .iter()
+                                .any(|quad| quad.bounds == bounds && quad.background == background),
+                            "{theme:?}: {row} must paint {expected:?}"
+                        );
+                    })
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
