@@ -331,12 +331,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Mesa Lavapipe Vulkan driver, headers, and CJK/Emoji fallback fonts
+      - name: Install Mesa Lavapipe Vulkan runtime and CJK and emoji fonts
         run: |
           t0=$(date +%s)
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libfontconfig1-dev libfreetype-dev lld fonts-wqy-zenhei fonts-noto-color-emoji
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 fonts-wqy-zenhei fonts-noto-color-emoji
           echo "Install system packages	$(( $(date +%s) - t0 ))" >> /tmp/np-wasm-timings.tsv
 
       - name: Install Rust toolchain
@@ -714,12 +714,13 @@ jobs:
         if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: |
           mkdir -p artifacts
-          cargo run --locked --bin bs-harness --features harness -- render \
+          cargo build --locked --profile test -p playground --features harness --bin bs-harness --tests
+          ./target/debug/bs-harness render \
             --out artifacts/macos-run1.png \
             --snapshot artifacts/macos-run1.json \
             --width 1280 \
             --height 800
-          cargo run --locked --bin bs-harness --features harness -- render \
+          ./target/debug/bs-harness render \
             --out artifacts/macos-run2.png \
             --snapshot artifacts/macos-run2.json \
             --width 1280 \
@@ -731,7 +732,7 @@ jobs:
           echo "Run 1 SHA256: $sha1"
           echo "Run 2 SHA256: $sha2"
           test "$sha1" = "$sha2"
-          cargo run --locked --bin bs-harness --features harness -- audit --snapshot artifacts/macos-run1.json
+          ./target/debug/bs-harness audit --snapshot artifacts/macos-run1.json
 
       - name: Upload macOS headless artifacts
         if: needs.changes.outputs.desktop-leaf-only != 'true'
