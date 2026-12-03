@@ -356,9 +356,7 @@ impl PlaygroundView {
         }
     }
 
-    /// Execute one command from the drag-handle block action menu (`MoveUp`, `MoveDown`,
-    /// `Duplicate`, `Copy`, `Delete`) as a single undoable step without mutating
-    /// `editor.block_selection` as an implicit parameter channel.
+    /// Run one drag-handle menu command. Each document edit takes one undo step.
     pub(super) fn execute_block_menu_action(
         &mut self,
         block_id: &str,
@@ -368,7 +366,10 @@ impl PlaygroundView {
     ) -> DocResult {
         if self.mode == crate::PlaygroundMode::Page
             && self.page_readonly
-            && action != BlockMenuAction::Copy
+            && !matches!(
+                action,
+                BlockMenuAction::Copy | BlockMenuAction::CopyMarkdown | BlockMenuAction::CopyLink
+            )
         {
             return Ok(());
         }
@@ -397,6 +398,9 @@ impl PlaygroundView {
                 }
                 cx.notify();
             }
+            BlockMenuAction::CopyMarkdown | BlockMenuAction::CopyLink => {
+                self.copy_grabber_selection(block_id, action, cx);
+            }
             BlockMenuAction::Duplicate => {
                 let Some(snapshot) = self.snapshot.clone() else {
                     return Ok(());
@@ -424,7 +428,11 @@ impl PlaygroundView {
                 } else {
                     vec![block_id.to_string()]
                 };
-                let _ = self.convert_blocks_by_ids(&turn_into_ids, command, false, window, cx)?;
+                if matches!(command, SlashCommand::Equation | SlashCommand::Callout) {
+                    self.run_equation_or_callout_conversion(&turn_into_ids, command, window, cx)?;
+                } else {
+                    self.convert_blocks_by_ids(&turn_into_ids, command, false, window, cx)?;
+                }
             }
         }
         Ok(())

@@ -15,7 +15,7 @@ use crate::{block_flow::FlowRect, theme::Palette};
 
 use super::*;
 use dropdowns::{
-    render_align_dropdown, render_highlight_dropdown, render_more_dropdown,
+    FORMAT_MORE_MENU_WIDTH, render_align_dropdown, render_highlight_dropdown, render_more_dropdown,
     render_turn_into_dropdown,
 };
 use link_fields::{render_toolbar_link_row, render_toolbar_text_row};
@@ -493,7 +493,7 @@ impl Overlays {
                         TOOLBAR_MENU_MIN_W.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0)),
                         scene.direction,
                     ),
-                    viewport,
+                    scene,
                     current_turn_into_id,
                     progress,
                     interactive,
@@ -536,10 +536,12 @@ impl Overlays {
                         "format",
                         "more",
                         placed.rect,
-                        TOOLBAR_MENU_MIN_W.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0)),
+                        FORMAT_MORE_MENU_WIDTH
+                            .min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0)),
                         scene.direction,
                     ),
                     viewport,
+                    scene.screen_transform.is_none(),
                     progress,
                     interactive,
                     palette,

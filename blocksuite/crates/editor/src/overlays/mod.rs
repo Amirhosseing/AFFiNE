@@ -141,7 +141,7 @@ use toolbar::{FormatToolbar, utf16_to_byte};
 
 use std::collections::{BTreeSet, HashMap};
 
-use blocksuite_playground_doc::read::PageSnapshot;
+use blocksuite_playground_doc::read::{BlockContent, BlockNode, PageSnapshot};
 use ui::{Context, Motion, MotionCurve, Pixels, Point, Window};
 
 /// Host callbacks required by [`Overlays`] page-layer and popover builders.
@@ -261,6 +261,28 @@ pub(super) const HOVER_SLACK: f32 = 9.0;
 
 pub use events::{DocEdit, OverlayEffects, OverlayEvent};
 
+/// The outermost Callout that contains `block_id` under `node`: `None` when `node` does not
+/// contain the block, `Some(None)` when no Callout contains it. One pass from the top that only
+/// enters blocks with children and stops at the block.
+pub fn outermost_callout_of<'a>(
+    node: &'a BlockNode,
+    block_id: &str,
+    outer: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    let outer = outer.or_else(|| {
+        matches!(node.content, BlockContent::Callout { .. }).then_some(node.id.as_str())
+    });
+    node.children.iter().find_map(|child| {
+        if child.id == block_id {
+            Some(outer)
+        } else if child.children.is_empty() {
+            None
+        } else {
+            outermost_callout_of(child, block_id, outer)
+        }
+    })
+}
+
 /// Everything the overlays read about the page for one event or frame.
 #[derive(Clone, Copy)]
 pub struct OverlayScene<'a> {
@@ -299,6 +321,8 @@ pub struct OverlayScene<'a> {
     pub selected_latex_block: Option<&'a str>,
     /// The editor's finished, formattable text selection, for frames.
     pub selection: Option<&'a SelectionFormat>,
+    /// A selected block is inside a Callout and cannot turn into another Callout.
+    pub selection_inside_callout: bool,
     /// Optional camera-mapped transform when editing inside an Edgeless Note / EdgelessText.
     pub screen_transform: Option<OverlayScreenTransform>,
     /// Suppress the desktop floating format button row when native mobile selection UI owns the menu.
@@ -640,6 +664,7 @@ mod pane_dismissal_tests {
                 selected_callout_block: None,
                 selected_latex_block: None,
                 selection: None,
+                selection_inside_callout: false,
                 screen_transform: None,
                 suppress_floating_format_buttons: false,
                 page_readonly: false,

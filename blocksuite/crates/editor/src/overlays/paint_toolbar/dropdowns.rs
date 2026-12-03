@@ -13,18 +13,16 @@ use super::*;
 
 pub(super) fn render_turn_into_dropdown<V: OverlayHost>(
     toolbar_rect: FlowRect,
-    viewport: FlowRect,
+    scene: &OverlayScene<'_>,
     current_id: Option<&'static str>,
     progress: f32,
     interactive: bool,
     palette: &Palette,
     cx: &mut Context<V>,
 ) -> Option<(FlowRect, AnyElement)> {
-    let items: Vec<SlashItem> = FORMAT_TURN_INTO_IDS
-        .iter()
-        .map(|id| slash_item_const(id))
-        .filter(|item| item.id != "divider")
-        .collect();
+    let viewport = scene.popover_viewport();
+    let items: Vec<_> =
+        super::block_menu::turn_into_items(!scene.selection_inside_callout).collect();
     let width = TOOLBAR_MENU_MIN_W.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0));
     let height = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
         + items.len() as f32 * TOOLBAR_MENU_ROW_H)
@@ -262,18 +260,23 @@ pub(super) fn render_highlight_dropdown<V: OverlayHost>(
     Some((placed.rect, panel.child(content).into_any_element()))
 }
 
+pub(super) const FORMAT_MORE_MENU_WIDTH: f32 = 192.0;
+
 pub(super) fn render_more_dropdown<V: OverlayHost>(
     anchor: FlowRect,
     viewport: FlowRect,
+    can_copy_block_link: bool,
     progress: f32,
     interactive: bool,
     palette: &Palette,
     cx: &mut Context<V>,
 ) -> Option<(FlowRect, AnyElement)> {
-    let width = TOOLBAR_MENU_MIN_W.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0));
-    let height =
-        (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER) + 3.0 * TOOLBAR_MENU_ROW_H + 9.0)
-            .round();
+    let width = FORMAT_MORE_MENU_WIDTH.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0));
+    let row_count = if can_copy_block_link { 5.0 } else { 4.0 };
+    let height = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
+        + row_count * TOOLBAR_MENU_ROW_H
+        + 9.0)
+        .round();
     let placed = place_popover(
         anchor,
         (width, height),
@@ -294,12 +297,27 @@ pub(super) fn render_more_dropdown<V: OverlayHost>(
     for (id, label, icon_name, action) in [
         ("copy", "Copy", "CopyIcon", FormatMoreAction::Copy),
         (
+            "copy_markdown",
+            "Copy as Markdown",
+            "CopyIcon",
+            FormatMoreAction::CopyMarkdown,
+        ),
+        (
+            "copy_link",
+            "Copy link to block",
+            "LinkIcon",
+            FormatMoreAction::CopyLink,
+        ),
+        (
             "duplicate",
             "Duplicate",
             "DuplicateIcon",
             FormatMoreAction::Duplicate,
         ),
     ] {
+        if action == FormatMoreAction::CopyLink && !can_copy_block_link {
+            continue;
+        }
         panel = panel.child(toolbar_menu_row(
             format!("fmt-more-{id}"),
             ui::snap_id!("overlay.format_toolbar.more.{id}"),

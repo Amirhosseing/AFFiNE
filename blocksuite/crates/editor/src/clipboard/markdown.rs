@@ -7,19 +7,34 @@ use serde_json::{Value, json};
 use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
 use super::{Slice, SliceBlock, sanitize::sanitize_url, text_value};
+use crate::rich_text::{InlineMarkSet, InlineReference};
 
-/// Export a [`Slice`] to standard GitHub-Flavored Markdown.
+/// Resolves an inline `@reference` to the title and URL of its Markdown link.
+pub type ReferenceLink<'a> = dyn Fn(&InlineReference) -> Option<(String, String)> + 'a;
+
+/// Export a [`Slice`] to standard GitHub-Flavored Markdown, keeping inline references as their text.
 pub fn slice_to_markdown(slice: &Slice) -> String {
+    slice_to_markdown_with(slice, &|_| None)
+}
+
+/// Export a [`Slice`] to GitHub-Flavored Markdown and write each inline `@reference` that
+/// `reference_link` resolves as `[title](url)` (`0.27.5` `referenceDeltaToMarkdownAdapterMatcher`).
+pub fn slice_to_markdown_with(slice: &Slice, reference_link: &ReferenceLink) -> String {
     let mut lines = Vec::new();
     for block in &slice.content {
-        export_block(block, 0, &mut lines);
+        export_block(block, 0, reference_link, &mut lines);
     }
     lines.join("\n")
 }
 
-fn export_block(block: &SliceBlock, depth: usize, out: &mut Vec<String>) {
+fn export_block(
+    block: &SliceBlock,
+    depth: usize,
+    reference_link: &ReferenceLink,
+    out: &mut Vec<String>,
+) {
     let indent = "  ".repeat(depth);
-    let inline = delta_to_markdown(&block.delta());
+    let inline = delta_to_markdown(&block.delta(), reference_link);
     match block.flavour.as_str() {
         "affine:code" => {
             let lang = block
@@ -46,7 +61,8 @@ fn export_block(block: &SliceBlock, depth: usize, out: &mut Vec<String>) {
                 out.push(format!("{indent}> {inline}"));
             }
             for child in &block.children {
-                out.push(format!("{indent}> {}", delta_to_markdown(&child.delta())));
+                let child = delta_to_markdown(&child.delta(), reference_link);
+                out.push(format!("{indent}> {child}"));
             }
             return;
         }
@@ -93,7 +109,7 @@ fn export_block(block: &SliceBlock, depth: usize, out: &mut Vec<String>) {
         },
     }
     for child in &block.children {
-        export_block(child, depth + 1, out);
+        export_block(child, depth + 1, reference_link, out);
     }
 }
 
@@ -170,7 +186,7 @@ fn export_table_markdown(block: &SliceBlock) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-fn delta_to_markdown(delta: &[TextDeltaOp]) -> String {
+fn delta_to_markdown(delta: &[TextDeltaOp], reference_link: &ReferenceLink) -> String {
     let mut out = String::new();
     for op in delta {
         let TextDeltaOp::Insert {
@@ -186,6 +202,20 @@ fn delta_to_markdown(delta: &[TextDeltaOp]) -> String {
                 out.push_str(&format!("${tex}$"));
                 continue;
             }
+            let reference = InlineMarkSet::from_attrs(attrs)
+                .reference
+                .and_then(|reference| reference_link(&reference));
+            if let Some((title, _)) = &reference {
+                chunk = title
+                    .chars()
+                    .flat_map(|c| {
+                        matches!(c, '\\' | '[' | ']')
+                            .then_some('\\')
+                            .into_iter()
+                            .chain([c])
+                    })
+                    .collect();
+            }
             if attrs.get("code") == Some(&Any::True) {
                 chunk = format!("`{chunk}`");
             }
@@ -198,10 +228,14 @@ fn delta_to_markdown(delta: &[TextDeltaOp]) -> String {
             if attrs.get("bold") == Some(&Any::True) {
                 chunk = format!("**{chunk}**");
             }
-            if let Some(Any::String(url)) = attrs.get("link")
-                && let Some(safe) = sanitize_url(url)
-            {
-                chunk = format!("[{chunk}]({safe})");
+            let url = reference
+                .map(|(_, url)| url)
+                .or_else(|| match attrs.get("link") {
+                    Some(Any::String(url)) => sanitize_url(url),
+                    _ => None,
+                });
+            if let Some(url) = url {
+                chunk = format!("[{chunk}]({url})");
             }
         }
         out.push_str(&chunk);

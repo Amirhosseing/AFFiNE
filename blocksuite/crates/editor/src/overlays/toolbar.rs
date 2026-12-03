@@ -32,6 +32,8 @@ pub enum FormatAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FormatMoreAction {
     Copy,
+    CopyMarkdown,
+    CopyLink,
     Duplicate,
     Delete,
 }

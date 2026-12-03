@@ -245,10 +245,20 @@ impl Overlays {
                                 let world = paint_page::effective_drag_handle_rect(s, block)?;
                                 Some(s.world_to_screen(&world))
                             });
+                            let allow_callout = scene
+                                .and_then(|s| s.snapshot.root.as_ref())
+                                .is_none_or(|root| {
+                                    !drag.dragged_ids.iter().any(|id| {
+                                        outermost_callout_of(root, id, None).flatten().is_some()
+                                    })
+                                });
                             effects.select_block = Some(drag.block_id.clone());
                             self.open_block_menu(drag.block_id, anchor, can_up, can_down, now_ms);
                             if let Some(menu) = self.block_menu_mut() {
                                 menu.handle_screen_rect = handle_screen_rect;
+                                menu.can_copy_link =
+                                    scene.is_none_or(|s| s.screen_transform.is_none());
+                                menu.allow_callout = allow_callout;
                             }
                         }
                     } else if let Some(slot) = drag.slot {
@@ -429,8 +439,23 @@ impl Overlays {
             }
             OverlayEvent::BlockMenuToggleTurnInto => {
                 if let Some(menu) = self.block_menu_mut() {
-                    menu.turn_into_open = !menu.turn_into_open;
+                    menu.toggle_turn_into();
                     effects.redraw = true;
+                }
+            }
+            OverlayEvent::BlockMenuHoverRow(row) => {
+                if let Some(menu) = self.block_menu_mut() {
+                    effects.redraw = menu.hover_row(row);
+                }
+            }
+            OverlayEvent::BlockMenuHoverConversion(row) => {
+                if let Some(menu) = self.block_menu_mut() {
+                    effects.redraw = menu.hover_conversion(row);
+                }
+            }
+            OverlayEvent::BlockMenuScroll { submenu, delta } => {
+                if let Some(menu) = self.block_menu_mut() {
+                    effects.redraw = menu.scroll(submenu, delta);
                 }
             }
             OverlayEvent::CloseBlockMenu => {

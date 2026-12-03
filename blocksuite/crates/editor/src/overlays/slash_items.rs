@@ -653,9 +653,9 @@ pub const fn slash_item_const(id: &str) -> SlashItem {
 
 /// Block conversion commands offered by desktop `FormatToolbar`'s `Turn into ▾` dropdown,
 /// derived from the single authoritative [`SLASH_ITEMS`] registry.
-pub const FORMAT_TURN_INTO_IDS: [&str; 13] = [
-    "text", "h1", "h2", "h3", "h4", "h5", "h6", "bulleted", "numbered", "todo", "toggle", "code",
-    "quote",
+pub const FORMAT_TURN_INTO_IDS: [&str; 14] = [
+    "text", "h1", "h2", "h3", "h4", "h5", "h6", "bulleted", "numbered", "todo", "code", "equation",
+    "quote", "callout",
 ];
 
 /// Look up a built-in slash item by its stable `id` (shared by `KeyboardToolbar`).

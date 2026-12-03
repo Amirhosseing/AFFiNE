@@ -1,9 +1,10 @@
 //! Deterministic tests for the link popup dropdown rows under real clicks, the hover leave
-//! delay of the link popup under a moving pointer, and the closing of block toolbar submenus.
+//! delay of the link popup under a moving pointer, the closing of block toolbar submenus, and
+//! the copy, link and scroll behavior of the block menu and the formatting toolbar.
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{cell::RefCell, rc::Rc, time::Duration};
 
     use blocksuite_playground_doc::{
         read::BlockContent,
@@ -13,7 +14,8 @@ mod tests {
     use y_octo::{Any, TextAttributes};
 
     use crate::{
-        HOME_PAGE_ID, PlaygroundTheme, TOPBAR_HEIGHT,
+        BlockLink, HOME_PAGE_ID, PlaygroundTheme, TOPBAR_HEIGHT,
+        block_link::ParsedBlockLink,
         editor_session::DocPoint,
         overlays::{
             ActiveSelection, BlockToolbarSubmenu, BookmarkCardStyle, BookmarkToolbarAction,
@@ -30,12 +32,26 @@ mod tests {
     }
 
     fn open_page_at(width: u32, build: impl FnOnce(&mut PageDocSession)) -> Session {
-        let session = open(width, 800, PlaygroundTheme::Light);
+        open_page_sized(width, 800, &[], build)
+    }
+
+    /// A `width` × `height` window on the page of `open_page`, in a workspace that also
+    /// holds the `(id, title)` pages of `other_pages`.
+    fn open_page_sized(
+        width: u32,
+        height: u32,
+        other_pages: &[(&str, &str)],
+        build: impl FnOnce(&mut PageDocSession),
+    ) -> Session {
+        let session = open(width, height, PlaygroundTheme::Light);
         let mut state = DocState::new("link-popup-submenus", 93).unwrap();
         state
             .workspace
             .create_page(HOME_PAGE_ID, "Page", 1)
             .unwrap();
+        for &(id, title) in other_pages {
+            state.workspace.create_page(id, title, 1).unwrap();
+        }
         {
             let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
             page.add_block(
@@ -63,6 +79,542 @@ mod tests {
         session.view(|v, cx| v.set_document(state, cx));
         let _ = session.settle();
         session
+    }
+
+    fn copy_menu_page() -> Session {
+        copy_menu_page_sized(800)
+    }
+
+    fn copy_menu_page_sized(height: u32) -> Session {
+        open_page_sized(1280, height, &[], |page| {
+            for (id, text) in [("first", "alpha beta"), ("second", "gamma delta")] {
+                page.add_block(
+                    id,
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: text.into(),
+                    },
+                    Some("n"),
+                    None,
+                    3,
+                )
+                .unwrap();
+            }
+            page.format_text(
+                "first",
+                "prop:text",
+                6,
+                4,
+                TextAttributes::from([("bold".into(), Any::True)]),
+                4,
+            )
+            .unwrap();
+        })
+    }
+
+    fn open_block_menu(session: &Session, block_id: &str) -> ui::FrameSnapshot {
+        let frame = session.settle();
+        let bounds = element(&frame, &format!("page.block.{block_id}")).bounds;
+        session.pointer(bounds.x + 12.0, bounds.y + 8.0, false);
+        session.click(&session.settle(), "overlay.drag_handle");
+        session.settle()
+    }
+
+    fn clipboard(session: &Session) -> Option<String> {
+        session
+            .app
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    }
+
+    fn assert_toast(session: &Session, message: &str) {
+        assert_eq!(
+            element(&session.settle(), "overlay.context_menu.toast")
+                .text
+                .as_deref(),
+            Some(message),
+        );
+    }
+
+    #[test]
+    fn block_menu_and_format_bar_copy_markdown_and_page_links() {
+        let session = copy_menu_page();
+        session.view(|v, _| v.set_block_link_origin(Some("https://editor.example.org")));
+        for (start, end, markdown, target) in [
+            (
+                DocPoint::new("first", 6),
+                DocPoint::new("first", 10),
+                "**beta**",
+                "first",
+            ),
+            (
+                DocPoint::new("second", 5),
+                DocPoint::new("first", 6),
+                "**beta**\ngamma",
+                "first%2Csecond",
+            ),
+        ] {
+            for (action, expected, toast) in [
+                ("copy_markdown", markdown.to_string(), "Copied as Markdown"),
+                (
+                    "copy_link",
+                    format!(
+                        "https://editor.example.org/workspace/link-popup-submenus/doc%3Ahome?blockIds={target}"
+                    ),
+                    "Copied link to clipboard",
+                ),
+            ] {
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |v, w, cx| {
+                            v.select_document_range(
+                                crate::editor_session::DocumentSelection {
+                                    anchor: start.clone(),
+                                    focus: end.clone(),
+                                },
+                                w,
+                                cx,
+                            );
+                        })
+                        .unwrap()
+                });
+                session.click(&session.settle(), "overlay.format_toolbar.more");
+                session.click(
+                    &session.settle(),
+                    &format!("overlay.format_toolbar.more.{action}"),
+                );
+                assert_eq!(clipboard(&session).as_deref(), Some(expected.as_str()));
+                assert_toast(&session, toast);
+                assert!(
+                    !session
+                        .settle()
+                        .elements
+                        .contains_key("overlay.format_toolbar.more_menu")
+                );
+            }
+        }
+
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, w, cx| {
+                    v.set_block_selection(vec!["second".into(), "first".into()], false, w, cx);
+                })
+                .unwrap()
+        });
+        for (entry, expected, toast) in [
+            (
+                "copy_markdown",
+                "alpha **beta**\ngamma delta".to_string(),
+                "Copied as Markdown",
+            ),
+            (
+                "copy_link",
+                "https://editor.example.org/workspace/link-popup-submenus/doc%3Ahome?blockIds=first%2Csecond".to_string(),
+                "Copied link to clipboard",
+            ),
+        ] {
+            session.click(&session.settle(), "overlay.format_toolbar.more");
+            session.click(
+                &session.settle(),
+                &format!("overlay.format_toolbar.more.{entry}"),
+            );
+            assert_eq!(clipboard(&session).as_deref(), Some(expected.as_str()));
+            assert_toast(&session, toast);
+            session.click(
+                &open_block_menu(&session, "first"),
+                &format!("overlay.block_menu.{entry}"),
+            );
+            assert_eq!(clipboard(&session).as_deref(), Some(expected.as_str()));
+            assert_toast(&session, toast);
+            assert!(!session.settle().elements.contains_key("overlay.block_menu"));
+        }
+    }
+
+    #[test]
+    fn block_menu_and_format_bar_copy_page_references_as_markdown_links() {
+        let origin = "https://editor.example.org/workspace/link-popup-submenus";
+        let expected = format!(
+            "See [Edgeless notes]({origin}/doc%3Aedgeless?mode=edgeless&blockIds=b1%2Cb2), \
+             [\\[alias\\]]({origin}/doc%3Aedgeless) and [Untitled]({origin}/missing)."
+        );
+        let session = open_page_sized(1280, 800, &[("doc:edgeless", "Edgeless notes")], |page| {
+            page.add_block(
+                "refs",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "See @, @ and @.".into(),
+                },
+                Some("n"),
+                None,
+                3,
+            )
+            .unwrap();
+            for (offset, page_id, title, params) in [
+                (4, "doc:edgeless", None, true),
+                (7, "doc:edgeless", Some("[alias]"), false),
+                (13, "missing", None, false),
+            ] {
+                let mut reference = y_octo::AHashMap::from_iter([
+                    ("type".into(), Any::String("LinkedPage".into())),
+                    ("pageId".into(), Any::String(page_id.into())),
+                ]);
+                if let Some(title) = title {
+                    reference.insert("title".into(), Any::String(title.into()));
+                }
+                if params {
+                    let ids = ["b1", "b2"].map(|id| Any::String(id.into()));
+                    let params = y_octo::AHashMap::from_iter([
+                        ("mode".into(), Any::String("edgeless".into())),
+                        ("blockIds".into(), Any::Array(ids.into())),
+                        ("elementIds".into(), Any::Array(Vec::new())),
+                    ]);
+                    reference.insert("params".into(), Any::Object(Box::new(params)));
+                }
+                let attrs =
+                    TextAttributes::from([("reference".into(), Any::Object(Box::new(reference)))]);
+                page.format_text("refs", "prop:text", offset, 1, attrs, 4)
+                    .unwrap();
+            }
+        });
+        session.view(|v, _| v.set_block_link_origin(Some("https://editor.example.org")));
+        for menu in ["format", "grabber"] {
+            session.app.update(|cx| {
+                cx.write_to_clipboard(ui::ClipboardItem::new_string(String::new()));
+            });
+            if menu == "format" {
+                session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection {
+                    block_id: "refs".into(),
+                    start_utf16: 0,
+                    end_utf16: 15,
+                })));
+                session.click(&session.settle(), "overlay.format_toolbar.more");
+                session.click(
+                    &session.settle(),
+                    "overlay.format_toolbar.more.copy_markdown",
+                );
+            } else {
+                session.click(
+                    &open_block_menu(&session, "refs"),
+                    "overlay.block_menu.copy_markdown",
+                );
+            }
+            assert_eq!(
+                clipboard(&session).as_deref(),
+                Some(expected.as_str()),
+                "{menu}"
+            );
+            assert_toast(&session, "Copied as Markdown");
+        }
+    }
+
+    #[test]
+    fn block_menu_scrolls_rows_into_a_short_window_by_wheel_and_keys() {
+        let session = copy_menu_page_sized(260);
+        let rows_inside = |frame: &ui::FrameSnapshot, ids: &[&str]| {
+            let menu = element(frame, "overlay.block_menu").bounds;
+            ids.iter().all(|id| {
+                frame.elements.get(*id).is_some_and(|row| {
+                    row.bounds.y >= menu.y
+                        && row.bounds.y + row.bounds.height <= menu.y + menu.height
+                })
+            })
+        };
+        let frame = open_block_menu(&session, "first");
+        let menu = element(&frame, "overlay.block_menu").bounds;
+        assert!(menu.y + menu.height <= 260.0 - 8.0, "{menu:?}");
+        assert!(rows_inside(&frame, &["overlay.block_menu.turn_into"]));
+        assert!(!rows_inside(&frame, &["overlay.block_menu.delete"]));
+
+        let (x, y) = (menu.x + menu.width * 0.5, menu.y + menu.height * 0.5);
+        session.pointer(x, y, false);
+        session
+            .headless
+            .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                position: ui::point(ui::px(x), ui::px(y)),
+                delta: ui::ScrollDelta::Pixels(ui::point(ui::px(0.0), ui::px(-400.0))),
+                modifiers: ui::Modifiers::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                source: ui::ScrollSource::Pointer,
+            }));
+        session.platform.run_until_parked();
+        let frame = session.settle();
+        let ends = ["overlay.block_menu.copy_link", "overlay.block_menu.delete"];
+        assert!(rows_inside(&frame, &ends));
+        assert!(!rows_inside(&frame, &["overlay.block_menu.turn_into"]));
+        session.click(&frame, "overlay.block_menu.delete");
+        assert!(session.node("first").is_none());
+        assert!(!session.settle().elements.contains_key("overlay.block_menu"));
+
+        open_block_menu(&session, "second");
+        session.key("up");
+        let frame = session.settle();
+        assert!(element(&frame, "overlay.block_menu.delete").focused);
+        assert!(rows_inside(&frame, &ends));
+        session.key("down");
+        let frame = session.settle();
+        assert!(element(&frame, "overlay.block_menu.turn_into").focused);
+        assert!(rows_inside(&frame, &["overlay.block_menu.turn_into"]));
+        session.key("up");
+        session.key("enter");
+        assert!(session.node("second").is_none());
+    }
+
+    #[test]
+    fn copied_multi_block_page_links_open_ordered_ids_in_the_editor() {
+        let session = copy_menu_page();
+        session.view(|v, _| v.set_block_link_origin(Some("https://editor.example.org")));
+        let single_opened = Rc::new(RefCell::new(Vec::new()));
+        let single_sink = single_opened.clone();
+        session.view(|v, _| {
+            v.set_block_link_handler(move |target, url, _| {
+                single_sink.borrow_mut().push((target, url.to_owned()));
+            });
+        });
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, w, cx| {
+                    v.set_block_selection(vec!["first".into(), "second".into()], false, w, cx);
+                })
+                .unwrap()
+        });
+        session.click(&session.settle(), "overlay.format_toolbar.more");
+        session.click(&session.settle(), "overlay.format_toolbar.more.copy_link");
+        let url = clipboard(&session).unwrap();
+        let link = BlockLink {
+            origin: "https://editor.example.org".into(),
+            workspace_id: "link-popup-submenus".into(),
+            doc_id: HOME_PAGE_ID.into(),
+            block_id: "first".into(),
+        };
+        let ordered_ids = vec!["first".to_owned(), "second".to_owned()];
+        assert_eq!(
+            BlockLink::parse(&url),
+            Some(ParsedBlockLink::Page {
+                link: link.clone(),
+                block_ids: ordered_ids.clone(),
+            })
+        );
+        // Without a multi-block handler, fall back to the single-block handler without opening externally.
+        session.view(|v, cx| v.open_editor_url(url.clone(), cx));
+        assert_eq!(*single_opened.borrow(), [(link.clone(), url.clone())]);
+        session.view(|v, _| assert_eq!(v.last_external_opened_url(), None));
+
+        // With a page-block handler, deliver the full ordered IDs and skip both fallback and external open.
+        let page_opened = Rc::new(RefCell::new(Vec::new()));
+        let page_sink = page_opened.clone();
+        session.view(|v, _| {
+            v.set_page_block_link_handler(move |target, ids, url, _| {
+                page_sink.borrow_mut().push((target, ids, url.to_owned()));
+            });
+        });
+        session.view(|v, cx| v.open_editor_url(url.clone(), cx));
+        assert_eq!(*page_opened.borrow(), [(link, ordered_ids, url)]);
+        assert_eq!(single_opened.borrow().len(), 1);
+        session.view(|v, _| assert_eq!(v.last_external_opened_url(), None));
+
+        // A malformed multi-ID link bypasses both handlers and falls through to external open.
+        let malformed = format!(
+            "https://editor.example.org/workspace/link-popup-submenus/{HOME_PAGE_ID}?blockIds=first%2C%2Csecond"
+        );
+        session.view(|v, cx| v.open_editor_url(malformed.clone(), cx));
+        assert_eq!(page_opened.borrow().len(), 1);
+        assert_eq!(single_opened.borrow().len(), 1);
+        session.view(|v, _| assert_eq!(v.last_external_opened_url(), Some(malformed.as_str())));
+    }
+
+    #[test]
+    fn block_menu_and_format_bar_hide_block_links_in_active_notes() {
+        let session = copy_menu_page();
+        session.view(|v, cx| {
+            v.set_mode_immediate(crate::PlaygroundMode::Edgeless, cx);
+            v.set_edgeless_camera(-200.0, -140.0, 1.0, cx);
+        });
+        session.settle();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, w, cx| {
+                    assert!(v.edgeless_begin_inline_edit("n", w, cx));
+                })
+                .unwrap()
+        });
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection {
+            block_id: "first".into(),
+            start_utf16: 6,
+            end_utf16: 10,
+        })));
+        session.click(&session.settle(), "overlay.format_toolbar.more");
+        let format = session.settle();
+        assert!(
+            !format
+                .elements
+                .contains_key("overlay.format_toolbar.more.copy_link")
+        );
+        session.click(&format, "overlay.format_toolbar.more.copy_markdown");
+        assert_eq!(clipboard(&session).as_deref(), Some("**beta**"));
+        assert_toast(&session, "Copied as Markdown");
+
+        session.overlay(OverlayEvent::DragHandlePress {
+            block_id: "first".into(),
+            anchor: (240.0, 200.0),
+        });
+        session.overlay(OverlayEvent::PointerUp);
+        let grabber = session.settle();
+        assert!(
+            !grabber
+                .elements
+                .contains_key("overlay.block_menu.copy_link")
+        );
+        session.click(&grabber, "overlay.block_menu.copy_markdown");
+        assert_eq!(clipboard(&session).as_deref(), Some("alpha **beta**"));
+        assert_toast(&session, "Copied as Markdown");
+    }
+
+    #[test]
+    fn block_menu_wraps_keyboard_selection_and_switches_submenus_on_hover() {
+        let session = copy_menu_page();
+        open_block_menu(&session, "first");
+        let focus = |id: &str| assert!(element(&session.settle(), id).focused, "{id}");
+        session.key("up");
+        focus("overlay.block_menu.delete");
+        session.key("down");
+        focus("overlay.block_menu.turn_into");
+        session.key("right");
+        focus("overlay.block_menu.turn_into.text");
+        session.key("up");
+        focus("overlay.block_menu.turn_into.callout");
+        session.key("down");
+        focus("overlay.block_menu.turn_into.text");
+        session.key("left");
+        focus("overlay.block_menu.turn_into");
+        assert!(
+            !session
+                .settle()
+                .elements
+                .contains_key("overlay.block_menu.turn_into_menu")
+        );
+        session.key("enter");
+        focus("overlay.block_menu.turn_into.text");
+        session.key("escape");
+        assert!(!session.settle().elements.contains_key("overlay.block_menu"));
+
+        open_block_menu(&session, "first");
+        let hover = |id| {
+            let bounds = element(&session.settle(), id).bounds;
+            session.pointer(bounds.x + 16.0, bounds.y + bounds.height * 0.5, false);
+        };
+        hover("overlay.block_menu.turn_into");
+        assert!(
+            session
+                .settle()
+                .elements
+                .contains_key("overlay.block_menu.turn_into_menu")
+        );
+        hover("overlay.block_menu.copy");
+        assert!(
+            !session
+                .settle()
+                .elements
+                .contains_key("overlay.block_menu.turn_into_menu")
+        );
+        focus("overlay.block_menu.copy");
+        hover("overlay.block_menu.turn_into");
+        session.key("down");
+        session.key("down");
+        session.key("enter");
+        assert!(!session.settle().elements.contains_key("overlay.block_menu"));
+        session.view(|view, _| {
+            assert!(matches!(
+                view.page_snapshot()
+                    .unwrap()
+                    .block("first")
+                    .unwrap()
+                    .content,
+                BlockContent::Paragraph {
+                    kind: ParagraphType::H1,
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[test]
+    fn block_menu_and_format_bar_convert_equations_and_callouts() {
+        for (menu, conversion) in [
+            ("format", "callout"),
+            ("format", "equation"),
+            ("grabber", "callout"),
+            ("grabber", "equation"),
+        ] {
+            let session = copy_menu_page();
+            let prefix = if menu == "format" {
+                session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection {
+                    block_id: "first".into(),
+                    start_utf16: 6,
+                    end_utf16: 10,
+                })));
+                "overlay.format_toolbar"
+            } else {
+                open_block_menu(&session, "first");
+                "overlay.block_menu"
+            };
+            session.click(&session.settle(), &format!("{prefix}.turn_into"));
+            session.click(
+                &session.settle(),
+                &format!("{prefix}.turn_into.{conversion}"),
+            );
+            let child = session.view(|v, _| {
+                let snapshot = v.page_snapshot().unwrap();
+                let replacement = &snapshot.block("n").unwrap().children[0];
+                match (&replacement.content, conversion) {
+                    (BlockContent::Callout { .. }, "callout") => {
+                        let p = &replacement.children[0];
+                        let BlockContent::Paragraph {
+                            kind: ParagraphType::Text,
+                            text,
+                            ..
+                        } = &p.content
+                        else {
+                            panic!("missing Callout paragraph");
+                        };
+                        assert_eq!(text.plain, "alpha beta");
+                        assert!(marks_in_range(text, 6, 10).bold);
+                        Some(p.id.clone())
+                    }
+                    (BlockContent::Latex { latex, .. }, "equation") => {
+                        assert_eq!(latex, "alpha beta");
+                        None
+                    }
+                    (content, _) => panic!("{menu}: unexpected {content:?} after {conversion}"),
+                }
+            });
+            if let Some(child) = child {
+                session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection {
+                    block_id: child,
+                    start_utf16: 6,
+                    end_utf16: 10,
+                })));
+                session.click(&session.settle(), "overlay.format_toolbar.turn_into");
+                let frame = session.settle();
+                assert!(
+                    frame
+                        .elements
+                        .contains_key("overlay.format_toolbar.turn_into_menu")
+                );
+                assert!(
+                    !frame
+                        .elements
+                        .contains_key("overlay.format_toolbar.turn_into.callout")
+                );
+            }
+            session.undo();
+            session.view(|v, _| {
+                let snapshot = v.page_snapshot().unwrap();
+                assert_eq!(snapshot.block("n").unwrap().children[0].id, "first");
+            });
+        }
     }
 
     fn linked_paragraph(

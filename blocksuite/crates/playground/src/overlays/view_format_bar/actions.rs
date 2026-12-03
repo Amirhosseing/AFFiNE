@@ -1,10 +1,18 @@
-//! `FormatToolbar` mutation actions and trailing-canvas click handler.
+//! `FormatToolbar` actions and trailing-canvas click handler.
 
 use super::{
     Any, BlockAlign, BlockMenuAction, BlockSpec, Context, DocError, DocPoint, DocResult,
     DocumentSelection, EquationTarget, FlowKind, FormatMoreAction, OverlayEvent, PlaygroundView,
     SessionValue, TextAttributes, TextDeltaOp, TextInsert, Window, marks_in_range, slice_utf16,
     view_link_popup,
+};
+
+use blocksuite_playground_doc::read::PageSnapshot;
+
+use crate::{
+    block_flow::FlowLayout,
+    editor_session::RangeBlocks,
+    overlays::{SlashCommand, find_parent, outermost_callout_of},
 };
 
 impl PlaygroundView {
@@ -293,28 +301,297 @@ impl PlaygroundView {
         )
     }
 
-    /// Execute `Copy` / `Duplicate` / `Delete` from the desktop Format Bar's `More (...)` menu.
+    /// Execute an action from the desktop format toolbar More menu.
     pub(crate) fn run_format_more(
         &mut self,
         action: FormatMoreAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DocResult {
-        let target_block = self
+        let mapped = match action {
+            FormatMoreAction::CopyMarkdown => {
+                let slice = if self.editor.selection.is_some() {
+                    self.clipboard_slice()
+                } else {
+                    self.block_selection_slice()
+                };
+                self.copy_markdown(slice, cx);
+                return Ok(());
+            }
+            FormatMoreAction::CopyLink => {
+                if self.mode == crate::PlaygroundMode::Page {
+                    let ids = self.format_selection_block_ids();
+                    self.copy_page_block_link(&ids, cx);
+                }
+                return Ok(());
+            }
+            FormatMoreAction::Copy => BlockMenuAction::Copy,
+            FormatMoreAction::Duplicate => BlockMenuAction::Duplicate,
+            FormatMoreAction::Delete => BlockMenuAction::Delete,
+        };
+        let block_id = self
             .editor
             .selection
             .as_ref()
             .map(|s| s.focus.block_id.clone())
             .or_else(|| self.editor.block_selection.first().cloned());
-        let Some(block_id) = target_block else {
+        if let Some(block_id) = block_id {
+            self.execute_block_menu_action(&block_id, mapped, window, cx)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::overlays) fn format_selection_block_ids(&self) -> Vec<String> {
+        let Some(snapshot) = self.page_snapshot() else {
+            return Vec::new();
+        };
+        if self.editor.selection.is_some() {
+            return self.flow_layout().map_or_else(Vec::new, |layout| {
+                self.format_text_block_ids(snapshot, &layout)
+            });
+        }
+        snapshot
+            .root
+            .iter()
+            .flat_map(|root| root.walk())
+            .filter(|block| self.editor.block_selection.contains(&block.id))
+            .map(|block| block.id.clone())
+            .collect()
+    }
+
+    fn format_text_block_ids(&self, snapshot: &PageSnapshot, layout: &FlowLayout) -> Vec<String> {
+        let Some((start, end, _, _, _)) = self
+            .editor
+            .selection
+            .as_ref()
+            .filter(|selection| !selection.empty())
+            .and_then(|selection| selection.ordered(layout))
+        else {
+            return Vec::new();
+        };
+        if start.block_id == end.block_id {
+            return vec![start.block_id.clone()];
+        }
+        let Some(range) = RangeBlocks::between_in_scope(
+            snapshot,
+            &self.active_content_scope(),
+            &start.block_id,
+            &end.block_id,
+        ) else {
+            return Vec::new();
+        };
+        std::iter::once(start.block_id.clone())
+            .chain(range.intermediate)
+            .chain(std::iter::once(end.block_id.clone()))
+            .collect()
+    }
+
+    pub(in crate::overlays) fn format_selection_inside_callout(
+        &self,
+        snapshot: &PageSnapshot,
+        layout: &FlowLayout,
+    ) -> bool {
+        let Some(root) = snapshot.root.as_ref() else {
+            return false;
+        };
+        if self.editor.selection.is_some() {
+            self.format_text_block_ids(snapshot, layout)
+                .iter()
+                .any(|id| outermost_callout_of(root, id, None).flatten().is_some())
+        } else {
+            self.editor
+                .block_selection
+                .iter()
+                .any(|id| outermost_callout_of(root, id, None).flatten().is_some())
+        }
+    }
+
+    pub(in crate::overlays) fn copy_grabber_selection(
+        &mut self,
+        block_id: &str,
+        action: BlockMenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = if self.editor.block_selection.iter().any(|id| id == block_id) {
+            self.format_selection_block_ids()
+        } else {
+            vec![block_id.to_owned()]
+        };
+        match action {
+            BlockMenuAction::CopyMarkdown => self.copy_markdown(self.slice_for_block_ids(&ids), cx),
+            BlockMenuAction::CopyLink => self.copy_page_block_link(&ids, cx),
+            _ => {}
+        }
+    }
+
+    fn copy_markdown(&mut self, slice: Option<crate::clipboard::Slice>, cx: &mut Context<Self>) {
+        if let Some(markdown) = slice
+            .map(|slice| slice.to_markdown_with(&|r| Some(self.reference_markdown_link(r))))
+            .filter(|text| !text.is_empty())
+        {
+            cx.write_to_clipboard(ui::ClipboardItem::new_string(markdown));
+            self.show_timed_context_toast("Copied as Markdown", cx);
+        }
+    }
+
+    fn copy_page_block_link(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        if self.mode != crate::PlaygroundMode::Page || ids.is_empty() {
+            return;
+        }
+        let Some(snapshot) = self.page_snapshot() else {
+            return;
+        };
+        if ids.iter().any(|id| snapshot.block(id).is_none()) {
+            return;
+        }
+        let url = crate::BlockLink::page_selection_url(
+            self.block_link_origin.as_deref(),
+            self.document().workspace.room(),
+            &snapshot.doc_id,
+            ids,
+        );
+        cx.write_to_clipboard(ui::ClipboardItem::new_string(url));
+        self.show_timed_context_toast("Copied link to clipboard", cx);
+    }
+
+    pub(in crate::overlays) fn run_equation_or_callout_conversion(
+        &mut self,
+        ids: &[String],
+        command: SlashCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult {
+        let Some(snapshot) = self.snapshot.clone() else {
             return Ok(());
         };
-        let mapped = match action {
-            FormatMoreAction::Copy => BlockMenuAction::Copy,
-            FormatMoreAction::Duplicate => BlockMenuAction::Duplicate,
-            FormatMoreAction::Delete => BlockMenuAction::Delete,
+        let Some(root) = snapshot.root.as_ref() else {
+            return Ok(());
         };
-        self.execute_block_menu_action(&block_id, mapped, window, cx)
+        let callout = command == SlashCommand::Callout;
+        let mut plans = Vec::new();
+        for id in ids {
+            let Some((parent, slot)) = find_parent(root, id) else {
+                continue;
+            };
+            let source = &parent.children[slot];
+            if callout
+                && ids.iter().any(|other| {
+                    other != id
+                        && snapshot.block(other).is_some_and(|ancestor| {
+                            ancestor.walk().skip(1).any(|child| child.id == *id)
+                        })
+                })
+            {
+                continue;
+            }
+            let Some(text) = self.block_text(id) else {
+                if callout {
+                    return Ok(());
+                }
+                continue;
+            };
+            if callout {
+                if !matches!(
+                    parent.flavour.as_str(),
+                    "affine:note"
+                        | "affine:database"
+                        | "affine:paragraph"
+                        | "affine:list"
+                        | "affine:edgeless-text"
+                        | "affine:transcription"
+                ) || outermost_callout_of(root, id, None).flatten().is_some()
+                {
+                    return Ok(());
+                }
+            } else if !matches!(
+                parent.flavour.as_str(),
+                "affine:note" | "affine:edgeless-text" | "affine:paragraph" | "affine:list"
+            ) {
+                continue;
+            }
+            let text = text.to_owned();
+            let replacement = self.fresh_block_id();
+            let paragraph = callout.then(|| self.fresh_block_id());
+            plans.push((source, &parent.id, slot, replacement, paragraph, text));
+        }
+        if plans.is_empty() {
+            return Ok(());
+        }
+
+        let before = self.selection_snapshot();
+        let now = self.now_ms(cx) as u64;
+        let page = self.page_mut()?;
+        let commit = page.structural_edit(now, |page| {
+            for (source, parent, slot, replacement, paragraph, text) in &plans {
+                if let Some(paragraph) = paragraph {
+                    let (rich, _) = page.read_editable_text(&source.id)?;
+                    page.add_block(
+                        replacement,
+                        command.block_spec(),
+                        Some(parent),
+                        Some(*slot as u64),
+                        now,
+                    )?;
+                    page.add_block(
+                        paragraph,
+                        SlashCommand::Paragraph(
+                            blocksuite_playground_doc::schema::ParagraphType::Text,
+                        )
+                        .block_spec(),
+                        Some(replacement),
+                        Some(0),
+                        now,
+                    )?;
+                    if !rich.delta.is_empty() {
+                        page.apply_text_delta(paragraph, "prop:text", &rich.delta, now)?;
+                    }
+                    for (index, child) in source.children.iter().enumerate() {
+                        page.reparent_block(&child.id, &source.id, paragraph, index as u64, now)?;
+                    }
+                    page.delete_block_subtree(parent, &source.id, now)?;
+                } else {
+                    page.convert_block_flavour(
+                        &source.id,
+                        replacement,
+                        BlockSpec::Latex {
+                            latex: text.clone(),
+                        },
+                        now,
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        if commit.is_some()
+            && let Some(before) = before
+        {
+            page.set_undo_selection_snapshot(before)?;
+        }
+        self.editor.last_typing = None;
+        if let Some(selection) = self.editor.selection.as_mut().filter(|_| callout) {
+            for point in [&mut selection.anchor, &mut selection.focus] {
+                if let Some(paragraph) = plans.iter().find_map(|(source, _, _, _, paragraph, _)| {
+                    (source.id == point.block_id)
+                        .then_some(paragraph.as_ref())
+                        .flatten()
+                }) {
+                    point.block_id.clone_from(paragraph);
+                }
+            }
+            self.did_edit(commit, None, window, cx);
+        } else {
+            self.did_edit(commit, None, window, cx);
+            self.set_block_selection(
+                plans
+                    .into_iter()
+                    .map(|(_, _, _, replacement, _, _)| replacement)
+                    .collect(),
+                false,
+                window,
+                cx,
+            );
+        }
+        Ok(())
     }
 
     /// Apply alignment to `Paragraph` and `List` blocks in `block_selection` when no text selection is active.

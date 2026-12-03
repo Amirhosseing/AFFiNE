@@ -508,6 +508,7 @@ mod tests {
             selected_callout_block: None,
             selected_latex_block: None,
             selection: None,
+            selection_inside_callout: false,
             screen_transform: None,
             suppress_floating_format_buttons: false,
             page_readonly: false,

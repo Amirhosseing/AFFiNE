@@ -118,7 +118,7 @@ fn string_list_attr(value: Option<&Any>) -> Vec<String> {
 }
 
 impl InlineMarkSet {
-    fn from_attrs(attrs: &TextAttributes) -> Self {
+    pub(crate) fn from_attrs(attrs: &TextAttributes) -> Self {
         let enabled = |key| attrs.get(key) == Some(&Any::True);
         let reference = match attrs.get("reference") {
             Some(Any::Object(obj)) => string_attr(obj.get("type"))

@@ -241,6 +241,15 @@ pub enum OverlayEvent {
     },
     /// Toggle the `Turn into` submenu inside the open drag-handle block action menu.
     BlockMenuToggleTurnInto,
+    /// Hover a main row of the drag-handle block menu.
+    BlockMenuHoverRow(usize),
+    /// Hover a conversion in the drag-handle submenu.
+    BlockMenuHoverConversion(usize),
+    /// Scroll the drag-handle menu, or its `Turn into` submenu, by a wheel delta.
+    BlockMenuScroll {
+        submenu: bool,
+        delta: f32,
+    },
     /// Dismiss the drag-handle block action menu.
     CloseBlockMenu,
     /// Execute a command from the drag-handle block action menu.

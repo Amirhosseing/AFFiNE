@@ -37,32 +37,6 @@ const TODO_PHASE2_OFFSETS: [(f32, f32); 6] = [
     (-32.0, -16.0),
 ];
 
-/// The outermost Callout that contains `block_id` under `node`: `None` when `node` does not
-/// contain the block, `Some(None)` when no Callout contains it. One pass from the top that only
-/// enters blocks with children and stops at the block.
-fn outermost_callout_of<'a>(
-    node: &'a blocksuite_playground_doc::read::BlockNode,
-    block_id: &str,
-    outer: Option<&'a str>,
-) -> Option<Option<&'a str>> {
-    let outer = outer.or_else(|| {
-        matches!(
-            node.content,
-            blocksuite_playground_doc::read::BlockContent::Callout { .. }
-        )
-        .then_some(node.id.as_str())
-    });
-    node.children.iter().find_map(|child| {
-        if child.id == block_id {
-            Some(outer)
-        } else if child.children.is_empty() {
-            None
-        } else {
-            outermost_callout_of(child, block_id, outer)
-        }
-    })
-}
-
 /// Compute a block's gutter handle rect in world space, shifting Callout child blocks outside
 /// the Callout card's outer border so `+⋮⋮` never overlaps the Callout's `ⓘ` / emoji icon.
 pub(crate) fn effective_drag_handle_rect(
@@ -656,6 +630,7 @@ mod tests {
                     selected_latex_block: None,
                     selected_embed_block: None,
                     selection: None,
+                    selection_inside_callout: false,
                     screen_transform: None,
                     suppress_floating_format_buttons: false,
                     page_readonly: false,

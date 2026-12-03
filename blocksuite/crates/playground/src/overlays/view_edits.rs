@@ -66,6 +66,12 @@ impl PlaygroundView {
         let now = self.now_ms(cx) as u64;
         match edit {
             DocEdit::Mark(key) => self.format_mark(key, window, cx),
+            DocEdit::TurnInto(command)
+                if matches!(command, SlashCommand::Equation | SlashCommand::Callout) =>
+            {
+                let ids = self.format_selection_block_ids();
+                self.run_equation_or_callout_conversion(&ids, command, window, cx)
+            }
             DocEdit::TurnInto(command) => {
                 let Some(block_id) = self
                     .editor

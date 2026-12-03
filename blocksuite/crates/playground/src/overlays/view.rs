@@ -88,6 +88,9 @@ impl PlaygroundView {
             selected_callout_block,
             selected_latex_block,
             selection,
+            selection_inside_callout: self.overlays.toolbar_submenu()
+                == Some(ToolbarSubmenu::TurnInto)
+                && self.format_selection_inside_callout(snapshot, layout),
             screen_transform,
             suppress_floating_format_buttons: self.native_selection_ui,
             page_readonly: self.mode == PlaygroundMode::Page && self.page_readonly,
@@ -399,6 +402,7 @@ impl PlaygroundView {
             self.execute_context_menu_action(action, menu_target, window, cx);
         }
         if let Some(block_id) = effects.select_block {
+            self.editor_focus.focus(window, cx);
             self.select_block_for_menu(block_id, window, cx);
         }
         if let Some(ids) = effects.set_block_selection {

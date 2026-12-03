@@ -551,6 +551,11 @@ impl Slice {
         markdown::slice_to_markdown(self)
     }
 
+    /// Export as Markdown with inline `@reference` links resolved by `reference_link`.
+    pub fn to_markdown_with(&self, reference_link: &markdown::ReferenceLink) -> String {
+        markdown::slice_to_markdown_with(self, reference_link)
+    }
+
     pub fn from_markdown(md: &str) -> Option<Self> {
         let mut slice = markdown::parse_markdown_blocks(md)?;
         sanitize::sanitize_slice(&mut slice);
