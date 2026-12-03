@@ -29,6 +29,19 @@ const DRIVER_BIN =
   process.env.BS_DOC_DRIVER_BIN ??
   resolve(NATIVE_DIR, 'target/debug/examples/bs_doc_driver');
 
+function waitForSeedClaim(client: RoomWebSocketClient): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const claimSeed = client.claimSeed.bind(client);
+  vi.spyOn(client, 'claimSeed').mockImplementationOnce(key => {
+    const claim = claimSeed(key);
+    // The relay handles frames in order on this socket. It replies to the
+    // non-document claim immediately, even while the page claim is queued.
+    claimSeed('test:seed-queue-barrier').then(() => resolve(), reject);
+    return claim;
+  });
+  return promise;
+}
+
 function normalizeYValue(val: unknown): unknown {
   if (val instanceof Y.Map) {
     const entries = Array.from(val.entries()).sort(([a], [b]) =>
@@ -959,6 +972,7 @@ describe('Rust bs-relay + WorkspaceSession <-> JS BlockSuite TestWorkspace', () 
     };
 
     // Survivor enqueues first (Waiter #1), then Observer enqueues second (Waiter #2).
+    const survivorClaim = waitForSeedClaim(survivorClient);
     const survivorInitPromise = initRoomDocWithSeed({
       collection: survivorWs,
       roomClient: survivorClient,
@@ -966,7 +980,8 @@ describe('Rust bs-relay + WorkspaceSession <-> JS BlockSuite TestWorkspace', () 
       seedKey: 'seed:doc:home',
       seed: () => presetStyleSeed(survivorWs),
     });
-    await new Promise(resolve => setTimeout(resolve, 60));
+    await survivorClaim;
+    const observerClaim = waitForSeedClaim(observerClient);
     const observerInitPromise = initRoomDocWithSeed({
       collection: observerWs,
       roomClient: observerClient,
@@ -975,8 +990,7 @@ describe('Rust bs-relay + WorkspaceSession <-> JS BlockSuite TestWorkspace', () 
       seed: () => presetStyleSeed(observerWs),
     });
 
-    // Give both waiters a moment to enqueue their claims, then drop the abandoned winner.
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await observerClaim;
     winnerWs.forceStop();
     winnerWs.dispose();
     winnerClient.close();
@@ -1098,6 +1112,7 @@ describe('Rust bs-relay + WorkspaceSession <-> JS BlockSuite TestWorkspace', () 
       return empty(seedCollection, 'doc:home');
     };
 
+    const survivorClaim = waitForSeedClaim(survivorClient);
     const survivorInitPromise = initRoomDocWithSeed({
       collection: survivorWs,
       roomClient: survivorClient,
@@ -1105,7 +1120,8 @@ describe('Rust bs-relay + WorkspaceSession <-> JS BlockSuite TestWorkspace', () 
       seedKey: 'seed:doc:home',
       seed: () => emptyStyleSeed(survivorWs),
     });
-    await new Promise(resolve => setTimeout(resolve, 60));
+    await survivorClaim;
+    const observerClaim = waitForSeedClaim(observerClient);
     const observerInitPromise = initRoomDocWithSeed({
       collection: observerWs,
       roomClient: observerClient,
@@ -1114,7 +1130,7 @@ describe('Rust bs-relay + WorkspaceSession <-> JS BlockSuite TestWorkspace', () 
       seed: () => emptyStyleSeed(observerWs),
     });
 
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await observerClaim;
     winnerWs.forceStop();
     winnerWs.dispose();
     winnerClient.close();
