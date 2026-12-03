@@ -231,37 +231,95 @@ fn focus_editor(editor: &Entity<PlaygroundView>, window: &mut Window, cx: &mut A
 
 const CONTROL_SIZE: f32 = 32.0;
 const CONTROL_GAP: f32 = 8.0;
-const COMPACT_HEADER_HEIGHT: f32 = 48.0;
+const COMPACT_BREAKPOINT: f32 = 640.0;
+const MEDIUM_BREAKPOINT: f32 = 1024.0;
+const COMPACT_HORIZONTAL_INSET: f32 = 32.0;
+const COMPACT_BOTTOM_PADDING: f32 = 32.0;
+const COMPACT_CONTROLS_OFFSET: f32 = 48.0;
+const MEDIUM_PADDING_RIGHT: f32 = 12.0;
+const WIDE_CONTROL_GAP: f32 = 16.0;
+const MAX_FIT_WIDTH: f32 = 1248.0;
 
-fn peek_modal_height(vh: f32) -> f32 {
-    (vh * 0.90).min(900.0).round()
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PeekLayout {
+    compact: bool,
+    card_left: f32,
+    card_top: f32,
+    card_width: f32,
+    card_height: f32,
+    controls_left: f32,
+    controls_top: f32,
+    controls_width: f32,
+}
+
+fn peek_layout(vw: f32, vh: f32) -> PeekLayout {
+    let compact = vw <= COMPACT_BREAKPOINT;
+    if compact {
+        let card_width = (vw - COMPACT_HORIZONTAL_INSET).max(0.0).round();
+        let container_height = (vh * 0.80).round();
+        let card_height = (container_height - COMPACT_BOTTOM_PADDING).max(0.0);
+        let card_left = ((vw - card_width) * 0.5).round();
+        let card_top = (vh - container_height).max(0.0);
+        return PeekLayout {
+            compact,
+            card_left,
+            card_top,
+            card_width,
+            card_height,
+            controls_left: card_left,
+            controls_top: card_top - COMPACT_CONTROLS_OFFSET,
+            controls_width: card_width,
+        };
+    }
+
+    let card_height = (vh * 0.90).round();
+    let card_top = ((vh - card_height) * 0.5).round();
+    let (card_left, card_width, controls_left) = if vw <= MEDIUM_BREAKPOINT {
+        let container_width = (vw * 0.90).round();
+        let card_left = ((vw - container_width) * 0.5).round();
+        let card_width = (container_width - MEDIUM_PADDING_RIGHT).max(0.0);
+        (card_left, card_width, card_left + container_width)
+    } else {
+        let card_width = (vw * 0.90).min(MAX_FIT_WIDTH).round();
+        let card_left = ((vw - card_width) * 0.5).round();
+        (
+            card_left,
+            card_width,
+            card_left + card_width + WIDE_CONTROL_GAP,
+        )
+    };
+    PeekLayout {
+        compact,
+        card_left,
+        card_top,
+        card_width,
+        card_height,
+        controls_left,
+        controls_top: card_top + CONTROL_GAP,
+        controls_width: CONTROL_SIZE,
+    }
 }
 
 pub(crate) fn peek_body_size(vw: f32, vh: f32) -> (f32, f32) {
-    let compact = vw < 640.0;
-    let width = if compact {
-        (vw - 32.0).max(0.0)
-    } else {
-        (vw * 0.90).min(1248.0)
-    };
-    let height = peek_modal_height(vh);
-    let body_height = if compact {
-        (height - COMPACT_HEADER_HEIGHT).max(0.0)
-    } else {
-        height
-    };
-    (width.round(), body_height)
+    let layout = peek_layout(vw, vh);
+    (layout.card_width, layout.card_height)
 }
 
-fn peek_left(vw: f32, width: f32) -> f32 {
-    let center = (vw - width) * 0.5;
-    if vw < 640.0 {
-        center.round()
-    } else {
-        center
-            .min((vw - width - CONTROL_SIZE - 2.0 * CONTROL_GAP).max(0.0))
-            .round()
+fn overlay_over(backdrop: Hsla, overlay: Hsla) -> Hsla {
+    let dst = ui::Rgba::from(backdrop);
+    let src = ui::Rgba::from(overlay);
+    let out_a = src.a + dst.a * (1.0 - src.a);
+    if out_a <= 0.0 {
+        return ui::Rgba::default().into();
     }
+    let inv_a = 1.0 / out_a;
+    ui::Rgba {
+        r: (src.r * src.a + dst.r * dst.a * (1.0 - src.a)) * inv_a,
+        g: (src.g * src.a + dst.g * dst.a * (1.0 - src.a)) * inv_a,
+        b: (src.b * src.a + dst.b * dst.a * (1.0 - src.a)) * inv_a,
+        a: out_a,
+    }
+    .into()
 }
 
 pub(crate) fn render_peek_view_modal(
@@ -291,12 +349,7 @@ impl RenderOnce for PeekModal {
         let viewport = window.viewport_size();
         let vw = f32::from(viewport.width);
         let vh = f32::from(viewport.height);
-        let compact = vw < 640.0;
-        let (width, body_height) = peek_body_size(vw, vh);
-        let height = peek_modal_height(vh);
-        let header_height = height - body_height;
-        let left = peek_left(vw, width);
-        let top = ((vh - height) * 0.5).round();
+        let layout = peek_layout(vw, vh);
         let palette = self.palette;
         let tokens = crate::theme_tokens_for(theme);
         let button_bg = crate::theme_color(
@@ -349,34 +402,40 @@ impl RenderOnce for PeekModal {
             palette,
             button_bg,
         );
-        let mut controls = div().flex().gap(px(CONTROL_GAP));
-        let controls = if compact {
-            controls.style().justify_content = Some(ui::JustifyContent::FlexEnd);
-            controls
-                .h(px(header_height))
-                .flex_shrink(0.0)
+        let controls = if layout.compact {
+            div()
+                .absolute()
+                .left(px(layout.controls_left))
+                .top(px(layout.controls_top))
+                .w(px(layout.controls_width))
+                .h(px(COMPACT_CONTROLS_OFFSET))
+                .p(px(CONTROL_GAP))
+                .flex()
                 .items_center()
-                .px(px(CONTROL_GAP))
+                .justify_between()
                 .child(expand)
                 .child(close)
         } else {
-            controls = controls.flex_col().child(close).child(expand);
-            controls.child(control(
-                &self.shell,
-                "desktop.peek.open_split",
-                "Open in split view",
-                SPLIT_ICON_SVG,
-                PeekAction::OpenInSplitView,
-                palette,
-                button_bg,
-            ))
+            div()
+                .absolute()
+                .left(px(layout.controls_left))
+                .top(px(layout.controls_top))
+                .flex()
+                .flex_col()
+                .gap(px(CONTROL_GAP))
+                .child(close)
+                .child(expand)
+                .child(control(
+                    &self.shell,
+                    "desktop.peek.open_split",
+                    "Open in split view",
+                    SPLIT_ICON_SVG,
+                    PeekAction::OpenInSplitView,
+                    palette,
+                    button_bg,
+                ))
         };
 
-        let (header, rail) = if compact {
-            (Some(controls.into_any_element()), None)
-        } else {
-            (None, Some(controls.into_any_element()))
-        };
         let shell = self.shell;
         div()
             .absolute()
@@ -395,12 +454,12 @@ impl RenderOnce for PeekModal {
             .child(
                 div()
                     .absolute()
-                    .left(px(left))
-                    .top(px(top))
+                    .left(px(layout.card_left))
+                    .top(px(layout.card_top))
                     .id("desktop.peek.modal")
                     .snapshot("desktop.peek.modal", Some("desktop.shell.root"))
-                    .w(px(width))
-                    .h(px(height))
+                    .w(px(layout.card_width))
+                    .h(px(layout.card_height))
                     .occlude()
                     .on_click(|_, _, app| app.stop_propagation())
                     .rounded(px(12.0))
@@ -413,25 +472,10 @@ impl RenderOnce for PeekModal {
                             .bg(crate::rgba_to_hsla(tokens.background_overlay_panel))
                             .w_full()
                             .h_full()
-                            .flex()
-                            .flex_col()
-                            .children(header)
-                            .child(
-                                div()
-                                    .h(px(body_height))
-                                    .w_full()
-                                    .overflow_hidden()
-                                    .child(body),
-                            ),
+                            .child(body),
                     ),
             )
-            .children(rail.map(|rail| {
-                div()
-                    .absolute()
-                    .left(px(left + width + CONTROL_GAP))
-                    .top(px(top + CONTROL_GAP))
-                    .child(rail)
-            }))
+            .child(controls)
     }
 }
 
@@ -445,6 +489,7 @@ fn control(
     background: Hsla,
 ) -> impl IntoElement + use<> {
     let shell = shell.clone();
+    let hover_bg = overlay_over(background, palette.hover_overlay);
     let mut button = div()
         .id(id)
         .snapshot(id, Some("desktop.peek.modal"))
@@ -453,7 +498,7 @@ fn control(
         .rounded(px(8.0))
         .bg(background)
         .cursor_pointer()
-        .hover(move |style| style.bg(palette.bg_surface))
+        .hover(move |style| style.bg(hover_bg))
         .flex()
         .items_center()
         .justify_center()
@@ -506,14 +551,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn peek_body_size_accounts_for_compact_header_and_desktop_limits() {
+    fn peek_body_size_matches_web_breakpoints() {
         for (vw, vh, expected) in [
-            (639.0, 800.0, (607.0, 672.0)),
-            (640.0, 800.0, (576.0, 720.0)),
+            (390.0, 800.0, (358.0, 608.0)),
+            (639.0, 800.0, (607.0, 608.0)),
+            (640.0, 800.0, (608.0, 608.0)),
+            (641.0, 800.0, (565.0, 720.0)),
+            (900.0, 800.0, (798.0, 720.0)),
+            (1024.0, 800.0, (910.0, 720.0)),
+            (1440.0, 800.0, (1248.0, 720.0)),
+            (1920.0, 800.0, (1248.0, 720.0)),
+            (1920.0, 1200.0, (1248.0, 1080.0)),
             (390.0, 40.0, (358.0, 0.0)),
-            (1920.0, 1200.0, (1248.0, 900.0)),
         ] {
-            assert_eq!(peek_body_size(vw, vh), expected);
+            assert_eq!(peek_body_size(vw, vh), expected, "vw={vw}, vh={vh}");
         }
     }
 
@@ -594,18 +645,36 @@ mod tests {
         image.get_pixel(x as u32, y as u32).0
     }
 
+    fn check_rgb(actual: [u8; 4], expected: [u8; 3], label: &str) {
+        assert_eq!(actual[3], 255, "{label}: opaque alpha");
+        for (a, e) in actual.into_iter().zip(expected) {
+            assert!(
+                a.abs_diff(e) <= 1,
+                "{label}: got {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
     #[test]
-    fn peek_view_paints_theme_backdrop_card_and_control_tokens() -> Result<()> {
-        for (theme, scrim_alpha, card_rgb, button_rgb) in [
+    fn peek_view_paints_theme_backdrop_card_and_control_hover_tokens() -> Result<()> {
+        for (theme, scrim_alpha, card_rgb, button_rgb, hover_rgb) in [
             (
                 ThemeMode::Light,
                 178.0 / 255.0,
                 [251, 251, 252],
                 [255, 255, 255],
+                [242, 242, 242],
             ),
-            (ThemeMode::Dark, 133.0 / 255.0, [30, 30, 30], [37, 37, 37]),
+            (
+                ThemeMode::Dark,
+                133.0 / 255.0,
+                [30, 30, 30],
+                [37, 37, 37],
+                [56, 56, 56],
+            ),
         ] {
-            let (app, handle, _) = open_peek(1440, 900, theme)?;
+            let (app, handle, window) = open_peek(1440, 900, theme)?;
+            let mut control_bounds = Vec::new();
             app.update(|cx| {
                 handle.update(cx, |_, window, _| {
                     let frame = window.frame_snapshot();
@@ -614,39 +683,85 @@ mod tests {
                     let backdrop = Background::from(ui::hsla(0.0, 0.0, 0.0, scrim_alpha));
                     let viewport =
                         Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()).scale(1.0);
+                    let card_bg = Background::from(crate::rgba_to_hsla(
+                        crate::theme_tokens_for(theme).background_overlay_panel,
+                    ));
+                    let card_bounds = Bounds::new(
+                        point(px(card.x), px(card.y)),
+                        size(px(card.width), px(card.height)),
+                    )
+                    .scale(1.0);
+                    let quads = &window.rendered_scene().quads;
                     assert!(
-                        window
-                            .rendered_scene()
-                            .quads
+                        quads
                             .iter()
                             .any(|quad| quad.bounds == viewport && quad.background == backdrop),
                         "{theme:?}: missing the modal backdrop"
                     );
+                    assert!(
+                        quads
+                            .iter()
+                            .any(|quad| quad.bounds == card_bounds && quad.background == card_bg),
+                        "{theme:?}: missing the overlay panel card background {card_rgb:?}"
+                    );
+                    for id in [
+                        "desktop.peek.close",
+                        "desktop.peek.open_current",
+                        "desktop.peek.open_split",
+                    ] {
+                        control_bounds.push((id, frame.elements[id].bounds));
+                    }
                 })
             })?;
-            // The compact header shows the card background beside the controls.
-            let ids = [
-                "desktop.peek.card",
-                "desktop.peek.close",
-                "desktop.peek.open_current",
-            ];
-            let (image, bounds) = render(
+            for (id, bounds) in control_bounds {
+                let sample_x = bounds.x + 3.0;
+                let sample_y = bounds.y + bounds.height * 0.5;
+                window.dispatch_input(ui::PlatformInput::MouseMove(ui::MouseMoveEvent {
+                    position: point(px(4.0), px(4.0)),
+                    ..Default::default()
+                }));
+                window.request_frame();
+                let normal_img =
+                    app.update(|cx| handle.update(cx, |_, w, _| w.render_to_image()))??;
+                let normal = pixel(&normal_img, sample_x, sample_y);
+                assert_eq!(
+                    normal,
+                    [button_rgb[0], button_rgb[1], button_rgb[2], 255],
+                    "{theme:?}: {id} normal background"
+                );
+
+                window.dispatch_input(ui::PlatformInput::MouseMove(ui::MouseMoveEvent {
+                    position: point(px(sample_x), px(sample_y)),
+                    ..Default::default()
+                }));
+                window.request_frame();
+                let hover_img =
+                    app.update(|cx| handle.update(cx, |_, w, _| w.render_to_image()))??;
+                let hovered = pixel(&hover_img, sample_x, sample_y);
+                assert_ne!(
+                    hovered, normal,
+                    "{theme:?}: {id} hover must change button background"
+                );
+                check_rgb(hovered, hover_rgb, &format!("{theme:?}: {id} hover"));
+            }
+
+            // Compact controls sit above the card and use the same button background.
+            let compact_ids = ["desktop.peek.close", "desktop.peek.open_current"];
+            let (compact_img, compact_bounds) = render(
                 (390, 844),
                 theme,
                 |state| state.open_peek_view("doc-sync"),
-                &ids,
+                &compact_ids,
             )?;
-            let card = bounds[0];
-            assert_eq!(
-                pixel(&image, card.x + 24.0, card.y + 24.0),
-                [card_rgb[0], card_rgb[1], card_rgb[2], 255],
-                "{theme:?}: the card must use the overlay panel background"
-            );
-            for (id, control) in ids.iter().zip(&bounds).skip(1) {
+            for (id, control) in compact_ids.iter().zip(&compact_bounds) {
                 assert_eq!(
-                    pixel(&image, control.x + 3.0, control.y + control.height * 0.5),
+                    pixel(
+                        &compact_img,
+                        control.x + 3.0,
+                        control.y + control.height * 0.5
+                    ),
                     [button_rgb[0], button_rgb[1], button_rgb[2], 255],
-                    "{theme:?}: {id} must use the center peek button background"
+                    "{theme:?}: compact {id} normal background"
                 );
             }
         }
@@ -656,35 +771,46 @@ mod tests {
     #[test]
     fn peek_view_leaves_pixels_outside_the_card_at_the_bare_backdrop() -> Result<()> {
         for (theme, scrim_alpha) in [(ThemeMode::Light, 178.0), (ThemeMode::Dark, 133.0)] {
-            let (shell, _) = render((1440, 900), theme, |_| {}, &[])?;
-            let (peek, bounds) = render(
-                (1440, 900),
-                theme,
-                |state| state.open_peek_view("doc-sync"),
-                &["desktop.peek.card", "desktop.peek.open_split"],
-            )?;
-            let (card, rail) = (bounds[0], bounds[1]);
-            // The card controls sit outside the card, so skip their column.
-            let rail_left = rail.x - CONTROL_GAP;
-            let changed = peek
-                .enumerate_pixels()
-                .filter(|&(x, y, pixel)| {
-                    let (fx, fy) = (x as f32, y as f32);
-                    let inside_card = fx >= card.x
-                        && fx < card.x + card.width
-                        && fy >= card.y
-                        && fy < card.y + card.height;
-                    !inside_card
-                        && fx < rail_left
-                        && pixel.0[..3].iter().zip(&shell.get_pixel(x, y).0[..3]).any(
-                            |(&actual, &base)| {
-                                let expected = f32::from(base) * (1.0 - scrim_alpha / 255.0);
-                                (f32::from(actual) - expected.round()).abs() > 1.0
-                            },
-                        )
-                })
-                .count();
-            assert_eq!(changed, 0, "{theme:?}: the card paints outside its bounds");
+            for (vw, vh) in [(1440, 900), (640, 800)] {
+                let (shell, _) = render((vw, vh), theme, |_| {}, &[])?;
+                let (peek, bounds) = render(
+                    (vw, vh),
+                    theme,
+                    |state| state.open_peek_view("doc-sync"),
+                    &[
+                        "desktop.peek.card",
+                        "desktop.peek.close",
+                        "desktop.peek.open_current",
+                    ],
+                )?;
+                let (card, close, expand) = (bounds[0], bounds[1], bounds[2]);
+                let in_rect = |r: ui::harness::SnapshotRect, fx: f32, fy: f32| {
+                    fx >= r.x && fx < r.x + r.width && fy >= r.y && fy < r.y + r.height
+                };
+                let changed = peek
+                    .enumerate_pixels()
+                    .filter(|&(x, y, pixel)| {
+                        let (fx, fy) = (x as f32, y as f32);
+                        let in_controls = if vw > 640 {
+                            fx >= close.x - CONTROL_GAP
+                        } else {
+                            in_rect(close, fx, fy) || in_rect(expand, fx, fy)
+                        };
+                        !in_rect(card, fx, fy)
+                            && !in_controls
+                            && pixel.0[..3].iter().zip(&shell.get_pixel(x, y).0[..3]).any(
+                                |(&actual, &base)| {
+                                    let expected = f32::from(base) * (1.0 - scrim_alpha / 255.0);
+                                    (f32::from(actual) - expected.round()).abs() > 1.0
+                                },
+                            )
+                    })
+                    .count();
+                assert_eq!(
+                    changed, 0,
+                    "{theme:?} {vw}x{vh}: the card paints outside its bounds"
+                );
+            }
         }
         Ok(())
     }
@@ -693,24 +819,6 @@ mod tests {
     fn peek_view_backdrop_dismisses_only_outside_the_preview() -> Result<()> {
         for (width, height) in [(1280, 800), (640, 800), (390, 844)] {
             let (app, handle, window) = open_peek(width, height, ThemeMode::Light)?;
-            app.update(|cx| {
-                handle.update(cx, |shell, window, _| {
-                    assert!(shell.state.peek_view.is_open());
-                    let frame = window.frame_snapshot();
-                    let modal = frame.elements["desktop.peek.modal"].bounds;
-                    let close = frame.elements["desktop.peek.close"].bounds;
-                    assert_eq!(close.width, 32.0);
-                    assert!(close.x + close.width <= width as f32);
-                    if width >= 640 {
-                        assert!(close.x >= modal.x + modal.width + CONTROL_GAP);
-                        assert!(frame.elements.contains_key("desktop.peek.open_split"));
-                    } else {
-                        assert!(close.x < modal.x + modal.width);
-                        assert!(!frame.elements.contains_key("desktop.peek.open_split"));
-                    }
-                })
-            })?;
-
             window.simulate_click(point(px(width as f32 / 2.0), px(height as f32 / 2.0)));
             app.update(|cx| {
                 handle.update(cx, |shell, _, _| assert!(shell.state.peek_view.is_open()))
@@ -725,6 +833,139 @@ mod tests {
                             .frame_snapshot()
                             .elements
                             .contains_key("desktop.peek.modal")
+                    );
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peek_view_responsive_breakpoints_and_control_actions() -> Result<()> {
+        let assert_rect = |actual: ui::harness::SnapshotRect, exp: (f32, f32, f32, f32), label| {
+            assert_eq!(
+                (actual.x, actual.y, actual.width, actual.height),
+                exp,
+                "{label}"
+            );
+        };
+        for (vw, vh, exp_card, exp_close, exp_expand, exp_split) in [
+            (
+                390,
+                800,
+                (16.0, 160.0, 358.0, 608.0),
+                (334.0, 120.0, 32.0, 32.0),
+                (24.0, 120.0, 32.0, 32.0),
+                None,
+            ),
+            (
+                639,
+                800,
+                (16.0, 160.0, 607.0, 608.0),
+                (583.0, 120.0, 32.0, 32.0),
+                (24.0, 120.0, 32.0, 32.0),
+                None,
+            ),
+            (
+                640,
+                800,
+                (16.0, 160.0, 608.0, 608.0),
+                (584.0, 120.0, 32.0, 32.0),
+                (24.0, 120.0, 32.0, 32.0),
+                None,
+            ),
+            (
+                641,
+                800,
+                (32.0, 40.0, 565.0, 720.0),
+                (609.0, 48.0, 32.0, 32.0),
+                (609.0, 88.0, 32.0, 32.0),
+                Some((609.0, 128.0, 32.0, 32.0)),
+            ),
+            (
+                900,
+                800,
+                (45.0, 40.0, 798.0, 720.0),
+                (855.0, 48.0, 32.0, 32.0),
+                (855.0, 88.0, 32.0, 32.0),
+                Some((855.0, 128.0, 32.0, 32.0)),
+            ),
+            (
+                1440,
+                800,
+                (96.0, 40.0, 1248.0, 720.0),
+                (1360.0, 48.0, 32.0, 32.0),
+                (1360.0, 88.0, 32.0, 32.0),
+                Some((1360.0, 128.0, 32.0, 32.0)),
+            ),
+            (
+                1920,
+                800,
+                (336.0, 40.0, 1248.0, 720.0),
+                (1600.0, 48.0, 32.0, 32.0),
+                (1600.0, 88.0, 32.0, 32.0),
+                Some((1600.0, 128.0, 32.0, 32.0)),
+            ),
+        ] {
+            let (app, handle, window) = open_peek(vw, vh, ThemeMode::Light)?;
+            let close_pt = app.update(|cx| {
+                handle.update(cx, |_, window, _| {
+                    let els = &window.frame_snapshot().elements;
+                    let card = els["desktop.peek.card"].bounds;
+                    let modal = els["desktop.peek.modal"].bounds;
+                    let close = els["desktop.peek.close"].bounds;
+                    let expand = els["desktop.peek.open_current"].bounds;
+                    assert_eq!(card, modal, "{vw}x{vh}: modal == card");
+                    assert_rect(card, exp_card, format!("{vw}x{vh}: card"));
+                    assert_rect(close, exp_close, format!("{vw}x{vh}: close"));
+                    assert_rect(expand, exp_expand, format!("{vw}x{vh}: open_current"));
+                    assert!(close.x + close.width <= vw as f32);
+                    assert!(expand.x + expand.width <= vw as f32);
+                    if let Some(split) = exp_split {
+                        let actual_split = els["desktop.peek.open_split"].bounds;
+                        assert_rect(actual_split, split, format!("{vw}x{vh}: open_split"));
+                        assert!(actual_split.x + actual_split.width <= vw as f32);
+                    } else {
+                        assert!(!els.contains_key("desktop.peek.open_split"));
+                    }
+                    point(
+                        px(close.x + close.width * 0.5),
+                        px(close.y + close.height * 0.5),
+                    )
+                })
+            })?;
+            window.simulate_click(close_pt);
+            window.request_frame();
+            app.update(|cx| {
+                handle.update(cx, |shell, _, _| {
+                    assert!(!shell.state.peek_view.is_open(), "{vw}x{vh}: close click");
+                })
+            })?;
+        }
+
+        for (vw, vh, control_id, expect_split) in [
+            (640, 800, "desktop.peek.open_current", false),
+            (900, 800, "desktop.peek.open_current", false),
+            (1440, 800, "desktop.peek.open_current", false),
+            (641, 800, "desktop.peek.open_split", true),
+            (1440, 800, "desktop.peek.open_split", true),
+        ] {
+            let (app, handle, window) = open_peek(vw, vh, ThemeMode::Dark)?;
+            let pt = app.update(|cx| {
+                handle.update(cx, |_, window, _| {
+                    let b = window.frame_snapshot().elements[control_id].bounds;
+                    point(px(b.x + b.width * 0.5), px(b.y + b.height * 0.5))
+                })
+            })?;
+            window.simulate_click(pt);
+            window.request_frame();
+            app.update(|cx| {
+                handle.update(cx, |shell, _, _| {
+                    assert!(!shell.state.peek_view.is_open());
+                    assert_eq!(shell.state.split.is_split(), expect_split);
+                    assert_eq!(
+                        shell.state.split.active().active_route().doc_id(),
+                        Some("doc-sync")
                     );
                 })
             })?;
