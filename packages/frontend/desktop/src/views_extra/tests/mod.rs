@@ -1,3 +1,4 @@
+mod inspector_outline;
 mod outline_rail;
 mod virtual_rows;
 

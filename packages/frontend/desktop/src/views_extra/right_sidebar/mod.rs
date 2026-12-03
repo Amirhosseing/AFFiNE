@@ -6,10 +6,10 @@ mod tests;
 pub use properties::render_doc_info_dialog;
 
 use ui::{
-    Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Stateful,
+    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, div, px, svg,
 };
-use ui_tokens::{FONT_SANS, icons::BULLETED_LIST};
+use ui_tokens::{FONT_SANS, ThemeMode, icons::BULLETED_LIST};
 
 #[cfg(test)]
 pub(super) use super::FALLBACK_TAG_RGB;
@@ -24,6 +24,67 @@ use crate::{
 };
 
 pub const WORKBENCH_SIDEBAR_WIDTH: f32 = 320.0;
+
+#[derive(Clone, Copy)]
+struct SwitcherStyle {
+    mode: ThemeMode,
+    track_bg: Hsla,
+    active_bg: Hsla,
+    hover_bg: Hsla,
+    active_text: Hsla,
+    inactive_text: Hsla,
+    active_icon: Hsla,
+    inactive_icon: Hsla,
+}
+
+impl SwitcherStyle {
+    fn from_palette(palette: DesktopPalette) -> Self {
+        let mode = if palette.bg_canvas.l < 0.5 {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let tokens = crate::theme_tokens_for(mode);
+        Self {
+            mode,
+            track_bg: crate::theme_color(
+                tokens,
+                "--affine-v2-switch-switchBackground-background",
+                tokens.background_secondary,
+            ),
+            active_bg: crate::theme_color(
+                tokens,
+                "--affine-v2-switch-buttonBackground-active",
+                tokens.background_primary,
+            ),
+            hover_bg: crate::theme_color(
+                tokens,
+                "--affine-v2-switch-buttonBackground-hover",
+                tokens.hover,
+            ),
+            active_text: crate::theme_color(
+                tokens,
+                "--affine-v2-switch-fontColor-primary",
+                tokens.text_primary,
+            ),
+            inactive_text: crate::theme_color(
+                tokens,
+                "--affine-v2-switch-fontColor-tertiary",
+                tokens.text_secondary,
+            ),
+            active_icon: crate::theme_color(
+                tokens,
+                "--affine-v2-switch-iconColor-active",
+                tokens.text_secondary,
+            ),
+            inactive_icon: crate::theme_color(
+                tokens,
+                "--affine-v2-switch-iconColor-default",
+                tokens.text_secondary,
+            ),
+        }
+    }
+}
 
 pub(crate) fn render_doc_inspector(
     tab: DocInspectorTab,
@@ -47,25 +108,23 @@ pub(crate) fn render_doc_inspector(
             palette,
         ))
         .into_any_element(),
+        (DocInspectorTab::Outline, Some(id)) => ui::ViewElement::new(outline::OutlinePanel {
+            shell: cx.entity(),
+            doc: id.to_owned(),
+            workspace: store.active_workspace().id.clone(),
+            scroll_key: key.into(),
+            palette,
+        })
+        .into_any_element(),
         _ => {
             let mut body = div().flex().flex_col().gap(px(10.0)).w_full();
-            match (tab, doc_id) {
-                (DocInspectorTab::Outline, Some(id)) => {
-                    body = body.child(ui::ViewElement::new(outline::OutlinePanel {
-                        shell: cx.entity(),
-                        doc: id.to_owned(),
-                        workspace: store.active_workspace().id.clone(),
-                        palette,
-                    }));
-                }
-                (DocInspectorTab::Journal, _) => {
-                    body = body.child(super::journals::journal_month_picker(palette, cx));
-                }
-                _ => {}
+            if let (DocInspectorTab::Journal, _) = (tab, doc_id) {
+                body = body.child(super::journals::journal_month_picker(palette, cx));
             }
             vertical_scroll(key, body.p(px(16.0))).into_any_element()
         }
     };
+    let switcher = SwitcherStyle::from_palette(palette);
     max_width(div().id("desktop.inspector"), ui::relative(1.0))
         .snapshot("desktop.inspector", Some("desktop.shell.root"))
         .w(px(WORKBENCH_SIDEBAR_WIDTH))
@@ -87,33 +146,42 @@ pub(crate) fn render_doc_inspector(
                 .flex_shrink(0.0)
                 .border_b_1()
                 .border_color(palette.border)
-                .child(inspector_tab_btn(
-                    "desktop.inspector.tab.outline",
-                    "Outline",
-                    BULLETED_LIST.svg.as_bytes(),
-                    tab,
-                    DocInspectorTab::Outline,
-                    palette,
-                    cx,
-                ))
-                .child(inspector_tab_btn(
-                    "desktop.inspector.tab.info",
-                    "Properties",
-                    INFO_ICON_SVG,
-                    tab,
-                    DocInspectorTab::Info,
-                    palette,
-                    cx,
-                ))
-                .child(inspector_tab_btn(
-                    "desktop.inspector.tab.journal",
-                    "Journal",
-                    JOURNAL_ICON_SVG,
-                    tab,
-                    DocInspectorTab::Journal,
-                    palette,
-                    cx,
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(switcher.track_bg)
+                        .child(inspector_tab_btn(
+                            "desktop.inspector.tab.outline",
+                            "Outline",
+                            BULLETED_LIST.svg.as_bytes(),
+                            tab,
+                            DocInspectorTab::Outline,
+                            switcher,
+                            cx,
+                        ))
+                        .child(inspector_tab_btn(
+                            "desktop.inspector.tab.info",
+                            "Properties",
+                            INFO_ICON_SVG,
+                            tab,
+                            DocInspectorTab::Info,
+                            switcher,
+                            cx,
+                        ))
+                        .child(inspector_tab_btn(
+                            "desktop.inspector.tab.journal",
+                            "Journal",
+                            JOURNAL_ICON_SVG,
+                            tab,
+                            DocInspectorTab::Journal,
+                            switcher,
+                            cx,
+                        )),
+                )
                 .child(div().flex_1())
                 .child(
                     button("desktop.inspector.close", "", palette, true)
@@ -138,43 +206,44 @@ fn inspector_tab_btn(
     icon: &'static [u8],
     current: DocInspectorTab,
     target: DocInspectorTab,
-    palette: DesktopPalette,
+    style: SwitcherStyle,
     cx: &mut Context<DesktopShellView>,
 ) -> Stateful<Div> {
-    div()
+    let active = current == target;
+    let mut btn = div()
         .id(id)
         .snapshot(id, Some("desktop.inspector"))
         .tab_stop(true)
         .flex()
         .items_center()
-        .gap(px(6.0))
-        .h(px(32.0))
-        .px(px(7.0))
+        .gap(px(5.0))
+        .h(px(28.0))
+        .px(px(6.0))
         .rounded(px(6.0))
         .text_size(px(13.0))
-        .bg(if current == target {
-            palette.bg_pill
-        } else {
-            ui::transparent_black()
-        })
-        .text_color(if current == target {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        })
-        .cursor_pointer()
-        .hover(move |style| style.bg(palette.bg_hover))
-        .child(
-            svg()
-                .data(icon)
-                .size(px(16.0))
-                .text_color(palette.text_secondary),
-        )
-        .child(label)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.inspector_tab = Some(target);
-            cx.notify();
-        }))
+        .cursor_pointer();
+    if active {
+        btn = btn
+            .bg(style.active_bg)
+            .shadow(crate::theme_shadow(style.mode, "--affine-button-shadow"))
+            .text_color(style.active_text);
+    } else {
+        let hover_bg = style.hover_bg;
+        btn = btn
+            .bg(ui::transparent_black())
+            .text_color(style.inactive_text)
+            .hover(move |s| s.bg(hover_bg));
+    }
+    btn.child(svg().data(icon).size(px(16.0)).text_color(if active {
+        style.active_icon
+    } else {
+        style.inactive_icon
+    }))
+    .child(label)
+    .on_click(cx.listener(move |this, _, _, cx| {
+        this.state.inspector_tab = Some(target);
+        cx.notify();
+    }))
 }
 
 pub(super) fn section_title(label: &'static str, palette: DesktopPalette) -> Div {
