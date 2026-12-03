@@ -165,8 +165,12 @@ fn display_time(ms: Option<i64>) -> String {
     )
 }
 
+/// Dot color of a tag that has no color yet, such as a tag that a peer added
+/// before its definition arrived. The inspector uses the same color.
+const UNHYDRATED_TAG_FALLBACK_RGB: u32 = 0x64748b;
+
 fn tag_chip(tag: &str, color: Option<u32>, palette: DesktopPalette) -> Div {
-    let dot = color.map_or(palette.accent, |rgb| ui::rgb(rgb & 0x00ff_ffff).into());
+    let dot = ui::rgb(color.unwrap_or(UNHYDRATED_TAG_FALLBACK_RGB) & 0x00ff_ffff);
     max_width(div(), ui::relative(1.0))
         .flex()
         .items_center()

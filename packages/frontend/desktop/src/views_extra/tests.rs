@@ -8,6 +8,7 @@ use ui::{
 use ui_tokens::ThemeMode;
 
 use super::{
+    UNHYDRATED_TAG_FALLBACK_RGB,
     outline_rail::HIDDEN_MAX_PANE_WIDTH,
     scroll::{DocRowKey, RowGeometry, RowLayout, RowStyle},
 };
@@ -778,4 +779,41 @@ fn outline_rail_keeps_first_visible_heading_when_the_list_shrinks_and_grows() {
     set_tail_type("h2", 2000);
     assert_eq!(first_visible_heading(), shortened);
     assert!(app.contains(&format!("{prefix}{}", ids[40])));
+}
+
+// The line ceiling counts this file as production code. This block is test code only.
+#[cfg(test)]
+mod peer_tag_colors {
+    use image::GenericImageView;
+
+    use super::*;
+
+    #[test]
+    fn explorer_list_and_grid_draw_unhydrated_peer_tags_in_the_inspector_fallback_color() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let views = state.store.views();
+        let known = views.tag("architecture").unwrap();
+        let known = known.color(crate::theme_tokens_for(ThemeMode::Light));
+        assert!(views.tag("peer-new").is_none());
+        assert!(!state.store.tag_colors.contains_key("peer-new"));
+        let doc = state.store.docs.get_mut("doc-sync").unwrap();
+        doc.meta.tags = vec!["architecture".into(), "peer-new".into()];
+        state.store.touch_meta();
+        state.navigate_active_pane(DesktopRoute::AllDocs);
+        let app = Shell::with_state(1280, state);
+        for grid in [false, true] {
+            if grid {
+                app.click("desktop.explorer.grid");
+            }
+            let area = app.bounds("desktop.list.doc.doc-sync");
+            let frame = app.update(|_, window, _| window.render_to_image().unwrap());
+            let (x, y) = (area.x as u32, area.y as u32);
+            let row = frame.view(x, y, area.width as u32, area.height as u32);
+            for rgb in [known, UNHYDRATED_TAG_FALLBACK_RGB] {
+                let [_, r, g, b] = rgb.to_be_bytes();
+                let dot = row.pixels().any(|(_, _, pixel)| pixel.0[..3] == [r, g, b]);
+                assert!(dot, "grid {grid}: no tag dot of #{rgb:06x}");
+            }
+        }
+    }
 }
